@@ -1007,6 +1007,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let load_start = std::time::Instant::now();
@@ -3058,6 +3059,7 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let load_start = std::time::Instant::now();
@@ -4183,6 +4185,7 @@ fn load_and_spawn_on_route(
         glp_path,
         glp_alpha: config.glp_alpha,
         kv_graft_path: config.kv_graft_path.clone(),
+        mmproj_path: config.mmproj_path.clone(),
         // Serve persistence is one typed plan: the Qwen family uses the same
         // root and disk ceiling as the generic block-prefix store.
         kv_persist_dir: config.kv_persist_dir.clone(),
@@ -4677,13 +4680,10 @@ pub fn cmd_serve(
     } else {
         false
     };
+    let mut family_mmproj = None;
     if flash1017 {
-        // The family loader resolves the pinned companion, never the
-        // operator's path. Consume this assertion before generic discovery.
-        api::engine_deepseek41::validate_vision_request(
-            args.model.as_deref().expect("Flash-1017 first shard"),
-            args.mmproj.take().as_deref(),
-        )?;
+        // The family loader reads the projector; generic discovery must not.
+        family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
         let fitted = deepseek41_mode(engine_mode);
         if fitted != engine_mode {
             eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
@@ -4846,6 +4846,7 @@ pub fn cmd_serve(
         glp_reference: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget,
         engine_mode,
         requested_context,
@@ -4986,7 +4987,9 @@ pub fn cmd_serve(
         startup_model_authority = resolved.activation_authority.take();
         startup_mmproj_sha256 = resolved.mmproj_sha256.take();
         startup_mmproj_authority = resolved.mmproj_activation_authority.take();
-        if args.mmproj.is_none() {
+        if flash1017 {
+            family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
+        } else if args.mmproj.is_none() {
             automatic_mmproj = resolved.mmproj_path.is_some();
             args.mmproj = resolved.mmproj_path;
         }
@@ -5547,6 +5550,7 @@ pub fn cmd_serve(
         // variants). Reader conformance and bind validation run at model
         // load and abort startup on any error.
         engine_config.kv_graft_path = args.kv_graft.clone();
+        engine_config.mmproj_path = family_mmproj.clone();
         // ADR-059: grafted serving runs on BOTH engine paths — serial
         // (unary + text streaming) and SlotAware continuous batching
         // (splice at cold admission, graft-shifted RoPE positions,
@@ -8007,6 +8011,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8055,6 +8060,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8106,6 +8112,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8167,6 +8174,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8203,6 +8211,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8239,6 +8248,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8280,6 +8290,7 @@ mod tests {
             glp_reference: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             kv_metrics_sink: None,
             dwq_overlay_path: None,
@@ -8330,6 +8341,7 @@ mod tests {
                 glp_path: None,
                 glp_alpha: None,
                 kv_graft_path: None,
+                mmproj_path: None,
                 lcp_resume_budget: super::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             };
             let error = super::api::engine_deepseek4::Deepseek4LoadedModel::load(&options)
@@ -8366,6 +8378,7 @@ mod tests {
                 glp_reference: None,
                 glp_alpha: None,
                 kv_graft_path: None,
+                mmproj_path: None,
                 lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
             };
             let result = super::load_engine(tmp.path(), &cfg);

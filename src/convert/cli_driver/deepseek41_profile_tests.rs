@@ -345,7 +345,8 @@ fn deepseek41_lossless_conversion_uses_normal_profile_admission() {
     run_convert(args).unwrap();
     let (bundle, file) = open_split(&output);
     let cfg = Deepseek4Model::load_config_only(&file).unwrap();
-    weights::validate_tensor_catalog(&file, &cfg).unwrap();
+    let specs = weights::validate_tensor_catalog(&file, &cfg).unwrap();
+    weights::validate_profile_storage(&file, &cfg, &specs).unwrap();
     assert_eq!(file.metadata_string("hf2q.quantization.profile"), Some(LOSSLESS));
     assert_eq!(canonical_receipt(&bundle).quant_selector, LOSSLESS);
     check_body(&file, &tensors, false);
@@ -367,7 +368,8 @@ fn deepseek41_profiles_reopen_with_declared_storage_and_source_values() {
         run_convert(args).unwrap();
         let (bundle, file) = open_split(&output);
         let cfg = Deepseek4Model::load_config_only(&file).unwrap();
-        weights::validate_tensor_catalog(&file, &cfg).unwrap();
+        let specs = weights::validate_tensor_catalog(&file, &cfg).unwrap();
+        weights::validate_profile_storage(&file, &cfg, &specs).unwrap();
         assert_eq!(
             file.metadata_string("hf2q.quantization.profile"),
             Some(selector)

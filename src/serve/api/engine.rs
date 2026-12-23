@@ -3416,6 +3416,9 @@ pub struct LoadOptions {
     /// ADR-059: optional KV-cache graft artifact (GGUF `graft.*` bank),
     /// loaded + bind-validated at model load. Explicit file only.
     pub kv_graft_path: Option<PathBuf>,
+    /// The projector `--mmproj` names for this one model, when its family
+    /// loader reads it (DeepSeek-V4.1). Other families load theirs beside it.
+    pub mmproj_path: Option<PathBuf>,
     /// In-memory LCP resume registry byte budget, resolved once by `serve`
     /// (`--lcp-resume-budget` > `[serve] lcp_resume_budget` > 8 GiB).
     pub lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget,
@@ -38159,6 +38162,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded_a = LoadedModel::load(&load_opts).expect("LoadedModel::load (a)");
@@ -38415,6 +38419,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         // Fixed prompt set (the same prompts the N=4 parity + interleave
@@ -38480,6 +38485,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -38529,6 +38535,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         // Two DISTINCT prompts so cross-slot contamination is visible.
@@ -38746,6 +38753,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt_tokens: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -38810,6 +38818,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt_tokens: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -39106,6 +39115,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt_tokens: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -39355,6 +39365,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -39624,6 +39635,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -39727,6 +39739,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let eager_prompt = vec![42u32; GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize];
@@ -39865,6 +39878,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -39999,6 +40013,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -40164,6 +40179,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt = vec![1u32, 2, 3];
@@ -40206,6 +40222,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt = vec![1u32, 2, 3];
@@ -40283,6 +40300,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -40399,6 +40417,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -40535,6 +40554,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -40663,6 +40683,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let lens = [26u32, 40, 13, 55, 70, 19, 33, 48];
@@ -40789,6 +40810,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         // Every request is at or above the conservative tiny-prefill boundary,
@@ -40929,6 +40951,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         // A len configurable via HF2Q_BISECT_ALEN (default 2 → B offset 2 ≡2 mod4).
@@ -41091,6 +41114,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         // HF2Q_BENCH_TOKENS = decode length per stream (default 128).
@@ -41443,6 +41467,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
 
@@ -41549,6 +41574,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let prompt: Vec<u32> = vec![1u32, 2, 3, 4, 5];
@@ -41903,6 +41929,7 @@ assistant:
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded_a = LoadedModel::load(&load_opts).expect("LoadedModel::load (a, H2)");
@@ -46739,6 +46766,7 @@ mod adr040_phase_c_iter2c_gemma4_slot_aware_tests {
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded =
@@ -46809,6 +46837,7 @@ mod adr040_phase_c_iter2c_gemma4_slot_aware_tests {
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded = LoadedModel::load(&opts).expect("H22: load Gemma 4 GGUF");
@@ -46887,6 +46916,7 @@ mod adr040_phase_c_iter2c_gemma4_slot_aware_tests {
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded = LoadedModel::load(&opts).expect("H23: load Gemma 4 GGUF");
@@ -46957,6 +46987,7 @@ mod adr040_phase_c_iter2c_gemma4_slot_aware_tests {
             glp_path: None,
             glp_alpha: None,
             kv_graft_path: None,
+            mmproj_path: None,
             lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         };
         let loaded = LoadedModel::load(&opts).expect("H24: load Gemma 4 GGUF");

@@ -207,7 +207,7 @@ pub(super) fn print_report(report: &StaticInspection) {
             println!("Serve support: ready (text-only; vision requires --mmproj)")
         }
         Ok(status) => println!("Serve support: {status}"),
-        Err(reason) => println!("Serve support: rejected — {reason}"),
+        Err(reason) => println!("Serve support: rejected — {reason:#}"),
     }
 }
 

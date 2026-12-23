@@ -3,17 +3,224 @@
 //! Native owns shard validation and mapping geometry. This layer only selects
 //! the exact CPU-only Engram tensor before any caller can create Metal storage.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use mlx_native::gguf::{GgufFile, GgufMappedTensorPlan};
+use mlx_native::gguf::{GgufFile, GgufHeaderLimits, GgufMappedTensorPlan};
+
+use super::models::deepseek4::ARCH_DEEPSEEK41;
 
 pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    Ok(exclude_engram(GgufFile::open(native_path)?)?)
+    let mut gguf = GgufFile::open(native_path)?;
+    gguf = join_local_engram(gguf, native_path)?;
+    Ok(prepare(gguf)?)
+}
+
+/// Join the table published beside a model that lacks one.
+pub(crate) fn join_local_engram(gguf: GgufFile, model: &Path) -> Result<GgufFile> {
+    if !lacks_engram(&gguf) {
+        return Ok(gguf);
+    }
+    let Some(table) = detached_engram(model)? else { return Ok(gguf) };
+    gguf.with_detached_tensor(&table, ENGRAM_TENSOR)
+        .with_context(|| format!("Engram table {}", table.display()))
+}
+
+/// Writers pad shapes with outer ones, and some keep the output projection's
+/// groups as a dimension. The rows are the same rows either way.
+fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    let restated: Vec<(String, Vec<usize>)> = gguf.tensor_names().into_iter().filter_map(|name| {
+        let shape = &gguf.tensor_info(name)?.shape;
+        let units = shape.iter().take_while(|&&dim| dim == 1).count().min(shape.len().saturating_sub(1));
+        let real = &shape[units..];
+        let real = match real {
+            &[groups, rows, width] if name.ends_with(".attn_output_a.weight") => vec![groups.checked_mul(rows)?, width],
+            _ => real.to_vec(),
+        };
+        (real != *shape).then(|| (name.to_owned(), real))
+    }).collect();
+    for (name, shape) in restated {
+        gguf = gguf.with_tensor_shape(&name, &shape)?;
+    }
+    Ok(gguf)
+}
+
+/// Some publishers ship one Engram table for several quantizations, as a file
+/// of its own. Nothing in a table names its checkpoint, so only its place can.
+/// One Hub revision may offer several, and `table_order` chooses, as it did
+/// for the download. Elsewhere two tables may belong to different models.
+fn detached_engram(model: &Path) -> Result<Option<PathBuf>> {
+    let model = std::path::absolute(model)?;
+    let real = model.canonicalize().ok();
+    for link in [Some(model.clone()), real.clone()].into_iter().flatten() {
+        if let Some(root) = revision_root(&link) {
+            // Another revision may have changed its table with the same model.
+            return Ok(revision_table(root, &link));
+        }
+        for folder in link.ancestors().skip(1).take(2) {
+            let tables = distinct(files(folder).into_iter().filter(|path| holds_only_engram(path)));
+            if let Some(table) = only(tables, "lie beside this model; keep only its own")? {
+                return Ok(Some(table));
+            }
+        }
+    }
+    let tables = distinct(revision_links(&model).into_iter()
+        .filter_map(|link| revision_table(revision_root(&link)?, &link)));
+    only(tables, "come from different revisions that hold this model; open it by its path in one of them")
+}
+
+fn only(mut tables: Vec<PathBuf>, problem: &str) -> Result<Option<PathBuf>> {
+    anyhow::ensure!(
+        tables.len() < 2,
+        "several Engram tables {problem}: {}",
+        tables.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+    Ok(tables.pop())
+}
+
+/// One path for each file, whatever the number of links to it.
+fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths.filter(|path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone()))).collect()
+}
+
+/// Which table of one repository revision a model uses, best first: one in its
+/// own folder, then in the folder above, then elsewhere, and the largest of
+/// those. Both names are relative to the revision.
+pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
+    let folder = |name: &str| name.rsplit_once('/').map(|(folder, _)| folder.to_owned());
+    let (own, place) = (folder(model), folder(table));
+    let distance = if place == own {
+        0
+    } else if own.as_deref().is_some_and(|own| folder(own) == place) {
+        1
+    } else {
+        2
+    };
+    (distance, std::cmp::Reverse(bytes), table.to_owned())
+}
+
+fn revision_table(root: &Path, model: &Path) -> Option<PathBuf> {
+    let name = |path: &Path| Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned());
+    let model = name(model)?;
+    files_below(root).into_iter()
+        .filter(|path| holds_only_engram(path))
+        .filter_map(|path| Some((table_order(&model, &name(&path)?, path.metadata().ok()?.len()), path)))
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path)
+}
+
+/// The Hub cache keeps each revision's files under `snapshots/REVISION`.
+fn revision_root(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).find(|folder| {
+        folder.parent().and_then(Path::file_name).is_some_and(|name| name == "snapshots")
+    })
+}
+
+fn files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(folder).into_iter().flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")))
+        .collect();
+    files.sort();
+    files
+}
+
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = files(folder);
+    // A revision holds real folders, and links only to files.
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.extend(files_below(&entry.path()));
+        }
+    }
+    found
+}
+
+/// Where the Hub cache links this very file. A managed set says which revision
+/// it came from; otherwise every revision that holds the file counts.
+fn revision_links(model: &Path) -> Vec<PathBuf> {
+    let Ok(real) = model.canonicalize() else { return Vec::new() };
+    // A cached file is REPOSITORY/blobs/DIGEST.
+    let Some(repository) = real.ancestors().nth(2) else { return Vec::new() };
+    let mut revisions: Vec<_> = std::fs::read_dir(repository.join("snapshots")).into_iter().flatten()
+        .filter_map(|revision| Some(revision.ok()?.path()))
+        .collect();
+    revisions.sort();
+    let mut links: Vec<_> = revisions.iter()
+        .filter_map(|root| files_below(root).into_iter()
+            .find(|path| path.canonicalize().is_ok_and(|path| path == real)))
+        .collect();
+    let chosen = model.parent().and_then(crate::serve::managed_artifacts::sets::bound_revision);
+    if let Some(chosen) = chosen {
+        links.retain(|link| revision_root(link).is_some_and(|root| root.ends_with(&chosen)));
+    }
+    links
+}
+
+/// Where files published beside a model are found, nearest first.
+pub(crate) fn companion_folders(model: &Path) -> Vec<PathBuf> {
+    let model = std::path::absolute(model).unwrap_or_else(|_| model.to_owned());
+    // Managed sets and Hub snapshots hold links. Look beside the link first.
+    // Quantizations often have a folder each and share the files above.
+    [Some(model.clone()), model.canonicalize().ok()].into_iter().flatten()
+        .chain(revision_links(&model))
+        .flat_map(|path| path.ancestors().skip(1).take(2).map(Path::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
+pub(crate) fn lacks_engram(gguf: &GgufFile) -> bool {
+    gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41)
+        && gguf.tensor_info(ENGRAM_TENSOR).is_none()
+}
+
+/// Files published as the model itself, without a table that `open` joined.
+pub(crate) fn published_shards(gguf: &GgufFile) -> usize {
+    let count = gguf.shard_count();
+    let declared = gguf.metadata("split.count").and_then(|value| value.as_u32()).unwrap_or(1).max(1);
+    let joined = gguf.tensor_info(ENGRAM_TENSOR)
+        .is_some_and(|table| table.shard_index + 1 == count && declared as usize + 1 == count);
+    count - usize::from(joined)
+}
+
+/// The tensor count and first name sit in front of any payload, so this costs
+/// one small read for every other kind of file.
+pub(crate) fn holds_only_engram(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 16];
+    use std::os::unix::fs::FileExt;
+    if file.read_exact_at(&mut head, 0).is_err()
+        || head[..4] != *b"GGUF"
+        || head[8..] != 1u64.to_le_bytes()
+    {
+        return false;
+    }
+    let limits = GgufHeaderLimits {
+        max_read_bytes: 64 * 1024 * 1024,
+        max_declared_allocation_bytes: 64 * 1024 * 1024,
+        max_metadata_entries: 4096,
+        max_tensors: 1,
+        max_string_bytes: 1024 * 1024,
+        max_total_array_elements: 1_000_000,
+        max_nesting_depth: 4,
+    };
+    GgufFile::from_file_with_limits(file, limits)
+        .is_ok_and(|gguf| gguf.tensor_info(ENGRAM_TENSOR).is_some())
+}
+
+/// One view of every publisher's layout: V4.1 shapes as the runtime names them
+/// and the Engram table kept off the GPU.
+pub(crate) fn prepare(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    let gguf = if gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41) {
+        restate_shapes(gguf)?
+    } else {
+        gguf
+    };
+    exclude_engram(gguf)
 }
 
 pub(crate) fn exclude_engram(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
