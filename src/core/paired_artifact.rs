@@ -452,8 +452,11 @@ pub(crate) struct PairTextLock {
 }
 
 impl PairTextLock {
+    /// A reader may name the file through a link, as the Hugging Face cache
+    /// does; it locks the file the link leads to. A writer may not.
     pub(crate) fn shared(text: &Path) -> Result<Self, PairArtifactError> {
-        Self::acquire(text, FlockOperation::LockShared)
+        let real = fs::canonicalize(text).map_err(|error| io(text, error))?;
+        Self::acquire(&real, FlockOperation::LockShared)
     }
 
     pub(crate) fn exclusive(text: &Path) -> Result<Self, PairArtifactError> {
@@ -483,7 +486,7 @@ impl PairTextLock {
         let metadata = file.metadata().map_err(|error| io(&path, error))?;
         let parent_metadata = fs::metadata(&parent).map_err(|error| io(&parent, error))?;
         if !metadata.is_file()
-            || metadata.nlink() != 1
+            || (matches!(operation, FlockOperation::LockExclusive) && metadata.nlink() != 1)
             || metadata.dev() != parent_metadata.dev()
             || metadata.len() == 0
         {

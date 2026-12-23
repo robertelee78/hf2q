@@ -114,6 +114,45 @@ pub(in crate::input::hf_download) fn check_single(
     })
 }
 
+/// Whether this file is a DSpark drafter, whatever its name. The tensor count
+/// rules out nearly every other file for sixteen bytes.
+pub(in crate::input::hf_download) fn is_dspark(file: &AuthenticatedHubFile<'_>) -> Result<bool> {
+    use crate::inference::models::deepseek4::dspark;
+    if !dspark::counts_like_a_drafter(&fetch(file, 0, 16.min(file.bytes))?) {
+        return Ok(false);
+    }
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("drafter.gguf");
+    sparse(&path, file.bytes, &header(file)?)?;
+    let gguf = dspark::open_header(&path, dspark::ArtifactRole::Drafter)?;
+    Ok(dspark::inspect_drafter(&gguf).is_ok())
+}
+
+/// What this file is instead of a language model, from its tensors.
+pub(in crate::input::hf_download) fn not_a_model(
+    file: &AuthenticatedHubFile<'_>,
+) -> Result<Option<&'static str>> {
+    let first = fetch(file, 0, FIRST_READ.min(file.bytes))?;
+    ensure!(first.len() >= 16 && first[..4] == *b"GGUF", "it is not a GGUF");
+    // A long header is a tokenizer, and nearly always a whole model's. With
+    // hundreds of tensors behind it the file stays on offer without the other
+    // megabytes; its full header is read before it is ever chosen.
+    if split::header_len(&first).is_err_and(|error| error == super::super::gguf_probe::INCOMPLETE)
+        && u64::from_le_bytes(first[8..16].try_into()?) >= 200
+    {
+        return Ok(None);
+    }
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("part.gguf");
+    sparse(&path, file.bytes, &header(file)?)?;
+    if gguf_storage::holds_only_engram(&path) {
+        return Ok(Some("this holds only the Engram table of a DeepSeek V4.1 model"));
+    }
+    // One shard of a set, under whatever name, does not open alone. It says
+    // nothing about the set, so it stays on offer as unverified.
+    Ok(gguf_contract::not_a_model(&GgufFile::open(&path)?))
+}
+
 fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFile<'a> {
     AuthenticatedHubFile {
         repository: &set.repository,

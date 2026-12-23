@@ -631,24 +631,13 @@ impl Qwen35LoadedModel {
         let (tokenizer, vision_special_tokens_present) = build_qwen35_serving_tokenizer(&gguf)?;
 
         // ---- Chat template ----
-        // Qwen's ChatML tool protocol is not interchangeable with Gemma's
-        // native turn/call protocol. Prefer the GGUF's vendor template, use
-        // hf2q's pinned Qwen3.6 template only when metadata is absent, and
-        // reject a structurally incompatible template before inference.
-        let template_arch = gguf
-            .metadata_string("general.architecture")
-            .unwrap_or("qwen35moe");
-        let chat_template = gguf
-            .metadata_string("tokenizer.chat_template")
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    "Qwen35 load: no GGUF `tokenizer.chat_template`; using pinned QWEN3_CHATML fallback"
-                );
-                crate::core::chat_templates::QWEN3_CHATML.to_string()
-            });
-        crate::core::chat_templates::validate_tool_chat_template(template_arch, &chat_template)
-            .map_err(|error| anyhow::anyhow!("Qwen3.6 chat template contract: {error}"))?;
+        // The file's own template when it speaks Qwen's ChatML tool protocol,
+        // otherwise the pinned one. Admission has said which.
+        let (chat_template, _) = crate::core::chat_templates::serving_chat_template(
+            "qwen35",
+            gguf.metadata_string("tokenizer.chat_template"),
+        )
+        .expect("Qwen has a chat template");
 
         // ---- model_id ----
         // Prefer `general.name` (matches Engine::model_id() Gemma path),
@@ -1624,7 +1613,9 @@ impl LoadInfoBuilder for Qwen35LoadedModel {
             tokenizer_source: TokenizerSource::GgufEmbedded,
             eos_token_ids: self.eos_token_ids.clone(),
             bos_token_id: gguf.metadata_u32("tokenizer.ggml.bos_token_id"),
-            chat_template_source: if gguf.metadata_string("tokenizer.chat_template").is_some() {
+            chat_template_source: if gguf.metadata_string("tokenizer.chat_template")
+                == Some(self.chat_template.as_str())
+            {
                 ChatTemplateSource::GgufEmbedded
             } else {
                 ChatTemplateSource::HardcodedFallback {

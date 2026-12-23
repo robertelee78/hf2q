@@ -244,5 +244,15 @@ pub(crate) fn validate(gguf: &GgufFile) -> Result<()> {
     validate_catalog(gguf, &cfg, 2048)
 }
 
+/// The 0731 checkpoint.
+pub(crate) fn validate_0731(gguf: &GgufFile) -> Result<Vec<String>> {
+    let cfg = Deepseek4Config::from_gguf(gguf).context("DeepSeek-V4 metadata")?;
+    for spec in validate_tensor_catalog(gguf, &cfg).context("DeepSeek-V4 tensors")? {
+        let info = gguf.tensor_info(&spec.name).expect("validated tensor catalog");
+        super::residency::validate_storage_type(&spec.name, spec.role, info.ggml_type)?;
+    }
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests;
