@@ -103,7 +103,7 @@ fn metadata_only_roundtrip_preserves_physical_sharing_and_distinct_drafts() {
     assert!(crate::inference::gguf_contract::validate_hosted(&gguf)
         .unwrap_err()
         .to_string()
-        .contains("hosted serving"));
+        .contains("serving is not admitted"));
     assert!(crate::serve::quant_select::quant_type_from_gguf_path(&path)
         .unwrap_err()
         .to_string()
