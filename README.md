@@ -106,14 +106,14 @@ For a source-development checkout:
 ```bash
 git clone git@github.com:robertelee78/hf2q.git
 cd hf2q
-GIT_COMMIT_SHA="$(git rev-parse HEAD)" cargo build --release --locked
+cargo build --release --locked
 ./target/release/hf2q --help
 ./target/release/hf2q setup
 ```
 
-The explicit commit identity is required for immutable remote-conversion
-receipts when building from a checkout. Published packages and the standalone
-release embed their own source identity.
+The build records the commit it was made from, because conversion receipts name
+it: the checked-out commit, or the one a published package or release carries.
+For a source tree without git, set `GIT_COMMIT_SHA` to the full commit id.
 
 The source tree now contains the reviewed standalone installer, updater,
 rollback, data-preserving uninstaller, and protected signed-byte release rail.

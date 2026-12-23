@@ -1,9 +1,9 @@
-//! Build-time converter provenance without invoking `git` or another helper.
+//! Build-time converter provenance.
 //!
-//! Registry packages carry Cargo's `.cargo_vcs_info.json`; source builds can
-//! provide one of the explicit CI/release SHA variables. Dirty or unversioned
-//! source trees deliberately receive no inferred commit and remote conversion
-//! fails closed instead of claiming a provenance identity it cannot prove.
+//! The commit comes from an explicit CI/release variable, else from the
+//! `.cargo_vcs_info.json` of a registry package, else from the git checkout
+//! being built. Without any of them conversions that write a receipt refuse to
+//! start.
 
 #[path = "build_native_pin.rs"]
 mod native_pin;
@@ -11,6 +11,7 @@ mod native_pin;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use base64::Engine as _;
 
@@ -36,6 +37,28 @@ fn packaged_vcs_sha(path: &Path) -> Option<String> {
     let quoted = after_colon.split_once('"')?.1;
     let value = quoted.split_once('"')?.0;
     exact_git_sha(value)
+}
+
+/// The commit checked out in `manifest_dir`, if that is a checkout of its own
+/// and not a copy inside another repository.
+fn checkout_sha(manifest_dir: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git").arg("-C").arg(manifest_dir).args(args).output().ok()?;
+        let text = String::from_utf8(output.stdout).ok()?;
+        output.status.success().then(|| text.trim_end().to_owned())
+    };
+    let top = PathBuf::from(git(&["rev-parse", "--show-toplevel"])?);
+    if top.canonicalize().ok()? != manifest_dir.canonicalize().ok()? {
+        return None;
+    }
+    // This log grows with every commit, checkout and merge.
+    if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        let log = manifest_dir.join(log);
+        if log.is_file() {
+            println!("cargo:rerun-if-changed={}", log.display());
+        }
+    }
+    exact_git_sha(&git(&["rev-parse", "HEAD"])?)
 }
 
 fn render_svg(
@@ -163,7 +186,9 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    let commit = explicit.or_else(|| packaged_vcs_info.as_deref().and_then(packaged_vcs_sha));
+    let commit = explicit
+        .or_else(|| packaged_vcs_info.as_deref().and_then(packaged_vcs_sha))
+        .or_else(|| manifest_dir.as_deref().and_then(checkout_sha));
 
     if let Some(commit) = commit {
         println!("cargo:rustc-env=HF2Q_BUILD_GIT_SHA={commit}");
