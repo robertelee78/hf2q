@@ -8,14 +8,19 @@ pub(crate) fn validate(gguf: &mlx_native::gguf::GgufFile) -> anyhow::Result<Vec<
 
 fn validate_runtime(gguf: &mlx_native::gguf::GgufFile) -> Result<Vec<String>, String> {
     let key_prefix = gguf.metadata_string("general.architecture").unwrap_or("");
-    let draft = crate::inference::models::qwen35::first_draft_layer(gguf)
-        .map(|layer| format!("blk.{layer}."));
+    let (verifier, _) = crate::inference::models::qwen35::layer_counts(gguf, key_prefix);
+    let is_draft = |name: &str| {
+        let layer = name.strip_prefix("blk.").and_then(|rest| rest.split_once('.'));
+        layer.is_some_and(|(layer, tensor)| {
+            tensor.starts_with("nextn.") || layer.parse().is_ok_and(|layer: u32| layer >= verifier)
+        })
+    };
     let mut names = gguf.tensor_names();
     names.sort_unstable();
     let mut refused = std::collections::BTreeMap::new();
     for name in names {
         // Draft layers are an extra. They are judged on their own below.
-        if draft.as_deref().is_some_and(|prefix| name.starts_with(prefix)) {
+        if is_draft(name) {
             continue;
         }
         let ggml_type = gguf.tensor_info(name).expect("tensor directory entry").ggml_type;

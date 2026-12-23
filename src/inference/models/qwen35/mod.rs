@@ -474,34 +474,48 @@ pub fn default_layer_types(num_hidden_layers: u32, interval: u32) -> Vec<Qwen35L
         .collect()
 }
 
-/// The first block that carries MTP draft tensors.
-pub(crate) fn first_draft_layer(gguf: &GgufFile) -> Option<u32> {
+/// The blocks that carry MTP draft tensors, in order.
+fn nextn_layers(gguf: &GgufFile) -> std::collections::BTreeSet<u32> {
     gguf.tensor_names()
         .into_iter()
         .filter_map(|name| name.strip_prefix("blk.")?.split_once(".nextn.")?.0.parse().ok())
-        .min()
+        .collect()
 }
 
 /// The number of verifier and of draft layers. The tensors decide: some
 /// writers declare a drafter and leave it out, others keep one undeclared or
-/// do not count it as a block.
-fn layer_counts(gguf: &GgufFile, prefix: &str, total: u32, interval: u32) -> (u32, u32) {
-    if let Some(first) = first_draft_layer(gguf) {
-        let verifier = first.min(total);
-        return (verifier, (total - verifier).max(1));
+/// do not count it as a block. In doubt a block belongs to the verifier: a
+/// model that is short of a layer would answer wrongly without a word.
+pub(crate) fn layer_counts(gguf: &GgufFile, prefix: &str) -> (u32, u32) {
+    let number = |key: &str| gguf.metadata_u32(&format!("{prefix}.{key}")).unwrap_or(0);
+    let total = number("block_count");
+    let interval = number("full_attention_interval");
+    let declared = number("nextn_predict_layers").max(number("mtp.num_hidden_layers")).min(total);
+    let has = |layer: u32, tensor: &str| gguf.tensor_info(&format!("blk.{layer}.{tensor}")).is_some();
+    let starts_draft = |first: u32| {
+        // The verifier's layers come in groups of `interval`, linear attention
+        // except for the last of each. A draft layer has no linear attention,
+        // so it can only stand behind a finished group.
+        let behind = interval > 1
+            && first % interval == 0
+            && !(first..total).any(|layer| has(layer, "attn_qkv.weight"));
+        // Anywhere else it must be declared and complete.
+        let complete = declared == total - first
+            && ["enorm", "hnorm", "eh_proj", "shared_head_norm"]
+                .iter()
+                .all(|part| has(first, &format!("nextn.{part}.weight")));
+        behind || complete
+    };
+    let found = nextn_layers(gguf);
+    if let Some(first) = found
+        .iter()
+        .copied()
+        .chain([total - declared])
+        .find(|&first| first < total && starts_draft(first))
+    {
+        return (first, total - first);
     }
-    let declared = gguf
-        .metadata_u32(&format!("{prefix}.nextn_predict_layers"))
-        .or_else(|| gguf.metadata_u32(&format!("{prefix}.mtp.num_hidden_layers")))
-        .unwrap_or(0);
-    let last = total.saturating_sub(1);
-    let has = |suffix: &str| gguf.tensor_info(&format!("blk.{last}.{suffix}")).is_some();
-    // A block of the verifier's own kind is a verifier layer, whatever the
-    // metadata says.
-    let full = interval != 0 && total % interval == 0;
-    let verifier = if full { has("attn_q.weight") } else { has("attn_qkv.weight") };
-    let draft = if verifier { 0 } else { declared.min(total) };
-    (total - draft, draft)
+    (total, u32::from(found.last().is_some_and(|&last| last >= total)))
 }
 
 impl Qwen35Config {
@@ -573,10 +587,9 @@ impl Qwen35Config {
 
         let p = variant.key_prefix();
 
-        let total_block_count = required_u32(gguf, &format!("{p}.block_count"))?;
+        required_u32(gguf, &format!("{p}.block_count"))?;
         let full_attention_interval = required_u32(gguf, &format!("{p}.full_attention_interval"))?;
-        let (num_hidden_layers, mtp_num_hidden_layers) =
-            layer_counts(gguf, p, total_block_count, full_attention_interval);
+        let (num_hidden_layers, mtp_num_hidden_layers) = layer_counts(gguf, p);
         // A draft layer uses its own embedding when the file holds one, and the
         // verifier's otherwise. The value means nothing without draft layers.
         let mtp_use_dedicated_embeddings = mtp_num_hidden_layers == 0
@@ -713,7 +726,11 @@ impl Qwen35Config {
         };
         let problem = mtp_weights_load::validate_mtp_tensor_topology(gguf, &config)
             .err()
-            .map(|error| format!("{error:#}"));
+            .map(|error| format!("{error:#}"))
+            .or_else(|| {
+                let stray = nextn_layers(gguf).pop_first().filter(|_| mtp_num_hidden_layers == 0)?;
+                Some(format!("blk.{stray} is one of the model's own layers"))
+            });
         if problem.is_some() {
             config.mtp_num_hidden_layers = 0;
         }
