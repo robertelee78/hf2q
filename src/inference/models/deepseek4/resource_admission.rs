@@ -137,7 +137,7 @@ impl fmt::Display for ScratchBasis {
                 let rows = if *wide { "8192 rows for one prompt, 2048 joint" } else { "one joint row budget" };
                 write!(f, "Flash-1214 served graph: layer and index buffers, slot arenas, recovery cuts and enabled extras; {rows}")
             }
-            Self::V41Plain => f.write_str("DeepSeek V4.1 plain graph: layer buffers, index score tile and one cache copy per slot"),
+            Self::V41Plain => f.write_str("DeepSeek V4.1 plain graph: one layer's buffers, index score tiles, logits and slot arenas"),
         }
     }
 }

@@ -226,9 +226,9 @@ impl V41Geometry {
         })
     }
 
-    /// What the plain graph allocates while it runs. F32 planes deliberately
-    /// dominate BF16 activations. Includes the index score tile, a cache-sized
-    /// concatenation and all named attention/MoE/HC intermediates.
+    /// What the plain graph allocates while it runs. Each layer hands its
+    /// buffers to the next through one pool, which rounds every buffer up to a
+    /// power of two. All prompts of one step together hold at most `rows`.
     pub fn plain_scratch(
         &self,
         context: u64,
@@ -237,75 +237,56 @@ impl V41Geometry {
         cache: SharedKvPlan,
     ) -> Result<u64> {
         let rows = rows.min(product(&[context, slots], "V4.1 active rows")?);
-        let mut total = cache
-            .resident_bytes_per_slot
-            .checked_mul(slots)
-            .context("V4.1 cache concatenation scratch overflow")?;
-        let row_planes = [
-            product(
-                &[self.hidden, self.hyper_connections, 2],
-                "V4.1 HC input/output",
-            )?,
-            product(&[self.hidden, 3], "V4.1 residual/norm/output")?,
-            self.vocab, // per-position output logits
-            product(&[self.q_rank, 2], "V4.1 query low-rank planes")?,
-            product(
-                &[self.heads, self.head_dim, 2],
-                "V4.1 attention query/output",
-            )?,
-            product(&[self.head_dim, 4], "V4.1 window/compressor planes")?,
-            product(&[self.index_heads, self.index_dim], "V4.1 index queries")?,
-            product(
-                &[self.output_groups, self.output_rank],
-                "V4.1 grouped output",
-            )?,
-            product(&[self.experts, 3], "V4.1 gate score planes")?,
-            product(
-                &[self.active_experts, self.expert_hidden, 3],
-                "V4.1 routed gate/up/activation",
-            )?,
-            product(
-                &[self.active_experts, self.hidden],
-                "V4.1 routed down outputs",
-            )?,
-            product(
-                &[self.expert_hidden, self.shared_experts, 3],
-                "V4.1 shared gate/up/activation",
-            )?,
-            product(
-                &[self.hyper_connections, self.hyper_connections, 2],
-                "V4.1 HC mixing planes",
-            )?,
-            product(
-                &[
-                    add(self.index_top_k, self.window, "V4.1 attention index width")?,
-                    2,
-                ],
-                "V4.1 attention indices",
-            )?,
+        let stream = product(&[self.hidden, self.hyper_connections], "V4.1 HC stream")?;
+        let query = product(&[self.heads, self.head_dim], "V4.1 queries")?;
+        let expert_out = product(&[self.active_experts, self.hidden], "V4.1 expert outputs")?;
+        let expert_in = product(&[self.active_experts, self.expert_hidden], "V4.1 expert planes")?;
+        // Width, then how many F32 and BF16 buffers of it the layer holds.
+        let layer = [
+            (query, 5, 5),               // Q-B, rotation, attention output, its casts
+            (expert_out, 2, 1),          // down projections
+            (expert_in, 6, 3),           // gate, up, SwiGLU and their casts
+            (stream, 3, 2),              // HC expansions, Engram stream
+            (stream + self.hidden, 1, 1), // Engram projection
+            (self.output_groups * self.output_rank, 6, 3), // output A, Engram rows
+            (self.hidden, 13, 9),        // norms, collapse, shared and routed sums
+            (self.expert_hidden * self.shared_experts, 4, 3),
+            (self.index_heads * self.index_dim, 1, 2),
+            (self.q_rank, 4, 4),
+            (self.head_dim, 6, 6), // KV, compressor, router, HC mixes, route IDs
         ];
-        for plane in row_planes {
-            total = add(
-                total,
-                product(&[rows, plane, 4], "V4.1 scratch plane")?,
-                "V4.1 scratch total",
-            )?;
+        let mut total = 0;
+        for (width, floats, halves) in layer {
+            for (count, bytes) in [(floats, 4), (halves, 2)] {
+                let buffer = product(&[rows, width, bytes], "V4.1 layer buffer")?;
+                total = add(
+                    total,
+                    product(&[buffer.next_power_of_two(), count], "V4.1 layer buffers")?,
+                    "V4.1 scratch total",
+                )?;
+            }
         }
         let max_positions = self
-            .kv_sources
+            .index_sources
             .iter()
             .map(|&source| context / u64::from(self.ratios[source as usize]))
             .max()
             .unwrap_or(0);
         for dimensions in [
-            // Rows are scored 256 at a time, heads already summed, in one tile:
-            // F32 scores plus two I32 merge banks, in power-of-two buckets.
-            [rows.min(256), 3, max_positions.next_power_of_two(), 4],
-            [rows, 1, 2048, 4], // retained candidate blocks
+            // Rows are scored 256 at a time: F32 scores and as many I32 merge
+            // words. Shorter histories leave smaller tiles in the pool, which
+            // add up to less than the largest.
+            [rows.min(256), max_positions.next_power_of_two(), 8, 2],
+            // Outside the layers: embeddings, and logits for every row.
+            [rows, stream + self.hidden + self.vocab, 4, 1],
+            // Each slot's shared mixes, compressed rows, keys, picks and blocks.
+            [rows, 32 + 2 * (self.head_dim + self.index_dim) + 4 * (self.index_top_k + 2048), slots, 1],
+            // Each slot's recovery copies. Compressed rows are never copied.
+            [cache.window_bytes + cache.compressor_state_bytes, 2, slots, 1],
         ] {
             total = add(
                 total,
-                product(&dimensions, "V4.1 index scratch")?,
+                product(&dimensions, "V4.1 scratch")?,
                 "V4.1 scratch total",
             )?;
         }
