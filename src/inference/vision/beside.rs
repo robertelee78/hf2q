@@ -2,7 +2,7 @@
 //! one projector in several precisions, and people keep several models in one
 //! directory. Files are judged by their tensors, never by name or publisher.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use mlx_native::gguf::GgufFile;
 use mlx_native::gguf::GgufShardError::NonFirstEntry;
 use mlx_native::GgmlType::{BF16, F16, F32, Q8_0};
@@ -33,13 +33,16 @@ pub(crate) fn directories(model: &Path) -> Vec<PathBuf> {
 fn may_be_projector(path: &Path) -> bool {
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head));
+    read.is_ok() && head_of_projector(&head)
+}
+
+pub(crate) fn head_of_projector(head: &[u8]) -> bool {
     let key = b"general.architecture\x08\0\0\0";
     let value = head
         .windows(key.len())
         .position(|bytes| bytes == key)
         .and_then(|at| head.get(at + key.len()..));
-    read.is_ok()
-        && head.starts_with(b"GGUF")
+    head.starts_with(b"GGUF")
         && value.is_none_or(|value| value.starts_with(b"\x04\0\0\0\0\0\0\0clip"))
 }
 
@@ -61,6 +64,8 @@ struct Candidate {
     path: PathBuf,
     gguf: GgufFile,
     bytes: usize,
+    /// Mostly F32.
+    full: bool,
 }
 
 /// The GGUF files in `dir`, other than the model, that can be projectors.
@@ -107,22 +112,66 @@ pub(crate) fn open(path: &Path) -> Option<GgufFile> {
     Some(gguf)
 }
 
-fn candidates(dir: &Path, model: &Path, text_width: Option<usize>) -> Vec<Candidate> {
-    files(dir, model)
+/// The projectors that fit the text, the one to prefer first. Published
+/// weights have 16 bits, so F32 only doubles the size. Otherwise the larger
+/// one is more precise.
+fn candidates(paths: Vec<PathBuf>, text: &GgufFile) -> Vec<Candidate> {
+    let text_width = width(text, "token_embd.weight");
+    let mut found: Vec<_> = paths
         .into_iter()
         .filter_map(|path| {
             let gguf = open(&path)?;
             let fits = output_width(&gguf)
                 .zip(text_width)
                 .is_none_or(|(output, text)| output == text);
-            let bytes = gguf
-                .tensor_names()
-                .iter()
-                .filter_map(|name| Some(gguf.tensor_info(name)?.byte_len))
-                .sum();
-            fits.then_some(Candidate { path, gguf, bytes })
+            let names = gguf.tensor_names();
+            let tensors = || names.iter().filter_map(|name| gguf.tensor_info(name));
+            let bytes = tensors().map(|tensor| tensor.byte_len).sum();
+            let f32s = tensors().filter(|tensor| tensor.ggml_type == F32);
+            let full = f32s.map(|tensor| tensor.byte_len).sum::<usize>() * 2 > bytes;
+            fits.then_some(Candidate {
+                path,
+                gguf,
+                bytes,
+                full,
+            })
         })
-        .collect()
+        .collect();
+    found.sort_by(|a, b| {
+        (a.full.cmp(&b.full))
+            .then(b.bytes.cmp(&a.bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found
+}
+
+fn different(found: &[Candidate], place: &str) -> anyhow::Error {
+    let names: Vec<_> = found
+        .iter()
+        .filter_map(|c| c.path.file_name()?.to_str())
+        .collect();
+    anyhow::anyhow!(
+        "different projectors are {place} ({}); choose one with --mmproj",
+        names.join(", ")
+    )
+}
+
+fn shapes(file: &GgufFile) -> BTreeMap<String, Vec<usize>> {
+    let shape = |name: &str| Some((name.to_owned(), file.tensor_info(name)?.shape.clone()));
+    file.tensor_names().into_iter().filter_map(shape).collect()
+}
+
+/// Which projector of a repository to download. Only the headers are here, so
+/// equal tensor names and shapes count as one projector.
+pub(crate) fn choose_header(headers: Vec<PathBuf>, text: &GgufFile) -> Result<Option<PathBuf>> {
+    let found = candidates(headers, text);
+    let Some(best) = found.first() else {
+        return Ok(None);
+    };
+    if (found.iter()).any(|other| shapes(&other.gguf) != shapes(&best.gguf)) {
+        return Err(different(&found, "in the repository"));
+    }
+    Ok(Some(best.path.clone()))
 }
 
 /// The most that storing 32 values can have changed one of them: half a step
@@ -141,10 +190,6 @@ fn rounding(kind: GgmlType, value: f32, largest: f32) -> Option<f32> {
 /// tensors, whose values are equal where the types are, and otherwise differ
 /// by no more than the rounding of the two types.
 fn same(a: &GgufFile, b: &GgufFile) -> Result<bool> {
-    let shapes = |file: &GgufFile| -> BTreeMap<String, Vec<usize>> {
-        let shape = |name: &str| Some((name.to_owned(), file.tensor_info(name)?.shape.clone()));
-        file.tensor_names().into_iter().filter_map(shape).collect()
-    };
     let tensors = shapes(a);
     if tensors != shapes(b) {
         return Ok(false);
@@ -196,10 +241,18 @@ pub(crate) fn paired(text: &Path) -> Option<PathBuf> {
 /// `<model>-mmproj.gguf` settles that, otherwise the user chooses.
 pub(crate) fn choose(model: &Path, text: &GgufFile) -> Result<Option<PathBuf>> {
     let model = std::path::absolute(model)?;
-    let paired = paired(&model);
-    for dir in directories(&model) {
-        let mut found = candidates(&dir, &model, width(text, "token_embd.weight"));
-        found.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    choose_in(directories(&model), &model, text)
+}
+
+/// The same choice from other directories than the model's.
+pub(crate) fn choose_in(
+    dirs: Vec<PathBuf>,
+    model: &Path,
+    text: &GgufFile,
+) -> Result<Option<PathBuf>> {
+    let paired = paired(model);
+    for dir in dirs {
+        let found = candidates(files(&dir, model), text);
         let own = found.iter().position(|c| Some(&c.path) == paired.as_ref());
         let Some(reference) = found.get(own.unwrap_or(0)) else {
             continue;
@@ -209,14 +262,7 @@ pub(crate) fn choose(model: &Path, text: &GgufFile) -> Result<Option<PathBuf>> {
             if candidate.path == reference.path || same(&reference.gguf, &candidate.gguf)? {
                 best = best.or(Some(&candidate.path));
             } else if own.is_none() {
-                let names: Vec<_> = found
-                    .iter()
-                    .filter_map(|c| c.path.file_name()?.to_str())
-                    .collect();
-                bail!(
-                    "different projectors are next to the model ({}); choose one with --mmproj",
-                    names.join(", ")
-                );
+                return Err(different(&found, "next to the model"));
             }
         }
         return Ok(best.cloned());

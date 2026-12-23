@@ -13,7 +13,7 @@ mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Block, Decode, solo_dice, JointSpec, RequestActivity};
 pub(in crate::serve) use artifact::Request;
-pub(in crate::serve) use vision_admission::check_projector;
+pub(in crate::serve) use vision_admission::{check_projector, offers_images};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

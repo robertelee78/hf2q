@@ -531,13 +531,15 @@ path. It does not make a second model-sized copy or move the cache blob. Legacy
 new write.
 
 For supported multimodal text GGUFs, serve automatically uses an exact bound
-local projector or downloads the one unambiguous matching hosted `mmproj`.
-If no valid companion exists it warns and serves text-only; an explicit
-`--mmproj` remains fail-closed.
+local projector or downloads one from the same repository revision, for single
+files and split sets. Of several precisions it takes the most precise 16-bit
+file. If no projector fits, or the Hub cannot be reached, it says so in one line
+and serves text-only; an explicit `--mmproj` remains fail-closed. DeepSeek V4.1
+needs `--mmproj` for images; serve names the file it found.
 An explicit local text-GGUF path likewise reuses a valid managed/receipt-bound
 or digest-bound projector without Hub access, and otherwise the projector next
 to the model. When a publisher ships one projector in several precisions, hf2q
-uses the most precise one. It compares tensors, not names. When the files hold
+uses the most precise one, or the 16-bit file beside an F32 one. It compares tensors, not names. When the files hold
 different projectors, it names them, serves text-only and waits for `--mmproj`.
 
 When you specifically need an hf2q-produced conversion, the remote form can

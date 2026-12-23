@@ -4,6 +4,7 @@ mod inventory;
 mod local;
 mod materialize;
 mod projector;
+pub(crate) mod repository_projector;
 mod resolution;
 mod storage;
 pub(crate) mod sets;
@@ -771,7 +772,10 @@ fn resolve_local_path_projector_required_with_expected(
         }
     }
     if let Some(expected) = expected_projector_sha256 {
-        return bound_projector(path, expected).map(Some);
+        let parent = path.parent().context("local text GGUF has no parent")?;
+        return bound_projector(&[parent.to_owned()], path, expected)?
+            .context("multimodal local GGUF has no sibling matching its bound projector digest")
+            .map(Some);
     }
     let text = crate::inference::gguf_storage::open(path)?;
     match crate::inference::vision::beside::choose(path, &text) {
@@ -781,12 +785,12 @@ fn resolve_local_path_projector_required_with_expected(
     }
 }
 
-/// The sibling whose exact bytes the text GGUF names.
-fn bound_projector(path: &Path, expected: &str) -> Result<PathBuf> {
-    let parent = path.parent().context("local text GGUF has no parent")?;
-    for candidate in crate::inference::vision::beside::files(parent, path) {
+/// The file whose exact bytes the text GGUF names.
+fn bound_projector(dirs: &[PathBuf], model: &Path, expected: &str) -> Result<Option<PathBuf>> {
+    use crate::inference::vision::beside;
+    for candidate in dirs.iter().flat_map(|dir| beside::files(dir, model)) {
         // Only projectors are hashed: other files can hold many gigabytes.
-        let Some(header) = crate::inference::vision::beside::open(&candidate) else {
+        let Some(header) = beside::open(&candidate) else {
             continue;
         };
         let bytes = fs::metadata(&candidate)?.len();
@@ -794,10 +798,10 @@ fn bound_projector(path: &Path, expected: &str) -> Result<PathBuf> {
             .is_some_and(|digest| digest.eq_ignore_ascii_case(expected))
         {
             crate::core::provenance::artifact_identity::require_file_authority(&header)?;
-            return Ok(candidate);
+            return Ok(Some(candidate));
         }
     }
-    bail!("multimodal local GGUF has no sibling matching its bound projector digest");
+    Ok(None)
 }
 
 fn expected_projector_sha256(path: &Path) -> Result<Option<String>> {

@@ -49,6 +49,13 @@ pub(in crate::serve) fn check_projector(explicit: Option<PathBuf>) -> Result<Opt
     Ok(explicit)
 }
 
+/// Whether images only wait for `--mmproj`, so that a projector is worth
+/// mentioning: the model has its image routing and the user chose nothing.
+pub(in crate::serve) fn offers_images(text: &GgufFile) -> bool {
+    text.tensor_info("blk.0.exp_probs_b_vl.bias").is_some()
+        && std::env::var_os("HF2Q_DEEPSEEK41_VISION").is_none()
+}
+
 /// The file `--mmproj` names. The image router biases live in the text model,
 /// so a text-only build cannot use any projector.
 pub(super) fn open_file(text: &GgufFile, path: &Path) -> Result<Projector> {
