@@ -906,6 +906,7 @@ impl ModelLoader<Engine> for DefaultModelLoader {
         path: &Path,
         config: Option<&mut EngineConfig>,
     ) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::require_model(header)?;
         crate::inference::gguf_contract::check(header)?;
         if let Some(reference) = config.and_then(|config| config.glp_reference.as_mut()) {
             use crate::inference::glp;

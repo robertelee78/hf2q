@@ -48,6 +48,11 @@ const CONTRACTS: &[RuntimeContract] = &[
         admission: |gguf| super::models::deepseek4::admission::validate(gguf).map(|()| Vec::new()),
         engine_checks: true,
     },
+    RuntimeContract {
+        architecture: crate::arch::entries::qwen4exp::ENTRY.arch,
+        admission: super::models::qwen4exp::files::validate,
+        engine_checks: false,
+    },
 ];
 
 pub(crate) fn runtime_contract(architecture: &str) -> Option<&'static RuntimeContract> {
@@ -66,19 +71,22 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
+    if let Some(contract) = runtime_contract(architecture) {
+        return Ok(contract);
+    }
     crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
-    runtime_contract(architecture).ok_or_else(|| {
-        let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
-        anyhow!(
-            "hf2q does not implement {architecture:?} models; it runs {}",
-            known.join(", ")
-        )
-    })
+    let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
+    bail!(
+        "hf2q does not implement {architecture:?} models; it runs {}",
+        known.join(", ")
+    )
 }
 
-/// Refuse a file that no engine here can load, before its settings are read.
+/// Refuse a file that the shared engine cannot load, before its settings are
+/// read. Qwen4 has a server of its own.
 pub(crate) fn require_model(gguf: &GgufFile) -> Result<()> {
-    contract(gguf).map(drop)
+    let contract = contract(gguf)?;
+    crate::serve::qwen4_admission::require_ordinary_arch(Some(contract.architecture))
 }
 
 /// The check before any weight is read. The result lists the extras that will
