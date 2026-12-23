@@ -515,14 +515,12 @@ are retained without an implicit offset. Qwen's greedy path now applies the
 intervention, and its persistent prefix-cache identity includes steering
 configuration. DeepSeek dispatches the declared operation at the FFN writer.
 These are explicit model-family contracts, not interchangeable graph sites.
-Explicit local files and Hub references share validation; automatic discovery
-rejects ambiguous candidates, including different-site variants for one
-checkpoint. Malformed capture-site metadata is rejected, and declared site
-transfers produce a warning. Declared direction hashes are checked before
-normalization. Checkpoint declarations use available source provenance, with unverifiable
-declared revisions rejected. For converted models, the source receipt is
-checked against the selected output's size and hash; model-card ancestry
-cannot supply the served checkpoint identity. These checks do
+Explicit local files and Hub references share validation. Bare `--glp` uses the
+one file hf2q tested for the checkpoint, which it recognises by comparing a
+sample of the weights with the original release; names, publishers and receipts
+play no part. Malformed capture-site metadata is rejected, and declared site
+transfers produce a warning. Declared direction and probe hashes are checked
+before use. These checks do
 not establish behavioral transfer or the quality of a supplied direction.[^12]
 
 The current calibration implementation uses the DeepSeek-V4 model path. It

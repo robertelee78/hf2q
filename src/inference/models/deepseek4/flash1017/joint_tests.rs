@@ -256,6 +256,7 @@ fn joint_proof(root: &Path, images: &[ImageSpan]) -> Result<()> {
             replay: ReplayPolicy::Exact,
             attention: AttentionPrecision::Bf16,
             flash_attention,
+            stored_dense: false,
             output_head: OutputHead::AsLoaded,
             draft: DraftPolicy::Disabled,
         };

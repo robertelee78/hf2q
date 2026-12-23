@@ -105,6 +105,16 @@ pub(crate) struct ResolvedSchedulerOrigins {
     pub(crate) max_slots: SettingOrigin,
 }
 
+/// Whether nobody chose the slot count. `config.toml` always holds a value, so
+/// one equal to the built-in default is not a choice.
+pub(crate) fn slots_by_default(
+    planning: &cli::ServePlanningArgs,
+    defaults: Option<&ServeDefaultsV2>,
+) -> bool {
+    planning.max_slots.is_none()
+        && defaults.is_none_or(|saved| saved.max_slots == DEFAULT_MAX_SLOTS_UNDER_INFLIGHT)
+}
+
 pub(crate) fn resolve_scheduler_origins(
     planning: &cli::ServePlanningArgs,
     defaults: Option<&ServeDefaultsV2>,

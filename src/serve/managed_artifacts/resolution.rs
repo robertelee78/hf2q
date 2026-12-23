@@ -223,29 +223,6 @@ pub(super) fn best_effort_manual_projector_with_catalog(
     hosted
 }
 
-#[cfg(test)]
-pub(crate) fn resolve_repository(
-    spec: &RepositoryModelSpec,
-    explicit_output: Option<&Path>,
-    model_dirs: &[PathBuf],
-    cache: &mut ModelCache,
-    hardware: &HardwareProfile,
-    prepare_projector: bool,
-    configured_quant: Option<&str>,
-) -> Result<ResolvedManagedModel> {
-    let mut silent = |_| {};
-    resolve_repository_with_progress(
-        spec,
-        explicit_output,
-        model_dirs,
-        cache,
-        hardware,
-        prepare_projector,
-        configured_quant,
-        &mut silent,
-    )?.into_runtime()
-}
-
 pub(crate) fn resolve_repository_with_progress(
     spec: &RepositoryModelSpec,
     explicit_output: Option<&Path>,
@@ -1192,6 +1169,7 @@ fn plan_native_quant_products(
     let projector = if source_plan.requires_projector {
         match crate::convert::cli_driver::plan_projector_output_bytes(
             prepared.path(),
+            &crate::convert::QuantSelector::Standard(ftype),
             reference.clone(),
             prepared.source_bundle_sha256().to_owned(),
             Some("00000000-0000-0000-0000-000000000000"),
@@ -2274,27 +2252,6 @@ pub(super) fn binding_from_candidate(candidate: &Candidate) -> Result<ManagedBin
         },
         projector,
     })
-}
-
-#[cfg(test)]
-pub(super) fn native_convert(
-    catalog: &HubGgufCatalog,
-    quant: QuantType,
-    explicit_output: Option<&Path>,
-    exact_product_bytes: Option<u64>,
-) -> Result<Candidate> {
-    let mut silent = |_| {};
-    let mut warnings = Vec::new();
-    native_convert_with_progress(
-        catalog,
-        quant,
-        explicit_output,
-        exact_product_bytes,
-        false,
-        &mut warnings,
-        &mut silent,
-    )
-    .map(|(candidate, _, _)| candidate)
 }
 
 /// Returns `(candidate, prepared_here, text_only)`. `text_only` is true when the

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Qualified DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
 # (local GGUF, first shard or split document). Native info owns profile admission.
-# CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
-# Default: SCHEDULER=inflight-batched MAX_SLOTS=4 (1–4 independent slots).
+# CHECK_ONLY=1 runs the same host/header checks without loading the model.
+# Default: SCHEDULER=inflight-batched with four independent slots at the model's
+# full context, or less when memory is short. MAX_SLOTS and --ctx fix them.
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
 # Native info and serve select served execution and DSpark on qualified
 # Flash-1214 profiles. HF2Q_DEEPSEEK41_SPECULATION=off keeps target acceleration;
@@ -10,8 +11,8 @@
 # HF2Q_DEEPSEEK41_EXECUTION=diagnostic keeps full forward. Joint DSpark needs served.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
-# GLP=auto or bare --glp selects the pinned checkpoint-bound standard vector;
-# GLP=PATH or --glp PATH overrides it. GLP_ALPHA or --glp-alpha
+# GLP=auto or bare --glp uses the GLP file hf2q tested for Flash-1214; a path,
+# OWNER/REPO or Hugging Face file URL overrides it. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
 # KV_GRAFT or --kv-graft PATH requires served execution and matching --ctx.
 # KV_PERSIST or --kv-persist DIR enables private text prompt checkpoints.
@@ -30,7 +31,6 @@ HF2Q_BIN=${HF2Q_BIN:-/opt/hf2q/target/release/hf2q}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT-8081}
 CHECK_ONLY=${CHECK_ONLY-0}
-CONTEXT_TOKENS=8192
 SCHEDULER=${SCHEDULER-inflight-batched}
 while (( $# )); do
     case "$1" in
@@ -96,16 +96,14 @@ esac
 [[ $CHECK_ONLY == 0 || $CHECK_ONLY == 1 ]] || fail 3 'CHECK_ONLY must be 0 or 1'
 [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) ||
     fail 3 'PORT must be an integer from 1 through 65535'
-[[ $CONTEXT_TOKENS =~ ^[1-9][0-9]{0,6}$ ]] && (( CONTEXT_TOKENS >= 128 && CONTEXT_TOKENS <= 1048576 )) ||
+[[ -z ${CONTEXT_TOKENS+x} ]] || { [[ $CONTEXT_TOKENS =~ ^[1-9][0-9]{0,6}$ ]] && (( CONTEXT_TOKENS >= 128 && CONTEXT_TOKENS <= 1048576 )); } ||
     fail 3 '--ctx must be 128 through 1048576 and within the declared GGUF context'
 case "$SCHEDULER" in
     inflight-batched)
-        MAX_SLOTS=${MAX_SLOTS-4}
-        [[ $MAX_SLOTS =~ ^[1-4]$ ]] ||
+        [[ ${MAX_SLOTS-4} =~ ^[1-4]$ ]] ||
             fail 3 'capability_unsupported: deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4' ;;
     fifo-serial)
-        MAX_SLOTS=${MAX_SLOTS-1}
-        [[ $MAX_SLOTS == 1 ]] ||
+        [[ ${MAX_SLOTS-1} == 1 ]] ||
             fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
     *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
 esac
@@ -124,7 +122,10 @@ export HF2Q_DEEPSEEK41_VISION=$VISION_MODE
 [[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 3 'MODEL must name a readable local GGUF or split document'
 [[ -f $HF2Q_BIN && -x $HF2Q_BIN ]] || fail 3 "hf2q binary not executable: $HF2Q_BIN"
 
-PLAN=(--model "$MODEL" --ctx "$CONTEXT_TOKENS" --scheduler "$SCHEDULER" --max-slots "$MAX_SLOTS")
+# Pass only what the user chose: hf2q may lower its own defaults to fit memory.
+PLAN=(--model "$MODEL" --scheduler "$SCHEDULER")
+[[ -z ${CONTEXT_TOKENS+x} ]] || PLAN+=(--ctx "$CONTEXT_TOKENS")
+[[ -z ${MAX_SLOTS+x} ]] || PLAN+=(--max-slots "$MAX_SLOTS")
 if [[ -n ${KV_CACHE_BUDGET_BYTES:-} ]]; then
     [[ $KV_CACHE_BUDGET_BYTES =~ ^[0-9]+$ ]] || fail 3 'KV_CACHE_BUDGET_BYTES must be a non-negative integer'
     PLAN+=(--kv-cache-budget "$KV_CACHE_BUDGET_BYTES")
@@ -135,10 +136,7 @@ if [[ -n ${MMPROJ:-} ]]; then
     PLAN+=(--mmproj "$MMPROJ")
 fi
 if [[ ${GLP+x} ]]; then
-    [[ -n $GLP ]] || fail 3 'GLP requires auto or a local path'
-    if [[ $GLP != auto ]]; then
-        [[ -f $GLP && -r $GLP ]] || fail 3 "GLP GGUF not readable: $GLP"
-    fi
+    [[ -n $GLP ]] || fail 3 'GLP requires auto, a path, OWNER/REPO or a Hugging Face file URL'
     PLAN+=("--glp=$GLP")
 fi
 if [[ ${GLP_ALPHA+x} ]]; then
@@ -191,33 +189,12 @@ elif [[ $? != 1 ]]; then
     fail 1 'could not check competing inference runtimes'
 fi
 
-# Native info resolves every shard and the excluded Engram table, validates
-# optional companions and compares the exact cache plan with host capacity.
-# Its last line is authoritative: a generic "ready" from another family (or
-# a name embedded in untrusted metadata) must never launch a different graph.
-if ! report=$("$HF2Q_BIN" "${INSPECT[@]}"); then
-    printf '%s\n' "$report"
-    exit 3
-fi
+# info makes the checks that serve makes before it loads, prints the reason
+# for a refusal, and fails when serve would refuse.
+report=$("$HF2Q_BIN" "${INSPECT[@]}") || { printf '%s\n' "$report"; exit 3; }
 printf '%s\n' "$report"
-support=text-only
-if [[ $VISION_MODE == on ]]; then
-    support='text + vision'
-fi
-[[ ${report##*$'\n'} == "Serve support: ready ($support; Metal admission pending)" ]] ||
-    fail 3 "expected $support support from hf2q info"
-if ! awk '
-    /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
-    /^Resident body bytes: [1-9][0-9]*$/ { body++ }
-    /^Engram storage bytes: [1-9][0-9]* \(excluded from Metal residency\)$/ { engram++ }
-    /^Planned KV for configured context and slots bytes: [1-9][0-9]*$/ { kv++ }
-    /^Total required load bytes: [1-9][0-9]*$/ { total++ }
-    /^Physical hw.memsize=[1-9][0-9]* / { host++ }
-    /^Refusal:/ { refused++ }
-    END { exit !(storage == 1 && body == 1 && engram == 1 && kv == 1 && total == 1 && host == 1 && !refused) }
-' <<<"$report"; then
-    fail 4 'missing, ambiguous or refused native storage/Engram/resource plan'
-fi
+grep -q '^Architecture: deepseek41 ' <<<"$report" ||
+    fail 3 "$MODEL is not DeepSeek-V4.1-Flash-1214, the only model of this launcher; use: hf2q serve --model"
 if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi
