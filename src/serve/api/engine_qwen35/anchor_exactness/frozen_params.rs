@@ -38,7 +38,7 @@ pub(crate) struct FrozenParams {
 }
 impl FrozenParams {
     pub(crate) fn actual(p: &SamplingParams, table: Option<&TokenTable>, tools: &[Tool]) -> Result<Self> {
-        ensure!(p.gemma_full_input_checkpoint.is_none() && p.vision_fingerprint.is_none(),
+        ensure!(p.gemma_full_input_checkpoint.is_none() && p.pictures.is_empty(),
             "original C2 W is Qwen text-only; non-text admission cannot be silently narrowed");
         let token_table_sha256 = match &p.token_bytes {
             Some(values) => { let table = table.context("actual grammar table missing")?;
@@ -91,7 +91,7 @@ impl FrozenParams {
             v41_options:None,
             v41_images:None,
             omp_trace:None,
-            stable_prompt_prefix_tokens:self.stable_prompt_prefix_tokens,gemma_full_input_checkpoint:None,vision_fingerprint:None,
+            stable_prompt_prefix_tokens:self.stable_prompt_prefix_tokens,gemma_full_input_checkpoint:None,pictures:Default::default(),
             #[cfg(test)]
             c2_ticket:None,
         })

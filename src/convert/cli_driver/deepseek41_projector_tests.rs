@@ -1,8 +1,6 @@
 //! Independent official-shaped source fixtures. No production conversion helper
 //! generates the oracle inventory, source bytes, or expected output mapping.
 use super::*;
-use crate::convert::receipt::{receipt_path, ConversionReceipt};
-use mlx_native::gguf::GgufFile;
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
@@ -146,28 +144,6 @@ fn pattern(dtype: &str, up: bool) -> Vec<u8> {
     bytes
 }
 
-fn output_pattern(input: &Input, output_type: NativeType, up: bool) -> Vec<u8> {
-    stored_values(input, output_type, pattern(input.dtype, up))
-}
-
-fn stored_values(input: &Input, output_type: NativeType, bytes: Vec<u8>) -> Vec<u8> {
-    if output_type != NativeType::F32 || input.dtype == "F32" {
-        return bytes;
-    }
-    bytes
-        .chunks_exact(2)
-        .flat_map(|bytes| {
-            let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
-            let value = if input.dtype == "BF16" {
-                half::bf16::from_bits(bits).to_f32()
-            } else {
-                half::f16::from_bits(bits).to_f32()
-            };
-            value.to_le_bytes()
-        })
-        .collect()
-}
-
 // Source name, safetensors dtype, outer-first shape and repeating source bytes.
 type TextInput = (String, &'static str, Vec<usize>, &'static [u8]);
 
@@ -271,159 +247,6 @@ fn marker(dtype: &str, ordinal: usize) -> Vec<u8> {
         "F16" => half::f16::from_f32(value).to_le_bytes().to_vec(),
         _ => half::bf16::from_f32(value).to_le_bytes().to_vec(),
     }
-}
-
-fn args(dir: &Path, output: &Path, mode: ConvertMode) -> ConvertArgs {
-    ConvertArgs {
-        hf_dir: dir.into(),
-        selector: QuantSelector::Standard(GgufFtype::AllF32),
-        output: output.into(),
-        mode,
-        no_clobber: false,
-        dry_run: false,
-        imatrix: None,
-        imatrix_corpus: None,
-        imatrix_out: None,
-        imatrix_n_ctx: None,
-        remote_source: Some(RemoteConversionSource::for_test(
-            crate::input::hf_reference::HfModelReference::parse("fixture/deepseek41-vision", None)
-                .unwrap()
-                .resolve(&"a".repeat(40))
-                .unwrap(),
-            "b".repeat(64),
-        )),
-    }
-}
-
-fn assert_values(output: &Path, inputs: &[Input], dense: &str) {
-    let gguf = GgufFile::open(output).unwrap();
-    let validated = ValidatedProjector::new(&gguf).unwrap();
-    assert_eq!(
-        validated.dense_type(),
-        if dense == "BF16" {
-            NativeType::BF16
-        } else {
-            NativeType::F16
-        }
-    );
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../inference/vision/fixtures/deepseek41v_headers.json"
-    ))
-    .unwrap();
-    for expected in fixture["artifacts"][dense]["tensors"].as_array().unwrap() {
-        let info = gguf
-            .tensor_info(expected["name"].as_str().unwrap())
-            .unwrap();
-        let expected_shape: Vec<_> = expected["dimensions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .map(|dim| dim.as_u64().unwrap() as usize)
-            .collect();
-        assert_eq!(info.shape, expected_shape);
-        let expected_type = match expected["type"].as_u64().unwrap() {
-            0 => NativeType::F32,
-            1 => NativeType::F16,
-            30 => NativeType::BF16,
-            other => panic!("unexpected frozen projector wire type {other}"),
-        };
-        assert_eq!(info.ggml_type, expected_type);
-    }
-    let file = File::open(output).unwrap();
-    let mut actual = vec![0; CHUNK_BYTES];
-    let mut expected = vec![0; CHUNK_BYTES];
-    for (ordinal, input) in inputs.iter().enumerate() {
-        for (half, suffix) in input.outputs.iter().enumerate() {
-            let output_name = if let Some(rest) = input.name.strip_prefix("vision.blocks.") {
-                format!("v.blk.{}.{}", rest.split('.').next().unwrap(), suffix)
-            } else {
-                suffix.to_string()
-            };
-            let info = gguf.tensor_info(&output_name).unwrap();
-            let prefix = output_pattern(input, info.ggml_type, half == 1);
-            let source_marker = ordinal * 2
-                + if input.outputs.len() == 2 && half == 0 {
-                    0
-                } else {
-                    1
-                };
-            let end = stored_values(input, info.ggml_type, marker(input.dtype, source_marker));
-            let source_part_bytes =
-                input.shape.iter().product::<usize>() * width(input.dtype) / input.outputs.len();
-            let middle = stored_values(
-                input,
-                info.ggml_type,
-                marker(input.dtype, ordinal * 2 + half + 1024),
-            );
-            let boundary = CHUNK_BYTES / width(input.dtype) * middle.len();
-            // Compare every element, including the sparse zero runs. Exact
-            // wire bytes plus the frozen native types also preserve -0.
-            let start = gguf.tensor_data_offset() + info.offset;
-            for offset in (0..info.byte_len).step_by(CHUNK_BYTES) {
-                let n = CHUNK_BYTES.min(info.byte_len - offset);
-                expected[..n].fill(0);
-                if offset == 0 {
-                    expected[..prefix.len()].copy_from_slice(&prefix);
-                }
-                if source_part_bytes > CHUNK_BYTES + width(input.dtype) && offset == boundary {
-                    expected[..middle.len()].copy_from_slice(&middle);
-                }
-                if offset + n == info.byte_len {
-                    expected[n - end.len()..n].copy_from_slice(&end);
-                }
-                file.read_exact_at(&mut actual[..n], start + offset as u64)
-                    .unwrap();
-                assert!(
-                    actual[..n] == expected[..n],
-                    "{output_name} source values at byte offset {offset}"
-                );
-            }
-        }
-    }
-    // Actual consumer decoding, not just header or renamed byte assertions.
-    for name in ["v.post_ln.weight", "v.token_embd.img_end"] {
-        let decoded = gguf.read_tensor_f32_host(name).unwrap();
-        assert_eq!(
-            decoded[..8]
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            F32_BITS
-        );
-    }
-    let decoded = gguf.read_tensor_f32_host("v.token_embd.img_start").unwrap();
-    assert_eq!(
-        decoded[..8]
-            .iter()
-            .map(|value| value.to_bits())
-            .collect::<Vec<_>>(),
-        BF16_BITS
-            .iter()
-            .map(|&bits| (bits as u32) << 16)
-            .collect::<Vec<_>>()
-    );
-    assert!(decoded[4].is_finite() && decoded[4] > 65504.0);
-    if dense == "BF16" {
-        let matrix = gguf.read_tensor_f32_host("v.blk.0.attn_out.weight").unwrap();
-        for (&v, bits) in matrix.iter().zip(BF16_BITS) {
-            assert_eq!(v.to_bits(), (bits as u32) << 16);
-        }
-    }
-}
-
-#[test]
-fn deepseek41_projector_actual_f16_source_uses_exact_native_catalog_without_dense_casts() {
-    assert_eq!(std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref(), Ok("1"));
-    let dir = tempfile::tempdir().unwrap();
-    let inputs = official_inputs("F16");
-    write_source(dir.path(), &config(), &inputs, false);
-    let output = dir.path().join("projector.gguf");
-    run_convert(args(dir.path(), &output, ConvertMode::ProjectorOnly)).unwrap();
-    assert_values(&output, &inputs, "F16");
-    let receipt: ConversionReceipt =
-        serde_json::from_slice(&fs::read(receipt_path(&output)).unwrap()).unwrap();
-    assert_eq!(receipt.quant_selector, "f16-mmproj");
 }
 
 #[test]

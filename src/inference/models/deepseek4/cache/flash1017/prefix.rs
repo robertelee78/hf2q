@@ -18,6 +18,7 @@ use super::storage::cut::{Cut, EXTRA};
 use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
+use crate::inference::vision::PromptPictures;
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
 // At most Assistant + thinking delimiter + action, plus one plain BPE
@@ -87,28 +88,32 @@ pub struct Prefill {
     pub logits: MlxBuffer,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct Key {
     fingerprint: [u8; 32],
     controls: [u8; 3],
-    vision: Option<[u8; 32]>,
+    pictures: PromptPictures,
 }
 
 impl Key {
-    fn new(cache: &Cache, options: &EncodeOptions) -> Self {
+    fn new(cache: &Cache, options: &EncodeOptions, pictures: &PromptPictures) -> Self {
         let thinking = match options.thinking_mode {
             ThinkingMode::Chat => 0,
             ThinkingMode::Thinking => 1,
         };
         Self {
             fingerprint: cache.fingerprint,
-            vision: None,
+            pictures: pictures.clone(),
             controls: [
                 thinking,
                 options.reasoning_effort.budget(),
                 u8::from(options.drop_thinking),
             ],
         }
+    }
+
+    fn same_model(&self, other: &Self) -> bool {
+        (self.fingerprint, self.controls) == (other.fingerprint, other.controls)
     }
 }
 
@@ -210,14 +215,16 @@ impl Turn {
         }
     }
 
-    fn probe(&self, cache: &Cache, input: &[u32], key: Key) -> Option<(PrefixSource, usize)> {
-        if key != self.key {
+    fn probe(&self, cache: &Cache, input: &[u32], key: &Key) -> Option<(PrefixSource, usize)> {
+        if !key.same_model(&self.key) {
             return None;
         }
         // An exact retry still needs a forward for logits. A snapshot can
         // rewind a poisoned append; the poisoned live state itself cannot hit.
         let matches = |n: usize| {
-            n < input.len() && cache.tokens.get(..n).is_some_and(|prefix| input.starts_with(prefix))
+            n < input.len()
+                && cache.tokens.get(..n).is_some_and(|prefix| input.starts_with(prefix))
+                && self.key.pictures.same_before(&key.pictures, n)
         };
         if !self.restore_only && !cache.poisoned && matches(cache.position()) {
             return Some((PrefixSource::Live, cache.position()));
@@ -234,7 +241,7 @@ impl Turn {
         let anchor = self.recovery.as_ref();
         let recovery = anchor.map(|a| a.position).filter(|&n| matches(n));
         let cut = || {
-            let end = anchor.filter(|_| key.vision.is_none())?.cut.as_ref()?.end;
+            let end = anchor.filter(|_| self.key.pictures.is_empty() && key.pictures.is_empty())?.cut.as_ref()?.end;
             (end - EXTRA..end)
                 .rev()
                 .find(|&pos| Cut::can_replay(pos, input.len()) && matches(pos))
@@ -251,7 +258,7 @@ impl Turn {
         .max_by_key(|&(_, position)| position)
     }
 
-    fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<Option<PrefixSource>> {
+    fn resume(&mut self, cache: &mut Cache, input: &[u32], key: &Key) -> Result<Option<PrefixSource>> {
         let Some((source, position)) = self.probe(cache, input, key) else {
             return Ok(None);
         };
@@ -411,7 +418,7 @@ impl PrefixSession {
         options: &EncodeOptions,
         disk: Option<&Path>,
     ) -> Result<Prefill> {
-        self.prefill_with(input, options, disk, None, |model, chunk, remaining, scratch| {
+        self.prefill_with(input, options, disk, &Default::default(), |model, chunk, remaining, scratch| {
             model.prompt_chunk(chunk, &[], remaining, None, scratch)
         })
     }
@@ -427,7 +434,7 @@ impl PrefixSession {
         input: &'a [u32],
         options: &EncodeOptions,
         disk: Option<&Path>,
-        vision: Option<[u8; 32]>,
+        pictures: &PromptPictures,
         mut forward: impl FnMut(
             &mut Flash1017,
             &[u32],
@@ -444,21 +451,21 @@ impl PrefixSession {
             input.iter().all(|&id| id < cache.config.vocab_size),
             "invalid Flash-1017 prompt ID"
         );
-        let key = Key { vision, ..Key::new(cache, options) };
+        let key = Key::new(cache, options, pictures);
         // Never publish partial prefill, including a stale CED decoder.
         let mut previous = self.turn.take();
-        let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key == key);
+        let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key.same_model(&key));
         let memory = match &mut previous {
-            Some(turn) => turn.resume(cache, input, key)?,
+            Some(turn) => turn.resume(cache, input, &key)?,
             None => None,
         };
         let schedule = disk::Schedule::Serial { rows: self.max_rows };
         let source = match (memory, disk, &self.store) {
             (None, Some(path), _) if disk_allowed => {
-                disk::resume(cache, path, input, key, schedule)?
+                disk::resume(cache, path, input, &key, schedule)?
             }
             (None, None, Some(store)) if disk_allowed => {
-                store.resume(cache, input, key, schedule)?
+                store.resume(cache, input, &key, schedule)?
             }
             _ => memory,
         };
@@ -478,7 +485,7 @@ impl PrefixSession {
         while cursor < split {
             let end = cursor + next_chunk(served, cursor, split, self.max_rows);
             scratch.scheduled_rows = end - cursor;
-            if served && vision.is_none() && end < split {
+            if served && pictures.is_empty() && end < split {
                 let next = next_chunk(served, end, split, self.max_rows);
                 scratch.next = &input[end..end + next];
             }

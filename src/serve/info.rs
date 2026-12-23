@@ -155,6 +155,7 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
     }
     Some((|| {
         super::inkling_public::refuse_options(args.kv_graft.is_some(), &args.planning)?;
+        crate::inference::models::inkling2_loop::forward::validate_public(&file)?;
         let requested = operator_settings::requested_context(args.planning.ctx, defaults)
             .map_err(anyhow::Error::msg)?;
         let context = operator_settings::resolve_context_for_gguf(&file, requested)
@@ -447,7 +448,7 @@ fn inspect(
                 if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
                     *max_slots = plan.envelope.slots;
                 }
-                v41_vision = prepared.vision_summary(plan.envelope.slots);
+                v41_vision = prepared.vision_summary(&plan.envelope);
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
             let capacity = host.capacity(&plan)?;
