@@ -30,37 +30,37 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
     let allocate = || Cache::allocate(&device, cfg.clone(), 32, identity);
     let options = EncodeOptions::new(ThinkingMode::Chat);
     let mut cache = allocate()?;
-    let key = Key::new(&cache, &options);
+    let key = Key::new(&cache, &options, &Default::default());
     let schedule = disk::Schedule::Inflight { rows: 8, slots: 4 };
     let ids = [7, 17, 19, 3, 21, 23, 8, 9, 11, 29, 2];
     let mut turn = None;
     append(&mut cache, &ids[..5])?;
-    Turn::publish(&mut turn, &mut cache, key, None)?;
+    Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     let mut store = disk::Store::open(dir.path(), 0)?;
     let root = dir.path().join("flash41");
     let unrelated = root.join("unrelated.d41");
     std::fs::write(&unrelated, b"keep")?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     append(&mut cache, &ids[5..9])?;
-    Turn::publish(&mut turn, &mut cache, key, None)?;
+    Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     let mut target = allocate()?;
-    assert_eq!(store.resume(&mut target, &ids[..8], key, schedule)?, None);
-    assert_eq!(store.resume(&mut target, &ids[..9], key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &ids[..8], &key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &ids[..9], &key, schedule)?, None);
     let mut wrong = ids;
     wrong[3] ^= 1;
-    assert_eq!(store.resume(&mut target, &wrong, key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &wrong, &key, schedule)?, None);
     for foreign in [
         disk::Schedule::Inflight { rows: 8, slots: 2 },
         disk::Schedule::Inflight { rows: 16, slots: 4 },
     ] {
-        assert_eq!(store.resume(&mut target, &ids, key, foreign)?, None);
+        assert_eq!(store.resume(&mut target, &ids, &key, foreign)?, None);
     }
     assert_eq!(target.position(), 0);
     drop(store);
     let mut store = disk::Store::open(dir.path(), 0)?;
     assert_eq!(
-        store.resume(&mut target, &ids, key, schedule)?,
+        store.resume(&mut target, &ids, &key, schedule)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(image(&target)?, image(&cache)?);
@@ -82,14 +82,14 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
     drop(store);
     let mut store = disk::Store::open(dir.path(), bytes)?;
     append(&mut cache, &ids[9..])?;
-    Turn::publish(&mut turn, &mut cache, key, None)?;
+    Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     assert!(store
         .save(&cache, turn.as_ref().unwrap(), schedule)
         .is_err());
     assert_eq!(files(), before);
     cache.reset_text_slot()?;
     append(&mut cache, &wrong[..9])?;
-    Turn::publish(&mut turn, &mut cache, key, None)?;
+    Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     std::fs::OpenOptions::new()
         .write(true)
         .open(&before[0])?
@@ -98,9 +98,9 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
     let mut store = disk::Store::open(dir.path(), bytes)?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     assert!(!before[0].exists());
-    assert_eq!(store.resume(&mut target, &ids, key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, None);
     assert_eq!(
-        store.resume(&mut target, &wrong, key, schedule)?,
+        store.resume(&mut target, &wrong, &key, schedule)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(std::fs::read(unrelated)?, b"keep");
@@ -123,10 +123,10 @@ fn restart_keeps_identical_glp_and_rejects_changed_policy_with_a_graft() -> Resu
     let schedule = disk::Schedule::Inflight { rows: 8, slots: 4 };
     let ids = [7, 17, 19, 3, 21, 23, 8, 9, 11, 29, 2];
     let mut cache = Cache::allocate(&device, cfg.clone(), 32, identity)?;
-    let key = Key::new(&cache, &options);
+    let key = Key::new(&cache, &options, &Default::default());
     append(&mut cache, &ids[..9])?;
     let mut turn = None;
-    Turn::publish(&mut turn, &mut cache, key, None)?;
+    Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     let mut store = disk::Store::open(dir.path(), 0)?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     drop(store);
@@ -135,13 +135,13 @@ fn restart_keeps_identical_glp_and_rejects_changed_policy_with_a_graft() -> Resu
         let mut foreign = identity;
         foreign.glp_sha256 = policy;
         let mut target = Cache::allocate(&device, cfg.clone(), 32, foreign)?;
-        let key = Key::new(&target, &options);
-        assert_eq!(store.resume(&mut target, &ids, key, schedule)?, None);
+        let key = Key::new(&target, &options, &Default::default());
+        assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, None);
         assert_eq!(target.position(), 0);
     }
     let mut target = Cache::allocate(&device, cfg, 32, identity)?;
-    let key = Key::new(&target, &options);
-    assert_eq!(store.resume(&mut target, &ids, key, schedule)?, Some(PrefixSource::Disk));
+    let key = Key::new(&target, &options, &Default::default());
+    assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, Some(PrefixSource::Disk));
     assert_eq!(image(&target)?, image(&cache)?);
     Ok(())
 }
@@ -171,14 +171,14 @@ fn converted_restart_preserves_slot_independence_and_rejects_serial() -> Result<
     let chat = EncodeOptions::new(ThinkingMode::Chat);
     let ids = [7, 17, 19, 3, 21, 23, 8, 9, 11, 29, 2];
     let mut cohort = Cohort::new(load(4)?)?;
-    let mut initial = cohort.begin(3, &ids[..8], &chat, None)?;
+    let mut initial = cohort.begin(3, &ids[..8], &chat, &Default::default())?;
     for finished in [false, true] {
         let span = initial.next(8, None);
         cohort.forward(&[(3, &ids[span])])?;
         assert_eq!(cohort.advance(3, &mut initial)?, finished);
     }
     cohort.save_prompt(3)?;
-    let mut live = cohort.begin(3, &ids, &chat, None)?;
+    let mut live = cohort.begin(3, &ids, &chat, &Default::default())?;
     assert_eq!(live.cached_tokens, 8);
     let expected = cohort.forward(&[(3, &ids[live.next(8, None)])])?;
     assert!(cohort.advance(3, &mut live)?);
@@ -192,12 +192,12 @@ fn converted_restart_preserves_slot_independence_and_rejects_serial() -> Result<
     serial.save_prompt()?;
     drop(serial);
     let mut cohort = Cohort::new(load(4)?)?;
-    let mut restored = cohort.begin(1, &ids, &chat, None)?;
+    let mut restored = cohort.begin(1, &ids, &chat, &Default::default())?;
     assert_eq!(
         (restored.source, restored.cached_tokens),
         (PrefixSource::Disk, 8)
     );
-    let foreign = cohort.begin(0, &ids, &EncodeOptions::new(ThinkingMode::Thinking), None)?;
+    let foreign = cohort.begin(0, &ids, &EncodeOptions::new(ThinkingMode::Thinking), &Default::default())?;
     assert_eq!(
         (foreign.source, foreign.cached_tokens),
         (PrefixSource::Cold, 0)

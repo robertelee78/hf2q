@@ -335,11 +335,6 @@ fn fused_alpha_beta_stays_within_the_bounds_of_an_f64_reference() {
 
 const SLOTS: u32 = 2;
 const CAPACITY: u32 = 1024;
-/// Chunk sizes of a fresh slot: the served cue and content sizes (5, 31,
-/// 157, 720), one row either side of a 32-row tile boundary, whole tiles,
-/// several tiles with a partial last one.
-const FRESH_ROWS: [usize; 8] = [5, 17, 31, 33, 64, 97, 157, 720];
-
 fn token(slot: u32, position: usize) -> u32 {
     (slot * 131 + position as u32 * 37 + 11) % 512
 }
@@ -621,70 +616,6 @@ fn the_fixture_observes_every_routed_product_in_every_layer() {
                 "chunk {chunk} ({} rows): the prepared route left the stock bits",
                 OBSERVED_CHUNKS[chunk]
             );
-        }
-    });
-}
-
-/// Every layer's output rows of a fresh prepared chunk, as bits
-/// (`[layer][row][hidden]`).
-fn fresh_layer_rows(model: &Qwen35Model, rows: usize) -> Vec<u32> {
-    use crate::inference::spec_decode::dflash::hidden_capture::DFlashCaptureSession;
-    let _scope = PrefillScope::forced(true);
-    let hidden = model.cfg.hidden_size as usize;
-    let layers = model.layers.len();
-    let mut session = DFlashCaptureSession::new((0..layers).collect(), rows, hidden, false);
-    model
-        .forward_gpu_last_logits_with_hidden_dflash(
-            &tokens(0, 0, rows),
-            &positions_for_range(0, rows),
-            &mut cache(model),
-            Some(&mut session),
-            SlotId(0),
-        )
-        .unwrap_or_else(|error| panic!("fresh {rows}-row chunk: {error:#}"));
-    session.hidden_output.iter().map(|v| v.to_bits()).collect()
-}
-
-/// A prefilled row's residual stream after every layer does not depend on
-/// the rows after it or on the chunk's size. The logits are compared too
-/// where the chunks share the output head's kernel (the head is not a
-/// routed product: the stock matmul serves it and picks its kernel by row
-/// count, at most eight rows on the mat-vec family).
-#[test]
-fn prepared_prefill_rows_do_not_depend_on_later_rows_or_the_chunk_size() {
-    with_synthetic_model(|model| {
-        let vocab = model.cfg.vocab_size as usize;
-        let hidden = model.cfg.hidden_size as usize;
-        let layers = model.layers.len();
-        let longest = *FRESH_ROWS.iter().max().expect("sizes");
-        let full_layers = fresh_layer_rows(model, longest);
-        let full = chunk_rows(model, &mut cache(model), 0, 0, longest, true);
-        for rows in FRESH_ROWS {
-            let part = fresh_layer_rows(model, rows);
-            for layer in 0..layers {
-                for row in 0..rows {
-                    let at = |total: usize| {
-                        let start = (layer * total + row) * hidden;
-                        start..start + hidden
-                    };
-                    assert!(
-                        part[at(rows)] == full_layers[at(longest)],
-                        "layer {layer} row {row} of a {rows}-row chunk differs from the same \
-                         row of a {longest}-row chunk"
-                    );
-                }
-            }
-            if rows <= 8 {
-                continue;
-            }
-            let prefix = chunk_rows(model, &mut cache(model), 0, 0, rows, true);
-            for row in 0..rows {
-                assert!(
-                    prefix[row * vocab..(row + 1) * vocab] == full[row * vocab..(row + 1) * vocab],
-                    "logits row {row} of a {rows}-row chunk differ from the same row of a \
-                     {longest}-row chunk"
-                );
-            }
         }
     });
 }

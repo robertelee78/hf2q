@@ -139,7 +139,7 @@ pub fn try_serialize(cache: &PromptCache) -> Option<Vec<u8>> {
         // response cache rather than restore a schema-blind replay key.
         return None;
     }
-    if cache.key.vision_fingerprint.is_some() {
+    if !cache.key.pictures.is_empty() {
         // The disk response-cache subset does not persist image identity.
         // Never restore an image-conditioned answer under a text-only key.
         return None;
@@ -228,7 +228,7 @@ pub fn try_deserialize(bytes: &[u8]) -> Option<PromptCache> {
             thinking_token_budget: None,
             reasoning_end_tokens: None,
             reasoning_close_tokens: None,
-            vision_fingerprint: None,
+            pictures: Default::default(),
         },
         text: snap.text,
         reasoning_text: snap.reasoning_text,

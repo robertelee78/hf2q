@@ -304,7 +304,7 @@ fn gemma_full_input_real_prefill_preserves_sample_and_exact_retry() {
         Some(Gemma4PromptAnchor {
             prompt_tokens: vec![99], // distinguish the old rollback owner
             kv: anchor,
-            vision_fingerprint: None,
+            pictures: Default::default(),
         }),
         None,
     )

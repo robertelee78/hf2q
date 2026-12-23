@@ -32,7 +32,7 @@ use anyhow::Context;
 
 use super::slot_spill::{plan_reclaim, ResumePreference, SlotSpillStore, SpillInsert, VictimSpill};
 use super::{
-    qwen35_anchor_vision_compatible, qwen35_slot_affinity, Qwen35RetainedPrefix,
+    qwen35_state_fits, qwen35_slot_affinity, Qwen35RetainedPrefix,
     Qwen35SlotPreference, SlotId,
 };
 use crate::inference::models::qwen35::kv_cache::{HybridKvCache, HybridKvSlotSpill};
@@ -42,6 +42,7 @@ use crate::serve::api::engine_qwen35::{
     Qwen35SpecPrefixBoundary,
 };
 use crate::inference::spec_decode::dflash2::runtime::DFlash2LaneCheckpoint;
+use crate::inference::vision::PromptPictures;
 use std::sync::Arc;
 
 const LOG_TARGET: &str = "hf2q::serve::api::engine_qwen35::slot_spill";
@@ -103,22 +104,19 @@ pub(super) fn include_carry_owners(
 pub(super) fn qwen35_resume_candidate<'a>(
     retained: &'a Qwen35RetainedPrefix,
     anchor: Option<&'a Qwen35PromptAnchor>,
-    request_vision_fingerprint: Option<[u8; 32]>,
-    text_anchor_reuse_limit: Option<usize>,
+    request_pictures: &PromptPictures,
 ) -> (&'a [u32], Option<&'a [u32]>) {
     let retained_matches = anchor.is_some()
-        && qwen35_anchor_vision_compatible(
-            retained.vision_fingerprint,
+        && qwen35_state_fits(
+            &retained.pictures,
             retained.len(),
-            request_vision_fingerprint,
-            text_anchor_reuse_limit,
+            request_pictures,
         );
     let anchor_matches = anchor.is_some_and(|anchor| {
-        qwen35_anchor_vision_compatible(
-            anchor.vision_fingerprint,
+        qwen35_state_fits(
+            &anchor.pictures,
             anchor.prompt_tokens.len(),
-            request_vision_fingerprint,
-            text_anchor_reuse_limit,
+            request_pictures,
         )
     });
     (
@@ -138,14 +136,12 @@ pub(super) fn qwen35_resume_candidate<'a>(
 fn prompt_beside_retained<'a>(
     retained: &Qwen35RetainedPrefix,
     prompt_tokens: &'a [u32],
-    request_vision_fingerprint: Option<[u8; 32]>,
-    text_anchor_reuse_limit: Option<usize>,
+    request_pictures: &PromptPictures,
 ) -> &'a [u32] {
-    if qwen35_anchor_vision_compatible(
-        retained.vision_fingerprint,
+    if qwen35_state_fits(
+        &retained.pictures,
         retained.len(),
-        request_vision_fingerprint,
-        text_anchor_reuse_limit,
+        request_pictures,
     ) {
         prompt_tokens
     } else {
@@ -174,8 +170,7 @@ pub(super) fn qwen35_best_ledger_match<'a>(
 fn best_spill_match(
     store: &Qwen35SlotSpillStore,
     prompt_tokens: &[u32],
-    request_vision_fingerprint: Option<[u8; 32]>,
-    text_anchor_reuse_limit: Option<usize>,
+    request_pictures: &PromptPictures,
     require_paired: bool,
 ) -> Option<(usize, Qwen35SlotPreference)> {
     if store.is_empty() {
@@ -185,15 +180,13 @@ fn best_spill_match(
         store.newest_first().map(|(index, entry)| {
             let anchor = entry.payload.anchor.deepest_prefix_for_route(
                 prompt_tokens,
-                request_vision_fingerprint,
-                text_anchor_reuse_limit,
+                request_pictures,
                 require_paired,
             );
             let (retained, anchor) = qwen35_resume_candidate(
                 &entry.payload.retained,
                 anchor,
-                request_vision_fingerprint,
-                text_anchor_reuse_limit,
+                request_pictures,
             );
             let retained = if require_paired && !entry.payload.retained.draft_prefix.maintained() {
                 &[][..]
@@ -206,12 +199,12 @@ fn best_spill_match(
 
 fn in_place_for_route(
     slot: SlotId, retained: &Qwen35RetainedPrefix, anchors: &Qwen35AnchorStore,
-    prompt: &[u32], vision: Option<[u8; 32]>, text_limit: Option<usize>,
+    prompt: &[u32], pictures: &PromptPictures,
     original: Option<Qwen35SlotPreference>, require_paired: bool,
 ) -> Option<Qwen35SlotPreference> {
     if !require_paired { return original; }
-    let anchor = anchors.deepest_prefix_for_route(prompt, vision, text_limit, true);
-    let (live, anchor) = qwen35_resume_candidate(retained, anchor, vision, text_limit);
+    let anchor = anchors.deepest_prefix_for_route(prompt, pictures, true);
+    let (live, anchor) = qwen35_resume_candidate(retained, anchor, pictures);
     let live = if retained.draft_prefix.maintained() { live } else { &[][..] };
     qwen35_best_ledger_match([(slot.0 as usize, live, anchor)], prompt)
         .map(|(_, preference)| Qwen35SlotPreference { slot, ..preference })
@@ -404,26 +397,25 @@ pub(super) fn reclaim_qwen35_slot(
     anchor: &mut Qwen35AnchorStore,
     in_place: Option<Qwen35SlotPreference>,
     prompt_tokens: &[u32],
-    request_vision_fingerprint: Option<[u8; 32]>,
-    text_anchor_reuse_limit: Option<usize>,
+    request_pictures: &PromptPictures,
     mut draft: DraftRestore<'_>,
     require_paired: bool,
 ) -> anyhow::Result<Qwen35ReclaimResult> {
     let raw_spill_match = best_spill_match(
-        store, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit, false);
+        store, prompt_tokens, request_pictures, false);
     let spill_match = if require_paired {
-        best_spill_match(store, prompt_tokens, request_vision_fingerprint,
-            text_anchor_reuse_limit, true)
+        best_spill_match(store, prompt_tokens, request_pictures,
+            true)
     } else { raw_spill_match };
     let selected_in_place = in_place_for_route(slot, retained, anchor, prompt_tokens,
-        request_vision_fingerprint, text_anchor_reuse_limit, in_place, require_paired);
+        request_pictures, in_place, require_paired);
     if require_paired && (in_place.is_some() || raw_spill_match.is_some())
         && selected_in_place.is_none() && spill_match.is_none() {
         return Err(DFlash2CheckpointIncompatible(
             "eligible continuation has no compatible paired ancestor").into());
     }
     let live_prompt = prompt_beside_retained(
-        retained, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit);
+        retained, prompt_tokens, request_pictures);
     let plan = plan_reclaim(
         selected_in_place,
         spill_match,
@@ -526,7 +518,7 @@ pub(super) fn reclaim_qwen35_slot(
     // A restored ledger may itself be an ancestor fork, not a full-live
     // continuation. Retain it before the caller rewinds its live cache.
     let live_prompt = prompt_beside_retained(
-        retained, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit);
+        retained, prompt_tokens, request_pictures);
     let restored_plan = plan_reclaim::<usize, _>(
         Some(preference), None, live_prompt, retained.as_slice(), true);
     let copy_refused = if restored_plan.victim == VictimSpill::Copy {

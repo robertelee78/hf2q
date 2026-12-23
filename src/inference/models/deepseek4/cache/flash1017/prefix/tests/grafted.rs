@@ -64,7 +64,7 @@ fn trained_graft_prompt_recovery_and_restart() -> Result<()> {
     original.persist(&path)?;
     let mut advanced = false;
     let cancelled =
-        original.prefill_with(&ids, &options, None, None, |model, chunk, left, scratch| {
+        original.prefill_with(&ids, &options, None, &Default::default(), |model, chunk, left, scratch| {
             ensure!(!advanced, "cancelled after suffix");
             advanced = true;
             model.prompt_chunk(chunk, &[], left, None, scratch)
