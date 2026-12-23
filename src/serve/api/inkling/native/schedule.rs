@@ -77,7 +77,7 @@ impl Active<'_> {
         eprintln!("{what}: {error:#}");
         self.job.delivery.ui_outcome = "failed";
         let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
-            "{what}: the computation failed and was undone. Please send the request again. If it fails again, the model file or the --glp file may be damaged."
+            "{what}: the computation failed and was undone ({error:#}). Please send the request again. If it fails again, the model file or the --glp file may be damaged."
         )));
     }
 
