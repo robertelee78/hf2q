@@ -205,7 +205,8 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q convert` | HuggingFace safetensors → GGUF; `repo[:quant]` derives hardware defaults and a managed output. |
 | `hf2q gguf-patch` | Rewrite a GGUF's metadata in place (e.g. inject a chat template). |
 | `hf2q info` | Preview static GGUF serving support and the resolved context/memory plan without loading tensor data or Metal. |
-| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect an upstream GLP v1–v4 vector and optionally check existing static model-binding rules without loading weights or initializing Metal. |
+| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect a GLP v1–v4 file and say whether hf2q can run it on a model, with every reason when it cannot. |
+| `hf2q glp-inspect --published --model MODEL` | List the GLP files on Hugging Face for a model and whether hf2q can run each. |
 | `hf2q generate` | Single-shot text generation from a GGUF on the local GPU. |
 | `hf2q chat` | Minimal diagnostic terminal chat; a model operand prepares and starts its owned local server. |
 | `hf2q serve` | Local-first `repo[:quant]` preparation plus an OpenAI-compatible HTTP API. |
@@ -219,25 +220,16 @@ Run `hf2q <command> --help` for the full flag surface.
 
 `glp-inspect` reports the vector's operation, hook, covered layers, strengths,
 stream and clamp policy, probes, biases, payload digests, provenance and warnings.
-With `--model` pointing to a local GGUF, it reports whether the existing static
-family/checkpoint/site rules support or refuse that binding; without it, binding
-is not evaluated. Inspection never grants execution authority. Recognized v2–v4
-features are not automatically executable: Flash-1214 admits only source-bound
-v3/v4 `project` at `hc_fold_pre_engram`, with arithmetic-mean fold and paired
-attention-writer projection. Other standard operation/site combinations fail closed.
+With `--model` pointing to a local GGUF, it also says which checkpoint the
+weights match and whether hf2q can run the file on it, listing every missing
+feature at once. No model is loaded. Flash-1214 runs v3/v4 `project` files at
+`hc_fold_pre_engram` with one direction width per token; the other families run
+one direction per layer.
 
 An undeclared project dose stays `alpha_default: null` (`not declared` in
 human output); it is not silently replaced by 1.0. Legacy additive multipliers
-still default to 1.0, and an explicit zero remains zero. Static binding reports
-the unchanged `native_verdict` separately from the standard-compatible
-`verdict`: a native success that invents a project dose is refused by inspection.
-A supported static binding includes its cross-checked `identity` (operation,
-hook, capture site, dose, coordinates and raw F32 tensor digests) and its
-`resolved_stream_convention`. Legacy H-wide multi-copy residual vectors require
-`mean`, but the existing native DeepSeek-V4 residual kernel applies a
-`per_stream` projection. Inspection refuses that mismatch without changing
-native runtime admission. Dense writers resolve to `single`. Missing, unreadable
-or invalid `--model` metadata is a command error, not a family refusal.
+still default to 1.0, and an explicit zero remains zero. Missing, unreadable
+or invalid `--model` metadata is a command error.
 
 Inspection follows the pinned specification's Apply parameters and Reader
 conformance items 12–13: orientation margins have no extra version gate, and
@@ -247,7 +239,7 @@ admission.
 
 `policy_sha256` hashes compact UTF-8 JSON with recursively sorted object keys.
 Start with the inspection report, omit `file_sha256`, `policy_sha256`,
-`provenance`, `warnings`, `warning_codes`, `binding`,
+`provenance`, `warnings`, `warning_codes`,
 `declared_content_sha256` and `content_digest_verified`, and remove each
 direction/probe's diagnostic `norm`. Replace every semantic float (`alpha_default`,
 direction/layer scales, biases and orientation margins) with its eight lowercase
@@ -1176,11 +1168,11 @@ hf2q serve <model> --gcd
 # Use a JSON schema as the default instead of the prose grammar:
 hf2q serve <model> --gcd-schema ./examples/recon-opportunities.schema.json
 
-# Bind a local GLP direction artifact for the selected checkpoint:
-hf2q serve <model> --glp ./vectors/refusal-direction.gguf
-
-# Attempt convention-based Hub discovery; see selection limits below:
+# Steer with the file hf2q tested for this model:
 hf2q serve <model> --glp
+
+# Or with a file you choose: a path, OWNER/REPO, or a Hugging Face file URL:
+hf2q serve <model> --glp ./vectors/refusal-direction.gguf
 
 # Override the artifact's default strength:
 hf2q serve <model> --glp ./vectors/refusal-direction.gguf --glp-alpha 0.8
@@ -1229,11 +1221,34 @@ Compatibility depends on the checkpoint, graph layers, activation site, mode,
 and strength. Binding checks the declared hook, layer range and vector width.
 Qwen 3.5/3.6/3.8 and DeepSeek-V4 (0731) support residual and FFN-writer sites.
 Gemma 4 applies steering at the post-layer residual only (a writer-site
-vector is refused by name on Gemma 4). The reader checks
-declared direction hashes and checkpoint identity. Model-card ancestors do
-not identify the checkpoint being served; converted models use an output-bound
-conversion receipt when available. A declared revision that cannot be verified
-is rejected.
+vector is refused by name on Gemma 4).
+
+**Which file `--glp` uses.** GLP is off unless you pass `--glp`. On its own,
+`--glp` uses the one file hf2q has tested for your checkpoint, and works offline
+once that file is cached. hf2q recognises the checkpoint by its weights, so
+the model's name, publisher and quantization do not matter. It compares a small
+sample of every layer's attention and output matrices with the original
+release:
+
+- *Match:* the sampled weights are what plain quantization of the original
+  gives. The startup line says so and names the GLP file.
+- *Differ:* the weights are changed, as in an abliterated or fine-tuned model.
+- *Cannot tell:* the types in the file hide the difference (dense IQ1–IQ3), or
+  a few weights are off, as in a light fine-tune or a file made with adjusted
+  rounding such as GSQ.
+
+For the last two, and for models without a tested file, bare `--glp` stops with
+one line and you name a file instead. The check does not see experts, norms or
+embeddings. Tested file today: Flash-1214.
+
+A file you name is your choice. If it does not say which model it is for, you
+get one warning. hf2q refuses it only when it is damaged, was made for another
+model, or needs something hf2q lacks, and then lists everything missing. To see
+what is published for your model:
+
+```bash
+hf2q glp-inspect --published --model ./model.gguf
+```
 
 Flash-1214 standard GLP follows the current
 [Weightless specification](https://github.com/msuiche/weightless/blob/4d3ff2216c83cd5fb1aece33a50ed742fcb1417c/docs/spec/GLP.md),
@@ -1264,14 +1279,10 @@ hf2q glp-inspect "$GLP" --model "$MODEL" --json
 hf2q info --model "$MODEL" --ctx 1048576 --max-slots 4 --glp
 ```
 
-Omit `--glp` to turn steering off. Automatic selection uses authenticated
-Hugging Face cache/downloads at an immutable revision; the gated artifact
-requires existing access and credentials. hf2q never accepts third-party terms
-automatically. Missing, changed or incompatible required bytes abort startup,
-not silently unsteered serving. Descriptor, manifest and canonical first-shard
-operands select the same checkpoint-bound generation. The audited lossless
-text set or a matching Hub conversion receipt is required; activation hashes
-the retained text shards before mapping weights. Changing vector bytes,
+Omit `--glp` to turn steering off. The tested file is downloaded
+once from Hugging Face at a fixed revision and checked against its SHA-256.
+hf2q never accepts third-party terms automatically. A missing or changed file
+stops startup; the server never runs unsteered instead. Changing vector bytes,
 layers, stream policy or effective dose isolates reusable state. Inspection
 never authorizes execution. The four-slot 1M GLP memory profile is scoped to
 the verified L40 bytes on the 512 GiB M5 Ultra; a different conformant policy
