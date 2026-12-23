@@ -164,7 +164,7 @@ fn info_modifiers_require_an_explicit_file_and_a_deepseek41_target() {
         .args(["--glp-alpha", "0"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("--glp inspection requires a deepseek41 target"));
+        .stdout(predicate::str::contains("GLP steering is not supported for `qwen3vlmoe`"));
 }
 
 #[test]
