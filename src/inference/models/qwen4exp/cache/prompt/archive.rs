@@ -446,8 +446,14 @@ impl Journal {
         }
     }
 
-    /// Save the rows added since the last time, the end and two marks.
-    pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
+    /// Save the rows added since the last time, the end and two marks. False
+    /// when the disk is too far behind to start, unless this may `wait`.
+    pub(crate) fn save(
+        &mut self,
+        cache: &Cache,
+        marks: [Option<&Mark>; 2],
+        wait: bool,
+    ) -> Result<bool> {
         let plan = &cache.plan;
         image::check_plan(plan)?;
         let n = cache.progress.target.physical;
@@ -455,13 +461,14 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
-        if !self.sync() {
-            // Waiting would hold up the other requests.
-            tracing::info!("the disk is behind: this Qwen4 answer is saved with the next one");
-            return Ok(());
+        while !self.sync() {
+            if !wait {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
         if self.failed.load(Relaxed) {
-            return Ok(());
+            return Ok(true);
         }
         let [a, b] = marks.map(|m| m.map_or(0, Mark::rows));
         let cuts = [n, a, b];
@@ -489,6 +496,6 @@ impl Journal {
             let _waiting = waiting;
             lineage.publish(index, &parts)
         }));
-        Ok(())
+        Ok(true)
     }
 }

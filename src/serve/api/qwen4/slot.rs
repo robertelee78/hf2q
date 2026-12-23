@@ -29,6 +29,8 @@ pub(super) struct Slot {
     /// The prompt ends a user's turn, not a tool step.
     turn: bool,
     busy: bool,
+    /// The disk was too far behind to save the last answer.
+    unsaved: bool,
     used: u64,
 }
 
@@ -182,12 +184,15 @@ impl Slot {
         }
     }
 
-    /// Slow, so only after the client has its answer.
-    pub(super) fn save(&mut self) {
+    /// Slow, so only after the client has its answer. Without `wait` it may be
+    /// left for `Conversations::save`.
+    pub(super) fn save(&mut self, wait: bool) {
+        self.unsaved = false;
         if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
             let first = self.marks.first().filter(|_| self.marks.len() > 1);
-            if let Err(error) = journal.save(cache, [first, self.marks.last()]) {
-                tracing::warn!("Qwen4 conversation not saved to disk: {error:#}");
+            match journal.save(cache, [first, self.marks.last()], wait) {
+                Ok(saved) => self.unsaved = !saved,
+                Err(error) => tracing::warn!("Qwen4 conversation not saved to disk: {error:#}"),
             }
         }
     }
@@ -252,6 +257,7 @@ impl Conversations {
                     want: Vec::new(),
                     turn: false,
                     busy: false,
+                    unsaved: false,
                     used: 0,
                 })
                 .collect(),
@@ -263,6 +269,12 @@ impl Conversations {
 
     pub(super) fn slot(&mut self, i: usize) -> &mut Slot {
         &mut self.slots[i]
+    }
+
+    /// Save the answers that the disk was not ready for. False if some remain.
+    pub(super) fn save(&mut self, wait: bool) -> bool {
+        self.slots.iter_mut().filter(|s| s.unsaved).for_each(|s| s.save(wait));
+        !self.slots.iter().any(|s| s.unsaved)
     }
 
     pub(super) fn blank(&self, device: &MlxDevice, rows: usize) -> Result<Cache> {
@@ -353,6 +365,9 @@ impl Conversations {
                     || full && slot.rows() - best.rows <= SMALL)
         });
         let dest = stays.unwrap_or(oldest);
+        if stays.is_none() && self.slots[dest].unsaved {
+            self.slots[dest].save(true);
+        }
         let source = match (stays, copied, own) {
             (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
             (None, None, Some(i)) => Some(Source::Slot(i)),
@@ -389,6 +404,7 @@ impl Conversations {
         }
         slot.turn = req.user;
         slot.busy = true;
+        slot.unsaved = false;
         slot.used = self.clock;
         Ok(Some((dest, cached)))
     }

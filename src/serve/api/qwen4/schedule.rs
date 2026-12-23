@@ -8,7 +8,10 @@ use super::{
 };
 use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+use std::{
+    sync::atomic::{AtomicBool, Ordering::Acquire},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 struct Waiting {
@@ -79,7 +82,7 @@ impl Schedule<'_, '_> {
         let slot = self.lane.conversations.slot(place.slot);
         slot.finish();
         turn.end(done);
-        slot.save();
+        slot.save(false);
     }
 
     /// Free the slots of clients that have gone.
@@ -171,11 +174,12 @@ impl Schedule<'_, '_> {
         let mut order = Vec::with_capacity(grants.len());
         let mut lanes = Vec::with_capacity(grants.len());
         let mut turns = Vec::with_capacity(grants.len());
+        let mut refused = None;
         for (i, Active { turn, place }) in self.active.iter_mut().enumerate() {
             if grants[i] == 0 {
                 continue;
             }
-            lanes.push(forward::Lane {
+            let next = forward::Lane {
                 slot: caches[place.slot].take().context("Qwen4 slot not active")?,
                 tokens: &place.tokens,
                 media: match demand[i] {
@@ -194,9 +198,21 @@ impl Schedule<'_, '_> {
                 } else {
                     place.depth.min(far).min(turn.left().saturating_sub(2))
                 },
-            });
+            };
+            // Only this request ends; the others run in the next window.
+            if let Err(error) = lane.graph.validate(&next) {
+                refused = Some((i, error));
+                break;
+            }
+            lanes.push(next);
             order.push(i);
             turns.push((turn, None));
+        }
+        if let Some((i, error)) = refused {
+            tracing::error!("Qwen4 request failed: {error:#}");
+            drop((lanes, turns, caches));
+            self.finish(i, None);
+            return Ok(());
         }
         let kept = lane
             .graph
@@ -251,7 +267,12 @@ impl Schedule<'_, '_> {
         shutdown: &AtomicBool,
     ) -> Result<()> {
         while !shutdown.load(Acquire) {
+            let saved = self.lane.conversations.save(false);
             if self.active.is_empty() && self.waiting.is_empty() {
+                if !saved && jobs.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let Some(job) = jobs.blocking_recv() else {
                     return Ok(());
                 };
@@ -284,6 +305,7 @@ pub(super) fn run(
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();
+    schedule.lane.conversations.save(true);
     let waiting = schedule.waiting.into_iter().map(|w| w.turn);
     for turn in waiting.chain(schedule.active.into_iter().map(|a| a.turn)) {
         turn.end(None);
