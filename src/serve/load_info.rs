@@ -55,8 +55,7 @@ pub enum ChatTemplateSource {
     GgufEmbedded,
     /// Operator override via `--chat-template` (CLI generate flag).
     CliOverride,
-    /// Hard-coded fallback (e.g. the Gemma4 API path's
-    /// `FALLBACK_GEMMA4_API_CHAT_TEMPLATE`).  The named string identifies
+    /// Hard-coded fallback (e.g. `GEMMA4`).  The named string identifies
     /// *which* fallback is in effect so the banner can name it without
     /// reaching back into `crate::serve::*` constants.
     HardcodedFallback {
@@ -1939,7 +1938,7 @@ mod tests {
             bos_token_id: gguf.metadata_u32("tokenizer.ggml.bos_token_id"),
             chat_template_source: chat_template_source(
                 &gguf,
-                Some("FALLBACK_GEMMA4_API_CHAT_TEMPLATE"),
+                Some("GEMMA4"),
             ),
             provenance: Provenance::External,
             vision_projector: None,
@@ -1958,7 +1957,7 @@ mod tests {
         assert!(matches!(
             info.chat_template_source,
             ChatTemplateSource::HardcodedFallback { name }
-                if name == "FALLBACK_GEMMA4_API_CHAT_TEMPLATE"
+                if name == "GEMMA4"
         ));
 
         let _ = std::fs::remove_file(&path);

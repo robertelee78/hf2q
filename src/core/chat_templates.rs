@@ -51,6 +51,9 @@ pub const QWEN3_CHATML: &str = include_str!("chat_templates/qwen3-chatml.jinja")
 pub const DEEPSEEK_V4_FLASH_0731: &str =
     include_str!("chat_templates/deepseek-v4-flash-0731.jinja");
 
+/// Google's published Gemma 4 chat template, for files that carry none.
+pub const GEMMA4: &str = include_str!("chat_templates/gemma4.jinja");
+
 /// Compile-time-known length of [`QWEN3_CHATML`]. The fixture's length
 /// must match the vendor's exactly — drift means someone trimmed or
 /// re-encoded the template, and the byte-identical guarantee fails.
@@ -93,6 +96,51 @@ pub fn arch_default_chat_template(arch: &str) -> Option<&'static str> {
     }
 }
 
+/// `{% generation %}` blocks only mark assistant text for training masks. They
+/// print their contents, as `{% if true %}` does.
+pub(crate) fn without_generation_marks(template: &str) -> std::borrow::Cow<'_, str> {
+    static MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").expect("valid pattern")
+    });
+    MARK.replace_all(template, |mark: &regex::Captures| {
+        let block = if mark.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {block} {}%}}", &mark[1], &mark[3])
+    })
+}
+
+/// The template to serve a model with: the file's own when it works, otherwise
+/// the family's, with one line that says why. A model never stops for its
+/// template. `None` for families whose chat encoding is built in.
+pub fn serving_chat_template(
+    arch: &str,
+    embedded: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let family = match arch {
+        "gemma4" => GEMMA4,
+        "qwen35" | "qwen35moe" => QWEN3_CHATML,
+        _ => return None,
+    };
+    let problem = match embedded {
+        None => "the file has no chat template".to_owned(),
+        Some(template) => {
+            let template = without_generation_marks(template);
+            match validate_tool_chat_template(arch, &template).and_then(|()| {
+                minijinja::Environment::new()
+                    .template_from_str(&template)
+                    .map(drop)
+                    .map_err(|error| format!("it does not parse: {error}"))
+            }) {
+                Ok(()) => return Some((template.into_owned(), None)),
+                Err(error) => format!("the file's chat template cannot be used ({error})"),
+            }
+        }
+    };
+    Some((
+        family.to_owned(),
+        Some(format!("{problem}; using the built-in {arch} template")),
+    ))
+}
+
 /// Verify that a serving template matches the native tool surface wired for
 /// an architecture. This is intentionally structural rather than hash-based:
 /// compatible external GGUFs may carry a newer vendor template, but they must
@@ -129,7 +177,7 @@ pub fn validate_tool_chat_template(arch: &str, template: &str) -> Result<(), Str
         Ok(())
     } else {
         Err(format!(
-            "{arch} tokenizer.chat_template is incompatible with its native tool parser; missing markers: {}",
+            "it lacks the {arch} markers {}",
             missing.join(", ")
         ))
     }

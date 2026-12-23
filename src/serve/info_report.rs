@@ -184,30 +184,30 @@ pub(super) fn print_report(report: &StaticInspection) {
     if let Some(path) = report.projector.as_deref() {
         println!("Projector: {}", path.display());
     }
-    if report.support.is_ok() {
-        println!(
-            "Static checks: family config, embedded tokenizer, serving chat contract, and tensor directory passed{}",
-            if report.projector.is_some() {
-                "; explicit projector binding passed"
-            } else {
-                ""
-            }
-        );
-    } else {
-        println!(
-            "Static checks: GGUF header and tensor directory parsed; serving rejection follows"
-        );
+    for notice in &report.notices {
+        println!("Note: {notice}");
     }
-    println!(
-        "Validation: static preflight (model tensor payloads not decoded or uploaded; Metal not initialized)"
-    );
-    match &report.support {
-        Ok(_) if report.projector.is_some() => println!("Serve support: ready (text + vision)"),
-        Ok(_) if report.vision.starts_with("supported by text model") => {
+    if let Some(speed) = &report.speed {
+        println!("Speed: {speed}");
+    }
+    println!("Validation: static preflight (header only; weights not read)");
+    // Three separate claims. A header cannot show damage inside the weights,
+    // so this command never says that they are sound.
+    println!("Readable: the header and every tensor's place in the file are");
+    match (&report.support, &report.fits) {
+        (Err(_), _) => {}
+        (Ok(_), Ok(())) => println!("Fits this machine: yes, as the only model loaded"),
+        (Ok(_), Err(_)) => println!("Fits this machine: no"),
+    }
+    println!("Loaded: not tried; serve loads the weights and checks them");
+    match (&report.support, &report.fits) {
+        (Ok(_), Err(reason)) => println!("Serve support: rejected — {reason:#}"),
+        (Ok(_), _) if report.projector.is_some() => println!("Serve support: ready (text + vision)"),
+        (Ok(_), _) if report.vision.starts_with("supported by text model") => {
             println!("Serve support: ready (text-only; vision requires --mmproj)")
         }
-        Ok(status) => println!("Serve support: {status}"),
-        Err(reason) => println!("Serve support: rejected — {reason:#}"),
+        (Ok(status), _) => println!("Serve support: {status}"),
+        (Err(reason), _) => println!("Serve support: rejected — {reason:#}"),
     }
 }
 

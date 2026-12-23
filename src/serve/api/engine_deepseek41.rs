@@ -56,11 +56,11 @@ pub(crate) fn glp_target(
     crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
 }
 
-/// Whether this host would draft, and has no drafter for the model yet.
+/// Whether this host would draft, and none lies beside the model yet.
 pub(crate) fn wants_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
     std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").is_none_or(|v| v != "off")
         && g6::host_matches()
-        && artifact::find_drafter(gguf, first_shard).is_none()
+        && artifact::drafter_beside(gguf, first_shard).is_none()
 }
 
 /// Check the reservation before HTTP stream gates and again at worker
@@ -145,6 +145,41 @@ pub(crate) fn preflight(
     mmproj: Option<&Path>,
 ) -> Result<artifact::Prepared> {
     artifact::inspect(gguf, path, Some(context), mmproj, true)
+}
+
+/// Everything a load reserves, for `info` and `serve` alike. The result is the
+/// same plan without the automatic drafter, for a host that cannot hold both.
+pub(crate) fn plan_load(
+    prepared: &mut artifact::Prepared,
+    plan: &mut ResourcePlan,
+    glp: Option<&crate::inference::glp::flash1017::Policy>,
+    persistent: bool,
+    kv_budget: Option<u64>,
+) -> Result<Option<ResourcePlan>> {
+    use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
+    let mut plain = prepared.plan_companions(plan, glp, persistent, kv_budget)?;
+    for plan in std::iter::once(&mut *plan).chain(&mut plain) {
+        let slots = plan.envelope.slots;
+        if let Some(policy) = glp {
+            let rows = plan.envelope.prefill_rows.min(u64::from(prepared.context));
+            crate::inference::glp::flash1017::plan(policy, plan, rows, slots)?;
+        }
+        if slots > 1 {
+            // The joint worker's openings live outside every slot.
+            plan.runtime_reserve_bytes = plan
+                .runtime_reserve_bytes
+                .checked_add(BUDGET as u64)
+                .context("shared prompt opening reserve overflow")?;
+        }
+    }
+    if let Some(budget) = kv_budget.filter(|&budget| budget != 0) {
+        ensure!(
+            budget >= plan.planned_kv_bytes,
+            "--kv-cache-budget {budget} cannot hold all {} slots ({} bytes at context {}); raise it, or lower --max-slots or --ctx",
+            plan.envelope.slots, plan.planned_kv_bytes, prepared.context
+        );
+    }
+    Ok(plain)
 }
 
 impl Deepseek41LoadedModel {
@@ -233,33 +268,16 @@ impl Deepseek41LoadedModel {
         };
         let limit = admission.as_ref().and_then(|(a, _)| a.config.kv_cache_budget_bytes);
         let persistent = admission.as_ref().is_some_and(|(_, o)| o.kv_persist_dir.is_some());
-        let mut plain = prepared.plan_companions(&mut plan, glp.as_ref(), persistent, limit)?;
-        if let Some(policy) = &glp {
-            let rows = plan.envelope.prefill_rows.min(u64::from(context));
-            crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
-            if let Some(plain) = &mut plain {
-                let rows = plain.envelope.prefill_rows.min(u64::from(context));
-                crate::inference::glp::flash1017::plan(policy, plain, rows, slots)?;
+        let mut plain = plan_load(&mut prepared, &mut plan, glp.as_ref(), persistent, limit)?;
+        if prepared.draft.is_some() {
+            if let Err(error) = prepared.verify_companions() {
+                // Only an automatic drafter has a plan without it.
+                let Some(without) = plain.take() else { return Err(error) };
+                tracing::warn!("the DSpark drafter cannot be used: {error:#}");
+                prepared.without_draft("drafter-unusable")?;
+                plan = without;
             }
         }
-        if slots > 1 {
-            // The joint worker's openings live outside every slot.
-            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
-            for plan in std::iter::once(&mut plan).chain(&mut plain) {
-                plan.runtime_reserve_bytes = plan
-                    .runtime_reserve_bytes
-                    .checked_add(BUDGET as u64)
-                    .context("shared prompt opening reserve overflow")?;
-            }
-        }
-        if let Some(limit) = limit {
-            ensure!(
-                limit == 0 || limit >= plan.planned_kv_bytes,
-                "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold all {slots} slots ({} bytes at context {context})",
-                plan.planned_kv_bytes
-            );
-        }
-        prepared.verify_companions()?;
 
         let model_id = gguf
             .metadata_string("general.name")
@@ -283,16 +301,6 @@ impl Deepseek41LoadedModel {
             }
         } else {
             plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
-        }
-        if let Some(reason) = prepared.routes.dropped_draft() {
-            tracing::warn!(
-                "speculative decoding is off ({reason}); replies will be about half as fast{}",
-                if reason.ends_with("capacity") || reason == "kv-budget" {
-                    ". A smaller --ctx, fewer --max-slots or a smaller quantization makes room for it"
-                } else {
-                    ""
-                }
-            );
         }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(

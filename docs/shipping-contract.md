@@ -59,6 +59,11 @@ larger saved `max_slots` uses four and says so. GLP remains opt-in through
 `--glp`. `hf2q convert` for V4.1 accepts only the DeepSeek-V4.1-Flash-1214
 source release; that limit does not apply to serving other publishers' GGUFs.
 
+`hf2q info` and `hf2q serve` make the same check and give the same reason. A
+missing or unusable extra, such as a drafter or a chat template, costs one line
+and never blocks the model. [storage-types.md](storage-types.md) lists the
+storage types each family runs.
+
 **Anything not listed in Category 1, its explicitly named appendices, or
 Categories 2–3 below may be removed or relocated without notice** — it is not
 part of the supported surface. Support is per operation; conversion support
@@ -82,7 +87,7 @@ family's graph, cache, or scheduler contract by approximation.
 | Legacy Qwen 3 MoE (`qwen3moe`) | Supported | None | Conversion-only. It is not silently routed through the `qwen35moe` runtime. |
 | Standalone Qwen3-VL dense (`qwen3vl` / `qwen3_vl`) | Supported | None | CLI generation and server startup fail closed before loading weights pending the ADR-041 engine seam. Qwen3-VL MoE conversion/runtime is unsupported. This is distinct from the qualified Qwen3.8 text/projector pair. |
 | DeepSeek-V4 (`deepseek4`) | Supported | CLI generation and OpenAI-compatible chat, SSE, tools, and retained-prefix reuse | Uses the DeepSeek-V4 graph and compressed-cache contract only. No embedding path: `/v1/embeddings` against a DeepSeek-V4 serve returns 400 `embeddings_unsupported` (ADR-062 D2) until an embedding path lands. |
-| DeepSeek-V4.1-Flash-1214 (`deepseek41`) | Audited `deepseek41-mxfp4-lossless` profile | Native OpenAI-compatible chat, SSE, tools, retained-prefix reuse and checkpoint-bound standard GLP | Four-slot 1M capacity is source/artifact/hardware-bound. No 0731 fallback, standalone generation or embeddings. Other profiles keep their existing gates. |
+| DeepSeek-V4.1-Flash-1214 (`deepseek41`) | Audited `deepseek41-mxfp4-lossless` profile | Text CLI generation on the serving engine and native OpenAI-compatible chat, SSE, tools, retained-prefix reuse and checkpoint-bound standard GLP | Four-slot 1M capacity is source/artifact/hardware-bound. No 0731 fallback or embeddings. Other profiles keep their existing gates. |
 | BERT / Nomic-BERT (`bert`, `nomic-bert`) | Supported | OpenAI-compatible `/v1/embeddings` when loaded with `--embedding-model` | Embeddings-only; no chat generation. |
 | Llama 3 / MiniMax M2.7 (`llama`, `minimax_m2`) | Supported | None | Conversion-only; no native generation or serving graph. |
 
@@ -107,8 +112,8 @@ Each configured slot has its own full logical context; four slots do not divide
 a single 1M grant. Default route selection and fallback reasons appear under
 `measurement_snapshot.active_controls.default_routes` in `/hf2q/v1/runtime`.
 Eligible plain serving and the audited L40 GLP composition retain automatic
-native DSpark. The complete generation must include its bound DSpark and
-projector companions. GLP retains the generic 2,048-row graph; it does not
+native DSpark. A missing or unusable drafter or projector does not block the
+model; one line says so. GLP retains the generic 2,048-row graph; it does not
 inherit the plain route's wide-solo allocation profile.
 `HF2Q_DEEPSEEK41_SPECULATION=off` disables drafting only. The exhaustive
 composition matrix and DFlash2 are deferred, not passed.
@@ -121,7 +126,7 @@ published without its image routing weights cannot answer image questions, and
 the load says so. Drafting stays on with vision. When memory admission has to
 drop the drafter, startup prints the reason. Image spans count against context
 and oversized requests are rejected.
-Standalone Flash-1214 generation remains unsupported.
+`hf2q generate` runs one text prompt on the same engine and drafter as `serve`.
 
 ### Default route of a DFlash2 target (ADR-067 D6)
 
@@ -466,7 +471,6 @@ Unqualified DeepSeek-V4.1 conversion and serving profiles retain this
 acknowledgement and their existing refusal checks. The qualified lossless
 Flash-1214 profile is described in Category 1; catalog membership or an
 experimental acknowledgement never selects the 0731 graph as a fallback.
-Standalone Flash-1214 generation remains unsupported.
 
 | Var | Unsafe-ack | Purpose |
 |---|---|---|

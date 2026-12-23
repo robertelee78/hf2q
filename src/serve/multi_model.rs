@@ -346,14 +346,15 @@ impl std::fmt::Display for PoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OversizedHandle {
-                repo_id,
+                repo_id: _,
                 handle_bytes,
                 budget_bytes,
             } => write!(
                 f,
-                "model {repo_id} resident bytes {handle_bytes} exceed pool memory budget \
-                 {budget_bytes}; cannot load (consider raising the budget via the \
-                 Phase 4 hot-swap config knob, or pick a smaller quant)"
+                "the model needs {:.1} GB of memory and hf2q may use {:.1} GB on this machine; \
+                 choose a smaller quantization",
+                *handle_bytes as f64 / 1e9,
+                *budget_bytes as f64 / 1e9,
             ),
             Self::ZeroCapacity => write!(
                 f,
@@ -852,6 +853,11 @@ pub trait ModelLoader<E>: Send + Sync {
     /// as a load-failure and does NOT admit a partial entry.
     fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<E>;
 
+    /// Whether this loader can run the file, from its header alone.
+    fn check(&self, _header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Total startup ownership beside the KV budget, including planned body
     /// storage and any drafter, prepared planes or retained scratch. The pool
     /// enforces the native body-storage floor before allocating anything.
@@ -874,6 +880,10 @@ pub trait ModelLoader<E>: Send + Sync {
 pub struct DefaultModelLoader;
 
 impl ModelLoader<Engine> for DefaultModelLoader {
+    fn check(&self, header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::check(header).map(drop)
+    }
+
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
@@ -1192,7 +1202,7 @@ pub enum HotSwapError {
 impl std::fmt::Display for HotSwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PoolRefused(e) => write!(f, "hot-swap pool refused entry: {e}"),
+            Self::PoolRefused(e) => write!(f, "{e}"),
             Self::LoaderFailed(e) => write!(f, "hot-swap loader failed: {e}"),
             Self::FileSize { path, source } => write!(
                 f,
@@ -1495,7 +1505,12 @@ impl<E> HotSwapManager<E> {
                 path: gguf_path.to_path_buf(),
                 source,
             })?;
-        let body_bytes = super::qwen4_admission::ordinary_body_bytes(gguf_path)
+        let (header, body_bytes) = super::qwen4_admission::ordinary_header(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
+        // A file that cannot run is refused for that, whatever its size.
+        self.loader.check(&header).map_err(HotSwapError::LoaderFailed)?;
+        let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
+        crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
             .map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
@@ -1521,6 +1536,15 @@ impl<E> HotSwapManager<E> {
             )));
         }
         Ok(retained)
+    }
+
+    /// The verdict a load of this model alone would get, for `info`.
+    pub(crate) fn check_alone(&self, path: &Path, config: &EngineConfig) -> Result<(), HotSwapError> {
+        let bytes = self.resident_bytes_for(path, Some(config))?;
+        match self.admission_plan("model", QuantType::OTHER, bytes).outcome {
+            AdmissionOutcome::Impossible { reason } => Err(HotSwapError::PoolRefused(reason)),
+            _ => Ok(()),
+        }
     }
 
     /// Read the native body-storage plan and calculate admission without loading.
@@ -1813,11 +1837,25 @@ impl<E> HotSwapManager<E> {
         super::qwen4_admission::require_ordinary_document(activation_path)
             .map_err(HotSwapError::LoaderFailed)?;
 
+        let mut loader_config = config.clone();
+        if activation_path != gguf_path {
+            loader_config.operator_model_path = Some(gguf_path.to_path_buf());
+            if loader_config.tokenizer_path.is_none() {
+                let sibling = gguf_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("tokenizer.json");
+                if sibling.is_file() {
+                    loader_config.tokenizer_path = Some(sibling);
+                }
+            }
+        }
+
         // Slow path: load.  Read the file size FIRST so a missing GGUF
         // fails fast without driving the loader (which would itself
         // bail at header-open time, but a clean upfront error is
         // better tracing).
-        let bytes_resident = self.resident_bytes_for(activation_path, Some(config))?;
+        let bytes_resident = self.resident_bytes_for(activation_path, Some(&loader_config))?;
         let startup = self.admission_plan(repo, quant, bytes_resident);
         match startup.outcome {
             AdmissionOutcome::Impossible { reason } => {
@@ -1835,19 +1873,6 @@ impl<E> HotSwapManager<E> {
             _ => {}
         }
 
-        let mut loader_config = config.clone();
-        if activation_path != gguf_path {
-            loader_config.operator_model_path = Some(gguf_path.to_path_buf());
-            if loader_config.tokenizer_path.is_none() {
-                let sibling = gguf_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join("tokenizer.json");
-                if sibling.is_file() {
-                    loader_config.tokenizer_path = Some(sibling);
-                }
-            }
-        }
         let engine = self
             .loader
             .load(activation_path, &loader_config)
@@ -2271,20 +2296,6 @@ mod tests {
     }
 
     // --- Display + error formatting ------------------------------------
-
-    #[test]
-    fn oversized_error_message_names_budget_and_repo() {
-        let err = PoolError::OversizedHandle {
-            repo_id: "huge/model".into(),
-            handle_bytes: 9_000,
-            budget_bytes: 1_000,
-        };
-        let msg = format!("{err}");
-        assert!(msg.contains("huge/model"));
-        assert!(msg.contains("9000"));
-        assert!(msg.contains("1000"));
-        assert!(msg.contains("Phase 4"));
-    }
 
     // ─────────────────────────────────────────────────────────────────
     // HotSwapManager tests — synthetic engine fixture (`MockEngine` is

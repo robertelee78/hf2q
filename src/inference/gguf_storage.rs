@@ -15,9 +15,36 @@ pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    let mut gguf = GgufFile::open(native_path)?;
+    let mut gguf = GgufFile::open(native_path).map_err(|error| explain(error, native_path))?;
     gguf = join_local_engram(gguf, native_path)?;
     Ok(prepare(gguf)?)
+}
+
+/// The reader's own words, unless hf2q can say more plainly what the file is.
+fn explain(error: mlx_native::MlxError, path: &Path) -> anyhow::Error {
+    let text = error.to_string();
+    let tensor = text.split('\'').nth(1).unwrap_or("a tensor");
+    let kind = if let Some((_, id)) = text.split_once("unsupported GGML type ID ") {
+        let id = id.trim();
+        match id {
+            "3" => "Q4_1".to_owned(),
+            "24" => "I8".to_owned(),
+            "27" => "I64".to_owned(),
+            "28" => "F64".to_owned(),
+            "34" => "TQ1_0".to_owned(),
+            "35" => "TQ2_0".to_owned(),
+            _ => format!("type {id}, which is not a standard GGUF type"),
+        }
+    } else if text.contains("NVFP4 requires") {
+        "NVFP4".to_owned()
+    } else if holds_only_engram(path) {
+        return anyhow::anyhow!(
+            "this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model"
+        );
+    } else {
+        return error.into();
+    };
+    anyhow::anyhow!("hf2q cannot read {tensor}: it is stored as {kind}")
 }
 
 /// Join the table published beside a model that lacks one.

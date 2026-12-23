@@ -248,7 +248,7 @@ fn canonical_policy_startup_raw_plus_prepared_peak_has_no_kv_or_drafter_credit()
         .unwrap().profile_label(), "full");
     let short = HostFacts { available_bytes: exact.available_bytes - 1, ..exact };
     assert!(decide(&facts, short, &env(&[]), &Store::cached(), &|_| None)
-        .unwrap_err().to_string().contains("mandatory canonical expert phase does not fit"));
+        .unwrap_err().to_string().contains("the model needs"));
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn mandatory_canonical_prior_admission_checks_both_bounds_without_a_drafter() {
             HostFacts { resident_bytes: resident + 1, ..exact },
         ] {
             let error = decide(&facts, short, &env(pairs), store, &|_| None).unwrap_err();
-            assert!(error.to_string().contains("mandatory canonical expert phase does not fit"));
+            assert!(error.to_string().contains("the model needs"));
         }
     };
     assert_boundary(&[(DFLASH2_ENV, "0")], &Untouched);
@@ -314,7 +314,7 @@ fn auto_memory_fallback_cannot_bypass_mandatory_canonical_admission() {
         HostFacts { physical_bytes: exact.physical_bytes - 1, ..exact },
     ] {
         assert!(decide(&facts, short, &environment, &Store::cached(), &|_| None)
-            .unwrap_err().to_string().contains("mandatory canonical expert phase does not fit"));
+            .unwrap_err().to_string().contains("the model needs"));
     }
 }
 
@@ -2566,7 +2566,7 @@ fn mtp_shared_weights_do_not_displace_the_full_target_profile() {
             &facts, short_host, &environment, &Store::cached(), &|_| None,
         ).expect_err("optional fallback cannot waive mandatory canonical startup");
         assert!(
-            error.to_string().contains("mandatory canonical expert phase does not fit"),
+            error.to_string().contains("the model needs"),
             "{error}"
         );
     } else {

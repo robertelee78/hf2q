@@ -60,6 +60,18 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+/// Whether the plan fits, for `info` and `serve` alike.
+pub(crate) fn require_fit(plan: &ResourcePlan, capacity: &CapacitySnapshot) -> Result<()> {
+    if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
+        // L4 adds no hosted admission contract for optional 0731 routes.
+        // Keep established generic admission, reject impossible known
+        // terms, and never turn incomplete accounting into a fit claim.
+        plan.refuse_deficit(capacity)
+    } else {
+        plan.require_admission(capacity)
+    }
+}
+
 /// A real loading reservation, not an optional approval callback. Diagnostic
 /// constructors have no serving ledger; the serving factory always supplies it.
 pub(crate) struct ServingAdmission<'a> {
@@ -95,41 +107,22 @@ impl ServingAdmission<'_> {
         device: &MlxDevice,
         plain: Option<&'a ResourcePlan>,
     ) -> Result<bool> {
-        let terms = |p: &ResourcePlan| -> Result<_> {
-            Ok((p.weight_commitment_bytes()?, p.kv_commitment_bytes()?, p.runtime_commitment_bytes()?))
-        };
-        let (weights, kv, runtime) = terms(plan)?;
-        let alternative = plain.map(terms).transpose()?;
         let mut used_plain = false;
         let mut sampled = None;
         let commitment = self
             .reservation
             .revalidate_loading_commitment(|other, current| {
-                let (mut updated, own_extra) = revised_commitment(current, weights, kv, runtime)?;
-                let mut capacity =
-                    CapacitySnapshot::for_device(device)?.with_promises(other, own_extra)?;
-                capacity.physical_memory_bytes()?;
-                if let Some((fallback, (w, k, r))) = plain.zip(alternative) {
+                let host = CapacitySnapshot::for_device(device)?;
+                host.physical_memory_bytes()?;
+                let (mut updated, mut capacity) = charge(plan, current, other, &host)?;
+                if let Some(fallback) = plain {
                     if plan.assess(&capacity)?.status == ResourceStatus::Insufficient {
-                        let (revised, extra) = revised_commitment(current, w, k, r)?;
-                        capacity = capacity.with_promises(other, extra)?;
-                        updated = revised;
+                        (updated, capacity) = charge(fallback, current, other, &host)?;
                         plan = fallback;
                         used_plain = true;
                     }
                 }
-                if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
-                    // L4 adds no hosted admission contract for optional 0731 routes.
-                    // Keep established generic admission, reject impossible known
-                    // terms, and never turn incomplete accounting into a fit claim.
-                    ensure!(
-                        plan.assess(&capacity)?.status != ResourceStatus::Insufficient,
-                        "DeepSeek known resource terms exceed capacity\n{}",
-                        plan.report(&capacity, None)?
-                    );
-                } else {
-                    plan.require_admission(&capacity)?;
-                }
+                require_fit(plan, &capacity)?;
                 sampled = Some(capacity);
                 Ok(updated)
             })?;
@@ -141,6 +134,24 @@ impl ServingAdmission<'_> {
         tracing::info!(%report, "DeepSeek pre-mapping resource accounting");
         Ok(used_plain)
     }
+}
+
+/// What a load of `plan` commits to, and the host as that load finds it. Room
+/// set aside beyond the plan, such as a larger `--kv-cache-budget`, is taken.
+/// `info` asks the same question with nothing else loaded.
+pub(crate) fn charge(
+    plan: &ResourcePlan,
+    current: Commitment,
+    other: u64,
+    host: &CapacitySnapshot,
+) -> Result<(Commitment, CapacitySnapshot)> {
+    let (updated, own_extra) = revised_commitment(
+        current,
+        plan.weight_commitment_bytes()?,
+        plan.kv_commitment_bytes()?,
+        plan.runtime_commitment_bytes()?,
+    )?;
+    Ok((updated, host.clone().with_promises(other, own_extra)?))
 }
 
 fn revised_commitment(
