@@ -148,6 +148,38 @@ pub(crate) fn preflight(
     artifact::inspect(gguf, path, Some(context), mmproj, g6::Gpu::expected())
 }
 
+/// Weights a load of `path` will hold, for the pool that shares memory between
+/// models. Header reads only. A model that cannot load has no answer here; the
+/// loader then gives the reason.
+pub(crate) fn resident_weight_bytes(
+    path: &Path,
+    config: Option<&crate::serve::multi_model::EngineConfig>,
+) -> Result<u64> {
+    let gguf = gguf_storage::open(path)?;
+    let context = crate::serve::operator_settings::resolve_context_for_gguf(
+        &gguf, config.and_then(|c| c.requested_context),
+    ).map_err(anyhow::Error::msg)?;
+    let mut prepared = artifact::inspect(
+        &gguf, path, Some(context.effective_tokens),
+        config.and_then(|c| c.mmproj_path.as_deref()), g6::Gpu::expected(),
+    )?.with_graft(config.and_then(|c| c.kv_graft_path.as_deref()), &gguf)?;
+    let mode = config.map_or(EngineMode::SlotAware { max_slots: 4 }, |c| c.engine_mode);
+    let want = Request {
+        slots: crate::serve::deepseek41_slots(crate::serve::deepseek41_mode(mode)),
+        slots_set: config.is_some_and(|c| !c.slots_by_default),
+        context_set: config.is_some_and(|c| c.requested_context.is_some()),
+        persistent: config.is_some_and(|c| c.kv_persist_dir.is_some()),
+        kv_budget: config.and_then(|c| c.kv_cache_budget_bytes),
+    };
+    let capacity = CapacitySnapshot::for_info();
+    let fit = prepared.fit(&gguf, None, &want, |plan| {
+        ensure!(!plan.assess(&capacity)?.violates_physical, "too little memory");
+        Ok(())
+    })?;
+    fit.refused.map_or(Ok(()), Err)?;
+    fit.plan.weight_commitment_bytes()
+}
+
 impl Deepseek41LoadedModel {
     pub(super) fn adaptive_draft(&self) -> bool {
         self.plain_cost.is_some()

@@ -98,7 +98,7 @@ mod deepseek41;
 mod deepseek41_tests;
 #[path = "cli_driver/deepseek41_projector.rs"]
 mod deepseek41_projector;
-mod split_transaction;
+pub(super) mod split_transaction;
 mod split_conversion;
 mod dspark;
 mod streaming;

@@ -448,7 +448,7 @@ impl ResourcePlan {
     }
 }
 
-fn is_v41_elementwise(name: &str) -> bool {
+pub(crate) fn is_v41_elementwise(name: &str) -> bool {
     name.ends_with("_norm.weight")
         || name.ends_with(".k_norm.weight")
         || name.ends_with("_sinks.weight")

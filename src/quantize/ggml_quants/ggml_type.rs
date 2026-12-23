@@ -45,6 +45,9 @@ pub enum GgmlType {
     TQ1_0 = 34,
     TQ2_0 = 35,
     MXFP4 = 39,
+    /// Storage only. Requires the Inkling encoding marker and outer companions;
+    /// never inferred from an unqualified wire ID or a generic quant policy.
+    NVFP4 = 40,
     /// Fork type 43 only; upstream F8_E4M3 is a different layout.
     /// GGUF readers must disambiguate using the encoding marker and extent.
     MXFP8 = 43,
@@ -66,6 +69,7 @@ impl GgmlType {
             | GgmlType::IQ4_NL
             | GgmlType::MXFP4
             | GgmlType::MXFP8 => 32,
+            GgmlType::NVFP4 => 64,
             GgmlType::Q2_K
             | GgmlType::Q3_K
             | GgmlType::Q4_K
@@ -120,6 +124,7 @@ impl GgmlType {
             GgmlType::TQ1_0 => 54,
             GgmlType::TQ2_0 => 66,
             GgmlType::MXFP4 => 17, // u8 scale + 16 nibbles
+            GgmlType::NVFP4 => 36, // 4 E4M3 scales + 4 groups of 16 E2M1 lanes
             GgmlType::MXFP8 => 33, // u8 E8M0 + 32 original E4M3 codes
         }
     }
@@ -169,13 +174,14 @@ impl GgmlType {
             GgmlType::TQ1_0 => "tq1_0",
             GgmlType::TQ2_0 => "tq2_0",
             GgmlType::MXFP4 => "mxfp4",
+            GgmlType::NVFP4 => "nvfp4",
             GgmlType::MXFP8 => "mxfp8",
         }
     }
 
     /// Case-insensitive parse of a `GgmlType` name.
     ///
-    /// Accepts the canonical lowercase tokens from [`Self::name`] AND
+    /// Accepts quantization policy tokens (not storage-only NVFP4) and
     /// the uppercase variants emitted by `mudler/apex-quant`'s
     /// `configs/<model>_<tier>.txt` files (e.g. `Q5_K`, `Q6_K`, `Q8_0`).
     /// Used by the ADR-033 §9 mudler-config parser to lift the vendored

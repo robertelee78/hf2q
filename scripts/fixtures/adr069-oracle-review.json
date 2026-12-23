@@ -1,0 +1,255 @@
+{
+  "artifact_sha256": {
+    "bf16.media.safetensors": "80b3a4b5a81ee1261cbf7b40141062c4f20f8a5499f529c2c840b0e71625df58",
+    "bf16.prefill.safetensors": "87c0c2fca5560807b5e86d5f24cf1763fa34ca1974b14f43de6570badec1ea06",
+    "bf16.serial.safetensors": "8fe9fd2548088e3c6a98f9a4e7b22a760e54c6396e5e845f3deb0d4549378416",
+    "bf16.split.safetensors": "4870a53e13edafd27ba66b714a0d0720927849b4b6ce380a68df1f3ac69d1f3d",
+    "checkpoint/model.safetensors": "476f4d9a9c532ec61590822cc17b42803b2157b937d6a7fb5adacc334141e2c9",
+    "controls.safetensors": "b1d607b5eea65dfdc0757dcb619fb21e31966adda01ccf5b33b6b4f3e6334c0a",
+    "f32.media.safetensors": "374b759968e32dcd8171b86b644c02484bfbf8d42894137d764d8120da28af00",
+    "f32.prefill.safetensors": "8857a6f0ef6d71ef3d28edbbffb0d1e30dba01773bc61313a589624ef876bd91",
+    "f32.serial.safetensors": "80ad368c6451b2b49ba869daf80f6d199fbdeaf55e0e7085a71627b0898da6fc",
+    "f32.split.safetensors": "4b85e7c96d9c6b59c1b9b0a480717b10df5e892b119bdd886ed7f57da0e4dd55",
+    "per-site.json": "c55d2603e5682129243775e68e7b7b2ad66efe178cb26f6f302dd3594e6a8079",
+    "real.safetensors": "cba96094680a2dfa83f11ac7f1efb6358762151bd8151df41e9627c0fa1e682f"
+  },
+  "comparison": {
+    "bf16.serial": {
+      "changes": {},
+      "logits": {
+        "max_abs": 0.0,
+        "rms": 0.0
+      },
+      "max_abs": 4.190951585769653e-09,
+      "mtp": {
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "top1_changes": 0
+      },
+      "target": {
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "top1_changes": 0
+      }
+    },
+    "bf16.split": {
+      "changes": {},
+      "logits": {
+        "max_abs": 0.0,
+        "rms": 0.0
+      },
+      "max_abs": 4.190951585769653e-09,
+      "mtp": {
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "top1_changes": 0
+      },
+      "target": {
+        "max_kl": 0.0,
+        "mean_kl": 0.0,
+        "top1_changes": 0
+      }
+    },
+    "f32.serial": {
+      "changes": {},
+      "logits": {
+        "max_abs": 1.1920928955078125e-06,
+        "rms": 1.1284402745559419e-07
+      },
+      "max_abs": 4.291534423828125e-06,
+      "mtp": {
+        "max_kl": 1.2494384535595932e-14,
+        "mean_kl": 3.1767200345967742e-15,
+        "top1_changes": 0
+      },
+      "target": {
+        "max_kl": 4.397807154492621e-14,
+        "mean_kl": 6.363146319043008e-15,
+        "top1_changes": 0
+      }
+    },
+    "f32.split": {
+      "changes": {},
+      "logits": {
+        "max_abs": 1.0263174772262573e-06,
+        "rms": 1.0556594531863084e-07
+      },
+      "max_abs": 4.76837158203125e-06,
+      "mtp": {
+        "max_kl": 1.1183173787288968e-14,
+        "mean_kl": 2.6839588561115363e-15,
+        "top1_changes": 0
+      },
+      "target": {
+        "max_kl": 3.310526309315854e-14,
+        "mean_kl": 5.569551786950167e-15,
+        "top1_changes": 0
+      }
+    },
+    "rounding.prefill": {
+      "changes": {
+        "0.experts": 3,
+        "2.experts": 1,
+        "3.experts": 2,
+        "mtp.top1": 1,
+        "top1": 1
+      },
+      "logits": {
+        "cast_only": {
+          "max_abs": 0.001953125,
+          "rms": 0.0002959313860628754
+        },
+        "live_vs_cast": {
+          "max_abs": 0.0462646484375,
+          "rms": 0.004604458808898926
+        },
+        "max_abs": 0.046211495995521545,
+        "rms": 0.004595072939991951
+      },
+      "max_abs": 0.1613660454750061,
+      "mtp": {
+        "max_kl": 2.3870058840781965e-05,
+        "mean_kl": 4.341202191627981e-06,
+        "top1_changes": 1
+      },
+      "target": {
+        "max_kl": 6.790720777093118e-05,
+        "mean_kl": 1.0545482782682003e-05,
+        "top1_changes": 1
+      }
+    }
+  },
+  "environment": {
+    "arch": "arm64",
+    "compiler": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+    "python": "3.13.12",
+    "safetensors": "0.8.0",
+    "system": "Darwin",
+    "threads": 1,
+    "torch": "2.11.0"
+  },
+  "fault_controls": {
+    "final_vs_next": 0.1111140251159668,
+    "mean_epsilon": 0.01574789732694626,
+    "mean_vs_final": 0.8102691769599915,
+    "mean_vs_next": 0.8295727372169495,
+    "modulo": 0.03046063892543316,
+    "omit_mixer": {
+      "max_kl": 0.006141339217746604,
+      "mean_kl": 0.0019356061916188415,
+      "top1_changes": 2
+    },
+    "omit_mixer_max_abs": 0.4340730905532837,
+    "video_as_image_hash_changes": 79
+  },
+  "files": 23,
+  "findings": {
+    "external_taps": "Incompatible: P pre-block stream mean, V post-block trained final mixer, Gufo next-block attention read (+1). Training correspondence inconclusive; none is the native MTP residual.",
+    "mtp": "T ignores mtp.*. MT global pre_fc_norm_hidden over pre-collapse streams, separate projected token, own indexed layer and collapse; CPU tensor adapter, not an MLX run.",
+    "padding": "T eager mask uses finite dtype minimum. A fully masked attention row has no selected columns but softmax can be uniform. Do not infer a valid token or zero output.",
+    "quantization": "Source is BF16 plus I64 controls. P block Q8_0 and Q4_K references are codec inputs, not C3 mixed-profile qualification."
+  },
+  "independent_source_review": "separate review required; not implied by this proof",
+  "quantization_error": {
+    "q4_K": {
+      "max_abs": 4.60888671875,
+      "rms": 0.9311837553977966
+    },
+    "q8_0": {
+      "max_abs": 0.5,
+      "rms": 0.1740979701280594
+    }
+  },
+  "real": {
+    "ranges_sha256": "c7725f1bf6d09ac641683b727e911fec1e612a4bcdfd4ff388ec5c49ac51a52d",
+    "unique_bytes": 481386136,
+    "unique_ranges": 391
+  },
+  "recipe_sha256": "5ebdafed4099f4c54a2f415eacf0e7c63c6c2ee1f17d21d444882d9ea354b520",
+  "schema": "hf2q.adr069-oracle.v1",
+  "summary_sha256": "8c40ac23baa0dd18b36062c7595932030cfb3abc7fe6d0713366270c7941636a",
+  "target": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "tensors": 1462,
+  "two_processes_byte_identical": true,
+  "witnesses": {
+    "first_image_rows": [
+      2433580,
+      11376343,
+      26914930,
+      32304218,
+      47323920,
+      54031752,
+      60423762,
+      70685050,
+      87230083,
+      93744912,
+      109709590,
+      110504452,
+      123229065,
+      139309936,
+      148741475,
+      159482638
+    ],
+    "first_video_rows": [
+      3908742,
+      12654259,
+      24114780,
+      31445894,
+      48407710,
+      56442477,
+      61411659,
+      74942848,
+      89090637,
+      96059160,
+      103386977,
+      114637316,
+      121302659,
+      134810523,
+      140015684,
+      153515431
+    ],
+    "moe_256_equal_scores": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "ple_layer_ordinal": [
+      1,
+      0
+    ],
+    "qsa_visible_at_2049_to_2053": [
+      2049,
+      2050,
+      2051,
+      2048,
+      2049
+    ],
+    "real_gdn_state": [
+      1,
+      32,
+      128,
+      128
+    ],
+    "real_mtp_handoff": [
+      1,
+      1,
+      8192
+    ],
+    "real_qsa_pool": [
+      1,
+      2,
+      128
+    ],
+    "real_qsa_query": [
+      1,
+      9,
+      16,
+      256
+    ]
+  }
+}

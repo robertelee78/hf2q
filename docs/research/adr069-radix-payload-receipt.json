@@ -1,0 +1,35 @@
+{
+  "bytes": 790345432,
+  "chunk_bytes": 8388608,
+  "files": {
+    ".gitattributes": {
+      "git_blob_sha1": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+      "size": 1519
+    },
+    "LICENSE": {
+      "git_blob_sha1": "1c378baa9a808a6b8bf85301a1d9ca2cc0565281",
+      "sha256": "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea",
+      "size": 11539
+    },
+    "README.md": {
+      "git_blob_sha1": "df4616bf5a65f2316776e03518f2a2f56b6b5b31",
+      "sha256": "326c15966794cc99291f2d9236fdd29912b8cea5ef6c1b1098c8bac00447ce13",
+      "size": 3950
+    },
+    "config.json": {
+      "git_blob_sha1": "b2daeb1fd1a7ba4cd3949be7a999338747fe97ee",
+      "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+      "size": 2072
+    },
+    "model.safetensors": {
+      "git_blob_sha1": "ecb2c6bf88ccbec36487d363b7cf949c05a36ab4",
+      "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+      "size": 790326352
+    }
+  },
+  "lock_sha256": "41b2de40c219f64958df56214439165d6135edc1f0549fc93587346b3ce7162c",
+  "proof": "fresh-local-payload-hashes",
+  "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8"
+}

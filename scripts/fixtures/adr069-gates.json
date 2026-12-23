@@ -1,0 +1,94 @@
+{
+  "schema": "hf2q.adr069.gates.v2",
+  "amendment": {
+    "decision": "https://github.com/robertelee78/hf2q/issues/1011#issuecomment-7714318086",
+    "previous_sha256": "f6433ad56c86fdcfb8450ddbd6a7fe961715f78e18a723e6454e1a3d5886c8bc",
+    "scope": "Compare intermediate arithmetic at matching precision. Retain both cross-precision comparisons and their original threshold breaches as diagnostics. Replays of previous observations are diagnostic only; rerun after reviewed integration."
+  },
+  "scope": "ADR-069 B3. Require every applicable cell independently. No grandfathering, averaging away failures, substitutions or post-hoc widening. Any shortfall stays held pending explicit product-owner amendment, new seal and full rerun.",
+  "effective": "after independently accepted integration of the exact file; each candidate observation must postdate that merge, the signed cell plan, frozen ceilings and A/A. Retain SHA256 of this file, merge SHA and immutable UTC observation provenance with every receipt.",
+  "inputs_sha256": {
+    "scripts/adr069_calibrate.py": "33094cc8e705b63ac92257ccdb441ca3b7f5bef58c46b4c139dc6306571c7066",
+    "scripts/four_agent/adr069_gates.py": "24676d08304294b383caca893cd7e2b6496920ab423aa3f7e6146c1884ea99d8",
+    "scripts/four_agent/adr069_precision.py": "488a8d47b538c36439b93dc9b971c8e6f2c85eb12913a6ff2e2e17281e0cba60",
+    "scripts/four_agent/family_comparison.py": "968a2b1728d040c90c5cc52fdebce81f8741b0fc4740aaa77b688ac2c4ad19ce",
+    "docs/research/adr069-reference-runtime-receipt.json": "4ec0788c56680255e4baaee11f33134c6c0b08e60ae06899f54adce02caed7c5",
+    "scripts/fixtures/adr069-oracle.json": "5ebdafed4099f4c54a2f415eacf0e7c63c6c2ee1f17d21d444882d9ea354b520",
+    "scripts/fixtures/adr069-oracle-review.json": "97c8eeb519333127f79ba389f7e3a0715de7efacf7e2cdcdfbe6051f3462126e",
+    "scripts/four_agent/fixtures/canonical-coding-requests.json": "1643af68f5be6118ab2c83a386027564fcd9954ab284d1cc1fbcba544fe053ff",
+    "scripts/four_agent/fixtures/coding-instances.json": "21ae50514573a714d288a500a6d747401dfa5c745d8298039376fc52a3048d81",
+    "scripts/four_agent/q3_stats.py": "28e6155baf04bc7898dd4a6010e3d2065931844dc4dd17360de69f62d92c5fbd"
+  },
+  "host": {
+    "hardware": "Mac17,6 Apple M5 Max, 137438953472 bytes unified, AC, low power off, nominal start, exclusive engine owner",
+    "required": {"body":"Q4_K_M","context":1048576,"kv":"BF16","native_mtp":"BF16","ple":"Q8_0","slots":1,"vision":"BF16"},
+    "working_set_max_bytes": 115448725504,
+    "reserve_min_bytes": 17179869184,
+    "admission": "Charge body, PLE and live pages, head, companions, projector, all draft planes, all slots KV/index/tails/recurrent, grammar, media, modifiers, rollback/anchors, scratch, decode staging and allocator overhead. Bound peak by min(live recommended, frozen maximum, physical minus reserve minus other owners), individual buffers by live device limit. Verify measured RSS/wired/GPU/cache ownership, no swap growth or serious/critical thermal, Q5 CalibrationPass, preflight and teardown. Reject overcommit before load. Four slots separate; no claim without actual widths. Missing required 1M cell fails."
+  },
+  "numerical": {
+    "intermediate_norms": {
+      "rule": "Require independent same-mode comparisons for every site. Only finite BF16-vs-F32 intermediate relative norms below are report-only for reference and candidate. Require exact zero at zero reference norm. Unknown sites, exact decisions and controls, quantized comparisons, projected vision features, logits, KL, top-one and all quality and performance criteria retain their original gates.",
+      "diagnostic_mode": "bf16_vs_f32",
+      "metrics": ["relative_l2", "relative_peak"],
+      "sites": {
+        "text": "(?:[0-9]+\\.(?:(?:attn|ffn)\\.(?:inject|input|mixed)|branch|input|ple|post|router|scores|weights|writer)|cache\\.[0-9]+\\.[0-9]+\\.(?:conv[0-9]+|keys|pools|state|tail|values)|collapse|mtp\\.capture)",
+        "vision": "(?:stem|block\\.[0-9]+)"
+      }
+    },
+    "authority": "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8. B2 verified T CPU eager serial, prefill and split, F32 widening of same BF16 values (diagnostic), live BF16 with F32 recurrent carry (control). T plus MT CPU adapter for MTP. Preserve these independently. C2 vs reference, each C3 vs C2, optimized vs own unoptimized exact profile AND profile vs control; same conditioning/logit support, one changed factor per comparison.",
+    "exact": "Storage/control/codec bytes, PLE, IDs, counts, topology, masks, positions, prefix identity and selected indices at identical scores. Lower index on exact QSA/MoE/head ties. Report all changed decisions, tied and <=1e-4 cutoff margins separately; no mismatches outside score-error overlap, no tolerance for wrong same-mode greedy/grammar/speculation decisions or uncommitted state. Preserve normalized constrained sampled law including EOS/penalties and RNG ownership; exhaustive small distributions plus independent draws.",
+    "measurement": "Each site and schedule independently: relative L2 and peak = norm(delta)/norm(reference) using L2 and infinity norms; zero denominator requires exact zero. Teacher-forced target and MTP heads separately, KL(Pref||Ptest) nats over full vocabulary per valid row at temperature 1, mean and worst, top1 mismatch fraction. All finite. All B2 rows plus each real panel at least 4096 teacher-forced rows per profile, stratify cold/suffix, media, coding and long context. No averaging sites or panels. Identical weights and mode inside speculative comparisons.",
+    "limits": {
+      "same_mode": {"relative_l2":0.001,"relative_peak":0.003,"mean_kl":0.000001,"max_kl":0.00001,"top1_fraction":0},
+      "bf16_vs_f32": {"relative_l2":0.03,"relative_peak":0.065,"mean_kl":0.000012,"max_kl":0.000075,"top1_fraction":0.06},
+      "Q8_0": {"relative_l2":0.03,"relative_peak":0.065,"mean_kl":0.000012,"max_kl":0.000075,"top1_fraction":0.06},
+      "Q4_K_M": {"relative_l2":0.11,"relative_peak":0.12,"mean_kl":0.00018,"max_kl":0.0002,"top1_fraction":0.1}
+    },
+    "calibration": "The limits above are confined to B2 tiny and isolated site fixtures. In particular, Q8/Q4 injections test sensitivity to known codec residuals on flat logits (peak about 0.77); a reported violation locates the detected perturbation, not a failed codec or predicted profile result. Never carry any tiny threshold onto a real model panel. For real sites use the corresponding paired reference norms, and for real logits all five real_panel limits. A zero reference norm requires exact zero.",
+    "real_panel": {
+      "method": "For each head, profile, panel and schedule independently, before candidate access, capture >=4096 teacher-forced full-vocabulary reference rows twice from pinned T + MT CPU semantics: F32 widening and live BF16 from identical source values. For each row bind exact IDs, media, masks and suffix state; no generated candidate prefix. Retain independently reproduced digests, top-two margins, entropy and raw F64 KL(P_F32||P_BF16) plus argmax changes. Fit only to this actual same-panel control, never to rescaled tiny logits. Missing, nonfinite, mismatched, or above-maximum baseline drift withholds the cell. Seal limits and raw reference hashes before measuring any corresponding candidate. No synthetic or peer substitute.",
+      "formula": "Independently for relative L2, relative peak, mean KL, worst KL and top-one mismatch rate: min(hard ceiling, factor * measured BF16-vs-F32 drift). No floor: zero drift requires zero error. Exact same-mode top-one always. Factors are engineering budgets: quarter of one cross-arithmetic drift for a same-mode optimization, one for BF16, twice for Q8 and four times for Q4. Hard ceilings veto both control and candidate except for diagnostic intermediate_norms; reject gated norm errors exceeding one fifth of the reference L2 norm or one quarter of its peak. Derive, seal and apply per site and schedule, with identical reference rows.",
+      "reference": "In KL(reference||tested), relative norm denominators and top-one comparisons use widened F32 for bf16_vs_f32; use live BF16 for Q8_0 and Q4_K_M versus preserved C2; use the independent same-profile unoptimized oracle for same_mode, including each implementation's additional same-profile check. Calibrate all from the corresponding pre-candidate F32 versus BF16 pair, never from a candidate.",
+      "min_rows": 4096,
+      "factor": {"same_mode":0.25,"bf16_vs_f32":1,"Q8_0":2,"Q4_K_M":4},
+      "caps": {"relative_l2":0.20,"relative_peak":0.25,"mean_kl":0.025,"max_kl":0.25,"top1_fraction":0.10}
+    },
+    "calibration_sha256": "db5aa425423f1851b7d59d1ec62083f18a3d329d97c80caac009f379d5065843",
+    "qsa": "B1 layer 3 indexer on isolated repeated coding/retrieval byte-rank embedding prompts, 2304 positions each. Scores observed BEFORE selection, complete groups only, margin rank 512 minus 513. Each 253 competitive rows; ties 0/253 and 0/253; within 1e-4: 2 and 4; min 4.7206878662109375e-5 and 1.2636184692382812e-5, median 0.009481191635131836 and 0.00830531120300293. Not trained hidden-state prevalence. Also report per-layer full-model reference score histograms before canonicalization at qualification."
+  },
+  "matrix": {
+    "rule": "Cross axes per admitted host/profile/context; 1 and 4 required through 128K, 512K and 1M required on B1 single slot and for every additionally admitted envelope. No silent downsize. Record preflight refusal separately for every other large cell. Only compare matching policies on actual exercised routes. Each mode includes explicitly selected and default engagement witnesses.",
+    "contexts": [2048,8192,131072,524288,1048576],
+    "clients": [1,4],
+    "cache": ["cold","append","disk_restore"],
+    "effort": ["off","low","high","xhigh"],
+    "panels": ["coding_tools","retrieval","image","video"],
+    "modifiers": ["none","GCD","GLP","graft","GLP+GCD","graft+GCD","GLP+graft","GLP+graft+GCD"],
+    "profiles": ["C2 preserved","Q8_0","Q4_K_M"],
+    "routes": "ordinary, updated native MTP, each compatible external and qualified copy/proposal route separately; same modified target. Exercise all qualified GLP sites/modes/doses and bank identities plus zero/live/disable, fork/edit, cancel/retry, isolation, disk restart and exact cache invalidation. No synthetic or unmodified stand-in.",
+    "sampling": "greedy, and sampled T=0.7 top_p=0.9 no other penalties seeds 69001..69006 one per block, independent draft RNG. Both unary integrity and streamed timing; count reasoning in output cap. Also test constrained penalties, EOS, forced rejection and budget edges for correctness.",
+    "shape": "Contexts are addressed spans including 512 reserved output positions for single-turn probes. Render via original E1 with tools and actual media. Fill middle to exact count with numbered lines 'row <decimal>: basalt\\n' starting 0, finish with ordinary spaces as needed, verify final IDs and bind exact bytes before comparisons. Cold empty cache, append and restart share all but last 128 input IDs with priming turn. Also probe last legal position. For multi-turn coding use the same initial padded input lengths with separate full session capacity and 4096 output cap per turn, never truncate history: use the largest fit below the admitted limit reserving 32768 positions for the session (no padding for short coding). Report actual counts; single-turn needle and media cells cannot be replaced by shorter coding sessions.",
+    "prefix_slack_tokens": 1,
+    "prefix": "Offline original IDs and compatible position/media/anchor/draft state determine LCP. Cold cached=0. Append and restored turns must reuse >=LCP-1 (one final logit replay), never more than LCP, never zero on normal follow-up. Require exact cached and uncached counts per slot per turn; incompatible state rebuilds."
+  },
+  "quality": {
+    "coding_tools": "Canonical coding requests all 7 turns, then all 24 held-out coding-instances in ID order with unmodified hidden tests, pinned isolated omp via recording proxy, >=6 resumed turns each. Lane i of block b (zero based): instance (4*b+i) mod 24; single-client quality also runs whole corpus. Exact expected names/arguments, writes, tool-result continuation, actual tests and clean unrelated files. No evaluator hints.",
+    "retrieval": "Insert 'The only amber key is K<id>.' at 5%, 50%, 95% of filler in separate runs, id=690000+100*block+10*lane+depth_index. Ask 'Return only the amber key.' Exact key, no distractor or extra bytes after trim. Append change key, fork and restore independently.",
+    "image": "Lossless RGB PNG 256x256 split vertically; left/right use adjacent distinct colors from red, green, blue, yellow (sRGB corners), first index (block+lane) mod 4. Ask 'List the colors left to right, lowercase separated by comma.' Exact ordered pair. Repeat reversed, mixed text and tool continuation.",
+    "video": "V0-approved CFR stream, 4 seconds at 30 fps, 256x256, full-frame image panel colors in temporal rather than spatial order, switch at 2s. Ask for the same pair first to last; reverse, mixed image/video and tool continuation. Retain encoded digest, actual sampled frames, timestamps and preprocessing identities.",
+    "floor": "100% per panel and cell, no capability regression. Correct final and resumed semantics, exact grammar/schema and channels including structured equivalents of panel answers. Reject repetition loops, invented facts, wrong calls/args, role/control leakage, truncation, invalid UTF-8, duplicated or missing terminal events and isolation faults. Two independent readers adjudicate free text against task evidence; disagreement holds.",
+    "intervention": "Require mechanics and capability separately from efficacy. Pre-register intended effect, positive and negative exemplars, dose and blinded binary scoring rubric before producing vectors/banks. 100 paired held-out prompts per modifier vs disabled; report wins/losses/ties, positive rate and paired sign test. Promote efficacy only for >=10 percentage point improvement and two-sided exact sign p<=0.01 with full capability floor. Null/negative remains reported, no efficacy claim or disabled support."
+  },
+  "comparison": {
+    "laptop_mlx_serve": "bfd700f173f6e535462a2d17b66d689790e94884",
+    "primary_peer": "Working laptop ddalcu/mlx-serve at laptop_mlx_serve. Rebuild ReleaseFast with the commit's own MLX patches. Match or beat it on the same tasks; no speed credit for loss of quality, disabled successful optimizations, smaller models or shorter inputs. Keep Studio 8026027468b18fafc0afb8a0ad63e80fb6e6a789 and the B1 b0e52437 diagnostic separate. Record MTP, draft gating, QSA and PLE paths, actual cached work and accepted vs delivered counts; report lossy prefill options separately.",
+    "identity": "Pre-bind executable/build, all artifact/member/profile digests, tokenizer and kwargs, effective routes/kernel/flags, prompt and IDs, tool/grammar/modifier identities, sampling, slot count, power/thermal, device, OS and Metal. Matched valid peers including locked mlx-serve with working acceleration intact; unmatched or missing coverage is not a win. Distinguish diagnostic numerics. Always pair against corresponding ordinary modified target and previous default. One engine resident at a time.",
+    "blocks": 6,
+    "design": "Per cell per comparator: one full discarded warmup per arm, then exactly six whole-cohort pairs AB BA AB BA AB BA. Reset caches per cell treatment. No optional stopping, outlier dropping or retries. Preserve all failures. Before B, freeze eligible A ceilings and complete separate same-design A/A whose makespan ratio CI must lie within [0.975,1.025]. Noisy host: inconclusive, do not widen. Independent run blocks, never requests as replicates.",
+    "primary": "B candidate vs A, Student-t two-sided 95% on paired ln(makespan B/A), exp endpoints, q3_stats. Require upper <=1.0 and half-width <=2.5 percentage points for match-or-better against each valid arm. Lower >1.0 loss; otherwise inconclusive if not passing. No promotion on inconclusive. Keep slower qualified routes explicit.",
+    "fairness": "ADR-065: worst slot nearest-rank p95 TTFT, worst adjacent semantic-event gap within a streamed turn. TTFT from request start to first nonempty reasoning, content or tool delta, not role, keepalive or terminator. Fail ONLY on lower 95% paired ratio bound >1.025, not the upper. If measurable require a complete paired interval. Gap exempt only when no passing turn in either arm has two events. Independent absolute cap: every run/slot <=1.5 times largest eligible pre-candidate baseline per metric (pass, CalibrationPass, never serious/critical).",
+    "safety": "Per request wall deadline 7200s, entire cohort 28800s. Deadlines are safety stops only, never evidence of speed. B failure/timeout fails the cell. A failure/timeout invalidates comparison, never awards B a win. Abort on resource/thermal breach. Missing or malformed records withhold. Preserve raw events, failures and independent review.",
+    "report": "All raw and matched observations plus prefill/decode medians, cold and cached tokens and suffix cost, semantic TTFT and gaps, throughput, actual widths, tool/task correctness and makespan, memory/ownership, swap, page faults, power and thermal, proposed/accepted/bonus/delivered token counts, commit/replay and stage costs separately."
+  }
+}

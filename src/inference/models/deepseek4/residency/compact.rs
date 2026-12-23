@@ -178,7 +178,7 @@ impl Deepseek4Weights {
     }
 }
 
-fn exact(values: &[f32]) -> bool {
+pub(super) fn exact(values: &[f32]) -> bool {
     values.iter().fold(0u32, |mask, x| mask | x.to_bits()) & 0xffff == 0
 }
 

@@ -13,6 +13,7 @@ pub(crate) mod deepseek_encoding;
 pub(crate) mod dflash2_policy;
 pub(crate) mod resident_memory;
 pub(crate) mod load_resource_admission;
+mod qwen4_admission;
 #[cfg(test)]
 mod engine_memory_lifecycle_tests;
 pub(crate) mod discovery;
@@ -869,6 +870,9 @@ fn tokenize_rendered_prompt_peer_style(
 /// dedicated Qwen3.5 forward path (`cmd_generate_qwen35`) before attempting
 /// the Gemma4 path, so the two model families share the same CLI surface.
 pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
+    if args.experimental_qwen4_ple.is_some() {
+        return qwen4_admission::generate(args);
+    }
     let model_path = &args.model;
     anyhow::ensure!(
         model_path.exists(),
@@ -881,6 +885,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
         let gguf_peek = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open (arch peek): {e}"))?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
+            qwen4_admission::require_ordinary_arch(Some(arch))?;
             use crate::inference::models::qwen35::{
                 is_qwen36_gguf, is_qwen3_vl_arch, is_qwen3_vl_moe_arch, ARCH_QWEN35, ARCH_QWEN35MOE,
             };
@@ -3998,6 +4003,9 @@ impl multi_model::EngineConfig {
 
 pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<api::engine::Engine> {
     startup_progress::load_stage(startup_progress::LoadStage::Admission);
+    if config.experimental_qwen4_ple.is_some() {
+        return Err(qwen4_admission::withhold(path, config, None));
+    }
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
@@ -4577,6 +4585,36 @@ fn automatic_pair_guard_authority_paths(
     Ok((text.parent() == projector.parent()).then_some((text, projector)))
 }
 
+/// Compile the trusted response default before admitting requests (ADR-057).
+pub(crate) fn load_gcd_schema(path: &Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("--gcd-schema: cannot read {}", path.display()))?;
+    let schema: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("--gcd-schema: {} is not valid JSON", path.display()))?;
+    let gbnf = api::grammar::json_schema::schema_to_gbnf(&schema).map_err(|e| {
+        anyhow::anyhow!(
+            "--gcd-schema: {} failed GBNF compilation: {e}",
+            path.display()
+        )
+    })?;
+    eprintln!(
+        "[GCD] schema constraint compiled from {} ({} bytes GBNF)",
+        path.display(),
+        gbnf.len()
+    );
+    Ok(gbnf)
+}
+
+pub(crate) fn load_experimental_gcd_schema(path: &Path) -> Result<String> {
+    let gbnf = load_gcd_schema(path)?;
+    let grammar = api::grammar::parse(&gbnf)
+        .map_err(|e| anyhow::anyhow!("--gcd-schema: invalid generated grammar: {e}"))?;
+    let root = grammar.rule_id("root").context("--gcd-schema: missing grammar root")?;
+    api::grammar::GrammarRuntime::new(grammar, root)
+        .context("--gcd-schema: no legal initial state")?;
+    Ok(gbnf)
+}
+
 pub fn cmd_serve(
     args: cli::ServeArgs,
     log_format: cli::LogFormat,
@@ -4611,11 +4649,14 @@ pub fn cmd_serve(
     if repository_spec.is_none() && args.output.is_some() {
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
-    // Pin the selected generation once, before pool identity, projector
-    // discovery and loading can independently reopen a mutable descriptor.
-    if let Some(path) = args.model.as_deref() {
-        if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
-            args.model = Some(bundle.first_shard_path().to_owned());
+    if args.planning.experimental_qwen4_ple.is_none() {
+        // Ordinary serving pins the selected generation once. Experimental
+        // Qwen4 admission needs the descriptor itself, never its first shard.
+        if let Some(path) = args.model.as_deref() {
+            if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
+                qwen4_admission::require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
+                args.model = Some(bundle.first_shard_path().to_owned());
+            }
         }
     }
 
@@ -4681,9 +4722,13 @@ pub fn cmd_serve(
 
     let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
-    let mut flash1017 = if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
-        let header = crate::inference::gguf_storage::open(path)?;
-        header.metadata_string("general.architecture") == Some("deepseek41")
+    let mut flash1017 = if args.planning.experimental_qwen4_ple.is_none() {
+        if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
+            let header = crate::inference::gguf_storage::open(path)?;
+            header.metadata_string("general.architecture") == Some("deepseek41")
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -4757,6 +4802,13 @@ pub fn cmd_serve(
         "resolved serving plan"
     );
 
+    let schema_loader = if args.planning.experimental_qwen4_ple.is_some() {
+        load_experimental_gcd_schema
+    } else {
+        load_gcd_schema
+    };
+    let gcd_schema_grammar = args.gcd_schema.as_deref().map(schema_loader).transpose()?;
+
     let config = ServerConfig {
         host: endpoint.host.clone(),
         port: endpoint.port,
@@ -4781,33 +4833,14 @@ pub fn cmd_serve(
         scheduler_origin: scheduler_origins.scheduler,
         max_slots_origin: scheduler_origins.max_slots,
         gcd: args.gcd,
-        // ADR-057: schema-constrained GCD. Compile the operator's JSON schema
-        // to GBNF at startup; any load/parse/compile error aborts startup
-        // (fail-closed, same posture as the GLP reader).
-        gcd_schema_grammar: match &args.gcd_schema {
-            Some(path) => {
-                let raw = std::fs::read_to_string(path).with_context(|| {
-                    format!("--gcd-schema: cannot read {}", path.display())
-                })?;
-                let schema: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
-                    format!("--gcd-schema: {} is not valid JSON", path.display())
-                })?;
-                let gbnf = api::grammar::json_schema::schema_to_gbnf(&schema).map_err(|e| {
-                    anyhow::anyhow!("--gcd-schema: {} failed GBNF compilation: {e}", path.display())
-                })?;
-                eprintln!(
-                    "[GCD] schema constraint compiled from {} ({} bytes GBNF)",
-                    path.display(),
-                    gbnf.len()
-                );
-                Some(gbnf)
-            }
-            None => None,
-        },
+        gcd_schema_grammar,
         // ADR-057 lockdown mode: clap guarantees the flag is only set when
         // --gcd-schema is (requires attribute); the grammar above is Some.
         gcd_schema_locked: args.gcd_schema_locked,
     };
+    if args.planning.experimental_qwen4_ple.is_some() {
+        return qwen4_admission::serve(&args, config, operator_defaults, repository_spec.as_ref());
+    }
 
     // Warn when exposing beyond localhost. Decision #7 + #13 — public-internet
     // is NOT a supported deployment target.
@@ -4843,6 +4876,7 @@ pub fn cmd_serve(
     let dynamic_kv_metrics_sink = std::sync::Arc::clone(&state.kv_spill_counters)
         as std::sync::Arc<dyn crate::serve::kv_persist::metrics::KvCacheMetricsSink>;
     state = state.with_engine_config_template(multi_model::EngineConfig {
+        experimental_qwen4_ple: None,
         operator_model_path: None,
         tokenizer_path: None,
         config_path: None,
@@ -5672,6 +5706,9 @@ pub fn cmd_serve(
             .metadata_string("general.architecture")
             .ok_or_else(|| anyhow::anyhow!("Embedding GGUF missing general.architecture"))?
             .to_string();
+        if arch_str == crate::arch::entries::inkling2_loop::ENTRY.arch {
+            anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("embeddings"));
+        }
 
         // Vocab + tokenizer are shared across the BERT family — both
         // archs serialize their WPM vocab the same way per the peer's
@@ -7496,6 +7533,8 @@ fn cmd_parity_check(
     let rendered = render_chat_template(
         &gguf,
         &cli::GenerateArgs {
+            experimental_qwen4_ple: None,
+            ctx: None,
             model: model_path.to_path_buf(),
             prompt: Some(prompt_text.clone()),
             prompt_file: None,
@@ -7682,6 +7721,8 @@ fn cmd_parity_capture(
         let rendered = render_chat_template(
             &gguf,
             &cli::GenerateArgs {
+                experimental_qwen4_ple: None,
+                ctx: None,
                 model: model_path.to_path_buf(),
                 prompt: Some(prompt_text.clone()),
                 prompt_file: None,
@@ -8011,6 +8052,7 @@ mod tests {
     fn load_engine_routes_qwen35_to_qwen35_loaded_model() {
         let tmp = write_minimal_gguf_with_arch("qwen35");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8061,6 +8103,7 @@ mod tests {
     fn load_engine_routes_qwen35moe_to_qwen35_loaded_model() {
         let tmp = write_minimal_gguf_with_arch("qwen35moe");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8114,6 +8157,7 @@ mod tests {
     fn load_engine_refuses_dense_qwen3vl_until_adr041_engine_seam() {
         let tmp = write_minimal_gguf_with_arch("qwen3_vl");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8177,6 +8221,7 @@ mod tests {
     fn load_engine_refuses_dense_qwen3vl_upstream_arch_until_adr041_engine_seam() {
         let tmp = write_minimal_gguf_with_arch("qwen3vl");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8215,6 +8260,7 @@ mod tests {
     fn iter227_load_engine_rejects_qwen3vlmoe_with_moe_specific_error() {
         let tmp = write_minimal_gguf_with_arch("qwen3vlmoe");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8253,6 +8299,7 @@ mod tests {
     fn load_engine_rejects_unknown_arch_without_gemma_fallback() {
         let tmp = write_minimal_gguf_with_arch("totally-fake-arch-name");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8296,6 +8343,7 @@ mod tests {
     fn load_engine_routes_deepseek4_to_native_loader_without_gemma_fallback() {
         let tmp = write_minimal_gguf_with_arch("deepseek4");
         let cfg = super::multi_model::EngineConfig {
+            experimental_qwen4_ple: None,
             operator_model_path: None,
             tokenizer_path: None,
             config_path: None,
@@ -8375,6 +8423,7 @@ mod tests {
         for arch in &["qwen35", "qwen35moe"] {
             let tmp = write_minimal_gguf_with_arch(arch);
             let cfg = super::multi_model::EngineConfig {
+                experimental_qwen4_ple: None,
                 operator_model_path: None,
                 tokenizer_path: None,
                 config_path: None,
@@ -8953,6 +9002,8 @@ mod tests {
     /// Default), so we construct one manually here.
     fn test_args_default() -> cli::GenerateArgs {
         cli::GenerateArgs {
+            experimental_qwen4_ple: None,
+            ctx: None,
             model: std::path::PathBuf::from("/dev/null"),
             prompt: None,
             prompt_file: None,
@@ -9683,6 +9734,7 @@ mod tests {
 
         let configured = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: None,
                 max_slots: None,
@@ -9701,6 +9753,7 @@ mod tests {
 
         let cli_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::InflightBatched),
                 max_slots: Some(3),
@@ -9719,6 +9772,7 @@ mod tests {
 
         let fifo_override = crate::serve::operator_settings::resolve_scheduler(
             &cli::ServePlanningArgs {
+                experimental_qwen4_ple: None,
                 ctx: None,
                 scheduler: Some(cli::SchedulerArg::FifoSerial),
                 max_slots: None,

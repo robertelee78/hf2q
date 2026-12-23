@@ -186,6 +186,15 @@ impl Deepseek4Weights {
                         return Ok(None);
                     }
                 }
+                // Kernels read F16 as well, at half the width of an F32 copy
+                // that cannot be packed.
+                if from_mxfp8(&spec.name)
+                    && info.ggml_type == GgmlType::F16
+                    && !always_expanded(&spec)
+                    && !compact::exact(wide.as_slice()?)
+                {
+                    return Ok(None);
+                }
                 Ok(Some(match layout {
                     GgmlType::BF16 => narrow(&device, &wide)?,
                     _ => wide,
@@ -646,8 +655,8 @@ pub(crate) fn added_bytes(
         GgmlType::BF16 => (elements * 2, 0),
         _ if stored => (0, 0),
         _ if info.ggml_type == GgmlType::F32 => (if served { packed } else { 0 }, 0),
-        // Every wide copy is alive until compaction starts.
-        _ if served => (packed, elements * 4 - packed.min(elements * 4)),
+        // Every wide copy is alive until compaction starts. Only these pack.
+        _ if served && from_mxfp8(&spec.name) => (packed, elements * 4 - packed.min(elements * 4)),
         _ => (elements * 4, 0),
     }
 }

@@ -81,13 +81,49 @@ fn parse_gbnf(source: &str, param: &'static str) -> Result<Grammar, RequestGramm
         .map_err(|error| RequestGrammarError::new(param, format!("GBNF parse failed: {error}")))
 }
 
+/// Only vocabulary-bound operations vary between the HF and original BPE
+/// tokenizers. All request precedence, resource and trigger checks stay here.
+pub(crate) trait RequestVocabulary {
+    fn parse_grammar(&self, source: &str) -> Result<Grammar, parser::ParseError>;
+    fn validate_ids(&self, grammar: &Grammar) -> Result<(), parser::ParseError>;
+    fn contains_id(&self, id: u32) -> bool;
+    fn resolve(&self, text: &str) -> Result<Resolution, String>;
+}
+
+pub(crate) enum Resolution {
+    Single(u32),
+    Other(usize),
+}
+
+impl RequestVocabulary for tokenizers::Tokenizer {
+    fn parse_grammar(&self, source: &str) -> Result<Grammar, parser::ParseError> {
+        parser::parse_with_tokenizer(source, self)
+    }
+
+    fn validate_ids(&self, grammar: &Grammar) -> Result<(), parser::ParseError> {
+        parser::validate_token_ids(grammar, self)
+    }
+
+    fn contains_id(&self, id: u32) -> bool {
+        self.id_to_token(id).is_some()
+    }
+
+    fn resolve(&self, text: &str) -> Result<Resolution, String> {
+        let encoding = self.encode(text, false).map_err(|error| error.to_string())?;
+        Ok(match encoding.get_ids() {
+            [id] => Resolution::Single(*id),
+            ids => Resolution::Other(ids.len()),
+        })
+    }
+}
+
 fn parse_gbnf_bound(
     source: &str,
     param: &'static str,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Grammar, RequestGrammarError> {
     match tokenizer {
-        Some(tokenizer) => parser::parse_with_tokenizer(source, tokenizer).map_err(|error| {
+        Some(tokenizer) => tokenizer.parse_grammar(source).map_err(|error| {
             RequestGrammarError::new(param, format!("GBNF parse failed: {error}"))
         }),
         None => parser::parse(source).map_err(|error| {
@@ -104,7 +140,7 @@ fn parse_gbnf_bound(
 fn parse_vllm_grammar(
     source: &str,
     param: &'static str,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Grammar, RequestGrammarError> {
     if source.len() > MAX_RAW_CONSTRAINT_BYTES {
         return Err(RequestGrammarError::new(
@@ -120,7 +156,7 @@ fn parse_vllm_grammar(
 fn compile_structural_tag(
     payload: &Value,
     param: &'static str,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Grammar, RequestGrammarError> {
     let bytes = serde_json::to_vec(payload).map_err(|error| {
         RequestGrammarError::new(
@@ -149,7 +185,7 @@ fn compile_structural_tag(
         _ => RequestGrammarError::new(param, error.to_string()),
     })?;
     if let Some(tokenizer) = tokenizer {
-        parser::validate_token_ids(&grammar, tokenizer).map_err(|error| {
+        tokenizer.validate_ids(&grammar).map_err(|error| {
             RequestGrammarError::new(param, format!("token binding failed: {error}"))
         })?;
     }
@@ -300,7 +336,7 @@ fn response_constraint_kind(response: &ResponseFormat) -> Option<ConstraintKind>
 fn compile_response_format_impl(
     response: &ResponseFormat,
     structured_options: Option<&StructuredOutputs>,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Option<Grammar>, RequestGrammarError> {
     let whitespace_pattern = structured_options
         .map(configured_whitespace)
@@ -365,7 +401,7 @@ pub(crate) fn compile_response_format(
 
 fn compile_structured_outputs_impl(
     structured: &StructuredOutputs,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Grammar, RequestGrammarError> {
     structured
         .validate_exactly_one_constraint()
@@ -521,33 +557,33 @@ pub fn compile_structured_outputs(
 fn resolve_single_token(
     value: &str,
     param: &'static str,
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &dyn RequestVocabulary,
 ) -> Result<u32, RequestGrammarError> {
-    let encoding = tokenizer.encode(value, false).map_err(|error| {
+    let encoding = tokenizer.resolve(value).map_err(|error| {
         RequestGrammarError::new(param, format!("tokenizer rejected value: {error}"))
     })?;
-    let [token_id] = encoding.get_ids() else {
-        return Err(RequestGrammarError::new(
-            param,
-            format!(
-                "value must resolve to exactly one token id, resolved {}",
-                encoding.get_ids().len()
-            ),
-        ));
+    let token_id = match encoding {
+        Resolution::Single(id) => id,
+        Resolution::Other(count) => {
+            return Err(RequestGrammarError::new(
+                param,
+                format!("value must resolve to exactly one token id, resolved {count}"),
+            ));
+        }
     };
-    if tokenizer.id_to_token(*token_id).is_none() {
+    if !tokenizer.contains_id(token_id) {
         return Err(RequestGrammarError::new(
             param,
             format!("resolved token id {token_id} is outside the model vocabulary"),
         ));
     }
-    Ok(*token_id)
+    Ok(token_id)
 }
 
 fn compile_lazy_config(
     request: &ChatCompletionRequest,
     grammar_present: bool,
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &dyn RequestVocabulary,
 ) -> Result<Option<LazyGrammarConfig>, RequestGrammarError> {
     if request.grammar_lazy != Some(true) {
         if request.preserved_tokens.is_some() || request.grammar_triggers.is_some() {
@@ -611,7 +647,7 @@ fn compile_lazy_config(
                         format!("token trigger id {signed} must be non-negative"),
                     )
                 })?;
-                if tokenizer.id_to_token(token_id).is_none() {
+                if !tokenizer.contains_id(token_id) {
                     return Err(RequestGrammarError::new(
                         "grammar_triggers",
                         format!("token trigger id {token_id} is outside the model vocabulary"),
@@ -622,15 +658,15 @@ fn compile_lazy_config(
             LlamaGrammarTriggerType::Word => {
                 let encoding =
                     tokenizer
-                        .encode(trigger.value.as_str(), false)
+                        .resolve(trigger.value.as_str())
                         .map_err(|error| {
                             RequestGrammarError::new(
                                 "grammar_triggers",
                                 format!("tokenizer rejected word trigger: {error}"),
                             )
                         })?;
-                if let [token_id] = encoding.get_ids() {
-                    if !preserved_tokens.contains(token_id) {
+                if let Resolution::Single(token_id) = encoding {
+                    if !preserved_tokens.contains(&token_id) {
                         return Err(RequestGrammarError::new(
                             "grammar_triggers",
                             format!(
@@ -639,7 +675,7 @@ fn compile_lazy_config(
                             ),
                         ));
                     }
-                    token_triggers.push(*token_id);
+                    token_triggers.push(token_id);
                 } else {
                     trigger_patterns.push(regex::escape(&trigger.value));
                 }
@@ -709,7 +745,7 @@ pub struct CompiledRequestConstraint {
 /// which preserves the explicit structured-output request.
 fn compile_request_constraint_impl(
     request: &ChatCompletionRequest,
-    tokenizer: Option<&tokenizers::Tokenizer>,
+    tokenizer: Option<&dyn RequestVocabulary>,
 ) -> Result<Option<Grammar>, RequestGrammarError> {
     let structured_kind = request
         .structured_outputs
@@ -804,6 +840,13 @@ pub fn compile_request_constraint_with_tokenizer(
     request: &ChatCompletionRequest,
     tokenizer: &tokenizers::Tokenizer,
 ) -> Result<CompiledRequestConstraint, RequestGrammarError> {
+    compile_bound_constraint(request, tokenizer)
+}
+
+fn compile_bound_constraint(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn RequestVocabulary,
+) -> Result<CompiledRequestConstraint, RequestGrammarError> {
     let grammar = compile_request_constraint_impl(request, Some(tokenizer))?;
     let lazy = compile_lazy_config(request, grammar.is_some(), tokenizer)?;
     Ok(CompiledRequestConstraint { grammar, lazy })
@@ -863,6 +906,14 @@ pub fn compile_request_output_constraint_with_tokenizer(
     tool_choice: &ToolChoiceValue,
     tokenizer: &tokenizers::Tokenizer,
 ) -> Result<CompiledRequestConstraint, RequestGrammarError> {
+    compile_bound_output(request, tool_choice, tokenizer)
+}
+
+pub(crate) fn compile_bound_output(
+    request: &ChatCompletionRequest,
+    tool_choice: &ToolChoiceValue,
+    tokenizer: &dyn RequestVocabulary,
+) -> Result<CompiledRequestConstraint, RequestGrammarError> {
     if matches!(
         tool_choice,
         ToolChoiceValue::Required | ToolChoiceValue::Function(_)
@@ -878,7 +929,7 @@ pub fn compile_request_output_constraint_with_tokenizer(
             lazy: None,
         });
     }
-    compile_request_constraint_with_tokenizer(request, tokenizer)
+    compile_bound_constraint(request, tokenizer)
 }
 
 /// Stop-string stripping can remove bytes that were part of the accepted

@@ -9,11 +9,15 @@ const HIDDEN: &[&str] = &[
     "__fetch-hub-gguf",
     "__catalog-hub-gguf",
     "__verify-local-gguf",
+    "inkling-control",
     "source-teacher",
     "source-teacher-reference",
     "source-teacher-acceptance-verify",
     "--chat-parent-lifeline-fd",
     "--chat-startup-progress-fd",
+    "experimental-qwen4-ple",
+    "experimental-qwen4-preflight",
+    "no-clobber",
 ];
 
 struct IsolatedHome {

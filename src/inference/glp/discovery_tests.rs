@@ -1,11 +1,16 @@
 use super::*;
 
+fn no_discovery() -> Result<String> {
+    panic!("explicit reference must not need model discovery")
+}
+
 struct MockHub {
     revision: String,
     filenames: Vec<String>,
     downloads: Vec<(String, String, String)>,
     inventories: usize,
     cached: Option<PathBuf>,
+    inkling_search: bool,
     download_path: PathBuf,
 }
 
@@ -17,6 +22,7 @@ impl MockHub {
             downloads: Vec::new(),
             inventories: 0,
             cached: None,
+            inkling_search: false,
             download_path: PathBuf::from("mock-cache/vector.gguf"),
         }
     }
@@ -27,8 +33,11 @@ impl GlpHub for MockHub {
         self.cached.clone()
     }
 
-    fn search(&mut self, _: &str, _: &str, _: usize) -> Result<Vec<String>> {
-        bail!("unexpected Hub search")
+    fn search(&mut self, author: &str, search: &str, _: usize) -> Result<Vec<String>> {
+        ensure!(self.inkling_search, "unexpected Hub search");
+        assert_eq!(author, "msuiche");
+        assert_eq!(search, "Inkling-2-Mini-abliterated-cyber-GLP-");
+        Ok(vec![format!("{author}/{search}48")])
     }
 
     fn inventory(&mut self, _: &HfModelReference) -> Result<RepositoryInventory> {
@@ -56,12 +65,7 @@ impl GlpHub for MockHub {
 #[test]
 fn explicit_repository_resolves_and_downloads_exact_inventory_commit() {
     let mut hub = MockHub::new(&["README.md", "vector.gguf"]);
-    let resolved = resolve_with(
-        Path::new("example/vector"),
-        Path::new("unused-model"),
-        &mut hub,
-    )
-    .unwrap();
+    let resolved = resolve_reference(Path::new("example/vector"), no_discovery, &mut hub).unwrap();
     assert_eq!(
         hub.downloads,
         vec![(
@@ -77,7 +81,7 @@ fn explicit_repository_resolves_and_downloads_exact_inventory_commit() {
 fn explicit_file_url_selects_among_multiple_files_and_pins_branch() {
     let mut hub = MockHub::new(&["vectors/first.gguf", "vectors/second.gguf"]);
     let url = "https://huggingface.co/example/vector/resolve/release/vectors/second.gguf";
-    resolve_with(Path::new(url), Path::new("unused-model"), &mut hub).unwrap();
+    resolve_reference(Path::new(url), no_discovery, &mut hub).unwrap();
     assert_eq!(
         hub.downloads,
         vec![(
@@ -153,7 +157,7 @@ fn unsafe_duplicate_missing_or_non_gguf_inventory_never_downloads() {
 fn existing_local_file_uses_no_hub_operations() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let mut hub = MockHub::new(&[]);
-    let resolved = resolve_with(file.path(), Path::new("unused-model"), &mut hub).unwrap();
+    let resolved = resolve_reference(file.path(), no_discovery, &mut hub).unwrap();
     assert_eq!(resolved.path, file.path());
     assert!(resolved.source_repo.is_none());
     assert_eq!(hub.inventories, 0);
@@ -169,7 +173,7 @@ fn missing_local_paths_and_untrusted_urls_do_not_fall_back_to_hub() {
         "dir/missing.gguf",
         "https://example.com/vector.gguf",
     ] {
-        assert!(resolve_with(Path::new(value), Path::new("unused-model"), &mut hub).is_err());
+        assert!(resolve_reference(Path::new(value), no_discovery, &mut hub).is_err());
     }
     assert_eq!(hub.inventories, 0);
     assert!(hub.downloads.is_empty());
@@ -316,13 +320,28 @@ fn transport_failure_is_fatal_without_selecting_cached_or_other_files() {
             panic!("must not download")
         }
     }
-    let error = resolve_with(
-        Path::new("example/vector"),
-        Path::new("unused-model"),
-        &mut Unavailable,
-    )
-    .unwrap_err();
+    let error = resolve_reference(Path::new("example/vector"), no_discovery, &mut Unavailable)
+        .unwrap_err();
     assert!(error.to_string().contains("offline"));
+}
+
+#[test]
+fn inkling_auto_uses_the_locked_checkpoint_and_refuses_ambiguous_files() {
+    let mut hub = MockHub::new(&["first.gguf", "second.gguf"]);
+    hub.inkling_search = true;
+    let error = load_inkling_with(Path::new("auto"), Some(0.), &mut hub).unwrap_err();
+    assert!(error.to_string().contains("ambiguous GLP files"), "{error}");
+    assert!(hub.downloads.is_empty());
+}
+
+#[test]
+fn inkling_rechecks_local_size_even_at_zero_dose() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(1024 * 1024 + 1).unwrap();
+    let mut hub = MockHub::new(&[]);
+    let error = load_inkling_with(file.path(), Some(0.), &mut hub).unwrap_err();
+    assert!(error.to_string().contains("1 MiB"), "{error}");
+    assert_eq!(hub.inventories, 0);
 }
 
 #[test]

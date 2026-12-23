@@ -77,6 +77,9 @@ pub(super) fn resolve_repository_info(
         .map(|filename| filename.as_ref().to_owned())
         .collect::<Vec<_>>();
     let inventory = validate_repo_inventory(filenames.iter().map(String::as_str))?;
+    if resolved.repo_id() == super::qwen4::REPOSITORY {
+        super::qwen4::check_inventory(resolved.revision(), &inventory)?;
+    }
     Ok(ResolvedModelRepository::new(resolved, inventory))
 }
 

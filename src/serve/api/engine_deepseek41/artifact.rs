@@ -32,6 +32,7 @@ use crate::inference::{
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
         residency::{added_bytes, replaced},
+        resource_admission::is_v41_elementwise,
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
@@ -235,7 +236,8 @@ impl Prepared {
         // is then left out of the mapping, except for a page at either end.
         let (mut kept, mut loading) = (0u64, 0u64);
         for spec in validate_tensor_catalog(gguf, &self.cfg)? {
-            if spec.name == ENGRAM_TABLE_NAME {
+            // The base plan already charges the expanded norms.
+            if spec.name == ENGRAM_TABLE_NAME || is_v41_elementwise(&spec.name) {
                 continue;
             }
             let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");

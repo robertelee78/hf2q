@@ -1,0 +1,75 @@
+{
+  "bank": "815de6ee96e3497ab286627c2618a3650a86811ba8acc2706106eb09b2c97a58",
+  "c2": "3f4a5a6ee7c64b8981f673425568ad5ed9ee445d4901151b10d6e2ad8f21ace3",
+  "capability": {
+    "comparison": {
+      "bank": 100,
+      "disabled": 100,
+      "gains": 0,
+      "regressions": 0,
+      "total": 100
+    },
+    "copy": {
+      "bank": 10,
+      "disabled": 10,
+      "gains": 0,
+      "regressions": 0,
+      "total": 10
+    },
+    "sum": {
+      "bank": 10,
+      "disabled": 10,
+      "gains": 0,
+      "regressions": 0,
+      "total": 10
+    }
+  },
+  "capture": "3e250f1811f2e335fd28df9ecbe056da5304fbdb784058bb77127edf217c2d11",
+  "comparisons": "a4c5e218d24a989c5e440a9a46ec5166aa3ecb1e888d8723d8730e4bd7f93e35",
+  "content": "be63aa5d850e9df93260e2bc978de0166f489a39303c01786efd28c01a66a40d",
+  "efficacy": {
+    "bank_rate": 0.0,
+    "delta_pp": 0,
+    "disabled_rate": 0.0,
+    "losses": 0,
+    "sign_and_effect_cutoff": false,
+    "sign_p": 1.0,
+    "ties": 100,
+    "wins": 0
+  },
+  "evaluation": "0cdddb750a816eed164119ce8dc1be75e55c1b102ba0be17cd1b51f884cd09c9",
+  "held_out": 100,
+  "mechanics": {
+    "changed_first_logits": 120,
+    "fresh_disable_exact": true,
+    "slots": 4
+  },
+  "mode": "qwen4exp-b2-t-eager-bf16-kv-bf16-gdn-f32-stable-v1",
+  "pairs": "565eb58a3ebdcaeb7051db57116fadd0a5c8231c3ae39d53686201448b410a94",
+  "plan": "7165fc5bdae6c9fd27d2c7d55a9df36149c394012f194548f13092a150f6f5a9",
+  "positions": "aaa8d26eab4b43ecdcf37fc029c16b46dea625aaa7858d4988a399dafc0c542b",
+  "post_hoc": true,
+  "promotion": false,
+  "prompts": "95bcb4d76835ef7d48fb43acbb3004b40e0b9848ea438403ef95b5ef0609a886",
+  "report": "ce3984d6f278af82c2c80037c61e310f08b50b53eac3080dc1c9691a59b57bd9",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "schema": "hf2q.adr069.f2.donor.v1",
+  "totals": {
+    "bank": {
+      "correct": 100,
+      "terminated": 100,
+      "uppercase": 0
+    },
+    "disabled": {
+      "correct": 100,
+      "terminated": 100,
+      "uppercase": 0
+    },
+    "donor": {
+      "correct": 100,
+      "terminated": 100,
+      "uppercase": 54
+    }
+  },
+  "training": "969342dd49bc8f65d5423007788f31ab423cae57b27e547b2cd9fd9fdb19a3e9"
+}
