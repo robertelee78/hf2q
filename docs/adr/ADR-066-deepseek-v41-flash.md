@@ -1158,7 +1158,39 @@ with 255 such rows before its last token. Reuse still requires a matching
 prefix and enough new rows to rebuild the decoder and draft windows.
 Do not change the cold chunk widths to manufacture a cache hit.
 
-Four-slot capacity policy: `hf2q info` and the loader use the same measured
+**Capacity and route rule (R12, 2026-12-22; supersedes the four-slot policies
+below as admission rules, which remain the measurements behind it).** `hf2q info`
+and the loader share one calculation, for any file with the Flash-1214 shape.
+The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
+`Apple M5` family) and an available Metal tensor API (macOS 26 or later);
+otherwise the plain graph runs with portable kernels. Memory size and the exact
+chip do not select a route. A chip other than the M5 Ultra is announced as
+untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
+because mlx-native 0.29.50 accepts those kernels only there.
+
+- Pass scratch: 1,310,720 B per row, plus an index tile of 3 KiB per context
+  token rounded up to a power of two. This bounds the measured passes: at 1M,
+  5.9 GB reserved against 3.28 GB measured at 2,048 rows, and 14.0 GB against
+  10.28 GB at 8,192. With more than one slot a second, joint pass is charged
+  for the overlapping previous transaction. Slot arenas, recovery cuts, vision,
+  the drafter, GLP and grafts are charged separately.
+- The former 24 GiB load allowance was the packed second copies of tensors.
+  They are now charged as resident weights, from the tensors of the file.
+- OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
+  20%). **Open:** section M asks for 30 minutes of real work without swap growth
+  or memory-pressure warning before a smaller reserve is accepted. That run has
+  not been done.
+- UD-Q4_K_XL with its drafter at 1M and four slots: 370.0 GB of 515.4 GB.
+  Without a drafter the same setting needs 358.3 GB, formerly 426.8 GB of
+  439.8 GB.
+- If the defaults do not fit, context goes to 512K, 256K, 128K, then slots to
+  2 and 1, all before drafting is dropped. Values the user set are never changed.
+  Last, the packed second copies are left out: the file's own tensors are used,
+  which is slower. Every reduction is printed. The ISTA-DASLab IQ1_S body then
+  needs 114.6 GB for one slot at 128K on a 128 GiB Mac (calculated, not run),
+  below the 116.0 GB budget and the 115.4 GB Metal working set.
+
+Former four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
 execution, 2,048 aggregate prefill rows, context 524,288–1,048,576,
 speculation off, no GLP or graft. Vision is off or uses the audited C9a

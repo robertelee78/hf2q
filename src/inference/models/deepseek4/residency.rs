@@ -149,20 +149,23 @@ impl Deepseek4Weights {
         if !matches!(cfg.variant, super::Deepseek4Variant::V4Flash0731) {
             return Err(WeightResidencyError::UnsupportedVariant);
         }
-        Self::load_resident(gguf, cfg, device, false)
+        Self::load_resident(gguf, cfg, device, false, false)
     }
 
+    /// `stored_dense` keeps quantized projections as the file holds them, for
+    /// hosts without room for their expanded copies.
     pub(super) fn load_flash1017(
         gguf: &GgufFile,
         cfg: &Deepseek4Config,
         device: MlxDevice,
+        stored_dense: bool,
     ) -> Result<Self, WeightResidencyError> {
         if !matches!(cfg.variant, super::Deepseek4Variant::V41Flash1017(_))
             || !gguf.is_tensor_excluded(super::engram::reader::ENGRAM_TABLE_NAME)
         {
             return Err(WeightResidencyError::UnsupportedVariant);
         }
-        Self::load_resident(gguf, cfg, device, true)
+        Self::load_resident(gguf, cfg, device, true, stored_dense)
     }
 
     fn load_resident(
@@ -170,6 +173,7 @@ impl Deepseek4Weights {
         cfg: &Deepseek4Config,
         device: MlxDevice,
         flash: bool,
+        stored_dense: bool,
     ) -> Result<Self, WeightResidencyError> {
         load_stage(LoadStage::WeightCatalog);
         let mut specs = validate_tensor_catalog(gguf, cfg)?;
@@ -213,15 +217,19 @@ impl Deepseek4Weights {
             })?;
             // Every publisher's dense matrices reach the same packed kernels.
             let layout = served_type(&spec).filter(|_| flash);
+            let grouped = spec.name.ends_with(".attn_output_a.weight");
+            let quantized = source_quantized(&spec.name, info.ggml_type);
             let expand = layout.is_some_and(|ty| ty != info.ggml_type)
-                && !(info.ggml_type == GgmlType::F32
-                    && spec.name.ends_with(".attn_output_a.weight"));
+                && !(info.ggml_type == GgmlType::F32 && grouped)
+                && !(stored_dense && quantized && !grouped);
             let restored = expand
                 .then(|| gguf.load_tensor_f32(&spec.name, &device))
                 .transpose()
                 .and_then(|wide| match wide {
-                    Some(mut wide) if source_quantized(&spec.name, info.ggml_type) => {
-                        Ok(restore(wide.as_mut_slice()?).then_some(wide))
+                    // The grouped kernels read BF16 only, on the grid or off.
+                    Some(mut wide) if quantized => {
+                        let restored = !stored_dense && restore(wide.as_mut_slice()?);
+                        Ok((restored || grouped).then_some(wide))
                     }
                     wide => Ok(wide),
                 })
@@ -373,6 +381,21 @@ impl Deepseek4Weights {
     /// Number of shared Metal resources spanning the file-backed tensors.
     pub fn mapped_segment_count(&self) -> usize {
         self.mapped_segment_count
+    }
+
+    /// Drop the source head once its served form exists. Only a drafter still
+    /// reads it afterwards; a file-backed one frees nothing.
+    pub(super) fn release_head(&mut self) {
+        let Some(head) = self.tensors.remove("output.weight") else {
+            return;
+        };
+        let bytes = head.buffer.data_byte_len() as u64;
+        self.resident_bytes -= bytes;
+        if head.buffer.is_file_backed() {
+            self.file_backed_bytes -= bytes;
+        } else {
+            self.anonymous_bytes -= bytes;
+        }
     }
 
     /// Select the few-row kernel family; the model loader calls this once,
@@ -573,22 +596,34 @@ fn snap_mxfp8(values: &mut [f32]) {
     });
 }
 
-/// Logical bytes of one tensor after loading.
-pub(crate) fn served_bytes(
+/// Memory V4.1 loading allocates for one tensor beside the mapped file, which
+/// stays mapped whole: what the model keeps, and what only loading holds.
+pub(crate) fn added_bytes(
     spec: &super::weights::TensorSpec,
     info: &mlx_native::gguf::TensorInfo,
-) -> usize {
+    served: bool,
+    stored_dense: bool,
+) -> (usize, usize) {
     let elements: usize = info.shape.iter().product();
-    match (spec.role, served_type(spec)) {
-        (TensorRole::ElementwiseF32, _) | (_, Some(GgmlType::F32)) => elements * 4,
-        // A restored grouped projection also keeps its packed decode plane.
-        (_, Some(_))
-            if info.ggml_type != GgmlType::F32 && spec.name.ends_with(".attn_output_a.weight") =>
-        {
-            elements * 4
-        }
-        (_, Some(_)) => elements * 2,
-        _ => info.byte_len,
+    if spec.role == TensorRole::ElementwiseF32 {
+        return (elements * 4, 0);
+    }
+    let Some(layout) = served_type(spec) else {
+        return (0, 0);
+    };
+    // Compaction keeps a BF16 copy and an E4M3 one with its block exponents.
+    let packed = elements.div_ceil(32) * 97;
+    let grouped = spec.name.ends_with(".attn_output_a.weight");
+    let stored = stored_dense && source_quantized(&spec.name, info.ggml_type);
+    match layout {
+        GgmlType::BF16 if info.ggml_type == GgmlType::BF16 => (0, 0),
+        GgmlType::BF16 if grouped && served && !stored => (packed, 0),
+        GgmlType::BF16 => (elements * 2, 0),
+        _ if stored => (0, 0),
+        _ if info.ggml_type == GgmlType::F32 => (if served { packed } else { 0 }, 0),
+        // Every wide copy is alive until compaction starts.
+        _ if served => (packed, elements * 4 - packed.min(elements * 4)),
+        _ => (elements * 4, 0),
     }
 }
 

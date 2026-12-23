@@ -104,6 +104,7 @@ pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIde
         flash_attention,
         output_head,
         draft: DraftPolicy::Disabled,
+        stored_dense: false,
     })
 }
 

@@ -175,6 +175,9 @@ pub struct EngineConfig {
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
+    /// Nobody chose the slot count in `engine_mode`, so a model that does not
+    /// fit in memory with it may run fewer.
+    pub slots_by_default: bool,
     /// Aggregate physical KV-cache budget for SlotAware full-context slots.
     /// Logical context capacity is independent of this value. `None`/zero
     /// preserves the unbounded legacy behavior.
@@ -209,6 +212,7 @@ impl std::fmt::Debug for EngineConfig {
             // assertions see what mode the engine spawn will request.
             .field("engine_mode", &self.engine_mode)
             .field("requested_context", &self.requested_context)
+            .field("slots_by_default", &self.slots_by_default)
             .field("kv_cache_budget_bytes", &self.kv_cache_budget_bytes)
             .field("kv_persist_dir", &self.kv_persist_dir)
             .field("kv_persist_budget_bytes", &self.kv_persist_budget_bytes)
@@ -1480,12 +1484,20 @@ impl<E> HotSwapManager<E> {
                 path: gguf_path.to_path_buf(),
                 source,
             })?;
-        let body_bytes = crate::inference::gguf_storage::resident_bytes(gguf_path)
+        let gguf = crate::inference::gguf_storage::open(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
-        Ok(self
+        let body_bytes = crate::inference::gguf_storage::body_bytes(&gguf)
+            .map_err(HotSwapError::LoaderFailed)?;
+        let bytes = self
             .loader
             .admission_bytes(gguf_path, config)
-            .map_or(body_bytes, |bytes| bytes.max(body_bytes)))
+            .map_or(body_bytes, |bytes| bytes.max(body_bytes));
+        // This family counts every allocation against the host before it maps
+        // anything. The pool's round share must not refuse what fits exactly.
+        if gguf.metadata_string("general.architecture") == Some("deepseek41") {
+            return Ok(bytes.min(self.pool.memory_budget_bytes()));
+        }
+        Ok(bytes)
     }
 
     fn retained_bytes_for(

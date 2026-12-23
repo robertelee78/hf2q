@@ -225,7 +225,7 @@ fn inspect(
     }
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
-    let context = operator_settings::resolve_context_for_gguf(&gguf, requested)
+    let mut context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
     let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
@@ -353,14 +353,24 @@ fn inspect(
                 },
                 capacity.physical_memory_bytes()?,
             )?;
+            let mut lowered = None;
             if let Some(Ok((prepared, glp))) = &mut v41 {
-                prepared.plan_companions(
-                    &mut plan, glp.as_ref(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
-                )?;
-                if let Some(policy) = glp {
-                    let rows = plan.envelope.prefill_rows.min(u64::from(prepared.context));
-                    let slots = plan.envelope.slots;
-                    crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
+                let want = super::api::engine_deepseek41::Request {
+                    slots: plan.envelope.slots,
+                    slots_set: !operator_settings::slots_by_default(&args.planning, operator_defaults),
+                    context_set: requested.is_some(),
+                    persistent: args.planning.kv_persist_path.is_some(),
+                    kv_budget: kv_budget.bytes,
+                };
+                let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| {
+                    anyhow::ensure!(!plan.assess(&capacity)?.violates_physical, "too little memory");
+                    Ok(())
+                })?;
+                plan = fit.plan;
+                lowered = fit.lowered;
+                context.effective_tokens = prepared.context;
+                if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
+                    *max_slots = plan.envelope.slots;
                 }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
             }
@@ -368,6 +378,9 @@ fn inspect(
             if let Some(Ok((prepared, _))) = &v41 {
                 use std::fmt::Write;
                 writeln!(text, "DeepSeek routes: {}", prepared.route_summary())?;
+                if let Some(lowered) = lowered {
+                    writeln!(text, "Memory: {lowered}")?;
+                }
             }
             if architecture == "deepseek41" {
                 // `for_info` deliberately has no Metal sample. Reject a known

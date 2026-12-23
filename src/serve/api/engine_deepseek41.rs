@@ -12,6 +12,7 @@ pub(super) mod vision;
 mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec, RequestActivity};
+pub(in crate::serve) use artifact::Request;
 pub(in crate::serve) use vision_admission::check_projector;
 
 use std::path::{Path, PathBuf};
@@ -28,7 +29,7 @@ use crate::core::provenance;
 use crate::inference::gguf_storage;
 use crate::inference::models::deepseek4::{
     cache::flash1017::prefix::{Execution, PrefixSession},
-    resource_admission::{CapacitySnapshot, ResourcePlan, SharedKvPlan},
+    resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
 use crate::serve::{
@@ -37,7 +38,7 @@ use crate::serve::{
     load_info::{
         self, ArchFamily, ChatTemplateSource, LoadInfo, LoadInfoBuilder, MoeShape, TokenizerSource,
     },
-    load_resource_admission::{self, AllocationProfile, ServingAdmission},
+    load_resource_admission::{self, ServingAdmission},
 };
 
 /// The same retained-generation selection serves descriptors, manifests and
@@ -59,7 +60,7 @@ pub(crate) fn glp_target(
 /// Whether this host would draft, and has no drafter for the model yet.
 pub(crate) fn wants_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
     std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").is_none_or(|v| v != "off")
-        && g6::host_matches()
+        && g6::Gpu::expected().served
         && artifact::find_drafter(gguf, first_shard).is_none()
 }
 
@@ -144,7 +145,7 @@ pub(crate) fn preflight(
     context: u32,
     mmproj: Option<&Path>,
 ) -> Result<artifact::Prepared> {
-    artifact::inspect(gguf, path, Some(context), mmproj, true)
+    artifact::inspect(gguf, path, Some(context), mmproj, g6::Gpu::expected())
 }
 
 impl Deepseek41LoadedModel {
@@ -175,8 +176,13 @@ impl Deepseek41LoadedModel {
             admission.as_ref().map_or(EngineMode::SerialFifo, |load| load.config.engine_mode),
         );
 
+        let mut ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
+        let gpu = match &admission {
+            Some(_) => g6::Gpu::probe(&mut ctx)?,
+            None => Default::default(),
+        };
         let prepared = artifact::inspect(
-            &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), admission.is_some(),
+            &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), gpu,
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
             .map(|path| crate::inference::glp::flash1017::read_policy(path, opts.glp_alpha, &gguf))
@@ -189,6 +195,7 @@ impl Deepseek41LoadedModel {
             glp,
             slots,
             admission.map(|load| (load, opts)),
+            ctx,
             started,
         )?;
         if let Some(dir) = &opts.kv_persist_dir {
@@ -202,63 +209,27 @@ impl Deepseek41LoadedModel {
         gguf: GgufFile,
     ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
         let started = Instant::now();
-        let prepared = artifact::inspect(&gguf, path, Some(4096), None, false)?;
+        let prepared = artifact::inspect(&gguf, path, Some(4096), None, Default::default())?;
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
         let target =
             crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)?;
-        let model = Self::load_prepared(path, gguf, prepared, None, 1, None, started)?;
+        let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
+        let model = Self::load_prepared(path, gguf, prepared, None, 1, None, ctx, started)?;
         Ok((model, target))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_prepared(
         path: &Path,
         gguf: GgufFile,
         mut prepared: artifact::Prepared,
         glp: Option<crate::inference::glp::flash1017::Policy>,
         slots: u32,
-        admission: Option<(ServingAdmission<'_>, &LoadOptions)>,
+        mut admission: Option<(ServingAdmission<'_>, &LoadOptions)>,
+        ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
-        let context = prepared.context;
-        let mut plan = match &admission {
-            Some((load, opts)) => load.plan(&gguf, context, opts)?,
-            None => load_resource_admission::plan(
-                &gguf,
-                context,
-                EngineMode::SerialFifo,
-                AllocationProfile::default(),
-                CapacitySnapshot::for_info().physical_memory_bytes()?,
-            )?,
-        };
-        let limit = admission.as_ref().and_then(|(a, _)| a.config.kv_cache_budget_bytes);
-        let persistent = admission.as_ref().is_some_and(|(_, o)| o.kv_persist_dir.is_some());
-        let mut plain = prepared.plan_companions(&mut plan, glp.as_ref(), persistent, limit)?;
-        if let Some(policy) = &glp {
-            let rows = plan.envelope.prefill_rows.min(u64::from(context));
-            crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
-            if let Some(plain) = &mut plain {
-                let rows = plain.envelope.prefill_rows.min(u64::from(context));
-                crate::inference::glp::flash1017::plan(policy, plain, rows, slots)?;
-            }
-        }
-        if slots > 1 {
-            // The joint worker's openings live outside every slot.
-            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
-            for plan in std::iter::once(&mut plan).chain(&mut plain) {
-                plan.runtime_reserve_bytes = plan
-                    .runtime_reserve_bytes
-                    .checked_add(BUDGET as u64)
-                    .context("shared prompt opening reserve overflow")?;
-            }
-        }
-        if let Some(limit) = limit {
-            ensure!(
-                limit == 0 || limit >= plan.planned_kv_bytes,
-                "DeepSeek-V4.1 --kv-cache-budget {limit} cannot hold all {slots} slots ({} bytes at context {context})",
-                plan.planned_kv_bytes
-            );
-        }
         prepared.verify_companions()?;
 
         let model_id = gguf
@@ -270,19 +241,37 @@ impl Deepseek41LoadedModel {
         let provenance = provenance::detect(&gguf);
         let on_disk_bytes = gguf_storage::file_bytes(&gguf)?;
         let model_path = prepared.first_shard.clone();
-        let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
         let device = ctx.device().clone();
-        g6::validate_device(plan.scratch_basis, device.metal_device().name())?;
-        prepared.routes.validate_device(device.metal_device().name())?;
+        let mut want = artifact::Request {
+            slots,
+            slots_set: true,
+            context_set: true,
+            persistent: false,
+            kv_budget: None,
+        };
+        if let Some((load, opts)) = &admission {
+            want.slots_set = !load.config.slots_by_default;
+            want.context_set = load.config.requested_context.is_some();
+            want.persistent = opts.kv_persist_dir.is_some();
+            want.kv_budget = load.config.kv_cache_budget_bytes;
+        }
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
-        if let Some((load, _)) = admission {
-            if load.reserve_or_plain(&plan, &device, plain.as_ref())? {
-                prepared.without_draft("device-or-ledger-capacity")?;
-                plan = plain.expect("only automatic drafts offer a plain plan");
-            }
-        } else {
-            plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
+        let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &mut admission {
+            Some((load, _)) => load.reserve(plan, &device),
+            None => plan.require_admission(&CapacitySnapshot::for_device(&device)?),
+        })?;
+        if let Some(error) = fit.refused {
+            return Err(error);
+        }
+        let plan = fit.plan;
+        let context = prepared.context;
+        let slots = plan.envelope.slots;
+        if let Some(lowered) = &fit.lowered {
+            tracing::warn!("{lowered}");
+        }
+        if prepared.stored_dense {
+            tracing::warn!("memory is short, so this model's dense matrices run as stored; replies will be slower");
         }
         if let Some(reason) = prepared.routes.dropped_draft() {
             tracing::warn!(
@@ -294,6 +283,9 @@ impl Deepseek41LoadedModel {
                 }
             );
         }
+        if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
+            tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
+        }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(
             kv.resident_bytes_per_slot == prepared.cache_bytes,
@@ -304,7 +296,7 @@ impl Deepseek41LoadedModel {
             None => crate::serve::quant_select::quant_type_from_gguf_path(&model_path)?.to_string(),
         };
         let execution = prepared.routes.execution.value;
-        let resident_weight_bytes = prepared.resident_bytes()?;
+        let resident_weight_bytes = plan.weight_commitment_bytes()?;
         let context = context as usize;
         let max_rows = context.min(usize::try_from(plan.envelope.prefill_rows)?);
         ensure!(max_rows >= slots as usize, "DeepSeek-V4.1 requires at least one row per slot");
@@ -318,6 +310,7 @@ impl Deepseek41LoadedModel {
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
                 graft: prepared.graft,
+                stored_dense: prepared.stored_dense,
             },
             prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
         )
@@ -333,7 +326,7 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
-        if g6::wide_solo(plan.scratch_basis) {
+        if plan.scratch_basis == (ScratchBasis::Flash1214Served { wide: true }) {
             session.bind_wide_solo()?;
         }
         Ok(Self {

@@ -110,6 +110,8 @@ enum Gather<'a> {
 pub struct Modifiers {
     pub(crate) glp: Option<Policy>,
     pub(crate) graft: Option<graft::Bank>,
+    /// Keep quantized projections as stored, where expanding them does not fit.
+    pub(crate) stored_dense: bool,
 }
 
 pub struct Flash1017 {
@@ -205,7 +207,7 @@ impl Flash1017 {
         max_rows: usize,
         modifiers: Modifiers,
     ) -> Result<Self> {
-        let Modifiers { glp, graft } = modifiers;
+        let Modifiers { glp, graft, stored_dense } = modifiers;
         ensure!(
             identity.graft_sha256 == graft.as_ref().map(graft::Bank::digest)
                 && (graft.is_none() || identity.is_approximate()),
@@ -214,6 +216,10 @@ impl Flash1017 {
         ensure!(
             identity.glp_sha256.as_ref() == glp.as_ref().map(Policy::cache_identity),
             "Flash-1017 GLP and cache identity disagree"
+        );
+        ensure!(
+            identity.stored_dense == stored_dense,
+            "Flash-1214 weight layout and cache identity disagree"
         );
         let served = identity.replay == ReplayPolicy::CedLastWindow;
         ensure!(
@@ -303,7 +309,7 @@ impl Flash1017 {
         load_stage(LoadStage::CacheAllocation);
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone())?;
+        let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
         load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
             weights.compact_served(cfg.layer_plans.len())?;
@@ -311,6 +317,9 @@ impl Flash1017 {
         let served = served
             .then(|| Served::load(&cfg, &weights, &mut ctx, graft, context))
             .transpose()?;
+        if served.is_some() && !identity.has_draft() {
+            weights.release_head();
+        }
         Ok(Self {
             cfg,
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),

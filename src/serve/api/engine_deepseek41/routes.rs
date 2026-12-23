@@ -4,12 +4,7 @@ use std::ffi::OsStr;
 use anyhow::{bail, ensure, Result};
 
 use super::{g6, Execution};
-use crate::inference::{
-    models::{
-        deepseek4::resource_admission::ScratchEnvelope,
-        route_default::{Resolved, RouteAudit, RouteSource},
-    },
-};
+use crate::inference::models::route_default::{Resolved, RouteAudit, RouteSource};
 
 #[derive(Clone, Copy)]
 pub(super) struct Routes {
@@ -19,10 +14,10 @@ pub(super) struct Routes {
 }
 
 impl Routes {
-    pub fn resolve(layers: u32, draft: Option<&str>, serving: bool) -> Result<Self> {
-        // The fast graph depends on geometry and host, never on who made the
-        // file. Drafting needs a drafter for this checkpoint, from anyone.
-        let fast = serving && layers == 40 && g6::host_matches();
+    pub fn resolve(layers: u32, draft: Option<&str>, gpu: g6::Gpu) -> Result<Self> {
+        // The fast graph depends on geometry and GPU features, never on who
+        // made the file. Drafting needs a drafter for this checkpoint.
+        let fast = layers == 40 && gpu.served;
         Self::select(
             layers,
             fast,
@@ -63,7 +58,7 @@ impl Routes {
                 (Resolved::environment(true), "explicit-dspark")
             }
             Some(_) => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
-            None if !qualified => (Resolved::fallback(false), "requires-1214-c9a-ultra-512g"),
+            None if !qualified => (Resolved::fallback(false), "gpu-lacks-fast-kernels"),
             None if execution.value != Execution::Served => {
                 (Resolved::fallback(false), "diagnostic-target")
             }
@@ -83,7 +78,6 @@ impl Routes {
 
     pub fn exclusion(
         self,
-        e: ScratchEnvelope,
         graft: bool,
         persistent: bool,
     ) -> Option<&'static str> {
@@ -93,9 +87,8 @@ impl Routes {
         if graft || persistent {
             return Some("modifiers-or-persistence-not-qualified");
         }
-        // Verification needs six rows of its own; the worker takes four slots.
-        if !(1..=4).contains(&e.slots) || e.prefill_rows < 64 || !g6::retained() {
-            return Some("needs-one-to-four-slots-and-retained-references");
+        if !g6::retained() {
+            return Some("needs-retained-references");
         }
         None
     }
@@ -109,15 +102,6 @@ impl Routes {
     /// Why a drafter that would have run by default was left out.
     pub fn dropped_draft(self) -> Option<&'static str> {
         (self.speculation == Resolved::fallback(false)).then_some(self.reason)
-    }
-
-    pub fn validate_device(self, device: &str) -> Result<()> {
-        ensure!(
-            (self.execution.source != RouteSource::Default && !self.automatic_draft())
-                || device == g6::CHIP,
-            "Flash-1214 automatic serving profile does not cover device {device}"
-        );
-        Ok(())
     }
 
     pub fn audit(self) -> Vec<RouteAudit> {

@@ -848,7 +848,7 @@ impl Deepseek4LoadedModel {
             .transpose()?;
         let ctx = crate::serve::gpu::GpuContext::new()
             .map_err(|source| anyhow::anyhow!("DeepSeek-V4 Metal initialization: {source}"))?;
-        if let Some((load, plan)) = admission.zip(resource_plan) {
+        if let Some((mut load, plan)) = admission.zip(resource_plan) {
             load.reserve(&plan, ctx.device())?;
         }
         let model = prepared.map(ctx).context("load native DeepSeek-V4 model")?;
