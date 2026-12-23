@@ -24,7 +24,7 @@ impl Owner<'_, '_, '_, '_> {
             if !decoders.is_empty() && !self.stopping.load(Relaxed) {
                 if let Some(stage) = self.ready(first)? {
                     let mut i = 0;
-                    while i < decoders.len() {
+                    while i < decoders.len() && n < group.len() {
                         if self.ready(decoders[i])? == Some(stage) {
                             group[n] = decoders.remove(i);
                             n += 1;

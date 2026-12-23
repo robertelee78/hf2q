@@ -11,7 +11,7 @@ mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
-pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec, RequestActivity};
+pub(super) use generate::{generate_once, generate_stream, Block, Decode, solo_dice, JointSpec, RequestActivity};
 pub(in crate::serve) use artifact::Request;
 pub(in crate::serve) use vision_admission::check_projector;
 
@@ -309,7 +309,6 @@ impl Deepseek41LoadedModel {
             context,
             max_rows,
             execution,
-            prepared.bundle.as_ref().map(|b| b.manifest().text.identity_sha256.as_str()),
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
                 graft: prepared.graft,

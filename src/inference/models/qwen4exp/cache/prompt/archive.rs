@@ -7,13 +7,13 @@ use mlx_native::MlxDevice;
 use super::{whole, Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Result};
-use image::{Part, PAGE};
+use image::{Part, CUTS, PAGE};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{channel, Sender},
         Arc, Mutex, MutexGuard, PoisonError,
     },
@@ -89,6 +89,7 @@ impl Archive {
             })),
             archive: self.clone(),
             sent: 0,
+            saved: Arc::default(),
             limit: 0,
         }
     }
@@ -115,6 +116,8 @@ pub(crate) struct Journal {
     failed: Arc<AtomicBool>,
     /// Pages handed to the writer.
     sent: usize,
+    /// Pages that were on disk before this request; the writer finds out.
+    saved: Arc<AtomicUsize>,
     /// Pages that `reserve` asked room for.
     limit: usize,
 }
@@ -172,6 +175,39 @@ impl Lineage {
     fn promise(&mut self, bytes: u64) {
         self.store.promise(self.ahead, bytes);
         self.ahead = bytes;
+    }
+
+    /// Take back the place on disk that this conversation had before it left
+    /// its slot: the one whose last prompt is at the beginning of `known`.
+    fn reclaim(&mut self, plan: Hash, known: &[u8]) -> Result<()> {
+        let ours = |n: usize, id: Hash| {
+            let rows = known.get(..n * Token::BYTES).filter(|rows| !rows.is_empty());
+            rows.is_some_and(|rows| <Hash>::from(Sha256::digest(rows)) == id)
+        };
+        let mut best: Option<(usize, usize, Vec<Hash>)> = None;
+        for root in self.store.roots()? {
+            let Index { cuts, ids, .. } = root.index;
+            if root.index.plan != plan {
+                continue;
+            }
+            // The end first: it is the longest.
+            let rows = [0, CUTS - 1].into_iter().find(|&i| ours(cuts[i], ids[i]));
+            let rows = rows.map(|i| cuts[i]);
+            if rows > best.as_ref().map(|&(n, ..)| n) && self.store.is_free(root.slot) {
+                best = rows.map(|n| (n, root.slot, root.index.pages));
+            }
+        }
+        if let Some((rows, slot, mut pages)) = best {
+            if self.store.try_hold(slot) {
+                self.slot = Some(slot);
+                pages.truncate(rows / PAGE);
+                let mut have = lock(&self.pages);
+                if pages.len() > have.len() {
+                    *have = pages;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Make room for the pages up to `full` and for `more` bytes.
@@ -251,11 +287,13 @@ impl Journal {
 
     pub(crate) fn reset(&mut self) {
         (self.sent, self.limit) = (0, 0);
+        self.saved = Arc::default();
         self.send(self.task(Lineage::reset));
     }
 
     pub(crate) fn retain(&mut self, n: usize) {
         self.sent = self.sent.min(n / PAGE);
+        self.saved = Arc::default();
         self.send(self.task(move |lineage| lock(&lineage.pages).truncate(n / PAGE)));
     }
 
@@ -341,17 +379,26 @@ impl Journal {
         Ok(Some(marks))
     }
 
-    /// Make room for a prompt of `rows` rows before it is read.
-    pub(crate) fn reserve(&mut self, plan: &Plan, rows: usize) -> Result<()> {
+    /// Make room for the prompt `want` before the rows after `cached` are read.
+    pub(crate) fn reserve(&mut self, plan: &Plan, want: &[u8], cached: usize) -> Result<()> {
         image::check_plan(plan)?;
         // A new request tries again what failed before it.
         if self.failed.load(Relaxed) {
             self.sent = self.sent.min(lock(&self.pages).len());
             self.send(self.task(|lineage| lineage.failed.store(false, Relaxed)));
         }
-        self.limit = rows / PAGE;
+        self.limit = want.len() / Token::BYTES / PAGE;
         let (full, page) = (self.limit, Part::page(plan, 1).bytes(plan));
-        self.send(self.attempt(move |lineage| lineage.reserve(full, page, 0)));
+        let (plan, known) = (plan.fingerprint(), want[..cached * Token::BYTES].to_vec());
+        self.saved = Arc::default();
+        let saved = self.saved.clone();
+        self.send(self.attempt(move |lineage| {
+            if lineage.slot.is_none() {
+                lineage.reclaim(plan, &known)?;
+            }
+            saved.store(lock(&lineage.pages).len(), Relaxed);
+            lineage.reserve(full, page, 0)
+        }));
         Ok(())
     }
 
@@ -368,6 +415,7 @@ impl Journal {
     /// keeps up with. A long prompt is so on disk when its turn ends.
     pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
         let full = self.limit.min(cache.progress.target.physical / PAGE);
+        self.sent = self.sent.max(self.saved.load(Relaxed));
         while self.sent < full && !self.failed.load(Relaxed) && !self.busy() {
             self.send(self.page(cache, self.sent)?);
             self.sent += 1;
@@ -404,6 +452,7 @@ impl Journal {
         let (full, page) = (n / PAGE, Part::page(plan, 1).bytes(plan));
         let more = Index::bytes(n) + index.tail_bytes(plan);
         self.send(self.attempt(move |lineage| lineage.reserve(full, page, more)));
+        self.sent = self.sent.max(self.saved.load(Relaxed));
         while self.sent < full {
             while self.busy() {
                 std::thread::sleep(Duration::from_millis(1));

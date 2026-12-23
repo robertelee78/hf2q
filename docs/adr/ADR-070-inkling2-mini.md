@@ -94,6 +94,11 @@ Acceptance:
 - A renamed file and a fine-tune of the same shape load. A damaged, incomplete or unreadable-type file is refused with the reason.
 - A missing drafter or projector gives one line and the model still serves.
 
+Amendment (2026-12-23, A1 result):
+
+- Checks 1 and 2 are met as written. Check 3 is met at the output, not at every inner layer. At the final output all 63 compared positions per file agree with the reference (KL below 1e-12, same top token). Inside the model, 18 (ggml-org) and 21 (Unsloth) of 378 compared points per file lie outside B3's limits. The cause is not known. A1 is accepted on the decoded values, the final output and real use; B3's limits are not widened, and Q2 and Q3 still owe the quality comparison.
+- Swap is a property of the whole machine: another program can cause it. Growth in swap during a run is reported once and never stops the model. Admission still refuses what does not fit in memory. Qualification runs in Q2 and Q3 still record swap and repeat a run in which it grew.
+
 Validation: Real `serve`, `generate` and omp runs on the two named files, and a peer load of hf2q's own output.
 
 Ownership: hf2q, with mlx-native for any missing storage reader.

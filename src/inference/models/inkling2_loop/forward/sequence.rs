@@ -208,9 +208,10 @@ impl Row {
         streams: [&MlxBuffer; 3],
     ) -> Result<()> {
         let rows = self.q.shape()[0];
+        let widening = self.gated.slice_view(0, self.gated.element_count());
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
-            w.project_input(cmd, r, d, name, streams[i], &flat)
+            w.project_input(cmd, r, d, name, streams[i], &flat, &widening)
         })
     }
 }

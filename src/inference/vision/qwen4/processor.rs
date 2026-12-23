@@ -10,6 +10,8 @@ pub(super) const PATCH_WIDTH: usize = 3 * 2 * PATCH * PATCH;
 pub(super) const IMAGE_PATCHES: usize = 65_536;
 const IMAGE_PIXELS: usize = IMAGE_PATCHES * PATCH * PATCH;
 const VIDEO_PIXELS: usize = 25_165_824;
+/// Of all frame pairs together.
+pub(crate) const VIDEO_PATCHES: usize = VIDEO_PIXELS / (2 * PATCH * PATCH);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grid {

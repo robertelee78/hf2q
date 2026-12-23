@@ -79,6 +79,9 @@ impl<'a> Vision<'a> {
             if encoded.rows.len() < rows.end {
                 if let Some(pixels) = source.pixels()? {
                     let pair = tower.pair(&pixels, encoded.pairs, stop)?;
+                    if encoded.pairs == 0 {
+                        encoded.rows.reserve_exact(pair.len() * pixels.grid().temporal);
+                    }
                     encoded.rows.extend(pair);
                     encoded.pairs += 1;
                     if encoded.pairs == pixels.grid().temporal {

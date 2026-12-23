@@ -48,6 +48,16 @@ const CONTRACTS: &[RuntimeContract] = &[
         admission: |gguf| super::models::deepseek4::admission::validate(gguf).map(|()| Vec::new()),
         engine_checks: true,
     },
+    RuntimeContract {
+        architecture: crate::arch::entries::qwen4exp::ENTRY.arch,
+        admission: super::models::qwen4exp::files::validate,
+        engine_checks: false,
+    },
+    RuntimeContract {
+        architecture: crate::arch::entries::inkling2_loop::ENTRY.arch,
+        admission: |gguf| super::models::inkling2_loop::forward::validate_public(gguf).map(|()| Vec::new()),
+        engine_checks: false,
+    },
 ];
 
 pub(crate) fn runtime_contract(architecture: &str) -> Option<&'static RuntimeContract> {
@@ -66,7 +76,11 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
-    crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
+    if architecture == crate::arch::entries::qwen4exp::ENTRY.arch {
+        crate::serve::qwen4_admission::check_gate()?;
+    } else {
+        crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
+    }
     runtime_contract(architecture).ok_or_else(|| {
         let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
         anyhow!(
@@ -76,9 +90,11 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
     })
 }
 
-/// Refuse a file that no engine here can load, before its settings are read.
+/// Refuse a file that the shared engine cannot load, before its settings are
+/// read. Qwen4 has a server of its own.
 pub(crate) fn require_model(gguf: &GgufFile) -> Result<()> {
-    contract(gguf).map(drop)
+    let contract = contract(gguf)?;
+    crate::serve::qwen4_admission::require_ordinary_arch(Some(contract.architecture))
 }
 
 /// The check before any weight is read. The result lists the extras that will

@@ -22,6 +22,8 @@ pub struct Glp {
     pub bytes: Vec<u8>,
     /// What the user can paste back to get the same file.
     pub source: String,
+    /// `source` without its place on this host.
+    name: String,
 }
 
 impl Glp {
@@ -36,8 +38,10 @@ impl Glp {
 
 /// Whether a file runs on a model, for `serve`, `info` and `glp-inspect` alike.
 pub(crate) struct Verdict {
-    /// Every reason it cannot run here; empty when it can.
+    /// Every reason it cannot run here; empty when it can. Clients see these.
     pub problems: Vec<String>,
+    /// What the file or its reader said, for the log.
+    pub private: Vec<String>,
     /// At most one thing the user should know about a file that runs.
     pub warning: Option<String>,
 }
@@ -84,6 +88,45 @@ impl std::fmt::Display for GlpLoadError {
     }
 }
 
+impl GlpLoadError {
+    /// The reason for a client on another host, if hf2q wrote one for it.
+    pub(crate) fn public_reason(&self) -> Option<&str> {
+        let Self::Unusable(error) = self else { return None };
+        error.downcast_ref::<Public>().map(|text| text.0.as_str())
+    }
+}
+
+/// Text written for a client: it names files and never says where they are.
+/// Every other error stays in the server log.
+#[derive(Debug)]
+struct Public(String);
+
+impl std::fmt::Display for Public {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The file name in a path or web URL. A directory's name is not shown.
+fn short_name(reference: &Path) -> String {
+    let text = reference.to_string_lossy();
+    let path = match text.contains("://") {
+        true => url::Url::parse(&text).ok().filter(|url| url.scheme() == "https")
+            .map_or(String::new(), |url| url.path().to_owned()),
+        false if reference.is_dir() => String::new(),
+        false => text.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    };
+    match path.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "the given reference".into(),
+    }
+}
+
+/// The model a GLP file names, for a client: a repository, or no name at all.
+fn model_name(declared: &str) -> String {
+    HfModelReference::parse(declared, None).map_or("another model".into(), |repo| repo.repo_id().to_owned())
+}
+
 impl std::error::Error for GlpLoadError {}
 
 /// Refuse `--glp` for a family whose engine would ignore it.
@@ -114,16 +157,20 @@ pub fn check(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, Glp
 }
 
 fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
-    let finding = checkpoint::identify(model)?;
+    let finding = checkpoint::identify(model)
+        .context(Public("hf2q could not read the model's weights to identify it".into()))?;
     let glp = resolve(reference, &finding)?;
     let verdict = judge(&glp.bytes, model, &finding)
-        .with_context(|| format!("{} is not a readable GLP file", glp.source))?;
-    ensure!(
-        verdict.problems.is_empty(),
-        "hf2q cannot run {} on this model: {}",
-        glp.source,
-        verdict.problems.join("; ")
-    );
+        .with_context(|| Public(format!("{} is not a readable GLP file", glp.name)))
+        .with_context(|| format!("--glp {}", glp.source))?;
+    if !verdict.problems.is_empty() {
+        let public = Public(format!("hf2q cannot run {} on this model: {}", glp.name, verdict.problems.join("; ")));
+        let error = match verdict.private.is_empty() {
+            true => anyhow::Error::msg(public),
+            false => anyhow::Error::msg(verdict.private.join("; ")).context(public),
+        };
+        return Err(error.context(format!("--glp {}", glp.source)));
+    }
     Ok((glp, finding, verdict.warning))
 }
 
@@ -144,7 +191,7 @@ fn resolve(reference: &Path, finding: &Finding) -> Result<Glp> {
         return resolve_default(finding, &mut hub);
     }
     resolve_reference(reference, &mut hub)
-        .with_context(|| format!("resolve --glp {}", reference.display()))
+        .with_context(|| format!("--glp {}", reference.display()))
 }
 
 fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
@@ -153,39 +200,45 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
         return resolve_pinned(checkpoint.name(), default, hub);
     }
     if let Identity::Matches(checkpoint) = finding.identity {
-        bail!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name());
+        bail!(Public(format!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name())));
     }
     let tested = finding.nearest.and_then(|near| Some((near.name(), near.glp.as_ref()?)));
-    bail!(
+    bail!(Public(format!(
         "{}. hf2q does not pick a GLP file for it; {NAME_ONE}{}",
         finding.text,
         tested.map_or(String::new(), |(name, file)| format!(" (the tested one for {name} is {})", file.url()))
-    )
+    )))
 }
 
 /// Errors only when the bytes are not a GLP file at all.
 pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
     let Some(geometry) = Geometry::of(model)? else {
-        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], warning: None });
+        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], private: Vec::new(), warning: None });
     };
     // Written by `hf2q calibrate`; only the engine's own reader knows the format.
     let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
+    let mut private = Vec::new();
     let (mut problems, made_for) = if native {
         match super::flash1017::read_native(bytes, None) {
             Ok(envelope) => (Vec::new(), envelope.checkpoint().names()),
-            Err(error) => (vec![format!("{error:#}")], Vec::new()),
+            Err(error) => {
+                private.push(format!("{error:#}"));
+                (vec![support::MALFORMED.into()], Vec::new())
+            }
         }
     } else {
-        (support::problems(bytes, &geometry)?, support::declared_base(bytes)?)
+        (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
     };
     let warning = match finding.admit(&made_for) {
         Ok(warning) => warning,
         Err(error) => {
-            problems.push(error.to_string());
+            let named = [model_name(&made_for[0])];
+            problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
+            private.push(error.to_string());
             None
         }
     };
-    Ok(Verdict { problems, warning })
+    Ok(Verdict { problems, private, warning })
 }
 
 /// `hf2q glp-inspect --published`: what is on the Hub for this model, and
@@ -235,8 +288,8 @@ pub(crate) fn list_published(model_path: &Path) -> Result<()> {
                 Ok(bytes) if bytes.len() as u64 == MAX_BYTES => "too large to be a GLP file".into(),
                 Ok(bytes) => match judge(&bytes, &model, &finding) {
                     Err(error) => format!("not a readable GLP file: {error:#}"),
-                    Ok(Verdict { problems, .. }) if !problems.is_empty() => {
-                        format!("hf2q cannot run it: {}", problems.join("; "))
+                    Ok(Verdict { problems, private, .. }) if !problems.is_empty() => {
+                        format!("hf2q cannot run it: {}", [problems, private].concat().join("; "))
                     }
                     Ok(Verdict { warning, .. }) => {
                         let tested = default
@@ -263,18 +316,27 @@ fn is_gguf(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".gguf")
 }
 
-/// Inkling's own loader has no single model GGUF to hand to [`admit`]; it calls
-/// this with the text weights it is about to place.
-pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>, model: &GgufFile) -> Result<Envelope> {
+/// Inkling's own loaders call this with the text weights they are about to
+/// place. `weights` identifies an ordinary GGUF file by its content.
+pub(crate) fn load_inkling_glp(
+    reference: &Path,
+    dose: Option<f32>,
+    model: &GgufFile,
+    weights: Option<&str>,
+) -> Result<Envelope> {
     let finding = checkpoint::identify(model)?;
     let glp = resolve(reference, &finding)?;
-    let envelope = read_inkling_glp(&glp.bytes, dose)
+    let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
     announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?);
     Ok(envelope)
 }
 
 pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelope> {
+    read_inkling_for(bytes, dose, None)
+}
+
+fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> Result<Envelope> {
     ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
@@ -283,7 +345,10 @@ pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelo
         hidden: 2304,
         residual_streams: 1,
     };
-    Envelope::read(bytes, &target, dose)
+    match weights {
+        Some(weights) => Envelope::read_inkling_public(bytes, &target, dose, weights),
+        None => Envelope::read(bytes, &target, dose),
+    }
 }
 
 struct RepositoryInventory {
@@ -316,7 +381,7 @@ impl LiveHub {
             .info()
             .revision(reference.requested_revision().unwrap_or("main"))
             .send()
-            .with_context(|| format!("GLP repository inventory for {}", reference.repo_id()))?;
+            .with_context(|| Public(format!("Hugging Face did not list the files of {}", reference.repo_id())))?;
         Ok(RepositoryInventory {
             revision: info
                 .sha
@@ -342,29 +407,38 @@ impl LiveHub {
             reference.revision(),
             filename,
             None,
-        )?)
+        )
+        .with_context(|| Public(format!("{} could not be downloaded", file_url(reference, filename))))?)
     }
 }
 
+fn read(path: &Path, source: String, name: String) -> Result<Glp> {
+    if path.metadata().is_ok_and(|file| file.len() > standard::MAX_FILE_BYTES as u64) {
+        bail!(Public(format!("{name} is too large to be a GLP file")));
+    }
+    let bytes = standard::read_bytes(path)
+        .with_context(|| path.display().to_string())
+        .with_context(|| Public(format!("hf2q could not read {name}")))?;
+    Ok(Glp { bytes, source, name })
+}
+
 fn resolve_reference(reference: &Path, hub: &mut LiveHub) -> Result<Glp> {
+    let name = short_name(reference);
     if reference.is_file() {
-        return Ok(Glp {
-            bytes: standard::read_bytes(reference)?,
-            source: reference.display().to_string(),
-        });
+        return read(reference, reference.display().to_string(), name);
     }
     let value = reference
         .to_str()
         .context("GLP reference must be a UTF-8 path or Hub reference")?;
-    if reference.exists()
+    if reference.symlink_metadata().is_ok()
         || reference.is_absolute()
         || value.starts_with('.')
         || (is_gguf(value) && !value.starts_with("https://"))
     {
-        bail!("GLP local file does not exist or is not a regular file: {}", reference.display());
+        bail!(Public(format!("--glp cannot use {name}; it does not exist or is not a file")));
     }
     let parsed = HfModelReference::parse(value, None)
-        .context("--glp expects a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")?;
+        .with_context(|| Public(format!("--glp cannot use {name}; it takes a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")))?;
     resolve_hub(parsed, hub)
 }
 
@@ -373,7 +447,8 @@ fn resolve_hub(reference: HfModelReference, hub: &mut LiveHub) -> Result<Glp> {
     if let (Some(revision), Some(filename)) = (reference.requested_revision(), reference.filename()) {
         if let Ok(exact) = reference.clone().resolve(revision) {
             if let Some(path) = hub.cached(&exact, filename) {
-                return Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&exact, filename) });
+                let url = file_url(&exact, filename);
+                return read(&path, url.clone(), url);
             }
         }
     }
@@ -399,25 +474,26 @@ fn resolve_hub(reference: HfModelReference, hub: &mut LiveHub) -> Result<Glp> {
         .collect();
     let filename = if let Some(filename) = resolved.filename() {
         if !candidates.iter().any(|candidate| candidate == filename) {
-            bail!("explicit GLP filename {filename} is not a GGUF in the resolved repository inventory");
+            bail!(Public(format!("{} has no GGUF file {filename}", resolved.repo_id())));
         }
         filename.to_owned()
     } else {
         match candidates.as_slice() {
             [filename] => filename.clone(),
-            [] => bail!("no GLP GGUF in {}", resolved.repo_id()),
-            _ => bail!(
+            [] => bail!(Public(format!("no GLP GGUF in {}", resolved.repo_id()))),
+            _ => bail!(Public(format!(
                 "{} holds several GGUF files; name one:{}",
                 resolved.repo_id(),
                 candidates
                     .iter()
                     .map(|name| format!("\n  --glp {}", file_url(&resolved, name)))
                     .collect::<String>()
-            ),
+            ))),
         }
     };
     let path = hub.download(&resolved, &filename)?;
-    Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&resolved, &filename) })
+    let url = file_url(&resolved, &filename);
+    read(&path, url.clone(), url)
 }
 
 fn file_url(repo: &ResolvedHfModelReference, filename: &str) -> String {
@@ -434,11 +510,13 @@ fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) 
             .download(&reference, default.filename)
             .with_context(|| format!("download the tested GLP file for {name}"))?,
     };
-    let bytes = standard::read_bytes(&path)?;
-    ensure!(
-        hex::encode(Sha256::digest(&bytes)) == default.sha256,
-        "{} is not the tested GLP file for {name}: its SHA-256 differs; delete it to download it again",
-        path.display()
-    );
-    Ok(Glp { bytes, source: default.url() })
+    let glp = read(&path, default.url(), default.url())?;
+    if hex::encode(Sha256::digest(&glp.bytes)) != default.sha256 {
+        return Err(anyhow::Error::msg(Public(format!(
+            "the cached {} is not the tested GLP file for {name}: its SHA-256 differs; delete it to download it again",
+            default.filename
+        ))))
+        .with_context(|| path.display().to_string());
+    }
+    Ok(glp)
 }

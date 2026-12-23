@@ -26,8 +26,21 @@ impl std::ops::Deref for Gguf {
 
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self> {
-        let header = GgufFile::open(path)
-            .with_context(|| format!("{} is damaged or incomplete", path.display()))?;
+        Self::new(
+            GgufFile::open(path)
+                .with_context(|| format!("{} is damaged or incomplete", path.display()))?,
+        )
+    }
+
+    /// Read an open header a second time.
+    fn again(gguf: &GgufFile) -> Result<Self> {
+        Self::new(match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
+            Some(path) => GgufFile::open(path)?,
+            None => GgufFile::from_file(gguf.try_clone_shard_file(0)?)?,
+        })
+    }
+
+    fn new(header: GgufFile) -> Result<Self> {
         let shards = (0..header.shard_count())
             .map(|i| Ok(Arc::new(header.try_clone_shard_file(i)?)))
             .collect::<Result<_>>()?;
@@ -284,16 +297,23 @@ pub struct Descriptor {
     pub block: usize,
 }
 
+/// The header check for a file that is not here yet, or not chosen yet.
+pub(crate) fn validate(gguf: &GgufFile) -> Result<Vec<String>> {
+    Files::new(Gguf::again(gguf)?).map(|_| Vec::new())
+}
+
 impl Files {
     pub fn open(path: &Path) -> Result<Self> {
-        let text = Gguf::open(path)?;
+        Self::new(Gguf::open(path)?).with_context(|| path.display().to_string())
+    }
+
+    fn new(text: Gguf) -> Result<Self> {
         check_geometry(&text)?;
         let first = format!("blk.0.{}", super::layout::OUTER_NORM);
         ensure!(
             text.tensor_info(&first).is_some()
                 || !has_draft(&text),
-            "{} holds only the Qwen4 draft (MTP) block; pass the main model file",
-            path.display()
+            "the file holds only the Qwen4 draft (MTP) block; pass the main model file"
         );
         let model_set = text.weights_identity()?;
         let descriptor = Descriptor {

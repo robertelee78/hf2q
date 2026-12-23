@@ -25,12 +25,16 @@ use crate::inference::models::bert::bert_gpu::{
     bert_bias_add_into, bert_layer_norm_into, register_bert_custom_shaders,
 };
 use crate::models::vit::qwen4::{Dimensions, Projector};
-pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan};
+pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan, VIDEO_PATCHES};
 use processor::{PATCH, PATCH_WIDTH};
 
 /// Memory the encoder uses per patch of a picture: about 24 results as wide as
 /// its state, one as wide as its feed-forward layer.
 pub(crate) const PATCH_BYTES: u64 = 4 * (24 * 1152 + 4304);
+
+/// Memory per patch for its pixels, and for its part of the features.
+pub(crate) const PATCH_PIXELS: usize = 4 * PATCH_WIDTH;
+pub(crate) const PATCH_FEATURES: usize = 2048;
 
 /// The most patches one picture may have on a machine with this much memory.
 /// Larger pictures are scaled down, as those over the model's own limit are.

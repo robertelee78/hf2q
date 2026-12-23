@@ -1,9 +1,11 @@
-//! ADR-070 V1/V2. The only production weight authority is the verified C2 set.
+//! ADR-070 V1/V2. Public companions and verified C2 controls have separate loaders.
 //! Each image owns an independent class, position domain and attention call.
-//! No implicit model-family selection or text-only execution lives here.
 mod attention;
 mod image;
 mod math;
+mod public;
+pub(crate) mod storage;
+pub use storage::PublicResources;
 #[cfg(test)]
 mod proof;
 #[cfg(test)]
@@ -168,6 +170,7 @@ pub(crate) struct Progress {
 
 pub struct Tower {
     identity: String,
+    rounded_tensors: usize,
     ctx: Compute,
     dims: Dimensions,
     patch: Linear,
@@ -182,6 +185,11 @@ impl Tower {
     /// Exact C2 text-set identity to require at the splice boundary.
     pub fn identity(&self) -> &str {
         &self.identity
+    }
+
+    /// Aggregate with the target and drafter into one startup precision report.
+    pub fn rounded_tensors(&self) -> usize {
+        self.rounded_tensors
     }
 
     /// The owner validates the retained generation before and after placement.
@@ -224,6 +232,7 @@ impl Tower {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             identity: String::new(),
+            rounded_tensors: 0,
             patch: Linear::load(&ctx, file, "v.patch_embd", image::CHANNELS, w, false)?,
             table: vector(file, "v.position_embd.weight", &[1024, w])?,
             class,

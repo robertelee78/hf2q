@@ -142,8 +142,13 @@ pub(super) fn vector(file: &GgufFile, key: &str, shape: &[usize]) -> Result<Vec<
     Ok(file.read_tensor_f32_host(key)?)
 }
 
+enum Weight {
+    Source(MlxBuffer),
+    Public(super::storage::StoredMatrix),
+}
+
 pub(super) struct Linear {
-    weight: MlxBuffer,
+    weight: Weight,
     bias: Option<Vec<f32>>,
 }
 
@@ -175,13 +180,64 @@ impl Linear {
         let bias = bias
             .then(|| vector(file, &format!("{key}.bias"), &[output]))
             .transpose()?;
+        Ok(Self {
+            weight: Weight::Source(weight),
+            bias,
+        })
+    }
+
+    pub fn public(
+        ctx: &Compute,
+        file: &GgufFile,
+        key: &str,
+        input: usize,
+        output: usize,
+        rounded: &mut usize,
+    ) -> Result<Self> {
+        let weight = Weight::Public(super::storage::StoredMatrix::load(
+            &ctx.device,
+            file,
+            &format!("{key}.weight"),
+            output,
+            input,
+        )?);
+        let bias_key = format!("{key}.bias");
+        let bias = file
+            .tensor_info(&bias_key)
+            .map(|_| super::storage::decoded(file, &bias_key, &[output], rounded))
+            .transpose()?;
         Ok(Self { weight, bias })
+    }
+
+    pub fn patch(ctx: &Compute, values: &[f32], output: usize) -> Result<Self> {
+        let mut weight = ctx.alloc(output, STRIDE)?;
+        let dst = weight.as_mut_slice::<f32>()?;
+        dst.fill(0.);
+        for (dst, src) in dst
+            .chunks_exact_mut(STRIDE)
+            .zip(values.chunks_exact(CHANNELS))
+        {
+            dst[..CHANNELS].copy_from_slice(src);
+        }
+        Ok(Self {
+            weight: Weight::Source(weight),
+            bias: None,
+        })
     }
 
     pub fn apply(&self, ctx: &mut Compute, input: &MlxBuffer) -> Result<MlxBuffer> {
         // One soft token uses the source GEMV reduction. Never partition
         // encoder rows to decide which arithmetic an individual row sees.
-        let mut out = ctx.product(input, &self.weight, 1, input.shape()[0] == 1)?;
+        let mut out = match &self.weight {
+            Weight::Source(weight) => ctx.product(input, weight, 1, input.shape()[0] == 1)?,
+            Weight::Public(weight) => {
+                let out = ctx.alloc(input.shape()[0], weight.buffer().shape()[0])?;
+                let mut encoder = ctx.device.command_encoder()?;
+                weight.dispatch(&mut encoder, &mut ctx.registry, &ctx.device, input, &out)?;
+                encoder.commit_and_wait()?;
+                out
+            }
+        };
         let values = out.as_mut_slice::<f32>()?;
         if let Some(b) = &self.bias {
             for row in values.chunks_exact_mut(b.len()) {
@@ -204,6 +260,13 @@ pub(super) struct Norm {
 }
 
 impl Norm {
+    pub fn public(file: &GgufFile, key: &str, width: usize, rounded: &mut usize) -> Result<Self> {
+        Ok(Self {
+            gain: super::storage::decoded(file, &format!("{key}.weight"), &[width], rounded)?,
+            bias: super::storage::decoded(file, &format!("{key}.bias"), &[width], rounded)?,
+        })
+    }
+
     pub fn load(file: &GgufFile, key: &str, width: usize) -> Result<Self> {
         Ok(Self {
             gain: vector(file, &format!("{key}.weight"), &[width])?,

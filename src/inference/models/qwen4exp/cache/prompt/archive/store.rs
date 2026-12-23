@@ -254,6 +254,10 @@ impl Store {
             .context("all Qwen4 archive roots occupied")
     }
 
+    pub fn is_free(&self, slot: usize) -> bool {
+        !lock(&self.held)[slot]
+    }
+
     pub fn try_hold(&self, slot: usize) -> bool {
         !std::mem::replace(&mut lock(&self.held)[slot], true)
     }

@@ -1,5 +1,6 @@
 mod media;
 mod wire;
+pub(in crate::serve) use media::memory as media_memory;
 pub(super) use media::{Admitted, Caller, Media};
 
 use super::{tools::Tools, Vocabulary};
@@ -58,12 +59,12 @@ impl Controls {
     /// Template settings count only where no request field has spoken: agents
     /// send them for every engine at once. Unknown ones are for other engines.
     fn template(&mut self, req: &ChatCompletionRequest) {
+        let decided = self.enabled.is_some() || self.effort.is_some();
         for (key, value) in req
             .extra
             .iter()
             .chain(req.chat_template_kwargs.iter().flatten())
         {
-            let decided = self.enabled.is_some() || self.effort.is_some();
             match (key.as_str(), value.as_bool()) {
                 ("enable_thinking" | "thinking", Some(on)) if !decided => self.enabled = Some(on),
                 ("preserve_thinking", Some(on)) => self.preserve = Some(on),
@@ -72,6 +73,12 @@ impl Controls {
                 }
                 _ => (),
             }
+        }
+        // Off is off, however the other setting reads.
+        if !decided && self.enabled == Some(false) {
+            self.effort = None;
+        } else if !decided && self.effort == Some(Effort::Off) {
+            self.enabled = None;
         }
     }
 }
