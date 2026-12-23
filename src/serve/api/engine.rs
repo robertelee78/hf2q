@@ -7273,7 +7273,9 @@ impl Gemma4PrefillState {
         }
 
         let full_input = gemma_full_input::effective(&self.params);
-        if (!self.params.pictures.is_empty() || full_input.is_some())
+        // Without hybrid KV there is no checkpoint; the next turn reads again.
+        if ((!self.params.pictures.is_empty() && guard.hybrid.is_some())
+            || full_input.is_some())
             && self.progress.stable_boundary.is_none()
         {
             let Some(hybrid) = guard.hybrid.as_ref() else {
@@ -14502,7 +14504,8 @@ fn admit_gemma4_slot_routed(
             kv,
             pictures: params.pictures.clone(),
         })
-    } else if !params.pictures.is_empty() || gemma_full_input::effective(&params).is_some()
+    } else if (!params.pictures.is_empty() && guard.hybrid.is_some())
+        || gemma_full_input::effective(&params).is_some()
     {
         let full_input = gemma_full_input::effective(&params);
         let anchor = if let Some(tag) = full_input {
