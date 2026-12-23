@@ -5922,8 +5922,9 @@ impl Qwen35Model {
         let glp_writer_site = self.glp.as_ref().is_some_and(|glp| {
             glp.vector.hook_point == crate::inference::glp::GlpHookPoint::FfnOutPreResidual
         });
+        // Any GLP vector needs the last layer committed before it is applied.
         let phase1_fusion_env_eligible = seq_len > 1
-            && !glp_writer_site
+            && self.glp.is_none()
             && !LayerEncoder::env_enabled()
             && matches!(output_head_mode, OutputHeadMode::Last)
             && capture.is_none()

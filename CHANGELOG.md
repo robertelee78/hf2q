@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- When a Qwen answer reaches its thinking limit, the next turn reuses the cached answer. Before, it was read again in full.
-- `--glp` on Qwen 3.5, 3.6 and 3.8 now steers every layer in requests with temperature 0, no repetition penalty and no tools. On some files, such as Q4_K_M, only one layer in every two or four was steered.
+- When a Qwen answer reaches its thinking limit, the next turn normally reuses the cached answer. Before, the answer was read again.
+- `--glp` on Qwen 3.5, 3.6 and 3.8 now steers every layer in requests with temperature 0, no repetition penalty and no tools. On some files, such as Q4_K_M, only one layer in every two or four was steered. A file that steers the last layer now also steers it in the first token.
 
 ## [0.1.39]
 
