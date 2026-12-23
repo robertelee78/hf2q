@@ -1096,7 +1096,7 @@ fn joint_prefill_refusal(facts: &TargetFacts) -> Option<String> {
         format!("this file also has {}", stored.join("/"))
     };
     Some(format!(
-        "prompt parts are read one after another: joining them needs every layer in Q4_K or Q6_K, and {has}"
+        "prompt parts are read one after another: joining them needs every feed-forward and recurrent weight in Q4_K or Q6_K, and {has}"
     ))
 }
 
@@ -1932,7 +1932,7 @@ fn decide_route(
                 format!(
                     "{qualified}; prepared planes ({}) dropped from the profile ({planes_off}), \
                      drafter {} kept: {formula}",
-                    gib(admitted_planes),
+                    gib(admitted_planes.saturating_sub(dropped_planes)),
                     gib(dropped_drafter.charge(dropped_scratch))
                 ),
                 estimate(dropped_drafter, dropped_planes, dropped_scratch),
