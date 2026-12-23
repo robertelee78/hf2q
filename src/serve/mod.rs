@@ -4899,7 +4899,7 @@ pub fn cmd_serve(
     .with_serve_steering(&args));
 
     let mut automatic_mmproj = false;
-    let mut automatic_mmproj_unavailable = false;
+    let mut automatic_projector_fallback = None;
     let human_startup_progress = !args.quiet && matches!(log_format, cli::LogFormat::Text);
     let startup_terminal = human_startup_progress
         .then(|| std::sync::Arc::new(DirectTerminal::new()));
@@ -5046,15 +5046,10 @@ pub fn cmd_serve(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    automatic_mmproj_unavailable = true;
-                    tracing::warn!(%error, "automatic local-path mmproj resolution failed");
-                    emit_startup_event(
-                        chat_startup_progress.as_mut(),
-                        direct_startup_ui.as_mut(),
-                        startup_progress::StartupEvent::TextOnlyFallback {
-                            reason: startup_progress::TextOnlyReason::ProjectorUnavailable,
-                        },
-                    );
+                    automatic_projector_fallback = Some((
+                        error,
+                        startup_progress::TextOnlyReason::ProjectorUnavailable,
+                    ));
                 }
             }
         }
@@ -5089,14 +5084,10 @@ pub fn cmd_serve(
             match acquire_pair_guard() {
                 Ok(guard) => Some(guard),
                 Err(error) if automatic_mmproj => {
-                    tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
-                    emit_startup_event(
-                        chat_startup_progress.as_mut(),
-                        direct_startup_ui.as_mut(),
-                        startup_progress::StartupEvent::TextOnlyFallback {
-                            reason: startup_progress::TextOnlyReason::ProjectorPairRejected,
-                        },
-                    );
+                    automatic_projector_fallback = Some((
+                        error,
+                        startup_progress::TextOnlyReason::ProjectorPairRejected,
+                    ));
                     args.mmproj = None;
                     None
                 }
@@ -5116,6 +5107,10 @@ pub fn cmd_serve(
         if file.metadata_string("general.architecture")
             == Some(crate::arch::entries::inkling2_loop::ENTRY.arch)
         {
+            let companion_warning = automatic_projector_fallback.is_some();
+            if let Some((error, _)) = automatic_projector_fallback.take() {
+                eprintln!("Inkling companions: projector=unavailable, drafter=not loaded (text-only): {error:#}");
+            }
             return inkling_public::serve(
                 &args,
                 state,
@@ -5127,7 +5122,7 @@ pub fn cmd_serve(
                     .map(|spec| spec.repository.as_str()),
                 startup_model_authority.as_ref(),
                 startup_mmproj_authority.as_ref(),
-                automatic_mmproj || automatic_mmproj_unavailable,
+                automatic_mmproj || companion_warning,
                 chat_owned_listener,
                 chat_parent_lifeline,
                 chat_startup_progress,
@@ -5136,6 +5131,20 @@ pub fn cmd_serve(
                 log_format,
             );
         }
+    }
+
+    if let Some((error, reason)) = automatic_projector_fallback {
+        match &reason {
+            startup_progress::TextOnlyReason::ProjectorPairRejected => {
+                tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
+            }
+            _ => tracing::warn!(%error, "automatic local-path mmproj resolution failed"),
+        }
+        emit_startup_event(
+            chat_startup_progress.as_mut(),
+            direct_startup_ui.as_mut(),
+            startup_progress::StartupEvent::TextOnlyFallback { reason },
+        );
     }
 
     // --- ADR-017 Phase C.1 — optional persistent block-prefix KV cache ---
