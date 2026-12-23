@@ -919,7 +919,7 @@ impl ModelLoader<Engine> for DefaultModelLoader {
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
         let failed = |error: anyhow::Error| {
-            tracing::warn!("memory check counts the model file only, not its drafter: {error:#}");
+            tracing::warn!("memory estimate failed; counting the model file only: {error:#}");
         };
         let gguf = crate::inference::gguf_storage::open(path).map_err(failed).ok()?;
         if gguf.metadata_string("general.architecture") == Some("deepseek41") {
@@ -1562,7 +1562,7 @@ impl<E> HotSwapManager<E> {
             .loader
             .admission_bytes(gguf_path, config)
             .map_or(body_bytes, |bytes| bytes.max(body_bytes));
-        tracing::debug!(bytes, body_bytes, "memory the model is admitted for");
+        tracing::debug!(bytes, body_bytes, "estimated memory for admission");
         Ok(bytes)
     }
 
