@@ -11,22 +11,11 @@ use mlx_native::ops::elementwise::elementwise_add;
 use mlx_native::ops::embedding_dense::{embedding_gather_dense_gpu_ids, EmbeddingDenseParams};
 use mlx_native::ops::feature_concat::dispatch_feature_concat_f32;
 
-/// Weight of the shared noise in a proposal. The drafter's scores are less
-/// certain than the target's, so full noise overrules them too often.
-const NOISE: f32 = 0.75;
-
-/// Log odds that the target draws a guess, given that it drew every earlier
-/// one: bias, and weights of the confidence head and of the guess's lead over
-/// its runner-up (at most 6). Fitted for ADR-066 R1 at temperature one.
-const ACCEPT: [f32; 3] = [-0.95, 0.72, 0.52];
-
 impl DraftBlock {
-    /// Keep the IDs, and turn the raw confidence into acceptance log odds with
-    /// the lead of each winner over its runner-up. Call before the scratch
-    /// that holds the scores is reused.
-    pub(super) fn forecast(mut self) -> Result<(MlxBuffer, MlxBuffer)> {
-        let odds = self.confidence.as_logical_mut_slice::<f32>()?;
-        let rows = odds.len();
+    /// Keep the IDs, the confidence and the lead of each guess over its
+    /// runner-up. Call before the scratch that holds the scores is reused.
+    pub(super) fn forecast(self) -> Result<Forecast> {
+        let rows = self.confidence.element_count();
         let lead = |scores: &mut dyn Iterator<Item = f32>| {
             let (mut best, mut next) = (f32::MIN, f32::MIN);
             for x in scores {
@@ -38,10 +27,11 @@ impl DraftBlock {
             }
             best - next
         };
-        for (i, odds) in odds.iter_mut().enumerate() {
-            let margin = if let Some(parts) = &self.candidates {
+        let mut leads = Vec::with_capacity(rows);
+        for i in 0..rows {
+            leads.push(if let Some(parts) = &self.candidates {
                 // One (ordered key, ID) winner per 128 tokens. A runner-up in
-                // the winner's own part is missed, about once in a thousand.
+                // the winner's own part is missed.
                 let parts = parts.as_logical_slice::<u32>()?;
                 let part = &parts[i * 2 * MARKOV_PARTS..][..2 * MARKOV_PARTS];
                 lead(&mut part.chunks_exact(2).map(|p| {
@@ -51,10 +41,9 @@ impl DraftBlock {
                 let scores = self.logits.as_logical_slice::<f32>()?;
                 let vocab = scores.len() / rows;
                 lead(&mut scores[i * vocab..][..vocab].iter().copied())
-            };
-            *odds = ACCEPT[0] + ACCEPT[1] * *odds + ACCEPT[2] * margin.min(6.);
+            });
         }
-        Ok((self.ids, self.confidence))
+        Ok((self.ids, self.confidence, leads))
     }
 }
 
@@ -100,7 +89,7 @@ impl Encode<'_, '_> {
             let rows = noise.as_mut_slice::<f32>()?.chunks_exact_mut(vocab);
             for (i, row) in rows.enumerate() {
                 for (out, value) in row.iter_mut().zip(dice.row(i, vocab).iter()) {
-                    *out = value * dice.temperature * NOISE;
+                    *out = value * dice.temperature;
                 }
             }
             self.session.barrier_between(&[&logits, &noise], &[&logits]);
@@ -198,7 +187,7 @@ impl Encode<'_, '_> {
             let row = logits.slice_view((i * vocab * size_of::<f32>()) as u64, vocab);
             let (count, peak) = match &selection {
                 Selection::Distributed(parts) => {
-                    // Keep every row's candidates for the acceptance forecast.
+                    // Keep every row's candidates for the forecast.
                     let len = 2 * MARKOV_PARTS;
                     let parts = &parts
                         .slice_view((i * len * size_of::<u32>()) as u64, len)

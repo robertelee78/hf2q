@@ -12,7 +12,7 @@ impl Draft {
         model: &mut Flash1017,
         seeds: [Option<u32>; 4],
         dice: [Option<crate::core::token_noise::Dice>; 4],
-    ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+    ) -> Result<[Option<Forecast>; 4]> {
         // A second forecast supersedes any unread seed, including on failure.
         if let Some(scratch) = &mut model.encode_scratch {
             scratch.seed = None;

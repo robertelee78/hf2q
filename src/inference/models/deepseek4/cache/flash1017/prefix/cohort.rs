@@ -185,7 +185,7 @@ impl Cohort {
         draft: &Draft,
         seeds: [Option<u32>; 4],
         dice: [Option<crate::core::token_noise::Dice>; 4],
-    ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+    ) -> Result<[Option<crate::inference::models::deepseek4::flash1017::Forecast>; 4]> {
         draft.predict_cohort(&mut self.model, seeds, dice)
     }
 

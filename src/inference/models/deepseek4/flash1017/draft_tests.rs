@@ -181,7 +181,7 @@ impl Draft {
         POISON_SCRATCH.set(true);
         let prediction = self.predict(model, 3476, None);
         POISON_SCRATCH.set(false);
-        let (ids, confidence) = prediction?;
+        let (ids, confidence, _) = prediction?;
         let _ = self.predict(model, 477, None)?;
         assert_eq!(model.proposal_pool.as_ref().unwrap().free_bytes(), peak);
         for (got, expected) in [

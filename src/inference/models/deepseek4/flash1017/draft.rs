@@ -235,6 +235,9 @@ pub struct DraftBlock {
     pub(super) candidates: Option<MlxBuffer>,
 }
 
+/// Token IDs, raw confidence, and the lead of each guess over its runner-up.
+pub(crate) type Forecast = (MlxBuffer, MlxBuffer, Vec<f32>);
+
 pub struct Draft {
     slot: Arc<Deepseek4Config>,
     weights: Arc<DsparkWeights>,
@@ -464,7 +467,7 @@ impl Draft {
         self.proposal(model, slot, first, HeadOutput::Owned, None, false, |block| block)
     }
 
-    /// The serving policy reads IDs and acceptance odds only. Discard the full
+    /// The serving policy reads IDs and confidence only. Discard the full
     /// Markov logits after validation, before recycling the proposal arena.
     /// On a served slot this also stages the anchor for the ensuing verify.
     pub(crate) fn predict(
@@ -472,16 +475,10 @@ impl Draft {
         model: &mut Flash1017,
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(
-            model,
-            0,
-            first,
-            HeadOutput::ProposalScratch,
-            dice,
-            true,
-            DraftBlock::forecast,
-        )?
+    ) -> Result<Forecast> {
+        self.proposal(model, 0, first, HeadOutput::ProposalScratch, dice, true, |block| {
+            block.forecast()
+        })?
     }
 
     /// A joint verify gathers all seeds together, after all proposals finish.
@@ -491,7 +488,7 @@ impl Draft {
         slot: usize,
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
-    ) -> Result<(MlxBuffer, MlxBuffer)> {
+    ) -> Result<Forecast> {
         self.proposal(
             model,
             slot,

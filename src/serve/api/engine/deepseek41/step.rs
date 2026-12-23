@@ -73,6 +73,8 @@ impl Worker {
                 });
             }
         }
+        let alone = self.adaptive
+            && self.slots.iter().flatten().filter(|s| s.token.is_some()).count() == 1;
         let mut blocks = [Block::default(); 4];
         let mut dice = [None; 4];
         let mut sizes = [0; 4];
@@ -103,32 +105,31 @@ impl Worker {
                     lookup,
                 )?;
                 dice[idx] = slot.decode.dice(&slot.params);
+                if alone {
+                    dice[idx] = dice[idx].map(solo_dice);
+                }
             }
             rows -= 1;
         }
         let start = std::time::Instant::now();
         if let Some(draft) = &self.draft {
             let seeds = blocks.map(|block| block.seed());
-            let live = (0..4)
-                .filter(|&i| {
-                    included[i] && self.slots[i].as_ref().is_some_and(|s| s.token.is_some())
-                })
-                .count();
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
                         self.cohort.predict(draft, seeds, dice)
                     })?;
                 for (idx, prediction) in predictions.into_iter().enumerate() {
-                    if let Some((ids, confidence)) = prediction {
+                    if let Some((ids, confidence, leads)) = prediction {
                         let slot = self.slots[idx].as_mut().context("missing draft slot")?;
                         slot.spec.apply_prediction(
                             &mut blocks[idx],
                             draft,
                             ids,
                             confidence,
+                            &leads,
+                            alone,
                             self.adaptive,
-                            live,
                         )?;
                     }
                 }
@@ -226,6 +227,7 @@ impl Worker {
                     self.vocab,
                     blocks[idx],
                     logits,
+                    self.adaptive,
                 );
                 let keep = result.as_ref().ok().map(|(n, _)| *n);
                 staged[idx] = Some(result);

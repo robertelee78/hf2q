@@ -10,7 +10,7 @@ use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
-    engine_deepseek41::{save_prompt, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
+    engine_deepseek41::{save_prompt, solo_dice, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
     omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,

@@ -180,6 +180,12 @@ fn copy_search_respects_vector_edges_and_history_limit() {
     }
 }
 
+/// Noise for a lone agent's guesses. The target always draws at full noise.
+pub(in crate::serve::api) fn solo_dice(mut dice: Dice) -> Dice {
+    dice.temperature *= super::super::policy::SOLO_NOISE;
+    dice
+}
+
 // A prediction always runs the full drafter, even when fewer guesses fit
 // the target's remaining completion or per-lane row budget.
 fn proposal_depth(k: usize, remaining: usize, available: usize, lane_rows: usize) -> Result<usize> {
@@ -249,8 +255,8 @@ pub(super) fn run(
             inputs[1..].copy_from_slice(ids);
         } else if predicted {
             let start = Instant::now();
-            let dice = decode.dice(params);
-            let (ids, confidence) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
+            let dice = decode.dice(params).map(|dice| if adaptive { solo_dice(dice) } else { dice });
+            let (ids, confidence, leads) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
                 draft.predict(model, token, dice)
             })?;
             let ids = ids.as_logical_slice::<i32>()?;
@@ -261,7 +267,7 @@ pub(super) fn run(
             if adaptive {
                 let confidence = confidence.as_logical_slice::<f32>()?;
                 ensure!(confidence.len() == k, "DSpark confidence block changed");
-                depth = super::super::policy::choose(&confidence[..depth], 1);
+                depth = super::super::policy::solo(&confidence[..depth], &leads);
             }
             for (dst, &id) in inputs[1..][..depth].iter_mut().zip(&ids[1..]) {
                 *dst = id.try_into()?;
@@ -293,7 +299,13 @@ pub(super) fn run(
                 plain.sample(start_verify.elapsed());
             }
             if predicted {
-                policy.record(plain, verified.consumed, start_round.elapsed());
+                policy.record(
+                    plain,
+                    depth,
+                    verified.accepted,
+                    verified.consumed,
+                    start_round.elapsed(),
+                );
             }
         }
         if predicted {

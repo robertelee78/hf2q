@@ -70,7 +70,7 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
                     let mut hash = Sha256::new();
                     for (seed, output) in seeds.into_iter().zip(outputs) {
                         assert_eq!(seed.is_some(), output.is_some());
-                        if let Some((ids, scores)) = output {
+                        if let Some((ids, scores, _)) = output {
                             let ids = ids.as_logical_slice::<i32>()?;
                             let scores = scores.as_logical_slice::<f32>()?;
                             assert_eq!(ids[0] as u32, seed.unwrap());
