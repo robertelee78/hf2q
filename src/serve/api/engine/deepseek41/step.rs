@@ -48,13 +48,25 @@ impl Worker {
             let slot = self.slots[index]
                 .as_mut()
                 .context("missing interrupted slot")?;
+            if slot.prompt.reading() {
+                // Only storage is busy. Look for new requests meanwhile.
+                std::thread::sleep(Duration::from_millis(1));
+                return Ok(Step {
+                    sizes: [0; 4],
+                    indices: [index, 0, 0, 0],
+                    logits: Vec::new(),
+                    staged: [const { None }; 4],
+                });
+            }
             let group = self
                 .cohort
                 .encode_group(std::iter::once(Some(&slot.pending)));
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
-            // A wider undivided span would hold running agents up too long.
-            if slot.prompt.parked() || (live > 0 && span.as_ref().is_some_and(|s| s.len() >= 1024))
+            // Longer undivided spans hold up running agents, or a short
+            // prompt that arrives. One agent's own short turns stay whole.
+            let divide = if live > 0 { 512 } else { 4096 };
+            if slot.prompt.sliced() || span.as_ref().is_some_and(|s| s.len() >= divide)
             {
                 let span = span.context("lost interrupted prompt span")?;
                 let mut sizes = [0; 4];

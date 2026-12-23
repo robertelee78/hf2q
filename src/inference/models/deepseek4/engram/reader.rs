@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+mod background;
 mod singleton;
+pub(in crate::inference::models::deepseek4) use background::BackgroundRead;
 use singleton::Lane;
 
 // A single contiguous range can leave a few readers doing all the disk I/O.
@@ -315,12 +317,20 @@ impl EngramReader {
         if !gguf.is_tensor_excluded(ENGRAM_TABLE_NAME) {
             return Err(EngramReadError::TableNotExcluded);
         }
-        let allocation = Self::planned_staging(config)?;
         let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
         let decoder = table_decoder(gguf)?;
-        let source_range = source.range();
         let file = source.try_clone_file()?;
         apply_policy(&file, config.io_policy)?;
+        Self::allocate(Arc::new(file), decoder, source.range(), config)
+    }
+
+    fn allocate(
+        file: Arc<File>,
+        decoder: GgufRowDecoder,
+        source_range: Range<u64>,
+        config: EngramReaderConfig,
+    ) -> Result<Self> {
+        let allocation = Self::planned_staging(config)?;
         let per_worker = config.max_selected_rows.div_ceil(config.workers);
         // Both products were checked by planned_staging before any allocation.
         let output_values = config.max_selected_rows * ENGRAM_ROW_WIDTH;
@@ -335,7 +345,7 @@ impl EngramReader {
             })));
         }
         Ok(Self {
-            file: Arc::new(file),
+            file,
             decoder,
             source_range,
             config,

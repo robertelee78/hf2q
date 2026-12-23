@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan};
+use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan, SpanRead};
 
 use anyhow::{ensure, Context, Result};
 
@@ -44,6 +44,7 @@ impl Slot {
 pub(crate) struct Prompt {
     tokens: Vec<u32>,
     flight: Option<Flight>,
+    reading: Option<SpanRead>,
 }
 
 impl Prompt {
@@ -51,7 +52,16 @@ impl Prompt {
         Self {
             tokens,
             flight: None,
+            reading: None,
         }
+    }
+    /// Sliced work owns this prompt until its last span ends.
+    pub(crate) fn sliced(&self) -> bool {
+        self.parked() || self.reading.is_some()
+    }
+    /// The GPU has nothing to do for this prompt yet.
+    pub(crate) fn reading(&self) -> bool {
+        !self.parked() && self.reading.as_ref().is_some_and(|r| !r.ready())
     }
     pub(crate) fn parked(&self) -> bool {
         self.flight.is_some()
@@ -408,7 +418,21 @@ impl Cohort {
                 && pending.end == prompt.tokens.len(),
             "invalid interrupted prompt range"
         );
+        if !prompt.parked() {
+            let current = prompt.reading.as_ref();
+            if !current.is_some_and(|r| r.covers(span.start, span.len())) {
+                prompt.reading = Some(self.model.read_prompt(slot, &prompt.tokens[span.clone()])?);
+            }
+            if prompt.reading() {
+                return Ok(Vec::new());
+            }
+        }
         let remaining = pending.remaining_after(span.len());
+        // The same width that the worker will offer from the next cursor.
+        let ahead = match self.model.encode_group(self.max_rows, remaining) {
+            Some(rows) => span.end..span.end + rows,
+            None => 0..0,
+        };
         let logits = self.model.prefill_slice(
             slot,
             pending.revision,
@@ -416,6 +440,8 @@ impl Cohort {
             remaining,
             draft,
             &mut prompt.flight,
+            &mut prompt.reading,
+            &prompt.tokens[ahead],
         )?;
         // An empty result means no slot is ready for Worker::tick to advance.
         Ok(if prompt.parked() {

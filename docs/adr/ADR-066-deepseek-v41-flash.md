@@ -3526,9 +3526,15 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: Several agents that start together, or a short request that arrives during a long prompt, get their first token sooner.
 
-Requirement: Reuse a shared opening while other prompts are still waiting, so the second agent does not reread what the first is reading. Let a prompt with at most 2,048 uncached tokens pass longer ones, at most four times or 10 s for any one waiting prompt, whichever comes first. Shared state is published only when complete and committed, never changes afterwards, and is keyed by model, GLP policy and every setting that affects it. Memory for waiting prompts is admitted before they are held. Reproduce the four 20K-prompt case before changing it: the code predicts about 23 s and an earlier observation was about 40 s.
+Requirement: Reuse a shared opening while other prompts are still waiting, so the second agent does not reread what the first is reading. Let a prompt with at most 2,048 uncached tokens pass longer ones, once for each long span that finishes. Shared state is published only when complete and committed, never changes afterwards, and is keyed by model, GLP policy and every setting that affects it. Memory for waiting prompts is admitted before they are held. Reproduce the four 20K-prompt case before changing it: the code predicts about 23 s and an earlier observation was about 40 s.
 
-Implementation (2026-12-22; not yet measured on the real model): a waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission. A short prompt may interrupt a long one between layer slices; one passes at a time, so one parked and one running transaction fit the measured two-transaction allowance. Beside running agents, final prompt spans of 1,024 rows or more, instead of 2,048, are read in slices. Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) read waiting prompts together and keep that behaviour. `scripts/flash1214_burst.py` records the cases below.
+Implementation (2026-12-22):
+
+- A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission.
+- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. Admission charges four such stagings.
+- Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
+- One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
+- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) keep reading waiting prompts together.
 
 Acceptance:
 

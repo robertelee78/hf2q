@@ -47,9 +47,6 @@ fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
 
 struct Slot {
     arrival: u64,
-    /// Shorter prompts that went first, and when the first of them did.
-    passed: u32,
-    passed_at: Option<Instant>,
     handle: SlotHandle,
     reply: SlotReply,
     params: SamplingParams,
@@ -71,6 +68,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 struct Worker {
     interleave: bool,
     owed: usize,
+    /// A short prompt went first since the last long span finished.
+    passed: bool,
     cohort: Cohort,
     draft: Option<Draft>,
     adaptive: bool,
@@ -210,8 +209,6 @@ impl Worker {
             reply,
             params,
             arrival: self.scheduler.stats().admitted_total as u64,
-            passed: 0,
-            passed_at: None,
             prompt: Prompt::new(prompt),
             pending,
             images,
@@ -381,6 +378,9 @@ impl Worker {
                     .cohort
                     .advance(idx, &mut slot.pending)
                     .map_err(SlotAwareGpuFatal::invariant)?;
+                if sizes[idx] > choice::SHORT {
+                    self.passed = false;
+                }
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
                 let ledger = self.cohort.committed_tokens(idx)
@@ -552,6 +552,7 @@ pub(super) fn run(
     let mut worker = Worker {
         interleave: adaptive && model.draft.is_some() && cohort.can_interleave(),
         owed: 0,
+        passed: false,
         vision: model.vision,
         draft: model.draft,
         adaptive,

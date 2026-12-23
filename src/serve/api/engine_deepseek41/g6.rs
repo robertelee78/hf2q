@@ -85,12 +85,15 @@ pub(super) fn plan(
             unreachable!()
         };
         plan.envelope.prefill_rows = 8192;
-        plan.engram_staging_bytes = u64::try_from(EngramInputs::planned_staging(
+        let staging = u64::try_from(EngramInputs::planned_staging(
             &extra.engram,
             usize::try_from(plan.envelope.prefill_rows)?,
             EngramReaderConfig::FLASH1017_WORKERS,
             EngramReaderConfig::default().io_policy,
         )?)?;
+        // The shared reader, plus the span in use, the one read ahead of it
+        // and one for a short prompt that passes.
+        plan.engram_staging_bytes = 4 * staging;
     }
     // Preserve the full allowances, not just the measured peaks (ADR-066 G6).
     // The KV margin is not a KV copy. Charge the draft separately afterwards.

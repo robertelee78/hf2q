@@ -82,8 +82,8 @@ class Call(threading.Thread):
                             self.text += text
                             self.times.append(time.monotonic())
                             self.first.set()
-            if not self.times:
-                raise RuntimeError("no text in the reply")
+            if not self.times or not self.usage:
+                raise RuntimeError("the reply stopped early")
         except Exception as error:  # reported by the main thread
             self.error = error
         self.first.set()

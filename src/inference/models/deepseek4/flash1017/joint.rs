@@ -2,7 +2,7 @@
 //! the post-prefix commands by lane group, but must drain every command and
 //! check all validation flags before publishing any append.
 mod interleave;
-pub(crate) use interleave::Flight;
+pub(crate) use interleave::{Flight, SpanRead};
 mod packed;
 mod sweep;
 mod tails;
