@@ -456,7 +456,9 @@ pub(super) fn inspect(
             .context("DeepSeek-V4.1 requires file-backed weights")?,
     };
     for extra in bundle.iter().flat_map(|bundle| &bundle.manifest().companions) {
-        if bundle.as_ref().is_some_and(|bundle| bundle.member(&extra.file.name).is_err()) {
+        // The projector gets its own line below.
+        if extra.role == SplitCompanionRole::DsparkDrafter
+            && bundle.as_ref().is_some_and(|bundle| bundle.member(&extra.file.name).is_err()) {
             tracing::warn!("{} is missing from this model's files; the model runs without it", extra.file.name);
         }
     }

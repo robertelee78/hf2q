@@ -328,9 +328,16 @@ impl Deepseek41LoadedModel {
             prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
         )
         .context("load DeepSeek-V4.1 Flash-1017 verifier")?;
-        let (vision, vision_projector) = match prepared.vision {
-            Some(projector) => {
-                let (mut encoder, metadata) = projector.load()?;
+        let found = prepared.vision.as_ref().is_some_and(|projector| projector.found);
+        let vision = match prepared.vision.map(vision_admission::Projector::load).transpose() {
+            Err(error) if found => {
+                tracing::warn!("Images: off; {error:#}");
+                None
+            }
+            vision => vision?,
+        };
+        let (vision, vision_projector) = match vision {
+            Some((mut encoder, metadata)) => {
                 if execution == Execution::Served {
                     encoder.enable_served();
                 }

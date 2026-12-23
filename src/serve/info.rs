@@ -612,8 +612,7 @@ fn inspect(
     let vision = if architecture == "deepseek41" {
         v41_vision.unwrap_or_else(|| match v41_images_off {
             Some(reason) => format!("off; {reason}"),
-            None if super::api::engine_deepseek41::takes_images(&gguf) => "off".to_owned(),
-            None => "not supported by this text model".to_owned(),
+            None => "off".to_owned(),
         })
     } else {
         match (vision_contract.is_some(), projector.is_some()) {

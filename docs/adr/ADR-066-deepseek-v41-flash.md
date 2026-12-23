@@ -1640,7 +1640,7 @@ verdict. Neither this replay nor the observer measures throughput.
 
 ```sh
 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
-  HF2Q_DEEPSEEK41_SPECULATION=dspark HF2Q_DEEPSEEK41_VISION=on \
+  HF2Q_DEEPSEEK41_SPECULATION=dspark \
   HF2Q_DEEPSEEK_PREFILL_WINDOWS=64 MODEL="$MODEL" \
   HF2Q_G7_LEDGER="$ROOT/teacher.json" HF2Q_G7_SHA256="$SHA256" HF2Q_G7_OUTPUT="$OUT" \
   cargo test --release --locked --bin hf2q trained_served_logits -- --ignored --test-threads=1

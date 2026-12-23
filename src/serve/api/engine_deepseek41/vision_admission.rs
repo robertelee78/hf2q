@@ -37,6 +37,9 @@ impl<'a> Request<'a> {
     }
 }
 
+const NO_ROUTING: &str = "this model file has no image routing weights \
+    (blk.*.exp_probs_b_vl.bias); images need a build that kept them";
+
 /// Whether the text model kept its image routing. Without it no projector
 /// can be used.
 pub(in crate::serve) fn takes_images(text: &GgufFile) -> bool {
@@ -49,24 +52,18 @@ pub(super) fn select(
     request: Request<'_>, text: &GgufFile, first_shard: &Path,
 ) -> Result<(Option<Projector>, Option<String>)> {
     let path = match request {
+        Request::Off => return Ok((None, None)),
         Request::Given(ProjectorPath::Named(path)) => {
             return Ok((Some(open_file(text, path)?), None));
         }
+        _ if !takes_images(text) => return Ok((None, Some(NO_ROUTING.to_owned()))),
+        Request::Given(ProjectorPath::Missing) => return Ok((None, None)),
         Request::Given(ProjectorPath::Found(path)) => Ok(Some(path.to_owned())),
-        Request::Beside if takes_images(text) => {
-            crate::inference::vision::beside::choose(first_shard, text)
-        }
-        _ => return Ok((None, None)),
+        Request::Beside => crate::inference::vision::beside::choose(first_shard, text),
     };
     let found = path.and_then(|path| {
         let path = path.context("no projector (mmproj) file next to the model")?;
         let mut projector = open_file(text, &path)?;
-        let bound = text.metadata_string(crate::core::provenance::KEY_MMPROJ_SHA256);
-        ensure!(
-            bound.is_none_or(|digest| digest.eq_ignore_ascii_case(projector.digest())),
-            "{} is not the projector this model was converted with",
-            path.display()
-        );
         projector.found = true;
         Ok(projector)
     });
@@ -79,11 +76,7 @@ pub(super) fn select(
 /// The file `--mmproj` names. The image router biases live in the text model,
 /// so a text-only build cannot use any projector.
 pub(super) fn open_file(text: &GgufFile, path: &Path) -> Result<Projector> {
-    ensure!(
-        takes_images(text),
-        "this model file has no image routing weights (blk.*.exp_probs_b_vl.bias); \
-         images need a build that kept them"
-    );
+    ensure!(takes_images(text), NO_ROUTING);
     let bytes = std::fs::metadata(path)
         .with_context(|| format!("open mmproj {}", path.display()))?.len();
     let mut file = [StableRegularFile::open_operator_path_exact(path, bytes)?
