@@ -192,6 +192,9 @@ pub(crate) fn info_public(
         automatic_projector,
     )?;
     report_geometry(&geometry, context);
+    if let Some(path) = projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped) {
+        println!("Images: on; {}", path.display());
+    }
     Ok(())
 }
 
@@ -287,11 +290,10 @@ pub(crate) fn serve_public(
         };
     }
     if !companion_warning && !geometry.projector_dropped {
-        report_companions(if tower.is_some() {
-            "available"
-        } else {
-            "unavailable"
-        });
+        let name = projector_path
+            .filter(|_| tower.is_some())
+            .and_then(|path| path.file_name()?.to_str());
+        report_companions(name.unwrap_or("unavailable"));
     }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
