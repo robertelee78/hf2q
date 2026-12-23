@@ -41,6 +41,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod beside;
 pub mod deepseek41;
 pub mod image_token_residual_add;
 pub mod mmproj;
