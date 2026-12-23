@@ -1403,7 +1403,7 @@ Outcome: Remaining intermittent long-context submission stalls have a measured
 cause and either a safe, reproducible improvement or a recorded negative result.
 
 Requirement: In v0.1.40, attribute and reduce the [residual stalls](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7894534637) retained after
-the published 0.29.47 preparation hint. First check that they still happen on the native version main pins now. Separate CPU preparation, residency,
+the published 0.29.47 preparation hint. First reproduce them on mlx-native 0.29.50, which #1390 pins, or a later published version; the 0.29.47 observations are history. Separate CPU preparation, residency,
 queue delay and actual GPU work. Do not remove idle protection, reference
 retention, deadlines or submission drains to make a faster observation.
 
@@ -2576,7 +2576,7 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: Real multi-turn agent work succeeds on UD-IQ1_S on the M5 Max.
 
-Requirement: The program MUST pass E6's checks on the M5 Max with UD-IQ1_S, run by the family-neutral omp driver that ADR-069 A1 lands (`scripts/omp_port_control.py`) and not by `scripts/test_deepseek_omp.sh`, which knows only 0731 and 1017,, with 1 client, and 4 where the applicable path requires them, a structured-output turn and an image turn, within section M's measured context and agent envelope. Run one turn with `--glp` and one with structured output on this exact build before claiming either (no DSpark on the M5 Max); primary-profile receipts do not transfer automatically.
+Requirement: M3 MUST extend and test the family-neutral `scripts/omp_port_control.py` landed by ADR-069 A1, or a driver built from it, so that it enforces every applicable E6 assertion for Flash-1214: template, reasoning, token prefix, cache, timing, cancellation and isolation. The control as landed does not qualify, and `scripts/test_deepseek_omp.sh` knows only 0731 and 1017. Run the R13 candidate on section M's ISTA-DASLab files and their separate Engram table, with one client, and four where the applicable path requires them, within the measured envelope. Include a structured-output turn, an image turn and a `--glp` turn. DSpark is excluded on the M5 Max. Primary-profile receipts do not transfer.
 
 Acceptance:
 
@@ -2599,7 +2599,7 @@ Delivery boundary: Receipts merged to main.
 
 Outcome: Every release is checked against UD-IQ1_S on an M5 Max.
 
-Requirement: The integration owner MUST add a separate gate for this build to the shipping-contract production and r2c matrices on a 128 GiB M5 Max runner, with the identities of its shards and its separate Engram table in the Actions variables. The existing Flash-1214 gate requires the lossless profile and drafting and stays as it is for the M5 Ultra. The gate is written before R13 and run on the R13 candidate. The owner MUST also freeze a production-route golden for later regression checks.
+Requirement: R13 writes a separate production and r2c gate on the release branch for the 128 GiB M5 Max, with the identities of this build's shards and its separate Engram table in their own Actions variables, M2's measured envelope, the applicable image checks and no DSpark. The M5 Ultra lossless gate stays as it is. This story runs the new gate on the signed R13 candidate and freezes a production-route golden for later regression checks.
 
 Acceptance:
 
