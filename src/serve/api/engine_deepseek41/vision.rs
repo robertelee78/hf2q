@@ -143,6 +143,7 @@ impl PromptImages {
         };
         for (start, image, file) in needed {
             if encoded.iter().all(|span| span.start != *start) {
+                let begun = std::time::Instant::now();
                 let embeddings = supervised_gpu_call(supervisor, "deepseek41_vision", || {
                     if image.patches.is_empty() {
                         encoder.encode(&prepare(&decode_rgb(file)?)?)
@@ -150,6 +151,10 @@ impl PromptImages {
                         encoder.encode(image)
                     }
                 })?;
+                tracing::debug!(
+                    row = start, from_file = image.patches.is_empty(), ms = begun.elapsed().as_millis() as u64,
+                    "V4.1 picture encoded"
+                );
                 encoded.push(ImageSpan { start: *start, embeddings });
             }
         }
