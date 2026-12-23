@@ -6,9 +6,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// Rows the graph reads at once.
-const WINDOW: usize = 256;
-const CUTS: usize = 8;
+const CUTS: usize = 4;
 
 /// Saved rows per conversation from which a changed prompt can continue.
 pub(in crate::serve) const MARKS: usize = 8;
@@ -54,7 +52,7 @@ pub(super) fn geometry(model: &files::Descriptor) -> Result<cache::Plan> {
         numerics: domain("qwen4exp.bf16.f32-recurrent"),
         precision: cache::Precision::Bf16,
         sampling: domain("qwen4exp.l2.provisional-codecs"),
-        native_mtp: None,
+        native_mtp: model.draft,
         external_draft: None,
         steering: Vec::new(),
         graft: None,
@@ -118,7 +116,7 @@ impl Slot {
                 Recurrent(_) => &mut slot.recurrent_f32,
                 Convolution(_) | PleConvolution => &mut slot.convolution,
                 Positions(_) | PleHashes => &mut slot.positions_and_hashes,
-                PreMixer | MtpHidden => &mut slot.draft_and_capture,
+                PreMixer => &mut slot.draft_and_capture,
                 Extension(_) => &mut slot.provisional_codecs,
             };
             *component += n as u64;
@@ -206,9 +204,7 @@ fn sum(terms: &[u64]) -> Result<u64> {
 
 fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
     super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
-    let tokens = context
-        .min(WINDOW)
-        .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
+    let tokens = context.min(crate::inference::models::qwen4exp::forward::WINDOW);
     Ok(ple::Envelope {
         budget,
         tokens,
@@ -244,9 +240,9 @@ impl Profile<'_> {
         // Not measured high-water marks. One shared graph workspace, a bounded
         // media tile, target + draft F32 logits and one host sampling copy,
         // and a separate process allowance, in addition to the B3 reserve.
-        let logits = logits_bytes(envelope.tokens, page);
+        let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
-            graph_scratch: 2 << 30,
+            graph_scratch: 3 << 30,
             media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
