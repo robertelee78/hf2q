@@ -111,7 +111,8 @@ def listener(pid, port, plan, arm):
     require(pid > 0 and 0 < port < 65536, 'invalid explicitly owned endpoint')
     found = subprocess.check_output(['/usr/sbin/lsof', '-nP', '-a', '-p', str(pid),
         f'-iTCP:{port}', '-sTCP:LISTEN', '-Fp'], text=True, timeout=5)
-    require(found.splitlines() == [f'p{pid}'], 'PID is not the dedicated endpoint listener')
+    require([field for field in found.splitlines() if field.startswith('p')] == [f'p{pid}'],
+            'PID is not the dedicated endpoint listener')
     command = subprocess.check_output(['/bin/ps', '-ww', '-p', str(pid), '-o', 'command='], text=True, timeout=5).strip()
     require(command == ' '.join([plan['binaries'][arm]['path'], *plan['server_args']]), 'server binary/argv differs from frozen plan')
     return command
