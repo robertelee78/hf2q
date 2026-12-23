@@ -343,6 +343,11 @@ fn inventory(root: &Path) -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// JSON may spell the same number as 4 or 4.0.
+fn same(a: &Value, b: &Value) -> bool {
+    a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a == b)
+}
+
 /// Read the implemented text geometry without the preserved-control's source
 /// digests or optional vision/MTP files. Offsets always address this retained
 /// file; publishing code checks its stability after streaming. The flag says
@@ -368,7 +373,7 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
             continue;
         }
         ensure!(
-            text.get(key) == Some(value),
+            text.get(key).is_some_and(|got| same(got, value)),
             "unsupported text_config.{key}: expected {value}, got {}",
             text.get(key).unwrap_or(&Value::Null)
         );
@@ -412,7 +417,7 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
         for (key, value) in expected["vision_config"].as_object().into_iter().flatten() {
             let got = config["vision_config"].get(key).unwrap_or(&Value::Null);
             ensure!(
-                got == value,
+                same(got, value),
                 "unsupported vision_config.{key}: expected {value}, got {got}; --text-only converts the text model alone"
             );
         }
