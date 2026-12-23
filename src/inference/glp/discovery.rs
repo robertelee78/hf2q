@@ -22,6 +22,8 @@ pub struct Glp {
     pub bytes: Vec<u8>,
     /// What the user can paste back to get the same file.
     pub source: String,
+    /// `source` without its place on this host.
+    name: String,
 }
 
 impl Glp {
@@ -63,10 +65,7 @@ pub enum GlpLoadError {
         model_path: PathBuf,
     },
     /// The reference could not be resolved or does not fit this model.
-    Unusable {
-        reference: PathBuf,
-        error: anyhow::Error,
-    },
+    Unusable(anyhow::Error),
 }
 
 impl std::fmt::Display for GlpLoadError {
@@ -82,32 +81,40 @@ impl std::fmt::Display for GlpLoadError {
                 model_path.display(),
                 GLP_SERVING_ARCHITECTURES.join(", ")
             ),
-            Self::Unusable { error, .. } => write!(formatter, "{error:#}"),
+            Self::Unusable(error) => write!(formatter, "{error:#}"),
         }
     }
 }
 
 impl GlpLoadError {
-    pub(crate) fn unusable(reference: &Path, error: anyhow::Error) -> Self {
-        Self::Unusable { reference: reference.to_path_buf(), error }
+    /// The reason for a client on another host, if hf2q wrote one for it.
+    pub(crate) fn public_reason(&self) -> Option<&str> {
+        let Self::Unusable(error) = self else { return None };
+        error.downcast_ref::<Public>().map(|text| text.0.as_str())
     }
+}
 
-    /// The whole reason, for a client on another host: a local GLP file goes by
-    /// its name alone. `None` when the text still holds a path or a URL query.
-    pub(crate) fn public_reason(&self) -> Option<String> {
-        let Self::Unusable { reference, error } = self else {
-            return None;
-        };
-        let mut text = format!("{error:#}");
-        if let (Some(path), Some(name)) = (reference.to_str(), reference.file_name()) {
-            if !path.starts_with("https://") && (reference.is_file() || is_gguf(path)) {
-                text = text.replace(path, &name.to_string_lossy());
-            }
-        }
-        let private = text.split(|c: char| c.is_whitespace() || "\"'`(=".contains(c)).any(|word| {
-            (word.len() > 1 && word.starts_with(['/', '~'])) || (word.contains("://") && word.contains('?'))
-        });
-        (!private).then_some(text)
+/// Text written for a client: it names files and never says where they are.
+/// Every other error stays in the server log.
+#[derive(Debug)]
+struct Public(String);
+
+impl std::fmt::Display for Public {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The last part of a path or URL, whatever the user gave.
+fn short_name(reference: &Path) -> String {
+    let text = reference.to_string_lossy();
+    let path = match text.contains("://") {
+        true => url::Url::parse(&text).map_or(String::new(), |url| url.path().to_owned()),
+        false => text.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    };
+    match path.rsplit('/').find(|part| !part.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => "the given reference".into(),
     }
 }
 
@@ -130,27 +137,28 @@ pub fn ensure_steerable(architecture: &str, model_path: &Path) -> std::result::R
 /// cannot be resolved or run on this model fails the load; it never falls back
 /// to unsteered serving.
 pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
-    let (glp, finding, warning) = check_for(reference, model).map_err(|error| GlpLoadError::unusable(reference, error))?;
+    let (glp, finding, warning) = check_for(reference, model).map_err(GlpLoadError::Unusable)?;
     announce(&glp, &finding, warning);
     Ok(glp)
 }
 
 /// [`admit`] without telling the operator, for decisions made before a load.
 pub fn check(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
-    Ok(check_for(reference, model).map_err(|error| GlpLoadError::unusable(reference, error))?.0)
+    Ok(check_for(reference, model).map_err(GlpLoadError::Unusable)?.0)
 }
 
 fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
-    let finding = checkpoint::identify(model)?;
+    let finding = checkpoint::identify(model)
+        .context(Public("hf2q could not read the model's weights to identify it".into()))?;
     let glp = resolve(reference, &finding)?;
     let verdict = judge(&glp.bytes, model, &finding)
-        .with_context(|| format!("{} is not a readable GLP file", glp.source))?;
-    ensure!(
-        verdict.problems.is_empty(),
-        "hf2q cannot run {} on this model: {}",
-        glp.source,
-        verdict.problems.join("; ")
-    );
+        .with_context(|| Public(format!("{} is not a readable GLP file", glp.name)))
+        .with_context(|| format!("--glp {}", glp.source))?;
+    if !verdict.problems.is_empty() {
+        let problems = verdict.problems.join("; ");
+        return Err(anyhow::Error::msg(Public(format!("hf2q cannot run {} on this model: {problems}", glp.name))))
+            .with_context(|| format!("--glp {}", glp.source));
+    }
     Ok((glp, finding, verdict.warning))
 }
 
@@ -171,7 +179,7 @@ fn resolve(reference: &Path, finding: &Finding) -> Result<Glp> {
         return resolve_default(finding, &mut hub);
     }
     resolve_reference(reference, &mut hub)
-        .with_context(|| format!("resolve --glp {}", reference.display()))
+        .with_context(|| format!("--glp {}", reference.display()))
 }
 
 fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
@@ -180,14 +188,14 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
         return resolve_pinned(checkpoint.name(), default, hub);
     }
     if let Identity::Matches(checkpoint) = finding.identity {
-        bail!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name());
+        bail!(Public(format!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name())));
     }
     let tested = finding.nearest.and_then(|near| Some((near.name(), near.glp.as_ref()?)));
-    bail!(
+    bail!(Public(format!(
         "{}. hf2q does not pick a GLP file for it; {NAME_ONE}{}",
         finding.text,
         tested.map_or(String::new(), |(name, file)| format!(" (the tested one for {name} is {})", file.url()))
-    )
+    )))
 }
 
 /// Errors only when the bytes are not a GLP file at all.
@@ -343,7 +351,7 @@ impl LiveHub {
             .info()
             .revision(reference.requested_revision().unwrap_or("main"))
             .send()
-            .with_context(|| format!("GLP repository inventory for {}", reference.repo_id()))?;
+            .with_context(|| Public(format!("Hugging Face did not list the files of {}", reference.repo_id())))?;
         Ok(RepositoryInventory {
             revision: info
                 .sha
@@ -369,29 +377,35 @@ impl LiveHub {
             reference.revision(),
             filename,
             None,
-        )?)
+        )
+        .with_context(|| Public(format!("{} could not be downloaded", file_url(reference, filename))))?)
     }
 }
 
+fn read(path: &Path, source: String, name: String) -> Result<Glp> {
+    let bytes = standard::read_bytes(path)
+        .with_context(|| path.display().to_string())
+        .with_context(|| Public(format!("hf2q could not read the GLP file {name}")))?;
+    Ok(Glp { bytes, source, name })
+}
+
 fn resolve_reference(reference: &Path, hub: &mut LiveHub) -> Result<Glp> {
+    let name = short_name(reference);
     if reference.is_file() {
-        return Ok(Glp {
-            bytes: standard::read_bytes(reference)?,
-            source: reference.display().to_string(),
-        });
+        return read(reference, reference.display().to_string(), name);
     }
     let value = reference
         .to_str()
         .context("GLP reference must be a UTF-8 path or Hub reference")?;
-    if reference.exists()
+    if reference.symlink_metadata().is_ok()
         || reference.is_absolute()
         || value.starts_with('.')
         || (is_gguf(value) && !value.starts_with("https://"))
     {
-        bail!("GLP local file does not exist or is not a regular file: {}", reference.display());
+        bail!(Public(format!("the GLP file {name} does not exist or is not a file")));
     }
     let parsed = HfModelReference::parse(value, None)
-        .context("--glp expects a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")?;
+        .with_context(|| Public(format!("--glp cannot use {name}; it takes a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")))?;
     resolve_hub(parsed, hub)
 }
 
@@ -400,7 +414,8 @@ fn resolve_hub(reference: HfModelReference, hub: &mut LiveHub) -> Result<Glp> {
     if let (Some(revision), Some(filename)) = (reference.requested_revision(), reference.filename()) {
         if let Ok(exact) = reference.clone().resolve(revision) {
             if let Some(path) = hub.cached(&exact, filename) {
-                return Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&exact, filename) });
+                let url = file_url(&exact, filename);
+                return read(&path, url.clone(), url);
             }
         }
     }
@@ -426,25 +441,26 @@ fn resolve_hub(reference: HfModelReference, hub: &mut LiveHub) -> Result<Glp> {
         .collect();
     let filename = if let Some(filename) = resolved.filename() {
         if !candidates.iter().any(|candidate| candidate == filename) {
-            bail!("explicit GLP filename {filename} is not a GGUF in the resolved repository inventory");
+            bail!(Public(format!("{} has no GGUF file {filename}", resolved.repo_id())));
         }
         filename.to_owned()
     } else {
         match candidates.as_slice() {
             [filename] => filename.clone(),
-            [] => bail!("no GLP GGUF in {}", resolved.repo_id()),
-            _ => bail!(
+            [] => bail!(Public(format!("no GLP GGUF in {}", resolved.repo_id()))),
+            _ => bail!(Public(format!(
                 "{} holds several GGUF files; name one:{}",
                 resolved.repo_id(),
                 candidates
                     .iter()
                     .map(|name| format!("\n  --glp {}", file_url(&resolved, name)))
                     .collect::<String>()
-            ),
+            ))),
         }
     };
     let path = hub.download(&resolved, &filename)?;
-    Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&resolved, &filename) })
+    let url = file_url(&resolved, &filename);
+    read(&path, url.clone(), url)
 }
 
 fn file_url(repo: &ResolvedHfModelReference, filename: &str) -> String {
@@ -461,11 +477,13 @@ fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) 
             .download(&reference, default.filename)
             .with_context(|| format!("download the tested GLP file for {name}"))?,
     };
-    let bytes = standard::read_bytes(&path)?;
-    ensure!(
-        hex::encode(Sha256::digest(&bytes)) == default.sha256,
-        "{} is not the tested GLP file for {name}: its SHA-256 differs; delete it to download it again",
-        path.display()
-    );
-    Ok(Glp { bytes, source: default.url() })
+    let glp = read(&path, default.url(), default.url())?;
+    if hex::encode(Sha256::digest(&glp.bytes)) != default.sha256 {
+        return Err(anyhow::Error::msg(Public(format!(
+            "the cached {} is not the tested GLP file for {name}: its SHA-256 differs; delete it to download it again",
+            default.filename
+        ))))
+        .with_context(|| path.display().to_string());
+    }
+    Ok(glp)
 }

@@ -122,7 +122,7 @@ fn public_glp_diagnostic(error: &GlpLoadError) -> PublicLoadDiagnostic {
         {
             PublicLoadDiagnostic::GlpUnsupportedArchitecture(architecture.clone())
         }
-        _ => PublicLoadDiagnostic::GlpUnusable(error.public_reason()),
+        _ => PublicLoadDiagnostic::GlpUnusable(error.public_reason().map(str::to_owned)),
     }
 }
 
@@ -144,10 +144,9 @@ mod tests {
     #[test]
     fn glp_refusals_are_named_without_leaking_references_or_paths() {
         let unusable = HotSwapError::LoaderFailed(
-            anyhow::Error::new(GlpLoadError::unusable(
-                std::path::Path::new("auto"),
-                anyhow::anyhow!("GLP base repository mismatch: https://huggingface.co/private/vector?token=hf_secret"),
-            ))
+            anyhow::Error::new(GlpLoadError::Unusable(anyhow::anyhow!(
+                "GLP base repository mismatch: https://huggingface.co/private/vector?token=hf_secret"
+            )))
             .context("/private/operator/model.gguf"),
         );
         let public = public_hotswap_diagnostic(&unusable);
