@@ -27,6 +27,7 @@ fn served_with_rows(context: usize, rows: usize) -> Result<Flash1017> {
         replay: ReplayPolicy::CedLastWindow,
         attention: AttentionPrecision::F16,
         flash_attention: true,
+        stored_dense: false,
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };

@@ -190,7 +190,7 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
     ) -> Result<Vec<Self>> {
-        Ok(Self::place(worker, path, capacity, lanes, Route::Serial)?.0)
+        Ok(Self::place(worker, VerifiedSet::open(path)?, path, capacity, lanes, Route::Serial)?.0)
     }
 
     pub(crate) fn load_serving(
@@ -199,16 +199,18 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
         queue: usize,
-        glp: Option<crate::inference::glp::envelope::Envelope>,
+        glp: impl FnOnce(&mlx_native::gguf::GgufFile) -> Result<Option<crate::inference::glp::envelope::Envelope>>,
     ) -> Result<(Vec<Self>, Tower)> {
-        let glp = glp.map(steering::Plan::new).transpose()?;
+        let set = VerifiedSet::open(path)?;
+        let glp = glp(&set.text)?.map(steering::Plan::new).transpose()?;
         let (targets, tower) =
-            Self::place(worker, path, capacity, lanes, Route::Serving { queue, glp })?;
+            Self::place(worker, set, path, capacity, lanes, Route::Serving { queue, glp })?;
         Ok((targets, tower.context("missing Inkling serving projector")?))
     }
 
     fn place(
         worker: &'a Worker<'_>,
+        set: VerifiedSet,
         path: &std::path::Path,
         capacity: usize,
         lanes: usize,
@@ -218,7 +220,6 @@ impl<'a> Target<'a> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
-        let set = VerifiedSet::open(path)?;
         let lease = admission::reserve(d, path, &set, capacity, lanes, &route)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);

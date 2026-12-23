@@ -374,6 +374,7 @@ impl PrefixSession {
             "Flash-1017 target identity mismatch: retained shards differ from the selected manifest"
         );
         identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());
+        identity.stored_dense = modifiers.stored_dense;
         identity.graft_sha256 = modifiers.graft.as_ref().map(|bank| bank.digest());
         let (model, draft) = if let Some((companion, digest)) = draft {
             let mut artifact_sha256 = [0; 32];

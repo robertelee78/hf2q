@@ -3,8 +3,6 @@
 //! Weightless spec/GLP.md defines base_model.0.version as the HF commit.
 //! glp.content_sha256 identifies direction tensors, never model weights.
 
-use std::path::Path;
-
 use anyhow::{bail, Context, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
@@ -102,25 +100,9 @@ impl CheckpointIdentity {
         Ok(identity)
     }
 
-    /// Actual model display identity only. general.base_model.* describes
-    /// model-card ancestors and never supplies the served checkpoint identity.
-    pub fn from_model_gguf(gguf: &GgufFile) -> Result<Self> {
-        Ok(Self {
-            name: gguf.metadata_string("general.name").map(str::to_owned),
-            organization: gguf
-                .metadata_string("general.organization")
-                .map(str::to_owned),
-            repository: None,
-            revision: None,
-        })
-    }
-
-    /// Prefer the exact selected-output-bound conversion receipt, when present.
-    /// Without it only the model's own display name is known; ancestry is not
-    /// a substitute for an actual source repository or commit.
-    pub fn for_model_path(path: &Path, gguf: &GgufFile) -> Result<Self> {
-        Ok(super::source_identity::from_conversion_receipt(path, gguf)?
-            .unwrap_or(Self::from_model_gguf(gguf)?))
+    /// The model names a file made from this checkpoint would carry.
+    pub fn names(&self) -> Vec<String> {
+        [&self.repository, &self.name].into_iter().flatten().cloned().collect()
     }
 
     pub fn slug(&self) -> Option<&str> {
@@ -179,24 +161,6 @@ fn normalize_name(name: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-/// Validate local and downloaded vectors through the same loader boundary.
-pub fn validate_glp_for_model(
-    glp_path: &Path,
-    model_path: &Path,
-    model: &GgufFile,
-) -> Result<Compatibility> {
-    let vector = GgufFile::open(glp_path).context("open GLP checkpoint metadata")?;
-    let status = CheckpointIdentity::from_gguf(&vector)?
-        .validate_for(&CheckpointIdentity::for_model_path(model_path, model)?)?;
-    if status != Compatibility::Checkpoint {
-        tracing::warn!(
-            ?status,
-            "GLP does not declare a verified checkpoint revision; behavior requires validation"
-        );
-    }
-    Ok(status)
 }
 
 #[cfg(test)]

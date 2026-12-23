@@ -1158,7 +1158,59 @@ with 255 such rows before its last token. Reuse still requires a matching
 prefix and enough new rows to rebuild the decoder and draft windows.
 Do not change the cold chunk widths to manufacture a cache hit.
 
-Four-slot capacity policy: `hf2q info` and the loader use the same measured
+**Capacity and route rule (R12, 2026-12-22; supersedes the four-slot policies
+below as admission rules, which remain the measurements behind it).** `hf2q info`
+and the loader share one calculation, for any file with the Flash-1214 shape.
+The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
+`Apple M5` family) and an available Metal tensor API (macOS 26 or later);
+otherwise the plain graph runs with portable kernels. Memory size and the exact
+chip do not select a route. A chip other than the M5 Ultra is announced as
+untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
+because mlx-native 0.29.50 accepts those kernels only there.
+
+- Pass scratch: 1,310,720 B per row, plus an index tile of 3 KiB per context
+  token rounded up to a power of two. This bounds the measured passes: at 1M,
+  5.9 GB reserved against 3.28 GB measured at 2,048 rows, and 14.0 GB against
+  10.28 GB at 8,192. With more than one slot a second, joint pass is charged
+  for the overlapping previous transaction. Slot arenas, recovery cuts, vision,
+  the drafter, GLP and grafts are charged separately.
+- The former 24 GiB load allowance was the packed second copies of tensors.
+  They are charged as resident weights, from the tensors of the file. The stored
+  form of a replaced matrix is not mapped, so it is not charged.
+- OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
+  20%). **Open:** section M asks for 30 minutes of real work without swap growth
+  or memory-pressure warning before a smaller reserve is accepted. That run on
+  the M5 Max has not been done.
+- UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
+  Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
+  tokens: all wired memory on the host, other programs included, peaked at
+  353.6 GB. Four of four hidden numbers were found and swap did not grow.
+- If the defaults do not fit, hf2q tries contexts of 512K, 256K and 128K at the
+  chosen slots, then the same contexts at two slots and at one. If none fits it
+  repeats this with the file's own dense matrices instead of the packed copies,
+  and only then without drafting. Contexts below 128K are the last resort, down
+  to the graph's minimum. Values the user set are never changed, and an explicit
+  `dspark` is refused only after the stored matrices were tried too. Every
+  reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
+  512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
+- Why stored and not packed on that Mac, measured on the M5 Ultra without a
+  drafter: packed decodes 43-45 tok/s and wires 129.6 GB in all, stored 39-43
+  tok/s and 116.4-116.8 GB. The packed form takes 3 bytes per weight, not one,
+  because long prompts read BF16 and single tokens read MXFP8. The drafter
+  needs 8.5 GB more and does not fit either way.
+- The fast and the plain graph do not give the same greedy text on this file:
+  three of four answers part within 75 to 310 characters, both coherent. They
+  use different attention and head precision.
+- A model larger than the default pool budget (80% of memory) loads alone if it
+  fits. Only a budget set with `HF2Q_POOL_BUDGET_BYTES` refuses it.
+- `HF2Q_POOL_BUDGET_BYTES` limits loaded weights, not all memory hf2q uses. For
+  Flash-1214 it counts the weights as held in memory, with the drafter,
+  projector, GLP and graft. It leaves out the KV cache (`--kv-cache-budget`), prompt
+  scratch, Engram staging and the 2 GiB runtime reserve. `hf2q info` prints
+  the sum as "Total required load bytes": UD-Q4_K_XL without its drafter at
+  1M and four slots is 299.8 GB against the budget and 337.1 GB in all.
+
+Former four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
 execution, 2,048 aggregate prefill rows, context 524,288–1,048,576,
 speculation off, no GLP or graft. Vision is off or uses the audited C9a
@@ -3651,13 +3703,50 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: `--glp` works on a renamed or third-party copy of a supported model, and hf2q never claims more certainty about a checkpoint than its weights show.
 
-Requirement: For Flash-1214, Qwen4, Inkling 2 Mini, Qwen 3.5/3.6/3.8, Gemma 4 and the older DeepSeek-V4, stop comparing names, organization, repository, revision and receipts. Write down for each family which tensors identify the checkpoint, which storage types they may take, how values are compared across those types, and what the check cannot see. Today's Flash-1214 digest covers the output norm and 40 router biases, so a fine-tune that leaves those unchanged looks identical, and a legitimate file that stores them in another type is rejected. The check has three results: matches, differs, or cannot tell.
+Requirement: For Flash-1214, Qwen4, Inkling 2 Mini, Qwen 3.5/3.6/3.8, Gemma 4 and the older DeepSeek-V4, stop comparing names, organization, repository, revision and receipts. Write down for each family which tensors identify the checkpoint, which storage types they may take, how values are compared across those types, and what the check cannot see. Today's Flash-1214 digest covers the output norm and 40 router biases, so a fine-tune that leaves those unchanged looks identical, and a legitimate file that stores them in another type is rejected. The check has these results: matches, close, differs, or cannot tell.
+
+How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carries a small sample of each original checkpoint: 16 rows of 64 values from every layer of the matrices below. These are the matrices that ablation and fine-tuning usually change.
+
+| Family | Tensors read |
+|---|---|
+| Flash-1214, DeepSeek-V4 (0731) | `attn_output_b`, `attn_q_a`, `ffn_down_shexp` |
+| Qwen4, Qwen 3.5/3.6/3.8, Gemma 4 | `attn_output` (or `ssm_out`), `attn_q`, `attn_v`, and `ffn_down` or `ffn_down_shexp` where the layer has one |
+| Inkling 2 Mini | `attn_output`, `attn_q`, `attn_v` |
+
+- Distance: for each sampled matrix, the relative error against the original, divided by the error its storage type usually causes. Every scalar type, IQ1, IQ2 and IQ3 are compared this way.
+- Rounding: for types that code each value on its own (F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K), whether each value is the level nearest to the original among the levels its block uses. The publisher's choice of scales does not matter.
+- **Differs**: three or more matrices are over 2 times the usual error. A float matrix counts when its error is over 2%.
+- **Matches**: otherwise, when at most 3 values in 25,000 are off their nearest level; or when such values appear in at least 95% of the matrices, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value changed, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
+- **Close**: everything else near the original, such as many low-bit files and light fine-tunes.
+- **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices.
+- What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step.
+
+Survey behind the limits (2026-12-23, samples read from published files):
+
+Each cell gives the mean distance and, after the slash, how many matrices are over 2 times the usual error.
+
+| Reference | Files of the original | Other releases | Fine-tunes |
+|---|---|---|---|
+| Flash-1214 (120 matrices) | 17 files, IQ1_S to Q4_K: 1.00 to 1.03 / 0. All match | V4.1-Flash and Flash-1017, 10 files, IQ1_S to Q4_K: 8.4 to 28 / 120. All differ | 12 files: 8 differ, 4 close (1.01 to 1.29 / 0) |
+| DeepSeek-V4 0731 (129) | 2 files: 1.02 to 1.03 / 0. Both match | V4-Flash, 3 files from IQ1_S: 14 to 28 / 129. All differ | 1 differs |
+| Qwen4 (100) | 8 files: 1.08 to 1.37 / 0 to 1. Q4_K files match; 6 low-bit files close | none published | 5 files: 3 differ, 2 close (1.17 to 1.18 / 0) |
+| Inkling 2 Mini (72) | 14 files: 0.00 to 1.11 / 0. 8 match, 6 close | Inkling-2-Mini-Base, 5 files from IQ2_XXS: 14 to 86 / 72. All differ | 3 differ |
+| Qwen3.8-27B (160) | 17 files: 0.00 to 1.15 / 0. 6 match, 11 IQ1 to IQ3, Q2_K_XL and Q4_1 files close | Qwen3.6-27B and Qwen3.5-27B, 15 files from IQ2_XXS: 3.1 to 34 / 73 to 160. All differ | 9 files: 1 differs, 8 close (0.99 to 1.09 / 0 to 2) |
+| Gemma 4 26B (115) | 5 files: 1.05 to 1.09 / 0 to 1. All match | MedGemma 2 and Gemma 4 QAT, 6 files from IQ2_XXS: 5.0 to 74 / 12 to 115. All differ | 3 files: 2 differ, 1 close (1.05 / 0) |
+| Qwen3.6-35B-A3B (100) | 5 files: 1.06 to 1.14 / 0 to 1. All match | Qwen3.5-35B-A3B and AgentWorld, 9 files: 2.8 to 32 / 72 to 100. Qwen3.5-35B-A3B-Base: Q4_K_M 4.8 / 92, but IQ1 and IQ2 only 1.20 to 1.27 / 4. All differ, the last three narrowly | 3 files: 2 differ, 1 close (1.11 / 0) |
+| Qwen3.5-9B (80) | 5 files: 1.01 to 1.04 / 0. 3 match, 2 close | **Overlap.** Qwen3.5-9B-Base: Q4_K_M 1.7 / 18 differs, but IQ1 to Q2_K is 1.04 to 1.10 / 0, so close | 4 files: 1 differs, 3 close (1.00 to 1.12 / 0 to 1) |
+
+No surveyed fine-tune or other release matched. Other releases are far from low-bit originals in every family except Qwen3.5-9B, and only narrowly so for Qwen3.6-35B-A3B. A default for either of those two must not be used on a close file.
+
+One rule follows for every family. On a match, bare `--glp` uses the tested file. On a close file it does the same, when the default's `when_close` allows it, and one line says that the model could not be confirmed as the original release and which GLP file is used: the user asked for `--glp`, and refusing every low-bit file would be a trap. On any other result it stops and says how to name a file. A GLP file or graft the user names runs, with one warning when its fit is unproven, and is refused only when something shows it was made for another model: it names a different checkpoint than the one the weights match, or it is a graft whose donor is the reference checkpoint and the weights differ from it. A vector or graft made from a model names a checkpoint only when that model's weights match it; close is not enough.
+
+The check runs on every load, on the model file the engine opened, and the engine binds the same GLP bytes that were checked. An older DeepSeek-V4 residual vector that does not declare its stream convention means `mean` in the format; hf2q projects each stream, so it refuses that file rather than steer with different math.
 
 Acceptance:
 
 - A renamed vanilla file and third-party files of at least two quantizations of the same checkpoint match.
-- A fine-tune that changes the identifying tensors is reported as different. If the tensors read cannot separate a known fine-tune from the original, the family's check reads more tensors until they can, or the result is "cannot tell". A test pair with unchanged identifying tensors MUST NOT get automatic GLP. The startup line says what was compared, and never "verified" for more than that.
-- "Cannot tell" never stops ordinary loading. Bare `--glp` then stops with one line saying how to name a file explicitly; it does not steer silently.
+- A fine-tune that changes the identifying tensors is reported as different. If the tensors read cannot separate a known fine-tune from the original, the family's check reads more tensors until they can, or the result is "close" or "cannot tell". A test pair with unchanged identifying tensors MUST NOT be reported as a match. (Changed 2026-12-23: it may get the tested GLP file, with the line that says the model is not confirmed.) The startup line says what was compared, and never "verified" for more than that.
+- No result stops ordinary loading. "Differs" and "cannot tell" do not choose a GLP file. Bare `--glp` then stops with one line saying how to name a file explicitly; it does not steer silently.
 - No hf2q receipt or `general.name` is needed.
 
 Repository ownership: hf2q.
@@ -3684,6 +3773,21 @@ Acceptance:
 - A corrupted direction or probe is still refused.
 - A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
 - The proof for each default is a real cached omp session with the direction shown active in response counters.
+
+Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
+
+| Model file | `--glp` | Result |
+|---|---|---|
+| ISTA GSQ-RCO IQ1_S | bare | Match. Three-turn omp coding task passed with thinking off and on, one agent. GLP active; every request after the first reused the prefix |
+| Unsloth UD-Q4_K_XL, server without network | bare | Match. The same task passed for four agents at once, thinking off and on; no stray-language text |
+| Copy of the Unsloth file with 15 altered rows in one matrix | bare | Close. The default was used and the line said the model could not be confirmed as the original |
+| ISTA GSQ-RCO IQ1_S | exact URL, local path, `OWNER/REPO` with one file | Each steered, and the line named the file |
+| ISTA GSQ-RCO IQ1_S | Flash-1017 file, Qwen3.8 file, v4 oblique file, corrupted directions | Each refused with every reason listed |
+| Two abliterated files (Qwen3.6-35B-A3B, Gemma 4) | bare | Refused: the weights differ, with how to name a file |
+
+Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
+
+Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
 
 Repository ownership: hf2q.
 

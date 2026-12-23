@@ -801,6 +801,12 @@ impl Deepseek4LoadedModel {
         let started = Instant::now();
         let gguf = crate::inference::gguf_storage::open(&opts.model_path)
             .map_err(|error| anyhow::anyhow!("GGUF open: {error}"))?;
+        // ADR-053: checked against the file just opened, before any weights load.
+        let glp = opts
+            .glp_path
+            .as_deref()
+            .map(|reference| crate::inference::glp::admit(reference, &gguf))
+            .transpose()?;
         // This constructor also has direct callers. Reject before touching
         // the 0731 tokenizer, device or recovery-anchor directory.
         let architecture = gguf.metadata_string("general.architecture").unwrap_or_default();
@@ -809,7 +815,6 @@ impl Deepseek4LoadedModel {
             .require_graph()?;
         let template = Self::serving_chat_template(architecture)
             .context("expected a DeepSeek-V4 text architecture")?;
-        super::engine::LoadedModel::validate_architecture_for_load(&gguf, &opts.model_path)?;
         let tokenizer = if let Some(path) = opts.tokenizer_path.as_deref() {
             Tokenizer::from_file(path)
                 .map_err(|error| anyhow::anyhow!("load tokenizer {}: {error}", path.display()))?
@@ -848,20 +853,17 @@ impl Deepseek4LoadedModel {
             .transpose()?;
         let ctx = crate::serve::gpu::GpuContext::new()
             .map_err(|source| anyhow::anyhow!("DeepSeek-V4 Metal initialization: {source}"))?;
-        if let Some((load, plan)) = admission.zip(resource_plan) {
+        if let Some((mut load, plan)) = admission.zip(resource_plan) {
             load.reserve(&plan, ctx.device())?;
         }
         let model = prepared.map(ctx).context("load native DeepSeek-V4 model")?;
-        tracing::debug!(glp_path = ?opts.glp_path, "DeepSeek-V4 model loaded; binding GLP if requested");
 
         // ADR-053: bind a GLP steering vector when the operator supplied one.
         // Fail-closed at load; never serve unsteered when a vector was asked for.
-        let model = if let Some(glp_path) = opts.glp_path.as_ref() {
+        let model = if let Some(glp) = glp {
             let device = model.ctx.device().clone();
-            crate::inference::glp::validate_glp_for_model(glp_path, &opts.model_path, &gguf)
-                .context("GLP checkpoint compatibility")?;
-            let vector = crate::inference::glp::GlpVector::load(glp_path)
-                .with_context(|| format!("GLP load: {}", glp_path.display()))?;
+            let vector = crate::inference::glp::GlpVector::from_bytes(&glp.bytes)
+                .with_context(|| format!("GLP load: {}", glp.source))?;
             let bound = crate::inference::glp::BoundGlp::bind_for_family(
                 vector,
                 opts.glp_alpha,
@@ -882,7 +884,7 @@ impl Deepseek4LoadedModel {
                     hc: model.cfg.hyper_connection_count,
                 },
             )
-            .with_context(|| format!("GLP bind: {}", glp_path.display()))?;
+            .with_context(|| format!("GLP bind: {}", glp.source))?;
             // ADR-053 dual hook sites: both sites in the family set have
             // apply arms in this engine's forward graph (the per-layer FFN
             // encode closure), hook-dispatched — an `ffn_out_pre_residual`
@@ -892,14 +894,14 @@ impl Deepseek4LoadedModel {
             // add). No interim load refusal remains for this engine; the
             // bind's site-set, mode, and width checks are the only gates.
             eprintln!(
-                "[GLP] vector bound: layers={} width={} alpha={} mode={:?} hook={} derived_at={} path={}",
+                "[GLP] vector bound: layers={} width={} alpha={} mode={:?} hook={} derived_at={} source={}",
                 bound.vector.layers.len(),
                 bound.vector.width,
                 bound.alpha,
                 bound.mode(),
                 bound.vector.hook_point.as_str(),
                 bound.vector.derived_at.as_deref().unwrap_or("<same as hook>"),
-                glp_path.display()
+                glp.source
             );
             let mut model = model;
             model.glp = Some(bound);
@@ -928,18 +930,11 @@ impl Deepseek4LoadedModel {
                  disk codec lands after the in-memory path proves out); refusing \
                  to start with both --kv-graft and --kv-persist"
             );
-            let (bank, compatibility) = crate::inference::graft::validate_graft_for_model(
+            let bank = crate::inference::graft::validate_graft_for_model(
                 graft_path,
-                &opts.model_path,
                 &gguf,
             )
             .with_context(|| format!("KV graft bind: {}", graft_path.display()))?;
-            if compatibility != crate::inference::glp::Compatibility::Checkpoint {
-                tracing::warn!(
-                    "KV graft does not declare a verified checkpoint revision; \
-                     behavior requires validation (compatibility={compatibility:?})"
-                );
-            }
             let bound = crate::inference::graft::BoundGraft::bind(bank);
             tracing::info!(
                 target: "hf2q::serve::api::engine::graft",
@@ -993,6 +988,16 @@ impl Deepseek4LoadedModel {
                 &gguf, &opts.model_path, quant_type.as_deref(),
             )?
         } else { None };
+        // Steered state must never resume in an unsteered or differently
+        // steered server, so each GLP choice gets its own image directory.
+        let anchor_quant_identity = match model.glp.as_ref() {
+            Some(glp) => Some(format!(
+                "{}+glp-{:016x}",
+                anchor_quant_identity.as_deref().unwrap_or("unknown"),
+                super::engine_qwen35::glp_steering_params_hash(Some(glp))
+            )),
+            None => anchor_quant_identity,
+        };
         let disk_persistor = match opts.kv_persist_dir.as_ref() {
             Some(cache_dir) => Some(Arc::new(
                 Deepseek4DiskPersistor::new(

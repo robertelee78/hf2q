@@ -293,6 +293,15 @@ where
         self.inner.admission_bytes(path, config)
     }
 
+    fn check(
+        &self,
+        header: &mlx_native::gguf::GgufFile,
+        path: &Path,
+        config: Option<&mut EngineConfig>,
+    ) -> Result<()> {
+        self.inner.check(header, path, config)
+    }
+
     fn retained_bytes(&self, engine: &E) -> Option<u64> {
         self.inner.retained_bytes(engine)
     }
@@ -539,6 +548,7 @@ mod tests {
                 // SerialFifo (ADR-005 byte-equivalent path).
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
                 requested_context: None,
+                slots_by_default: false,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,
                 kv_persist_budget_bytes: 0,

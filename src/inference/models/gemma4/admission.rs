@@ -11,7 +11,7 @@ use mlx_native::{
 
 use crate::serve::config::Gemma4Config;
 
-pub(crate) fn validate(gguf: &GgufFile) -> Result<()> {
+pub(crate) fn validate(gguf: &GgufFile) -> Result<Vec<String>> {
     let count = gguf.metadata_u32("gemma4.block_count").unwrap_or(0);
     ensure!(
         count > 0 && count <= 4096 && count as usize <= gguf.tensor_count(),
@@ -19,14 +19,11 @@ pub(crate) fn validate(gguf: &GgufFile) -> Result<()> {
     );
     let cfg = Gemma4Config::from_gguf(gguf)?;
     validate_tensors(gguf, &cfg)?;
-    super::tokenizer::build_tokenizer_from_gguf(gguf)
-        .context("Gemma embedded tokenizer admission")?;
-    let template = gguf
-        .metadata_string("tokenizer.chat_template")
-        .unwrap_or(crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE);
-    crate::core::chat_templates::validate_tool_chat_template("gemma4", template)
-        .map_err(|error| anyhow::anyhow!("Gemma chat-template admission: {error}"))?;
-    Ok(())
+    let template = gguf.metadata_string("tokenizer.chat_template");
+    Ok(crate::core::chat_templates::serving_chat_template("gemma4", template)
+        .and_then(|(_, notice)| notice)
+        .into_iter()
+        .collect())
 }
 
 fn tensor<'a>(gguf: &'a GgufFile, name: &str, shape: &[usize]) -> Result<GgmlType> {
@@ -217,7 +214,7 @@ pub(crate) fn validate_tensors(gguf: &GgufFile, cfg: &Gemma4Config) -> Result<()
     ] {
         ensure!(
             gguf.metadata_u32(key).unwrap_or(0) == 0,
-            "runtime does not implement nonzero {key}"
+            "hf2q does not implement this kind of Gemma 4 model yet, one with {key}, as the E2B and E4B models have"
         );
     }
     let h = cfg.hidden_size;
