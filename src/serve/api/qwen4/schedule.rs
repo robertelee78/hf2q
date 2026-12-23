@@ -223,10 +223,8 @@ impl Schedule<'_, '_> {
                 place.depth = kept.rows.min(PROPOSALS);
             }
             place.proposals = kept.proposals;
-            if self.active[i].left() > 0 {
-                let slot = self.active[i].place.slot;
-                self.lane.conversations.slot(slot).grow();
-            }
+            let slot = self.active[i].place.slot;
+            self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {
                 self.finish(i, done);
             }

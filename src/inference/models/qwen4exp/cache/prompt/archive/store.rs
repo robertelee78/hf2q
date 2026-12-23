@@ -1,18 +1,20 @@
 //! One worker and sixteen independently replaceable roots, one conversation
 //! each. Immutable pages are named by their digest.
-use super::image::{CUTS, PAGE};
+use super::{
+    image::{CUTS, PAGE},
+    lock,
+};
 use crate::core::bounded_file::StableDirectory;
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{fchmod, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::{Cell, RefCell},
     collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
-    rc::Rc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -102,16 +104,6 @@ impl<'a> Stream<'a> {
         self.hash.finalize().into()
     }
 }
-impl Write for Stream<'_> {
-    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
-        let n = self.file.write(&src[..src.len().min(1 << 20)])?;
-        self.hash.update(&src[..n]);
-        Ok(n)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
 impl Read for Stream<'_> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         let size = dst.len().min(1 << 20);
@@ -176,11 +168,11 @@ fn verify(
 pub(super) struct Store {
     dir: File,
     budget: u64,
-    held: Cell<[bool; ROOTS]>,
+    held: Mutex<[bool; ROOTS]>,
     /// Bytes promised to prompts that are being read.
-    pub ahead: Cell<u64>,
+    ahead: Mutex<u64>,
     /// What each journal has written, named by a root or not yet.
-    pages: RefCell<Vec<Rc<RefCell<Vec<Hash>>>>>,
+    pages: Mutex<Vec<Arc<Mutex<Vec<Hash>>>>>,
 }
 
 impl Store {
@@ -206,18 +198,18 @@ impl Store {
         let store = Self {
             dir,
             budget,
-            held: Cell::default(),
-            ahead: Cell::default(),
-            pages: RefCell::default(),
+            held: Mutex::default(),
+            ahead: Mutex::default(),
+            pages: Mutex::default(),
         };
         // What a killed server had not finished.
         store.sweep(&store.roots()?, 0)?;
         Ok(store)
     }
 
-    pub fn pages(&self) -> Rc<RefCell<Vec<Hash>>> {
-        let pages = Rc::default();
-        self.pages.borrow_mut().push(Rc::clone(&pages));
+    pub fn pages(&self) -> Arc<Mutex<Vec<Hash>>> {
+        let pages = Arc::default();
+        lock(&self.pages).push(Arc::clone(&pages));
         pages
     }
 
@@ -255,7 +247,7 @@ impl Store {
     }
 
     pub fn available(&self, roots: &[Root]) -> Result<usize> {
-        let held = self.held.get();
+        let held = *lock(&self.held);
         (0..ROOTS)
             .filter(|&i| !held[i])
             .min_by_key(|&i| roots.iter().find(|r| r.slot == i).map(|r| r.modified))
@@ -263,25 +255,23 @@ impl Store {
     }
 
     pub fn try_hold(&self, slot: usize) -> bool {
-        let mut held = self.held.get();
-        if held[slot] {
-            return false;
-        }
-        held[slot] = true;
-        self.held.set(held);
-        true
+        !std::mem::replace(&mut lock(&self.held)[slot], true)
     }
 
     pub fn release(&self, slot: usize) {
-        let mut held = self.held.get();
-        held[slot] = false;
-        self.held.set(held);
+        lock(&self.held)[slot] = false;
+    }
+
+    /// Exchange what was promised to a prompt for a new promise.
+    pub fn promise(&self, old: u64, new: u64) {
+        let mut ahead = lock(&self.ahead);
+        *ahead = *ahead - old + new;
     }
 
     /// Make room for `pending` bytes in place of the root `slot`, forgetting
     /// the oldest conversations that no slot holds.
     pub fn admit(&self, mut roots: Vec<Root>, slot: Option<usize>, pending: u64) -> Result<()> {
-        let pending = pending + self.ahead.get();
+        let pending = pending + *lock(&self.ahead);
         let full = |bytes: u64| {
             format!(
                 "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
@@ -294,7 +284,7 @@ impl Store {
             if bytes <= self.budget {
                 return Ok(());
             }
-            let held = self.held.get();
+            let held = *lock(&self.held);
             let oldest = roots
                 .iter()
                 .enumerate()
@@ -311,8 +301,8 @@ impl Store {
     // reachable through any root or running conversation. Returns the bytes in use.
     fn sweep(&self, roots: &[Root], pending: u64) -> Result<u64> {
         let mut live: HashSet<_> = roots.iter().flat_map(|r| r.index.pages.clone()).collect();
-        for pages in self.pages.borrow().iter() {
-            live.extend(pages.borrow().iter());
+        for pages in lock(&self.pages).iter() {
+            live.extend(lock(pages).iter());
         }
         let mut bytes = pending;
         for root in roots {
@@ -382,40 +372,32 @@ impl Store {
     }
 
     /// Conversations share pages: a page that is already here is not written again.
-    pub fn page(
-        &self,
-        len: usize,
-        emit: impl Fn(&mut dyn Write) -> Result<()>,
-    ) -> Result<Hash> {
-        let mut digest = Sha256::new();
-        emit(&mut digest)?;
-        let hash: Hash = digest.finalize().into();
+    pub fn page(&self, data: &[u8]) -> Result<Hash> {
+        let hash: Hash = Sha256::digest(data).into();
         let present = self
             .open_entry(&name(&hash))
-            .is_ok_and(|file| file.metadata().is_ok_and(|m| m.len() == len as u64));
+            .is_ok_and(|file| file.metadata().is_ok_and(|m| m.len() == data.len() as u64));
         if !present {
-            self.stage(len, |file| {
-                emit(file)?;
+            self.stage(data.len(), |file| {
+                file.write_all(data)?;
                 Ok(name(&hash))
             })?;
         }
         Ok(hash)
     }
 
-    pub fn publish(
-        &self,
-        slot: usize,
-        index: &mut Index,
-        len: usize,
-        emit: impl FnOnce(&mut Stream<'_>) -> Result<()>,
-    ) -> Result<()> {
+    pub fn publish(&self, slot: usize, index: &mut Index, parts: &[Arc<Vec<u8>>]) -> Result<()> {
         self.dir.sync_all()?;
         let header = Index::bytes(index.cuts[0]);
+        let len = parts.iter().map(|p| p.len()).sum::<usize>();
         self.stage(header + len, |file| {
             file.seek(SeekFrom::Start(header as u64))?;
-            let mut out = Stream::new(file);
-            emit(&mut out)?;
-            index.tail = out.finish();
+            let mut hash = Sha256::new();
+            for part in parts {
+                file.write_all(part)?;
+                hash.update(part.as_slice());
+            }
+            index.tail = hash.finalize().into();
             index.write(file)?;
             Ok(root(slot))
         })?;

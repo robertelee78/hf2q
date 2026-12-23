@@ -7,10 +7,7 @@ use crate::inference::models::qwen4exp::cache::{
 };
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
-use std::{
-    io::{Read, Write},
-    ops::Range,
-};
+use std::{io::Read, ops::Range};
 
 pub(super) const PAGE: usize = 1024;
 pub(super) const CUTS: usize = 3;
@@ -64,14 +61,16 @@ impl Part {
         plan.planes().iter().map(|&p| self.range(p).len()).sum()
     }
 
-    pub(super) fn emit(self, cache: &Cache, dst: &mut dyn Write) -> Result<()> {
+    pub(super) fn copy(self, cache: &Cache) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.bytes(&cache.plan))?;
         for (i, &p) in cache.plan.planes().iter().enumerate() {
             let range = self.range(p);
             if !range.is_empty() {
-                dst.write_all(&cache.visible(i)?[range])?;
+                data.extend_from_slice(&cache.visible(i)?[range]);
             }
         }
-        Ok(())
+        Ok(data)
     }
 
     pub(super) fn fill(self, cache: &mut Cache, src: &mut impl Read) -> Result<()> {
