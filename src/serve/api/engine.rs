@@ -17576,8 +17576,16 @@ fn recover_qwen35_slot_after_cancellation(
     ))?;
     let (disposition, recovered_tokens, restored_rank, performed_restore_count) = match recovery {
         AnchorRecovery::Preserved { tokens } => ("preserved", tokens, -1i64, 0),
-        AnchorRecovery::Restored { rank, tokens } => ("restored", tokens, rank as i64, 1),
-        AnchorRecovery::Reset => ("reset", 0, -1i64, 0),
+        AnchorRecovery::Restored { rank, tokens } => {
+            // A restore drops every deeper anchor: the restored one is last.
+            retained_tokens.vision_fingerprint =
+                prompt_anchor.committed().last().and_then(|anchor| anchor.vision_fingerprint);
+            ("restored", tokens, rank as i64, 1)
+        }
+        AnchorRecovery::Reset => {
+            retained_tokens.vision_fingerprint = None;
+            ("reset", 0, -1i64, 0)
+        }
     };
     tracing::info!(
         target: "hf2q::serve::api::engine_qwen35::progress",
@@ -18146,6 +18154,8 @@ pub(in crate::serve::api) struct Qwen35RetainedPrefix {
     pub(in crate::serve::api) tokens: Vec<u32>,
     pub(in crate::serve::api) spec: Option<super::engine_qwen35::Qwen35SpecPrefixBoundary>,
     pub(in crate::serve::api) draft_prefix: super::engine_qwen35::Qwen35DraftPrefix,
+    /// The pictures these tokens hold.
+    pub(in crate::serve::api) vision_fingerprint: Option<[u8; 32]>,
 }
 
 impl std::ops::Deref for Qwen35RetainedPrefix {
@@ -18167,6 +18177,7 @@ impl Qwen35RetainedPrefix {
         self.tokens.clear();
         self.spec = None;
         self.draft_prefix = super::engine_qwen35::Qwen35DraftPrefix::default();
+        self.vision_fingerprint = None;
     }
 }
 
@@ -18524,7 +18535,7 @@ pub(crate) fn qwen35_text_anchor_reuse_limit(
     Some(first.start)
 }
 
-fn qwen35_anchor_vision_compatible(
+pub(crate) fn qwen35_anchor_vision_compatible(
     anchor_fingerprint: Option<[u8; 32]>,
     anchor_tokens: usize,
     request_fingerprint: Option<[u8; 32]>,
@@ -18804,7 +18815,8 @@ fn active_qwen35_slot_affinity(
             .enumerate()
             .map(|(index, ((retained, anchor), active))| {
                 let anchor = anchor.deepest_prefix_of(prompt_tokens, vision_fingerprint, None);
-                let anchor_matches = anchor.is_some();
+                let anchor_matches =
+                    anchor.is_some() && retained.vision_fingerprint == vision_fingerprint;
                 let active_matches = active
                     .as_ref()
                     .is_some_and(|(work, _, _)| work.vision_fingerprint() == vision_fingerprint);
@@ -20429,6 +20441,9 @@ fn admit_qwen35_slot(
                 }
             }
             let cached_draft_prefix = anchor.draft_prefix;
+            // The rewind ended the live prefix this slot held. A request
+            // cancelled later at the same length must not be taken for it.
+            retained_tokens[slot_idx].clear_all();
             // ADR-059: speculative prefix boundaries carry MTP state that never
             // saw the graft; suppress reuse under a bound graft.
             let spec_candidate = if !graft_bound {
@@ -21561,6 +21576,8 @@ fn finish_qwen35_prefill(
         let preserve_committed_parent = state.preserve_committed_parent();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
+        retained_tokens[slot_idx].vision_fingerprint =
+            state.prompt_cache_identity().1.vision_fingerprint;
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -22100,6 +22117,8 @@ fn settle_qwen35_decode_lane(
         };
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
+        retained_tokens[slot_idx].vision_fingerprint =
+            state.prompt_cache_identity().1.vision_fingerprint;
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
