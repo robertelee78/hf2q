@@ -352,7 +352,9 @@ fn run_before_manual_hosted_projector_fallback() {}
 fn validate_retained_local_runtime_tensor_layout(
     retained: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<()> {
-    let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
+    let gguf = crate::inference::gguf_storage::prepare(mlx_native::gguf::GgufFile::from_file(
+        retained.try_clone()?,
+    )?)?;
     crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     crate::inference::gguf_contract::check(&gguf)?;
     if !retained.is_stable()? {

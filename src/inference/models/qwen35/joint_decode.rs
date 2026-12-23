@@ -174,7 +174,10 @@ fn plan_joint_routes(
         };
         match ffn {
             FfnWeightsGpu::DenseQ(weights) => {
-                dense_ffn_route(layer, weights.ggml_type_gate_up, weights.ggml_type_down)?
+                dense_ffn_route(
+                    layer,
+                    [weights.ggml_type_gate, weights.ggml_type_up, weights.ggml_type_down],
+                )?
             }
             FfnWeightsGpu::MoeQ(_) if mode == JointRouteMode::Exact && cfg.moe.is_some() => {}
             FfnWeightsGpu::MoeQ(_) => {
@@ -1489,7 +1492,8 @@ mod tests {
                 gate_q: synthetic_blocks(&device, gate_up, intermediate, hidden, &mut seed),
                 up_q: synthetic_blocks(&device, gate_up, intermediate, hidden, &mut seed),
                 down_q: synthetic_blocks(&device, down, hidden, intermediate, &mut seed),
-                ggml_type_gate_up: gate_up,
+                ggml_type_gate: gate_up,
+                ggml_type_up: gate_up,
                 ggml_type_down: down,
                 intermediate_size: intermediate,
                 hidden_size: hidden,
@@ -1667,7 +1671,8 @@ mod tests {
                 gate_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
                 up_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
                 down_q: synthetic_blocks(&device, down, hidden, intermediate, &mut seed),
-                ggml_type_gate_up: GgmlType::Q4_K,
+                ggml_type_gate: GgmlType::Q4_K,
+                ggml_type_up: GgmlType::Q4_K,
                 ggml_type_down: down,
                 intermediate_size: intermediate,
                 hidden_size: hidden,

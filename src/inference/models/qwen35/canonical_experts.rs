@@ -39,9 +39,16 @@ impl Drop for PreparationQueue {
     }
 }
 
+/// Whether a layer's routed gate, up and down types are prepared. Memory
+/// admission and the preparation itself both decide with this.
+pub(crate) fn expert_types_are_prepared(types: [GgmlType; 3]) -> bool {
+    types.into_iter().all(|t| matches!(t, GgmlType::Q4_K | GgmlType::Q6_K))
+}
+
 fn eligible(weights: &MoeFfnWeightsQ) -> bool {
-    matches!(weights.ggml_type_gate_up, GgmlType::Q4_K | GgmlType::Q6_K)
-        && matches!(weights.ggml_type_down, GgmlType::Q4_K | GgmlType::Q6_K)
+    expert_types_are_prepared([
+        weights.ggml_type_gate, weights.ggml_type_up, weights.ggml_type_down,
+    ])
         && matches!(&*weights.experts, MoeExpertStorage::Raw(RawMoeExperts {
             gate: RawExpertRole::Ggml(_), up: RawExpertRole::Ggml(_), down: RawExpertRole::Ggml(_),
         }))
@@ -149,7 +156,8 @@ enum FfnDraft {
 
 struct MoeRemainder {
     router: Vec<f32>,
-    ggml_type_gate_up: GgmlType,
+    ggml_type_gate: GgmlType,
+    ggml_type_up: GgmlType,
     ggml_type_down: GgmlType,
     shared_gate_logit: Vec<f32>,
     shared_gate: Vec<f32>,
@@ -169,7 +177,7 @@ impl LayerDraft {
         };
         let ffn = match ffn {
             Qwen35FfnWeights::MoeQ(weights) if eligible(&weights) => {
-                let MoeFfnWeightsQ { experts, router, ggml_type_gate_up, ggml_type_down,
+                let MoeFfnWeightsQ { experts, router, ggml_type_gate, ggml_type_up, ggml_type_down,
                     shared_gate_logit, shared_gate, shared_up, shared_down, native_dense } = weights;
                 let storage = Arc::try_unwrap(experts)
                     .map_err(|_| anyhow!("canonical expert ownership changed during consumption"))?;
@@ -178,8 +186,8 @@ impl LayerDraft {
                 };
                 let (hidden, intermediate, experts) = dimensions;
                 for (role, n, k, ggml_type) in [
-                    (gate, intermediate, hidden, ggml_type_gate_up),
-                    (up, intermediate, hidden, ggml_type_gate_up),
+                    (gate, intermediate, hidden, ggml_type_gate),
+                    (up, intermediate, hidden, ggml_type_up),
                     (down, hidden, intermediate, ggml_type_down),
                 ] {
                     let RawExpertRole::Ggml(source) = role else {
@@ -194,7 +202,7 @@ impl LayerDraft {
                         n_tokens: 1, top_k: 1, n, k, n_experts: experts, expert_stride, ggml_type,
                     }});
                 }
-                FfnDraft::Preparing(MoeRemainder { router, ggml_type_gate_up, ggml_type_down,
+                FfnDraft::Preparing(MoeRemainder { router, ggml_type_gate, ggml_type_up, ggml_type_down,
                     shared_gate_logit, shared_gate, shared_up, shared_down, native_dense })
             }
             ready => FfnDraft::Ready(ready),
@@ -206,7 +214,7 @@ impl LayerDraft {
         -> Result<Qwen35LayerWeights> {
         let ffn = match self.ffn {
             FfnDraft::Ready(ffn) => ffn,
-            FfnDraft::Preparing(MoeRemainder { router, ggml_type_gate_up, ggml_type_down,
+            FfnDraft::Preparing(MoeRemainder { router, ggml_type_gate, ggml_type_up, ggml_type_down,
                 shared_gate_logit, shared_gate, shared_up, shared_down, native_dense }) => {
                 let gate = completed.next().context("missing completed gate planes")?;
                 let up = completed.next().context("missing completed up planes")?;
@@ -214,7 +222,7 @@ impl LayerDraft {
                 Qwen35FfnWeights::MoeQ(MoeFfnWeightsQ {
                     router, experts: Arc::new(MoeExpertStorage::CompletedPrepared(
                         CompletedMoeExperts { gate, up, down })),
-                    ggml_type_gate_up, ggml_type_down, shared_gate_logit,
+                    ggml_type_gate, ggml_type_up, ggml_type_down, shared_gate_logit,
                     shared_gate, shared_up, shared_down, native_dense,
                 })
             }

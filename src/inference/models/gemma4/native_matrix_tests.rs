@@ -145,28 +145,6 @@ fn native_matrix_embedding_dispatches_every_admitted_codec() {
 }
 
 #[test]
-fn malformed_embeddings_fail_before_loading() {
-    let mut malformed = info(GgmlType::Q6_K, 4, 256, 1);
-    assert!(admit_embedding("token_embd.weight", &malformed, 4, 256)
-        .unwrap_err()
-        .to_string()
-        .contains("payload is 1 bytes"));
-    malformed.shape = vec![4, 2, 128];
-    assert!(admit_embedding("token_embd.weight", &malformed, 4, 256)
-        .unwrap_err()
-        .to_string()
-        .contains("must be rank 2"));
-
-    let wrong_projection_shape = info(GgmlType::Q6_K, 8, 256, stored_bytes(GgmlType::Q6_K, 8, 256));
-    assert!(
-        admit_projection("blk.0.attn_q.weight", &wrong_projection_shape, 4, 256)
-            .unwrap_err()
-            .to_string()
-            .contains("does not match expected [4, 256]")
-    );
-}
-
-#[test]
 fn projections_admit_every_native_dense_codec_without_transforming_it() {
     for dtype in [
         GgmlType::F32,

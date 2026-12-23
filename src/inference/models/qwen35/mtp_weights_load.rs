@@ -419,22 +419,13 @@ pub(crate) fn validate_mtp_tensor_topology(gguf: &GgufFile, cfg: &Qwen35Config) 
         let down = gguf
             .tensor_info(&down_name)
             .expect("MTP MoE down shape checked above");
-        ensure!(
-            gate.ggml_type == up.ggml_type,
-            "MTP MoE gate/up quant types differ ({:?} vs {:?}); both buffers share one dispatch type",
-            gate.ggml_type,
-            up.ggml_type
-        );
-        ensure!(
-            qwen35_moe_expert_type_supported(gate.ggml_type),
-            "MTP MoE gate/up expert weights use unsupported {:?} storage",
-            gate.ggml_type
-        );
-        ensure!(
-            qwen35_moe_expert_type_supported(down.ggml_type),
-            "MTP MoE down expert weights use unsupported {:?} storage",
-            down.ggml_type
-        );
+        for (role, info) in [("gate", gate), ("up", up), ("down", down)] {
+            ensure!(
+                qwen35_moe_expert_type_supported(info.ggml_type),
+                "MTP MoE {role} expert weights use unsupported {:?} storage",
+                info.ggml_type
+            );
+        }
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use mlx_native::ops::dflash2_attention_pack::{
 };
 use mlx_native::ops::repacked_gguf_mm::PreparedGgufWeightPlanes;
 use mlx_native::ops::ActivationPrecision;
-use mlx_native::{CommandEncoder, GgmlType, KernelRegistry, MlxBuffer, MlxDevice};
+use mlx_native::{CommandEncoder, KernelRegistry, MlxBuffer, MlxDevice};
 
 /// Family-neutral target hidden-capture destination for one packed verify.
 #[derive(Clone, Copy)]
@@ -202,124 +202,18 @@ fn dispatch_embedding_rows(
         weight.affine.is_none(),
         "DFlash2 embedding cannot use affine metadata"
     );
-    let vocab_size = weight.info.rows;
-    let embed_dim = weight.info.cols;
-    match weight.info.ggml_dtype {
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => mlx_native::ops::embedding_dense::embedding_gather_dense_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingDenseParams {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q4_0 => mlx_native::ops::embedding_q4_0::embedding_gather_q4_0_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ4_0Params {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q5_0 => mlx_native::ops::embedding_q5_0::embedding_gather_q5_0_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ5_0Params {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q2_K => mlx_native::ops::embedding_q2_k::embedding_gather_q2_k_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ2KParams {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q4_K => mlx_native::ops::embedding_q4_k::embedding_gather_q4_k_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ4KParams {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q5_K => mlx_native::ops::embedding_kquant::embedding_gather_q5_k_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ5KParams {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q6_K => mlx_native::ops::embedding_kquant::embedding_gather_q6_k_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ6KParams {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        GgmlType::Q8_0 => mlx_native::ops::embedding_q8_0::embedding_gather_q8_0_with_precision(
-            encoder,
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ8_0Params {
-                vocab_size,
-                embed_dim,
-                n_tokens: rows,
-            },
-            precision,
-        )?,
-        other => return Err(anyhow!("DFlash2 embedding does not support {other:?}")),
-    }
-    Ok(())
+    crate::inference::native_codecs::gather_embedding(
+        encoder,
+        registry,
+        device,
+        weight.info.ggml_dtype,
+        &weight.buffer,
+        [weight.info.rows, weight.info.cols],
+        token_ids,
+        output,
+        rows,
+        precision,
+    )
 }
 
 /// Fill the physical anchor+mask rows and encode the target family's native

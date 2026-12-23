@@ -4,8 +4,8 @@ use super::*;
 
 pub(super) enum LayerRows<'a> {
     Ready(&'a [half::bf16]),
-    // Second table retained while the shared reader serves decoding slots.
-    Retained(&'a MlxBuffer),
+    // Both tables, uploaded before other slots use the GPU between slices.
+    Retained(&'a [MlxBuffer; 2]),
     Deferred(&'a mut TailRows),
     // Both uploads are already populated before an earlier group submits.
     Prepared(&'a TailRows),
@@ -79,8 +79,9 @@ impl Encode<'_, '_> {
                 &gathered
             }
             LayerRows::Retained(rows) => {
+                let rows = &rows[slot];
                 ensure!(
-                    slot == 1 && rows.shape() == [self.rows, width],
+                    rows.shape() == [self.rows, width],
                     "invalid retained Engram rows"
                 );
                 rows

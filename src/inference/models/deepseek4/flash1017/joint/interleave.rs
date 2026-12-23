@@ -1,8 +1,14 @@
 //! Park an encoder only after a complete layer and a successful drain. The
 //! worker can use the shared reader and executor for other slots between
 //! calls. No token, draft cursor or logits escape until the final drain.
-use super::super::super::cache::flash1017::{arena::Cursor, Suspended};
+use super::super::super::{
+    cache::flash1017::{arena::Cursor, Suspended},
+    engram::reader::BackgroundRead,
+};
 use super::*;
+
+/// Narrower spans take the ordinary path, which reads its own rows.
+pub(crate) const MIN_SLICE: usize = 512;
 
 pub(crate) struct Flight {
     revision: u64,
@@ -20,12 +26,52 @@ struct Head {
     invalid: MlxBuffer,
     scratch: MlxBufferPool,
     state: Option<MlxBuffer>,
-    gather: Option<MlxBuffer>,
+    gather: Option<[MlxBuffer; 2]>,
     step: Step,
     seed: Option<draft::Seed>,
 }
 
+/// Table rows of the next span, read while other slots use the GPU.
+pub(crate) struct SpanRead {
+    start: usize,
+    rows: usize,
+    read: BackgroundRead,
+}
+
+impl SpanRead {
+    pub(crate) fn covers(&self, start: usize, rows: usize) -> bool {
+        (self.start, self.rows) == (start, rows)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.read.ready()
+    }
+}
+
 impl Flash1017 {
+    /// Start reading the span that follows this slot's committed tokens.
+    pub(in super::super::super) fn read_prompt(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<SpanRead> {
+        let mut ids = self.selection(tokens.len())?;
+        let cache = self.cache_at(slot)?;
+        cache.preview_text(tokens, &mut ids)?;
+        Ok(SpanRead {
+            start: cache.position(),
+            rows: tokens.len(),
+            read: self.reader.read_in_background(ids)?,
+        })
+    }
+
+    fn selection(&self, rows: usize) -> Result<Vec<u64>> {
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            unreachable!()
+        };
+        Ok(vec![0; extra.engram.output_len(rows)?])
+    }
+
     pub(in super::super::super) fn can_interleave(&self) -> bool {
         self.solo_rows == 8192
             && self.grouped_encode_enabled()
@@ -40,10 +86,16 @@ impl Flash1017 {
         remaining: usize,
         draft: &Draft,
         saved: &mut Option<Flight>,
+        reading: &mut Option<SpanRead>,
+        ahead: &[u32],
     ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
+        if saved.is_none() && reading.is_none() {
+            *reading = Some(self.read_prompt(slot, tokens)?);
+        }
+        let mut next = self.selection(ahead.len())?;
         ensure!(
-            self.can_interleave() && (2048..=8192).contains(&rows),
+            self.can_interleave() && (MIN_SLICE..=8192).contains(&rows),
             "not a wide served prefill"
         );
         draft.check_target(self)?;
@@ -66,7 +118,8 @@ impl Flash1017 {
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
         let start = cache.position();
-        let mut read = None;
+        let mut finished = None;
+        let mut ready = &[][..];
         let (mut head, mut append, mut pass, first) = if let Some(old) = saved.take() {
             ensure!(
                 (slot, revision, start, rows, remaining)
@@ -118,7 +171,23 @@ impl Flash1017 {
                 state: None,
                 gather: None,
             });
-            read = Some(self.reader.prefetch_flash1017(ids, rows)?);
+            let read = reading
+                .take()
+                .filter(|r| r.covers(start, rows))
+                .context("missing prompt Engram read")?;
+            let reader: &EngramReader = finished.insert(read.read.wait()?);
+            ready = reader
+                .prepared_rows(ids)
+                .context("prompt Engram read mismatch")?;
+            if !ahead.is_empty() {
+                // The next span reads while this one computes.
+                append.preview_text(ahead, &mut next)?;
+                *reading = Some(SpanRead {
+                    start: start + rows,
+                    rows: ahead.len(),
+                    read: self.reader.read_in_background(next)?,
+                });
+            }
             (head, append, arena.begin_forward(start, rows)?, 0)
         };
         let step = head.step;
@@ -126,7 +195,12 @@ impl Flash1017 {
             cfg.layer_plans.len()
         } else {
             // Leave a turn for verification between similarly priced chunks.
-            let n = if rows <= 4096 { 5 } else { 2 };
+            // The first slice also uploads the table rows.
+            let n = match (first, rows) {
+                (0, _) => 1,
+                (_, ..=4096) => 5,
+                _ => 2,
+            };
             (first + n).min(split)
         };
         let decoder = first == split;
@@ -174,12 +248,10 @@ impl Flash1017 {
                 }
                 head.state = Some(graph.replay_tail(&mut pass, &input, tail.as_ref().unwrap())?);
             }
-            let mut selected = &[][..];
             for layer in first..stop {
-                let source = if layer == 14 {
-                    LayerRows::Retained(head.gather.as_ref().unwrap())
-                } else {
-                    LayerRows::Ready(selected)
+                let source = match &head.gather {
+                    Some(rows) => LayerRows::Retained(rows),
+                    None => LayerRows::Ready(&[]),
                 };
                 head.state = Some(graph.layer(
                     layer,
@@ -197,8 +269,10 @@ impl Flash1017 {
                 )?);
                 if layer == 0 {
                     prefix = graph.submit_layer_prefix()?;
-                    selected = read.take().unwrap().wait()?;
-                    head.gather = Some(gather::gather_rows(device, rows, width, 1, selected)?);
+                    head.gather = Some([
+                        gather::gather_rows(device, rows, width, 0, ready)?,
+                        gather::gather_rows(device, rows, width, 1, ready)?,
+                    ]);
                 }
             }
             if decoder {
