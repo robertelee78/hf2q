@@ -196,7 +196,7 @@ impl Deepseek41LoadedModel {
             .map(|reference| -> Result<_> {
                 let glp = crate::inference::glp::admit(reference, &gguf)?;
                 crate::inference::glp::flash1017::read_policy(&glp.bytes, opts.glp_alpha)
-                    .map_err(|error| crate::inference::glp::GlpLoadError::Unusable(error).into())
+                    .map_err(|error| crate::inference::glp::GlpLoadError::unusable(reference, error).into())
             })
             .transpose()?;
         let mut loaded = Self::load_prepared(

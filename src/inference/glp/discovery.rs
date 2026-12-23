@@ -63,7 +63,10 @@ pub enum GlpLoadError {
         model_path: PathBuf,
     },
     /// The reference could not be resolved or does not fit this model.
-    Unusable(anyhow::Error),
+    Unusable {
+        reference: PathBuf,
+        error: anyhow::Error,
+    },
 }
 
 impl std::fmt::Display for GlpLoadError {
@@ -79,8 +82,32 @@ impl std::fmt::Display for GlpLoadError {
                 model_path.display(),
                 GLP_SERVING_ARCHITECTURES.join(", ")
             ),
-            Self::Unusable(error) => write!(formatter, "{error:#}"),
+            Self::Unusable { error, .. } => write!(formatter, "{error:#}"),
         }
+    }
+}
+
+impl GlpLoadError {
+    pub(crate) fn unusable(reference: &Path, error: anyhow::Error) -> Self {
+        Self::Unusable { reference: reference.to_path_buf(), error }
+    }
+
+    /// The whole reason, for a client on another host: a local GLP file goes by
+    /// its name alone. `None` when the text still holds a path or a URL query.
+    pub(crate) fn public_reason(&self) -> Option<String> {
+        let Self::Unusable { reference, error } = self else {
+            return None;
+        };
+        let mut text = format!("{error:#}");
+        if let (Some(path), Some(name)) = (reference.to_str(), reference.file_name()) {
+            if !path.starts_with("https://") && (reference.is_file() || is_gguf(path)) {
+                text = text.replace(path, &name.to_string_lossy());
+            }
+        }
+        let private = text.split(|c: char| c.is_whitespace() || "\"'`(=".contains(c)).any(|word| {
+            (word.len() > 1 && word.starts_with(['/', '~'])) || (word.contains("://") && word.contains('?'))
+        });
+        (!private).then_some(text)
     }
 }
 
@@ -103,14 +130,14 @@ pub fn ensure_steerable(architecture: &str, model_path: &Path) -> std::result::R
 /// cannot be resolved or run on this model fails the load; it never falls back
 /// to unsteered serving.
 pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
-    let (glp, finding, warning) = check_for(reference, model).map_err(GlpLoadError::Unusable)?;
+    let (glp, finding, warning) = check_for(reference, model).map_err(|error| GlpLoadError::unusable(reference, error))?;
     announce(&glp, &finding, warning);
     Ok(glp)
 }
 
 /// [`admit`] without telling the operator, for decisions made before a load.
 pub fn check(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
-    Ok(check_for(reference, model).map_err(GlpLoadError::Unusable)?.0)
+    Ok(check_for(reference, model).map_err(|error| GlpLoadError::unusable(reference, error))?.0)
 }
 
 fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
