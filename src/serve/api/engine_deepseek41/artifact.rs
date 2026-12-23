@@ -11,6 +11,7 @@ use mlx_native::{
 };
 use tokenizers::Tokenizer;
 
+use super::g6::{self, Gpu};
 use super::routes::Routes;
 use super::vision_admission::{self, Projector};
 use crate::convert::quant_selector::Deepseek41Profile;
@@ -30,7 +31,8 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::Plan},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
-        residency::served_bytes,
+        residency::{added_bytes, replaced},
+        resource_admission::is_v41_elementwise,
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
@@ -63,16 +65,54 @@ pub(crate) struct Prepared {
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
-    pub resident_weight_bytes: u64,
     pub tokenizer: Tokenizer,
     pub eos: u32,
     /// hf2q's own published generation. Any other complete file runs without
     /// one, and without the companions only a generation can bind.
     pub bundle: Option<ResolvedSplitBundle>,
     pub first_shard: std::path::PathBuf,
-    /// Extra bytes when dense matrices are expanded to the served layout.
-    expanded_bytes: u64,
+    gpu: Gpu,
     pending: Vec<(usize, StableRegularFile)>,
+}
+
+/// What the operator asked for, and which of it is only a default.
+pub(crate) struct Request {
+    pub slots: u32,
+    pub slots_set: bool,
+    pub context_set: bool,
+    pub persistent: bool,
+    pub kv_budget: Option<u64>,
+    /// What the user lets all loaded weights take.
+    pub pool_budget: Option<u64>,
+}
+
+impl Request {
+    pub fn serving(config: &crate::serve::multi_model::EngineConfig) -> Self {
+        Self {
+            slots: crate::serve::deepseek41_slots(config.engine_mode),
+            slots_set: !config.slots_by_default,
+            context_set: config.requested_context.is_some(),
+            persistent: config.kv_persist_dir.is_some(),
+            kv_budget: config.kv_cache_budget_bytes,
+            pool_budget: crate::serve::multi_model::LoadedPool::user_budget(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    context: u32,
+    slots: u32,
+    draft: bool,
+    stored_dense: bool,
+}
+
+pub(crate) struct Fit {
+    pub plan: super::ResourcePlan,
+    /// Why not even the smallest permitted shape fits.
+    pub refused: Option<anyhow::Error>,
+    /// Defaults that were lowered, in words for the operator.
+    pub lowered: Option<String>,
 }
 
 impl Prepared {
@@ -89,8 +129,6 @@ impl Prepared {
         let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
             path, self.context,
         )?;
-        self.resident_weight_bytes = self.resident_weight_bytes.checked_add(bank.bytes())
-            .context("Flash-1214 graft resident size overflow")?;
         self.graft = Some(bank);
         Ok(self)
     }
@@ -106,74 +144,175 @@ impl Prepared {
         Ok(())
     }
 
-    /// Keep a plain alternative only for automatic drafts. Both plans start
-    /// from the same uncharged base; only the selected one may be reserved.
-    pub(crate) fn plan_companions(
-        &mut self,
-        plan: &mut super::ResourcePlan,
-        glp: Option<&crate::inference::glp::flash1017::Policy>,
-        persistent: bool,
-        kv_budget: Option<u64>,
-    ) -> Result<Option<super::ResourcePlan>> {
-        if let Some(reason) = self.routes.exclusion(
-            plan.envelope, self.graft.is_some(), persistent,
-        ) {
-            self.without_draft(reason)?;
-        }
-        let plain = self.routes.automatic_draft().then(|| plan.clone());
-        self.charge(plan, glp, self.draft.as_ref(), persistent)?;
-        let Some(mut plain) = plain else { return Ok(None) };
-        self.charge(&mut plain, glp, None, persistent)?;
-        let reason = if kv_budget.is_some_and(|b| b != 0 && b < plan.planned_kv_bytes) {
-            Some("kv-budget")
-        } else if plan.assess(&super::CapacitySnapshot::for_info())?.violates_physical {
-            Some("physical-capacity")
-        } else {
-            None
+    /// The shapes worth trying, best first. Defaults shrink to 128K and one
+    /// conversation before dense matrices stay as stored, and those before
+    /// drafting is given up. Shorter contexts are the last resort.
+    fn shapes(&self, want: &Request) -> Vec<Shape> {
+        const LONG: u32 = 131_072;
+        let context_set = want.context_set || self.graft.is_some();
+        let asked = self.context;
+        let halves = std::iter::successors(Some(524_288u32), |context| Some(context / 2))
+            .take_while(|&context| context >= self.cfg.sliding_window)
+            .filter(|&context| !context_set && context < asked);
+        let (long, short): (Vec<_>, Vec<_>) = halves.partition(|&context| context >= LONG);
+        let slots: Vec<_> = [2, 1].into_iter()
+            .filter(|&slots| !want.slots_set && slots < want.slots)
+            .collect();
+        let slots = [vec![want.slots], slots].concat();
+        let drafts: &[bool] = match (self.routes.speculation.value, self.routes.automatic_draft()) {
+            (true, true) => &[true, false],
+            (true, false) => &[true],
+            (false, _) => &[false],
         };
-        if let Some(reason) = reason {
+        let modes: Vec<_> = drafts.iter()
+            .flat_map(|&draft| [(draft, false), (draft, true)])
+            .collect();
+        let mut shapes = Vec::new();
+        for &(draft, stored_dense) in &modes {
+            for &slots in &slots {
+                for &context in std::iter::once(&asked).chain(&long) {
+                    shapes.push(Shape { context, slots, draft, stored_dense });
+                }
+            }
+        }
+        let slots = *slots.last().expect("the requested slots");
+        for context in short {
+            for &(draft, stored_dense) in &modes {
+                shapes.push(Shape { context, slots, draft, stored_dense });
+            }
+        }
+        shapes
+    }
+
+    /// One authority for `info` and the loader: settle on the first shape that
+    /// `admit` accepts. A refusal keeps the smallest plan for its numbers.
+    pub(crate) fn fit(
+        &mut self,
+        gguf: &GgufFile,
+        glp: Option<&crate::inference::glp::flash1017::Policy>,
+        want: &Request,
+        mut admit: impl FnMut(&super::ResourcePlan) -> Result<()>,
+    ) -> Result<Fit> {
+        if let Some(reason) = self.routes.exclusion(self.graft.is_some(), want.persistent) {
             self.without_draft(reason)?;
-            *plan = plain;
-            return Ok(None);
         }
-        Ok(Some(plain))
+        let asked = self.context;
+        let mut drafting = None;
+        let mut last = None;
+        // The limit that turned a shape down, and the route reason it gives.
+        let mut limit = ("memory", "memory-capacity");
+        for shape in self.shapes(want) {
+            let plan = self.plan(gguf, shape, glp)?;
+            let weights = plan.weight_commitment_bytes()?;
+            let kv_budget = want.kv_budget.filter(|&b| b != 0 && b < plan.planned_kv_bytes);
+            let pool_budget = want.pool_budget.filter(|&b| b < weights);
+            let refused = match (kv_budget, pool_budget) {
+                (Some(budget), _) => Some(anyhow::anyhow!(
+                    "--kv-cache-budget {budget} cannot hold all {} slots ({} bytes at context {}); raise it, or lower --max-slots or --ctx",
+                    shape.slots, plan.planned_kv_bytes, shape.context
+                )),
+                (_, Some(budget)) => Some(anyhow::anyhow!(
+                    "the model needs {:.1} GB of memory and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
+                    weights as f64 / 1e9, budget as f64 / 1e9
+                )),
+                _ => admit(&plan).err(),
+            };
+            let done = refused.is_none();
+            if !done {
+                limit = match (kv_budget, pool_budget) {
+                    (Some(_), _) => ("--kv-cache-budget", "kv-budget"),
+                    (_, Some(_)) => ("HF2Q_POOL_BUDGET_BYTES", "pool-budget"),
+                    _ => ("memory", "memory-capacity"),
+                };
+                if shape.draft {
+                    drafting = Some(limit.1);
+                }
+            }
+            last = Some((shape, plan, refused));
+            if done {
+                break;
+            }
+        }
+        let (shape, plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
+        self.context = shape.context;
+        self.routes.stored_dense = shape.stored_dense;
+        if self.routes.speculation.value && !shape.draft {
+            self.without_draft(drafting.unwrap_or("memory-capacity"))?;
+        }
+        self.cache_bytes = self.cache_bytes_at(shape)?;
+        let mut lowered = Vec::new();
+        if shape.context < asked {
+            lowered.push(format!("context {} instead of {asked} tokens", shape.context));
+        }
+        if shape.slots < want.slots {
+            lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
+        }
+        let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
+            let limit = limit.0;
+            let more = match limit {
+                "memory" if shape.slots > 1 => "fewer --max-slots or a smaller quantization".to_owned(),
+                "memory" => "a smaller quantization".to_owned(),
+                _ => format!("a larger {limit}"),
+            };
+            format!(
+                "to fit in {limit} this model runs with {}{}; {more} allows more, and --ctx and --max-slots set your own values",
+                lowered.join(" and "),
+                if shape.context < 32_768 { ", too short for most coding agents" } else { "" }
+            )
+        });
+        Ok(Fit { plan, refused, lowered })
     }
 
-    // One eligibility authority for info, load and automatic modifier selection.
-    fn scratch_basis(
-        &self,
-        envelope: crate::inference::models::deepseek4::resource_admission::ScratchEnvelope,
-        glp: Option<&crate::inference::glp::flash1017::Policy>,
-        draft: Option<&Companion>,
-        persistent: bool,
-    ) -> Option<crate::inference::models::deepseek4::resource_admission::ScratchBasis> {
-        if self.routes.execution.value != Execution::Served || self.graft.is_some()
-            || (glp.is_some() && (self.vision.is_some() || persistent))
-        {
-            return None;
-        }
-        super::g6::basis(envelope, draft.is_some(), glp)
+    fn cache_bytes_at(&self, shape: Shape) -> Result<u64> {
+        Ok(u64::try_from(Plan::new(&self.cfg, shape.context as usize, shape.draft)?.bytes())?)
     }
 
-    fn charge(
+    fn plan(
         &self,
-        plan: &mut super::ResourcePlan,
+        gguf: &GgufFile,
+        shape: Shape,
         glp: Option<&crate::inference::glp::flash1017::Policy>,
-        draft: Option<&Companion>,
-        persistent: bool,
-    ) -> Result<()> {
+    ) -> Result<super::ResourcePlan> {
+        let mut plan = super::load_resource_admission::plan(
+            gguf,
+            shape.context,
+            super::EngineMode::SlotAware { max_slots: shape.slots },
+            Default::default(),
+            super::CapacitySnapshot::for_info().physical_memory_bytes()?,
+        )?;
         let execution = self.routes.execution.value;
-        let basis = self.scratch_basis(plan.envelope, glp, draft, persistent);
-        super::g6::plan(plan, &self.cfg, basis)?;
+        let served = execution == Execution::Served;
+        // Tensors the graph cannot read as stored are copied. The stored form
+        // is then left out of the mapping, except for a page at either end.
+        let (mut kept, mut loading) = (0u64, 0u64);
+        for spec in validate_tensor_catalog(gguf, &self.cfg)? {
+            // The base plan already charges the expanded norms.
+            if spec.name == ENGRAM_TABLE_NAME || is_v41_elementwise(&spec.name) {
+                continue;
+            }
+            let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
+            let (keep, load) = added_bytes(&spec, info, served, shape.stored_dense);
+            // Head8 replaces the source head, which only a drafter reads again.
+            let released = served && !shape.draft && spec.name == "output.weight";
+            let (keep, load) = if released { (0, keep + load) } else { (keep, load) };
+            if replaced(&spec, info, shape.stored_dense) {
+                let stored = u64::try_from(info.byte_len.saturating_sub(2 << 14))?;
+                plan.resident_body_bytes = plan.resident_body_bytes.checked_sub(stored)
+                    .context("copied weights exceed the file")?;
+            }
+            kept = kept.checked_add(u64::try_from(keep)?).context("copied weights overflow")?;
+            loading = loading.checked_add(u64::try_from(load)?).context("copied weights overflow")?;
+        }
+        if served && self.cfg.num_hidden_layers == 40 {
+            // Grouped prompts of 8192 rows are fitted to four slots.
+            let wide = self.gpu.wide && self.graft.is_none() && g6::retained()
+                && shape.slots == 4 && plan.envelope.prefill_rows == 2048 && shape.context >= 8192;
+            g6::plan(&mut plan, &self.cfg, wide, loading)?;
+        }
         if let Some(vision) = &self.vision {
-            vision.plan(plan)?;
+            vision.plan(&mut plan)?;
         }
-        if let Some(bank) = &self.graft {
-            // The immutable owner planes are shared across all slots and snapshots.
-            plan.resident_body_bytes = plan.resident_body_bytes.checked_add(bank.bytes())
-                .context("Flash-1214 graft resident size overflow")?;
-        }
-        if execution == Execution::Served {
+        if served {
             use crate::inference::models::deepseek4::cache::flash1017::storage::cut;
             let kv = plan
                 .shared_kv
@@ -189,19 +328,30 @@ impl Prepared {
                 .and_then(|delta| scratch.checked_add(delta))
                 .context("Flash-1017 encoder recovery scratch overflow")?;
         }
-        plan.resident_body_bytes = plan
-            .resident_body_bytes
-            .checked_add(execution.served_bytes(&self.cfg)?)
-            .and_then(|bytes| bytes.checked_add(self.expanded_bytes))
+        // The immutable owner planes are shared across all slots and snapshots.
+        let graft = self.graft.as_ref().map_or(0, |bank| bank.bytes());
+        plan.resident_body_bytes = [execution.served_bytes(&self.cfg)?, kept, graft]
+            .into_iter()
+            .try_fold(plan.resident_body_bytes, |total, bytes| total.checked_add(bytes))
             .context("V4.1 served weights overflow")?;
-        if let Some(draft) = draft {
+        if let Some(draft) = self.draft.as_ref().filter(|_| shape.draft) {
             ensure!(
-                plan.envelope.slots == 1 || execution == Execution::Served,
+                shape.slots == 1 || served,
                 "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
             );
-            plan.include_dspark(self.cache_bytes, draft.bytes, self.cfg.hidden_size)?;
+            plan.include_dspark(self.cache_bytes_at(shape)?, draft.bytes, self.cfg.hidden_size)?;
         }
-        Ok(())
+        if shape.slots > 1 {
+            // The joint worker's shared openings live outside every slot.
+            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
+            plan.runtime_reserve_bytes = plan.runtime_reserve_bytes.checked_add(BUDGET as u64)
+                .context("shared prompt opening reserve overflow")?;
+        }
+        if let Some(policy) = glp {
+            let rows = plan.envelope.prefill_rows.min(u64::from(shape.context));
+            crate::inference::glp::flash1017::plan(policy, &mut plan, rows, shape.slots)?;
+        }
+        Ok(plan)
     }
 
     pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
@@ -212,11 +362,6 @@ impl Prepared {
             vision.resident_bytes,
             vision_admission::scratch_bytes(slots)
         ))
-    }
-
-    pub(super) fn resident_bytes(&self) -> Result<u64> {
-        self.resident_weight_bytes.checked_add(self.draft.as_ref().map_or(0, |d| d.bytes))
-            .context("DeepSeek-V4.1 resident weights overflow")
     }
 
     pub(crate) fn check_draft_path(&self, path: &Path) -> Result<()> {
@@ -250,7 +395,7 @@ pub(super) fn inspect(
     path: &Path,
     context: Option<u32>,
     mmproj: Option<&Path>,
-    serving: bool,
+    gpu: Gpu,
 ) -> Result<Prepared> {
     let vision_request = vision_admission::request(mmproj)?;
     let bound_vision = vision_request == vision_admission::Request::Bound;
@@ -270,7 +415,7 @@ pub(super) fn inspect(
         // The rule a Hub file meets before its download, on the same contents.
         crate::inference::models::deepseek4::admission::validate(gguf)?;
     }
-    let (resident_weight_bytes, expanded_bytes) = validate_weights(gguf, &cfg)?;
+    validate_weights(gguf, &cfg)?;
     // The contents above decide whether the model runs. A generation only adds
     // the companions and tuned reservations that hf2q measured for it.
     let bundle = match (gguf.metadata_string(PROFILE_KEY) == Some(PROFILE))
@@ -298,7 +443,7 @@ pub(super) fn inspect(
         }
     }
     // Look for a drafter only if one would be used.
-    let drafting = Routes::resolve(cfg.num_hidden_layers, Some(""), serving)?.speculation.value;
+    let drafting = Routes::resolve(cfg.num_hidden_layers, Some(""), gpu)?.speculation.value;
     let bound = bundle.as_ref().and_then(|bundle| {
         let drafter = bundle.manifest().companions.iter()
             .find(|c| c.role == SplitCompanionRole::DsparkDrafter)?;
@@ -307,7 +452,7 @@ pub(super) fn inspect(
     let beside = (drafting && bound.is_none()).then(|| find_drafter(gguf, &first_shard)).flatten();
     let drafter = bound.or(beside.as_ref().map(|draft| draft.digest.as_str()));
     let mut routes = Routes::resolve(
-        cfg.num_hidden_layers, drafter, serving,
+        cfg.num_hidden_layers, drafter, gpu,
     )?;
     let speculate = routes.speculation.value;
     let Companions { mut draft, mut vision, pending } =
@@ -349,10 +494,6 @@ pub(super) fn inspect(
                 .context("DSpark packed projections overflow")?;
         }
     }
-    let resident_weight_bytes = resident_weight_bytes
-        .checked_add(routes.execution.value.served_bytes(&cfg)?)
-        .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
-        .context("DeepSeek-V4.1 resident weights overflow")?;
     let (tokenizer, eos) = crate::inference::models::deepseek4::admission::tokenizer(gguf)?;
     Ok(Prepared {
         routes,
@@ -360,12 +501,11 @@ pub(super) fn inspect(
         cfg,
         context,
         cache_bytes,
-        resident_weight_bytes,
         tokenizer,
         eos,
         bundle,
         first_shard,
-        expanded_bytes,
+        gpu,
         pending,
         vision,
         draft,
@@ -425,32 +565,22 @@ fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
     Ok(())
 }
 
-/// Resident bytes in the runtime layout, and how many of them the file itself
-/// does not hold. Shard order and count are the publisher's choice.
-fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<(u64, u64)> {
-    let mut resident = 0u64;
-    let mut expanded = 0u64;
+/// Every verifier tensor is present, and only the Engram table stays off the
+/// GPU. Shard order and count are the publisher's choice.
+fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<()> {
     let specs = validate_tensor_catalog(gguf, cfg)?;
     if let Err(error) = validate_profile_storage(gguf, cfg, &specs) {
         tracing::warn!("hf2q profile label ignored: {error}");
     }
     for spec in specs {
-        let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
         let table = spec.name == ENGRAM_TABLE_NAME;
         ensure!(
             gguf.is_tensor_excluded(&spec.name) == table,
             "DeepSeek-V4.1 {} must {}be mapped to the GPU",
             spec.name, if table { "not " } else { "" }
         );
-        if !table {
-            let bytes = served_bytes(&spec, info);
-            expanded = expanded.checked_add(u64::try_from(bytes.saturating_sub(info.byte_len))?)
-                .context("DeepSeek-V4.1 expanded weight size overflow")?;
-            resident = resident.checked_add(u64::try_from(bytes)?)
-                .context("DeepSeek-V4.1 resident weight size overflow")?;
-        }
     }
-    Ok((resident, expanded))
+    Ok(())
 }
 
 fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Result<ResolvedSplitBundle> {
