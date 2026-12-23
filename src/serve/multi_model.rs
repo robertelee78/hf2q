@@ -1783,6 +1783,7 @@ impl<E> HotSwapManager<E> {
             return Ok(NonEvictingLoad::Conflict(plan));
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(gguf_path, &loader_config)
@@ -1791,7 +1792,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: followed(gguf_path),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
@@ -1925,6 +1926,7 @@ impl<E> HotSwapManager<E> {
             _ => {}
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(activation_path, &loader_config)
@@ -1934,7 +1936,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: followed(gguf_path),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
