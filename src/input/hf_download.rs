@@ -1087,7 +1087,9 @@ pub fn validate_hub_gguf_header_compatibility(
         match gguf_probe::parse_bounded_header(&prefix, artifact.bytes) {
             Ok(header) => {
                 validate_probed_gguf_header(&header, artifact)?;
-                validate_runtime_hosted_prefix(&prefix, artifact.bytes)?;
+                validate_runtime_hosted_file(
+                    &prefix, artifact.bytes, Some((&artifact.repository, &artifact.revision)),
+                )?;
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
                     requires_projector: header.requires_projector,
@@ -1157,7 +1159,12 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
     validate_probed_gguf_header(&header, artifact)?;
     let gguf =
         mlx_native::gguf::GgufFile::from_file(retained.try_clone().map_err(download_failed)?)
-            .and_then(crate::inference::gguf_storage::prepare)
+            .map_err(anyhow::Error::from)
+            .and_then(|gguf| match retained.canonical_path_for_identity()? {
+                Some(path) => crate::inference::gguf_storage::join_local_engram(gguf, &path),
+                None => Ok(gguf),
+            })
+            .and_then(|gguf| Ok(crate::inference::gguf_storage::prepare(gguf)?))
             .map_err(|error| DownloadError::IncompatibleHostedGguf {
                 reason: format!("owned GGUF does not parse with the runtime reader: {error}"),
             })?;
@@ -1461,22 +1468,38 @@ fn validate_probed_gguf_header(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_runtime_hosted_prefix(
     prefix: &[u8],
     logical_bytes: u64,
+) -> Result<(), DownloadError> {
+    validate_runtime_hosted_file(prefix, logical_bytes, None)
+}
+
+/// `source` is the repository and revision that may publish a separate table.
+fn validate_runtime_hosted_file(
+    prefix: &[u8],
+    logical_bytes: u64,
+    source: Option<(&str, &str)>,
 ) -> Result<(), DownloadError> {
     use std::io::Write;
     let mut file = tempfile::tempfile().map_err(download_failed)?;
     file.write_all(prefix).map_err(download_failed)?;
     // The reader checks extents, and tells type 43 layouts apart, by length.
     file.set_len(logical_bytes).map_err(download_failed)?;
+    let unreadable = |error: String| DownloadError::IncompatibleHostedGguf {
+        reason: format!("bounded GGUF prefix does not parse with runtime reader: {error}"),
+    };
     let gguf = mlx_native::gguf::GgufFile::from_file(file)
-        .and_then(crate::inference::gguf_storage::prepare)
-        .map_err(|error| {
-        DownloadError::IncompatibleHostedGguf {
-            reason: format!("bounded GGUF prefix does not parse with runtime reader: {error}"),
+        .map_err(|error| unreadable(error.to_string()))?;
+    let gguf = match source {
+        Some((repository, revision)) => {
+            gguf_set::admission::join_hosted_engram(gguf, repository, revision)
+                .map_err(|error| unreadable(format!("{error:#}")))?.0
         }
-    })?;
+        None => crate::inference::gguf_storage::prepare(gguf)
+            .map_err(|error| unreadable(error.to_string()))?,
+    };
     crate::inference::gguf_contract::validate_hosted(&gguf)
         .map_err(|error| DownloadError::IncompatibleHostedGguf { reason: format!("{error:#}") })
 }
@@ -1516,6 +1539,7 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
         sha256: &artifact.sha256,
         kind: "GGUF",
     })?;
+    let table = hosted_table(artifact)?;
     let transfer_progress = ProgressReporter::new();
     let download = download_hub_artifact(
         artifact,
@@ -1523,6 +1547,10 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
         Some(transfer_progress.hub_download("Downloading hosted GGUF")),
     )?;
     prefix.verify(&download.retained).map_err(download_failed)?;
+    if let Some(table) = &table {
+        gguf_set::download_table(&artifact.repository, &artifact.revision, table, &mut |_| {})
+            .map_err(download_failed)?;
+    }
     Ok(download.snapshot_path)
 }
 
@@ -1553,7 +1581,37 @@ pub(crate) fn download_hub_gguf_with_progress(
             reason: format!("GGUF artifact `{}` is not selectable", artifact.filename),
         });
     }
-    download_hub_artifact_observed(artifact, "text_model", progress)
+    let table = hosted_table(artifact)?;
+    let model = download_hub_artifact_observed(artifact, "text_model", progress)?;
+    if let Some(table) = &table {
+        gguf_set::download_table(&artifact.repository, &artifact.revision, table, progress)
+            .map_err(download_failed)?;
+    }
+    Ok(model)
+}
+
+/// The Engram table this file needs from its repository, with room for both.
+fn hosted_table(artifact: &HubGgufArtifact) -> Result<Option<gguf_set::SetMember>, DownloadError> {
+    let table = gguf_set::admission::single_table(&AuthenticatedHubFile {
+        repository: &artifact.repository,
+        revision: &artifact.revision,
+        filename: &artifact.filename,
+        bytes: artifact.bytes,
+        sha256: &artifact.sha256,
+        kind: "GGUF",
+    })
+    .map_err(download_failed)?;
+    if let Some(table) = &table {
+        let needed = [(&artifact.filename, artifact.bytes), (&table.filename, table.bytes)]
+            .into_iter()
+            .filter(|(name, _)| {
+                cached_pinned_file(&artifact.repository, &artifact.revision, name).is_none()
+            })
+            .map(|(_, bytes)| bytes)
+            .sum();
+        check_artifact_disk_preflight(&artifact.repository, &resolve_hf_cache_dir(), needed)?;
+    }
+    Ok(table)
 }
 
 pub(crate) fn download_hub_companion_with_progress(
@@ -2662,23 +2720,23 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
-/// Files that may be an Engram table shared by the sets of a repository. A
-/// complete model can mention its Engram type, so the header decides.
-fn lone_engram_files(repository: &str, revision: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
+/// Whole files of a repository large enough to be an Engram table, largest
+/// first: 768 million rows of 256 values take over 20 GB at one bit each.
+fn lone_large_files(repository: &str, revision: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
     let repo = hub_model_repo(&api, resolved.repo_id());
     let mut files = Vec::new();
     for filename in inventory.iter().filter(|name| {
-        let lower = name.to_ascii_lowercase();
-        lower.ends_with(".gguf") && lower.contains("engram") && gguf_set::split_name(name).is_none()
+        name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
     }) {
         let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-        if let Some(sha256) = record.sha256 {
+        if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {
             files.push(gguf_set::SetMember { filename: filename.clone(), bytes: record.bytes, sha256 });
         }
     }
+    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.filename.cmp(&b.filename)));
     Ok(files)
 }
 

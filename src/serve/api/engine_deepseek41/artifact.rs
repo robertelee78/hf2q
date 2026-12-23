@@ -16,7 +16,6 @@ use super::vision_admission::{self, Projector};
 use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::{
     bounded_file::StableRegularFile,
-    deepseek_v41_encoding as v41,
     paired_artifact::{
         path_entry_exists, KEY_PAIR_GENERATION, KEY_PAIR_SCHEMA_VERSION, PAIR_METADATA_SCHEMA_VERSION,
     },
@@ -31,7 +30,6 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::Plan},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
-        tokenizer::build_tokenizer_from_gguf,
         residency::served_bytes,
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
@@ -338,23 +336,7 @@ pub(super) fn inspect(
         .checked_add(routes.execution.value.served_bytes(&cfg)?)
         .and_then(|bytes| bytes.checked_add(vision.as_ref().map_or(0, |v| v.resident_bytes)))
         .context("DeepSeek-V4.1 resident weights overflow")?;
-    let tokenizer = build_tokenizer_from_gguf(gguf).context("embedded DeepSeek-V4.1 tokenizer")?;
-    let controls = tokenizer.get_added_vocabulary().get_vocab();
-    for atom in [
-        v41::BOS, v41::EOS, v41::SYSTEM, v41::USER, v41::ASSISTANT,
-        v41::THINK_START, v41::THINK_END, v41::DSML,
-    ] {
-        ensure!(
-            controls.contains_key(atom),
-            "DeepSeek-V4.1 tokenizer lacks the native control {atom:?}"
-        );
-    }
-    let eos = controls[v41::EOS];
-    ensure!(
-        gguf.metadata_u32("tokenizer.ggml.bos_token_id") == Some(controls[v41::BOS])
-            && gguf.metadata_u32("tokenizer.ggml.eos_token_id") == Some(eos),
-        "DeepSeek-V4.1 BOS/EOS IDs disagree with the embedded tokenizer"
-    );
+    let (tokenizer, eos) = crate::inference::models::deepseek4::admission::tokenizer(gguf)?;
     Ok(Prepared {
         routes,
         graft: None,

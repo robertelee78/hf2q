@@ -70,7 +70,10 @@ pub fn cmd_info(
     let inspected = (|| {
         let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;
         if let Some(snapshot) = snapshot.as_ref() {
-            if let Some(explicit) = args.mmproj.as_deref() {
+            // DeepSeek-V4.1 judges a projector by its own tensors.
+            if let Some(explicit) = args.mmproj.as_deref()
+                .filter(|_| snapshot.manifest().text.architecture != "deepseek41")
+            {
                 let selected = std::fs::canonicalize(explicit)?;
                 anyhow::ensure!(
                     snapshot.projector_path().map(std::fs::canonicalize).transpose()?.as_deref()
@@ -158,8 +161,8 @@ fn inspect(
         "model GGUF not found: {}",
         args.model.display()
     );
-    let gguf = crate::inference::gguf_storage::open(&args.model)
-        .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
+    let mut gguf = crate::inference::gguf_storage::open(&args.model)
+        .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error:#}"))?;
     let architecture = gguf
         .metadata_string("general.architecture")
         .filter(|value| !value.is_empty())
@@ -175,6 +178,11 @@ fn inspect(
                 .map_err(|error| anyhow::anyhow!(error))
         })
         .transpose()?;
+    if pair_guard.is_some() {
+        // Judge the generation the lock protects, not the one it replaced.
+        gguf = crate::inference::gguf_storage::open(&args.model)
+            .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error:#}"))?;
+    }
     if !matches!(
         architecture.as_str(),
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"

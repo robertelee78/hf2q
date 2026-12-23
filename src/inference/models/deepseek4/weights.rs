@@ -311,12 +311,6 @@ pub fn validate_tensor_catalog(
 ) -> Result<Vec<TensorSpec>, WeightCatalogError> {
     let v41 = matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_));
     let mut specs = required_tensor_specs(cfg);
-    if v41 && matches!(
-        gguf.metadata("deepseek41.vision_enabled"),
-        Some(mlx_native::gguf::MetadataValue::Bool(false))
-    ) && gguf.metadata("hf2q.mmproj_sha256").is_none() {
-        specs.retain(|entry| !entry.name.ends_with(".exp_probs_b_vl.bias"));
-    }
     // Text-only publications may omit the image router biases.
     if v41 && !specs.iter().any(|entry| {
         entry.name.ends_with(".exp_probs_b_vl.bias") && gguf.tensor_info(&entry.name).is_some()

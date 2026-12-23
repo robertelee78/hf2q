@@ -16,13 +16,18 @@ pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
     let mut gguf = GgufFile::open(native_path)?;
-    if lacks_engram(&gguf) {
-        if let Some(table) = detached_engram(native_path) {
-            gguf = gguf.with_detached_tensor(&table, ENGRAM_TENSOR)
-                .with_context(|| format!("Engram table {}", table.display()))?;
-        }
-    }
+    gguf = join_local_engram(gguf, native_path)?;
     Ok(prepare(gguf)?)
+}
+
+/// Join the table published beside a model that lacks one.
+pub(crate) fn join_local_engram(gguf: GgufFile, model: &Path) -> Result<GgufFile> {
+    if !lacks_engram(&gguf) {
+        return Ok(gguf);
+    }
+    let Some(table) = detached_engram(model)? else { return Ok(gguf) };
+    gguf.with_detached_tensor(&table, ENGRAM_TENSOR)
+        .with_context(|| format!("Engram table {}", table.display()))
 }
 
 /// Writers pad shapes with outer ones, and some keep the output projection's
@@ -45,41 +50,72 @@ fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
 }
 
 /// Some publishers ship one Engram table for several quantizations, as a file
-/// of its own beside them. Its directory identifies it; a name only sets the
-/// order in which files are tried.
-fn detached_engram(model: &Path) -> Option<PathBuf> {
+/// of its own beside them. Nothing in a table names its checkpoint, so only
+/// its place can: the nearest folder that has one. One Hub revision may offer
+/// several precisions of its table, and the largest is the one a download
+/// chooses. Elsewhere two tables may belong to different models.
+fn detached_engram(model: &Path) -> Result<Option<PathBuf>> {
     for folder in companion_folders(model) {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten()
+        let mut tables: Vec<(u64, PathBuf)> = std::fs::read_dir(&folder).into_iter().flatten()
             .filter_map(|entry| Some(entry.ok()?.path()))
             .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")))
+            .filter(|path| holds_only_engram(path))
+            .filter_map(|path| Some((path.metadata().ok()?.len(), path)))
             .collect();
-        files.sort_by_key(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-            (!name.contains("engram"), name)
-        });
-        if let Some(table) = files.into_iter().find(|path| holds_only_engram(path)) {
-            return Some(table);
+        tables.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen = std::collections::HashSet::new();
+        tables.retain(|(_, path)| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())));
+        anyhow::ensure!(
+            tables.len() < 2 || is_revision(&folder),
+            "several Engram tables lie beside this model; keep only its own in {}: {}",
+            folder.display(),
+            tables.iter().map(|(_, path)| path.file_name().unwrap_or_default().to_string_lossy())
+                .collect::<Vec<_>>().join(", ")
+        );
+        if let Some((_, table)) = tables.into_iter().next() {
+            return Ok(Some(table));
         }
     }
-    None
+    Ok(None)
+}
+
+fn is_revision(folder: &Path) -> bool {
+    folder.ancestors().any(|part| part.file_name().is_some_and(|name| name == "snapshots"))
 }
 
 /// Where files published beside a model are found, nearest first.
 pub(crate) fn companion_folders(model: &Path) -> Vec<PathBuf> {
     let mut folders = Vec::new();
+    let real = model.canonicalize().ok();
     // Managed sets and Hub snapshots hold links. Look beside the link first.
-    for model in [Some(model.to_owned()), model.canonicalize().ok()].into_iter().flatten() {
+    for model in [Some(model.to_owned()), real.clone()].into_iter().flatten() {
         let Some(folder) = model.parent() else { continue };
         let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
         // Quantizations often have a folder each and share the files above.
         for base in [Some(folder), folder.parent()].into_iter().flatten() {
             folders.push(base.to_owned());
-            // The Hub cache keeps the files of one revision under `snapshots`.
-            folders.extend(std::fs::read_dir(base.join("snapshots")).into_iter().flatten()
-                .filter_map(|revision| Some(revision.ok()?.path())));
+            // The Hub cache keeps each revision's files under `snapshots`. Only
+            // a revision that holds this very file is beside it.
+            let mut revisions: Vec<_> = std::fs::read_dir(base.join("snapshots")).into_iter().flatten()
+                .filter_map(|revision| Some(revision.ok()?.path()))
+                .filter(|revision| real.as_deref().is_some_and(|real| holds_file(revision, real)))
+                .collect();
+            revisions.sort();
+            folders.extend(revisions);
         }
     }
     folders
+}
+
+/// Whether a revision links `real`, directly or in a quantization's folder.
+fn holds_file(revision: &Path, real: &Path) -> bool {
+    let entries = |folder: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(folder).into_iter().flatten()
+            .filter_map(|entry| Some(entry.ok()?.path())).collect()
+    };
+    entries(revision).into_iter()
+        .flat_map(|path| if path.is_dir() { entries(&path) } else { vec![path] })
+        .any(|path| path.canonicalize().is_ok_and(|path| path == real))
 }
 
 pub(crate) fn lacks_engram(gguf: &GgufFile) -> bool {
@@ -98,7 +134,7 @@ pub(crate) fn published_shards(gguf: &GgufFile) -> usize {
 
 /// The tensor count and first name sit in front of any payload, so this costs
 /// one small read for every other kind of file.
-fn holds_only_engram(path: &Path) -> bool {
+pub(crate) fn holds_only_engram(path: &Path) -> bool {
     let Ok(file) = std::fs::File::open(path) else { return false };
     let mut head = [0u8; 16];
     use std::os::unix::fs::FileExt;

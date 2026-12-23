@@ -136,6 +136,9 @@ pub struct EngineConfig {
     /// ADR-059: optional KV-cache graft artifact path (loaded at
     /// model-load; explicit file only, no discovery).
     pub kv_graft_path: Option<PathBuf>,
+    /// The projector `--mmproj` names for this one model, when its family
+    /// loader reads it (DeepSeek-V4.1). Other families load theirs beside it.
+    pub mmproj_path: Option<PathBuf>,
     /// When `true`, run `Engine::warmup()` on a temporary tokio runtime
     /// before returning.  The hot-swap orchestrator and the existing
     /// `cmd_serve` startup both pass `true` so the returned engine is

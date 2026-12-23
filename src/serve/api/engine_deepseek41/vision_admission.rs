@@ -3,7 +3,6 @@
 //! Neither the request nor the static resource plan maps weights.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
@@ -23,9 +22,6 @@ pub(super) enum Request {
     File(PathBuf),
 }
 
-/// `serve --mmproj` for this process, so a reload after eviction keeps it.
-static SERVED: OnceLock<PathBuf> = OnceLock::new();
-
 pub(super) fn request(explicit: Option<&Path>) -> Result<Request> {
     let mode = std::env::var_os("HF2Q_DEEPSEEK41_VISION");
     let mode = match mode.as_deref() {
@@ -34,7 +30,7 @@ pub(super) fn request(explicit: Option<&Path>) -> Result<Request> {
         Some(value) if value == "on" => Some(true),
         _ => bail!("HF2Q_DEEPSEEK41_VISION must be on or off"),
     };
-    Ok(match (explicit.or(SERVED.get().map(PathBuf::as_path)), mode) {
+    Ok(match (explicit, mode) {
         (Some(_), Some(false)) => bail!("--mmproj contradicts HF2Q_DEEPSEEK41_VISION=off"),
         (Some(path), _) => Request::File(path.to_owned()),
         (None, Some(true)) => Request::Bound,
@@ -42,13 +38,15 @@ pub(super) fn request(explicit: Option<&Path>) -> Result<Request> {
     })
 }
 
-/// Take `serve --mmproj` for the family loader, which alone reads the file.
-pub(in crate::serve) fn select_projector(explicit: Option<PathBuf>) -> Result<()> {
-    if let Some(path) = explicit {
+/// Fail fast on `serve --mmproj` before the model loads. The path then travels
+/// with this model's configuration, so a reload keeps it and no other model
+/// receives it.
+pub(in crate::serve) fn check_projector(explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    request(explicit.as_deref())?;
+    if let Some(path) = &explicit {
         ensure!(path.is_file(), "mmproj not found: {}", path.display());
-        let _ = SERVED.set(path);
     }
-    request(None).map(drop)
+    Ok(explicit)
 }
 
 /// The file `--mmproj` names. The image router biases live in the text model,

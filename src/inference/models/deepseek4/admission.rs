@@ -11,6 +11,7 @@ use mlx_native::{
 
 use super::engram::reader::ENGRAM_TABLE_NAME;
 use super::weights::{validate_tensor_catalog, TensorRole};
+use crate::core::deepseek_v41_encoding as v41;
 use super::{layer_plan, Deepseek4Config, Deepseek4Variant};
 
 /// Few writers state these sizes and nothing else reads them. A file may leave
@@ -211,11 +212,35 @@ fn validate_catalog(
     Ok(())
 }
 
+/// The embedded tokenizer and its end token, with every control token that the
+/// native chat encoding writes.
+pub(crate) fn tokenizer(gguf: &GgufFile) -> Result<(tokenizers::Tokenizer, u32)> {
+    let tokenizer = super::tokenizer::build_tokenizer_from_gguf(gguf)
+        .context("embedded DeepSeek-V4.1 tokenizer")?;
+    let controls = tokenizer.get_added_vocabulary().get_vocab();
+    for atom in [
+        v41::BOS, v41::EOS, v41::SYSTEM, v41::USER, v41::ASSISTANT,
+        v41::THINK_START, v41::THINK_END, v41::DSML,
+    ] {
+        ensure!(
+            controls.contains_key(atom),
+            "DeepSeek-V4.1 tokenizer lacks the native control {atom:?}"
+        );
+    }
+    let eos = controls[v41::EOS];
+    ensure!(
+        gguf.metadata_u32("tokenizer.ggml.bos_token_id") == Some(controls[v41::BOS])
+            && gguf.metadata_u32("tokenizer.ggml.eos_token_id") == Some(eos),
+        "DeepSeek-V4.1 BOS/EOS IDs disagree with the embedded tokenizer"
+    );
+    Ok((tokenizer, eos))
+}
+
 /// Can this build run these contents? Capacity belongs to activation, which
 /// knows the operator's context and slots; a transfer must not assume them.
 pub(crate) fn validate(gguf: &GgufFile) -> Result<()> {
     let cfg = config(gguf)?;
-    super::tokenizer::build_tokenizer_from_gguf(gguf).context("Flash-1017 tokenizer")?;
+    tokenizer(gguf)?;
     validate_catalog(gguf, &cfg, 2048)
 }
 

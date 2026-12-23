@@ -10,6 +10,7 @@ use super::super::{
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
 use crate::inference::{gguf_contract, gguf_storage};
 use anyhow::{ensure, Result};
+use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
 
 const FIRST_READ: u64 = 256 * 1024;
@@ -133,25 +134,55 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
                 return Ok(Admitted { prefixes: vec![Prefix::new(&bytes)], table: None });
             }
         }
-        sparse(directory.path(), member, &bytes)?;
+        sparse(&directory.path().join(leaf(member)), member.bytes, &bytes)?;
         prefixes.push(Prefix::new(&bytes));
     }
     let first = directory.path().join(leaf(&set.members[0]));
-    let mut merged = gguf_storage::open(&first)?;
-    let mut table = None;
-    if gguf_storage::lacks_engram(&merged) {
-        // The name finds candidates; `open` joins one only for its contents.
-        for candidate in super::super::lone_engram_files(&set.repository, &set.revision)? {
-            sparse(directory.path(), &candidate, &header(&source(set, &candidate))?)?;
-            merged = gguf_storage::open(&first)?;
-            if !gguf_storage::lacks_engram(&merged) {
-                table = Some(candidate);
-                break;
-            }
-        }
-    }
+    let (merged, table) = join_hosted_engram(
+        gguf_storage::open(&first)?, &set.repository, &set.revision,
+    )?;
     gguf_contract::validate_hosted(&merged)?;
     Ok(Admitted { prefixes, table })
+}
+
+/// Give a hosted model that lacks its Engram table the one its repository
+/// publishes as a file of its own: the largest, as the loader does. Contents
+/// decide; the size only skips files that cannot hold the table's rows.
+pub(in crate::input::hf_download) fn join_hosted_engram(
+    gguf: GgufFile, repository: &str, revision: &str,
+) -> Result<(GgufFile, Option<SetMember>)> {
+    if !gguf_storage::lacks_engram(&gguf) {
+        return Ok((gguf_storage::prepare(gguf)?, None));
+    }
+    let directory = tempfile::tempdir()?;
+    for (index, candidate) in super::super::lone_large_files(repository, revision)?.into_iter().enumerate() {
+        let bytes = header(&AuthenticatedHubFile {
+            repository,
+            revision,
+            filename: &candidate.filename,
+            bytes: candidate.bytes,
+            sha256: &candidate.sha256,
+            kind: "GGUF",
+        })?;
+        let path = directory.path().join(format!("{index}.gguf"));
+        sparse(&path, candidate.bytes, &bytes)?;
+        if gguf_storage::holds_only_engram(&path) {
+            let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
+            return Ok((gguf_storage::prepare(gguf)?, Some(candidate)));
+        }
+    }
+    Ok((gguf_storage::prepare(gguf)?, None))
+}
+
+/// The separate table one hosted file needs, found before any transfer.
+pub(in crate::input::hf_download) fn single_table(
+    file: &AuthenticatedHubFile<'_>,
+) -> Result<Option<SetMember>> {
+    let bytes = header(file)?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("model.gguf");
+    sparse(&path, file.bytes, &bytes)?;
+    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision)?.1)
 }
 
 pub(super) struct Admitted {
@@ -161,12 +192,11 @@ pub(super) struct Admitted {
 }
 
 /// The real header at the real length, without tensor data.
-fn sparse(directory: &std::path::Path, member: &SetMember, bytes: &[u8]) -> Result<()> {
-    let path = directory.join(leaf(member));
-    let mut file = std::fs::File::create_new(&path)?;
+fn sparse(path: &std::path::Path, length: u64, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
     std::io::Write::write_all(&mut file, bytes)?;
-    file.set_len(member.bytes)?;
-    ensure_sparse_planning_file(&path, bytes.len() as u64, member.bytes)?;
+    file.set_len(length)?;
+    ensure_sparse_planning_file(path, bytes.len() as u64, length)?;
     Ok(())
 }
 

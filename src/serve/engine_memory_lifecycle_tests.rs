@@ -57,6 +57,7 @@ fn nothing_of_a_real_engine_comes_back_after_its_reservation_is_released() {
         glp_reference: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
         kv_metrics_sink: None,
         dwq_overlay_path: None,

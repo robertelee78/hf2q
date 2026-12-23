@@ -581,6 +581,7 @@ fn qwen38_joint_mtp_matches_spec_off_tokens() {
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let LoadedModel::Qwen35(mut qwen) = LoadedModel::load(&options).expect("load Qwen3.8") else {
@@ -744,6 +745,7 @@ fn qwen38_joint_verify_diagnostic_grid() {
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let LoadedModel::Qwen35(mut qwen) = LoadedModel::load(&options).expect("load Qwen3.8") else {

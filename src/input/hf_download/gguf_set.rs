@@ -124,6 +124,9 @@ impl HubGgufSet {
             && spec.requested_selector().is_some_and(|selector| {
                 selector.eq_ignore_ascii_case(&self.selector)
                     || selector == self.members[0].filename
+                    || split_name(&self.members[0].filename)
+                        .and_then(|(prefix, _, _)| infer_filename_quant(&prefix.to_ascii_lowercase()))
+                        .is_some_and(|quant| quant.eq_ignore_ascii_case(selector))
                     || spec.matches_hosted_filename(&self.members[0].filename)
                     || split_name(&self.members[0].filename).is_some_and(|(prefix, _, _)| {
                         prefix
@@ -501,6 +504,22 @@ pub(crate) fn download_set(
         verify_member(table, &path)?;
     }
     set.verify_prefetched_paths(&paths, &prefixes)
+}
+
+/// Fetch and authenticate a table that one hosted file needs beside it.
+pub(super) fn download_table(
+    repository: &str,
+    revision: &str,
+    table: &SetMember,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<()> {
+    let path = match cached_pinned_file(repository, revision, &table.filename) {
+        Some(path) => path,
+        None => download_pinned_file_with_progress(
+            repository, revision, &table.filename, Some(table.bytes), Some(&table.sha256), progress,
+        )?,
+    };
+    verify_member(table, &path)
 }
 
 /// The digest is remembered, so the load that follows does not read it again.
