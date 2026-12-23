@@ -544,12 +544,14 @@ impl Qwen35AnchorStore {
         self.committed
             .iter()
             .filter(|anchor| {
-                anchor.vision_fingerprint == vision_fingerprint
-                    && !anchor.prompt_tokens.is_empty()
+                super::super::engine::qwen35_anchor_vision_compatible(
+                    anchor.vision_fingerprint,
+                    anchor.prompt_tokens.len(),
+                    vision_fingerprint,
+                    text_anchor_reuse_limit,
+                ) && !anchor.prompt_tokens.is_empty()
                     && (!require_paired || anchor.draft_prefix.maintained())
                     && prompt.starts_with(&anchor.prompt_tokens)
-                    && text_anchor_reuse_limit
-                        .is_none_or(|limit| anchor.prompt_tokens.len() <= limit)
             })
             .max_by_key(|anchor| anchor.prompt_tokens.len())
     }

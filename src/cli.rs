@@ -1039,8 +1039,7 @@ impl InfoArgs {
             return Ok(());
         }
         for (requested, flag) in [
-            (self.glp_alpha.is_some(), "--glp-alpha"),
-            (self.glp.is_some(), "--glp"),
+            (self.glp.is_some() && self.experimental_catalog.is_some(), "--glp"),
             (self.kv_graft.is_some(), "--kv-graft"),
             (self.dspark.is_some(), "--dspark"),
         ] {

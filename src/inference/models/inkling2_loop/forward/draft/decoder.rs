@@ -170,20 +170,9 @@ fn attention(
     position: usize,
     k: &[bf16],
     v: &[bf16],
-    trace: &mut Trace,
 ) -> Result<Vec<f32>> {
     let keys = segments(cache.key.as_slice()?, position, k);
     let values = segments(cache.value.as_slice()?, position, v);
-    if trace.enabled() {
-        for (name, plane) in [("committed_k", keys), ("committed_v", values)] {
-            let ordered: Vec<_> = plane[..2]
-                .iter()
-                .flat_map(|part| part.iter())
-                .map(|x| x.to_f32())
-                .collect();
-            trace.record(name, &ordered);
-        }
-    }
     let scale = (DIM as f64).sqrt().recip() as f32;
     let mut output = vec![0.; BLOCK * QUERY];
     let mut scores = vec![0.; position.min(cache.rows) + BLOCK];
@@ -258,12 +247,10 @@ impl Layer {
         mut x: Vec<f32>,
         cache: &History,
         position: usize,
-        trace: &mut Trace,
     ) -> Result<Vec<f32>> {
         // Norm sees the unrounded sum left by the previous layer; only the
         // residual branch rounds first. The post-attention sum behaves alike.
         let residual: Vec<_> = x.iter().map(|&v| bf(v)).collect();
-        trace.record("residual", &residual);
         normalize(&mut x, &self.input);
         let mut q = matrix(o, &self.q, &x, true)?;
         let mut k = matrix(o, &self.k, &x, true)?;
@@ -279,18 +266,13 @@ impl Layer {
             rotate(query, &angles);
             rotate(key, &angles);
         }
-        trace.record("query", &q);
-        trace.record("block_k", &k);
-        let mixed = attention(&q, cache, position, &narrow(&k)?, &narrow(&v)?, trace)?;
-        trace.record("attention", &mixed);
+        let mixed = attention(&q, cache, position, &narrow(&k)?, &narrow(&v)?)?;
         let mut summed = matrix(o, &self.out, &mixed, true)?;
         for (v, r) in summed.iter_mut().zip(residual) {
             *v += r;
         }
-        trace.record("pre_norm", &summed);
         x.copy_from_slice(&summed);
         normalize(&mut x, &self.post);
-        trace.record("mlp_input", &x);
         let mut gate = matrix(o, &self.gate, &x, true)?;
         let up = matrix(o, &self.up, &x, true)?;
         for (g, u) in gate.iter_mut().zip(up) {
@@ -300,7 +282,6 @@ impl Layer {
         for (v, s) in output.iter_mut().zip(summed) {
             *v += bf(s);
         }
-        trace.record("output", &output);
         Ok(output)
     }
 }

@@ -391,6 +391,13 @@ a zero or omitted budget retains the ordinary unbounded-budget meaning.
 Cache writes are best effort: a crash can cost the last turn's reuse and
 require that turn to be read again; conversation history is not lost.
 
+Streaming tool calls announce each call's ID and name as soon as its header is
+known. Validated arguments follow when that call closes, without waiting for
+other parallel calls. If the token limit interrupts a call, SSE can show its
+header without arguments; unary output carries an empty arguments string.
+The response ends with `finish_reason: "length"`; do not execute that
+incomplete call.
+
 This path remains experimental, not release-qualified. Public-file intermediate
 numerical differences remain under qualification even where decoded rows and
 final predictions agree.

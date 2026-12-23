@@ -98,6 +98,21 @@ impl Matrix {
         output: &MlxBuffer,
         widening: &MlxBuffer,
     ) -> Result<()> {
+        self.encode(e, r, d, input, output, widening)?;
+        e.memory_barrier();
+        Ok(())
+    }
+
+    /// Without the barrier after the projection.
+    pub(in super::super) fn encode(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        input: &MlxBuffer,
+        output: &MlxBuffer,
+        widening: &MlxBuffer,
+    ) -> Result<()> {
         let rows = input.element_count() / self.columns;
         ensure!(
             rows > 0 && input.element_count() == rows * self.columns,
@@ -161,7 +176,6 @@ impl Matrix {
                 },
             )?,
         }
-        e.memory_barrier();
         Ok(())
     }
 
@@ -213,7 +227,8 @@ fn decoded_geometry(file: &GgufFile, name: &str) -> Result<()> {
         .tensor_info(name)
         .with_context(|| format!("missing {name}"))?;
     let elements = info.shape.iter().try_fold(1_usize, |n, &dimension| {
-        n.checked_mul(dimension).context("public tensor element overflow")
+        n.checked_mul(dimension)
+            .context("public tensor element overflow")
     })?;
     let block = info.ggml_type.block_values() as usize;
     ensure!(
@@ -331,7 +346,9 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
             continue;
         }
         let suffix = if let Some(rest) = internal.strip_prefix("blk.") {
-            rest.split_once('.').context("invalid implemented tensor name")?.1
+            rest.split_once('.')
+                .context("invalid implemented tensor name")?
+                .1
         } else {
             internal
         };
@@ -377,7 +394,10 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
             let info = file
                 .tensor_info(&name)
                 .with_context(|| format!("incomplete file: missing {name}"))?;
-            ensure!(info.shape == [4, WIDTH], "{name}: unsupported message query shape");
+            ensure!(
+                info.shape == [4, WIDTH],
+                "{name}: unsupported message query shape"
+            );
             decoded_geometry(file, &name)?;
         }
     }
@@ -395,7 +415,6 @@ fn empty(physical: Option<usize>) -> Weights {
         expert: None,
         public_expert: None,
         matrices: HashMap::new(),
-        packed: Vec::new(),
     }
 }
 
