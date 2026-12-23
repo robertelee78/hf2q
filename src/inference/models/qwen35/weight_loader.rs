@@ -1460,13 +1460,29 @@ pub(crate) fn qwen35_moe_expert_type_supported(t: GgmlType) -> bool {
 pub fn load_dense_ffn(
     gguf: &GgufFile,
     layer_idx: u32,
+    cfg: &Qwen35Config,
     device: &MlxDevice,
 ) -> Result<DenseFfnWeights> {
-    let p = format!("blk.{}", layer_idx);
-    let gate = load_f32_tensor(gguf, &format!("{p}.ffn_gate.weight"), device)?;
-    let up = load_f32_tensor(gguf, &format!("{p}.ffn_up.weight"), device)?;
-    let down = load_f32_tensor(gguf, &format!("{p}.ffn_down.weight"), device)?;
-    Ok(DenseFfnWeights { gate, up, down })
+    let load = |role: &str| -> Result<Vec<f32>> {
+        let name = format!("blk.{layer_idx}.ffn_{role}.weight");
+        let info = gguf
+            .tensor_info(&name)
+            .ok_or_else(|| anyhow!("{name} not found in GGUF"))?;
+        let (rows, cols) = dense_ffn_dims(cfg, layer_idx, role)?;
+        validate_native_projection_info(&name, info, rows, cols)?;
+        load_f32_tensor(gguf, &name, device)
+    };
+    Ok(DenseFfnWeights { gate: load("gate")?, up: load("up")?, down: load("down")? })
+}
+
+/// Rows and columns of one dense FFN projection.
+fn dense_ffn_dims(cfg: &Qwen35Config, layer_idx: u32, role: &str) -> Result<(usize, usize)> {
+    let hidden = cfg.hidden_size as usize;
+    let intermediate = cfg
+        .intermediate_size
+        .ok_or_else(|| anyhow!("layer {layer_idx}: dense FFN but cfg.intermediate_size is None"))?
+        as usize;
+    Ok(if role == "down" { (hidden, intermediate) } else { (intermediate, hidden) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1554,14 +1570,14 @@ pub fn load_dense_ffn_quantized(
         "layer {layer_idx}: dense FFN is not quantized"
     );
 
-    // Load raw GGML blocks — DType::U8 on Metal, no F32 expansion.
-    // W-5b.7 iter 2: residency-aware via `load_tensor_with_residency`.
-    let gate_q = load_tensor_with_residency(gguf, &format!("{p}.ffn_gate.weight"), device)
-        .with_context(|| format!("layer {layer_idx} ffn_gate.weight (quantized)"))?;
-    let up_q = load_tensor_with_residency(gguf, &format!("{p}.ffn_up.weight"), device)
-        .with_context(|| format!("layer {layer_idx} ffn_up.weight (quantized)"))?;
-    let down_q = load_tensor_with_residency(gguf, &format!("{p}.ffn_down.weight"), device)
-        .with_context(|| format!("layer {layer_idx} ffn_down.weight (quantized)"))?;
+    // Raw stored bytes, no F32 expansion; each shape and byte length is checked.
+    let load = |role: &str| -> Result<MlxBuffer> {
+        let (rows, cols) = dense_ffn_dims(cfg, layer_idx, role)?;
+        Ok(load_native_projection(gguf, &format!("{p}.ffn_{role}.weight"), rows, cols, device)?.0)
+    };
+    let gate_q = load("gate")?;
+    let up_q = load("up")?;
+    let down_q = load("down")?;
 
     // Use config values as authoritative (already validated against GGUF metadata
     // by Qwen35Config::from_gguf).
@@ -1632,7 +1648,7 @@ pub fn load_ffn(
                     gguf, layer_idx, cfg, device,
                 )?),
                 DenseFfnStorage::Float => {
-                    Qwen35FfnWeights::Dense(load_dense_ffn(gguf, layer_idx, device)?)
+                    Qwen35FfnWeights::Dense(load_dense_ffn(gguf, layer_idx, cfg, device)?)
                 }
             }
         }
