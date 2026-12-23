@@ -84,7 +84,7 @@ use crate::input::hf_download::{
     check_hub_artifact_plan, check_local_artifact_pair_plan_with_authorities,
     check_local_text_hosted_projector_plan_with_authorities, download_hub_companion_with_progress,
     download_hub_gguf_with_progress, hf_hub_cache_dir, managed_hub_cache_link_is_expected_dangling,
-    resolve_hub_gguf_catalog, retain_managed_hub_cache_link, retain_managed_hub_cache_link_in,
+    resolve_hub_gguf_catalog, resolve_hub_gguf_catalog_within, retain_managed_hub_cache_link, retain_managed_hub_cache_link_in,
     cached_gguf_catalog, gguf_set, prepare_native_planning_source, resolve_model_reference,
     validate_hub_gguf_header_compatibility, validate_retained_local_hub_gguf_compatibility,
     DownloadError, DownloadedHubArtifact, HubGgufArtifact, HubGgufCatalog,

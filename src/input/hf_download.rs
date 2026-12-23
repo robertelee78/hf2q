@@ -282,7 +282,7 @@ impl HubGgufArtifact {
     }
 }
 
-#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
 pub struct HubGgufCatalog {
     pub schema_version: String,
     pub repository: String,
@@ -686,10 +686,18 @@ pub fn resolve_model_reference(
 pub fn resolve_hub_gguf_catalog(
     reference: HfModelReference,
 ) -> Result<HubGgufCatalog, DownloadError> {
+    resolve_hub_gguf_catalog_within(reference, 20)
+}
+
+/// Give up when Hugging Face does not answer at all within `seconds`.
+pub(crate) fn resolve_hub_gguf_catalog_within(
+    reference: HfModelReference,
+    seconds: u64,
+) -> Result<HubGgufCatalog, DownloadError> {
     if reference.filename().is_some() {
         return Err(DownloadError::FileReferenceUnsupported);
     }
-    check_hub(reference.repo_id())?;
+    check_hub(reference.repo_id(), seconds)?;
     let cache_dir = resolve_hf_cache_dir();
     let api = build_hub_api(&cache_dir, false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
@@ -837,10 +845,10 @@ fn hub_answers() -> Result<(), DownloadError> {
     Ok(())
 }
 
-/// Ask Hugging Face for one small answer within a few seconds.
-fn check_hub(repository: &str) -> Result<(), DownloadError> {
+/// Ask Hugging Face for one small answer.
+fn check_hub(repository: &str, seconds: u64) -> Result<(), DownloadError> {
     let mut request = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(seconds))
         .user_agent(concat!("hf2q/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(download_failed)?
@@ -3090,7 +3098,7 @@ pub(crate) fn find_projector(
 ) -> anyhow::Result<anyhow::Result<Option<(String, ShardIntegrity)>>> {
     // A start without a network must not wait for what a model can do without.
     anyhow::ensure!(
-        hub_answers().and_then(|()| check_hub(repository)).is_ok(),
+        hub_answers().and_then(|()| check_hub(repository, 5)).is_ok(),
         "the Hugging Face Hub cannot be reached"
     );
     let reference = HfModelReference::parse(repository, Some(revision))?;
