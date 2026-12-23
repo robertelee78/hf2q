@@ -163,11 +163,7 @@ pub(super) fn serve(
     let context_explicit = requested.is_some();
     let resolved = operator_settings::resolve_context_for_gguf(&file, requested)
         .map_err(anyhow::Error::msg)?;
-    let context = if context_explicit {
-        resolved.effective_tokens as usize
-    } else {
-        (resolved.declared_tokens as usize).min(8192)
-    };
+    let context = resolved.effective_tokens as usize;
     anyhow::ensure!(
         matches!(args.overflow_policy, None | Some(cli::OverflowPolicyArg::Reject)),
         "Inkling public serving supports only --overflow-policy reject; native histories cannot be truncated or summarized"
@@ -198,7 +194,7 @@ pub(super) fn serve(
         automatic_projector,
         &rt,
         listener,
-        |listener, model, slots, context| {
+        |listener, model, slots, _context| {
             validate_authorities()?;
             drop(progress.take());
             if let Some(lifeline) = lifeline.as_mut() {
@@ -228,7 +224,7 @@ pub(super) fn serve(
                 slots,
             )?;
             if !args.quiet && matches!(log_format, cli::LogFormat::Text) {
-                eprintln!("Inkling {model}: {slots} slot(s), context {context}, listening on http://{address}");
+                eprintln!("Inkling {model}: listening on http://{address}");
             }
             tracing::info!(%address, "hf2q HTTP server listening");
             Ok(())

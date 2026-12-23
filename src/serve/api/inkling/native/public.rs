@@ -75,9 +75,36 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
     }
 }
 
-fn report_companions(image: bool) {
-    eprintln!("Inkling companions: projector={}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)",
-        if image { "available" } else { "unavailable" });
+fn report_companions(projector: &str) {
+    eprintln!("Inkling companions: projector={projector}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)");
+}
+
+fn report_geometry(geometry: &admission::PublicGeometry, advice: &str) {
+    let admission::PublicGeometry {
+        capacity,
+        slots,
+        eager_kv_bytes,
+        checkpoint_bytes,
+        total_bytes,
+        host_budget_bytes,
+        metal_budget_bytes,
+        projector,
+        projector_dropped,
+        reason,
+        constraint,
+    } = geometry;
+    let constraint = constraint.as_deref().unwrap_or("none");
+    let projector = if *projector {
+        "selected"
+    } else if *projector_dropped {
+        "automatic projector dropped to preserve usable context"
+    } else {
+        "not loaded"
+    };
+    eprintln!(
+        "Inkling selected context={capacity}, slots={slots}: {reason}; requested-shape constraint={constraint}; eager KV/state={eager_kv_bytes} bytes, reserved checkpoints={checkpoint_bytes} bytes, total={total_bytes} bytes / live budget={} bytes (host={host_budget_bytes}, Metal={metal_budget_bytes}); projector={projector}; {advice}",
+        host_budget_bytes.min(metal_budget_bytes)
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,57 +144,27 @@ pub(crate) fn serve_public(
     let auth_token = app.config.auth_token.clone();
     let vocab = vocabulary(&file, args.tokenizer.as_deref())?;
     let device = MlxDevice::new()?;
-    let mut projector_file = projector(projector_path, automatic_projector, context)?;
-    let mut companion_warning = automatic_projector && projector_file.is_none();
-    let maximum = file
-        .metadata_u32("inkling2_loop.context_length")
-        .context("missing Inkling context length")? as usize;
+    let projector_file = projector(projector_path, automatic_projector, context)?;
+    let companion_warning = automatic_projector && projector_file.is_none();
     let slots_explicit = !matches!(
         app.config.max_slots_origin,
         crate::serve::operator_settings::SettingOrigin::BuiltIn
     );
-    let select = |projector| {
-        admission::select_public_geometry(
-            &device,
-            path,
-            &file,
-            maximum,
-            context,
+    let preflight = admission::PublicPreflight::new(
+        &device,
+        &file,
+        admission::PublicRequest {
+            capacity: context,
             context_explicit,
             slots,
             slots_explicit,
-            app.config.queue_capacity,
-            args.glp.is_some(),
-            projector,
+            queue: app.config.queue_capacity,
             kv_ceiling,
-        )
-    };
-    let geometry = match select(projector_file.as_ref()) {
-        Ok(geometry) => geometry,
-        Err(error) if automatic_projector && projector_file.is_some() => {
-            let geometry = select(None)?;
-            eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
-            projector_file = None;
-            companion_warning = true;
-            geometry
-        }
-        Err(error) => return Err(error),
-    };
-    let context = geometry.capacity;
-    let slots = geometry.slots;
-    if !context_explicit || !slots_explicit {
-        eprintln!("Inkling selected context={context}, slots={slots} from live memory; explicit settings are unchanged.");
-    }
-    let config = Arc::make_mut(&mut app.config);
-    if matches!(
-        config.engine_mode,
-        super::super::super::engine::EngineMode::SlotAware { .. }
-    ) {
-        config.engine_mode = super::super::super::engine::EngineMode::SlotAware {
-            max_slots: slots.try_into().context("Inkling slot count overflow")?,
-        };
-    }
-    let weight_identity = Target::public_weight_identity(&file)?;
+        },
+    )?;
+    // Hash before the single live fit/reserve: its read/cache effects must be
+    // reflected in the memory sample used by the actual placement lease.
+    let weight_identity = preflight.weight_identity()?;
     let glp = args
         .glp
         .as_deref()
@@ -183,22 +180,37 @@ pub(crate) fn serve_public(
         .transpose()?;
     let report = glp.as_ref().map(GlpReport::from);
     let worker = Worker::new(&device);
-    let (targets, tower) = Target::load_public_serving(
+    let (targets, tower, geometry) = Target::load_public_serving(
         &worker,
         path,
-        &file,
-        context,
-        slots,
-        app.config.queue_capacity,
+        preflight,
         glp,
         projector_file.as_ref(),
         automatic_projector,
-        kv_ceiling,
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    if !companion_warning && !(automatic_projector && projector_file.is_some() && tower.is_none()) {
-        report_companions(tower.is_some());
+    report_geometry(
+        &geometry,
+        "for longer context use --max-slots 1, raise --kv-cache-budget if set, or free memory; explicit --ctx and --max-slots stay exact.",
+    );
+    let context = geometry.capacity;
+    let slots = geometry.slots;
+    let config = Arc::make_mut(&mut app.config);
+    if matches!(
+        config.engine_mode,
+        super::super::super::engine::EngineMode::SlotAware { .. }
+    ) {
+        config.engine_mode = super::super::super::engine::EngineMode::SlotAware {
+            max_slots: slots.try_into().context("Inkling slot count overflow")?,
+        };
+    }
+    if !companion_warning && !geometry.projector_dropped {
+        report_companions(if tower.is_some() {
+            "available"
+        } else {
+            "unavailable"
+        });
     }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
@@ -457,23 +469,41 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
     // nonce isolates its transient state without reading every weight to hash it.
     let weight_identity = format!("one-shot:{}", uuid::Uuid::new_v4());
     let device = MlxDevice::new()?;
+    let preflight = admission::PublicPreflight::new(
+        &device,
+        &file,
+        admission::PublicRequest {
+            capacity: context,
+            context_explicit: true,
+            slots: 1,
+            slots_explicit: true,
+            queue: runs,
+            kv_ceiling: None,
+        },
+    )?;
     let worker = Worker::new(&device);
-    let (targets, tower): (_, Option<Tower>) = Target::load_public_serving(
+    let (targets, tower, geometry) = Target::load_public_serving(
         &worker,
         &args.model,
-        &file,
-        context,
-        1,
-        runs,
+        preflight,
         None,
         projector_file.as_ref().filter(|_| args.image.is_some()),
-        automatic_projector,
-        None,
+        false,
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    if !companion_warning && !(automatic_projector && args.image.is_some() && tower.is_none()) {
-        report_companions(tower.is_some());
+    report_geometry(
+        &geometry,
+        "for longer generation use a larger --ctx within the model maximum and free memory if needed.",
+    );
+    if !companion_warning {
+        report_companions(if tower.is_some() {
+            "available"
+        } else if projector_file.is_some() {
+            "present / not needed (no image requested)"
+        } else {
+            "unavailable"
+        });
     }
     ensure!(
         args.image.is_none() || tower.is_some(),
@@ -495,6 +525,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
             session: None,
             delivery,
             projected: Vec::new(),
+            image_validation: None,
         })
         .map_err(|_| anyhow::anyhow!("Inkling CLI queue admission failed"))?;
         receivers.push(rx);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::serve::resident_memory::Commitment;
 use plan::Bank;
 
 const PAGE: u64 = 16 << 10;
@@ -62,7 +63,7 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
 }
 
 #[test]
-fn image_placement_needs_room_for_each_decoder_and_the_shared_tower() -> Result<()> {
+fn image_placement_needs_room_for_encoded_queue_and_shared_decoder_and_tower() -> Result<()> {
     let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
     let mut host = idle();
     host.available = host.physical.div_ceil(8) + plan.charge;
@@ -73,7 +74,7 @@ fn image_placement_needs_room_for_each_decoder_and_the_shared_tower() -> Result<
     assert!(limits.check(host, &plan).is_err());
     let images = plan.owners.commitment()?;
     assert_eq!(plan.charge, images.total());
-    assert!(images.scratch_bytes >= text.scratch_bytes + 8 * (128 << 20));
+    assert!(images.scratch_bytes >= text.scratch_bytes + 8 * (16 << 20) + 2 * (128 << 20));
     assert!(images.model_file_bytes > text.model_file_bytes);
     Ok(())
 }

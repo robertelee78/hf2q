@@ -48,7 +48,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const ALIAS: &str = "Inkling-2-Mini";
 
@@ -172,14 +172,17 @@ impl Delivery {
             .map_err(|_| anyhow::anyhow!("Inkling client disconnected"))
     }
 
+    fn cancellation_reason(&self) -> &'static str {
+        if self.expired() {
+            "Inkling request timed out"
+        } else {
+            "Inkling server stopping"
+        }
+    }
+
     fn cancel(&self) {
         if !self.tx.is_closed() {
-            let reason = if self.expired() {
-                "Inkling request timed out"
-            } else {
-                "Inkling server stopping"
-            };
-            let _ = self.tx.try_send(GenerationEvent::Error(reason.into()));
+            let _ = self.tx.try_send(GenerationEvent::Error(self.cancellation_reason().into()));
         }
     }
 }
@@ -198,6 +201,7 @@ struct Job {
     req: Request,
     session: Option<String>,
     delivery: Delivery,
+    image_validation: Option<oneshot::Sender<Result<(), ApiError>>>,
     projected: Vec<ProjectedSpan>,
 }
 
@@ -421,8 +425,8 @@ async fn chat(
                 .ok_or_else(|| request::invalid("x-hf2q-session-id", "invalid session identifier"))
         })
         .transpose()?;
-    // Keep the decoder's grant through pixel validation even if its HTTP
-    // future is cancelled while the blocking task is still running.
+    // Retain the queue grant through blocking header/render preparation even
+    // if the HTTP future is cancelled. Pixels belong only to the native front.
     let permit = e
         .queue
         .clone()
@@ -461,6 +465,12 @@ async fn chat(
         .unwrap_or_default()
         .as_secs() as i64;
     let stream = req.stream;
+    let (image_validation, validation) = if req.images.is_empty() {
+        (None, None)
+    } else {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    };
     let model = req.model.clone();
     let options = SseStreamOptions {
         include_usage: req.usage,
@@ -498,8 +508,19 @@ async fn chat(
         req,
         session,
         delivery,
+        image_validation,
         projected: Vec::new(),
     });
+    // Validate real pixels on the native projection owner before committing
+    // even SSE headers. Text requests do not wait for an acknowledgement.
+    if let Some(validation) = validation {
+        validation
+            .await
+            .map_err(|_| worker_failed())?
+            .inspect_err(|_| {
+                metrics.requests_rejected_total.fetch_add(1, Relaxed);
+            })?;
+    }
     let mut response = if stream {
         generation_events_to_sse_with_metrics(rx, id, model, created, options, metrics.clone())
             .into_response()

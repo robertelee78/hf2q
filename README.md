@@ -355,7 +355,7 @@ export HF2Q_UNSAFE_EXPERIMENTS=1
 hf2q convert "$SOURCE" --experimental-family inkling2_loop \
   --quant NVFP4 --text-only -o inkling.gguf
 hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
-MODEL=inkling.gguf PORT=8080 CTX=8192 scripts/serve_inkling_opencode.sh
+MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
 `--quant Q8_0` is also supported. Conversion is native Rust; the resulting
@@ -366,12 +366,15 @@ an unusable automatic projector leaves text serving available with one line.
 An explicitly requested unusable projector fails with the reason. Public
 drafters are not loaded while public speculation is unavailable.
 
-Without context settings, ordinary `serve --model FILE` starts with at most
-8192 tokens per slot and selects a geometry that fits live host/Metal memory,
-reporting its choice. Explicit context and slot settings are never silently
-reduced; up to eight slots are supported when they fit. The launcher defaults
-to one serial slot. System-wide swap growth produces at most one warning per
-loaded cohort, not a request refusal.
+Without context settings, ordinary `serve --model FILE` selects the largest
+context that fits live host/Metal memory. It preserves the default four slots
+when each can retain at least 131072 tokens, reducing implicit slots before
+going below that context. Automatic context choices round down to 1024-token
+boundaries; the server reports its choice and how to raise it. Explicit
+context and slot settings are never silently reduced; up to eight slots are
+supported when they fit. The launcher uses the same fitting policy unless
+`CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
+growth produces at most one warning per loaded cohort, not a request refusal.
 
 This path remains experimental, not release-qualified. No-header coding-client
 prefix reuse is not yet established; do not assume a follow-up avoids full

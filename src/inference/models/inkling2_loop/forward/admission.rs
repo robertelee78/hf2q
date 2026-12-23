@@ -5,7 +5,7 @@ mod plan;
 mod tests;
 
 use super::{experts, VerifiedSet};
-use crate::serve::resident_memory::{self, Commitment, Ledger, Reservation};
+use crate::serve::resident_memory::{self, Ledger, Reservation};
 use anyhow::{ensure, Context, Result};
 use mlx_native::{GgufFile, MlxDevice};
 use serde::Serialize;
@@ -89,20 +89,22 @@ impl Limits {
         ensure!(live.page == plan.page, "Inkling page size changed");
         ensure!(
             plan.largest_buffer <= live.buffer_limit,
-            "Inkling buffer {} exceeds maxBufferLength {}",
+            "Inkling buffer {} exceeds maxBufferLength {} by {} bytes",
             plan.largest_buffer,
-            live.buffer_limit
+            live.buffer_limit,
+            plan.largest_buffer.saturating_sub(live.buffer_limit)
         );
         ensure!(
             plan.charge <= self.host_remaining,
-            "Inkling charge {} exceeds available unified memory {} after reserve {} and other commitments {}",
-            plan.charge, self.host_remaining, self.reserve, self.other
+            "Inkling charge {} exceeds available unified memory {} by {} bytes after reserve {} and other commitments {}",
+            plan.charge, self.host_remaining, plan.charge.saturating_sub(self.host_remaining), self.reserve, self.other
         );
         ensure!(
             plan.charge <= self.working_set_remaining,
-            "Inkling charge {} exceeds remaining live working set {}",
+            "Inkling charge {} exceeds remaining live working set {} by {} bytes",
             plan.charge,
-            self.working_set_remaining
+            self.working_set_remaining,
+            plan.charge.saturating_sub(self.working_set_remaining)
         );
         Ok(())
     }
@@ -268,143 +270,235 @@ pub(super) fn reserve(
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct PublicRequest {
+    pub(crate) capacity: usize,
+    pub(crate) context_explicit: bool,
+    pub(crate) slots: usize,
+    pub(crate) slots_explicit: bool,
+    pub(crate) queue: usize,
+    pub(crate) kv_ceiling: Option<u64>,
+}
+
+/// Immutable directory accounting, prepared before persistent identity hashing.
+/// It is not a reservation and never samples available memory.
+pub(crate) struct PublicPreflight<'a> {
+    pub(super) file: &'a GgufFile,
+    bank: plan::Bank,
+    page: u64,
+    registry: u64,
+    request: PublicRequest,
+}
+
+impl<'a> PublicPreflight<'a> {
+    pub(crate) fn new(
+        d: &MlxDevice,
+        file: &'a GgufFile,
+        mut request: PublicRequest,
+    ) -> Result<Self> {
+        super::load::public::validate(file)?;
+        let maximum = usize::try_from(
+            file.metadata_u32("inkling2_loop.context_length")
+                .context("missing Inkling context maximum")?,
+        )?
+        .min(1 << 20);
+        ensure!(maximum > 0 && request.capacity > 0, "invalid Inkling context");
+        ensure!((1..=8).contains(&request.slots), "invalid Inkling slot count");
+        ensure!(request.queue > 0, "Inkling queue capacity must be positive");
+        if request.context_explicit {
+            ensure!(
+                request.capacity <= maximum,
+                "requested Inkling context {} exceeds model maximum {maximum}",
+                request.capacity
+            );
+        } else {
+            request.capacity = request.capacity.min(maximum) / 1024 * 1024;
+            ensure!(
+                request.capacity >= 8192,
+                "Inkling implicit context requires a usable floor of 8192 tokens; model/request maximum is {maximum}"
+            );
+        }
+        let page = page_size()?;
+        let bank = plan::Bank::public(file, page, d.metal_device().max_buffer_length())?;
+        Ok(Self {
+            file,
+            bank,
+            page,
+            registry: d.registry_id(),
+            request,
+        })
+    }
+
+    pub(crate) fn weight_identity(&self) -> Result<String> {
+        super::load::public::identity(self.file)
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PublicGeometry {
     pub(crate) capacity: usize,
     pub(crate) slots: usize,
+    pub(crate) eager_kv_bytes: u64,
+    pub(crate) checkpoint_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) host_budget_bytes: u64,
+    pub(crate) metal_budget_bytes: u64,
+    pub(crate) projector: bool,
+    pub(crate) projector_dropped: bool,
+    pub(crate) reason: &'static str,
+    pub(crate) constraint: Option<String>,
 }
 
-/// Select from tensor metadata and a live device/host sample, before hashing
-/// or placing weights. Configured/CLI dimensions are never reduced. Otherwise
-/// prefer at most 8192 tokens with the configured scheduler's slot preference:
-/// reduce implicit slots first, then implicit context only if necessary.
-/// This probe places no buffers and retains no commitment; reserve_public
-/// resamples transactionally before any allocation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn select_public_geometry(
-    d: &MlxDevice,
-    path: &Path,
-    file: &GgufFile,
-    maximum_context: usize,
-    desired_context: usize,
-    context_explicit: bool,
-    desired_slots: usize,
-    slots_explicit: bool,
-    queue: usize,
-    has_glp: bool,
-    projector: Option<&GgufFile>,
-    kv_ceiling: Option<u64>,
-) -> Result<PublicGeometry> {
-    super::load::public::validate(file)?;
-    let declared = usize::try_from(
-        file.metadata_u32("inkling2_loop.context_length")
-            .context("missing Inkling context maximum")?,
-    )?;
-    let maximum = maximum_context.min(declared).min(1 << 20);
-    ensure!(maximum > 0 && desired_context > 0, "invalid Inkling context");
-    ensure!((1..=8).contains(&desired_slots), "invalid Inkling slot count");
-    let capacity = if context_explicit {
-        ensure!(
-            desired_context <= maximum,
-            "requested Inkling context {desired_context} exceeds model maximum {maximum}"
-        );
-        desired_context
-    } else {
-        desired_context.min(8192).min(maximum)
-    };
-    let minimum_slots = if slots_explicit { desired_slots } else { 1 };
-    let (geometry, probe) = resident_memory::process().admit(path, |other| -> Result<_> {
-        let live = Sample::read(d)?;
-        let limits = Limits::new(live, other);
-        let bank = plan::Bank::public(file, live.page, live.buffer_limit)?;
-        let build = |capacity, slots| -> Result<Plan> {
-            let mut plan =
-                Plan::public_from_bank(bank, capacity, slots, live.page, queue, projector)?;
-            if has_glp {
-                plan.add_glp()?;
-            }
-            Ok(plan)
-        };
-        let check = |plan: &Plan| -> Result<()> {
-            limits.check(live, plan)?;
-            if let Some(ceiling) = kv_ceiling {
-                let actual = plan.fixed_kv_budget()?;
-                ensure!(
-                    actual <= ceiling,
-                    "Inkling KV allocation {actual} exceeds KV budget {ceiling}"
-                );
-            }
-            Ok(())
-        };
-        for slots in (minimum_slots..=desired_slots).rev() {
-            let plan = build(capacity, slots)?;
-            match check(&plan) {
-                Ok(()) => {
-                    return Ok((PublicGeometry { capacity, slots }, Commitment::default()));
-                }
-                Err(error) if context_explicit && slots == minimum_slots => return Err(error),
-                Err(_) => (),
-            }
-        }
-        // Preserve explicit slots while shrinking only an implicit context,
-        // choosing the largest fitting token capacity.
-        check(&build(1, minimum_slots)?)?;
-        let (mut low, mut high) = (1, capacity);
-        while low < high {
-            let middle = low + (high - low).div_ceil(2);
-            if check(&build(middle, minimum_slots)?).is_ok() {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        Ok((
-            PublicGeometry { capacity: low, slots: minimum_slots },
-            Commitment::default(),
-        ))
-    })?;
-    drop(probe);
-    Ok(geometry)
-}
-
-/// Inspect headers and tensor directories only. The lease precedes all public
-/// file mappings, decoded uploads and lane allocations.
+/// Fit and commit the selected plan in the same live ledger transaction.
+/// A competing admission may repeat metadata arithmetic and the live sample,
+/// but no weights or lane buffers are allocated until this lease is retained.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reserve_public(
     d: &MlxDevice,
     path: &Path,
-    file: &GgufFile,
+    preflight: PublicPreflight<'_>,
     identity: &str,
-    capacity: usize,
-    slots: usize,
-    queue: usize,
     has_glp: bool,
     projector: Option<&GgufFile>,
-    kv_ceiling: Option<u64>,
-) -> Result<Lease> {
-    let mut plan = Plan::for_public(
-        file,
-        capacity,
-        slots,
-        page_size()?,
-        d.metal_device().max_buffer_length(),
-        queue,
-        projector,
-    )?;
-    if let Some(ceiling) = kv_ceiling {
-        let actual = plan.fixed_kv_budget()?;
-        ensure!(
-            actual <= ceiling,
-            "Inkling KV allocation {actual} exceeds KV budget {ceiling}"
-        );
-    }
-    if has_glp {
-        plan.add_glp()?;
-    }
-    let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
-        Sample::read(d)
-    })?;
-    lease.report.arithmetic = "inkling2-public-gguf-v1";
-    Ok(lease)
+    automatic_projector: bool,
+) -> Result<(Lease, PublicGeometry)> {
+    let request = preflight.request;
+    let minimum_slots = if request.slots_explicit { request.slots } else { 1 };
+    let floor = if request.context_explicit { request.capacity } else { 8192 };
+    let priority = if request.context_explicit {
+        request.capacity
+    } else {
+        request.capacity.min(131_072)
+    };
+    let ((before, limits, plan, selected_projector, constraint), reservation) =
+        resident_memory::process().admit(path, |other| -> Result<_> {
+            let live = Sample::read(d)?;
+            ensure!(
+                live.registry == preflight.registry && live.page == preflight.page,
+                "Inkling preflight device or page mismatch"
+            );
+            let limits = Limits::new(live, other);
+            let check = |plan: &Plan| -> Result<()> {
+                limits.check(live, plan)?;
+                if let Some(ceiling) = request.kv_ceiling {
+                    let actual = plan.fixed_kv_budget()?;
+                    ensure!(
+                        actual <= ceiling,
+                        "Inkling KV allocation {actual} exceeds KV budget {ceiling} by {} bytes",
+                        actual.saturating_sub(ceiling)
+                    );
+                }
+                Ok(())
+            };
+            let fit = |projector| -> Result<(Plan, Option<String>)> {
+                let build = |capacity, slots| -> Result<Plan> {
+                    let mut plan = Plan::public_from_bank(
+                        preflight.bank,
+                        capacity,
+                        slots,
+                        live.page,
+                        request.queue,
+                        projector,
+                    )?;
+                    if has_glp {
+                        plan.add_glp()?;
+                    }
+                    Ok(plan)
+                };
+                let requested = build(request.capacity, request.slots)?;
+                let constraint = match check(&requested) {
+                    Ok(()) => return Ok((requested, None)),
+                    Err(error) => error.to_string(),
+                };
+                // Keep the highest preferred concurrency that can provide at
+                // least 128K per slot, before considering longer contexts at
+                // fewer slots. Explicit dimensions are never changed.
+                let mut selected_slots = minimum_slots;
+                for slots in (minimum_slots..=request.slots).rev() {
+                    if priority == request.capacity && slots == request.slots {
+                        continue; // The requested shape was already checked.
+                    }
+                    let candidate = build(priority, slots)?;
+                    if check(&candidate).is_ok() {
+                        if priority == request.capacity {
+                            return Ok((candidate, Some(constraint)));
+                        }
+                        selected_slots = slots;
+                        break;
+                    }
+                }
+                if selected_slots != request.slots {
+                    let full = build(request.capacity, selected_slots)?;
+                    if check(&full).is_ok() {
+                        return Ok((full, Some(constraint)));
+                    }
+                }
+                // Only an implicit context can shrink. This also supplies the
+                // actual byte shortfall if even the usable floor cannot fit.
+                let minimum = build(floor, selected_slots)?;
+                check(&minimum).with_context(|| {
+                    format!("Inkling cannot fit context {floor}, slots {selected_slots}")
+                })?;
+                let (mut low, mut high) = (floor, request.capacity);
+                while low < high {
+                    let middle = low + (high - low).div_ceil(2);
+                    if check(&build(middle, selected_slots)?).is_ok() {
+                        low = middle;
+                    } else {
+                        high = middle - 1;
+                    }
+                }
+                Ok((build(low / 1024 * 1024, selected_slots)?, Some(constraint)))
+            };
+            let ((plan, constraint), selected_projector) = match fit(projector) {
+                Ok(fitted) => (fitted, projector.is_some()),
+                // Retain an automatic projector whenever a usable shape fits.
+                // Drop it only before refusing the floor, never after placement.
+                Err(_) if automatic_projector && projector.is_some() => (fit(None)?, false),
+                Err(error) => return Err(error),
+            };
+            let commitment = plan.owners.commitment()?;
+            Ok(((live, limits, plan, selected_projector, constraint), commitment))
+        })?;
+    let reason = if plan.capacity == request.capacity && plan.slots == request.slots {
+        "full requested shape fits"
+    } else if request.context_explicit {
+        "reduced implicit slots to preserve explicit context"
+    } else if plan.slots == request.slots {
+        "largest fitting context at preferred concurrency"
+    } else if plan.capacity >= priority {
+        "reduced implicit slots to preserve long-context priority"
+    } else {
+        "implicit slots exhausted before shortening context"
+    };
+    let geometry = PublicGeometry {
+        capacity: plan.capacity,
+        slots: plan.slots,
+        eager_kv_bytes: plan.fixed_kv_budget()?,
+        checkpoint_bytes: plan.owners.checkpoints,
+        total_bytes: plan.charge,
+        host_budget_bytes: limits.host_remaining,
+        metal_budget_bytes: limits.working_set_remaining,
+        projector: selected_projector,
+        projector_dropped: projector.is_some() && !selected_projector,
+        reason,
+        constraint,
+    };
+    Ok((
+        Lease {
+            report: Report {
+                schema: "hf2q.inkling2_loop.admission.v1",
+                identity: identity.to_owned(),
+                arithmetic: "inkling2-public-gguf-v1",
+                qualified: false,
+                swap_warned: Cell::new(false),
+                before,
+                limits,
+                plan,
+            },
+            reservation,
+        },
+        geometry,
+    ))
 }
 
 pub(super) fn reserve_overlay(

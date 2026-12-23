@@ -4,44 +4,32 @@ use mlx_native::GgufFile;
 use std::path::Path;
 
 impl<'a> Target<'a> {
-    pub(crate) fn public_weight_identity(file: &GgufFile) -> Result<String> {
-        load::public::validate(file)?;
-        load::public::identity(file)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_public_serving(
         worker: &'a Worker<'_>,
         path: &Path,
-        file: &GgufFile,
-        capacity: usize,
-        lanes: usize,
-        queue: usize,
+        preflight: admission::PublicPreflight<'_>,
         glp: Option<crate::inference::glp::envelope::Envelope>,
         projector: Option<&GgufFile>,
         automatic_projector: bool,
-        kv_ceiling: Option<u64>,
         weight_identity: &str,
         tokenizer_identity: &str,
-    ) -> Result<(Vec<Self>, Option<Tower>)> {
-        load::public::validate(file)?;
-        ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
-        ensure!((1..=8).contains(&lanes), "invalid Inkling slot count");
-        ensure!(queue > 0, "Inkling queue capacity must be positive");
+    ) -> Result<(Vec<Self>, Option<Tower>, admission::PublicGeometry)> {
+        let file = preflight.file;
         let d = worker.device;
         let glp = glp.map(steering::Plan::new).transpose()?;
-        let lease = admission::reserve_public(
+        let (lease, mut geometry) = admission::reserve_public(
             d,
             path,
-            file,
+            preflight,
             weight_identity,
-            capacity,
-            lanes,
-            queue,
             glp.is_some(),
             projector,
-            kv_ceiling,
+            automatic_projector,
         )?;
+        let capacity = geometry.capacity;
+        let lanes = geometry.slots;
+        let projector = projector.filter(|_| geometry.projector);
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let (targets, tower) = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<_> {
@@ -53,6 +41,8 @@ impl<'a> Target<'a> {
                 Ok(tower) => tower,
                 Err(error) if automatic_projector => {
                     eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+                    geometry.projector = false;
+                    geometry.projector_dropped = true;
                     None
                 }
                 Err(error) => return Err(error),
@@ -84,6 +74,6 @@ impl<'a> Target<'a> {
             Ok((targets, tower))
         })?;
         targets[0].observe()?;
-        Ok((targets, tower))
+        Ok((targets, tower, geometry))
     }
 }

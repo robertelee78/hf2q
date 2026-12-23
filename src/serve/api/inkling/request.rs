@@ -1,6 +1,6 @@
 mod media;
 
-pub(crate) use media::Media;
+pub(crate) use media::{EncodedMedia, Media};
 
 use super::{constraints::Constraints, Vocabulary};
 use crate::core::inkling_encoding::{parse_effort, Chat, Fields, TOKENS};
@@ -234,7 +234,7 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiEr
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
-    pub images: Vec<Media>,
+    pub images: Vec<EncodedMedia>,
     pub prior_calls: usize,
     pub model: String,
     pub stream: bool,
@@ -381,7 +381,7 @@ pub(super) fn prepare_named(
         prior_calls: prompt
             .next_call_index()
             .map_err(|e| invalid("messages", e))?,
-        images: media.decode(prompt.images)?,
+        images: media.bind(prompt.images),
         prompt: prompt.ids,
         model: req.model,
         stream: req.stream.unwrap_or(false),

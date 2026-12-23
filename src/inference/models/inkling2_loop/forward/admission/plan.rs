@@ -1,7 +1,8 @@
 //! Allocation bounds, not H payload estimates. Shared Metal storage counts
 //! once in unified memory. The pread page cache is distinct from those roots.
 use super::super::{sequence::native::chain, state, VisitPlan, WIDTH};
-use super::{experts, Commitment, Context, VerifiedSet};
+use super::{experts, Context, VerifiedSet};
+use crate::serve::resident_memory::Commitment;
 use anyhow::{ensure, Result};
 use mlx_native::{GgmlType, GgufFile};
 use serde::Serialize;
@@ -414,10 +415,10 @@ impl Plan {
         let tokens = self.capacity.min(MAX_IMAGE_TOKENS);
         // Only one tower and one in-flight layer across the whole cohort.
         let tower = round(vision::serving_bytes(tokens) as u64, self.page)?;
-        // Decoding retains a queue permit, even on disconnect. Include the
-        // compressed body, decoder scratch and decoded pixels per permit.
-        // Each active lane can own both the last published soft spans and
-        // an incoming set, plus its own unprojected pixels.
+        // Bodies and encoded sources retain their grants on disconnect.
+        // Header/render preparation and the native pixel decoder each have
+        // one shared scratch allowance; only the projection front owns pixels.
+        // Each lane can retain both old and incoming published soft spans.
         let media = media_bytes(queue, self.slots, tokens, self.page)?;
         self.charge = sum(&[self.charge, tower, media])?;
         self.owners.projector = tower;
@@ -446,27 +447,6 @@ impl Plan {
     ) -> Result<Self> {
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
         Self::build(Bank::read(set, page, bundled, true)?, capacity, slots, page)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn for_public(
-        file: &GgufFile,
-        capacity: usize,
-        slots: usize,
-        page: u64,
-        buffer_limit: u64,
-        queue: usize,
-        projector: Option<&GgufFile>,
-    ) -> Result<Self> {
-        ensure!(page.is_power_of_two(), "invalid Inkling page size");
-        Self::public_from_bank(
-            Bank::public(file, page, buffer_limit)?,
-            capacity,
-            slots,
-            page,
-            queue,
-            projector,
-        )
     }
 
     pub(super) fn public_from_bank(
@@ -725,13 +705,22 @@ fn media_bytes(queue: usize, slots: usize, tokens: usize, page: u64) -> Result<u
     use crate::inference::models::inkling2_loop::MAX_IMAGE_PIXELS;
 
     sum(&[
-        times(u64::try_from(queue)?, 128 << 20)?,
+        // Each reserved body is <=8 MiB, and its parsed history can coexist
+        // while waiting for the image-only preparation grant. An inspected
+        // source is <=6 MiB. Admitted image followers also stay encoded.
+        times(
+            sum(&[u64::try_from(queue)?, u64::try_from(slots)?])?,
+            16 << 20,
+        )?,
+        // One image-only preparation grant covers header metadata,
+        // tokenizer/render temporaries and encoded output, even on disconnect.
+        128 << 20,
+        // One native front retains aggregate RGBA pixels, plus codec scratch
+        // (including strict JPEG scan/coefficient storage and PNG limits).
+        sum(&[4 * MAX_IMAGE_PIXELS as u64, 112 << 20])?,
         times(
             u64::try_from(slots)?,
-            sum(&[
-                4 * MAX_IMAGE_PIXELS as u64,
-                times(2, round(times(4 * W, u64::try_from(tokens)?)?, page)?)?,
-            ])?,
+            times(2, round(times(4 * W, u64::try_from(tokens)?)?, page)?)?,
         )?,
     ])
 }

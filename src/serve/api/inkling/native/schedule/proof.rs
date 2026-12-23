@@ -84,6 +84,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
                 req,
                 session: None,
                 delivery,
+                image_validation: None,
                 projected: image.into_iter().collect(),
             })
             .map_err(|_| anyhow::anyhow!("cannot queue graph job"))?;
@@ -289,6 +290,7 @@ fn converted_cohort() -> Result<()> {
                 req,
                 session: None,
                 delivery,
+                image_validation: None,
                 projected: Vec::new(),
             })?;
             let (slot, handle) = owner
