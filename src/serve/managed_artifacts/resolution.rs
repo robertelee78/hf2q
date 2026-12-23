@@ -392,7 +392,17 @@ fn resolve_repository_core_with_sources(
     let resolved = resolve_catalog(reference);
     let cached = match &resolved {
         Err(DownloadError::DownloadFailed { .. }) if initial_local.is_none() => {
-            cached_gguf_catalog(&spec.repository)
+            // A projector or part of a set alone starts nothing.
+            let whole = |catalog: &HubGgufCatalog| {
+                catalog.artifacts.iter().any(|artifact| {
+                    artifact.selectable && spec.matches_hosted_filename(&artifact.filename)
+                }) || match spec.requested_selector() {
+                    Some(_) => gguf_set::select_set(catalog, spec).is_ok_and(|set| set.is_some()),
+                    None => gguf_set::catalog_sets(catalog).is_ok_and(|sets| !sets.is_empty()),
+                }
+            };
+            cached_gguf_catalog(&spec.repository, whole)
+                .or_else(|| cached_gguf_catalog(&spec.repository, |_| true))
         }
         _ => None,
     };

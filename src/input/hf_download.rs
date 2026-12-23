@@ -771,8 +771,12 @@ fn list_files(folder: &Path, files: &mut Vec<PathBuf>) {
 }
 
 /// The GGUF files of a repository that are complete in the local cache: those
-/// of the revision that refs/main names, otherwise of the newest one.
-pub(crate) fn cached_gguf_catalog(repository: &str) -> Option<HubGgufCatalog> {
+/// of the revision that refs/main names, otherwise of the newest one that
+/// `offers` what is asked for.
+pub(crate) fn cached_gguf_catalog(
+    repository: &str,
+    offers: impl Fn(&HubGgufCatalog) -> bool,
+) -> Option<HubGgufCatalog> {
     let folder = resolve_hf_cache_dir().join(hub_model_cache_folder(repository));
     let main = std::fs::read_to_string(folder.join("refs/main")).unwrap_or_default();
     let mut snapshots = std::fs::read_dir(folder.join("snapshots"))
@@ -817,11 +821,7 @@ pub(crate) fn cached_gguf_catalog(repository: &str) -> Option<HubGgufCatalog> {
         if artifacts.is_empty() {
             return None;
         }
-        // A projector or part of a set alone starts nothing.
-        let catalog = hub_gguf_catalog(repository, &revision, false, artifacts).ok()?;
-        let whole = catalog.artifacts.iter().any(|artifact| artifact.selectable)
-            || gguf_set::catalog_sets(&catalog).is_ok_and(|sets| !sets.is_empty());
-        whole.then_some(catalog)
+        hub_gguf_catalog(repository, &revision, false, artifacts).ok().filter(&offers)
     })
 }
 
@@ -3078,16 +3078,6 @@ pub(crate) fn fetch_companion(
     Ok(path)
 }
 
-/// Whether the Hub answers now. A start without a network must not wait for
-/// something that the model can do without.
-fn hub_answers() -> bool {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-        .and_then(|client| client.head(CANONICAL_HF_ENDPOINT).send())
-        .is_ok()
-}
-
 /// The projector to use with a model of a repository, by the headers of the
 /// files there. A name only says where to look first. The outer error is a
 /// failed lookup. The inner result is the repository's answer: `None` when no
@@ -3098,7 +3088,11 @@ pub(crate) fn find_projector(
     text: &mlx_native::gguf::GgufFile,
     expected_sha256: Option<&str>,
 ) -> anyhow::Result<anyhow::Result<Option<(String, ShardIntegrity)>>> {
-    anyhow::ensure!(hub_answers(), "the Hugging Face Hub cannot be reached");
+    // A start without a network must not wait for what a model can do without.
+    anyhow::ensure!(
+        hub_answers().and_then(|()| check_hub(repository)).is_ok(),
+        "the Hugging Face Hub cannot be reached"
+    );
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();

@@ -51,7 +51,10 @@ impl Prefix {
 }
 
 pub(in crate::input::hf_download) fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8>> {
-    if let Some(path) = cached_pinned_file(file.repository, file.revision, file.filename) {
+    // A cached file of another size is damaged.
+    let cached = cached_pinned_file(file.repository, file.revision, file.filename)
+        .filter(|path| path.metadata().is_ok_and(|found| found.len() == file.bytes));
+    if let Some(path) = cached {
         let retained = StableRegularFile::open_operator_path_exact(&path, file.bytes)?
             .ok_or_else(|| SetError::Payload(file.filename.to_owned()))?;
         let mut bytes = vec![0; usize::try_from(end - start)?];
