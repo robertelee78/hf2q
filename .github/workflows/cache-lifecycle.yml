@@ -17,11 +17,6 @@ on:
         type: string
   workflow_dispatch:
     inputs:
-      flash1214_only:
-        description: Run the Q1 Flash-1214 production and structured panel instead of the four-family lifecycle
-        type: boolean
-        required: false
-        default: false
       commit_sha:
         description: Exact main-branch commit and signed candidate to qualify
         required: true
@@ -45,7 +40,7 @@ concurrency:
 
 jobs:
   exact-artifact-cache-lifecycle:
-    name: ${{ inputs.flash1214_only && 'exact signed artifact · Flash-1214' || 'exact signed artifact · DeepSeek + Gemma + Qwen + Qwen3.8' }}
+    name: exact signed artifact · Flash-1214 + Gemma + Qwen + Qwen3.8
     runs-on: [self-hosted, macOS, ARM64, hf2q-gates]
     timeout-minutes: 300
     env:
@@ -66,12 +61,9 @@ jobs:
       - name: Verify immutable main identity and model paths
         shell: bash
         env:
-          FLASH1214_ONLY: ${{ inputs.flash1214_only }}
-          DEEPSEEK_MODEL_PATH: ${{ vars.DEEPSEEK4_MODEL_PATH }}
           GEMMA_MODEL_PATH: ${{ vars.GEMMA4_MODEL_PATH }}
           QWEN_MODEL_PATH: ${{ vars.QWEN36_MODEL_PATH }}
           QWEN38_MODEL_PATH: ${{ vars.QWEN38_MODEL_PATH }}
-          DEEPSEEK_MODEL_SHA256: ${{ vars.DEEPSEEK4_MODEL_SHA256 }}
           GEMMA_MODEL_SHA256: ${{ vars.GEMMA4_MODEL_SHA256 }}
           QWEN_MODEL_SHA256: ${{ vars.QWEN36_MODEL_SHA256 }}
           QWEN38_MODEL_SHA256: ${{ vars.QWEN38_MODEL_SHA256 }}
@@ -84,36 +76,30 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor "$actual_sha" origin/main
           git diff --exit-code
-          if [[ "$FLASH1214_ONLY" == true ]]; then
-            exit 0
-          fi
 
           test -n "$CACHE_RELEASE_HOSTQ"
           test -x "$CACHE_RELEASE_HOSTQ"
           [[ "$OUT_ROOT" == /* ]]
-          for model in "$DEEPSEEK_MODEL_PATH" "$GEMMA_MODEL_PATH" \
-            "$QWEN_MODEL_PATH" "$QWEN38_MODEL_PATH"; do
+          for model in "$GEMMA_MODEL_PATH" "$QWEN_MODEL_PATH" \
+            "$QWEN38_MODEL_PATH"; do
             [[ "$model" != *$'\n'* && "$model" != *$'\r'* ]]
             test -f "$model"
           done
-          for digest in "$DEEPSEEK_MODEL_SHA256" "$GEMMA_MODEL_SHA256" \
-            "$QWEN_MODEL_SHA256" "$QWEN38_MODEL_SHA256"; do
+          for digest in "$GEMMA_MODEL_SHA256" "$QWEN_MODEL_SHA256" \
+            "$QWEN38_MODEL_SHA256"; do
             [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           done
           test "$QWEN38_MODEL_SHA256" = "$ACCEPTED_QWEN38_MODEL_SHA256"
           {
-            printf 'DEEPSEEK_MODEL=%s\n' "$DEEPSEEK_MODEL_PATH"
             printf 'GEMMA_MODEL=%s\n' "$GEMMA_MODEL_PATH"
             printf 'QWEN_MODEL=%s\n' "$QWEN_MODEL_PATH"
             printf 'QWEN38_MODEL=%s\n' "$QWEN38_MODEL_PATH"
-            printf 'DEEPSEEK_MODEL_SHA256=%s\n' "$DEEPSEEK_MODEL_SHA256"
             printf 'GEMMA_MODEL_SHA256=%s\n' "$GEMMA_MODEL_SHA256"
             printf 'QWEN_MODEL_SHA256=%s\n' "$QWEN_MODEL_SHA256"
             printf 'QWEN38_MODEL_SHA256=%s\n' "$QWEN38_MODEL_SHA256"
           } >> "$GITHUB_ENV"
 
       - name: Toolchain
-        if: ${{ !inputs.flash1214_only }}
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
         with:
           toolchain: "1.89.0"
@@ -240,7 +226,6 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run guarded cross-family cache lifecycle gate
-        if: ${{ !inputs.flash1214_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -255,11 +240,9 @@ jobs:
             STANDALONE_CANDIDATE_CRATE="$STANDALONE_CANDIDATE_CRATE" \
             HF2Q_BIN="$HF2Q_BIN" \
             EXPECTED_BINARY_SHA256="$EXPECTED_BINARY_SHA256" \
-            DEEPSEEK_MODEL="$DEEPSEEK_MODEL" \
             GEMMA_MODEL="$GEMMA_MODEL" \
             QWEN_MODEL="$QWEN_MODEL" \
             QWEN38_MODEL="$QWEN38_MODEL" \
-            DEEPSEEK_MODEL_SHA256="$DEEPSEEK_MODEL_SHA256" \
             GEMMA_MODEL_SHA256="$GEMMA_MODEL_SHA256" \
             QWEN_MODEL_SHA256="$QWEN_MODEL_SHA256" \
             QWEN38_MODEL_SHA256="$QWEN38_MODEL_SHA256" \
@@ -268,7 +251,6 @@ jobs:
             scripts/run_agentic_cache_release_gate.sh run
 
       - name: Qualify Flash-1214 production and structured outputs on the Q1 host
-        if: ${{ inputs.flash1214_only }}
         shell: bash
         env:
           DEEPSEEK41_MODEL_PATH: ${{ vars.DEEPSEEK41_MODEL_PATH }}
@@ -289,7 +271,6 @@ jobs:
           printf 'FLASH1214_SUMMARY=%s\n' "$private/panel/summary.json" >> "$GITHUB_ENV"
 
       - name: Upload Flash-1214 qualification summary
-        if: ${{ inputs.flash1214_only }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flash1214-${{ inputs.commit_sha }}
@@ -298,7 +279,7 @@ jobs:
           retention-days: 30
 
       - name: Upload exact-artifact receipts and signed binary
-        if: ${{ always() && !inputs.flash1214_only }}
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cache-lifecycle-${{ inputs.commit_sha }}

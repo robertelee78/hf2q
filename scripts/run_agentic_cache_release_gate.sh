@@ -46,8 +46,6 @@ readonly release_profile
 cd "$script_dir/.."
 case "$work_id" in
   build-probe|build-debug|build-release|build-lcp|build-fixtures|finalize|\
-  deepseek-cooperative|deepseek-decode|deepseek-wave1|deepseek-wave2|\
-  deepseek-interactive|deepseek-cached-suffix|deepseek-lifecycle|deepseek-structured|\
   gemma-process-a|gemma-process-b|gemma-parity-n4|gemma-parity-n8|\
   gemma-parity-n8-seed-budget|gemma-parity-n8-tiny-hybrid|\
   gemma-parity-n8-tiny-full-tq|gemma-parity-boundary-tail|gemma-parity-long-resume|\
@@ -70,14 +68,12 @@ QWEN38_MODEL_SHA256=${QWEN38_MODEL_SHA256:?QWEN38_MODEL_SHA256 is required}
 release_models=("$QWEN38_MODEL")
 release_model_digests=("$QWEN38_MODEL_SHA256")
 if [[ "$release_profile" == canonical ]]; then
-  DEEPSEEK_MODEL=${DEEPSEEK_MODEL:?DEEPSEEK_MODEL is required}
   GEMMA_MODEL=${GEMMA_MODEL:?GEMMA_MODEL is required}
   QWEN_MODEL=${QWEN_MODEL:?QWEN_MODEL is required}
-  DEEPSEEK_MODEL_SHA256=${DEEPSEEK_MODEL_SHA256:?DEEPSEEK_MODEL_SHA256 is required}
   GEMMA_MODEL_SHA256=${GEMMA_MODEL_SHA256:?GEMMA_MODEL_SHA256 is required}
   QWEN_MODEL_SHA256=${QWEN_MODEL_SHA256:?QWEN_MODEL_SHA256 is required}
-  release_models+=("$DEEPSEEK_MODEL" "$GEMMA_MODEL" "$QWEN_MODEL")
-  release_model_digests+=("$DEEPSEEK_MODEL_SHA256" "$GEMMA_MODEL_SHA256" "$QWEN_MODEL_SHA256")
+  release_models+=("$GEMMA_MODEL" "$QWEN_MODEL")
+  release_model_digests+=("$GEMMA_MODEL_SHA256" "$QWEN_MODEL_SHA256")
 fi
 OUT_ROOT=${OUT_ROOT:?OUT_ROOT is required}
 HF2Q_MODEL_VERIFICATION_CACHE_DIR=${HF2Q_MODEL_VERIFICATION_CACHE_DIR:-$OUT_ROOT/model-verification-cache}
@@ -418,10 +414,6 @@ start_server() {
   assert_exact_binary
   ensure_guard_health
   case "$family" in
-    deepseek)
-      model_sha256=$DEEPSEEK_MODEL_SHA256
-      model_verification_receipt="$OUT_ROOT/deepseek/model-verification.json"
-      ;;
     gemma)
       model_sha256=$GEMMA_MODEL_SHA256
       model_verification_receipt="$OUT_ROOT/gemma/model-verification.json"
@@ -509,7 +501,6 @@ run_r2c_structured_outputs() {
   local artifacts="$out/artifacts"
   local harness_summary="$out.stdout"
   case "$family" in
-    deepseek) model_sha256=$DEEPSEEK_MODEL_SHA256 ;;
     gemma) model_sha256=$GEMMA_MODEL_SHA256 ;;
     qwen) model_sha256=$QWEN_MODEL_SHA256 ;;
     qwen38) model_sha256=$QWEN38_MODEL_SHA256 ;;
@@ -531,98 +522,11 @@ if [[ "$release_profile" == qwen38-gqa-benchmark ]]; then
   mkdir -p "$OUT_ROOT/fixtures"
   return
 fi
-verify_model deepseek "$DEEPSEEK_MODEL" "$DEEPSEEK_MODEL_SHA256" deepseek4
 verify_model gemma "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" gemma4
 verify_model qwen "$QWEN_MODEL" "$QWEN_MODEL_SHA256" qwen35moe
 verify_model qwen38 "$QWEN38_MODEL" "$QWEN38_MODEL_SHA256" qwen35
 
 mkdir -p "$OUT_ROOT/fixtures"
-agentic_prompt_contract="$PWD/scripts/fixtures/deepseek4-agentic-prompt-contract-v2.json"
-agentic_prompt_contract_sha=$(sha256_file "$agentic_prompt_contract")
-agentic_fixture="$PWD/scripts/fixtures/deepseek4-agentic-repo-context.txt"
-agentic_fixture_sha=$(jq -er '.repository_context.sha256' "$agentic_prompt_contract")
-agentic_tool_result="$PWD/$(jq -er '.tool_result.path' "$agentic_prompt_contract")"
-agentic_fixture_evidence="$OUT_ROOT/fixtures/deepseek4-agentic"
-jq -e -f scripts/deepseek4_agentic_prompt_contract.jq \
-  "$agentic_prompt_contract" >/dev/null
-test "$(jq -er '.model.artifact_sha256' "$agentic_prompt_contract")" = \
-  "$DEEPSEEK_MODEL_SHA256"
-test "$(stat -f %z "$DEEPSEEK_MODEL")" = \
-  "$(jq -er '.model.bytes' "$agentic_prompt_contract")"
-for input in request_builder chat_template repository_context tool_result; do
-  input_path=$(jq -er --arg input "$input" '.[$input].path' "$agentic_prompt_contract")
-  test "$(sha256_file "$PWD/$input_path")" = \
-    "$(jq -er --arg input "$input" '.[$input].sha256' "$agentic_prompt_contract")"
-  test "$(stat -f %z "$PWD/$input_path")" = \
-    "$(jq -er --arg input "$input" '.[$input].bytes' "$agentic_prompt_contract")"
-done
-test "$(jq -Rs 'length' "$agentic_fixture")" = \
-  "$(jq -er '.repository_context.chars' "$agentic_prompt_contract")"
-test "$(jq -Rs 'length' "$agentic_tool_result")" = \
-  "$(jq -er '.tool_result.chars' "$agentic_prompt_contract")"
-agentic_payload_sha=$(
-  { jq -j '.tool_result.success_prefix' "$agentic_prompt_contract"; \
-    cat "$agentic_tool_result"; } | shasum -a 256 | awk '{print $1}'
-)
-test "$agentic_payload_sha" = \
-  "$(jq -er '.tool_result.combined_payload_sha256' "$agentic_prompt_contract")"
-
-# Check every frozen request's rendering and token IDs before loading weights.
-# The per-agent receipts also prove rejection of the legacy key-sorted prompt.
-mkdir -p "$agentic_fixture_evidence"
-cp "$agentic_prompt_contract" "$agentic_fixture_evidence/"
-cp "$agentic_fixture" "$agentic_fixture_evidence/"
-cp "$agentic_tool_result" "$agentic_fixture_evidence/"
-for agent in 1 2 3 4; do
-  request_path="$agentic_fixture_evidence/request-agent-$agent.json"
-  provenance_path="$agentic_fixture_evidence/provenance-agent-$agent.json"
-  HF2Q_AGENTIC_REQUEST_ONLY_OUTPUT="$request_path" \
-  AGENTIC_PROMPT_CONTRACT="$agentic_prompt_contract" \
-  AGENTIC_PROMPT_CONTRACT_SHA256="$agentic_prompt_contract_sha" \
-  AGENT_INDEX="$agent" \
-  EXPECTED_PATH=/opt/hf2q-worktrees/full-context-slots/Cargo.toml \
-  TOOL_RESULT_PATH="$agentic_tool_result" \
-  AGENTIC_CONTEXT_FIXTURE="$agentic_fixture" \
-  AGENTIC_CONTEXT_FIXTURE_SHA256="$agentic_fixture_sha" \
-  RUN_ID="full-context-deepseek4-agent-$agent" \
-  SENTINEL="HF2Q_DEEPSEEK4_AGENT_${agent}_OK" \
-    bash scripts/test_deepseek4_agentic.sh
-  HF2Q_DEEPSEEK4_GGUF="$DEEPSEEK_MODEL" \
-  HF2Q_DEEPSEEK4_AGENTIC_REQUEST_JSON="$request_path" \
-  HF2Q_DEEPSEEK4_AGENTIC_PROMPT_CONTRACT="$agentic_prompt_contract" \
-  HF2Q_DEEPSEEK4_AGENTIC_CONTRACT_RECEIPT="$provenance_path" \
-    "$debug_test_binary" release_agentic_fixture_preserve_order_contract \
-      --ignored --test-threads=1 \
-      >"$agentic_fixture_evidence/provenance-agent-$agent.log" 2>&1
-done
-jq -s --arg contract_sha256 "$agentic_prompt_contract_sha" \
-  --arg model_sha256 "$DEEPSEEK_MODEL_SHA256" '
-  sort_by(.agent) as $agents
-  | if length != 4 or ([.[].agent] != [1,2,3,4])
-      or any(.[]; .status != "pass"
-        or .prompt_contract_sha256 != $contract_sha256
-        or .prompt_tokens != 6684
-        or .legacy_key_sorted_prompt_tokens != 6685
-        or .preserve_order_delta_proven != true)
-    then error("invalid DeepSeek prompt provenance")
-    else {
-      schema_version:2,
-      status:"pass",
-      prompt_contract_sha256:$contract_sha256,
-      model_sha256:$model_sha256,
-      agents:$agents
-    }
-    end
-' "$agentic_fixture_evidence"/provenance-agent-?.json \
-  >"$agentic_fixture_evidence/prompt-provenance.json.tmp"
-agentic_prompt_provenance="$agentic_fixture_evidence/prompt-provenance.json"
-jq -e --slurpfile contract "$agentic_prompt_contract" \
-  --arg prompt_contract_sha256 "$agentic_prompt_contract_sha" \
-  --arg model_sha256 "$DEEPSEEK_MODEL_SHA256" \
-  -f scripts/deepseek4_agentic_prompt_provenance.jq \
-  "$agentic_prompt_provenance.tmp" >/dev/null
-mv "$agentic_prompt_provenance.tmp" "$agentic_prompt_provenance"
-agentic_prompt_provenance_sha=$(sha256_file "$agentic_prompt_provenance")
 HF2Q_QWEN36_WATCHDOG_FIXTURE_MODEL="$QWEN_MODEL" \
 HF2Q_QWEN36_WATCHDOG_FIXTURE_OUTPUT="$OUT_ROOT/fixtures/public-347.json" \
 HF2Q_QWEN36_WATCHDOG_SHORT_FIXTURE_OUTPUT="$OUT_ROOT/fixtures/public-short.json" \
@@ -635,552 +539,6 @@ test "$(sha256_file "$OUT_ROOT/fixtures/public-short.json")" = \
   "082e435421bc351f97656a2f75cce936aa3e0f8bbddebcb70b7e1bb0de0c457d"
 
 }
-set_cooperative_paths() {
-cooperative_dir="$OUT_ROOT/deepseek/cooperative-prefill"
-cooperative_raw="$cooperative_dir/raw.json"
-cooperative_log="$cooperative_dir/test.log"
-cooperative_thermal_log="$cooperative_dir/thermal.log"
-cooperative_settle_log="$cooperative_dir/settle.log"
-cooperative_contention_log="$cooperative_dir/measurement-contention.log"
-cooperative_settle_contention_log="$cooperative_dir/settle-contention.log"
-mkdir -p "$cooperative_dir"
-}
-
-work_deepseek_cooperative() {
-set_cooperative_paths
-# Stage the frozen build log only after fresh-output admission; never compile here.
-cp "$OUT_ROOT/build/release-bin.jsonl" "$cooperative_dir/build.jsonl"
-require_no_model_runtime
-thermal_wait_for_workload_ready "$cooperative_settle_log" \
-  cooperative-prefill-settle 60 900 5 \
-  "$cooperative_settle_contention_log" "$parent_pid"
-: >"$cooperative_thermal_log"
-: >"$cooperative_contention_log"
-thermal_sample "$cooperative_thermal_log" \
-  cooperative-prefill-measurement-start
-thermal_require_workload_state cooperative-prefill-measurement-start
-host_contention_sample "$cooperative_contention_log" \
-  cooperative-prefill-measurement-start "$parent_pid" "$THERMAL_SAMPLED_AT"
-host_contention_require_quiet cooperative-prefill-measurement-start
-env -i \
-  PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-  TMPDIR="${TMPDIR:-/tmp}" \
-  HF2Q_DEEPSEEK4_COHORT_BENCH_PAIRS=5 \
-  HF2Q_DEEPSEEK4_GGUF="$DEEPSEEK_MODEL" \
-  HF2Q_DEEPSEEK4_COHORT_RECEIPT="$cooperative_raw" \
-  "$cooperative_test_binary" \
-    official_artifact_cooperative_warm_prefill_is_exact_and_faster \
-    --ignored --test-threads=1 --nocapture \
-    >"$cooperative_log" 2>&1 &
-wave_harness_pid=$!
-set +e
-cooperative_thermal_rc=0
-thermal_monitor_fair_or_better_while_pid "$cooperative_thermal_log" \
-  cooperative-prefill-measurement "$wave_harness_pid" 2 \
-  "$cooperative_contention_log" "$parent_pid"
-cooperative_thermal_rc=$?
-if ((cooperative_thermal_rc != 0)); then
-  kill -TERM "$wave_harness_pid" 2>/dev/null || true
-fi
-wait "$wave_harness_pid"
-cooperative_test_rc=$?
-wave_harness_pid=""
-set -e
-test "$cooperative_thermal_rc" = 0
-test "$cooperative_test_rc" = 0
-require_no_model_runtime
-ensure_guard_health
-thermal_sample "$cooperative_thermal_log" \
-  cooperative-prefill-measurement-end
-thermal_require_workload_state cooperative-prefill-measurement-end
-host_contention_sample "$cooperative_contention_log" \
-  cooperative-prefill-measurement-end "$parent_pid" "$THERMAL_SAMPLED_AT"
-host_contention_require_quiet cooperative-prefill-measurement-end
-thermal_validate_fair_or_better_measurement_log "$cooperative_thermal_log" 5
-cooperative_measurement_samples=$THERMAL_LOG_SAMPLES
-cooperative_measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-cooperative_non_nominal_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
-cooperative_fair_samples=$THERMAL_LOG_FAIR_SAMPLES
-cooperative_over_limit_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
-cooperative_measurement_gaps=$THERMAL_LOG_GAPS
-thermal_validate_settle_log "$cooperative_settle_log" 60 8
-cooperative_settle_samples=$THERMAL_LOG_SAMPLES
-cooperative_settle_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-cooperative_settle_gaps=$THERMAL_LOG_GAPS
-host_contention_validate_measurement_log "$cooperative_contention_log" 5
-cooperative_contention_samples=$HOST_CONTENTION_LOG_SAMPLES
-cooperative_contention_duration_seconds=$HOST_CONTENTION_LOG_DURATION_SECONDS
-cooperative_contention_contended_samples=$HOST_CONTENTION_LOG_CONTENDED_SAMPLES
-cooperative_contention_gaps=$HOST_CONTENTION_LOG_GAPS
-host_contention_validate_settle_log "$cooperative_settle_contention_log" 60 8
-cooperative_settle_contention_samples=$HOST_CONTENTION_LOG_SAMPLES
-cooperative_settle_contention_duration_seconds=$HOST_CONTENTION_LOG_DURATION_SECONDS
-cooperative_settle_contention_contended_samples=$HOST_CONTENTION_LOG_CONTENDED_SAMPLES
-cooperative_settle_contention_gaps=$HOST_CONTENTION_LOG_GAPS
-host_contention_validate_thermal_alignment "$cooperative_thermal_log" \
-  "$cooperative_contention_log"
-host_contention_validate_thermal_alignment "$cooperative_settle_log" \
-  "$cooperative_settle_contention_log"
-jq -e '
-  .schema_version == 1 and .status == "pass"
-  and .artifact_bytes == 107431343264 and .layers == 43
-  and .prefix_rows == 148 and .prefix_mod_128 == 20 and .prefix_mod_4 == 0
-  and [.parity_shapes[] | [.sequences,.rows_per_lane,.aggregate_rows]]
-    == [[2,1024,2048],[3,640,1920],[4,512,2048]]
-  and all(.parity_shapes[]; .exact_state_logits_decode == true)
-  and .benchmark.sequences == 4 and .benchmark.rows_per_lane == 512
-  and .benchmark.aggregate_rows == 2048 and .benchmark.pairs >= 5
-  and .benchmark.order == "alternating"
-  and (.benchmark.serial_ms | length) == .benchmark.pairs
-  and (.benchmark.cohort_ms | length) == .benchmark.pairs
-  and all(.benchmark.serial_ms[], .benchmark.cohort_ms[]; type == "number" and . > 0)
-  and .benchmark.serial_median_ms > .benchmark.cohort_median_ms
-  and .benchmark.speedup > 1
-  and .benchmark.process_lifetime_peak_rss_bytes > 0
-' "$cooperative_raw" >/dev/null
-jq --arg source_sha "$EXPECTED_SHA" \
-  --arg model_sha256 "$DEEPSEEK_MODEL_SHA256" \
-  --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" \
-  --arg raw_sha256 "$(sha256_file "$cooperative_raw")" \
-  --arg test_log_sha256 "$(sha256_file "$cooperative_log")" \
-  --arg measurement_log_sha256 "$(sha256_file "$cooperative_thermal_log")" \
-  --arg settle_log_sha256 "$(sha256_file "$cooperative_settle_log")" \
-  --arg contention_policy "$HOST_CONTENTION_POLICY" \
-  --arg contention_measurement_log_sha256 \
-    "$(sha256_file "$cooperative_contention_log")" \
-  --arg contention_settle_log_sha256 \
-    "$(sha256_file "$cooperative_settle_contention_log")" \
-  --argjson settle_seconds 60 \
-  --argjson settle_samples "$cooperative_settle_samples" \
-  --argjson settle_duration_seconds "$cooperative_settle_duration_seconds" \
-  --argjson settle_sample_interval_seconds 5 \
-  --argjson maximum_settle_sample_gap_seconds 8 \
-  --argjson settle_telemetry_gaps "$cooperative_settle_gaps" \
-  --argjson measurement_samples "$cooperative_measurement_samples" \
-  --argjson measurement_duration_seconds "$cooperative_measurement_duration_seconds" \
-  --argjson sample_interval_seconds 2 \
-  --argjson maximum_sample_gap_seconds 5 \
-  --argjson non_nominal_measurement_samples "$cooperative_non_nominal_samples" \
-  --argjson fair_measurement_samples "$cooperative_fair_samples" \
-  --argjson over_limit_measurement_samples "$cooperative_over_limit_samples" \
-  --argjson telemetry_gaps "$cooperative_measurement_gaps" \
-  --argjson contention_measurement_samples "$cooperative_contention_samples" \
-  --argjson contention_measurement_duration_seconds \
-    "$cooperative_contention_duration_seconds" \
-  --argjson contention_measurement_contended_samples \
-    "$cooperative_contention_contended_samples" \
-  --argjson contention_measurement_gaps "$cooperative_contention_gaps" \
-  --argjson contention_settle_samples "$cooperative_settle_contention_samples" \
-  --argjson contention_settle_duration_seconds \
-    "$cooperative_settle_contention_duration_seconds" \
-  --argjson contention_settle_contended_samples \
-    "$cooperative_settle_contention_contended_samples" \
-  --argjson contention_settle_gaps "$cooperative_settle_contention_gaps" \
-  '. + {schema_version:2,source_sha:$source_sha,model_sha256:$model_sha256,
-    mlx_native_version:$mlx_native_version,raw_sha256:$raw_sha256,
-    test_log_sha256:$test_log_sha256,thermal_status:"fair_or_better",
-    required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
-    measurement_log_sha256:$measurement_log_sha256,
-    settle_log_sha256:$settle_log_sha256,settle_seconds:$settle_seconds,
-    settle_samples:$settle_samples,
-    settle_duration_seconds:$settle_duration_seconds,
-    settle_sample_interval_seconds:$settle_sample_interval_seconds,
-    maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
-    settle_telemetry_gaps:$settle_telemetry_gaps,
-    measurement_samples:$measurement_samples,
-    measurement_duration_seconds:$measurement_duration_seconds,
-    sample_interval_seconds:$sample_interval_seconds,
-    maximum_sample_gap_seconds:$maximum_sample_gap_seconds,
-    non_nominal_measurement_samples:$non_nominal_measurement_samples,
-    fair_measurement_samples:$fair_measurement_samples,
-    over_limit_measurement_samples:$over_limit_measurement_samples,
-    telemetry_gaps:$telemetry_gaps,
-    host_contention:{policy:$contention_policy,
-      settle:{log_sha256:$contention_settle_log_sha256,
-        samples:$contention_settle_samples,
-        duration_seconds:$contention_settle_duration_seconds,
-        contended_samples:$contention_settle_contended_samples,
-        telemetry_gaps:$contention_settle_gaps},
-      measurement:{log_sha256:$contention_measurement_log_sha256,
-        samples:$contention_measurement_samples,
-        duration_seconds:$contention_measurement_duration_seconds,
-        contended_samples:$contention_measurement_contended_samples,
-        telemetry_gaps:$contention_measurement_gaps}}}' \
-  "$cooperative_raw" >"$cooperative_dir/summary.json"
-bash scripts/verify_deepseek4_cooperative_prefill_receipt.sh \
-  "$cooperative_dir/summary.json" "$cooperative_raw" "$cooperative_log" \
-  "$cooperative_thermal_log" "$cooperative_settle_log" \
-  "$EXPECTED_SHA" "$DEEPSEEK_MODEL_SHA256" \
-  "$cooperative_contention_log" "$cooperative_settle_contention_log"
-sha256_file "$cooperative_dir/summary.json" \
-  >"$cooperative_dir/summary.json.sha256"
-ensure_guard_health
-}
-
-work_deepseek_decode() {
-require_no_model_runtime
-bash scripts/run_deepseek4_decode_cohort_gate.sh \
-  "$cooperative_test_binary" "$DEEPSEEK_MODEL" \
-  "$OUT_ROOT/deepseek/decode-cohort" "$EXPECTED_SHA" \
-  "$DEEPSEEK_MODEL_SHA256"
-ensure_guard_health
-}
-
-
-run_deepseek_wave() {
-  local wave=$1
-  local out="$OUT_ROOT/deepseek/full-context-$wave"
-  local harness_rc=0
-  local thermal_rc=0
-  local thermal_dir="$out/thermal"
-  local thermal_measurement_log="$thermal_dir/measurement.log"
-  local thermal_settle_log="$thermal_dir/settle.log"
-  local contention_measurement_log="$thermal_dir/measurement-contention.log"
-  local contention_settle_log="$thermal_dir/settle-contention.log"
-  local thermal_summary="$thermal_dir/summary.json"
-  local cold_receipts_json
-  local cooperative_prefill_transactions
-  local decode_cohort_transactions
-  local joint_decode_completion_witnesses
-  local wave_witnesses
-  local required_tool_budget_resolutions
-  local required_tool_forced_closes
-  local required_tool_budget_observations
-  local unequal_span_cohorts
-  local measurement_samples
-  local measurement_duration_seconds
-  local non_nominal_measurement_samples
-  local fair_measurement_samples over_limit_measurement_samples
-  local settle_samples
-  local settle_duration_seconds
-  local settle_telemetry_gaps
-  local telemetry_gaps
-  local contention_measurement_samples
-  local contention_measurement_duration_seconds
-  local contention_measurement_contended_samples
-  local contention_measurement_gaps
-  local contention_settle_samples
-  local contention_settle_duration_seconds
-  local contention_settle_contended_samples
-  local contention_settle_gaps
-  local sample_interval_seconds=2
-  local maximum_sample_gap_seconds=5
-  local settle_sample_interval_seconds=5
-  local maximum_settle_sample_gap_seconds=8
-  mkdir -p "$out" "$thermal_dir"
-  thermal_prepare_cold_receipt_dir "$out/agents"
-  require_no_model_runtime
-  thermal_wait_for_workload_ready "$thermal_settle_log" "deepseek-wave-${wave}-settle" \
-    60 900 "$settle_sample_interval_seconds" "$contention_settle_log" \
-    "$parent_pid"
-  start_server deepseek "process-wave-$wave" scripts/serve_deepseek4_opencode.sh \
-    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-  : >"$thermal_measurement_log"
-  : >"$contention_measurement_log"
-  thermal_sample "$thermal_measurement_log" \
-    "deepseek-wave-${wave}-measurement-start"
-  thermal_require_workload_state "deepseek-wave-${wave}-measurement-start"
-  host_contention_sample "$contention_measurement_log" \
-    "deepseek-wave-${wave}-measurement-start" "$parent_pid" \
-    "$THERMAL_SAMPLED_AT"
-  host_contention_require_quiet "deepseek-wave-${wave}-measurement-start"
-  # Preserve the prompt-visible historical path while feeding the immutable
-  # bytes that actually lived there at the calibrated source revision.
-  BASE_URL="$current_url" FAMILY=deepseek4 AGENTS=4 \
-  WAVE_ID=default REQUIRE_COLD_FIRST=1 \
-  EXPECTED_PATH=/opt/hf2q-worktrees/full-context-slots/Cargo.toml \
-  TOOL_RESULT_PATH="$agentic_tool_result" \
-  AGENTIC_PROMPT_CONTRACT="$agentic_prompt_contract" \
-  AGENTIC_PROMPT_CONTRACT_SHA256="$agentic_prompt_contract_sha" \
-  PROMPT_PROVENANCE_SHA256="$agentic_prompt_provenance_sha" \
-  AGENTIC_CONTEXT_FIXTURE="$agentic_fixture" \
-  AGENTIC_CONTEXT_FIXTURE_SHA256="$agentic_fixture_sha" \
-  MAX_COLD_TTFT_MS=60000 MAX_COLD_RESPONSE_MS=60000 \
-  MAX_CACHED_TTFT_MS=5000 MAX_CACHED_RESPONSE_MS=15000 \
-  MAX_CACHED_SEMANTIC_MS=15000 MAX_TOOL_RESULT_RESPONSE_MS=35000 \
-  CURL_CONNECT_TIMEOUT_SECONDS=5 CURL_MAX_TIME_SECONDS=90 \
-  OUT_DIR="$out/agents" scripts/test_full_context_agent_slots.sh \
-    >"$out/summary.json.tmp" 2>"$out/harness.stderr" &
-  wave_harness_pid=$!
-  set +e
-  thermal_monitor_fair_or_better_until_cold_receipts "$thermal_measurement_log" \
-    "deepseek-wave-${wave}-measurement" "$out/agents" 4 \
-    "$sample_interval_seconds" 120 "$wave_harness_pid" \
-    "$contention_measurement_log" "$parent_pid"
-  thermal_rc=$?
-  if ((thermal_rc != 0)); then
-    kill -TERM "$wave_harness_pid" 2>/dev/null || true
-    stop_server || true
-  fi
-  wait "$wave_harness_pid"
-  harness_rc=$?
-  wave_harness_pid=""
-  set -e
-  ((thermal_rc == 0)) || {
-    echo "DeepSeek wave $wave cold-cohort thermal monitor failed" >&2
-    return 1
-  }
-  ((harness_rc == 0)) || return "$harness_rc"
-  thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
-    "$maximum_sample_gap_seconds"
-  measurement_samples=$THERMAL_LOG_SAMPLES
-  measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
-  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
-  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
-  telemetry_gaps=$THERMAL_LOG_GAPS
-  thermal_validate_settle_log "$thermal_settle_log" 60 \
-    "$maximum_settle_sample_gap_seconds"
-  settle_samples=$THERMAL_LOG_SAMPLES
-  settle_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  settle_telemetry_gaps=$THERMAL_LOG_GAPS
-  host_contention_validate_measurement_log "$contention_measurement_log" \
-    "$maximum_sample_gap_seconds"
-  contention_measurement_samples=$HOST_CONTENTION_LOG_SAMPLES
-  contention_measurement_duration_seconds=$HOST_CONTENTION_LOG_DURATION_SECONDS
-  contention_measurement_contended_samples=$HOST_CONTENTION_LOG_CONTENDED_SAMPLES
-  contention_measurement_gaps=$HOST_CONTENTION_LOG_GAPS
-  host_contention_validate_settle_log "$contention_settle_log" 60 \
-    "$maximum_settle_sample_gap_seconds"
-  contention_settle_samples=$HOST_CONTENTION_LOG_SAMPLES
-  contention_settle_duration_seconds=$HOST_CONTENTION_LOG_DURATION_SECONDS
-  contention_settle_contended_samples=$HOST_CONTENTION_LOG_CONTENDED_SAMPLES
-  contention_settle_gaps=$HOST_CONTENTION_LOG_GAPS
-  host_contention_validate_thermal_alignment "$thermal_measurement_log" \
-    "$contention_measurement_log"
-  host_contention_validate_thermal_alignment "$thermal_settle_log" \
-    "$contention_settle_log"
-  cold_receipts_json=$(
-    for receipt in "$out"/agents/agent-*.cold.json; do
-      [[ -s "$receipt" ]] || {
-        echo "missing DeepSeek cold receipt: $receipt" >&2
-        exit 1
-      }
-      jq -n --arg name "$(basename "$receipt")" \
-        --arg sha256 "$(sha256_file "$receipt")" \
-        '{name:$name,sha256:$sha256}'
-    done | jq -s 'sort_by(.name)'
-  )
-  jq -e '
-    length == 4
-    and ([.[].name] | unique | length) == 4
-    and all(.[];
-      (.name | test("^agent-[1-4]\\.cold\\.json$"))
-      and (.sha256 | test("^[0-9a-f]{64}$")))
-  ' <<<"$cold_receipts_json" >/dev/null
-  jq -n --arg status pass --arg phase "deepseek-wave-$wave" \
-    --arg settle_log_sha256 "$(sha256_file "$thermal_settle_log")" \
-    --arg measurement_log_sha256 "$(sha256_file "$thermal_measurement_log")" \
-    --arg contention_policy "$HOST_CONTENTION_POLICY" \
-    --arg contention_settle_log_sha256 \
-      "$(sha256_file "$contention_settle_log")" \
-    --arg contention_measurement_log_sha256 \
-      "$(sha256_file "$contention_measurement_log")" \
-    --argjson settle_seconds 60 \
-    --argjson settle_duration_seconds "$settle_duration_seconds" \
-    --argjson settle_samples "$settle_samples" \
-    --argjson measurement_samples "$measurement_samples" \
-    --argjson measurement_duration_seconds "$measurement_duration_seconds" \
-    --argjson sample_interval_seconds "$sample_interval_seconds" \
-    --argjson maximum_sample_gap_seconds "$maximum_sample_gap_seconds" \
-    --argjson settle_sample_interval_seconds "$settle_sample_interval_seconds" \
-    --argjson maximum_settle_sample_gap_seconds "$maximum_settle_sample_gap_seconds" \
-    --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
-    --argjson fair_measurement_samples "$fair_measurement_samples" \
-    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
-    --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
-    --argjson telemetry_gaps "$telemetry_gaps" \
-    --argjson contention_settle_samples "$contention_settle_samples" \
-    --argjson contention_settle_duration_seconds \
-      "$contention_settle_duration_seconds" \
-    --argjson contention_settle_contended_samples \
-      "$contention_settle_contended_samples" \
-    --argjson contention_settle_gaps "$contention_settle_gaps" \
-    --argjson contention_measurement_samples "$contention_measurement_samples" \
-    --argjson contention_measurement_duration_seconds \
-      "$contention_measurement_duration_seconds" \
-    --argjson contention_measurement_contended_samples \
-      "$contention_measurement_contended_samples" \
-    --argjson contention_measurement_gaps "$contention_measurement_gaps" \
-    --argjson cold_receipts "$cold_receipts_json" \
-    '{schema_version:3,status:$status,phase:$phase,thermal_status:"fair_or_better",
-      required_start_state:"nominal_or_fair",maximum_measurement_state:"fair",
-      runtime_preflight:"pass",
-      measurement_scope:"cold-cohort",cold_receipts:$cold_receipts,
-      settle_seconds:$settle_seconds,settle_duration_seconds:$settle_duration_seconds,
-      settle_samples:$settle_samples,measurement_samples:$measurement_samples,
-      measurement_duration_seconds:$measurement_duration_seconds,
-      sample_interval_seconds:$sample_interval_seconds,
-      maximum_sample_gap_seconds:$maximum_sample_gap_seconds,
-      settle_sample_interval_seconds:$settle_sample_interval_seconds,
-      maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
-      non_nominal_measurement_samples:$non_nominal_measurement_samples,
-      fair_measurement_samples:$fair_measurement_samples,
-      over_limit_measurement_samples:$over_limit_measurement_samples,
-      settle_telemetry_gaps:$settle_telemetry_gaps,
-      telemetry_gaps:$telemetry_gaps,settle_log_sha256:$settle_log_sha256,
-      measurement_log_sha256:$measurement_log_sha256,
-      host_contention:{policy:$contention_policy,
-        settle:{log_sha256:$contention_settle_log_sha256,
-          samples:$contention_settle_samples,
-          duration_seconds:$contention_settle_duration_seconds,
-          contended_samples:$contention_settle_contended_samples,
-          telemetry_gaps:$contention_settle_gaps},
-        measurement:{log_sha256:$contention_measurement_log_sha256,
-          samples:$contention_measurement_samples,
-          duration_seconds:$contention_measurement_duration_seconds,
-          contended_samples:$contention_measurement_contended_samples,
-          telemetry_gaps:$contention_measurement_gaps}}}' >"$thermal_summary"
-  jq -e --slurpfile contract "$agentic_prompt_contract" \
-    --arg prompt_contract_sha256 "$agentic_prompt_contract_sha" \
-    --arg prompt_provenance_sha256 "$agentic_prompt_provenance_sha" \
-    -f scripts/deepseek4_full_context_receipt.jq \
-    "$out/summary.json.tmp" >/dev/null
-  mv "$out/summary.json.tmp" "$out/summary.json"
-  sha256_file "$out/summary.json" >"$out/summary.json.sha256"
-  finish_server_phase
-  cooperative_prefill_transactions=$(rg -c \
-    'DeepSeek-V4 cooperative prefill complete' "$current_log" || true)
-  [[ "$cooperative_prefill_transactions" =~ ^[0-9]+$ ]]
-  ((cooperative_prefill_transactions > 0)) || {
-    echo "DeepSeek wave $wave observed no cooperative warm-prefill transaction" >&2
-    return 1
-  }
-  wave_witnesses=$(python3 - "$script_dir" "$current_log" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-sys.path.insert(0, sys.argv[1])
-from cache_release_orchestrator import Refusal, deepseek_wave_witnesses
-
-try:
-    print(json.dumps(deepseek_wave_witnesses(Path(sys.argv[2]))))
-except Refusal as error:
-    raise SystemExit(str(error))
-PY
-  )
-  decode_cohort_transactions=$(jq -er .decode_cohort_transactions <<<"$wave_witnesses")
-  joint_decode_completion_witnesses=$(jq -er .joint_decode_completion_witnesses <<<"$wave_witnesses")
-  required_tool_budget_resolutions=$(jq -er .required_tool_budget_resolutions <<<"$wave_witnesses")
-  required_tool_forced_closes=$(jq -er .required_tool_forced_closes <<<"$wave_witnesses")
-  required_tool_budget_observations=$(jq -ec .required_tool_budget_observations <<<"$wave_witnesses")
-  # Staggered agents share cooperative prefill at their own cursors (unequal
-  # plans): require at least one cohort whose lanes ingested different spans.
-  unequal_span_cohorts=$(deepseek_unequal_span_cohorts "$current_log")
-  [[ "$unequal_span_cohorts" =~ ^[0-9]+$ ]]
-  ((unequal_span_cohorts > 0)) || {
-    echo "DeepSeek wave $wave observed no cooperative prefill across unequal lane spans" >&2
-    return 1
-  }
-  cold_prefill_rates_json=$(
-    for request_id in 1 2 3 4; do
-      rate=$(rg "DeepSeek-V4 prefill complete request_id=${request_id}( |$)" "$current_log" \
-        | head -1 | sed -n 's/.*tokens_per_second=\([^ ]*\).*/\1/p')
-      [[ "$rate" =~ ^[0-9]+([.][0-9]+)?$ ]] || {
-        echo "missing DeepSeek cold prefill rate for request $request_id" >&2
-        exit 1
-      }
-      printf '%s\n' "$rate"
-    done | jq -Rsc 'split("\n") | map(select(length > 0) | tonumber)'
-  )
-  jq -e 'length == 4 and all(.[]; type == "number" and . > 0)' \
-    <<<"$cold_prefill_rates_json" >/dev/null
-  jq -n --argjson wave "$wave" --arg binary_sha256 "$binary_sha" \
-    --arg model_sha256 "$DEEPSEEK_MODEL_SHA256" \
-    --arg summary_sha256 "$(cat "$out/summary.json.sha256")" \
-    --arg server_log_sha256 "$(cat "$current_dir/server.log.sha256")" \
-    --argjson cooperative_prefill_transactions "$cooperative_prefill_transactions" \
-    --argjson decode_cohort_transactions "$decode_cohort_transactions" \
-    --argjson joint_decode_completion_witnesses "$joint_decode_completion_witnesses" \
-    --argjson required_tool_budget_resolutions "$required_tool_budget_resolutions" \
-    --argjson required_tool_forced_closes "$required_tool_forced_closes" \
-    --argjson required_tool_budget_observations "$required_tool_budget_observations" \
-    --argjson unequal_span_cohorts "$unequal_span_cohorts" \
-    --argjson cold_prefill_tokens_per_second "$cold_prefill_rates_json" \
-    --slurpfile thermal "$thermal_summary" \
-    --slurpfile receipt "$out/summary.json" \
-    '{wave:$wave,status:"pass",binary_sha256:$binary_sha256,model_sha256:$model_sha256,ready_http:200,fatal_log_signatures:0,summary_sha256:$summary_sha256,server_log_sha256:$server_log_sha256,cooperative_prefill_transactions:$cooperative_prefill_transactions,decode_cohort_transactions:$decode_cohort_transactions,joint_decode_completion_witnesses:$joint_decode_completion_witnesses,required_tool_budget_resolutions:$required_tool_budget_resolutions,required_tool_forced_closes:$required_tool_forced_closes,required_tool_budget_observations:$required_tool_budget_observations,unequal_span_cohorts:$unequal_span_cohorts,cold_prefill_tokens_per_second:$cold_prefill_tokens_per_second,thermal:$thermal[0],receipt:$receipt[0]}' \
-    >"$out/envelope.json.tmp"
-  mv "$out/envelope.json.tmp" "$out/envelope.json"
-  scripts/verify_macos_thermal_receipt.sh "$wave" "$out/envelope.json" \
-    "$thermal_summary" "$thermal_measurement_log" "$thermal_settle_log" \
-    "$out/agents" "$contention_measurement_log" "$contention_settle_log"
-}
-
-# Count `DeepSeek-V4 cooperative prefill complete` lines whose `spans=[(slot,
-# start, rows), ...]` field lists lanes at different starts or row counts.
-deepseek_unequal_span_cohorts() {
-  { rg -o 'DeepSeek-V4 cooperative prefill complete .*spans=\[[^]]*\]' "$1" || true; } | awk '
-    {
-      spans = $0
-      sub(/.*spans=\[/, "", spans)
-      sub(/\]$/, "", spans)
-      lanes = split(spans, lane, /\), *\(/)
-      first = ""
-      unequal = 0
-      for (i = 1; i <= lanes; i++) {
-        entry = lane[i]
-        gsub(/[()]/, "", entry)
-        split(entry, field, /, */)
-        key = field[2] "," field[3]
-        if (i == 1) first = key
-        else if (key != first) unequal = 1
-      }
-      count += unequal
-    }
-    END { print count + 0 }'
-}
-
-work_deepseek_interactive() {
-  start_server deepseek process-interactive scripts/serve_deepseek4_opencode.sh \
-    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-  BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
-  MODEL_PATH="$DEEPSEEK_MODEL" FIXTURE_JSON="$OUT_ROOT/fixtures/public-347.json" \
-  SERVER_LOG="$current_log" SERVER_PID="$server_pid" \
-  OUT_DIR="$OUT_ROOT/deepseek/interactive" BINARY_PATH="$HF2Q_BIN" \
-  BINARY_SHA256="$binary_sha" MODEL_SHA256="$DEEPSEEK_MODEL_SHA256" \
-  HF2Q_MODEL_VERIFICATION_RECEIPT="$OUT_ROOT/deepseek/model-verification.json" \
-  MAX_SLOTS=4 NO_PROGRESS_SECONDS=30 \
-    scripts/test_deepseek4_interactive_overlap.sh \
-      >"$OUT_ROOT/deepseek/interactive.stdout" \
-      2>"$OUT_ROOT/deepseek/interactive.stderr"
-  verify_sha256_sidecar "$OUT_ROOT/deepseek/interactive/summary.json"
-  finish_server_phase
-}
-
-work_deepseek_cached_suffix() {
-  start_server deepseek process-cached-suffix scripts/serve_deepseek4_opencode.sh \
-    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-
-  BASE_URL="$current_url" MODEL="DeepSeek V4 Flash 0731" \
-  SERVER_LOG="$current_log" SERVER_PID="$server_pid" \
-  OUT_DIR="$OUT_ROOT/deepseek/cached-suffix" EXPECTED_PATH="$PWD/README.md" \
-  OVERLAP_TOOL_RESULT_PATH="$PWD/README.md" \
-  CANCEL_TOOL_RESULT_PATH="$PWD/docs/adr/ADR-042-deepseek-v4-flash-rust-native.md" \
-  CURL_MAX_TIME_SECONDS=180 PREFILL_CHUNKS_BEFORE_CANCEL=3 \
-  CANCEL_SETTLE_SECONDS=15 CANCEL_STABILITY_SECONDS=10 \
-    scripts/test_deepseek4_cached_suffix.sh \
-      >"$OUT_ROOT/deepseek/cached-suffix.stdout" \
-      2>"$OUT_ROOT/deepseek/cached-suffix.stderr"
-  verify_sha256_sidecar "$OUT_ROOT/deepseek/cached-suffix/summary.json"
-  finish_server_phase
-}
-
-work_deepseek_lifecycle() {
-  start_server deepseek process-lifecycle scripts/serve_deepseek4_opencode.sh \
-    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-  run_lifecycle deepseek 3230
-  finish_server_phase
-}
-
-work_deepseek_structured() {
-  start_server deepseek process-structured scripts/serve_deepseek4_opencode.sh \
-    "$DEEPSEEK_MODEL" 18080 4 524288 8589934592
-  run_r2c_structured_outputs deepseek
-  finish_server_phase
-}
-
 work_qwen_process_a() {
   start_server qwen process-a scripts/serve_qwen36_opencode.sh \
     "$QWEN_MODEL" 18081 4
@@ -1527,7 +885,7 @@ work_gemma_process_b() {
 
 work_gemma_parity_n4() {
   HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    "$cooperative_test_binary" slot_aware_n4_per_slot_parity_vs_serial \
+    "$release_test_binary" slot_aware_n4_per_slot_parity_vs_serial \
       --test-threads=1 >"$OUT_ROOT/gemma/parity/n4.log" 2>&1
 }
 
@@ -1536,7 +894,7 @@ work_gemma_parity_n8() {
     HF2Q_CROSS_SLOT_ADMIT=1 HF2Q_ADMIT_COALESCE_US=25000 \
     HF2Q_GEMMA_N8_PARITY_MAX_TOKENS=24 \
     HF2Q_GEMMA_N8_PARITY_ROUNDS=25 \
-    "$cooperative_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
+    "$release_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
       --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8.log" 2>&1
 }
 
@@ -1545,7 +903,7 @@ work_gemma_parity_n8_seed_budget() {
     HF2Q_CROSS_SLOT_ADMIT=1 HF2Q_ADMIT_COALESCE_US=25000 \
     HF2Q_GEMMA_N8_PARITY_MAX_TOKENS=1 \
     HF2Q_GEMMA_N8_PARITY_ROUNDS=25 \
-    "$cooperative_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
+    "$release_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
       --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-seed-budget.log" 2>&1
 }
 
@@ -1554,7 +912,7 @@ work_gemma_parity_n8_tiny_hybrid() {
     HF2Q_HYBRID_KV=1 HF2Q_USE_DENSE=0 HF2Q_TQ_CODEBOOK_BITS=8 \
     HF2Q_GEMMA_N8_EXPECTED_KV_REGIME=hybrid \
     HF2Q_GEMMA_N8_PREFILL_REPEATS=64 HF2Q_GEMMA_N8_RESUME_REPEATS=16 \
-    "$cooperative_test_binary" \
+    "$release_test_binary" \
       gemma_n8_decode_then_tiny_cold_prefill_is_repeat_invariant \
       --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-tiny-hybrid.log" 2>&1
 }
@@ -1565,14 +923,14 @@ work_gemma_parity_n8_tiny_full_tq() {
     HF2Q_GEMMA_N8_EXPECTED_KV_REGIME=full-tq \
     HF2Q_GEMMA_N8_PREFILL_REPEATS=64 \
     HF2Q_GEMMA_N8_RESUME_REPEATS=16 \
-    "$cooperative_test_binary" \
+    "$release_test_binary" \
       gemma_n8_decode_then_tiny_cold_prefill_is_repeat_invariant \
       --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-tiny-full-tq.log" 2>&1
 }
 
 work_gemma_parity_boundary_tail() {
   HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    "$cooperative_test_binary" \
+    "$release_test_binary" \
       gemma_fresh_and_reused_4096_8193_bounded_outputs_match \
       --test-threads=1 >"$OUT_ROOT/gemma/parity/boundary-tail.log" 2>&1
 }
@@ -1666,8 +1024,6 @@ python3 "$script_dir/verify_qwen38_production_default.py" release \
   "$OUT_ROOT/qwen38/production-default" "$EXPECTED_SHA" "$CRATE_SHA256" \
   "$binary_sha" "$QWEN38_MODEL_SHA256"
 assemble_gemma_parity_summary
-hf2q_release_verify_model "$DEEPSEEK_MODEL" "$DEEPSEEK_MODEL_SHA256" \
-  "$OUT_ROOT/deepseek/model-verification.json"
 hf2q_release_verify_model "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" \
   "$OUT_ROOT/gemma/model-verification.json"
 hf2q_release_verify_model "$QWEN_MODEL" "$QWEN_MODEL_SHA256" \
@@ -1682,7 +1038,6 @@ qwen36_write_power_snapshot_manifest \
 qwen36_verify_power_snapshot_manifest \
   "$OUT_ROOT" "$power_snapshot_manifest" "${power_snapshot_prefixes[@]}"
 power_snapshot_manifest_sha=$(sha256_file "$power_snapshot_manifest")
-deepseek_bytes=$(stat -f '%z' "$DEEPSEEK_MODEL")
 gemma_bytes=$(stat -f '%z' "$GEMMA_MODEL")
 qwen_bytes=$(stat -f '%z' "$QWEN_MODEL")
 qwen38_bytes=$(stat -f '%z' "$QWEN38_MODEL")
@@ -1705,32 +1060,15 @@ jq -n \
   --arg power_final_source "$release_final_power_source" \
   --arg power_mode_name "$release_power_mode_name" \
   --argjson power_mode_code "$release_power_mode_code" \
-  --arg deepseek_path "$DEEPSEEK_MODEL" \
   --arg gemma_path "$GEMMA_MODEL" \
   --arg qwen_path "$QWEN_MODEL" \
   --arg qwen38_path "$QWEN38_MODEL" \
-  --arg deepseek_sha "$DEEPSEEK_MODEL_SHA256" \
   --arg gemma_sha "$GEMMA_MODEL_SHA256" \
   --arg qwen_sha "$QWEN_MODEL_SHA256" \
   --arg qwen38_sha "$QWEN38_MODEL_SHA256" \
-  --arg deepseek_model_info_sha "$(sha256_file "$OUT_ROOT/deepseek/model-info.txt")" \
   --arg gemma_model_info_sha "$(sha256_file "$OUT_ROOT/gemma/model-info.txt")" \
   --arg qwen_model_info_sha "$(sha256_file "$OUT_ROOT/qwen/model-info.txt")" \
   --arg qwen38_model_info_sha "$(sha256_file "$OUT_ROOT/qwen38/model-info.txt")" \
-  --arg deepseek_lifecycle_sha "$(sha256_file "$OUT_ROOT/deepseek/lifecycle/summary.json")" \
-  --arg deepseek_r2c_sha "$(sha256_file "$OUT_ROOT/deepseek/r2c-structured/summary.json")" \
-  --arg deepseek_interactive_sha "$(sha256_file "$OUT_ROOT/deepseek/interactive/summary.json")" \
-  --arg deepseek_cached_sha "$(sha256_file "$OUT_ROOT/deepseek/cached-suffix/summary.json")" \
-  --arg deepseek_cooperative_sha "$(sha256_file "$OUT_ROOT/deepseek/cooperative-prefill/summary.json")" \
-  --arg deepseek_decode_cohort_sha "$(sha256_file "$OUT_ROOT/deepseek/decode-cohort/summary.json")" \
-  --arg deepseek_wave1_sha "$(sha256_file "$OUT_ROOT/deepseek/full-context-1/envelope.json")" \
-  --arg deepseek_wave2_sha "$(sha256_file "$OUT_ROOT/deepseek/full-context-2/envelope.json")" \
-  --arg deepseek_wave1_thermal_sha "$(sha256_file "$OUT_ROOT/deepseek/full-context-1/thermal/summary.json")" \
-  --arg deepseek_wave2_thermal_sha "$(sha256_file "$OUT_ROOT/deepseek/full-context-2/thermal/summary.json")" \
-  --arg deepseek_prompt_contract_sha "$agentic_prompt_contract_sha" \
-  --arg deepseek_prompt_provenance_sha "$agentic_prompt_provenance_sha" \
-  --arg deepseek_context_fixture_sha "$agentic_fixture_sha" \
-  --arg deepseek_tool_result_sha "$(jq -er '.tool_result.sha256' "$agentic_prompt_contract")" \
   --arg gemma_lifecycle_sha "$(sha256_file "$OUT_ROOT/gemma/lifecycle/summary.json")" \
   --arg gemma_r2c_sha "$(sha256_file "$OUT_ROOT/gemma/r2c-structured/summary.json")" \
   --arg gemma_overlap_sha "$(sha256_file "$OUT_ROOT/gemma/overlap/summary.json")" \
@@ -1754,19 +1092,9 @@ jq -n \
   --arg qwen38_r2c_sha "$(sha256_file "$OUT_ROOT/qwen38/r2c-structured/summary.json")" \
   --argjson power_policy_guarded "$power_policy_guarded" \
   --argjson power_guarded_ac "$power_guarded_ac" \
-  --argjson deepseek_bytes "$deepseek_bytes" \
   --argjson gemma_bytes "$gemma_bytes" \
   --argjson qwen_bytes "$qwen_bytes" \
   --argjson qwen38_bytes "$qwen38_bytes" \
-  --slurpfile deepseek_lifecycle "$OUT_ROOT/deepseek/lifecycle/summary.json" \
-  --slurpfile deepseek_r2c "$OUT_ROOT/deepseek/r2c-structured/summary.json" \
-  --slurpfile deepseek_interactive "$OUT_ROOT/deepseek/interactive/summary.json" \
-  --slurpfile deepseek_cached "$OUT_ROOT/deepseek/cached-suffix/summary.json" \
-  --slurpfile deepseek_cooperative "$OUT_ROOT/deepseek/cooperative-prefill/summary.json" \
-  --slurpfile deepseek_decode_cohort "$OUT_ROOT/deepseek/decode-cohort/summary.json" \
-  --slurpfile deepseek_wave1 "$OUT_ROOT/deepseek/full-context-1/envelope.json" \
-  --slurpfile deepseek_wave2 "$OUT_ROOT/deepseek/full-context-2/envelope.json" \
-  --slurpfile deepseek_prompt_provenance "$agentic_prompt_provenance" \
   --slurpfile gemma_lifecycle "$OUT_ROOT/gemma/lifecycle/summary.json" \
   --slurpfile gemma_r2c "$OUT_ROOT/gemma/r2c-structured/summary.json" \
   --slurpfile gemma_overlap "$OUT_ROOT/gemma/overlap/summary.json" \
@@ -1787,7 +1115,6 @@ jq -n \
   --slurpfile qwen38_r2c "$OUT_ROOT/qwen38/r2c-structured/summary.json" \
   --slurpfile dependency_provenance "$dependency_provenance_receipt" \
   'if (($qwen_cancellation | length) != 1
-      or ($deepseek_r2c | length) != 1
       or ($gemma_r2c | length) != 1
       or ($qwen_r2c | length) != 1
       or ($qwen38_r2c | length) != 1
@@ -1815,8 +1142,6 @@ jq -n \
     },
     power_event_snapshots_sha256: $power_event_snapshots_sha256,
     models: {
-      deepseek: {path: $deepseek_path, bytes: $deepseek_bytes, sha256: $deepseek_sha,
-        architecture:"deepseek4",model_info_sha256:$deepseek_model_info_sha},
       gemma: {path: $gemma_path, bytes: $gemma_bytes, sha256: $gemma_sha,
         architecture:"gemma4",model_info_sha256:$gemma_model_info_sha},
       qwen: {path: $qwen_path, bytes: $qwen_bytes, sha256: $qwen_sha,
@@ -1824,23 +1149,13 @@ jq -n \
       qwen38: {path: $qwen38_path, bytes: $qwen38_bytes, sha256: $qwen38_sha,
         architecture:"qwen35",model_info_sha256:$qwen38_model_info_sha}
     },
-    fixtures: {
-      deepseek_agentic: {
-        contract_sha256:$deepseek_prompt_contract_sha,
-        context_sha256:$deepseek_context_fixture_sha,
-        tool_result_sha256:$deepseek_tool_result_sha,
-        prompt_provenance_sha256:$deepseek_prompt_provenance_sha
-      }
-    },
     receipt_sha256: {
-      deepseek:{lifecycle:$deepseek_lifecycle_sha,structured_outputs:$deepseek_r2c_sha,interactive:$deepseek_interactive_sha,cached_suffix:$deepseek_cached_sha,cooperative_prefill:$deepseek_cooperative_sha,decode_cohort:$deepseek_decode_cohort_sha,wave1:$deepseek_wave1_sha,wave2:$deepseek_wave2_sha,wave1_thermal:$deepseek_wave1_thermal_sha,wave2_thermal:$deepseek_wave2_thermal_sha,prompt_provenance:$deepseek_prompt_provenance_sha},
       gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave1:$gemma_wave1_sha,wave2:$gemma_wave2_sha,wave1_thermal:$gemma_wave1_thermal_sha,wave2_thermal:$gemma_wave2_thermal_sha,eight_slots:$gemma_wave8_sha,eight_slots_thermal:$gemma_wave8_thermal_sha,transactions4:$gemma_transactions4_sha,transactions8:$gemma_transactions8_sha,joint_tool4:$gemma_joint_tool4_sha,joint_tool8:$gemma_joint_tool8_sha,parity:$gemma_parity_sha,heap:$gemma_heap_sha},
       qwen:{lifecycle:$qwen_lifecycle_sha,structured_outputs:$qwen_r2c_sha,cumulative:$qwen_cumulative_sha,cancellation:$qwen_cancellation_sha},
       qwen38:{structured_outputs:$qwen38_r2c_sha,production_default:$qwen38_production_default_sha},
       provenance:{dependency:$dependency_provenance_receipt_sha}
     },
     families: {
-      deepseek: {status:"pass",structured_outputs:$deepseek_r2c[0],prompt_provenance:$deepseek_prompt_provenance[0],cooperative_prefill:$deepseek_cooperative[0],decode_cohort:$deepseek_decode_cohort[0],lifecycle:$deepseek_lifecycle[0],interactive_overlap:$deepseek_interactive[0],cached_suffix:$deepseek_cached[0],full_context_waves:[$deepseek_wave1[0],$deepseek_wave2[0]]},
       gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_waves:[$gemma_wave1[0],$gemma_wave2[0],$gemma_wave8[0]],transactions:[$gemma_transactions4[0],$gemma_transactions8[0]],joint_tool_cohorts:[$gemma_joint_tool4[0],$gemma_joint_tool8[0]],parity:$gemma_parity[0],heap:$gemma_heap[0]},
       qwen: {status:"pass",structured_outputs:$qwen_r2c[0],lifecycle:$qwen_lifecycle[0],cumulative:$qwen_cumulative[0],cancellation:$qwen_cancellation[0]},
       qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0],production_default:$qwen38_production_default[0]}
@@ -1864,14 +1179,13 @@ jq --arg mlx_native_version "$RELEASE_MLX_NATIVE_VERSION" --arg mlx_native_check
       and .power_policy.final_source == "ac"))
   and (.power_guarded_ac == (.power_policy.initial_source == "ac"
     and .power_policy.final_source == "ac"))
-  and .models.deepseek.architecture == "deepseek4"
   and .models.gemma.architecture == "gemma4"
   and .models.qwen.architecture == "qwen35moe"
   and .models.qwen38.architecture == "qwen35"
-  and all(.models.deepseek,.models.gemma,.models.qwen,.models.qwen38;
+  and all(.models.gemma,.models.qwen,.models.qwen38;
     .model_info_sha256 | test("^[0-9a-f]{64}$"))
   and all(.receipt_sha256[][]; test("^[0-9a-f]{64}$"))
-  and all(.families.deepseek,.families.gemma,.families.qwen,.families.qwen38;
+  and all(.families.gemma,.families.qwen,.families.qwen38;
     .structured_outputs.status == "pass"
     and .structured_outputs.harness.stage6_review_lens_unary_valid == true
     and .structured_outputs.harness.stage6_nested_refs_oneof_unary_valid == true
@@ -1929,16 +1243,6 @@ load_test_binary() {
   [[ "$path" == "$OUT_ROOT/build/"* && -x "$path" && ! -L "$path" ]]
   test "$(sha256_file "$path")" = "$(jq -er .sha256 <<<"$evidence")"
   printf '%s\n' "$path"
-}
-
-load_fixture_identity() {
-  agentic_prompt_contract="$PWD/scripts/fixtures/deepseek4-agentic-prompt-contract-v2.json"
-  agentic_prompt_contract_sha=$(sha256_file "$agentic_prompt_contract")
-  agentic_fixture="$PWD/scripts/fixtures/deepseek4-agentic-repo-context.txt"
-  agentic_fixture_sha=$(jq -er '.repository_context.sha256' "$agentic_prompt_contract")
-  agentic_tool_result="$PWD/$(jq -er '.tool_result.path' "$agentic_prompt_contract")"
-  agentic_prompt_provenance="$OUT_ROOT/fixtures/deepseek4-agentic/prompt-provenance.json"
-  agentic_prompt_provenance_sha=$(sha256_file "$agentic_prompt_provenance")
 }
 
 work_build_probe() {
@@ -2019,7 +1323,7 @@ work_build_fixtures() {
   require_no_model_runtime
   prepare_dependency_provenance
   debug_test_binary=$(load_test_binary debug-bin)
-  cooperative_test_binary=$(load_test_binary release-bin)
+  release_test_binary=$(load_test_binary release-bin)
   integration_test_binary=$(load_test_binary release-integration)
   prepare_models_and_fixtures
   local fixtures
@@ -2077,22 +1381,13 @@ case "$work_id" in
     work_build_fixtures
     exit ;;
 esac
-cooperative_test_binary=$(load_test_binary release-bin)
+release_test_binary=$(load_test_binary release-bin)
 integration_test_binary=$(load_test_binary release-integration)
 if [[ "$release_profile" == canonical ]]; then
-  load_fixture_identity
   mkdir -p "$OUT_ROOT/gemma/parity"
 fi
 dependency_provenance_receipt_sha=$(sha256_file "$dependency_provenance_receipt")
 case "$work_id" in
-  deepseek-cooperative) work_deepseek_cooperative ;;
-  deepseek-decode) work_deepseek_decode ;;
-  deepseek-wave1) run_deepseek_wave 1 ;;
-  deepseek-wave2) run_deepseek_wave 2 ;;
-  deepseek-interactive) work_deepseek_interactive ;;
-  deepseek-cached-suffix) work_deepseek_cached_suffix ;;
-  deepseek-lifecycle) work_deepseek_lifecycle ;;
-  deepseek-structured) work_deepseek_structured ;;
   gemma-process-a) work_gemma_process_a ;;
   gemma-process-b) work_gemma_process_b ;;
   gemma-parity-n4) work_gemma_parity_n4 ;;

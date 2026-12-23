@@ -223,7 +223,6 @@ fn public_watchdog_fixture_bytes_are_stable_without_a_model() {
 fn public_watchdog_fixture_consumers_share_the_canonical_digests() {
     let watchdog = include_str!("../../../scripts/test_qwen36_prefill_watchdog.sh");
     let cancellation = include_str!("../../../scripts/test_qwen36_prefill_cancellation.sh");
-    let deepseek_overlap = include_str!("../../../scripts/test_deepseek4_interactive_overlap.sh");
     let release_gate = include_str!("../../../scripts/run_agentic_cache_release_gate.sh");
     // `.github/` is excluded from the published crate (Cargo.toml `exclude`),
     // so the workflow files are read at run time from the source checkout and
@@ -242,7 +241,6 @@ fn public_watchdog_fixture_consumers_share_the_canonical_digests() {
     for (name, script) in [
         ("watchdog", watchdog),
         ("cancellation", cancellation),
-        ("deepseek overlap", deepseek_overlap),
         ("release gate", release_gate),
     ] {
         assert!(

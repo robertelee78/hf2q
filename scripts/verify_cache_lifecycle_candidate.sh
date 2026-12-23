@@ -92,15 +92,14 @@ jq -e --arg source_sha "$source_sha" --arg version "$version" \
         and .power_policy.final_source == "ac"))
     and (.power_guarded_ac == (.power_policy.initial_source == "ac"
       and .power_policy.final_source == "ac"))
-    and .models.deepseek.architecture == "deepseek4"
     and .models.gemma.architecture == "gemma4"
     and .models.qwen.architecture == "qwen35moe"
     and .models.qwen38.architecture == "qwen35"
-    and all(.models.deepseek,.models.gemma,.models.qwen,.models.qwen38;
+    and all(.models.gemma,.models.qwen,.models.qwen38;
       (.sha256 | test("^[0-9a-f]{64}$"))
       and (.model_info_sha256 | test("^[0-9a-f]{64}$"))
       and (.bytes | type == "number" and . > 0))
-    and all(.families.deepseek,.families.gemma,.families.qwen,.families.qwen38;
+    and all(.families.gemma,.families.qwen,.families.qwen38;
       .status == "pass" and .structured_outputs.status == "pass")
   ' "$manifest" >/dev/null || fail "qualification manifest identity is invalid"
 
@@ -108,7 +107,7 @@ python3 "$script_dir/cache_release_orchestrator.py" consumer-verify \
   "$output_directory" "$manifest" >/dev/null || \
   fail "qualification phase ledger is invalid"
 
-for family in deepseek gemma qwen qwen38; do
+for family in gemma qwen qwen38; do
   receipt="$output_directory/$family/r2c-structured"
   model_info="$output_directory/$family/model-info.txt"
   model_sha256=$(jq -er --arg family "$family" '.models[$family].sha256' "$manifest")

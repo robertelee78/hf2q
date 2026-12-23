@@ -34,8 +34,6 @@ WALL_SECONDS = 540
 TERM_SECONDS = 520
 KILL_SECONDS = 525
 PHASES = (
-    "deepseek-cooperative", "deepseek-decode", "deepseek-wave1", "deepseek-wave2",
-    "deepseek-interactive", "deepseek-cached-suffix", "deepseek-lifecycle", "deepseek-structured",
     "gemma-process-a", "gemma-process-b", "gemma-parity-n4",
     "gemma-parity-n8", "gemma-parity-n8-seed-budget", "gemma-parity-n8-tiny-hybrid",
     "gemma-parity-n8-tiny-full-tq", "gemma-parity-boundary-tail",
@@ -53,13 +51,6 @@ BUILDS = ("build-probe", "build-debug", "build-release", "build-lcp", "build-fix
 TEST_BINARIES = {"debug-bin": "build/hf2q-debug-tests", "release-bin": "build/hf2q-release-tests",
                  "release-integration": "build/lcp-partial-prefill-byte-identity-tests"}
 COVERAGE = {
-    "deepseek-cooperative": ["deepseek/cooperative-prefill"],
-    "deepseek-decode": ["deepseek/decode-cohort"],
-    "deepseek-wave1": ["deepseek/full-context-1", "deepseek/process-wave-1"],
-    "deepseek-wave2": ["deepseek/full-context-2", "deepseek/process-wave-2"],
-    **{f"deepseek-{phase}": [f"deepseek/process-{phase}", f"deepseek/{output}"]
-       for phase, output in (("interactive", "interactive"), ("cached-suffix", "cached-suffix"),
-                             ("lifecycle", "lifecycle"), ("structured", "r2c-structured"))},
     "gemma-process-a": ["gemma/" + p for p in
         ("process-a", "wave1", "wave2", "overlap", "lifecycle", "r2c-structured",
          "heap-summary.json", "transactions-four-slots.json", "transactions-four-slots.rows")]
@@ -89,8 +80,8 @@ GQA_COVERAGE = {
     "qwen38-long-decode-aggregate": ["qwen38/long-decode/final"],
 }
 ALL_COVERAGE = COVERAGE | GQA_COVERAGE
-FAMILIES = {"deepseek": ("DEEPSEEK", "deepseek4"), "gemma": ("GEMMA", "gemma4"),
-            "qwen": ("QWEN", "qwen35moe"), "qwen38": ("QWEN38", "qwen35")}
+FAMILIES = {"gemma": ("GEMMA", "gemma4"), "qwen": ("QWEN", "qwen35moe"),
+            "qwen38": ("QWEN38", "qwen35")}
 IDENTITY_ENV = ("EXPECTED_SHA", "EXPECTED_VERSION", "STANDALONE_CANDIDATE_RUN_ID",
                 "CRATE_SHA256", "EXPECTED_BINARY_SHA256")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -305,7 +296,7 @@ def env_identity() -> dict:
 
 def configuration() -> dict:
     # Freeze all model/runtime, cargo and gate knobs, including their absence.
-    prefixes = ("HF2Q_", "MLX_", "CACHE_RELEASE_", "CARGO_", "RUST", "DEEPSEEK_", "GEMMA_", "QWEN_", "QWEN38_")
+    prefixes = ("HF2Q_", "MLX_", "CACHE_RELEASE_", "CARGO_", "RUST", "GEMMA_", "QWEN_", "QWEN38_")
     omitted = {"CACHE_RELEASE_INTERNAL", "CACHE_RELEASE_INTERNAL_RECEIPT", "CACHE_RELEASE_WORK",
                "CACHE_RELEASE_HOSTQ", "CACHE_RELEASE_FIT_RECORD", "HF2Q_BIN"}
     values = {k: v for k, v in sorted(os.environ.items()) if k.startswith(prefixes) and k not in omitted}
@@ -717,53 +708,6 @@ def coverage_check(work: str, artifacts: dict) -> None:
     for prefix in required:
         require(any((name == prefix or name.startswith(prefix + "/")) and desc["bytes"] > 0
                     for name, desc in artifacts.items()), f"{work}: missing child-produced output coverage: {prefix}")
-
-
-def deepseek_wave_witnesses(server_log: Path) -> dict:
-    """Validate B=4 work and bounded required-tool policy, not mutable defaults."""
-    patterns = {
-        "decode_cohort_transactions": re.compile(
-            r"\bDeepSeek-V4 exact decode cohort selected lanes=4(?:\s|$)"),
-        "joint_decode_completion_witnesses": re.compile(
-            r"\bDeepSeek-V4 joint decode completed lanes=4(?:\s|$)"),
-    }
-    policy_message = "DeepSeek-V4 required-tool thinking budget policy resolved"
-    policy_pattern = re.compile(
-        re.escape(policy_message) + r" effective_thinking_budget=([0-9]+) max_tokens=([0-9]+)(?:\s|$)")
-    close_message = "DeepSeek-V4 required-tool thinking budget reached; forcing reasoning close"
-    close_pattern = re.compile(re.escape(close_message) + r" .*\bbudget=([0-9]+)(?:\s|$)")
-    counts = dict.fromkeys(patterns, 0)
-    observations = []
-    forced_budgets = []
-    with server_log.open() as stream:
-        for line in stream:
-            for name, pattern in patterns.items():
-                if pattern.search(line):
-                    counts[name] += 1
-            if policy_message in line:
-                match = policy_pattern.search(line)
-                require(match is not None, "DeepSeek wave has an invalid required-tool policy witness")
-                budget, maximum = map(int, match.groups())
-                require(0 < budget < maximum, "DeepSeek wave required-tool budget leaves no answer capacity")
-                observations.append({"thinking_tokens": budget, "max_tokens": maximum})
-            if close_message in line:
-                match = close_pattern.search(line)
-                require(match is not None, "DeepSeek wave has an invalid forced-close witness")
-                forced_budgets.append(int(match[1]))
-    require(sum(counts.values()) > 0,
-            "DeepSeek wave observed no exact warm B=4 decode execution witness")
-    require(len(observations) == 16,
-            "DeepSeek wave must resolve all 16 required-tool request budgets")
-    require(len(forced_budgets) <= len(observations),
-            "DeepSeek wave has more forced closes than required-tool requests")
-    if forced_budgets:
-        resolved = {observation["thinking_tokens"] for observation in observations}
-        require(all(budget > 0 and budget in resolved for budget in forced_budgets),
-                "DeepSeek wave forced-close budget has no resolved policy")
-    counts.update(required_tool_budget_resolutions=len(observations),
-                  required_tool_forced_closes=len(forced_budgets),
-                  required_tool_budget_observations=observations)
-    return counts
 
 
 def require_fresh_outputs(root: Path, work: str) -> None:

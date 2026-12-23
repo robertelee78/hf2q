@@ -2995,10 +2995,10 @@ Acceptance:
 
 Extended qualification procedure retained for Q5p (v0.1.38):
 
-Dispatch `cache-lifecycle.yml` with `flash1214_only=true` for each signed
-candidate on the Q1 host. This records a separate `flash1214-<commit>`
-artifact, not a four-family lifecycle result. The default dispatch still
-runs the existing lifecycle; neither receipt substitutes for the other.
+Dispatch `cache-lifecycle.yml` for each signed candidate on the Q1 host. It
+runs the Gemma and Qwen lifecycle and then this check, which records a separate
+`flash1214-<commit>` artifact; neither receipt substitutes for the other. The
+earlier 0731 part of the lifecycle was removed for v0.1.40.
 The Flash-1214 check runs
 `scripts/deepseek41_release_gate.py --output NEW_PRIVATE_DIRECTORY` from the
 packed candidate against the same sealed binary. Prepare `uv` with Python

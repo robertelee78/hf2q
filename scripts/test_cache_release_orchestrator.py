@@ -544,27 +544,12 @@ class PortableEvidenceTests(unittest.TestCase):
         self.rejects()
 
     def test_extra_unrecorded_model_output_rejected(self):
-        put(self.root / "deepseek/unrecorded/request.json", {"status": "pass"})
+        put(self.root / "gemma/unrecorded/request.json", {"status": "pass"})
         self.rejects()
 
     def test_missing_phase_coverage_rejected_even_with_rebound_end(self):
         self.change_end(gate.PHASES[0], lambda row: row["artifacts"].clear())
         self.rejects()
-
-    def test_each_deepseek_consumer_needs_its_own_payload_not_only_server_evidence(self):
-        outputs = {"deepseek-interactive": "interactive",
-                   "deepseek-cached-suffix": "cached-suffix",
-                   "deepseek-lifecycle": "lifecycle",
-                   "deepseek-structured": "r2c-structured"}
-        for phase, output in outputs.items():
-            with self.subTest(phase=phase):
-                prefix = f"deepseek/{output}/"
-                self.change_end(phase, lambda row: row.update(artifacts={
-                    name: desc for name, desc in row["artifacts"].items()
-                    if not name.startswith(prefix)}))
-                plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
-                with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
-                    gate.verify_record(self.root, phase, plan_sha, {})
 
     def test_each_gemma_process_requires_its_designated_joint_tool_payload(self):
         for phase, slots in (("gemma-process-a", "four-slots"),
@@ -579,7 +564,7 @@ class PortableEvidenceTests(unittest.TestCase):
                     gate.verify_record(self.root, phase, plan_sha, {})
 
     def test_duplicate_phase_record_rejected(self):
-        put(self.root / gate.STATE / "attempts" / "deepseek-cooperative.retry.end.json", {"status": "pass"})
+        put(self.root / gate.STATE / "attempts" / "gemma-process-a.retry.end.json", {"status": "pass"})
         self.rejects()
 
     def test_plan_tamper_rejected(self):
@@ -660,14 +645,14 @@ class PortableEvidenceTests(unittest.TestCase):
         environment = self._live_model_environment()
         with mock.patch.dict(os.environ, environment):
             gate.model_inputs(self.root)
-            put(Path(environment["DEEPSEEK_MODEL"]), "replacement with a different size")
+            put(Path(environment["GEMMA_MODEL"]), "replacement with a different size")
             with self.assertRaisesRegex(gate.Refusal, "model stat changed"):
                 gate.model_inputs(self.root)
 
     def test_model_inputs_accepts_raw_identifiers_with_or_without_display_labels(self):
         environment = self._live_model_environment()
         with mock.patch.dict(os.environ, environment):
-            for label in ("", " (DeepSeek V4 Flash / human-readable display)"):
+            for label in ("", " (Gemma 4 / human-readable display)"):
                 for family, (_, architecture) in gate.FAMILIES.items():
                     put(self.root / family / "model-info.txt", f"Architecture: {architecture}{label}\n")
                 models = gate.model_inputs(self.root)
@@ -677,22 +662,22 @@ class PortableEvidenceTests(unittest.TestCase):
 
     def test_model_inputs_refuses_wrong_ambiguous_or_malformed_architecture_reports(self):
         environment = self._live_model_environment()
-        valid = "Architecture: deepseek4 (DeepSeek V4 Flash)\n"
+        valid = "Architecture: gemma4 (Gemma 4)\n"
         invalid = (
             "Model Information\n",
-            "Architecture: deepseek41 (DeepSeek V4 Flash)\n",
-            "Architecture: deepseek4evil (DeepSeek V4 Flash)\n",
+            "Architecture: gemma41 (Gemma 4)\n",
+            "Architecture: gemma4evil (Gemma 4)\n",
             valid + valid,
-            valid + "Architecture: deepseek41\n",
-            valid + "Architecture:deepseek4\n",
-            "Architecture:deepseek4\n",
-            "Architecture: deepseek4 (unterminated\n",
-            "Architecture: deepseek4 (DeepSeek V4 Flash) extra\n",
+            valid + "Architecture: gemma41\n",
+            valid + "Architecture:gemma4\n",
+            "Architecture:gemma4\n",
+            "Architecture: gemma4 (unterminated\n",
+            "Architecture: gemma4 (Gemma 4) extra\n",
         )
         with mock.patch.dict(os.environ, environment):
             for report in invalid:
                 with self.subTest(report=report):
-                    put(self.root / "deepseek" / "model-info.txt", report)
+                    put(self.root / "gemma" / "model-info.txt", report)
                     with self.assertRaisesRegex(gate.Refusal, "model architecture mismatch"):
                         gate.model_inputs(self.root)
 
@@ -1053,92 +1038,6 @@ class ProcessOwnershipTests(unittest.TestCase):
                 process.kill()
                 process.wait()
 
-
-
-class DeepseekWaveWitnessTests(unittest.TestCase):
-    @staticmethod
-    def policy(budget=96, maximum=128):
-        return ("DeepSeek-V4 required-tool thinking budget policy resolved "
-                f"effective_thinking_budget={budget} max_tokens={maximum}\n")
-
-    @staticmethod
-    def forced(budget=8):
-        return ("DeepSeek-V4 required-tool thinking budget reached; forcing reasoning close "
-                f"request_id=1 budget={budget} generated_tokens={budget}\n")
-
-    def test_exact_and_completed_joint_routes_preserve_distinct_counts(self):
-        cases = (
-            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n", 1, 0),
-            ("DeepSeek-V4 joint decode completed lanes=2\n"
-             "DeepSeek-V4 joint decode completed lanes=4\n", 0, 1),
-            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n"
-             "DeepSeek-V4 joint decode completed lanes=4\n", 1, 1),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content, exact, joint in cases:
-                with self.subTest(content=content):
-                    path.write_text(self.policy() * 16 + content)
-                    result = gate.deepseek_wave_witnesses(path)
-                    self.assertEqual(result["decode_cohort_transactions"], exact)
-                    self.assertEqual(result["joint_decode_completion_witnesses"], joint)
-
-    def test_configuration_selection_and_non_four_widths_cannot_qualify_a_wave(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content in (
-                "",
-                "DeepSeek-V4 joint decode configuration requested=true max_rows=4 selected=true\n",
-                "DeepSeek-V4 joint decode engaged lanes=4\n",
-                "DeepSeek-V4 joint decode turn lanes=4\n",
-                "DeepSeek-V4 joint decode completed lanes=2\n",
-                "DeepSeek-V4 joint decode completed lanes=40\n",
-                "DeepSeek-V4 joint decode completed lanes=4x\n",
-                "DeepSeek-V4 exact decode cohort selected lanes=3\n",
-            ):
-                with self.subTest(content=content):
-                    path.write_text(self.policy() * 16 + content)
-                    with self.assertRaisesRegex(gate.Refusal, "warm B=4"):
-                        gate.deepseek_wave_witnesses(path)
-
-    def test_bounded_reasoning_can_close_naturally_or_be_forced(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for budget, maximum, forced in ((96, 128, 0), (8, 128, 16), (192, 256, 2)):
-                with self.subTest(budget=budget, maximum=maximum, forced=forced):
-                    path.write_text(self.policy(budget, maximum) * 16
-                                    + self.forced(budget) * forced
-                                    + "DeepSeek-V4 joint decode completed lanes=4\n")
-                    result = gate.deepseek_wave_witnesses(path)
-                    self.assertEqual(result["required_tool_budget_resolutions"], 16)
-                    self.assertEqual(result["required_tool_forced_closes"], forced)
-                    self.assertEqual(result["required_tool_budget_observations"][0],
-                                     {"thinking_tokens": budget, "max_tokens": maximum})
-
-    def test_missing_unbounded_malformed_or_unresolved_reasoning_witnesses_refuse(self):
-        valid = self.policy() * 16
-        failures = (
-            self.policy() * 15,
-            self.policy() * 17,
-            self.policy(0) + self.policy() * 15,
-            self.policy(-1) + self.policy() * 15,
-            self.policy(128, 128) + self.policy() * 15,
-            self.policy(129, 128) + self.policy() * 15,
-            self.policy(8, 0) + self.policy() * 15,
-            self.policy("None") + self.policy() * 15,
-            valid.replace("max_tokens=128", "max_tokens=invalid", 1),
-            valid.replace("effective_thinking_budget=96", "effective_default_thinking_budget=8", 1),
-            valid + self.forced(96) * 17,
-            valid + self.forced(8),
-            valid + self.forced(0),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content in failures:
-                with self.subTest(content=content):
-                    path.write_text(content + "DeepSeek-V4 joint decode completed lanes=4\n")
-                    with self.assertRaises(gate.Refusal):
-                        gate.deepseek_wave_witnesses(path)
 
 
 class PowerTelemetryTests(unittest.TestCase):
