@@ -16,7 +16,7 @@ pub(crate) struct Found {
 /// Publishers put drafts next to the model or in `MTP/`.
 fn draft_directories(model: &Path) -> Vec<PathBuf> {
     let dirs = beside::directories(model).into_iter();
-    dirs.flat_map(|dir| [dir.join("MTP"), dir]).collect()
+    dirs.flat_map(|dir| [dir.clone(), dir.join("MTP")]).collect()
 }
 
 /// `model` for `model-00001-of-00003`, and any other name unchanged.
