@@ -1,6 +1,6 @@
 //! PATCH is an address, not an input token. Keep one compact binding per
 //! image, never the projected rows.
-use super::*;
+use super::{trail::STEP, *};
 use crate::core::inkling_encoding::END;
 
 #[derive(Eq, PartialEq)]
@@ -204,6 +204,9 @@ impl Recovery {
         {
             parent = common;
         }
+        // Every chat begins with the same few tokens. That alone does not make
+        // it the conversation of this lane: a new one saves its own positions.
+        let reach = old.map_or(parent, |l| l.reach(common).max(parent));
         let live = old.filter(|l| l.current(t));
         let lcp = live.map_or(0, |_| common);
         let source = if live.is_some() && lcp == t.position() {
@@ -216,6 +219,7 @@ impl Recovery {
         {
             Source::Predecessor
         } else if parent > 0
+            && reach >= STEP
             && common >= parent
             && (ids.len() > parent
                 || old
@@ -230,7 +234,7 @@ impl Recovery {
         // still inside this prompt, which is never before `parent`.
         let held = match source {
             Source::Live | Source::Predecessor => lcp,
-            Source::Ancestor => old.map_or(parent, |l| l.reach(common).max(parent)),
+            Source::Ancestor => reach,
             _ => 0,
         };
         (source, lcp, parent, held)

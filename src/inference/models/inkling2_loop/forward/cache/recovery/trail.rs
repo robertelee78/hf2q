@@ -6,7 +6,7 @@ use super::*;
 /// The end of the last turn and the end of the last long prompt.
 pub(in super::super) const TRAIL: usize = 2;
 /// Reading fewer tokens again costs less than another copy of the rings.
-const STEP: usize = 512;
+pub(super) const STEP: usize = 512;
 
 impl Ledger {
     /// The furthest trail position inside the first `common` tokens.
