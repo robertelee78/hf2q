@@ -161,17 +161,25 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
         return Ok((gguf_storage::prepare(gguf)?, None));
     }
     let directory = tempfile::tempdir()?;
+    let mut damaged = None;
     for (index, candidate) in super::super::large_files(repository, revision, model)?.into_iter().enumerate() {
         // Like the loader, pass over a file that cannot be read.
-        let Ok(bytes) = readable_header(&AuthenticatedHubFile {
+        let bytes = match readable_header(&AuthenticatedHubFile {
             repository,
             revision,
             filename: &candidate.filename,
             bytes: candidate.bytes,
             sha256: &candidate.sha256,
             kind: "GGUF",
-        })? else {
-            continue;
+        }) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => continue,
+            // A damaged local copy matters only if no other file is the table.
+            Err(error) if matches!(error.downcast_ref(), Some(SetError::Payload(_))) => {
+                damaged.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let path = directory.path().join(format!("{index}.gguf"));
         sparse(&path, candidate.bytes, &bytes)?;
@@ -179,6 +187,9 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
             let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
             return Ok((gguf_storage::prepare(gguf)?, Some(candidate)));
         }
+    }
+    if let Some(error) = damaged {
+        return Err(error);
     }
     Ok((gguf_storage::prepare(gguf)?, None))
 }
