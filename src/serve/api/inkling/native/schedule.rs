@@ -168,6 +168,10 @@ impl Active<'_> {
             },
         };
         let outcome = job.delivery.finish_sample(record, trace, done)?;
+        if finish_reason == "length" {
+            // A cut answer is no boundary to go on from, but its prompt is.
+            execution.keep_prompt()?;
+        }
         self.publish = matches!(outcome, Sample::Finished) && finish_reason != "length";
         Ok(outcome)
     }

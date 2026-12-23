@@ -53,7 +53,7 @@ impl Recovery {
 }
 
 impl Turn<'_, '_> {
-    /// A cancelled turn keeps the prompt it has read, never what it wrote.
+    /// A cancelled or cut turn keeps the prompt it read, never what it wrote.
     pub(crate) fn keep_prompt(&mut self) -> Result<()> {
         let (Some(pending), Some(session)) = (self.pending.take(), self.session) else {
             return Ok(());
