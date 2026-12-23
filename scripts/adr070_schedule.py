@@ -47,6 +47,8 @@ class Service(Recorder):
 
     def send(self, label, messages, expected, session=None, warm=False):
         self.client.label = label
+        # Requests without a session share prefixes; a cold one needs its own.
+        session = session or uuid.uuid4().hex
         answer, finish, usage, _ = self.ask(messages, session=session, stream=True,
             reasoning_effort='none', temperature=0, max_tokens=40)
         cached = usage['prompt_tokens_details']['cached_tokens']
