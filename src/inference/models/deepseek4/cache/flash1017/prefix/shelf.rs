@@ -32,9 +32,10 @@ pub(super) struct Shelf {
 impl Shelf {
     /// Space one prompt's copies by a quarter of their depth. Narrow chunks
     /// then leave at most eight, and cannot evict every other opening.
-    pub(super) fn save(&mut self, cache: &Cache, key: Key) -> Result<()> {
+    pub(super) fn save(&mut self, cache: &Cache, key: &Key) -> Result<()> {
         let position = cache.position();
-        if key.vision.is_some() || cache.poisoned || !(SHALLOWEST..=DEEPEST).contains(&position) {
+        if !key.pictures.before(position).is_empty()
+            || cache.poisoned || !(SHALLOWEST..=DEEPEST).contains(&position) {
             return Ok(());
         }
         self.clock += 1;
@@ -42,7 +43,7 @@ impl Shelf {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.key == key && e.tokens == tokens)
+            .find(|e| e.key.same_model(key) && e.tokens == tokens)
         {
             entry.used = self.clock;
             return Ok(());
@@ -50,7 +51,7 @@ impl Shelf {
         let previous = self
             .entries
             .iter()
-            .filter(|e| e.key == key && tokens.starts_with(&e.tokens))
+            .filter(|e| e.key.same_model(key) && tokens.starts_with(&e.tokens))
             .map(|e| e.tokens.len())
             .max();
         if previous.is_some_and(|n| position - n < position / 4) {
@@ -81,7 +82,7 @@ impl Shelf {
         })?;
         tracing::debug!(position, bytes = total, "Flash-1017 shared prompt opening saved");
         self.entries.push(Opening {
-            key,
+            key: key.clone(),
             tokens: tokens.to_vec(),
             progress: cache.progress(),
             bytes,
@@ -90,11 +91,13 @@ impl Shelf {
         Ok(())
     }
 
-    fn find(&self, input: &[u32], key: Key) -> Option<usize> {
+    fn find(&self, input: &[u32], key: &Key) -> Option<usize> {
         (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                e.key == key
+                e.key.same_model(key)
+                    // An opening holds text only.
+                    && key.pictures.before(e.tokens.len()).is_empty()
                     && input.len().saturating_sub(e.tokens.len()) > WINDOW_REPLAY
                     && input.starts_with(&e.tokens)
             })
@@ -102,13 +105,13 @@ impl Shelf {
     }
 
     /// Tokens that [`Self::resume`] would restore.
-    pub(super) fn depth(&self, input: &[u32], key: Key) -> usize {
+    pub(super) fn depth(&self, input: &[u32], key: &Key) -> usize {
         self.find(input, key).map_or(0, |i| self.entries[i].tokens.len())
     }
 
     /// Install the longest opening of `input`, leaving a complete replay
     /// window to run. Returns false without touching the slot on a miss.
-    pub(super) fn resume(&mut self, cache: &mut Cache, input: &[u32], key: Key) -> Result<bool> {
+    pub(super) fn resume(&mut self, cache: &mut Cache, input: &[u32], key: &Key) -> Result<bool> {
         let Some(hit) = self.find(input, key) else {
             return Ok(false);
         };

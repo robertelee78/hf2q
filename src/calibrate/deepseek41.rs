@@ -51,7 +51,7 @@ pub(super) fn cold(
         ids,
         &EncodeOptions::new(ThinkingMode::Chat),
         None,
-        None,
+        &Default::default(),
         |model, chunk, remaining, scratch| model.calibration_chunk(chunk, remaining, scratch, hook),
     );
     session.reset()?;

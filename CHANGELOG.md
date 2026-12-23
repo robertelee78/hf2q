@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - One agent on a Qwen3.8 27B file decodes faster. A conversation that decodes alone no longer computes padding rows, and a lone drafting conversation checks its draft in 8 rows instead of 32. Text can differ at near-ties when another agent joins or leaves.
 - Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding.
+- A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
+- DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
+
+### Fixed
+
+- On Gemma 4, a conversation with a picture failed with a server error (HTTP 500) after a tool call. Versions 0.1.29 to 0.1.39 have this fault.
+
+### Fixed
+
+- When a Qwen answer reaches its thinking limit, the next turn normally reuses the cached answer. Before, the answer was read again.
+- `--glp` on Qwen 3.5, 3.6 and 3.8 now steers every layer in requests with temperature 0, no repetition penalty and no tools. On some files, such as Q4_K_M, only one layer in every two or four was steered. A file that steers the last layer now also steers it in the first token.
 
 ## [0.1.39]
 
