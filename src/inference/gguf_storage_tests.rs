@@ -322,7 +322,7 @@ fn detached_table_follows_the_download_order_and_the_selected_revision() {
     let (first, second) = (revision("aaa").join("Q4/model.gguf"), revision("bbb").join("Q4/model.gguf"));
 
     // Elsewhere, then above, then beside, whatever the sizes.
-    for (place, rows) in [("tables/shared-00001-of-00001.gguf", 9), ("table.gguf", 5), ("Q4/table.gguf", 2)] {
+    for (place, rows) in [("tables/shared-00008-of-00009.gguf", 9), ("table.gguf", 5), ("Q4/table.gguf", 2)] {
         table_file(&revision("aaa").join(place), rows);
         assert_eq!(detached_engram(&first).unwrap(), Some(revision("aaa").join(place)));
     }
@@ -332,6 +332,9 @@ fn detached_table_follows_the_download_order_and_the_selected_revision() {
         hosted.map(|(name, _)| name),
         ["Q4/large.gguf", "Q4/table.gguf", "table.gguf", "tables/shared.gguf"]
     );
+
+    // A revision never borrows the table of another one.
+    assert_eq!(detached_engram(&second).unwrap(), None);
 
     // A link from outside names no revision, so two different tables refuse.
     table_file(&revision("bbb").join("table.gguf"), 4);
@@ -343,6 +346,6 @@ fn detached_table_follows_the_download_order_and_the_selected_revision() {
     assert_eq!(detached_engram(&second).unwrap(), Some(revision("bbb").join("table.gguf")));
 
     // A managed set records its revision.
-    std::fs::write(outside.with_file_name("binding.json"), br#"{"revision":"bbb"}"#).unwrap();
+    std::fs::write(outside.with_file_name("binding.json"), br#"{"revision":"bbb","source":{"kind":"hub"}}"#).unwrap();
     assert_eq!(detached_engram(&outside).unwrap(), Some(revision("bbb").join("table.gguf")));
 }

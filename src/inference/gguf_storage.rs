@@ -58,10 +58,8 @@ fn detached_engram(model: &Path) -> Result<Option<PathBuf>> {
     let real = model.canonicalize().ok();
     for link in [Some(model.clone()), real.clone()].into_iter().flatten() {
         if let Some(root) = revision_root(&link) {
-            if let Some(table) = revision_table(root, &link) {
-                return Ok(Some(table));
-            }
-            continue;
+            // Another revision may have changed its table with the same model.
+            return Ok(revision_table(root, &link));
         }
         for folder in link.ancestors().skip(1).take(2) {
             let tables = distinct(files(folder).into_iter().filter(|path| holds_only_engram(path)));
@@ -159,10 +157,7 @@ fn revision_links(model: &Path) -> Vec<PathBuf> {
         .collect();
     let chosen = model.parent().and_then(crate::serve::managed_artifacts::sets::bound_revision);
     if let Some(chosen) = chosen {
-        let of_chosen = |link: &PathBuf| revision_root(link).is_some_and(|root| root.ends_with(&chosen));
-        if links.iter().any(of_chosen) {
-            links.retain(of_chosen);
-        }
+        links.retain(|link| revision_root(link).is_some_and(|root| root.ends_with(&chosen)));
     }
     links
 }

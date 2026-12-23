@@ -2727,9 +2727,9 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
-/// Whole files of a repository large enough to be an Engram table, in the order
+/// Files of a repository large enough to be an Engram table, in the order
 /// that the loader prefers them for `model`: 768 million rows of 256 values take over 20 GB at one bit each.
-fn lone_large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
+fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
@@ -2737,7 +2737,6 @@ fn lone_large_files(repository: &str, revision: &str, model: &str) -> anyhow::Re
     let mut files = Vec::new();
     for filename in inventory.iter().filter(|name| {
         name.to_ascii_lowercase().ends_with(".gguf")
-            && gguf_set::split_name(name).is_none_or(|(_, _, count)| count == 1)
     }) {
         let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
         if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {

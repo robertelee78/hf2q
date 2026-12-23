@@ -68,6 +68,12 @@ fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8
 
 /// Read as much of one member as its header needs, and no tensor data.
 fn header(file: &AuthenticatedHubFile<'_>) -> Result<Vec<u8>> {
+    readable_header(file)?
+        .map_err(|error| anyhow::anyhow!("invalid GGUF header in {}: {error}", file.filename))
+}
+
+/// The outer error is a failed read; the inner one is a file that is no GGUF.
+fn readable_header(file: &AuthenticatedHubFile<'_>) -> Result<Result<Vec<u8>, String>> {
     let limit = file.bytes.min(HEADER_LIMIT);
     let mut end = limit.min(FIRST_READ);
     let mut bytes = fetch(file, 0, end)?;
@@ -75,10 +81,10 @@ fn header(file: &AuthenticatedHubFile<'_>) -> Result<Vec<u8>> {
         match split::header_len(&bytes) {
             Ok(length) => {
                 bytes.truncate(length);
-                return Ok(bytes);
+                return Ok(Ok(bytes));
             }
             Err(error) if end == limit || error != super::super::gguf_probe::INCOMPLETE => {
-                anyhow::bail!("invalid GGUF header in {}: {error}", file.filename);
+                return Ok(Err(error));
             }
             Err(_) => {
                 let next = (end * 2).min(limit);
@@ -155,15 +161,18 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
         return Ok((gguf_storage::prepare(gguf)?, None));
     }
     let directory = tempfile::tempdir()?;
-    for (index, candidate) in super::super::lone_large_files(repository, revision, model)?.into_iter().enumerate() {
-        let bytes = header(&AuthenticatedHubFile {
+    for (index, candidate) in super::super::large_files(repository, revision, model)?.into_iter().enumerate() {
+        // Like the loader, pass over a file that cannot be read.
+        let Ok(bytes) = readable_header(&AuthenticatedHubFile {
             repository,
             revision,
             filename: &candidate.filename,
             bytes: candidate.bytes,
             sha256: &candidate.sha256,
             kind: "GGUF",
-        })?;
+        })? else {
+            continue;
+        };
         let path = directory.path().join(format!("{index}.gguf"));
         sparse(&path, candidate.bytes, &bytes)?;
         if gguf_storage::holds_only_engram(&path) {
