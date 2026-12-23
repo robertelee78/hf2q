@@ -28,7 +28,7 @@ One scheduler turn advances every eligible decoding slot (2–4 rows by default)
   A turn with an active DeltaNet capture is serial.
 - **Width.** Lanes are sorted by slot and capped at `HF2Q_QWEN_JOINT_DECODE_MAX_ROWS` (2..8, default 4). The padded `mul_mv_ext` mode caps at 4 whatever the setting, so its packed width is always 4.
   - Exact mode: fewer than two eligible lanes keep the whole turn serial, including MTP K3 and history speculation, and eligible lanes beyond the cap stay serial. Both are bitwise equal to the joint row.
-  - Padded mode on workers with two or more slots (#717, `HF2Q_QWEN_JOINT_SOLO`, default on): every eligible lane runs, in scheduler order, in consecutive joint steps of at most the cap. A lone lane runs a one-lane padded step when its serial tick would be the ordinary target forward (no MTP or history state). A lone speculating lane keeps its serial K3 or history round. Design: `docs/research/adr063-qwen-n4-solo-joint-717.md`.
+  - Padded mode on workers with two or more slots (#717, `HF2Q_QWEN_JOINT_SOLO`, default on): every eligible lane runs, in scheduler order, in consecutive joint steps of at most the cap. Until v0.1.40 a lone lane ran a one-lane padded step; since then it runs the serial forward (#1374), about twice as fast on low-bit files, and near-tie tokens can again depend on who shares the turn. A lone speculating lane keeps its serial K3 or history round. Design: `docs/research/adr063-qwen-n4-solo-joint-717.md`.
 - **Per-lane execution.**
   - Each lane prepares exactly the inputs its serial tick would feed the target (`Qwen35DecodeState::prepare_joint_tick`).
   - The step runs under one supervisor lease.
