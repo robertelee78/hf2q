@@ -297,9 +297,11 @@ pub(super) fn inspect(
         None => gguf.shard_info(0).and_then(|s| s.path.clone())
             .context("DeepSeek-V4.1 requires file-backed weights")?,
     };
+    // Look for a drafter only if one would be used.
+    let drafting = Routes::resolve(cfg.num_hidden_layers, Some(""), serving)?.speculation.value;
     let beside = match &bundle {
-        Some(_) => None,
-        None => find_drafter(gguf, &first_shard),
+        None if drafting => find_drafter(gguf, &first_shard),
+        _ => None,
     };
     let manifest = bundle.as_ref().map(ResolvedSplitBundle::manifest);
     let drafter = manifest.and_then(|m| m.companions.iter()
@@ -497,10 +499,13 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
 /// several of them.
 pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
     if let Some((path, draft)) = drafter_beside(text, first_shard) {
-        tracing::info!(path = %path.display(), "using the DSpark drafter beside the model");
+        tracing::info!("using the DSpark drafter {} beside the model", shown(&path));
         return Some(draft);
     }
-    // Any drafter of this checkpoint fits, whoever published it.
+    // Any drafter that fits keeps the answers exact, whoever published it. One
+    // from the model's own repository or publisher is likelier to guess well.
+    let own = hub_repository(first_shard).unwrap_or_default();
+    let publisher = |repository: &str| repository.split('/').next().map(str::to_owned);
     let folders = |parent: PathBuf| {
         std::fs::read_dir(parent).into_iter().flatten().filter_map(|entry| Some(entry.ok()?.path()))
     };
@@ -508,14 +513,34 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
         .flat_map(|repository| folders(repository.join("snapshots")))
         .flat_map(|snapshot| [snapshot.join("dspark"), snapshot])
         .collect();
-    cached.sort();
+    cached.sort_by_cached_key(|folder| {
+        let repository = hub_repository(folder).unwrap_or_default();
+        (repository != own, publisher(&repository) != publisher(&own), folder.clone())
+    });
     let (path, draft) = first_drafter(text, cached, |_, _| ())?;
     tracing::info!(
         target: crate::inference::models::route_default::AUDIT_TARGET,
         "no usable drafter lies beside the model; using {} from this machine",
-        path.display()
+        shown(&path)
     );
     Some(draft)
+}
+
+/// The repository that a file or folder of the Hugging Face cache belongs to.
+fn hub_repository(path: &Path) -> Option<String> {
+    path.iter()
+        .rev()
+        .find_map(|part| part.to_str()?.strip_prefix("models--"))
+        .map(|name| name.replacen("--", "/", 1))
+}
+
+/// A file as a log may name it: without the folders of this machine.
+fn shown(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    match hub_repository(path) {
+        Some(repository) => format!("{repository}/{name}"),
+        None => name.into_owned(),
+    }
 }
 
 /// Next to the model or in a `dspark` folder.
@@ -525,7 +550,7 @@ pub(super) fn drafter_beside(text: &GgufFile, first_shard: &Path) -> Option<(Pat
         .flat_map(|folder| [folder.join("dspark"), folder].into_iter().rev())
         .collect();
     first_drafter(text, folders, |path, error| {
-        tracing::warn!("skipping drafter {}: {error:#}", path.display());
+        tracing::warn!("skipping drafter {}: {error:#}", shown(path));
     })
 }
 
@@ -543,7 +568,10 @@ fn first_drafter(
         .filter(|path| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
             // One that is named a drafter and is not one deserves a warning.
-            name.ends_with(".gguf") && (name.contains("dspark") || counts_like_a_drafter(path))
+            // Opening something else, such as a pipe, could wait forever.
+            name.ends_with(".gguf")
+                && path.metadata().is_ok_and(|entry| entry.is_file())
+                && (name.contains("dspark") || counts_like_a_drafter(path))
         })
         .collect();
     // Nearest folder first, then unquantized, then a stable order.
@@ -584,8 +612,8 @@ fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
     .remove(0)
     .context("the drafter changed while it was read")?;
     ensure!(
-        !crate::input::hf_download::discard_corrupt_blob(path, &digest),
-        "the downloaded drafter was damaged and has been removed"
+        crate::input::hf_download::corrupt_blob(path, &digest).is_none(),
+        "the downloaded file is damaged; delete it and download it again"
     );
     ensure!(file[0].is_stable()?, "the drafter was replaced while it was read");
     // Restored projections are held unquantized.
