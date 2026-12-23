@@ -2,6 +2,7 @@
 
 use super::forward_mlx_shared::MlxQWeight;
 use super::gpu::QuantWeightInfo;
+use crate::inference::native_codecs::projection_runs;
 use anyhow::Result;
 use mlx_native::{DType, GgmlType, MlxBuffer};
 use std::collections::BTreeSet;
@@ -99,17 +100,7 @@ pub(crate) fn native_gguf_matrix_row_bytes(ggml_dtype: GgmlType, cols: usize) ->
         GgmlType::BF16 => cols
             .checked_mul(DType::BF16.size_of())
             .ok_or_else(|| anyhow::anyhow!("BF16 GGUF matrix row byte extent overflow")),
-        GgmlType::Q4_0
-        | GgmlType::Q5_0
-        | GgmlType::Q8_0
-        | GgmlType::Q2_K
-        | GgmlType::Q3_K
-        | GgmlType::Q4_K
-        | GgmlType::Q5_K
-        | GgmlType::Q6_K
-        | GgmlType::Q5_1
-        | GgmlType::IQ4_NL
-        | GgmlType::IQ4_XS => {
+        block if projection_runs(block) => {
             let cols = u32::try_from(cols)
                 .map_err(|_| anyhow::anyhow!("native GGUF matrix columns exceed u32"))?;
             usize::try_from(mlx_native::ggml_packed_row_bytes(ggml_dtype, cols)?)
@@ -139,17 +130,7 @@ pub(crate) fn native_gguf_buffer_dtype(ggml_dtype: GgmlType) -> Result<DType> {
         GgmlType::F32 => Ok(DType::F32),
         GgmlType::F16 => Ok(DType::F16),
         GgmlType::BF16 => Ok(DType::BF16),
-        GgmlType::Q4_0
-        | GgmlType::Q5_0
-        | GgmlType::Q8_0
-        | GgmlType::Q2_K
-        | GgmlType::Q3_K
-        | GgmlType::Q4_K
-        | GgmlType::Q5_K
-        | GgmlType::Q6_K
-        | GgmlType::Q5_1
-        | GgmlType::IQ4_NL
-        | GgmlType::IQ4_XS => Ok(DType::U8),
+        block if projection_runs(block) => Ok(DType::U8),
         other => anyhow::bail!(
             "native GGUF matrix codec {other:?} is not admitted; no transform fallback is allowed"
         ),

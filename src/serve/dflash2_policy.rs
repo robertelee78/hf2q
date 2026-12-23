@@ -579,6 +579,7 @@ fn route_commitment(
 /// [experts, rows, columns] order. Completion metadata, not this prediction,
 /// authorizes the ledger's source-free transition.
 fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
+    use crate::inference::models::qwen35::canonical_experts::expert_types_are_prepared;
     let mut bytes = CanonicalCommitment::default();
     if crate::quantize::imatrix::is_active() {
         return bytes;
@@ -597,8 +598,7 @@ fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
         let role = |leaf: &str, n: usize, k: usize| {
             let name = format!("blk.{layer}.{leaf}.weight");
             facts.tensors.iter().find(|tensor| tensor.name == name)
-                .filter(|tensor| k_quant(tensor.ggml_type)
-                    && tensor.shape == [experts, n, k]
+                .filter(|tensor| tensor.shape == [experts, n, k]
                     && (experts as u64).checked_mul(n as u64)
                         .and_then(|rows| rows.checked_mul(k as u64 / 32))
                         .is_some_and(|threads| threads <= u64::from(u32::MAX)))
@@ -608,8 +608,8 @@ fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
             role("ffn_up_exps", intermediate, hidden),
             role("ffn_down_exps", hidden, intermediate),
         ) else { continue };
-        if gate.ggml_type != up.ggml_type {
-            continue; // the production raw loader refuses this domain
+        if !expert_types_are_prepared([gate.ggml_type, up.ggml_type, down.ggml_type]) {
+            continue;
         }
         for tensor in [gate, up, down] {
             let blocks = tensor.shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64))
@@ -842,11 +842,15 @@ fn qualify(
             "the scheduler is not SlotAware".to_owned(),
         ));
     };
-    if !(1..=MAX_DFLASH2_SLOTS).contains(&slots) {
-        return Err(Unqualified::Refused(format!(
+    // Fewer slots help only a target that has a drafter.
+    let served = |descriptor, class| {
+        if (1..=MAX_DFLASH2_SLOTS).contains(&slots) {
+            return Ok((descriptor, class));
+        }
+        Err(Unqualified::Refused(format!(
             "DFlash2 supports 1..={MAX_DFLASH2_SLOTS} physical slots, got {slots}"
-        )));
-    }
+        )))
+    };
     let mut candidates = KNOWN_DFLASH2_CHECKPOINTS.iter().filter(|descriptor| {
         matches!(
             descriptor.family_adapter,
@@ -858,7 +862,7 @@ fn qualify(
             .clone()
             .find(|descriptor| descriptor.target_source_sha256 == Some(source_sha256.as_str()))
         {
-            return Ok((descriptor, QualifiedClass::PinnedPair));
+            return served(descriptor, QualifiedClass::PinnedPair);
         }
     }
     let Some(geometry) = facts.geometry.as_ref() else {
@@ -880,7 +884,7 @@ fn qualify(
         }
     });
     match matched {
-        Some(descriptor) => Ok((descriptor, QualifiedClass::SameShapes)),
+        Some(descriptor) => served(descriptor, QualifiedClass::SameShapes),
         None => Err(Unqualified::Refused(format!(
             "the target has neither the source identity nor the shapes of a pinned DFlash2              target ({})",
             nearest.unwrap_or_else(|| "no descriptor for this architecture".to_owned())
@@ -924,9 +928,9 @@ fn moe_batched_refusal(facts: &TargetFacts) -> Option<String> {
             }
             for leaf in ["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"] {
                 let tensor = tensor(leaf)?;
-                if !k_quant(tensor.ggml_type) {
+                if !crate::inference::native_codecs::projection_runs(tensor.ggml_type) {
                     return Err(format!(
-                        "{} is {:?}, not Q4_K or Q6_K",
+                        "{} is {:?}, which has no batched kernel",
                         tensor.name, tensor.ggml_type
                     ));
                 }
@@ -1916,23 +1920,31 @@ pub(crate) fn admission_bytes(
     config: Option<&crate::serve::multi_model::EngineConfig>,
 ) -> Option<u64> {
     let gguf = crate::inference::gguf_storage::open(path).ok()?;
-    let facts = TargetFacts::read(
-        &gguf,
-        config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
-            config.engine_mode
-        }),
-        config.is_some_and(|config| config.dwq_overlay_path.is_some()),
-        config.and_then(|config| config.requested_context),
-    ).ok()?;
-    let env = route_profile::process_value;
+    let fitted = config.and_then(|config| crate::serve::fit_slots(&gguf, config));
     let host = host_routes();
-    Some(
-        facts
-            .model_file_bytes
-            .saturating_add(route_upper_bound(&facts, &env, &|name| {
-                host_switch_refusal(&host, name)
-            })),
-    )
+    let bound = |config: Option<&crate::serve::multi_model::EngineConfig>| {
+        let facts = TargetFacts::read(
+            &gguf,
+            config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
+                config.engine_mode
+            }),
+            config.is_some_and(|config| config.dwq_overlay_path.is_some()),
+            config.and_then(|config| config.requested_context),
+        ).ok()?;
+        let env = route_profile::process_value;
+        Some(
+            facts
+                .model_file_bytes
+                .saturating_add(route_upper_bound(&facts, &env, &|name| {
+                    host_switch_refusal(&host, name)
+                })),
+        )
+    };
+    // A load whose drafter turns out to be missing keeps the slots asked for.
+    match &fitted {
+        Some((fitted, _)) => Some(bound(Some(fitted))?.max(bound(config)?)),
+        None => bound(config),
+    }
 }
 
 /// Drafter, plane and scratch bytes of the fullest route the policy could
@@ -2014,16 +2026,28 @@ pub(crate) fn resolve_for_load(
     resolve_with(&gguf, config, resident_bytes, &HubDrafterStore)
 }
 
+/// Whether a load would draft, by the same decision. A drafter that `serve`
+/// would download first counts as there.
+pub(crate) fn would_draft(
+    gguf: &GgufFile,
+    config: &crate::serve::multi_model::EngineConfig,
+) -> bool {
+    resolve_with(gguf, config, 0, &LocalDrafterStore { downloads: true })
+        .is_ok_and(|selection| selection.selected())
+}
+
 /// The decision a load would take now, for `info`: nothing is downloaded.
 pub(crate) fn preview(
     gguf: &GgufFile,
     config: &crate::serve::multi_model::EngineConfig,
 ) -> Result<Selection> {
-    resolve_with(gguf, config, 0, &LocalDrafterStore)
+    resolve_with(gguf, config, 0, &LocalDrafterStore { downloads: false })
 }
 
-/// The Hugging Face cache as it is.
-struct LocalDrafterStore;
+/// The Hugging Face cache as it is; with `downloads`, as `serve` leaves it.
+struct LocalDrafterStore {
+    downloads: bool,
+}
 
 impl DrafterStore for LocalDrafterStore {
     fn cached(&self, descriptor: &DFlash2CheckpointDescriptor) -> Option<(PathBuf, PathBuf)> {
@@ -2034,6 +2058,9 @@ impl DrafterStore for LocalDrafterStore {
         &self,
         _descriptor: &DFlash2CheckpointDescriptor,
     ) -> std::result::Result<(PathBuf, PathBuf), String> {
+        if self.downloads {
+            return Ok(Default::default());
+        }
         Err("not downloaded yet; serve downloads it".to_owned())
     }
 
@@ -2051,6 +2078,9 @@ impl DrafterStore for LocalDrafterStore {
         config_path: &Path,
         target: DFlash2TargetShape<'_>,
     ) -> std::result::Result<(), String> {
+        if config_path.as_os_str().is_empty() {
+            return Ok(()); // The pinned drafter, still to be downloaded.
+        }
         HubDrafterStore.bind(descriptor, config_path, target)
     }
 }

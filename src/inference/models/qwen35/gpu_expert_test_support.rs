@@ -25,13 +25,13 @@ pub(super) fn complete_experts(
     let gate = GgmlQuantizedMatmulIdParams {
         n_tokens: 1, top_k: 1, n: shape.moe_intermediate_size, k: shape.hidden_size,
         n_experts: shape.num_experts, expert_stride: weights.expert_gate_stride,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
     };
     let requests = vec![
         GroupedM8Preparation { source: source(raw.gate), params: gate },
         GroupedM8Preparation {
             source: source(raw.up),
-            params: GgmlQuantizedMatmulIdParams { expert_stride: weights.expert_up_stride, ..gate },
+            params: GgmlQuantizedMatmulIdParams { expert_stride: weights.expert_up_stride, ggml_type: weights.ggml_type_up, ..gate },
         },
         GroupedM8Preparation {
             source: source(raw.down),

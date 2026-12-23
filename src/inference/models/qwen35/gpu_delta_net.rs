@@ -784,6 +784,11 @@ pub fn apply_proj_with_ggml_type(
             quantized_matmul_ggml(encoder, registry, device, input, weight, &mut dst, &params)
                 .with_context(|| format!("quantized_matmul_ggml {ggml_type:?}"))?;
         }
+        DType::F16 => {
+            crate::inference::native_codecs::project_f16(
+                encoder, registry, device, input, weight, &dst, seq_len, in_features, out_features,
+            )?;
+        }
         DType::BF16 => {
             if input.dtype() != DType::F32 || dst.dtype() != DType::F32 {
                 return Err(anyhow!(
@@ -1163,6 +1168,11 @@ pub fn apply_proj_into_with_ggml_type(
             };
             quantized_matmul_ggml(encoder, registry, device, input, weight, dst, &params)
                 .with_context(|| format!("quantized_matmul_ggml {ggml_type:?} (arena)"))?;
+        }
+        DType::F16 => {
+            crate::inference::native_codecs::project_f16(
+                encoder, registry, device, input, weight, dst, seq_len, in_features, out_features,
+            )?;
         }
         DType::BF16 => {
             if input.dtype() != DType::F32 || dst.dtype() != DType::F32 {

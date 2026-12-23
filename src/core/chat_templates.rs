@@ -96,6 +96,18 @@ pub fn arch_default_chat_template(arch: &str) -> Option<&'static str> {
     }
 }
 
+/// `{% generation %}` blocks only mark assistant text for training masks. They
+/// print their contents, as `{% if true %}` does.
+pub(crate) fn without_generation_marks(template: &str) -> std::borrow::Cow<'_, str> {
+    static MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").expect("valid pattern")
+    });
+    MARK.replace_all(template, |mark: &regex::Captures| {
+        let block = if mark.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {block} {}%}}", &mark[1], &mark[3])
+    })
+}
+
 /// The template to serve a model with: the file's own when it works, otherwise
 /// the family's, with one line that says why. A model never stops for its
 /// template. `None` for families whose chat encoding is built in.
@@ -110,15 +122,18 @@ pub fn serving_chat_template(
     };
     let problem = match embedded {
         None => "the file has no chat template".to_owned(),
-        Some(template) => match validate_tool_chat_template(arch, template).and_then(|()| {
-            minijinja::Environment::new()
-                .template_from_str(template)
-                .map(drop)
-                .map_err(|error| format!("it does not parse: {error}"))
-        }) {
-            Ok(()) => return Some((template.to_owned(), None)),
-            Err(error) => format!("the file's chat template cannot be used ({error})"),
-        },
+        Some(template) => {
+            let template = without_generation_marks(template);
+            match validate_tool_chat_template(arch, &template).and_then(|()| {
+                minijinja::Environment::new()
+                    .template_from_str(&template)
+                    .map(drop)
+                    .map_err(|error| format!("it does not parse: {error}"))
+            }) {
+                Ok(()) => return Some((template.into_owned(), None)),
+                Err(error) => format!("the file's chat template cannot be used ({error})"),
+            }
+        }
     };
     Some((
         family.to_owned(),
