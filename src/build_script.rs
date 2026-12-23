@@ -51,12 +51,10 @@ fn checkout_sha(manifest_dir: &Path) -> Option<String> {
     if top.canonicalize().ok()? != manifest_dir.canonicalize().ok()? {
         return None;
     }
-    // This log grows with every commit, checkout and merge.
+    // This log grows with every commit, checkout and merge. A repository that
+    // keeps none is built anew each time, because Cargo treats it as changed.
     if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
-        let log = manifest_dir.join(log);
-        if log.is_file() {
-            println!("cargo:rerun-if-changed={}", log.display());
-        }
+        println!("cargo:rerun-if-changed={}", manifest_dir.join(log).display());
     }
     exact_git_sha(&git(&["rev-parse", "HEAD"])?)
 }

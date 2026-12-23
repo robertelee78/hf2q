@@ -904,6 +904,7 @@ fn plan_remote_native_product_bytes(
         // Qwen-shaped ViT planner.
         crate::convert::cli_driver::plan_projector_output_bytes(
             hf_dir,
+            selector,
             reference,
             source_sha256.to_owned(),
             (!projector_only).then_some("00000000-0000-0000-0000-000000000000"),

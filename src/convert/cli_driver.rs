@@ -543,17 +543,19 @@ pub(crate) fn plan_text_output_bytes(
 /// before the family-correct converter ever ran.
 pub(crate) fn plan_projector_output_bytes(
     hf_dir: &Path,
+    selector: &QuantSelector,
     reference: crate::input::hf_reference::ResolvedHfModelReference,
     source_sha256: String,
     pair_generation: Option<&str>,
 ) -> Result<u64, ConvertError> {
     let remote_source = RemoteConversionSource::from_planning_identity(reference, source_sha256)?;
-    plan_projector_output_bytes_for_source(hf_dir, Some(remote_source), pair_generation)
+    plan_projector_output_bytes_for_source(hf_dir, selector, Some(remote_source), pair_generation)
 }
 
 /// Family-dispatched projector size plan for an already-identified source.
 pub(super) fn plan_projector_output_bytes_for_source(
     hf_dir: &Path,
+    selector: &QuantSelector,
     remote_source: Option<RemoteConversionSource>,
     pair_generation: Option<&str>,
 ) -> Result<u64, ConvertError> {
@@ -563,10 +565,7 @@ pub(super) fn plan_projector_output_bytes_for_source(
     })?;
     match paired::projector_emitter(detect_arch(&config)?)? {
         paired::ProjectorEmitter::Deepseek41Mapper => {
-            let source = HfModelSource::open_projector(
-                hf_dir,
-                &QuantSelector::Deepseek41(super::quant_selector::Deepseek41Profile::Lossless),
-            )?;
+            let source = HfModelSource::open_projector(hf_dir, selector)?;
             deepseek41_projector::ProjectorPlan::new(&source)?.planned_output_bytes(
                 remote_source.as_ref().map(RemoteConversionSource::source_sha256),
                 pair_generation,
