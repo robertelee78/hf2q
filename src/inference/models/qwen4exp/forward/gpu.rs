@@ -9,7 +9,10 @@ use mlx_native::{
         dense_matvec_f32_rows::dispatch_dense_matvec_f32_rows,
         dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params},
         dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params},
-        quantized_matmul_ggml::{quantized_matmul_ggml, GgmlQuantizedMatmulParams},
+        quantized_matmul_ggml::{
+            quantized_matmul_ggml, quantized_matmul_ggml_column_invariant_mma,
+            GgmlQuantizedMatmulParams,
+        },
         quantized_matmul_id_ggml::*,
     },
     CommandEncoder, GgmlType, KernelArg, KernelRegistry, MTLSize,
@@ -166,7 +169,24 @@ impl Pass<'_, '_> {
     }
 
     /// `y[rows, w.rows] = x[rows, w.width] * w`
+    ///
+    /// The kernels for whole windows round the input to 16 bits. An answer must
+    /// not depend on what else is running, so small windows are done in groups,
+    /// with kernels whose rows do not depend on each other.
     pub fn lin(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        if rows > SMALL {
+            return self.product(w, x, y, rows);
+        }
+        for at in (0..rows).step_by(ROWWISE) {
+            let n = ROWWISE.min(rows - at);
+            let x = x.slice_view((at * w.width * 4) as u64, n * w.width);
+            let y = y.slice_view((at * w.rows * 4) as u64, n * w.rows);
+            self.product(w, &x, &y, n)?;
+        }
+        Ok(())
+    }
+
+    fn product(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
         let Gpu {
             device, registry, ..
         } = &mut *self.gpu;
@@ -211,6 +231,20 @@ impl Pass<'_, '_> {
                         src0_batch: 1,
                         src1_batch: 1,
                     },
+                )?
+            }
+            // Reads the weights once for all rows.
+            ggml_type @ (GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::Q5_0)
+                if rows <= ROWWISE =>
+            {
+                quantized_matmul_ggml_column_invariant_mma(
+                    enc,
+                    registry,
+                    device,
+                    x,
+                    &w.data,
+                    y,
+                    &GgmlQuantizedMatmulParams { m, n, k, ggml_type },
                 )?
             }
             ggml_type => quantized_matmul_ggml(
