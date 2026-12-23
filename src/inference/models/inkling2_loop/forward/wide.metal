@@ -1,5 +1,6 @@
-// Prompt tiles of up to 1024 rows. Values round to BF16 where the one-row
-// kernels round them; the order of the sums differs.
+// Prompt tiles of up to 1024 rows. Unlike the one-row kernels, attention
+// rounds a weight to BF16 before the division by the sum of the weights, not
+// after it, and sums in another order. Other values round where theirs do.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -42,7 +43,7 @@ kernel void inkling_tile_attention(
     threadgroup bfloat profile[16 * ITA_AGES];
     threadgroup bfloat bias[ITA_Q * ITA_AGES];
     threadgroup float scale[ITA_Q];
-    threadgroup int moved[1];
+    threadgroup int moved[8]; // last step that rescaled, by SIMD group
 
     q += (first * 24 + head) * ITA_D;
     rel += (first * 24 + head) * 16;
@@ -70,7 +71,7 @@ kernel void inkling_tile_attention(
     auto acc = blend.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
     ITA_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    if (tid == 0) moved[0] = -1;
+    if (lane == 0) moved[sg] = -1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int low = start + first, high = start + min(first + ITA_Q, rows) - 1;
@@ -132,7 +133,7 @@ kernel void inkling_tile_attention(
                 if (m > peak[j] + 16.0f) {
                     shrink = precise::exp(peak[j] - m);
                     peak[j] = m;
-                    if (lane == 0) moved[0] = step;
+                    if (lane == 0) moved[sg] = step;
                 }
                 float sum = 0;
                 ITA_UNROLL (int i = 0; i < 2; ++i) {
@@ -144,7 +145,7 @@ kernel void inkling_tile_attention(
                 if (lane == 0) scale[local] = shrink;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (moved[0] == step) {
+            if (simd_any(moved[lane & 7] == step)) {
                 ITA_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
                     if (acc.is_valid_element(i)) acc[i] *= scale[acc.get_multidimensional_index(i)[1]];
             }

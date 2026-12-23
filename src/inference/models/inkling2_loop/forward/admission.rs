@@ -363,6 +363,8 @@ pub(super) fn reserve_public(
     wide: bool,
 ) -> Result<(Lease, PublicGeometry)> {
     let request = preflight.request;
+    // The wide kernels read the history in blocks of 64 rows.
+    let wide = wide && request.capacity >= 64;
     let minimum_slots = if request.slots_explicit { request.slots } else { 1 };
     let floor = if request.context_explicit { request.capacity } else { 8192 };
     let priority = if request.context_explicit {
