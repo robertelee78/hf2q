@@ -18517,7 +18517,7 @@ pub(crate) fn qwen35_text_anchor_reuse_limit(
     Some(first.start)
 }
 
-fn qwen35_anchor_vision_compatible(
+pub(crate) fn qwen35_anchor_vision_compatible(
     anchor_fingerprint: Option<[u8; 32]>,
     anchor_tokens: usize,
     request_fingerprint: Option<[u8; 32]>,
