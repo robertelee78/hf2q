@@ -235,7 +235,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
          Main: {main} ({text} text, {vision} vision); separate MTP: {mtp} BF16 (DSpark/Markov)\n\
          Visits: {} logical ({global} global), 24 physical, core [6,18) x3; MTP taps {TAPS:?}\n\
          Experts: {EXPERT_ENCODING}; MXFP8 declared [32,32], stored [1,32] (H only)\n\
-         Operations: header inspection here; use convert --experimental-family inkling2_loop --quant inkling2-source-preserved for the full bundle. Generation, serving, embeddings, vision and drafting not admitted\n\
+         Operations: header inspection here; `hf2q convert` with --quant q8_0, q4_k_m or nvfp4 writes a GGUF to run\n\
          Source-numeric activation authority unestablished; external DFlash2 candidate not admitted",
         visits.0.len()
     ))

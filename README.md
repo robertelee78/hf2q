@@ -342,35 +342,27 @@ For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop
 with the local HF directory to check the main, vision and bundled draft
 headers together. `info` also accepts its metadata-only catalog GGUF.
 
-To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
+Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
 ```bash
 export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant inkling2-source-preserved -o inkling.hf2q.json
-hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
-```
-
-`--dry-run` reports the plan without writing or verifying payloads. Conversion
-checks the official weights, uses at most 4 MiB of tensor staging in addition
-to the catalog, tokenizer and I/O buffers, and publishes all three files together.
-Repeat the same command to verify and reuse a matching bundle; it never overwrites
-a stale one. `info` checks local member and tensor digests, not the HF source.
-The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
-This is not a generic peer export or an inference qualification.
-
-For an ordinary Inkling GGUF, use the experimental public-file path instead:
-
-```bash
-export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant NVFP4 --text-only -o inkling.gguf
+hf2q convert thinkingmachines/Inkling-2-Mini --quant q4_k_m -o inkling.gguf
 hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
 MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
-`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
-GGUF is separate from the source-preserved bundle. Serving also accepts
+A local copy of the source works too: `hf2q convert "$SOURCE" --quant q4_k_m -o inkling.gguf`.
+The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
+and those of layers 20-23 in 8 bits.
+
+| `--quant` | Experts, layers 0-19 | Experts, layers 20-23 | Other large matrices |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | Q8_0 |
+| `nvfp4` | kept as they are | Q8_0 | Q8_0 |
+| `q4_k_m` | kept as they are | Q4_K, output side Q8_0 | Q4_K |
+
+`hf2q convert` says which tensors it kept. The file holds the text model;
+the vision projector is a separate file. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.

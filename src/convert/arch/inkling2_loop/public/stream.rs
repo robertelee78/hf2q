@@ -1,7 +1,7 @@
 use super::plan::{Entry, Source, Transform};
 use super::*;
 use crate::convert::arch::inkling2_loop::catalog::Dtype;
-use crate::quantize::ggml_quants::q8_0;
+use crate::quantize::ggml_quants::{q4_k, q8_0};
 use mlx_native::gguf::inkling::ExpertCodec;
 use std::os::unix::fs::FileExt;
 
@@ -80,13 +80,21 @@ fn emit_values(
     width: usize,
     values: &[f32],
 ) -> Result<()> {
-    if kind == GgmlType::Q8_0 {
-        writer.write_tensor_payload_chunk(index, &q8_0::quantize(values, width, None)?)?;
-    } else {
+    if kind == GgmlType::F32 {
         // Typed host F32 is little endian on all supported Apple Silicon targets.
         writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?;
+    } else {
+        writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?;
     }
     Ok(())
+}
+
+fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
+    Ok(match kind {
+        GgmlType::Q4_K => q4_k::quantize(values, width, None),
+        GgmlType::Q8_0 => q8_0::quantize(values, width, None)?,
+        _ => anyhow::bail!("Inkling conversion does not write {kind:?} matrices"),
+    })
 }
 
 pub(super) fn stream(
@@ -222,7 +230,8 @@ fn expert(
     let mut codes = vec![0; BATCH * step * code_bytes];
     let mut scales = vec![0; BATCH * step * scale_bytes];
     let mut packed = vec![0; BATCH * step * source_stride];
-    let mut values = if entry.kind == GgmlType::Q8_0 {
+    let reencode = entry.kind != GgmlType::NVFP4;
+    let mut values = if reencode {
         vec![0.; BATCH * step * width]
     } else {
         Vec::new()
@@ -258,13 +267,13 @@ fn expert(
                     &scales[row * scale_bytes..][..scale_bytes],
                     wire,
                 )?;
-                if entry.kind == GgmlType::Q8_0 {
+                if reencode {
                     codec.decode_row(wire, &mut values[target * width..][..width])?;
                 }
             }
             let quantized;
-            let output = if entry.kind == GgmlType::Q8_0 {
-                quantized = q8_0::quantize(&values[..physical_rows * width], width, None)?;
+            let output = if reencode {
+                quantized = quantize(entry.kind, &values[..physical_rows * width], width)?;
                 quantized.as_slice()
             } else {
                 &packed[..physical_rows * source_stride]

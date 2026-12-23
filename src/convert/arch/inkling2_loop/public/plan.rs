@@ -87,7 +87,7 @@ pub(crate) fn public_tensor_name(name: &str) -> String {
     name
 }
 
-pub(super) fn plan(catalog: &Catalog, mixed: bool) -> Result<Vec<Entry<'_>>> {
+pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>> {
     let mut entries = Vec::new();
     for (name, tensor) in catalog {
         if tensor.component != Component::Text || tensor.group == Group::Companion {
@@ -143,14 +143,15 @@ pub(super) fn plan(catalog: &Catalog, mixed: bool) -> Result<Vec<Entry<'_>>> {
                     && !tensor.destination.contains("_sconv.")
                     && !tensor.destination.contains("attn_rel_logits")
                     && !tensor.destination.ends_with(".ffn_gate_inp.weight");
+                let dims = shape.into_iter().rev().collect::<Vec<_>>();
                 entries.push(Entry {
                     name: destination,
-                    dims: shape.into_iter().rev().collect(),
                     kind: if quantizable {
-                        GgmlType::Q8_0
+                        profile.matrix(dims[0] as usize)
                     } else {
                         GgmlType::F32
                     },
+                    dims,
                     source: Source::Dense {
                         name,
                         dtype: tensor.dtype,
@@ -164,10 +165,10 @@ pub(super) fn plan(catalog: &Catalog, mixed: bool) -> Result<Vec<Entry<'_>>> {
                 ..
             } => {
                 let nv = tensor.group == Group::Nvfp4;
-                let kind = if mixed && nv {
+                let kind = if nv && profile != Profile::Q8 {
                     GgmlType::NVFP4
                 } else {
-                    GgmlType::Q8_0
+                    profile.matrix(gguf_shape[0] as usize)
                 };
                 entries.push(Entry {
                     name: tensor.destination.clone(),
