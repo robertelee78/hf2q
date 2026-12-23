@@ -51,6 +51,11 @@ fn width(gguf: &GgufFile, tensor: &str) -> Option<usize> {
     (shape.len() == 2).then(|| shape[if tensor.starts_with("mm.") { 0 } else { 1 }])
 }
 
+/// The width of the embeddings that a text model takes.
+pub(crate) fn text_width(text: &GgufFile) -> Option<usize> {
+    width(text, "token_embd.weight")
+}
+
 /// The width of the embeddings a projector makes: its last layer's rows.
 fn output_width(gguf: &GgufFile) -> Option<usize> {
     let last = (0..16)
@@ -116,7 +121,7 @@ pub(crate) fn open(path: &Path) -> Option<GgufFile> {
 /// weights have 16 bits, so F32 only doubles the size. Otherwise the larger
 /// one is more precise.
 fn candidates(paths: Vec<PathBuf>, text: &GgufFile) -> Vec<Candidate> {
-    let text_width = width(text, "token_embd.weight");
+    let text_width = text_width(text);
     let mut found: Vec<_> = paths
         .into_iter()
         .filter_map(|path| {

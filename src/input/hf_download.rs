@@ -2894,14 +2894,15 @@ fn hub_answers() -> bool {
 }
 
 /// The projector to use with a model of a repository, by the headers of the
-/// files there. A name only says where to look first. `None` means that the
-/// repository has none that fits.
+/// files there. A name only says where to look first. The outer error is a
+/// failed lookup. The inner result is the repository's answer: `None` when no
+/// projector fits, an error when it cannot be told which one belongs here.
 pub(crate) fn find_projector(
     repository: &str,
     revision: &str,
     text: &mlx_native::gguf::GgufFile,
     expected_sha256: Option<&str>,
-) -> anyhow::Result<Option<(String, ShardIntegrity)>> {
+) -> anyhow::Result<anyhow::Result<Option<(String, ShardIntegrity)>>> {
     anyhow::ensure!(hub_answers(), "the Hugging Face Hub cannot be reached");
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
@@ -2953,11 +2954,13 @@ pub(crate) fn find_projector(
             headers.extend(found.into_iter().flatten());
         }
         let paths = headers.keys().cloned().collect();
-        if let Some(best) = crate::inference::vision::beside::choose_header(paths, text)? {
-            return Ok(headers.remove(&best));
+        match crate::inference::vision::beside::choose_header(paths, text) {
+            Ok(Some(best)) => return Ok(Ok(headers.remove(&best))),
+            Ok(None) => {}
+            Err(different) => return Ok(Err(different)),
         }
     }
-    Ok(None)
+    Ok(Ok(None))
 }
 
 /// What a file of a repository is. The tensors in its header decide. A file

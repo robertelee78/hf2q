@@ -4960,22 +4960,16 @@ pub fn cmd_serve(
             managed_artifacts::text_gguf_requires_projector(&header)
         };
         if sees && args.mmproj.is_none() && resolved.mmproj_path.is_none() {
-            use managed_artifacts::repository_projector::{find, RepositoryProjector::{Here, Hosted}};
+            use managed_artifacts::repository_projector::{local, resolve};
             let (repository, revision) = (&resolved.repository, &resolved.revision);
-            let found = find(&resolved.gguf_path, &header, repository, revision);
+            let projector = if flash1017 {
+                let found = local(&resolved.gguf_path, &header, repository, revision);
+                Err(images_need_flag(found))
+            } else {
+                resolve(&resolved.gguf_path, &header, repository, revision, &mut report)
+            };
             // One line says why there are no images, and it is this one.
             resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
-            let projector = match found {
-                Ok(Some(Here(path))) if flash1017 => {
-                    Err(anyhow::anyhow!("add --mmproj {} to turn them on", path.display()))
-                }
-                Ok(Some(Hosted(name, _))) if flash1017 => Err(anyhow::anyhow!(
-                    "download {name} from {repository} and add --mmproj <file> to turn them on"
-                )),
-                Ok(Some(projector)) => projector.fetch(repository, revision, &mut report),
-                Ok(None) => Err(anyhow::anyhow!("{repository} has no projector (mmproj) for this model")),
-                Err(error) => Err(error),
-            };
             match projector {
                 Ok(path) => resolved.mmproj_path = Some(path),
                 Err(error) => resolved.warnings.push(format!("Images: off; {error:#}; serving text-only")),
@@ -5049,14 +5043,8 @@ pub fn cmd_serve(
         if let Some(model) = args.model.as_deref() {
             let text = crate::inference::gguf_storage::open(model)?;
             if api::engine_deepseek41::offers_images(&text) {
-                match crate::inference::vision::beside::choose(model, &text) {
-                    Ok(Some(path)) => tracing::warn!(
-                        "Images: off; add --mmproj {} to turn them on",
-                        path.display()
-                    ),
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!("Images: off; {error:#}"),
-                }
+                let found = crate::inference::vision::beside::choose(model, &text);
+                tracing::warn!("Images: off; {:#}", images_need_flag(found));
             }
         }
     }
@@ -6618,6 +6606,15 @@ fn emit_startup_event(
     }
     if let Some(ui) = direct_ui {
         let _ = ui.event(event);
+    }
+}
+
+/// Why a model that takes its projector only from `--mmproj` has no images.
+fn images_need_flag(found: Result<Option<PathBuf>>) -> anyhow::Error {
+    match found {
+        Ok(Some(path)) => anyhow::anyhow!("add --mmproj {} to turn them on", path.display()),
+        Ok(None) => anyhow::anyhow!("add --mmproj <file> to turn them on"),
+        Err(error) => error,
     }
 }
 
