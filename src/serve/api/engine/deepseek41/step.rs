@@ -70,9 +70,7 @@ impl Worker {
         };
         let start = slot.pending.cursor();
         images.release(start);
-        supervised_gpu_call(&self.supervisor, "deepseek41_vision", || {
-            images.encode(self.vision.as_mut(), start..start + reach, &mut slot.encoded)
-        })
+        images.encode(self.vision.as_mut(), &self.supervisor, start..start + reach, &mut slot.encoded)
     }
 
     pub(super) fn submit_step(&mut self) -> Result<Step> {

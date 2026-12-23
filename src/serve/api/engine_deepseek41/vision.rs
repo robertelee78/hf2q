@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
+use super::super::{engine::supervised_gpu_call, engine_supervisor::EngineSupervisor};
 use crate::core::deepseek_v41_encoding::OrderedValue;
 use crate::inference::models::deepseek4::flash1017::ImageSpan;
 use crate::inference::vision::{
@@ -57,7 +58,7 @@ impl PromptImages {
         );
         let mut spans = Vec::with_capacity(records.len());
         let mut expanded =
-            Vec::with_capacity(tokens.len() + records.len() * (MAX_IMAGE_TOKENS as usize - 1));
+            Vec::with_capacity(tokens.len() + records.len().min(16) * (MAX_IMAGE_TOKENS as usize - 1));
         let mut pictures = Vec::with_capacity(records.len());
         let mut from = 0;
         for (index, record) in records.iter().enumerate() {
@@ -125,9 +126,10 @@ impl PromptImages {
     }
 
     /// Make `encoded` hold the images that the prompt rows `rows` need.
-    pub fn encode(
+    pub(in crate::serve::api) fn encode(
         &self,
         encoder: Option<&mut VisionEncoder>,
+        supervisor: &EngineSupervisor,
         rows: Range<usize>,
         encoded: &mut Vec<ImageSpan>,
     ) -> Result<()> {
@@ -141,11 +143,13 @@ impl PromptImages {
         };
         for (start, image, file) in needed {
             if encoded.iter().all(|span| span.start != *start) {
-                let embeddings = if image.patches.is_empty() {
-                    encoder.encode(&prepare(&decode_rgb(file)?)?)?
-                } else {
-                    encoder.encode(image)?
-                };
+                let embeddings = supervised_gpu_call(supervisor, "deepseek41_vision", || {
+                    if image.patches.is_empty() {
+                        encoder.encode(&prepare(&decode_rgb(file)?)?)
+                    } else {
+                        encoder.encode(image)
+                    }
+                })?;
                 encoded.push(ImageSpan { start: *start, embeddings });
             }
         }

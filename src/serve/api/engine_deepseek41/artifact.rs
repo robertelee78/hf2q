@@ -363,7 +363,7 @@ impl Prepared {
             "deepseek41v enabled; projector {} ({} resident bytes; {} scratch bytes)",
             vision.path().display(),
             vision.resident_bytes,
-            vision_admission::scratch_bytes(slots)
+            vision_admission::scratch_bytes(slots, 0)
         ))
     }
 
