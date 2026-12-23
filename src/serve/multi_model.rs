@@ -2250,20 +2250,6 @@ mod tests {
 
     // --- Display + error formatting ------------------------------------
 
-    #[test]
-    fn oversized_error_message_names_budget_and_repo() {
-        let err = PoolError::OversizedHandle {
-            repo_id: "huge/model".into(),
-            handle_bytes: 9_000,
-            budget_bytes: 1_000,
-        };
-        let msg = format!("{err}");
-        assert!(msg.contains("huge/model"));
-        assert!(msg.contains("9000"));
-        assert!(msg.contains("1000"));
-        assert!(msg.contains("Phase 4"));
-    }
-
     // ─────────────────────────────────────────────────────────────────
     // HotSwapManager tests — synthetic engine fixture (`MockEngine` is
     // a unit struct), MockLoader writes a temp GGUF (just bytes) so

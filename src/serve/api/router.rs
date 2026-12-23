@@ -1399,7 +1399,7 @@ mod tests {
 
         let mut state = AppState::new(config);
         let mut manager = HotSwapManager::new(
-            LoadedPool::with_capacity_and_budget(1, 800),
+            LoadedPool::with_capacity_and_budget(1, 1 << 30),
             Arc::new(DefaultModelLoader),
         );
         let engine = super::super::engine::make_synthetic_engine_for_test(
@@ -1451,7 +1451,7 @@ mod tests {
         state = state.with_engine_config_template(dynamic_config);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut manager = HotSwapManager::new(
-            LoadedPool::with_capacity_and_budget(1, 800),
+            LoadedPool::with_capacity_and_budget(1, 1 << 30),
             Arc::new(RuntimeWarmupSentinelLoader {
                 calls: Arc::clone(&calls),
             }),
@@ -1467,20 +1467,14 @@ mod tests {
     }
 
     fn activation_target(bytes: usize) -> tempfile::NamedTempFile {
-        use std::io::Write;
-        let mut file = tempfile::Builder::new().suffix(".gguf").tempfile().unwrap();
-        let key = b"general.file_type";
-        let mut gguf = Vec::new();
-        gguf.extend_from_slice(b"GGUF");
-        gguf.extend_from_slice(&3_u32.to_le_bytes());
-        gguf.extend_from_slice(&0_u64.to_le_bytes());
-        gguf.extend_from_slice(&1_u64.to_le_bytes());
-        gguf.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        gguf.extend_from_slice(key);
-        gguf.extend_from_slice(&4_u32.to_le_bytes());
-        gguf.extend_from_slice(&15_u32.to_le_bytes());
-        gguf.resize(bytes.max(gguf.len()), 0);
-        file.write_all(&gguf).unwrap();
+        let file = tempfile::Builder::new().suffix(".gguf").tempfile().unwrap();
+        let model = crate::input::hf_download::tests::write_complete_qwen_test_gguf(file.path());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file.path())
+            .unwrap()
+            .set_len(model.max(bytes as u64))
+            .unwrap();
         file
     }
 
@@ -1690,12 +1684,10 @@ mod tests {
             .await
             .unwrap();
 
-        // The invalid test artifact reaches the ordinary loader and fails
-        // there. A missing diagnostic header must not acquire the 409
-        // no-evict policy used by the TUI race guard.
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let error: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
-        assert_eq!(error["error"]["code"], "generation_error");
+        // The requested model replaces the resident one and answers. A missing
+        // diagnostic header must not acquire the 409 no-evict policy used by
+        // the TUI race guard.
+        assert_eq!(response.status(), StatusCode::OK);
         engine.shutdown().await.unwrap();
     }
 

@@ -18,7 +18,12 @@ fn hosted(quant: QuantType, filename: &str) -> HubGgufArtifact {
 }
 
 fn write_quant_gguf(path: &Path, file_type: u32) {
-    write_quant_gguf_with_metadata(path, file_type, &[]);
+    crate::input::hf_download::tests::write_complete_qwen_test_gguf(path);
+    let mut bytes = fs::read(path).unwrap();
+    let key = b"general.file_type";
+    let value = bytes.windows(key.len()).position(|part| part == key).unwrap() + key.len() + 4;
+    bytes[value..value + 4].copy_from_slice(&file_type.to_le_bytes());
+    fs::write(path, bytes).unwrap();
 }
 
 fn write_quant_gguf_with_metadata(path: &Path, file_type: u32, strings: &[(&str, &str)]) {
@@ -4435,11 +4440,20 @@ fn successfully_used_managed_pair_returns_before_hub_download_or_native_conversi
     let revision = "a".repeat(40);
     let text = models.path().join("model-q4_k_m.gguf");
     let projector = models.path().join("mmproj-model-f16.gguf");
-    write_quant_gguf_with_metadata(
-        &text,
-        15,
-        &[("hf2q.vision.projector_profile", "test-vision")],
-    );
+    write_quant_gguf(&text, 15);
+    // One more metadata entry, of a size that keeps the tensor data aligned.
+    let mut bytes = fs::read(&text).unwrap();
+    let entries = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) + 1;
+    bytes[16..24].copy_from_slice(&entries.to_le_bytes());
+    let key = b"hf2q.vision.projector_profile";
+    let value = vec![b'x'; 64 - 20 - key.len()];
+    let mut entry = (key.len() as u64).to_le_bytes().to_vec();
+    entry.extend_from_slice(key);
+    entry.extend_from_slice(&8_u32.to_le_bytes());
+    entry.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    entry.extend_from_slice(&value);
+    bytes.splice(24..24, entry);
+    fs::write(&text, bytes).unwrap();
     write_structurally_valid_mmproj(&projector);
     let binding = ManagedBinding {
         schema_version: SCHEMA_VERSION,
