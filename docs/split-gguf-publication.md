@@ -30,9 +30,9 @@ To upload or relocate the complete set, copy the selected generation's contents 
 
 ## Commit and recovery
 
-Conversion writes a private staging generation and records a durable recovery intent. Actual completed member seals and the manifest are checked before a no-replace generation install. One atomic descriptor rename is the only public commit; it occurs after all payloads, companions and receipts are durable. `--no-clobber` preserves an existing endpoint, including a racing unrelated arrival.
+Conversion writes into a private `.staging-<uuid>` directory of its own output. When every payload, companion and receipt is written, synced and checked, it records that the set is complete, installs the generation and renames the descriptor into place. That last rename is the only public commit, so an interrupted run never exposes a partial model. `--no-clobber` preserves an existing endpoint, and a file that is not an hf2q output is never replaced.
 
-Interrupted pre-commit writes cannot expose a partial model. Recovery reclaims only recorded, identity-bound unpublished state; unknown or replaced files are preserved and recovery refuses. A failure after descriptor rename but before directory sync reports committed durability as unknown: it must not roll back or delete the potentially committed generation. Completed older generations remain available to snapshot readers; conversion does not garbage-collect them.
+A conversion that fails removes its unfinished files. After a kill or a power loss, run the same command again: it removes the unfinished files of the earlier run, says so in one line, and starts over. If the earlier run had finished and only the final renames were missing, it publishes that set first. Only `.staging-<uuid>` directories of the same output are ever removed. If another process is converting to the same output, the command stops and says so. Completed older generations remain available to readers that have them open; conversion does not remove them.
 
 Discovery explicitly excludes `.hf2q-split-generations/` and `.hf2q-split-transactions/` before recursion. A public descriptor or portable manifest is one artifact, not one entry per shard/projector/receipt.
 
