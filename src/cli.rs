@@ -528,7 +528,8 @@ pub struct ConvertCliArgs {
 
     /// Convert a pinned local checkpoint or a verified Inkling bundle.
     /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
-    /// requires --quant bf16 and includes vision unless --text-only. Inkling
+    /// takes --quant bf16 (every source value), q8_0 or q4_k_m and includes
+    /// vision unless --text-only; a plain `hf2q convert DIR` does the same. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
     /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
     /// ordinary GGUF. Only a verified .hf2q.json can be the input to
@@ -1047,8 +1048,7 @@ impl InfoArgs {
             return Ok(());
         }
         for (requested, flag) in [
-            (self.glp_alpha.is_some(), "--glp-alpha"),
-            (self.glp.is_some(), "--glp"),
+            (self.glp.is_some() && self.experimental_catalog.is_some(), "--glp"),
             (self.kv_graft.is_some(), "--kv-graft"),
             (self.dspark.is_some(), "--dspark"),
         ] {

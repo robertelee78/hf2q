@@ -282,7 +282,7 @@ impl HubGgufArtifact {
     }
 }
 
-#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, Eq)]
 pub struct HubGgufCatalog {
     pub schema_version: String,
     pub repository: String,
@@ -686,9 +686,18 @@ pub fn resolve_model_reference(
 pub fn resolve_hub_gguf_catalog(
     reference: HfModelReference,
 ) -> Result<HubGgufCatalog, DownloadError> {
+    resolve_hub_gguf_catalog_within(reference, 20)
+}
+
+/// Give up when Hugging Face does not answer at all within `seconds`.
+pub(crate) fn resolve_hub_gguf_catalog_within(
+    reference: HfModelReference,
+    seconds: u64,
+) -> Result<HubGgufCatalog, DownloadError> {
     if reference.filename().is_some() {
         return Err(DownloadError::FileReferenceUnsupported);
     }
+    check_hub(reference.repo_id(), seconds)?;
     let cache_dir = resolve_hf_cache_dir();
     let api = build_hub_api(&cache_dir, false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
@@ -709,8 +718,8 @@ pub fn resolve_hub_gguf_catalog(
             reason: format!("repository exposes {} GGUF choices; diagnostic catalog limit is 128", choices.len()),
         });
     }
-    for filename in gguf_filenames {
-        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+    for record in hosted_gguf_records(&resolved, &inventory)? {
+        let filename = &record.filename;
         let bytes = record.bytes;
         let sha256 = record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
             reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
@@ -727,6 +736,15 @@ pub fn resolve_hub_gguf_catalog(
             unavailable_reason: None,
         });
     }
+    hub_gguf_catalog(resolved.repo_id(), resolved.revision(), requires_projector, artifacts)
+}
+
+fn hub_gguf_catalog(
+    repository: &str,
+    revision: &str,
+    requires_projector: bool,
+    mut artifacts: Vec<HubGgufArtifact>,
+) -> Result<HubGgufCatalog, DownloadError> {
     // Side by side, so that a long list stays quick.
     for batch in artifacts.chunks_mut(16) {
         std::thread::scope(|scope| {
@@ -738,8 +756,8 @@ pub fn resolve_hub_gguf_catalog(
     artifacts.sort_by(|left, right| left.filename.cmp(&right.filename));
     let catalog = HubGgufCatalog {
         schema_version: "hf2q.hub-gguf-catalog.v2".to_owned(),
-        repository: resolved.repo_id().to_owned(),
-        revision: resolved.revision().to_owned(),
+        repository: repository.to_owned(),
+        revision: revision.to_owned(),
         requires_projector,
         // Source shard HEADs are intentionally deferred until every hosted
         // candidate has been ruled out. Hosted is the fastest-startup path.
@@ -749,6 +767,105 @@ pub fn resolve_hub_gguf_catalog(
     };
     gguf_set::catalog_sets(&catalog).map_err(download_failed)?;
     Ok(catalog)
+}
+
+fn list_files(folder: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => list_files(&entry.path(), files),
+            _ => files.push(entry.path()),
+        }
+    }
+}
+
+/// The GGUF files of a repository that are complete in the local cache: those
+/// of the revision that refs/main names, otherwise of the newest one that
+/// `offers` what is asked for.
+pub(crate) fn cached_gguf_catalog(
+    repository: &str,
+    offers: impl Fn(&HubGgufCatalog) -> bool,
+) -> Option<HubGgufCatalog> {
+    let folder = resolve_hf_cache_dir().join(hub_model_cache_folder(repository));
+    let main = std::fs::read_to_string(folder.join("refs/main")).unwrap_or_default();
+    let mut snapshots = std::fs::read_dir(folder.join("snapshots"))
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let revision = entry.file_name().into_string().ok()?;
+            HfModelReference::parse(repository, Some(&revision)).ok()?.resolve(&revision).ok()?;
+            Some((revision == main.trim(), entry.metadata().ok()?.modified().ok()?, revision))
+        })
+        .collect::<Vec<_>>();
+    snapshots.sort();
+    snapshots.into_iter().rev().find_map(|(_, _, revision)| {
+        let root = folder.join("snapshots").join(&revision);
+        let mut paths = Vec::new();
+        list_files(&root, &mut paths);
+        let artifacts = paths
+            .into_iter()
+            .filter_map(|path| {
+                let filename = path.strip_prefix(&root).ok()?.to_str()?.to_owned();
+                if !filename.to_ascii_lowercase().ends_with(".gguf") {
+                    return None;
+                }
+                // The cache names a complete file by its SHA-256.
+                let blob = std::fs::read_link(&path).ok()?;
+                let sha256 = blob.file_name()?.to_str().filter(|name| {
+                    name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })?;
+                Some(HubGgufArtifact {
+                    repository: repository.to_owned(),
+                    revision: revision.clone(),
+                    bytes: path.metadata().ok()?.len(),
+                    sha256: sha256.to_owned(),
+                    filename,
+                    quant_hint: None,
+                    role: String::new(),
+                    selectable: false,
+                    unavailable_reason: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        if artifacts.is_empty() {
+            return None;
+        }
+        hub_gguf_catalog(repository, &revision, false, artifacts).ok().filter(&offers)
+    })
+}
+
+/// When Hugging Face last failed to answer. For a short while nothing asks it
+/// again, so a start from the cache does not wait at every step.
+static HUB_SILENT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn hub_answers() -> Result<(), DownloadError> {
+    let silent = *HUB_SILENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if silent.is_some_and(|since| since.elapsed().as_secs() < 60) {
+        return Err(download_failed("Hugging Face could not be reached"));
+    }
+    Ok(())
+}
+
+/// Ask Hugging Face for one small answer.
+fn check_hub(repository: &str, seconds: u64) -> Result<(), DownloadError> {
+    let mut request = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(seconds))
+        .user_agent(concat!("hf2q/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(download_failed)?
+        .get(format!("{CANONICAL_HF_ENDPOINT}/api/models/{repository}"));
+    if let Some(token) = resolve_auth_token() {
+        request = request.bearer_auth(token);
+    }
+    let failed = match request.send() {
+        Ok(answer) if answer.status().is_server_error() || answer.status().as_u16() == 429 => {
+            Some(format!("Hugging Face answered with HTTP {}", answer.status()))
+        }
+        Ok(_) => None,
+        Err(error) => Some(format!("Hugging Face could not be reached: {error}")),
+    };
+    *HUB_SILENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        failed.is_some().then(std::time::Instant::now);
+    failed.map_or(Ok(()), |reason| Err(download_failed(reason)))
 }
 
 pub fn resolve_native_source_plan(
@@ -1071,6 +1188,15 @@ pub struct HubGgufHeaderCompatibility {
     pub architecture: String,
     pub requires_projector: bool,
     pub quant: crate::serve::quant_select::QuantType,
+    /// Most weights take 16 or 32 bits each.
+    pub full_precision: bool,
+    /// What a set keeps in memory, if that was worked out.
+    pub resident_bytes: Option<u64>,
+}
+
+/// Whether `general.file_type` names F32, F16 or BF16.
+fn is_full_precision(file_type: Option<u32>) -> bool {
+    matches!(file_type, Some(0 | 1 | 32))
 }
 
 pub fn validate_hub_gguf_header_compatibility(
@@ -1101,6 +1227,8 @@ pub fn validate_hub_gguf_header_compatibility(
                     requires_projector: header.requires_projector,
                     quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
                         .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
+                    full_precision: is_full_precision(header.file_type),
+                    resident_bytes: None,
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1186,6 +1314,8 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
         requires_projector: header.requires_projector,
         quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
             .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
+        full_precision: is_full_precision(header.file_type),
+        resident_bytes: None,
     })
 }
 
@@ -1194,7 +1324,8 @@ fn fetch_authenticated_hub_range(
     start: u64,
     end: u64,
 ) -> Result<Vec<u8>, DownloadError> {
-    fetch_authenticated_file_range(
+    // From the cache if the file is there.
+    gguf_set::admission::fetch(
         &AuthenticatedHubFile {
             repository: &artifact.repository,
             revision: &artifact.revision,
@@ -1204,8 +1335,9 @@ fn fetch_authenticated_hub_range(
             kind: "GGUF",
         },
         start,
-        end,
+        end + 1,
     )
+    .map_err(|error| error.downcast().unwrap_or_else(download_failed))
 }
 
 struct AuthenticatedHubFile<'a> {
@@ -1324,6 +1456,7 @@ fn fetch_authenticated_file_range(
     use std::io::Read;
     use std::time::Duration;
 
+    hub_answers()?;
     let url = resolve_url(artifact.repository, &artifact.revision, &artifact.filename)?;
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -2766,20 +2899,90 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
+/// Size and SHA-256 of every GGUF in a repository, from one request.
+fn hosted_gguf_records(
+    resolved: &ResolvedHfModelReference,
+    inventory: &BTreeSet<String>,
+) -> Result<Vec<ShardIntegrity>, DownloadError> {
+    use std::io::Read;
+
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        sha: String,
+        siblings: Vec<Sibling>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Sibling {
+        rfilename: String,
+        lfs: Option<Lfs>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Lfs {
+        sha256: String,
+        size: u64,
+    }
+    const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut url = reqwest::Url::parse(CANONICAL_HF_ENDPOINT).map_err(download_failed)?;
+    url.path_segments_mut()
+        .map_err(|()| download_failed("canonical Hugging Face endpoint cannot accept path segments"))?
+        .extend(["api", "models"])
+        .extend(resolved.repo_id().split('/'))
+        .extend(["revision", resolved.revision()]);
+    url.query_pairs_mut().append_pair("blobs", "true");
+    // Follows the redirect of a renamed repository; the token never leaves the host.
+    let mut request = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("hf2q/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(download_failed)?
+        .get(url);
+    if let Some(token) = resolve_auth_token() {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().map_err(download_failed)?;
+    match response.status() {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(DownloadError::AuthError { repo: resolved.repo_id().to_owned() });
+        }
+        reqwest::StatusCode::NOT_FOUND => {
+            return Err(DownloadError::RepoNotFound { repo: resolved.repo_id().to_owned() });
+        }
+        status if !status.is_success() => {
+            return Err(download_failed(format!("the file list was answered with HTTP {status}")));
+        }
+        _ => {}
+    }
+    let mut body = Vec::new();
+    response.take(MAX_LISTING_BYTES).read_to_end(&mut body).map_err(download_failed)?;
+    let listing: Listing = serde_json::from_slice(&body).map_err(download_failed)?;
+    let mut files: std::collections::HashMap<_, _> =
+        listing.siblings.into_iter().map(|file| (file.rfilename, file.lfs)).collect();
+    inventory
+        .iter()
+        .filter(|filename| filename.to_ascii_lowercase().ends_with(".gguf"))
+        .map(|filename| {
+            let lfs = files.remove(filename).flatten().ok_or_else(|| {
+                DownloadError::InvalidRepositoryInventory {
+                    reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
+                }
+            })?;
+            validate_file_metadata(filename, resolved.revision(), &listing.sha, &lfs.sha256, lfs.size)
+        })
+        .collect()
+}
+
 /// Files of a repository large enough to be an Engram table, in the order
 /// that the loader prefers them for `model`: 768 million rows of 256 values take over 20 GB at one bit each.
 fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
-    let repo = hub_model_repo(&api, resolved.repo_id());
     let mut files = Vec::new();
-    for filename in inventory.iter().filter(|name| {
-        name.to_ascii_lowercase().ends_with(".gguf")
-    }) {
-        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+    for record in hosted_gguf_records(&resolved, &inventory)? {
         if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {
-            files.push(gguf_set::SetMember { filename: filename.clone(), bytes: record.bytes, sha256 });
+            files.push(gguf_set::SetMember { filename: record.filename, bytes: record.bytes, sha256 });
         }
     }
     files.sort_by_cached_key(|file| {
@@ -2841,13 +3044,24 @@ pub(crate) fn fetch_drafter(
     let Some(filename) = find_drafter(&api, &repo, &resolved, &inventory) else {
         return Ok(None);
     };
-    let filename = filename.as_str();
-    let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-    let path = match cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
+    let record = fetch_expected_file_metadata(&api, &repo, &resolved, &filename)?;
+    fetch_companion(resolved.repo_id(), resolved.revision(), &filename, &record, progress).map(Some)
+}
+
+/// One file that belongs to a model, from the cache or the Hub, checked by
+/// its published SHA-256.
+pub(crate) fn fetch_companion(
+    repository: &str,
+    revision: &str,
+    filename: &str,
+    record: &ShardIntegrity,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<PathBuf, DownloadError> {
+    let path = match cached_pinned_file(repository, revision, filename) {
         Some(path) => path,
         None => download_pinned_file_with_progress(
-            resolved.repo_id(),
-            resolved.revision(),
+            repository,
+            revision,
             filename,
             Some(record.bytes),
             record.sha256.as_deref(),
@@ -2869,7 +3083,81 @@ pub(crate) fn fetch_drafter(
             reason: format!("`{filename}` does not match its published SHA-256"),
         });
     }
-    Ok(Some(path))
+    Ok(path)
+}
+
+/// The projector to use with a model of a repository, by the headers of the
+/// files there. A name only says where to look first. The outer error is a
+/// failed lookup. The inner result is the repository's answer: `None` when no
+/// projector fits, an error when it cannot be told which one belongs here.
+pub(crate) fn find_projector(
+    repository: &str,
+    revision: &str,
+    text: &mlx_native::gguf::GgufFile,
+    expected_sha256: Option<&str>,
+) -> anyhow::Result<anyhow::Result<Option<(String, ShardIntegrity)>>> {
+    // A start without a network must not wait for what a model can do without.
+    anyhow::ensure!(
+        hub_answers().and_then(|()| check_hub(repository, 5)).is_ok(),
+        "the Hugging Face Hub cannot be reached"
+    );
+    let reference = HfModelReference::parse(repository, Some(revision))?;
+    let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
+    let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    let (named, unnamed): (Vec<_>, Vec<_>) = inventory
+        .into_iter()
+        .filter(|name| {
+            name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
+        })
+        .partition(|name| name.to_ascii_lowercase().contains("mmproj"));
+    let directory = tempfile::tempdir()?;
+    let look = |(index, filename): (usize, String)| -> anyhow::Result<Option<_>> {
+        let record = fetch_expected_file_metadata(&api, &repo, &resolved, &filename)?;
+        let Some(sha256) = record.sha256.as_deref() else {
+            return Ok(None);
+        };
+        if expected_sha256.is_some_and(|expected| !sha256.eq_ignore_ascii_case(expected)) {
+            return Ok(None);
+        }
+        // The path keeps the file's name, which an error may have to show.
+        let name = Path::new(&filename).file_name().unwrap_or_default();
+        let path = directory.path().join(index.to_string()).join(name);
+        let file = AuthenticatedHubFile {
+            repository: resolved.repo_id(),
+            revision: resolved.revision(),
+            filename: &filename,
+            bytes: record.bytes,
+            sha256,
+            kind: "GGUF",
+        };
+        let projector = gguf_set::admission::projector_header(&file, &path)?;
+        Ok(projector.then_some((path, (filename, record))))
+    };
+    for names in [named, unnamed] {
+        let mut headers = std::collections::BTreeMap::new();
+        let names: Vec<_> = names.into_iter().enumerate().collect();
+        // Side by side: the Hub takes seconds for each answer.
+        for batch in names.chunks(16) {
+            let found = std::thread::scope(|scope| {
+                let look = &look;
+                let threads: Vec<_> = (batch.iter().cloned())
+                    .map(|name| scope.spawn(move || look(name)))
+                    .collect();
+                (threads.into_iter())
+                    .map(|thread| thread.join().expect("a header read does not panic"))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?;
+            headers.extend(found.into_iter().flatten());
+        }
+        let paths = headers.keys().cloned().collect();
+        match crate::inference::vision::beside::choose_header(paths, text) {
+            Ok(Some(best)) => return Ok(Ok(headers.remove(&best))),
+            Ok(None) => {}
+            Err(different) => return Ok(Err(different)),
+        }
+    }
+    Ok(Ok(None))
 }
 
 /// What a file of a repository is. The tensors in its header decide. A file
@@ -3189,6 +3477,7 @@ fn map_hub_download_error(error: hf_hub::HFError, repo_id: &str, operation: &str
 }
 
 pub(crate) fn build_hub_api(cache_dir: &Path, _progress: bool) -> Result<HubApi, DownloadError> {
+    hub_answers()?;
     let token = resolve_auth_token();
     debug!(has_token = token.is_some(), "Auth token resolution");
 
@@ -3745,12 +4034,16 @@ pub(crate) fn download_file(
 pub(crate) fn cached_pinned_file(repository: &str, revision: &str, filename: &str) -> Option<PathBuf> {
     validate_repo_filename(filename).ok()?;
     HfModelReference::parse(repository, Some(revision)).ok()?;
-    let path = resolve_hf_cache_dir()
+    let path = snapshot_dir(repository, revision).join(filename);
+    path.is_file().then_some(path)
+}
+
+/// Where the Hub cache keeps a revision, whether it is there or not.
+pub(crate) fn snapshot_dir(repository: &str, revision: &str) -> PathBuf {
+    resolve_hf_cache_dir()
         .join(hub_model_cache_folder(repository))
         .join("snapshots")
         .join(revision)
-        .join(filename);
-    path.is_file().then_some(path)
 }
 
 /// Download one file of a repository pinned at an exact revision into the

@@ -23,7 +23,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
         media: &[],
     };
     let seed = input.through(1).unwrap();
-    let session = Hash::from(Sha256::digest(b"original"));
+    let session = Namespace::Named(Hash::from(Sha256::digest(b"original")));
     let expected = state(t, |_| {})?;
     let profile: Value = serde_json::from_slice(&owner.identity)?;
     let before = t.state.pool.available.get();
@@ -51,7 +51,7 @@ pub(super) fn negative_images(e: &mut Evidence, t: &mut Target<'_>) -> Result<()
         .find(t, &owner.identity, session, input, quota, 0)?
         .is_some());
     for (name, control, prompt, budget) in [
-        ("conversation", [8; 32], ids, quota),
+        ("conversation", Namespace::Named([8; 32]), ids, quota),
         ("changed_prefix", session, [8, 11], quota),
         ("insufficient_quota", session, ids, 1),
     ] {
@@ -150,6 +150,7 @@ pub(super) fn empty_frame(
         assert_eq!(turn.cached(), prompt.len() - 1);
         turn.prefill(&prompt[turn.cached()..])?;
         turn.retain(prompt)?;
+        turn.retain_prompt_undo()?;
         turn.token(ASSISTANT)?;
         let before = state(turn.target, |_| {})?;
         let undo = turn.target.state.undo.clone();

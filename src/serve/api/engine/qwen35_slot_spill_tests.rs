@@ -230,6 +230,7 @@ fn seat_conversation(
         tokens: tokens.to_vec(),
         spec: None,
         draft_prefix: Default::default(),
+        vision_fingerprint: None,
     };
     let mut anchors = Qwen35AnchorStore::new(4).expect("test anchor store");
     anchors
@@ -1024,6 +1025,7 @@ fn pre_submission_vision_cancellation_preserves_target_only_live_prefix_and_peer
     let prefix: Vec<u32> = (1..=10).collect();
     let (mut saved, old) = seat_conversation(&mut cache, SlotId(0), &prefix, 6, 17);
     saved.draft_prefix = Qwen35DraftPrefix::TargetOnly(DFlash2Refusal::Vision);
+    saved.vision_fingerprint = Some([4; 32]);
     let mut image = old.deepest().unwrap().clone();
     image.vision_fingerprint = Some([4; 32]);
     image.draft_prefix = saved.draft_prefix;

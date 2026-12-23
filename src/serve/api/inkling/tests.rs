@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::inkling_encoding::{Chat, InklingTokenizer, END, EOS, THINK, TOKENS};
+use crate::core::inkling_encoding::{Chat, InklingTokenizer, CALL, END, EOS, THINK, TOKENS};
 use std::path::PathBuf;
 
 pub(crate) mod panel;
@@ -164,6 +164,7 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
         let mut text = String::new();
         let mut reasoning = String::new();
         let mut calls = Vec::new();
+        let mut completed = Vec::new();
         let mut finish = None;
         for (position, &id) in sequence.iter().enumerate() {
             scores.fill(-10.);
@@ -184,17 +185,34 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
                         text,
                     } => reasoning.push_str(&text),
                     GenerationEvent::ToolCallDelta {
-                        id: Some(id),
+                        index,
+                        id: Some(call_id),
                         name: Some(name),
+                        arguments: None,
+                        ..
+                    } => {
+                        assert_eq!(id, CALL);
+                        assert_eq!(index, calls.len());
+                        assert_eq!(name, "stat");
+                        if index == 1 {
+                            assert_eq!(completed, [0]);
+                        }
+                        calls.push(call_id);
+                    }
+                    GenerationEvent::ToolCallDelta {
+                        index,
+                        id: None,
+                        name: None,
                         arguments: Some(args),
                         ..
                     } => {
-                        assert_eq!(name, "stat");
+                        assert_eq!(id, END);
+                        assert_eq!(index, completed.len());
                         assert_eq!(
                             serde_json::from_str::<Value>(&args).unwrap(),
                             json!({"path":"a.rs"})
                         );
-                        calls.push(id);
+                        completed.push(index);
                     }
                     _ => panic!("unexpected decoder event"),
                 }
@@ -209,12 +227,13 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
         assert_eq!(reasoning, "Check ᚠ");
         assert_eq!(text, "On it.");
         assert_eq!(decoder.reasoning, spans[0] as usize - 3);
+        assert_eq!(calls, ["functions.stat:2", "functions.stat:3"]);
         if truncate {
             assert_eq!(finish, Some("length"));
-            assert!(calls.is_empty());
+            assert_eq!(completed, [0]);
         } else {
             assert_eq!(finish, Some("tool_calls"));
-            assert_eq!(calls, ["functions.stat:2", "functions.stat:3"]);
+            assert_eq!(completed, [0, 1]);
         }
     }
     for effort in ["none", "minimal"] {
@@ -239,6 +258,14 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
                     GenerationEvent::ToolCallDelta {
                         name: Some(name), ..
                     } => calls.push(name),
+                    GenerationEvent::ToolCallDelta {
+                        name: None,
+                        arguments: Some(args),
+                        ..
+                    } => assert_eq!(
+                        serde_json::from_str::<Value>(&args).unwrap(),
+                        json!({"path":"a.rs"})
+                    ),
                     _ => panic!("unexpected output from an empty thinking span"),
                 }
                 Ok(())

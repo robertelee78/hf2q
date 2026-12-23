@@ -91,6 +91,25 @@ impl StableRegularFile {
     }
 }
 
+/// The file behind an [`StableRegularFile::activation_path`], opened anew.
+/// Opens of the activation path itself all share one seek offset on macOS, so
+/// a second reader would start where the first one stopped. `None` for any
+/// other path.
+pub(crate) fn reopen_activation(path: &Path) -> Result<Option<fs::File>> {
+    if !path.starts_with("/dev/fd") {
+        return Ok(None);
+    }
+    let retained = fs::File::open(path)?;
+    let file = fs::File::open(descriptor_identity_path(&retained)?)?;
+    let (kept, opened) = (retained.metadata()?, file.metadata()?);
+    if (kept.dev(), kept.ino()) != (opened.dev(), opened.ino()) {
+        return Err(std::io::Error::other(
+            "the model file was moved or replaced while it was being opened",
+        ));
+    }
+    Ok(Some(file))
+}
+
 impl StableDirectory {
     pub(crate) fn create_and_open(path: &Path) -> Result<Self> {
         use rustix::fs::{Mode, OFlags};
@@ -745,6 +764,16 @@ pub(crate) fn sha256_operator_path_exact(
         return Ok(None);
     };
     file.sha256()
+}
+
+/// A model directory's config.json, following the links the Hugging Face cache
+/// uses. The limit keeps a link to a weight file out of memory.
+pub(crate) fn read_source_config(directory: &Path) -> Result<Vec<u8>> {
+    let path = directory.join("config.json");
+    let refuse = |error: String| std::io::Error::other(format!("read source {}: {error}", path.display()));
+    let real = path.canonicalize().map_err(|error| refuse(error.to_string()))?;
+    read_bounded_regular_nofollow(&real, 16 << 20)?
+        .ok_or_else(|| refuse("not a regular file of at most 16 MiB".into()))
 }
 
 /// Read one regular file through a retained no-follow, nonblocking descriptor.

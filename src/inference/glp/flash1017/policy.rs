@@ -1,10 +1,11 @@
-//! Flash's standard fold policy is distinct from the native envelope.
+//! The standard policy of the four-stream models, Flash and Qwen4. It is
+//! distinct from the native envelope.
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::{ARCH_DEEPSEEK41, HIDDEN};
+use super::ARCH_DEEPSEEK41;
 use crate::inference::glp::standard::{
     support::{problems, Geometry},
     StandardGlp, Stream,
@@ -19,28 +20,12 @@ pub(crate) struct AdmittedStandard {
 }
 
 impl AdmittedStandard {
-    pub(super) fn admit(bytes: &[u8], dose: Option<f32>) -> Result<Self> {
+    pub(crate) fn admit(bytes: &[u8], dose: Option<f32>, model: &Geometry) -> Result<Self> {
         let mut private = Vec::new();
-        let mut problems = problems(
-            bytes,
-            &Geometry {
-                architecture: ARCH_DEEPSEEK41.into(),
-                layers: 40,
-                hidden: HIDDEN,
-                streams: 4,
-            },
-            &mut private,
-        )?;
+        let mut problems = problems(bytes, model, &mut private)?;
         problems.append(&mut private);
         ensure!(problems.is_empty(), "hf2q cannot run this file: {}", problems.join("; "));
         let standard = StandardGlp::from_bytes(bytes)?;
-        ensure!(
-            standard.layer_scales.keys().all(|layer| standard
-                .directions
-                .iter()
-                .any(|row| row.coordinate.layer == *layer)),
-            "GLP layer scale names an uncovered layer"
-        );
         let alpha = dose
             .or(standard.alpha_default)
             .context("standard project GLP needs a declared or explicit effective dose")?;
@@ -69,16 +54,16 @@ impl AdmittedStandard {
         hash.update(standard.file_sha256.as_bytes());
         hash.update(standard.policy_sha256.as_bytes());
         for identity in [
-            ARCH_DEEPSEEK41,
-            "hc_fold_pre_engram",
+            model.architecture.as_str(),
+            standard.hook.as_str(),
             "mean",
         ] {
             hash.update((identity.len() as u64).to_le_bytes());
             hash.update(identity.as_bytes());
         }
-        hash.update(40u32.to_le_bytes());
-        hash.update(HIDDEN.to_le_bytes());
-        hash.update(4u32.to_le_bytes());
+        hash.update(model.layers.to_le_bytes());
+        hash.update(model.hidden.to_le_bytes());
+        hash.update(model.streams.to_le_bytes());
         hash.update(alpha.to_bits().to_le_bytes());
         for (&layer, values) in &strengths {
             hash.update(layer.to_le_bytes());
@@ -92,6 +77,24 @@ impl AdmittedStandard {
             alpha,
             cache_identity: hash.finalize().into(),
         })
+    }
+
+    pub(crate) fn standard(&self) -> &StandardGlp {
+        &self.standard
+    }
+
+    pub(crate) fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// The file's bytes, the model's geometry and the dose.
+    pub(crate) fn cache_identity(&self) -> [u8; 32] {
+        self.cache_identity
+    }
+
+    /// Steered layers, ascending.
+    pub(crate) fn layers(&self) -> impl Iterator<Item = u32> + '_ {
+        self.strengths.keys().copied()
     }
 
     pub(super) fn resident_bytes(&self) -> Result<u64> {

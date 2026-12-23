@@ -53,9 +53,6 @@ impl Model {
     }
 }
 
-/// A long history repeats every screenshot and video it holds.
-const BODY: usize = 512 << 20;
-
 struct Service {
     state: AppState,
     catalog: Vec<Model>,
@@ -83,7 +80,7 @@ impl Service {
             .await
             .map_err(|_| ApiError::internal_error())?
             .map_err(|error| {
-                tracing::error!(%error, "Qwen4 activation refused");
+                tracing::error!("Qwen4 activation refused: {error:#}");
                 ApiError::engine_failed(
                     "Qwen4 activation refused; check pool revision and server log",
                 )
@@ -293,7 +290,7 @@ pub(in crate::serve) fn serve(
         .route("/v1/models", get(catalog))
         .route("/v1/models/:id", get(one))
         .route("/v1/chat/completions", post(deferred))
-        .layer(DefaultBodyLimit::max(BODY))
+        .layer(DefaultBodyLimit::max(crate::serve::api::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(state.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&state.config.cors_allowed_origins))

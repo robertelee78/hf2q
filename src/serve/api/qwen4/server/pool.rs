@@ -128,6 +128,7 @@ impl Pool {
                     && entry.bytes_resident == victim.bytes_resident,
                 "stale or busy Qwen4 victim"
             );
+            qwen4_admission::check_glp(&model.files, &mut self.config)?;
             self.stop()?;
         } else {
             ensure!(request.victims.is_empty(), "unexpected Qwen4 victims");
@@ -198,7 +199,7 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            tracing::error!(%error, "Qwen4 teardown failed");
+            tracing::error!("Qwen4 teardown failed: {error:#}");
         }
     }
 }

@@ -54,7 +54,7 @@ pub(crate) struct Verdict {
 /// (`ffn_out_pre_residual`) vector is refused by name on gemma4 even though
 /// the architecture itself is servable with `--glp`.
 pub const GLP_SERVING_ARCHITECTURES: &[&str] =
-    &["qwen35", "qwen35moe", "deepseek4", "gemma4", "deepseek41"];
+    &["qwen35", "qwen35moe", "qwen4exp", "deepseek4", "gemma4", "deepseek41"];
 
 /// Why a model could not load with the server's GLP reference. Load paths
 /// keep this type in the error chain so serving can report a GLP refusal as
@@ -508,7 +508,9 @@ fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) 
         Some(path) => path,
         None => hub
             .download(&reference, default.filename)
-            .with_context(|| format!("download the tested GLP file for {name}"))?,
+            .with_context(|| {
+                format!("download the tested GLP file for {name} (or use a file you have with --glp PATH)")
+            })?,
     };
     let glp = read(&path, default.url(), default.url())?;
     if hex::encode(Sha256::digest(&glp.bytes)) != default.sha256 {

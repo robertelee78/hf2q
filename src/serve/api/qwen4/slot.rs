@@ -5,8 +5,9 @@
 //! and media give equal state, so no client id is needed and any conversation
 //! may start from another one's prefix.
 use crate::inference::models::qwen4exp::cache::{
-    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
+    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Steering, Token,
 };
+use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::inference::models::qwen4exp::files;
 use crate::serve::qwen4_admission::{Runtime, MARKS};
 use anyhow::{Context, Result};
@@ -30,6 +31,25 @@ pub(super) struct Slot {
     turn: bool,
     busy: bool,
     used: u64,
+}
+
+/// Rows computed under one steering are never read under another.
+fn steering(glp: &AdmittedStandard) -> Vec<Steering> {
+    let file = glp.standard();
+    glp.layers()
+        .map(|layer| Steering {
+            layer,
+            site: file.hook as u32,
+            mode: file.mode as u32,
+            dose_bits: glp.alpha().to_bits(),
+            vector: glp.cache_identity(),
+        })
+        .collect()
+}
+
+/// Rows to allocate for a conversation of `rows` rows.
+fn room(rows: usize, context: usize) -> usize {
+    (rows + rows / 4).next_power_of_two().max(32 << 10).min(context)
 }
 
 fn common(a: &[u8], b: &[u8]) -> usize {
@@ -172,7 +192,7 @@ impl Slot {
     pub(super) fn grow(&mut self) {
         if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
             if let Err(error) = journal.grow(cache) {
-                tracing::warn!(%error, "Qwen4 prompt not saved to disk");
+                tracing::warn!("Qwen4 prompt not saved to disk: {error:#}");
             }
         }
     }
@@ -182,7 +202,7 @@ impl Slot {
         if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
             let first = self.marks.first().filter(|_| self.marks.len() > 1);
             if let Err(error) = journal.save(cache, [first, self.marks.last()]) {
-                tracing::warn!(%error, "Qwen4 conversation not saved to disk");
+                tracing::warn!("Qwen4 conversation not saved to disk: {error:#}");
             }
         }
     }
@@ -228,12 +248,12 @@ impl Conversations {
                 tokenizer: model.token_map,
                 encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
                 media: None,
-                numerics: Sha256::digest(b"qwen4exp.g2.bf16.f32-recurrent").into(),
+                numerics: Sha256::digest(b"qwen4exp.d2.bf16.f32-recurrent").into(),
                 precision: Precision::Bf16,
                 sampling: Sha256::digest(b"qwen4exp.e2.fresh-decoder").into(),
-                native_mtp: None,
+                native_mtp: model.draft,
                 external_draft: None,
-                steering: Vec::new(),
+                steering: runtime.glp.as_ref().map_or_else(Vec::new, steering),
                 graft: None,
                 extensions: Vec::new(),
                 packed: false,
@@ -258,6 +278,30 @@ impl Conversations {
 
     pub(super) fn slot(&mut self, i: usize) -> &mut Slot {
         &mut self.slots[i]
+    }
+
+    pub(super) fn blank(&self, device: &MlxDevice, rows: usize) -> Result<Cache> {
+        let rows = room(rows, self.context);
+        Ok(Cache::allocate(self.plan.clone(), rows, Backend::Metal(device), self.committed)?)
+    }
+
+    /// Let a slot hold `rows` rows. A cache grows with its conversation: a
+    /// whole context would take seconds to set up and tens of gigabytes. Near
+    /// its end it grows by one plane per window, so that no answer pauses.
+    pub(super) fn reserve(&mut self, device: &MlxDevice, i: usize, rows: usize) -> Result<()> {
+        let context = self.context;
+        let cache = self.slots[i].cache()?;
+        let have = cache.capacity();
+        if have < rows.min(context) {
+            cache.grow(device, room(rows, context), usize::MAX)?;
+        } else if have < context && rows > have - have / 16 {
+            cache.grow(device, (2 * have).min(context), 1)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn caches(&mut self) -> Vec<Option<&mut Cache>> {
+        self.slots.iter_mut().map(|s| s.cache.as_mut()).collect()
     }
 
     /// Place a request whose rows are `want` in an idle slot; returns the slot
@@ -297,7 +341,7 @@ impl Conversations {
                         (own, copied) = (None, None);
                     }
                     Ok(None) => (),
-                    Err(error) => tracing::warn!(%error, "saved Qwen4 conversations unreadable"),
+                    Err(error) => tracing::warn!("saved Qwen4 conversations unreadable: {error:#}"),
                 }
             }
         }
@@ -355,7 +399,7 @@ impl Conversations {
         slot.want = want.to_vec();
         if let Some(journal) = &mut slot.journal {
             if let Err(error) = journal.reserve(&self.plan, want, cached) {
-                tracing::warn!(%error, "Qwen4 conversation will not be saved to disk");
+                tracing::warn!("Qwen4 conversation will not be saved to disk: {error:#}");
             }
         }
         slot.turn = req.user;
@@ -388,16 +432,13 @@ impl Conversations {
             return Ok(rows);
         }
         slot.clear();
+        let prompt = want.len() / Token::BYTES;
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);
         } else {
-            slot.cache = Some(Cache::allocate(
-                self.plan.clone(),
-                self.context,
-                Backend::Metal(device),
-                self.committed,
-            )?);
+            self.slots[dest].cache = Some(self.blank(device, prompt)?);
         }
+        self.reserve(device, dest, prompt)?;
         let exact = |marks: &[Mark]| {
             let mark = marks.iter().find(|m| m.rows() == rows).cloned();
             mark.context("missing Qwen4 mark")
@@ -407,13 +448,15 @@ impl Conversations {
             Some(Source::Disk(least)) => {
                 let slot = &mut self.slots[dest];
                 let saved = match (&mut slot.journal, &mut slot.cache) {
-                    (Some(journal), Some(cache)) => journal.restore(cache, want, least),
+                    (Some(journal), Some(cache)) => {
+                        journal.restore(cache, device, self.context, want, least)
+                    }
                     _ => Ok(None),
                 };
                 match saved {
                     Ok(marks) => slot.marks = marks.unwrap_or_default(),
                     Err(error) => {
-                        tracing::warn!(%error, "saved Qwen4 conversation unusable");
+                        tracing::warn!("saved Qwen4 conversation unusable: {error:#}");
                         slot.clear();
                         slot.cache()?.reset_for(&self.plan);
                     }

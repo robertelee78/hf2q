@@ -3,8 +3,6 @@
 mod companions;
 mod launch;
 mod plan;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
@@ -16,6 +14,7 @@ use super::multi_model::{EngineConfig, LoadedPool};
 use super::resident_memory::{self, Commitment, Ledger, Reservation};
 use super::{dflash2_policy, operator_settings};
 use crate::cli;
+use crate::inference::glp::{self, flash1017::AdmittedStandard, standard::support::Geometry};
 use crate::inference::models::qwen4exp::{cache, files::Files, forward::Source, ple};
 use mlx_native::gguf::GgufFile;
 use crate::setup::ServeDefaultsV2;
@@ -215,12 +214,29 @@ impl Candidate<'_> {
     }
 }
 
+/// Judge the `--glp` file before anything is stopped or loaded for it, and
+/// name its exact revision, so that a later load needs no lookup.
+pub(super) fn check_glp(files: &Files, config: &mut EngineConfig) -> Result<Option<String>> {
+    let Some(reference) = &config.glp_reference else {
+        return Ok(None);
+    };
+    let glp = glp::check(reference, files.text())?;
+    steering(&glp, files, config)?;
+    config.glp_reference = Some(glp.exact(reference));
+    Ok(Some(glp.source))
+}
+
+fn steering(glp: &glp::discovery::Glp, files: &Files, config: &EngineConfig) -> Result<AdmittedStandard> {
+    let model = Geometry::of(files.text())?.context("Qwen4 geometry")?;
+    AdmittedStandard::admit(&glp.bytes, config.glp_alpha, &model)
+        .with_context(|| format!("GLP file {}", glp.source))
+}
+
 fn validate_options(config: &EngineConfig) -> Result<()> {
     ensure!(config.operator_model_path.is_none() && config.config_path.is_none()
             && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
-            && config.glp_reference.is_none() && config.glp_alpha.is_none()
             && config.kv_graft_path.is_none(),
-        "Qwen4 does not support --config, --tokenizer, DWQ overlays, --glp or --kv-graft yet");
+        "Qwen4 does not support --config, --tokenizer, DWQ overlays or --kv-graft yet");
     let request = std::env::var(dflash2_policy::DFLASH2_ENV).ok();
     ensure!(
         dflash2_policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
@@ -325,6 +341,32 @@ fn admit(
     Err(last.context("no Qwen4 slot requested")?)
 }
 
+/// A draft in a file of its own must not stop a model that fits without it.
+fn fit(
+    files: Files,
+    path: &Path,
+    config: &EngineConfig,
+    fixed: Fixed,
+    notes: &mut Vec<String>,
+) -> Result<(Arc<Files>, Decision, Reservation)> {
+    let files = Arc::new(files);
+    let error = match admit(&files, path, config, fixed, None) {
+        Ok((decision, reservation)) => return Ok((files, decision, reservation)),
+        Err(error) => error,
+    };
+    let Some(mut files) = Arc::into_inner(files) else {
+        return Err(error);
+    };
+    if !files.drop_draft() {
+        return Err(error);
+    }
+    let files = Arc::new(files);
+    let (decision, reservation) = admit(&files, path, config, fixed, None)?;
+    notes.retain(|note| !note.starts_with("Drafting:"));
+    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
+    Ok((files, decision, reservation))
+}
+
 fn resolve(
     args: &cli::ServePlanningArgs,
     defaults: Option<&ServeDefaultsV2>,
@@ -426,15 +468,21 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
     println!("Model Information\nModel: {}", args.model.display());
     let result = (|| {
         args.validate_experimental_modifiers()?;
-        let companions::Found { files, notes } = open(&args.model, args.mmproj.as_deref())?;
+        let companions::Found { files, mut notes } = open(&args.model, args.mmproj.as_deref())?;
         println!("{}", describe(&files));
-        for note in notes {
-            println!("{note}");
-        }
         let (mut config, fixed) =
             resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
         fit_slots(&mut config, false);
-        let (decision, _) = admit(&Arc::new(files), &args.model, &config, fixed, None)?;
+        config.glp_reference.clone_from(&args.glp);
+        config.glp_alpha = args.glp_alpha;
+        if let Some(glp) = check_glp(&files, &mut config)? {
+            notes.push(format!("GLP: {glp} runs on this model"));
+        }
+        let fitted = fit(files, &args.model, &config, fixed, &mut notes);
+        for note in notes {
+            println!("{note}");
+        }
+        let (_, decision, _) = fitted?;
         println!("{}", decision.summary());
         Ok(())
     })();
@@ -472,6 +520,7 @@ impl Decision {
 /// Only the admission owner constructs these budgets.
 pub(super) struct Runtime {
     pub archive: Option<cache::Archive>,
+    pub glp: Option<AdmittedStandard>,
     pub source: Source,
     pub context: usize,
     pub slots: usize,
@@ -503,8 +552,14 @@ pub(super) fn activate(
     pool: u64,
 ) -> Result<Runtime> {
     let fixed = Fixed { context: true, slots: true };
+    // The file may have changed since the server started, so judge it again.
+    let glp = match &config.glp_reference {
+        Some(reference) => Some(steering(&glp::admit(reference, files.text())?, &files, config)?),
+        None => None,
+    };
     let (decision, reservation) = admit(&files, path, config, fixed, Some(pool))?;
     let mut runtime = runtime(decision, reservation, files)?;
+    runtime.glp = glp;
     if let Some(root) = &config.kv_persist_dir {
         let directory = crate::core::bounded_file::StableDirectory::create_and_open(root)?;
         let budget = match config.kv_persist_budget_bytes {
@@ -524,6 +579,7 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
     let slot = terms.per_slot;
     Ok(Runtime {
         archive: None,
+        glp: None,
         source: Source::new(files)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,

@@ -30,7 +30,9 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 /// one video are decoded at a time. A slot has the pixels of one source, and
 /// the features of the one it reads and of the next.
 pub(in crate::serve) fn memory(most: usize, slots: usize) -> u64 {
-    let decoding = (most + VIDEO_PATCHES) * PATCH_PIXELS;
+    // As stored with 16 bits and transparency, twice while it is turned.
+    let decoded = 16 * crate::inference::vision::preprocess::MAX_DECODED_IMAGE_PIXELS as usize;
+    let decoding = (most + VIDEO_PATCHES) * PATCH_PIXELS + decoded;
     let slot = most.max(VIDEO_PATCHES) * (PATCH_PIXELS + 2 * PATCH_FEATURES);
     (KEPT + decoding + slots * slot) as u64
 }
@@ -40,8 +42,15 @@ struct Share(usize);
 
 impl Share {
     fn take(bytes: usize) -> Option<Self> {
-        let fits = |used: usize| Some(used + bytes).filter(|&sum| sum <= KEPT);
-        USED.fetch_update(Relaxed, Relaxed, fits).ok().map(|_| Self(bytes))
+        // Same loop as the deprecated `fetch_update`; `try_update` is newer than the MSRV.
+        let mut used = USED.load(Relaxed);
+        while used + bytes <= KEPT {
+            match USED.compare_exchange_weak(used, used + bytes, Relaxed, Relaxed) {
+                Ok(_) => return Some(Self(bytes)),
+                Err(now) => used = now,
+            }
+        }
+        None
     }
 }
 

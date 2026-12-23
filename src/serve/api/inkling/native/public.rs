@@ -147,6 +147,46 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
     );
 }
 
+fn persistence(root: Option<&Path>, budget: Option<u64>, prepare: bool) -> Option<Archive> {
+    let root = root?;
+    let open = || -> Result<Option<Archive>> {
+        ensure!(
+            !root.as_os_str().is_empty(),
+            "--kv-persist PATH cannot be empty"
+        );
+        let directory = archive_root(root)?.join("inkling2-loop-g3-v1");
+        match directory.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir(), "invalid Inkling spill directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        // Explicit outside keys remain available to proof/harness runs,
+        // but ordinary serving provisions its own independent private key.
+        let override_key = env::var_os("HF2Q_INKLING_ARCHIVE_KEY_FILE")
+            .map(|path| archive_key(root, Path::new(&path)))
+            .transpose()?;
+        if !prepare {
+            if override_key.is_none() {
+                private_key::preview(root)?;
+            }
+            return Ok(None);
+        }
+        let key = match override_key {
+            Some(key) => key,
+            None => private_key::prepare(root)?,
+        };
+        let budget = budget.filter(|&bytes| bytes > 0).unwrap_or(u64::MAX);
+        Ok(Some(Archive::open(root, budget, key)?))
+    };
+    match open() {
+        Ok(archive) => archive,
+        Err(error) => {
+            eprintln!("Inkling persistence unavailable; using memory-only: {error}");
+            None
+        }
+    }
+}
+
 /// `hf2q info`: the checks and the plan of `serve`, without loading weights.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn info_public(
@@ -158,9 +198,11 @@ pub(crate) fn info_public(
     context_explicit: bool,
     slots: usize,
     kv_ceiling: Option<u64>,
+    persist_budget: Option<u64>,
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
+    let _ = persistence(args.planning.kv_persist_path.as_deref(), persist_budget, false);
     vocabulary(file, None)?;
     let glp = args
         .glp
@@ -192,6 +234,9 @@ pub(crate) fn info_public(
         automatic_projector,
     )?;
     report_geometry(&geometry, context);
+    if let Some(path) = projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped) {
+        println!("Images: on; {}", path.display());
+    }
     Ok(())
 }
 
@@ -212,6 +257,11 @@ pub(crate) fn serve_public(
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
+    let archive = persistence(
+        app.engine_config_template.kv_persist_dir.as_deref(),
+        Some(app.engine_config_template.kv_persist_budget_bytes),
+        true,
+    );
     let path = args.model.as_deref().context("missing Inkling model")?;
     let slots = match app.config.engine_mode {
         super::super::super::engine::EngineMode::SerialFifo => 1,
@@ -287,11 +337,10 @@ pub(crate) fn serve_public(
         };
     }
     if !companion_warning && !geometry.projector_dropped {
-        report_companions(if tower.is_some() {
-            "available"
-        } else {
-            "unavailable"
-        });
+        let name = projector_path
+            .filter(|_| tower.is_some())
+            .and_then(|path| path.file_name()?.to_str());
+        report_companions(name.unwrap_or("unavailable"));
     }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
@@ -310,7 +359,7 @@ pub(crate) fn serve_public(
         app,
         context,
         slots,
-        false,
+        archive.is_some(),
         gate,
         Defaults::default(),
         vocab.clone(),
@@ -351,7 +400,7 @@ pub(crate) fn serve_public(
     });
     let result = admission::serve(targets, |targets| {
         schedule::run(
-            targets, tower, None, &mut jobs, &vocab, &stopping, &mut None, &mut None,
+            targets, tower, archive, &mut jobs, &vocab, &stopping, &mut None, &mut None,
         )
     })
     .and_then(|()| {

@@ -8,7 +8,7 @@ use super::super::{
     gguf_probe::split, AuthenticatedHubFile, DownloadError,
 };
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
-use crate::inference::{gguf_contract, gguf_storage};
+use crate::inference::{gguf_contract, gguf_storage, vision::beside};
 use anyhow::{ensure, Result};
 use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
@@ -50,8 +50,11 @@ impl Prefix {
     }
 }
 
-fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8>> {
-    if let Some(path) = cached_pinned_file(file.repository, file.revision, file.filename) {
+pub(in crate::input::hf_download) fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8>> {
+    // A cached file of another size is damaged.
+    let cached = cached_pinned_file(file.repository, file.revision, file.filename)
+        .filter(|path| path.metadata().is_ok_and(|found| found.len() == file.bytes));
+    if let Some(path) = cached {
         let retained = StableRegularFile::open_operator_path_exact(&path, file.bytes)?
             .ok_or_else(|| SetError::Payload(file.filename.to_owned()))?;
         let mut bytes = vec![0; usize::try_from(end - start)?];
@@ -105,13 +108,7 @@ fn single(file: &AuthenticatedHubFile<'_>) -> Result<Prefix> {
 pub(in crate::input::hf_download) fn check_single(
     file: &AuthenticatedHubFile<'_>,
 ) -> Result<Prefix, DownloadError> {
-    single(file).map_err(|error| {
-        error.downcast::<DownloadError>().unwrap_or_else(|error| {
-            DownloadError::IncompatibleHostedGguf {
-                reason: format!("{error:#}"),
-            }
-        })
-    })
+    single(file).map_err(incompatible)
 }
 
 /// Whether this file is a DSpark drafter, whatever its name. The tensor count
@@ -126,6 +123,25 @@ pub(in crate::input::hf_download) fn is_dspark(file: &AuthenticatedHubFile<'_>) 
     sparse(&path, file.bytes, &header(file)?)?;
     let gguf = dspark::open_header(&path, dspark::ArtifactRole::Drafter)?;
     Ok(dspark::inspect_drafter(&gguf).is_ok())
+}
+
+/// Write the header of a file that can be a projector to `path`, for a look
+/// at its tensors. Other files cost one read.
+pub(in crate::input::hf_download) fn projector_header(
+    file: &AuthenticatedHubFile<'_>,
+    path: &std::path::Path,
+) -> Result<bool> {
+    let mut bytes = fetch(file, 0, FIRST_READ.min(file.bytes))?;
+    if beside::declared(&bytes) == Some(false) {
+        return Ok(false);
+    }
+    match split::header_len(&bytes) {
+        Ok(length) => bytes.truncate(length),
+        Err(_) => bytes = header(file)?,
+    }
+    std::fs::create_dir_all(path.parent().expect("a path in a directory"))?;
+    sparse(path, file.bytes, &bytes)?;
+    Ok(true)
 }
 
 /// What this file is instead of a language model, from its tensors.
@@ -153,6 +169,25 @@ pub(in crate::input::hf_download) fn not_a_model(
     Ok(gguf_contract::not_a_model(&GgufFile::open(&path)?))
 }
 
+/// Whether this build can run the set, judged like a single file, and the type
+/// that its header names.
+pub(super) fn probe(set: &HubGgufSet) -> Result<Admitted, DownloadError> {
+    preflight(set)
+        .and_then(|admitted| {
+            ensure!(admitted.runnable, "hf2q does not implement this model");
+            Ok(admitted)
+        })
+        .map_err(incompatible)
+}
+
+fn incompatible(error: anyhow::Error) -> DownloadError {
+    error.downcast::<DownloadError>().unwrap_or_else(|error| {
+        DownloadError::IncompatibleHostedGguf {
+            reason: format!("{error:#}"),
+        }
+    })
+}
+
 fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFile<'a> {
     AuthenticatedHubFile {
         repository: &set.repository,
@@ -170,14 +205,26 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     set.validate()?;
     let directory = tempfile::tempdir()?;
     let mut prefixes = Vec::with_capacity(set.members.len());
+    let mut file_type = None;
+    let mut model = String::new();
     for (index, member) in set.members.iter().enumerate() {
         let bytes = header(&source(set, member))?;
         if index == 0 {
             let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
+            model = architecture.to_owned();
             if gguf_contract::runtime_contract(architecture).is_none() {
                 // An explicit transfer of something hf2q does not run.
-                return Ok(Admitted { prefixes: vec![Prefix::new(&bytes)], table: None });
+                return Ok(Admitted {
+                    prefixes: vec![Prefix::new(&bytes)],
+                    table: None,
+                    runnable: false,
+                    architecture: model,
+                    file_type,
+                    resident_bytes: None,
+                    full_precision: false,
+                });
             }
+            file_type = split::file_type(&bytes).map_err(anyhow::Error::msg)?;
         }
         sparse(&directory.path().join(leaf(member)), member.bytes, &bytes)?;
         prefixes.push(Prefix::new(&bytes));
@@ -187,7 +234,9 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
     )?;
     gguf_contract::validate_hosted(&merged)?;
-    Ok(Admitted { prefixes, table })
+    let resident_bytes = gguf_storage::body_bytes(&merged).ok();
+    let full_precision = mostly_unquantized(&merged);
+    Ok(Admitted { prefixes, table, runnable: true, architecture: model, file_type, resident_bytes, full_precision })
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
@@ -248,6 +297,29 @@ pub(super) struct Admitted {
     pub(super) prefixes: Vec<Prefix>,
     /// An Engram table that the repository publishes outside the set.
     pub(super) table: Option<SetMember>,
+    runnable: bool,
+    pub(super) architecture: String,
+    pub(super) file_type: Option<u32>,
+    /// What stays in memory, without a table that is read from the SSD.
+    pub(super) resident_bytes: Option<u64>,
+    pub(super) full_precision: bool,
+}
+
+/// Whether F32, F16 and BF16 take most of what stays in memory. The header's
+/// own type is not reliable: some files name one for another layout.
+fn mostly_unquantized(gguf: &GgufFile) -> bool {
+    use mlx_native::GgmlType;
+    let (mut full, mut total) = (0, 0);
+    for name in gguf.tensor_names() {
+        let Some(info) = gguf.tensor_info(name).filter(|_| !gguf.is_tensor_excluded(name)) else {
+            continue;
+        };
+        total += info.byte_len;
+        if matches!(info.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            full += info.byte_len;
+        }
+    }
+    full > total / 2
 }
 
 /// The real header at the real length, without tensor data.

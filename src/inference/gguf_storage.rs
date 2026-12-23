@@ -15,9 +15,56 @@ pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    let mut gguf = GgufFile::open(native_path).map_err(|error| explain(error, native_path))?;
+    let mut gguf = match crate::core::bounded_file::reopen_activation(native_path)? {
+        Some(file) => GgufFile::from_file(file),
+        None => GgufFile::open(native_path),
+    }
+    .map_err(|error| explain(error, native_path))?;
     gguf = join_local_engram(gguf, native_path)?;
     Ok(prepare(gguf)?)
+}
+
+/// The model file a user names. The parts of a split model find each other by
+/// name, but a link may have any name: follow it, one link at a time, to the
+/// first name that says the part. The Hub cache ends in a digest, so the last
+/// name is not always the right one. Every other path stays as it is, also a
+/// link to a whole model whose name was left over from its parts.
+pub(crate) fn operand(path: &Path) -> PathBuf {
+    let says_part = |path: &Path| {
+        path.file_name().and_then(|name| name.to_str()?.strip_suffix(".gguf"))
+            .is_some_and(|stem| model_name(stem) != stem)
+    };
+    let mut at = path.to_owned();
+    // As many links as the system itself follows.
+    for _ in 0..32 {
+        if says_part(&at) {
+            return if at == path || part_of(path).is_some() { at } else { break };
+        }
+        let Ok(target) = std::fs::read_link(&at) else { break };
+        at = at.parent().unwrap_or(Path::new("")).join(target);
+    }
+    path.to_owned()
+}
+
+/// Which part of how many a file says it is.
+fn part_of(path: &Path) -> Option<(u32, u32)> {
+    let gguf = GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?;
+    let number = |key| gguf.metadata(key).and_then(|value| value.as_u32());
+    let (part, count) = (number("split.no")?.checked_add(1)?, number("split.count")?);
+    (count > 1 && part <= count).then_some((part, count))
+}
+
+/// A file that says it is one part of several, under a name that does not.
+fn unnamed_part(path: &Path) -> Option<String> {
+    let (part, count) = part_of(path)?;
+    let stem = path.file_stem()?.to_string_lossy();
+    let name = |part: u32| format!("{stem}-{part:05}-of-{count:05}.gguf");
+    let missing: Vec<_> = (1..=count).filter(|&other| other != part).take(8).map(name).collect();
+    let more = if count > 9 { ", and so on" } else { "" };
+    Some(format!(
+        "{} is part {part} of {count} of a model, and its name does not say so. Rename it to {} and put the other parts beside it as {}{more}; then open part 1",
+        path.display(), name(part), missing.join(", "),
+    ))
 }
 
 /// The reader's own words, unless hf2q can say more plainly what the file is.
@@ -41,6 +88,8 @@ fn explain(error: mlx_native::MlxError, path: &Path) -> anyhow::Error {
         return anyhow::anyhow!(
             "this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model"
         );
+    } else if let Some(part) = text.contains("requires a validated").then(|| unnamed_part(path)).flatten() {
+        return anyhow::anyhow!(part);
     } else {
         return error.into();
     };

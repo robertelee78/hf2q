@@ -210,7 +210,7 @@ fn durable_cue(e: &mut Evidence, t: &mut Target<'_>, spans: &[ProjectedSpan]) ->
     let row = size_of_val(short.target.state.undo.as_slice());
     let both = image::charge(short.target, 5 * row)? + image::charge(short.target, row)?;
     short.owner.quota -= free - (both - 1);
-    short.retain_image_undo()?;
+    short.retain_prompt_undo()?;
     assert!(short.pending.as_ref().unwrap().prompt_undo.is_some());
     short.token(ASSISTANT)?;
     short.retain_cue(12)?;
@@ -224,7 +224,7 @@ fn durable_cue(e: &mut Evidence, t: &mut Target<'_>, spans: &[ProjectedSpan]) ->
     fill(&mut turn, &ids, spans)?;
     let prompt = state(turn.target, |_| {})?;
     let undo = turn.target.state.undo.clone();
-    turn.retain_image_undo()?;
+    turn.retain_prompt_undo()?;
     turn.token(ASSISTANT)?;
     let cue = state(turn.target, |_| {})?;
     turn.retain_cue(12)?;

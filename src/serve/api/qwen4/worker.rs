@@ -1,14 +1,14 @@
 //! The device, reader, weights and conversations never leave their owning
-//! thread. One graph serves every slot, one window at a time.
+//! thread. One graph serves every slot.
 use super::{
-    request::{self, Media, Request},
+    request::{self, Request},
     slot::Conversations,
     vision::{Features, Vision},
-    Decode, GenerationEvent, Job, Vocabulary,
+    DeltaKind, GenerationEvent, Job, Vocabulary,
 };
 use crate::{
-    core::qwen4_encoding::{Qwen4Tokenizer, VOCAB},
-    inference::models::qwen4exp::{cache, forward, ple},
+    core::qwen4_encoding::Qwen4Tokenizer,
+    inference::models::qwen4exp::{cache::Token, forward::{self, PROPOSALS}, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -20,22 +20,17 @@ use std::{
         mpsc::SyncSender,
         Arc,
     },
+    time::Instant,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 pub(super) struct Lane<'d> {
-    device: &'d MlxDevice,
-    graph: forward::Graph<'d>,
-    table: ple::Reader<'d>,
+    pub device: &'d MlxDevice,
+    pub graph: forward::Graph<'d>,
+    pub table: ple::Reader<'d>,
     pub conversations: Conversations,
-    vision: Vision<'d>,
-    pending: usize,
-    shutdown: &'d AtomicBool,
-    tokens: Vec<cache::Token>,
-    pub logits: Vec<f32>,
-    /// A native failure can invalidate device state, so the worker must end.
-    /// Every other failure concerns one request only.
-    pub fatal: bool,
+    pub vision: Vision<'d>,
+    pub pending: usize,
 }
 
 /// Where one request stands in its slot.
@@ -45,7 +40,13 @@ pub(super) struct Place {
     pub cached: usize,
     /// Rows read so far.
     pub cursor: usize,
-    features: Features,
+    /// Its rows in the next window.
+    pub tokens: Vec<Token>,
+    pub features: Features,
+    /// What the draft block expects after the last sampled token.
+    pub proposals: Vec<u32>,
+    /// How far it looks ahead.
+    pub depth: usize,
 }
 
 impl<'d> Lane<'d> {
@@ -56,24 +57,60 @@ impl<'d> Lane<'d> {
             .table
             .load(charge.placement, charge.envelope, Some(device), shutdown)?;
         ensure!(table.charge() == charge, "Qwen4 reader charge changed");
-        let graph = source.load(device, runtime.weights)?;
+        let mut graph = source.load(device, runtime.weights)?;
         ensure!(
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
         );
+        if let Some(glp) = &runtime.glp {
+            graph.steer(glp)?;
+        }
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
-        Ok(Self {
+        let mut lane = Self {
             device,
             graph,
             table,
             conversations: Conversations::new(runtime, source.descriptor())?,
             vision: Vision::new(source.files().projector()),
             pending: runtime.pending,
-            shutdown,
-            tokens: Vec::with_capacity(charge.envelope.tokens),
-            logits: Vec::new(),
-            fatal: false,
-        })
+        };
+        lane.warm(runtime.context, shutdown)
+            .context("the first Qwen4 windows failed on this GPU")?;
+        Ok(lane)
+    }
+
+    /// Run every kind of window once: a long one, one with a refused proposal
+    /// and a single row. A kernel that does not build stops the start, and the
+    /// first request does not wait for the compiler.
+    fn warm(&mut self, context: usize, stop: &AtomicBool) -> Result<()> {
+        let long = 2100.min(self.table.charge().envelope.tokens).min(context / 2);
+        let mut cache = self.conversations.blank(self.device, long + 32)?;
+        let mut start = 0;
+        for (rows, proposed) in [(long, 0), (1 + PROPOSALS, PROPOSALS), (1, 0)] {
+            let tokens: Vec<_> = (start as u32..(start + rows) as u32)
+                .map(|at| Token {
+                    id: 0,
+                    absolute: at,
+                    rope: [at; 3],
+                    segment: 0,
+                    valid: true,
+                    media: 0,
+                })
+                .collect();
+            let lane = forward::Lane {
+                slot: &mut cache,
+                tokens: &tokens,
+                media: forward::Media::default(),
+                pending_limit: self.pending,
+                proposed: Some(proposed),
+                draft: 1,
+            };
+            let kept = self
+                .graph
+                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some(1)))?;
+            start += kept[0].rows;
+        }
+        Ok(())
     }
 
     /// `None` when it is faster to wait for a running request; see `begin`.
@@ -83,71 +120,11 @@ impl<'d> Lane<'d> {
             slot,
             cached,
             cursor: cached,
+            tokens: Vec::new(),
             features: Features::default(),
+            proposals: Vec::new(),
+            depth: 3,
         }))
-    }
-
-    /// Read the next window of the prompt, or encode the next frame pair for
-    /// it. True when it was the last window and
-    /// `logits` holds the row for the first output token.
-    pub(super) fn prefill(
-        &mut self,
-        place: &mut Place,
-        req: &Request,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<bool> {
-        let slot = self.conversations.slot(place.slot);
-        slot.checkpoint(place.cursor)?;
-        let count = slot
-            .prefill_rows(place.cursor)
-            .min(self.table.charge().envelope.tokens);
-        let ids = &req.prompt[place.cursor..place.cursor + count];
-        let last = place.cursor + count == req.prompt.len();
-        let rows = place.cursor..place.cursor + count;
-        if !self.vision.gather(&req.media, rows, &mut place.features, stop)? {
-            return Ok(false);
-        }
-        self.read(place, ids, &req.media, last)?;
-        if !last {
-            self.conversations.slot(place.slot).grow();
-        }
-        Ok(last)
-    }
-
-    pub(super) fn decode(&mut self, place: &mut Place, id: u32, req: &Request) -> Result<()> {
-        // Text only: a picture is always in the prompt.
-        place.features = Features::default();
-        self.read(place, &[id], &req.media, true)
-    }
-
-    fn read(&mut self, place: &mut Place, ids: &[u32], media: &Media, emit: bool) -> Result<()> {
-        let cache = self.conversations.slot(place.slot).cache()?;
-        let start = place.cursor;
-        ensure!(
-            cache.progress().target.physical == start,
-            "Qwen4 request out of step with its slot"
-        );
-        media.tokens(start, ids, &mut self.tokens);
-        self.fatal = true;
-        let window = forward::Window {
-            tokens: &self.tokens,
-            media: place.features.window(),
-            pending_limit: self.pending,
-            cancel: self.shutdown,
-        };
-        if emit {
-            let output = self.graph.step(cache, &mut self.table, window)?;
-            ensure!(
-                output.logits.len() == VOCAB as usize,
-                "bad Qwen4 head shape"
-            );
-            self.logits = output.logits;
-        } else {
-            self.graph.prefix(cache, &mut self.table, window)?;
-        }
-        self.fatal = false;
-        place.cursor += ids.len();
-        Ok(())
     }
 }
 
@@ -166,12 +143,13 @@ pub(super) fn run(
     result
 }
 
+/// One request through the same worker that serves clients.
 pub(in crate::serve) fn generate(
     runtime: Runtime,
     tokenizer: Qwen4Tokenizer,
     body: &[u8],
 ) -> Result<()> {
-    let vocab = Vocabulary::new(tokenizer)?;
+    let vocab = Arc::new(Vocabulary::new(tokenizer)?);
     let req = request::prepare(
         body,
         "qwen4exp",
@@ -182,35 +160,65 @@ pub(in crate::serve) fn generate(
         &Default::default(),
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
-    let device = MlxDevice::new()?;
-    let shutdown = AtomicBool::new(false);
-    let mut lane = Lane::load(&device, &runtime, &shutdown)?;
-    let want = req.media.ledger(&req.prompt);
-    let mut place = lane.place(&req, &want)?.context("no Qwen4 slot")?;
-    while !lane.prefill(&mut place, &req, &|| false)? {}
-    let mut decoder = Decode::new(req);
-    let mut out = std::io::stdout().lock();
-    loop {
-        let (id, finish) = decoder.step(&vocab, &mut lane.logits, |event| {
-            if let GenerationEvent::Delta { kind, text } = event {
-                match kind {
-                    super::DeltaKind::Content => {
-                        out.write_all(text.as_bytes())?;
-                        out.flush()?;
-                    }
-                    super::DeltaKind::Reasoning => eprint!("{text}"),
-                }
-            }
-            Ok(())
-        })?;
-        if let Some(reason) = finish {
-            eprintln!(
-                "\nQwen4 completion_tokens={} finish_reason={reason}",
-                decoder.generated.len()
-            );
-            break;
-        }
-        lane.decode(&mut place, id, &decoder.req)?;
-    }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    // Printing never holds up the worker.
+    let (tx, mut events) = mpsc::channel(2 * req.sampling.max_tokens + 16);
+    let (queue, jobs) = mpsc::channel(1);
+    let job = Job {
+        id: "generate".into(),
+        req,
+        vocab,
+        tx,
+        metrics: Default::default(),
+        start: Instant::now(),
+        timeout: 0,
+        shutdown: shutdown.clone(),
+        admitted: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned()?),
+    };
+    queue.try_send(job).ok().context("Qwen4 queue")?;
+    drop(queue);
+    let (ready, _loaded) = std::sync::mpsc::sync_channel(1);
+    let printer = std::thread::spawn(move || print(&mut events));
+    run(runtime, jobs, ready, shutdown)?;
+    let finished = printer.join();
+    ensure!(
+        finished.map_err(|_| anyhow::anyhow!("Qwen4 output failed"))??,
+        "Qwen4 generation failed"
+    );
     Ok(())
+}
+
+/// Answer to stdout, reasoning and speeds to stderr.
+fn print(events: &mut mpsc::Receiver<GenerationEvent>) -> Result<bool> {
+    let mut out = std::io::stdout().lock();
+    let mut finished = false;
+    while let Some(event) = events.blocking_recv() {
+        match event {
+            GenerationEvent::Delta { kind, text } => match kind {
+                DeltaKind::Content => {
+                    out.write_all(text.as_bytes())?;
+                    out.flush()?;
+                }
+                DeltaKind::Reasoning => eprint!("{text}"),
+            },
+            GenerationEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                stats,
+            } => {
+                let speed = |n: usize, secs: Option<f64>| {
+                    secs.map_or(0.0, |s| n as f64 / s.max(1e-9))
+                };
+                eprintln!(
+                    "\nPrompt: {prompt_tokens} tokens, {:.0} tok/s. Output: {completion_tokens} tokens, {:.1} tok/s. Finish: {finish_reason}",
+                    speed(prompt_tokens, stats.prefill_time_secs),
+                    speed(completion_tokens, stats.decode_time_secs),
+                );
+                finished = true;
+            }
+            _ => (),
+        }
+    }
+    Ok(finished)
 }
