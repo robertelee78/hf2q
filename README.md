@@ -699,8 +699,10 @@ curl http://127.0.0.1:8081/v1/models
 ```
 
 Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
-on any Apple M5 with macOS 26 or later; other Macs run the plain graph. Startup
-says so on a chip hf2q has not been tested on. Vision and GLP keep drafting on;
+on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
+been tested on. Other Macs run the plain graph, which is slow: prompts take
+long and replies come one token at a time, and startup says so. It has not been
+tested on a real M1 to M4. Vision and GLP keep drafting on;
 grafts and disk persistence do not automatically enable it. If the default
 context and slots do not fit in memory, hf2q lowers them and prints the new
 values before it gives up drafting. Values you set are kept.

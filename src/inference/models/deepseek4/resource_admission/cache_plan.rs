@@ -277,12 +277,16 @@ impl V41Geometry {
             // words. Shorter histories leave smaller tiles in the pool, which
             // add up to less than the largest.
             [rows.min(256), max_positions.next_power_of_two(), 8, 2],
-            // Outside the layers: embeddings, and logits for every row.
-            [rows, stream + self.hidden + self.vocab, 4, 1],
+            // Outside the layers: embeddings, the head's three hidden-width
+            // buffers, and logits for every row.
+            [rows, stream + 4 * self.hidden + self.vocab, 4, 1],
+            // Expert weights that the CPU writes, one buffer per layer.
+            [rows, self.active_experts, self.ratios.len() as u64, 4],
             // Each slot's shared mixes, compressed rows, keys, picks and blocks.
             [rows, 32 + 2 * (self.head_dim + self.index_dim) + 4 * (self.index_top_k + 2048), slots, 1],
-            // Each slot's recovery copies. Compressed rows are never copied.
-            [cache.window_bytes + cache.compressor_state_bytes, 2, slots, 1],
+            // Each slot's checkpoints: prompt, recovery, two older ones and the
+            // one being taken. Compressed rows are never copied.
+            [cache.window_bytes + cache.compressor_state_bytes, 5, slots, 1],
         ] {
             total = add(
                 total,
