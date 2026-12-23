@@ -268,7 +268,7 @@ fn activate(
         .route(
             "/shutdown",
             post(|State(e): State<Arc<Endpoint>>| async move {
-                super::handlers::shutdown(State(e.app.clone())).await
+                super::handlers::shutdown_response(&e.app, e.persistent)
             }),
         )
         .route(

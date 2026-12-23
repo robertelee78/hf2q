@@ -28,7 +28,11 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
         .is_some());
     assert!(archive
         .0
-        .publish(6, |_| false, |_| panic!("over budget before payload"))?
+        .publish(
+            12,
+            |_| false,
+            |_| panic!("image over budget before payload")
+        )?
         .is_none());
     assert!(archive
         .0
@@ -52,6 +56,25 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
         .is_some());
     assert_eq!(fs::read(path.join(FILES[0]))?, b"parent");
     assert_eq!(fs::read(path.join(FILES[1]))?, b"child");
+    assert!(archive
+        .0
+        .publish(
+            6,
+            |_| true,
+            |_| panic!("protected replacement exceeds write peak")
+        )?
+        .is_none());
+    File::options()
+        .write(true)
+        .open(path.join(FILES[0]))?
+        .set_modified(SystemTime::UNIX_EPOCH)?;
+    assert!(archive
+        .0
+        .publish(5, |_| false, |file| Ok(file.write_all(b"newer")?))?
+        .is_some());
+    assert_eq!(fs::read(path.join(FILES[0]))?, b"newer");
+    assert_eq!(fs::read(path.join(FILES[1]))?, b"child");
+    assert_eq!(archive.0.entries()?.len(), 2);
     Ok(())
 }
 

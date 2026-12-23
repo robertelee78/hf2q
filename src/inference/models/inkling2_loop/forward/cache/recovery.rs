@@ -29,6 +29,23 @@ use media::{Prefix, Stamp};
 
 type Hash = [u8; 32];
 
+/// A missing public session is a prefix-sharing namespace, not a name that
+/// an explicit client can select. Named archive bytes remain unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Namespace {
+    Anonymous,
+    Named(Hash),
+}
+
+impl Namespace {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Anonymous => b"inkling2/anonymous/v1\0",
+            Self::Named(hash) => hash,
+        }
+    }
+}
+
 /// `start` is the first PATCH. The media owner binds the original bytes,
 /// geometry and preprocessing policy; the target verifies the projector set.
 #[derive(Clone)]
@@ -120,17 +137,25 @@ pub struct Commit {
 }
 
 struct Ledger {
-    session: Hash,
+    session: Namespace,
     lineage: Rc<()>,
     ids: Vec<u32>,
     media: Vec<Stamp>,
     live: Hash,
-    publication: Option<archive::Publication>,
+    publication: Option<(usize, archive::Publication)>,
+    anchor_publication: Option<archive::Publication>,
     anchor: Option<Anchor>,
+    prompt_undo: Option<PromptUndo>,
+    canonical_cue: bool,
+}
+
+struct PromptUndo {
+    data: MmapMut,
+    charge: usize,
 }
 
 // The single committed parent and its live ledger share an ID allocation.
-// A pending cue undo and the sole anchor share one lane grant.
+// Pending and retained cue journals and the sole anchor share one lane grant.
 // The lower of the caller's limit and G2's lane grant is binding throughout.
 pub struct Recovery {
     origin: Hash,
@@ -138,6 +163,7 @@ pub struct Recovery {
     quota: usize,
     committed: Option<Ledger>,
     archive: Option<Archive>,
+    deferred: bool,
 }
 
 impl Recovery {
@@ -156,6 +182,7 @@ impl Recovery {
             quota: usize::try_from(plan.checkpoint_bytes())?,
             committed: None,
             archive: None,
+            deferred: false,
         })
     }
 
@@ -168,17 +195,31 @@ impl Recovery {
     pub fn attach(&mut self, archive: Archive) {
         if let Some(ledger) = &mut self.committed {
             ledger.publication = None;
+            ledger.anchor_publication = None;
         }
         self.archive = Some(archive);
+    }
+
+    /// Native scheduling publishes only when the worker is idle or a
+    /// conversation leaves its lane. Direct Recovery users remain immediate.
+    pub(crate) fn defer_persistence(&mut self) {
+        self.deferred = true;
     }
 
     fn payload_quota(&self, t: &Target<'_>, pending: usize) -> usize {
         // Live and pending exact IDs and media stamps may coexist. The
         // projected buffers themselves belong to the admitted media job.
-        let retained = self.committed.as_ref().map_or(0, |l| l.media.capacity());
+        let retained = self.committed.as_ref();
         self.quota
             .saturating_sub(2 * t.capacity * size_of::<u32>())
-            .saturating_sub((retained + pending) * size_of::<Stamp>())
+            .saturating_sub(
+                (retained.map_or(0, |l| l.media.capacity()) + pending) * size_of::<Stamp>(),
+            )
+            .saturating_sub(
+                retained
+                    .and_then(|l| l.prompt_undo.as_ref())
+                    .map_or(0, |undo| undo.charge),
+            )
     }
 
     /// Before moving this session off its slot, callers can also persist the
@@ -188,8 +229,8 @@ impl Recovery {
         let Some(l) = self.committed.as_ref().filter(|l| l.current(t)) else {
             return Ok(false);
         };
-        if let (Some(archive), Some(saved)) = (&self.archive, &l.publication) {
-            if archive.current(saved) {
+        if let (Some(archive), Some((position, saved))) = (&self.archive, &l.publication) {
+            if *position == t.cursor && archive.current(saved) {
                 return Ok(true);
             }
         }
@@ -198,10 +239,114 @@ impl Recovery {
             .is_some())
     }
 
+    /// Stream only successful resident state, retaining publication receipts
+    /// so repeated idle/shutdown visits never rewrite an unchanged image.
+    pub(crate) fn flush(&mut self, t: &Target<'_>) -> Result<bool> {
+        self.flush_while(t, || true)
+    }
+
+    /// Recheck readiness between individual images, not just between lanes.
+    /// Once an image starts, its bounded atomic publication may finish.
+    pub(crate) fn flush_while(
+        &mut self,
+        t: &Target<'_>,
+        mut ready: impl FnMut() -> bool,
+    ) -> Result<bool> {
+        let Some(mut ledger) = self.committed.take() else {
+            return Ok(false);
+        };
+        let result = self.flush_ledger(t, &mut ledger, &mut ready);
+        self.committed = Some(ledger);
+        result
+    }
+
+    fn flush_ledger(
+        &self,
+        t: &Target<'_>,
+        ledger: &mut Ledger,
+        ready: &mut dyn FnMut() -> bool,
+    ) -> Result<bool> {
+        if !Rc::ptr_eq(&ledger.lineage, &t.state.lineage) {
+            return Ok(false);
+        }
+        t.state.check(&t.slots, t.cursor)?;
+        let Some(archive) = &self.archive else {
+            return Ok(false);
+        };
+        let live = ledger.current(t);
+        let prompt = ledger.ids.len() - usize::from(ledger.canonical_cue);
+        let prompt_anchor = ledger.anchor.as_ref().filter(|anchor| {
+            ledger.canonical_cue && !anchor.pre_marker && anchor.position() == prompt
+        });
+        let position = if ledger.prompt_undo.is_some() || prompt_anchor.is_some() {
+            prompt
+        } else {
+            ledger.ids.len()
+        };
+        let current = |saved: &Option<archive::Publication>| {
+            saved.as_ref().is_some_and(|saved| archive.current(saved))
+        };
+        if let Some(anchor) = ledger
+            .anchor
+            .as_ref()
+            .filter(|anchor| !anchor.pre_marker && (!live || anchor.position() != position))
+        {
+            if !current(&ledger.anchor_publication)
+                && !ledger
+                    .publication
+                    .as_ref()
+                    .is_some_and(|(position, saved)| {
+                        *position == anchor.position() && archive.current(saved)
+                    })
+            {
+                if !ready() {
+                    return Ok(false);
+                }
+                let input = ledger
+                    .input()
+                    .through(anchor.position())
+                    .context("partial Inkling archive ancestor")?;
+                ledger.anchor_publication =
+                    self.save(t, ledger.session, input, Snapshot::Anchor(anchor))?;
+            }
+        }
+        // A cancelled follow-up can still leave the successful ancestor's
+        // append-only global prefix resident. Publish only that anchor, never
+        // derive a latest image from its now-speculative live lane.
+        if !live {
+            return Ok(false);
+        }
+        if ledger
+            .publication
+            .as_ref()
+            .is_some_and(|(_, saved)| archive.current(saved))
+        {
+            return Ok(true);
+        }
+        if !ready() {
+            return Ok(false);
+        }
+        let input = ledger
+            .input()
+            .through(position)
+            .context("partial Inkling archive prompt")?;
+        let snapshot = if let Some(undo) = &ledger.prompt_undo {
+            Snapshot::BeforeCue(bytemuck::cast_slice(&undo.data[..]))
+        } else if let Some(anchor) = prompt_anchor {
+            Snapshot::Anchor(anchor)
+        } else {
+            Snapshot::Live
+        };
+        ledger.publication = self
+            .save(t, ledger.session, input, snapshot)?
+            .map(|saved| (position, saved));
+        Ok(ledger.publication.is_some())
+    }
+
     fn save(
         &self,
         t: &Target<'_>,
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         snapshot: Snapshot<'_>,
     ) -> Result<Option<archive::Publication>> {
@@ -209,18 +354,18 @@ impl Recovery {
             return Ok(None);
         };
         match archive.save(t, &self.identity, session, input, snapshot) {
-            Err(err) if err.is::<std::io::Error>() || err.is::<rustix::io::Errno>() => {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
                 tracing::warn!(%err, "Inkling archive unavailable; retaining in memory only");
                 Ok(None)
             }
-            result => result,
         }
     }
 
     fn disk(
         &self,
         t: &mut Target<'_>,
-        session: Hash,
+        session: Namespace,
         input: Prefix<'_>,
         minimum: usize,
     ) -> Result<bool> {
@@ -280,10 +425,21 @@ impl Recovery {
         let input = Prefix { ids, media: &media };
         let (mut source, lcp, parent) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
-        // ADR-068 D/H: full-live appends never replace a usable common
-        // parent. For a divergent rewind spill *before* the first write, or
-        // preserve that parent even on successful seed-only completion.
-        let spilled = source != Source::Live && self.spill(t)?;
+        // Direct Recovery retains its immediate divergent-branch policy.
+        // The native worker only writes here on actual slot displacement,
+        // never ahead of a same-conversation append or ancestor rewind.
+        let spilled = if self.deferred {
+            source == Source::Cold && self.flush(t)?
+        } else {
+            source != Source::Live && self.spill(t)?
+        };
+        if let Some(ledger) = &mut self.committed {
+            // The next mutation makes this latest prompt journal obsolete.
+            // Optional, unwritten state may be lost on cancellation; the
+            // retained ancestor and authenticated disk frames remain eligible.
+            // Release its charge before allocating any new capture.
+            ledger.prompt_undo = None;
+        }
         match source {
             Source::Live => (),
             Source::Predecessor => t.trim(lcp)?,
@@ -386,7 +542,7 @@ pub struct Turn<'a, 'd> {
     owner: &'a mut Recovery,
     target: &'a mut Target<'d>,
     receipt: Receipt,
-    session: Option<Hash>,
+    session: Option<Namespace>,
     expected: Hash,
     controls: Hash,
     media: Vec<Stamp>,
@@ -507,6 +663,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             "Inkling continuation differs from executed tokens"
         );
         // Validate the entire executed tail before discarding any of it.
+        let restored_cue = pending.cue.is_some();
         if let Some(cue) = pending.cue.take() {
             cue.restore(t, self.expected, generated)?;
         } else {
@@ -520,7 +677,8 @@ impl<'a, 'd> Turn<'a, 'd> {
         };
         if let Some(session) = self.session {
             let mut publication = None;
-            if let Some(anchor) = &self.anchor {
+            let mut anchor_publication = None;
+            if let Some(anchor) = self.anchor.as_ref().filter(|_| !self.owner.deferred) {
                 let prefix = Prefix {
                     ids: &pending.ids,
                     media: &self.media,
@@ -532,7 +690,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                     .save(t, session, prefix, Snapshot::Anchor(anchor))?;
                 commit.persisted = saved.is_some();
                 if anchor.layout.position == t.cursor {
-                    publication = saved;
+                    publication = saved.map(|saved| (t.cursor, saved));
+                } else {
+                    anchor_publication = saved;
                 }
             }
             pending
@@ -541,22 +701,22 @@ impl<'a, 'd> Turn<'a, 'd> {
             // An empty thought leaves the live cursor one ASSISTANT beyond
             // the request. Persist the replayable prompt, not that longer
             // prefix. Only an exact live publication may suppress a later spill.
-            if !self.media.is_empty()
+            if !self.owner.deferred
                 && self
                     .anchor
                     .as_ref()
-                    .is_none_or(|a| a.layout.position < self.receipt.prompt)
+                    .is_none_or(|a| a.layout.position != t.cursor)
             {
                 let live = Prefix {
                     ids: &pending.ids,
                     media: &self.media,
                 };
-                if let Some(undo) = pending.prompt_undo {
+                if let Some(undo) = pending.prompt_undo.take() {
                     let prompt = Prefix {
                         ids: &pending.ids[..self.receipt.prompt],
                         ..live
                     };
-                    commit.persisted = self
+                    publication = self
                         .owner
                         .save(
                             t,
@@ -564,15 +724,37 @@ impl<'a, 'd> Turn<'a, 'd> {
                             prompt,
                             Snapshot::BeforeCue(bytemuck::cast_slice(&undo[..])),
                         )?
-                        .is_some();
-                } else {
-                    publication = self.owner.save(t, session, live, Snapshot::Live)?;
-                    commit.persisted = publication.is_some();
+                        .map(|saved| (self.receipt.prompt, saved));
+                    commit.persisted |= publication.is_some();
+                } else if !restored_cue {
+                    publication = self
+                        .owner
+                        .save(t, session, live, Snapshot::Live)?
+                        .map(|saved| (t.cursor, saved));
+                    commit.persisted |= publication.is_some();
                 }
             }
             if self.receipt.preserved {
-                self.anchor = self.owner.committed.take().and_then(|l| l.anchor);
+                if let Some(old) = self.owner.committed.take() {
+                    let parent = old.parent();
+                    let saved_parent = old
+                        .publication
+                        .filter(|(position, _)| *position == parent)
+                        .map(|(_, saved)| saved);
+                    anchor_publication = old.anchor_publication.or(saved_parent);
+                    self.anchor = old.anchor;
+                }
             }
+            let prompt_undo = pending
+                .prompt_undo
+                .take()
+                .map(|data| {
+                    Ok::<_, anyhow::Error>(PromptUndo {
+                        charge: image::charge(t, data.len())?,
+                        data,
+                    })
+                })
+                .transpose()?;
             let ledger = Ledger {
                 session,
                 ids: pending.ids,
@@ -581,11 +763,15 @@ impl<'a, 'd> Turn<'a, 'd> {
                 lineage: Rc::clone(&t.state.lineage),
                 live: t.prefix_key(),
                 publication,
+                anchor_publication,
+                prompt_undo,
+                canonical_cue: restored_cue,
             };
             commit.anchor = ledger.parent();
             commit.retained_bytes = ledger.ids.capacity() * size_of::<u32>()
                 + ledger.media.capacity() * size_of::<Stamp>()
-                + ledger.anchor.as_ref().map_or(0, Anchor::bytes);
+                + ledger.anchor.as_ref().map_or(0, Anchor::bytes)
+                + ledger.prompt_undo.as_ref().map_or(0, |undo| undo.charge);
             self.owner.committed = Some(ledger);
         }
         Ok(commit)

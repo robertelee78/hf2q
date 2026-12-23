@@ -369,10 +369,19 @@ supported when they fit. The launcher uses the same fitting policy unless
 `CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
 growth produces at most one warning per loaded cohort, not a request refusal.
 
-This path remains experimental, not release-qualified. No-header coding-client
-prefix reuse is not yet established; do not assume a follow-up avoids full
-prefill. Public-file intermediate numerical differences remain under
-qualification even where decoded rows and final predictions agree.
+Follow-up requests reuse matching native token prefixes without a client-specific
+session header. Changed messages, images or inference/GLP policy cannot reuse
+incompatible state. `--kv-persist PATH` also enables native restart recovery.
+hf2q creates and reuses its private cache key automatically; keep its state
+directory for restarts. If persistence is unavailable, serving continues with
+in-memory reuse and a warning. Use `--kv-persist-budget` to bound disk use;
+a zero or omitted budget retains the ordinary unbounded-budget meaning.
+Cache writes are best effort: a crash can cost the last turn's reuse and
+require that turn to be read again; conversation history is not lost.
+
+This path remains experimental, not release-qualified. Public-file intermediate
+numerical differences remain under qualification even where decoded rows and
+final predictions agree.
 
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
