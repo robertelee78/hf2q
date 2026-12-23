@@ -2020,17 +2020,14 @@ pub(crate) fn resolve_for_load(
     resolve_with(&gguf, config, resident_bytes, &HubDrafterStore)
 }
 
-/// Whether DFlash2 serves this file when it runs at most four slots.
-pub(crate) fn can_draft(gguf: &GgufFile, config: &crate::serve::multi_model::EngineConfig) -> bool {
-    let request = parse_policy(route_profile::process_value(DFLASH2_ENV).as_deref());
-    request != Ok(PolicyRequest::Off)
-        && TargetFacts::read(
-            gguf,
-            config.engine_mode,
-            config.dwq_overlay_path.is_some(),
-            config.requested_context,
-        )
-        .is_ok_and(|facts| qualify(&facts).is_ok())
+/// Whether a load would draft, by the same decision. A drafter that `serve`
+/// would download first counts as there.
+pub(crate) fn would_draft(
+    gguf: &GgufFile,
+    config: &crate::serve::multi_model::EngineConfig,
+) -> bool {
+    resolve_with(gguf, config, 0, &LocalDrafterStore { downloads: true })
+        .is_ok_and(|selection| selection.selected())
 }
 
 /// The decision a load would take now, for `info`: nothing is downloaded.
@@ -2038,11 +2035,13 @@ pub(crate) fn preview(
     gguf: &GgufFile,
     config: &crate::serve::multi_model::EngineConfig,
 ) -> Result<Selection> {
-    resolve_with(gguf, config, 0, &LocalDrafterStore)
+    resolve_with(gguf, config, 0, &LocalDrafterStore { downloads: false })
 }
 
-/// The Hugging Face cache as it is.
-struct LocalDrafterStore;
+/// The Hugging Face cache as it is; with `downloads`, as `serve` leaves it.
+struct LocalDrafterStore {
+    downloads: bool,
+}
 
 impl DrafterStore for LocalDrafterStore {
     fn cached(&self, descriptor: &DFlash2CheckpointDescriptor) -> Option<(PathBuf, PathBuf)> {
@@ -2053,6 +2052,9 @@ impl DrafterStore for LocalDrafterStore {
         &self,
         _descriptor: &DFlash2CheckpointDescriptor,
     ) -> std::result::Result<(PathBuf, PathBuf), String> {
+        if self.downloads {
+            return Ok(Default::default());
+        }
         Err("not downloaded yet; serve downloads it".to_owned())
     }
 
@@ -2070,6 +2072,9 @@ impl DrafterStore for LocalDrafterStore {
         config_path: &Path,
         target: DFlash2TargetShape<'_>,
     ) -> std::result::Result<(), String> {
+        if config_path.as_os_str().is_empty() {
+            return Ok(()); // The pinned drafter, still to be downloaded.
+        }
         HubDrafterStore.bind(descriptor, config_path, target)
     }
 }

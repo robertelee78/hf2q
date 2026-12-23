@@ -4013,7 +4013,7 @@ pub(crate) fn fit_slots(
     let fitted = multi_model::EngineConfig { engine_mode, ..config.clone() };
     let line = if gguf.metadata_string("general.architecture") == Some("deepseek41") {
         "DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.".to_owned()
-    } else if !config.max_slots_from_cli && dflash2_policy::can_draft(gguf, &fitted) {
+    } else if !config.max_slots_from_cli && dflash2_policy::would_draft(gguf, &fitted) {
         format!("4 slots, because drafting supports up to 4; use --max-slots {max_slots} for {max_slots} without drafting")
     } else {
         return None;
@@ -4654,7 +4654,7 @@ pub fn cmd_serve(
         .clone()
         .or_else(api::state::default_cache_dir);
 
-    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+    let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let mut flash1017 = if args.planning.experimental_qwen4_ple.is_none() {
         if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
@@ -4670,11 +4670,6 @@ pub fn cmd_serve(
     if flash1017 {
         // The family loader reads the projector; generic discovery must not.
         family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
-        let fitted = at_most_four_slots(engine_mode);
-        if fitted != engine_mode {
-            eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
-            engine_mode = fitted;
-        }
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
