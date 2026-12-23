@@ -22,7 +22,13 @@ pub(crate) struct AllocationProfile {
     pub glp: bool,
     pub graft: bool,
     pub persistence: bool,
+    /// V4.1 on a GPU without the served kernels.
+    pub plain: bool,
 }
+
+/// The plain V4.1 graph reads some 45 tokens per second on an M5 Ultra. A step
+/// must end well within the worker's 30 seconds on slower GPUs too.
+const PLAIN_ROWS: u64 = 256;
 
 pub(crate) fn plan(
     gguf: &GgufFile,
@@ -40,7 +46,7 @@ pub(crate) fn plan(
         .with_context(|| format!("resource plan requires {window_key}"))?;
     let reader = EngramReaderConfig::default();
     let weights = ResidentWeightPlan::from_gguf(gguf)?;
-    let policy = ResourcePolicy::standard(
+    let mut policy = ResourcePolicy::standard(
         physical_bytes,
         weights.logical_resident_bytes,
         u64::from(window),
@@ -51,6 +57,9 @@ pub(crate) fn plan(
         },
         reader.io_policy,
     )?;
+    if profile.plain {
+        policy.max_prefill_rows = policy.max_prefill_rows.min(PLAIN_ROWS);
+    }
     let slots = match mode {
         EngineMode::SerialFifo => 1,
         EngineMode::SlotAware { max_slots } => max_slots,
@@ -131,6 +140,7 @@ impl ServingAdmission<'_> {
                 glp: opts.glp_path.is_some(),
                 graft: opts.kv_graft_path.is_some(),
                 persistence: opts.kv_persist_dir.is_some(),
+                plain: false,
             },
             CapacitySnapshot::for_info().physical_memory_bytes()?,
         )

@@ -7,7 +7,7 @@ use mlx_native::ops::deepseek41_moe_routing::{
     dispatch_deepseek41_moe_sanitize_indices, dispatch_deepseek41_moe_score_route,
 };
 
-use super::super::forward_support::{alloc_host_input, expert_matmul, ExpertMatmulRoute};
+use super::super::forward_support::{alloc_persistent, expert_matmul, ExpertMatmulRoute};
 use super::*;
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_expert_block32;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_router_mm;
@@ -667,7 +667,9 @@ impl Moe<'_> {
         }
         // The down projections already consumed the weighted activations.
         // Accumulate them in ascending expert order and add shared last.
-        let mut ones = alloc_host_input(
+        // Written by the CPU now, so it must not be a buffer that an earlier
+        // layer of this submission still uses.
+        let mut ones = alloc_persistent(
             self.device,
             DType::F32,
             indices.shape().to_vec(),

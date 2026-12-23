@@ -91,6 +91,25 @@ impl StableRegularFile {
     }
 }
 
+/// The file behind an [`StableRegularFile::activation_path`], opened anew.
+/// Opens of the activation path itself all share one seek offset on macOS, so
+/// a second reader would start where the first one stopped. `None` for any
+/// other path.
+pub(crate) fn reopen_activation(path: &Path) -> Result<Option<fs::File>> {
+    if !path.starts_with("/dev/fd") {
+        return Ok(None);
+    }
+    let retained = fs::File::open(path)?;
+    let file = fs::File::open(descriptor_identity_path(&retained)?)?;
+    let (kept, opened) = (retained.metadata()?, file.metadata()?);
+    if (kept.dev(), kept.ino()) != (opened.dev(), opened.ino()) {
+        return Err(std::io::Error::other(
+            "the model file was moved or replaced while it was being opened",
+        ));
+    }
+    Ok(Some(file))
+}
+
 impl StableDirectory {
     pub(crate) fn create_and_open(path: &Path) -> Result<Self> {
         use rustix::fs::{Mode, OFlags};
