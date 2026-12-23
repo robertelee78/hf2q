@@ -37,6 +37,7 @@ pub mod header;
 mod info;
 mod info_catalog;
 mod info_report;
+mod inkling_public;
 mod speed_line;
 #[allow(dead_code)]
 pub mod kv_persist;
@@ -848,6 +849,9 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         crate::inference::gguf_contract::require_model(&gguf_peek)?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
+            if arch == crate::arch::entries::inkling2_loop::ENTRY.arch {
+                return api::inkling::native::generate_public(args, gguf_peek);
+            }
             use crate::inference::models::qwen35::{is_qwen36_gguf, ARCH_QWEN35, ARCH_QWEN35MOE};
             if arch == ARCH_QWEN35 || arch == ARCH_QWEN35MOE {
                 anyhow::ensure!(
@@ -2841,7 +2845,7 @@ fn derive_and_dump_graft_rows(
         .extract_full_attn_rows_for_graft(crate::serve::multi_seq_kv::SlotId(0), n_slots)
         .context("HF2Q_GRAFT_DERIVE: extract donor rows")?;
 
-    let identity = crate::inference::glp::CheckpointIdentity::for_model_path(model_path, gguf)?;
+    let identity = crate::inference::glp::checkpoint::identify(gguf)?.label();
     let arch = gguf
         .metadata_string("general.architecture")
         .context("HF2Q_GRAFT_DERIVE: model GGUF missing general.architecture")?;
@@ -3945,7 +3949,11 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     })?;
     selection.log(path);
     let (engine, selection) = match load_engine_on_route(path, config, &mut selection, reservation) {
-        Err(error) if selection.falls_back_on_load_error() => {
+        // A refused `--glp` file is refused on every route.
+        Err(error)
+            if selection.falls_back_on_load_error()
+                && error.downcast_ref::<crate::inference::glp::GlpLoadError>().is_none() =>
+        {
             // Auto never fails startup for a reason of its own making: a
             // load that fails with DFlash2 selected is repeated on the prior
             // route, whose errors are the model's own.
@@ -4096,7 +4104,7 @@ fn load_and_spawn_on_route(
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
     startup_progress::load_stage(startup_progress::LoadStage::Header);
-    let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
+    let (resolved_context, model_id_uses_filename_fallback) = {
         let gguf = crate::inference::gguf_storage::open(path)?;
         let model_id_uses_filename_fallback = gguf.metadata_string("general.name").is_none();
         let arch = gguf
@@ -4114,14 +4122,12 @@ fn load_and_spawn_on_route(
             arch = %arch,
             "Validated GGUF header"
         );
-        // ADR-053: `--glp` is server-wide policy, so it is resolved here for
-        // the exact model being loaded, on every load path.
-        let glp_path = config
-            .glp_reference
-            .as_deref()
-            .map(|reference| crate::inference::glp::resolve_glp_for_load(reference, path, &arch))
-            .transpose()?;
-        (resolved, model_id_uses_filename_fallback, glp_path)
+        // The engines that steer check the file against the model they open; the
+        // others would ignore it.
+        if config.glp_reference.is_some() {
+            crate::inference::glp::ensure_steerable(&arch, path)?;
+        }
+        (resolved, model_id_uses_filename_fallback)
     };
 
     let load_opts = api::engine::LoadOptions {
@@ -4131,7 +4137,7 @@ fn load_and_spawn_on_route(
         // ADR-020 AC#5 Iter D — propagated from `cmd_serve`'s
         // `args.dwq_overlay` via `multi_model::EngineConfig`.
         dwq_overlay_path: config.dwq_overlay_path.clone(),
-        glp_path,
+        glp_path: config.glp_reference.clone(),
         glp_alpha: config.glp_alpha,
         kv_graft_path: config.kv_graft_path.clone(),
         mmproj_path: config.mmproj_path.clone(),
@@ -4650,7 +4656,10 @@ pub fn cmd_serve(
     validate_configured_endpoint_auth(&endpoint, auth_token.as_deref())
         .map_err(|message| anyhow::anyhow!(message))?;
 
-    let overflow_policy = match args.overflow_policy {
+    let overflow_policy = match args
+        .overflow_policy
+        .unwrap_or(cli::OverflowPolicyArg::Summarize)
+    {
         cli::OverflowPolicyArg::Reject => OverflowPolicy::Reject,
         cli::OverflowPolicyArg::TruncateLeft => OverflowPolicy::TruncateLeft,
         cli::OverflowPolicyArg::Summarize => OverflowPolicy::Summarize,
@@ -4836,6 +4845,7 @@ pub fn cmd_serve(
     .with_serve_steering(&args));
 
     let mut automatic_mmproj = false;
+    let mut automatic_projector_fallback = None;
     let human_startup_progress = !args.quiet && matches!(log_format, cli::LogFormat::Text);
     let startup_terminal = human_startup_progress
         .then(|| std::sync::Arc::new(DirectTerminal::new()));
@@ -4983,14 +4993,10 @@ pub fn cmd_serve(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "automatic local-path mmproj resolution failed");
-                    emit_startup_event(
-                        chat_startup_progress.as_mut(),
-                        direct_startup_ui.as_mut(),
-                        startup_progress::StartupEvent::TextOnlyFallback {
-                            reason: startup_progress::TextOnlyReason::ProjectorUnavailable,
-                        },
-                    );
+                    automatic_projector_fallback = Some((
+                        error,
+                        startup_progress::TextOnlyReason::ProjectorUnavailable,
+                    ));
                 }
             }
         }
@@ -5025,14 +5031,10 @@ pub fn cmd_serve(
             match acquire_pair_guard() {
                 Ok(guard) => Some(guard),
                 Err(error) if automatic_mmproj => {
-                    tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
-                    emit_startup_event(
-                        chat_startup_progress.as_mut(),
-                        direct_startup_ui.as_mut(),
-                        startup_progress::StartupEvent::TextOnlyFallback {
-                            reason: startup_progress::TextOnlyReason::ProjectorPairRejected,
-                        },
-                    );
+                    automatic_projector_fallback = Some((
+                        error,
+                        startup_progress::TextOnlyReason::ProjectorPairRejected,
+                    ));
                     args.mmproj = None;
                     None
                 }
@@ -5041,6 +5043,56 @@ pub fn cmd_serve(
         }
         None => None,
     };
+
+    if let Some(path) = args.model.as_deref() {
+        let activation_path = startup_model_authority
+            .as_ref()
+            .map(|authority| authority.activation_path())
+            .transpose()?
+            .unwrap_or_else(|| path.to_owned());
+        let file = crate::inference::gguf_storage::open(&activation_path)?;
+        if file.metadata_string("general.architecture")
+            == Some(crate::arch::entries::inkling2_loop::ENTRY.arch)
+        {
+            let companion_warning = automatic_projector_fallback.is_some();
+            if let Some((error, _)) = automatic_projector_fallback.take() {
+                eprintln!("Inkling companions: projector=unavailable, drafter=not loaded (text-only): {error:#}");
+            }
+            return inkling_public::serve(
+                &args,
+                state,
+                file,
+                requested_context,
+                kv_cache_budget_bytes,
+                repository_spec
+                    .as_ref()
+                    .map(|spec| spec.repository.as_str()),
+                startup_model_authority.as_ref(),
+                startup_mmproj_authority.as_ref(),
+                automatic_mmproj || companion_warning,
+                chat_owned_listener,
+                chat_parent_lifeline,
+                chat_startup_progress,
+                direct_startup_ui,
+                startup_log_capture,
+                log_format,
+            );
+        }
+    }
+
+    if let Some((error, reason)) = automatic_projector_fallback {
+        match &reason {
+            startup_progress::TextOnlyReason::ProjectorPairRejected => {
+                tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
+            }
+            _ => tracing::warn!(%error, "automatic local-path mmproj resolution failed"),
+        }
+        emit_startup_event(
+            chat_startup_progress.as_mut(),
+            direct_startup_ui.as_mut(),
+            startup_progress::StartupEvent::TextOnlyFallback { reason },
+        );
+    }
 
     // --- ADR-017 Phase C.1 — optional persistent block-prefix KV cache ---
     // When `--kv-persist=PATH` is set, replace the AppState's
@@ -5507,21 +5559,6 @@ pub fn cmd_serve(
         engine_config.tokenizer_path = args.tokenizer.clone();
         engine_config.config_path = args.config.clone();
         engine_config.dwq_overlay_path = args.dwq_overlay.clone();
-        // Check the GLP modifier against the startup model before loading its
-        // weights, so a bad reference fails fast. This is the same resolver
-        // every load uses, and it caches the result for that load.
-        if let Some(reference) = args.glp.as_deref() {
-            let architecture = crate::inference::gguf_storage::open(&resolved.gguf_path)?
-                .metadata_string("general.architecture")
-                .map(str::to_string)
-                .unwrap_or_default();
-            crate::inference::glp::resolve_glp_for_load(
-                reference,
-                &resolved.gguf_path,
-                &architecture,
-            )
-            .map_err(anyhow::Error::new)?;
-        }
         // ADR-059: the graft modifier is an explicit local file only — no
         // resolver, no Hub discovery (a bank is checkpoint-, RoPE-, and
         // quant-lane bound; discovery cannot safely choose among

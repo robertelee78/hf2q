@@ -25,6 +25,7 @@ mod load;
 mod moe;
 mod ops;
 mod packed;
+mod public;
 pub use packed::ProfileTarget;
 #[cfg(test)]
 mod profile_proof;
@@ -58,6 +59,7 @@ impl<'a> Worker<'a> {
 
 struct Bank<'a> {
     identity: String,
+    tokenizer_identity: Option<String>,
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
@@ -190,7 +192,7 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
     ) -> Result<Vec<Self>> {
-        Ok(Self::place(worker, path, capacity, lanes, Route::Serial)?.0)
+        Ok(Self::place(worker, VerifiedSet::open(path)?, path, capacity, lanes, Route::Serial)?.0)
     }
 
     pub(crate) fn load_serving(
@@ -199,16 +201,18 @@ impl<'a> Target<'a> {
         capacity: usize,
         lanes: usize,
         queue: usize,
-        glp: Option<crate::inference::glp::envelope::Envelope>,
+        glp: impl FnOnce(&mlx_native::gguf::GgufFile) -> Result<Option<crate::inference::glp::envelope::Envelope>>,
     ) -> Result<(Vec<Self>, Tower)> {
-        let glp = glp.map(steering::Plan::new).transpose()?;
+        let set = VerifiedSet::open(path)?;
+        let glp = glp(&set.text)?.map(steering::Plan::new).transpose()?;
         let (targets, tower) =
-            Self::place(worker, path, capacity, lanes, Route::Serving { queue, glp })?;
+            Self::place(worker, set, path, capacity, lanes, Route::Serving { queue, glp })?;
         Ok((targets, tower.context("missing Inkling serving projector")?))
     }
 
     fn place(
         worker: &'a Worker<'_>,
+        set: VerifiedSet,
         path: &std::path::Path,
         capacity: usize,
         lanes: usize,
@@ -218,7 +222,6 @@ impl<'a> Target<'a> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
         ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
         let d = worker.device;
-        let set = VerifiedSet::open(path)?;
         let lease = admission::reserve(d, path, &set, capacity, lanes, &route)?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
@@ -241,6 +244,7 @@ impl<'a> Target<'a> {
                 .transpose()?;
             let bank = Rc::new(Bank {
                 identity: set.identity,
+                tokenizer_identity: None,
                 glp,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
@@ -399,16 +403,13 @@ impl<'a> Target<'a> {
 
     fn embedding(&self, token: usize) -> Result<Vec<f32>> {
         let width = self.bank.shared.width();
-        let start = token * width;
-        let table = self
-            .bank
-            .shared
-            .get("token_embd.weight")?
-            .as_slice::<bf16>()?;
-        let embedding: Vec<_> = table[start..start + width]
-            .iter()
-            .map(|v| v.to_f32())
-            .collect();
+        let embedding = if let Some(matrix) = self.bank.shared.matrices.get("token_embd.weight") {
+            matrix.row(token)?
+        } else {
+            let start = token * width;
+            let table = self.bank.shared.get("token_embd.weight")?.as_slice::<bf16>()?;
+            table[start..start + width].iter().map(|v| v.to_f32()).collect()
+        };
         let mut live = rms(&embedding);
         for (x, g) in live.iter_mut().zip(
             self.bank
@@ -556,11 +557,12 @@ impl<'a> Target<'a> {
 
     fn project_head(&mut self, state: &[f32]) -> Result<Vec<f32>> {
         let shared = &self.bank.shared;
-        let projected = if let Some(head) = shared.classifier.as_deref() {
+        let projected = if shared.matrices.contains_key("output.weight") {
+            floats(&self.ops.head(shared, std::iter::once(Ok(state)))?)?
+        } else if let Some(head) = shared.classifier.as_deref() {
             floats(&self.ops.packed_head(head, std::iter::once(Ok(state)))?)?
         } else {
-            self.ops
-                .linear(shared.get("output.weight")?, state, false)?
+            self.ops.linear(shared.get("output.weight")?, state, false)?
         };
         finish_head(projected, self.valid)
     }
@@ -690,4 +692,9 @@ impl Trace {
             tape.add(&self.path, _field, _values, safetensors::Dtype::I64);
         }
     }
+}
+
+/// Whether this file holds an Inkling 2 Mini that the runtime can load.
+pub(crate) fn validate_public(file: &mlx_native::GgufFile) -> anyhow::Result<()> {
+    load::public::validate(file)
 }

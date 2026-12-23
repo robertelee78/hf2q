@@ -59,12 +59,8 @@ impl Flash1017Config {
         vocab: u32,
         ratios: &[u32],
     ) -> Result<(Self, Vec<LayerPlan>)> {
-        // The owned verifier omits DSpark metadata but preserves the three
-        // zero ratios. The shared parser checks those values before truncation.
-        ensure!(
-            ratios.len() == layers as usize + 3,
-            "DeepSeek-V4.1: compress_ratios must cover block_count plus three DSpark zeros"
-        );
+        // The official list ends with a zero for each optional DSpark layer. A
+        // model without them may drop those; the shared parser checks the rest.
         let base = super::verifier_ratios(ratios, layers)?;
         let first = base.iter().take_while(|&&ratio| ratio == 0).count() as u32;
         let candidate_source =

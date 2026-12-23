@@ -91,6 +91,7 @@ pub(super) fn tiny<'a>(worker: &'a Worker<'_>, root: &Path) -> Result<Target<'a>
         .collect::<Result<_>>()?;
     let bank = Rc::new(Bank {
         identity: "B2".into(),
+        tokenizer_identity: None,
         glp: None,
         depth: None,
         shared,

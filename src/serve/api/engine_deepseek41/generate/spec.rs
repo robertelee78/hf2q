@@ -37,13 +37,29 @@ pub(super) fn verify_prefix(
     unreachable!("bonus row has no proposal")
 }
 
+/// Counts and times only, never token IDs or text. Copied rounds are separate.
 #[derive(Default)]
-struct Receipt {
-    proposed: usize,
-    accepted: usize,
-    histogram: [usize; 6],
+struct Rounds {
+    /// Rounds by number of guesses sent to the target.
+    lengths: [usize; 6],
+    /// Guesses proposed and accepted at each position after the seed.
+    proposed_at: [usize; 5],
+    accepted_at: [usize; 5],
     draft: std::time::Duration,
     verify: std::time::Duration,
+}
+
+impl Rounds {
+    fn record(&mut self, depth: usize, accepted: usize) {
+        self.lengths[depth] += 1;
+        self.proposed_at[..depth].iter_mut().for_each(|n| *n += 1);
+        self.accepted_at[..accepted].iter_mut().for_each(|n| *n += 1);
+    }
+}
+
+#[derive(Default)]
+struct Receipt {
+    rounds: Rounds,
     commit: std::time::Duration,
     rollback: std::time::Duration,
 }
@@ -63,7 +79,7 @@ fn cycle(
     let result: Result<Verified> = (|| {
         let start = Instant::now();
         let (mut logits, taps, pools) = model.verify_block(inputs, predicted, Some(draft))?;
-        receipt.verify += start.elapsed();
+        receipt.rounds.verify += start.elapsed();
         let [rows, width] = *logits.shape() else {
             anyhow::bail!("invalid DSpark verification logits")
         };
@@ -164,6 +180,12 @@ fn copy_search_respects_vector_edges_and_history_limit() {
     }
 }
 
+/// Noise for a lone agent's guesses. The target always draws at full noise.
+pub(in crate::serve::api) fn solo_dice(mut dice: Dice) -> Dice {
+    dice.temperature *= super::super::policy::SOLO_NOISE;
+    dice
+}
+
 // A prediction always runs the full drafter, even when fewer guesses fit
 // the target's remaining completion or per-lane row budget.
 fn proposal_depth(k: usize, remaining: usize, available: usize, lane_rows: usize) -> Result<usize> {
@@ -233,8 +255,8 @@ pub(super) fn run(
             inputs[1..].copy_from_slice(ids);
         } else if predicted {
             let start = Instant::now();
-            let dice = decode.dice(params);
-            let (ids, confidence) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
+            let dice = decode.dice(params).map(|dice| if adaptive { solo_dice(dice) } else { dice });
+            let (ids, confidence, leads) = supervised_gpu_call(supervisor, "deepseek41_draft", || {
                 draft.predict(model, token, dice)
             })?;
             let ids = ids.as_logical_slice::<i32>()?;
@@ -245,13 +267,12 @@ pub(super) fn run(
             if adaptive {
                 let confidence = confidence.as_logical_slice::<f32>()?;
                 ensure!(confidence.len() == k, "DSpark confidence block changed");
-                depth = policy.choose(&confidence[..depth]);
+                depth = super::super::policy::solo(&confidence[..depth], &leads);
             }
             for (dst, &id) in inputs[1..][..depth].iter_mut().zip(&ids[1..]) {
                 *dst = id.try_into()?;
             }
-            receipt.proposed += depth;
-            receipt.draft += start.elapsed();
+            receipt.rounds.draft += start.elapsed();
         } else {
             depth = 0;
         }
@@ -288,8 +309,7 @@ pub(super) fn run(
             }
         }
         if predicted {
-            receipt.histogram[verified.accepted] += 1;
-            receipt.accepted += verified.accepted;
+            receipt.rounds.record(depth, verified.accepted);
         } else if propose {
             copy_histogram[verified.accepted] += 1;
         }
@@ -299,10 +319,12 @@ pub(super) fn run(
         let Some(next) = verified.next else { break };
         token = next;
     }
-    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.skipped, proposed = receipt.proposed,
-        accepted = receipt.accepted, histogram = ?receipt.histogram, copy_histogram = ?copy_histogram,
-        delivered = decode.generated.len(),
-        draft_us = receipt.draft.as_micros() as u64, verify_us = receipt.verify.as_micros() as u64,
+    let rounds = &receipt.rounds;
+    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.skipped,
+        proposed = decode.activity.proposed, accepted = decode.activity.accepted,
+        lengths = ?rounds.lengths, proposed_at = ?rounds.proposed_at, accepted_at = ?rounds.accepted_at,
+        copy_histogram = ?copy_histogram, delivered = decode.generated.len(),
+        draft_us = rounds.draft.as_micros() as u64, verify_us = rounds.verify.as_micros() as u64,
         commit_us = receipt.commit.as_micros() as u64, rollback_us = receipt.rollback.as_micros() as u64,
         "Flash-1017 DSpark target-draw matching");
     Ok(())

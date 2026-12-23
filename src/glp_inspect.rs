@@ -1,109 +1,43 @@
-//! Format inspection and source-bound static admission, without a device.
+//! Inspect a GLP file, or list the published ones, without loading a model.
 use crate::cli::GlpInspectArgs;
-use crate::inference::glp::envelope::Target;
-use crate::inference::glp::standard::{
-    read_bytes, BindingReport, BindingVerdict, StandardGlp, Stream,
-};
-use crate::inference::glp::CheckpointIdentity;
+use crate::inference::glp::checkpoint::identify;
+use crate::inference::glp::discovery::{judge, list_published};
+use crate::inference::glp::standard::{read_bytes, StandardGlp};
 use anyhow::{Context, Result};
-use std::path::Path;
-
-fn binding_for_model(bytes: &[u8], path: &Path, vector: &StandardGlp) -> Result<BindingReport> {
-    // Same metadata/config readers as `info`; no tensor decoding, model
-    // construction, tokenizer construction, or Metal initialization.
-    let gguf = crate::inference::gguf_storage::open(path).context("open target model metadata")?;
-    let architecture = gguf
-        .metadata_string("general.architecture")
-        .context("target model is missing general.architecture")?;
-    let (layers, hidden, streams) = match architecture {
-        "qwen35" | "qwen35moe" => {
-            let config =
-                crate::inference::models::qwen35::model::Qwen35Model::load_config_only(&gguf)
-                    .context("target Qwen config validation")?;
-            (config.num_hidden_layers, config.hidden_size, 1)
-        }
-        "gemma4" => {
-            let config = crate::serve::config::Gemma4Config::from_gguf(&gguf)
-                .context("target Gemma config validation")?;
-            (
-                u32::try_from(config.num_hidden_layers)?,
-                u32::try_from(config.hidden_size)?,
-                1,
-            )
-        }
-        "deepseek4" | "deepseek41" => {
-            let config =
-                crate::inference::models::deepseek4::Deepseek4Model::load_config_only(&gguf)
-                    .context("target DeepSeek config validation")?;
-            (
-                config.num_hidden_layers,
-                config.hidden_size,
-                config.hyper_connection_count,
-            )
-        }
-        other => {
-            return Ok(BindingReport::refused(format!(
-                "no existing GLP family contract for target architecture {other:?}"
-            )))
-        }
-    };
-    let checkpoint =
-        CheckpointIdentity::for_model_path(path, &gguf).context("target checkpoint identity")?;
-    let mut report = BindingReport::evaluate(
-        bytes,
-        &Target {
-            architecture,
-            checkpoint: &checkpoint,
-            layers,
-            hidden,
-            residual_streams: streams,
-        },
-        vector,
-    );
-    if architecture == "deepseek41" {
-        // Preserve the legacy native verdict separately. The Flash standard
-        // route authenticates the source inventory and binds the original
-        // retained vector bytes, never a reopened pathname.
-        let admitted = crate::inference::glp::flash1017::VerifiedTarget::for_model_path(path)
-            .and_then(|target| target.bind_policy_bytes(bytes, None));
-        match admitted {
-            Ok(crate::inference::glp::flash1017::Policy::Standard(policy)) => {
-                report.verdict = BindingVerdict::Supported;
-                report.reason = "source-bound Flash-1214 standard fold and paired attention writer policy admitted statically; model readiness and execution are not evaluated".into();
-                report.resolved_stream_convention = Some(Stream::Mean);
-                report.identity =
-                    Some(crate::inference::glp::flash1017::Policy::Standard(policy).report());
-            }
-            Ok(crate::inference::glp::flash1017::Policy::Native(_)) => {
-                report.verdict = BindingVerdict::Refused;
-                report.reason =
-                    "native namespace cannot be inspected as an upstream standard policy".into();
-                report.resolved_stream_convention = None;
-                report.identity = None;
-            }
-            Err(error) => {
-                report.verdict = BindingVerdict::Refused;
-                report.reason = format!("{error:#}");
-                report.resolved_stream_convention = None;
-                report.identity = None;
-            }
-        }
-    }
-    Ok(report)
-}
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {
-    let bytes = read_bytes(&args.path).context("upstream GLP inspection failed")?;
-    let vector = StandardGlp::from_bytes(&bytes).context("upstream GLP inspection failed")?;
-    let binding = args
+    if args.published {
+        let model = args.model.as_deref().context("--published needs --model")?;
+        return list_published(model);
+    }
+    let path = args.path.as_deref().context("name a GLP file")?;
+    let bytes = read_bytes(path).context("upstream GLP inspection failed")?;
+    // Checked first: it names everything hf2q lacks in a file the strict
+    // decoder below would refuse at its first unknown.
+    let model = args
         .model
         .as_deref()
-        .map(|model| binding_for_model(&bytes, model, &vector))
+        .map(|path| -> Result<_> {
+            let gguf = crate::inference::gguf_storage::open(path)?;
+            let finding = identify(&gguf)?;
+            let verdict = judge(&bytes, &gguf, &finding)?;
+            Ok((finding.text, [verdict.problems, verdict.private].concat(), verdict.warning))
+        })
         .transpose()
-        .context("target model inspection failed")?
-        .unwrap_or_else(BindingReport::not_evaluated);
+        .context("target model inspection failed")?;
+    let verdict = model.as_ref().map(|(_, problems, _)| match problems.as_slice() {
+        [] => "hf2q can run this file on this model".to_owned(),
+        problems => format!("hf2q cannot run this file on this model: {}", problems.join("; ")),
+    });
+    let vector = StandardGlp::from_bytes(&bytes).with_context(|| {
+        verdict.clone().unwrap_or_else(|| "upstream GLP inspection failed".into())
+    })?;
     let mut report = vector.report();
-    report["binding"] = serde_json::to_value(&binding)?;
+    if let Some((identity, problems, warning)) = &model {
+        report["model"] = serde_json::json!({
+            "identity": identity, "supported": problems.is_empty(), "problems": problems, "warning": warning,
+        });
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -131,15 +65,12 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         println!(
             "Clamp: {}; stream convention: {}",
             report["clamp"].as_str().unwrap_or(""),
-            report["binding"]["resolved_stream_convention"]
-                .as_str()
-                .or_else(|| report["stream_convention"].as_str())
-                .unwrap_or("unresolved until model binding")
+            report["stream_convention"].as_str().unwrap_or("not declared")
         );
         println!(
             "Probes: {}; affine biases: {}",
             vector.probes.len(),
-            report["layer_biases"]
+            report["layer_biases"].as_array().map_or(0, Vec::len)
         );
         println!(
             "Content SHA-256: {} ({})",
@@ -152,12 +83,13 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         );
         println!("File SHA-256: {}", vector.file_sha256);
         println!("Policy SHA-256: {}", vector.policy_sha256);
-        println!(
-            "Binding: {} — {}",
-            binding.verdict.as_str().replace('_', " "),
-            binding.reason.escape_debug()
-        );
-        println!("Execution admitted: false");
+        if let (Some((identity, _, warning)), Some(verdict)) = (&model, &verdict) {
+            println!("Model: {identity}");
+            println!("{verdict}");
+            if let Some(warning) = warning {
+                println!("Warning: {warning}");
+            }
+        }
         for warning in &vector.warnings {
             println!("Warning: {warning}");
         }

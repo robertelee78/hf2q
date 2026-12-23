@@ -130,7 +130,7 @@ impl<'a> Ops<'a> {
             anyhow::bail!("expected a projection matrix")
         };
         self.project(n, k, rows, |cmd, registry, input, dst| {
-            state::dispatch_ordered_projection(cmd, registry, self.device, input, weight, dst)
+            Ok(state::dispatch_ordered_projection(cmd, registry, self.device, input, weight, dst)?)
         })
     }
 
@@ -140,8 +140,25 @@ impl<'a> Ops<'a> {
         rows: impl ExactSizeIterator<Item = Result<&'r [f32]>>,
     ) -> Result<MlxBuffer> {
         self.project(head.columns(), WIDTH, rows, |cmd, registry, input, dst| {
-            head.dispatch(cmd, registry, self.device, input, dst)
+            Ok(head.dispatch(cmd, registry, self.device, input, dst)?)
         })
+    }
+
+    pub(super) fn head<'r>(
+        &self,
+        weights: &Weights,
+        rows: impl ExactSizeIterator<Item = Result<&'r [f32]>>,
+    ) -> Result<MlxBuffer> {
+        if let Some(matrix) = weights.matrices.get("output.weight") {
+            let (n, k) = matrix.shape();
+            self.project(n, k, rows, |cmd, registry, input, dst| {
+                matrix.dispatch(cmd, registry, self.device, input, dst, input)
+            })
+        } else if let Some(head) = weights.classifier.as_deref() {
+            self.packed_head(head, rows)
+        } else {
+            self.matrix(weights.get("output.weight")?, rows)
+        }
     }
 
     fn project<'r>(
@@ -154,7 +171,7 @@ impl<'a> Ops<'a> {
             &mut KernelRegistry,
             &MlxBuffer,
             &MlxBuffer,
-        ) -> mlx_native::Result<()>,
+        ) -> Result<()>,
     ) -> Result<MlxBuffer> {
         let count = rows.len();
         let mut input = alloc(self.device, DType::F32, &[count, k])?;

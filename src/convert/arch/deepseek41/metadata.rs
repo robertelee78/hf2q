@@ -60,17 +60,13 @@ pub fn build_metadata(
     let config = text_config(wrapper)?;
     let layers = u32_req(config, "num_hidden_layers")?;
     let ratios = u32_array(config, "compress_ratios")?;
-    let nextn = config
-        .get("num_nextn_predict_layers")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    if ratios.len() != layers as usize + nextn
+    if ratios.len() < layers as usize
         || ratios[..layers as usize]
             .iter()
             .any(|ratio| !matches!(ratio, 0 | 1 | 2))
         || ratios[layers as usize..].iter().any(|&ratio| ratio != 0)
     {
-        return Err("deepseek_v41 compress_ratios must cover base and excluded draft layers (base 0/1/2, draft zero)".into());
+        return Err("deepseek_v41 compress_ratios must cover the base layers, then any draft layers (base 0/1/2, draft zero)".into());
     }
     if config
         .get("num_hash_layers")

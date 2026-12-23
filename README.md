@@ -106,14 +106,14 @@ For a source-development checkout:
 ```bash
 git clone git@github.com:robertelee78/hf2q.git
 cd hf2q
-GIT_COMMIT_SHA="$(git rev-parse HEAD)" cargo build --release --locked
+cargo build --release --locked
 ./target/release/hf2q --help
 ./target/release/hf2q setup
 ```
 
-The explicit commit identity is required for immutable remote-conversion
-receipts when building from a checkout. Published packages and the standalone
-release embed their own source identity.
+The build records the commit it was made from, because conversion receipts name
+it: the checked-out commit, or the one a published package or release carries.
+For a source tree without git, set `GIT_COMMIT_SHA` to the full commit id.
 
 The source tree now contains the reviewed standalone installer, updater,
 rollback, data-preserving uninstaller, and protected signed-byte release rail.
@@ -205,7 +205,8 @@ paths, lifecycle cleanup, overrides, and troubleshooting.
 | `hf2q convert` | HuggingFace safetensors → GGUF; `repo[:quant]` derives hardware defaults and a managed output. |
 | `hf2q gguf-patch` | Rewrite a GGUF's metadata in place (e.g. inject a chat template). |
 | `hf2q info` | Preview static GGUF serving support and the resolved context/memory plan without loading tensor data or Metal. |
-| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect an upstream GLP v1–v4 vector and optionally check existing static model-binding rules without loading weights or initializing Metal. |
+| `hf2q glp-inspect PATH [--json] [--model MODEL]` | Inspect a GLP v1–v4 file and say whether hf2q can run it on a model, with every reason when it cannot. |
+| `hf2q glp-inspect --published --model MODEL` | List the GLP files on Hugging Face for a model and whether hf2q can run each. |
 | `hf2q generate` | Single-shot text generation from a GGUF on the local GPU. |
 | `hf2q chat` | Minimal diagnostic terminal chat; a model operand prepares and starts its owned local server. |
 | `hf2q serve` | Local-first `repo[:quant]` preparation plus an OpenAI-compatible HTTP API. |
@@ -219,25 +220,16 @@ Run `hf2q <command> --help` for the full flag surface.
 
 `glp-inspect` reports the vector's operation, hook, covered layers, strengths,
 stream and clamp policy, probes, biases, payload digests, provenance and warnings.
-With `--model` pointing to a local GGUF, it reports whether the existing static
-family/checkpoint/site rules support or refuse that binding; without it, binding
-is not evaluated. Inspection never grants execution authority. Recognized v2–v4
-features are not automatically executable: Flash-1214 admits only source-bound
-v3/v4 `project` at `hc_fold_pre_engram`, with arithmetic-mean fold and paired
-attention-writer projection. Other standard operation/site combinations fail closed.
+With `--model` pointing to a local GGUF, it also says which checkpoint the
+weights match and whether hf2q can run the file on it, listing every missing
+feature at once. No model is loaded. Flash-1214 runs v3/v4 `project` files at
+`hc_fold_pre_engram` with one direction width per token; the other families run
+one direction per layer.
 
 An undeclared project dose stays `alpha_default: null` (`not declared` in
 human output); it is not silently replaced by 1.0. Legacy additive multipliers
-still default to 1.0, and an explicit zero remains zero. Static binding reports
-the unchanged `native_verdict` separately from the standard-compatible
-`verdict`: a native success that invents a project dose is refused by inspection.
-A supported static binding includes its cross-checked `identity` (operation,
-hook, capture site, dose, coordinates and raw F32 tensor digests) and its
-`resolved_stream_convention`. Legacy H-wide multi-copy residual vectors require
-`mean`, but the existing native DeepSeek-V4 residual kernel applies a
-`per_stream` projection. Inspection refuses that mismatch without changing
-native runtime admission. Dense writers resolve to `single`. Missing, unreadable
-or invalid `--model` metadata is a command error, not a family refusal.
+still default to 1.0, and an explicit zero remains zero. Missing, unreadable
+or invalid `--model` metadata is a command error.
 
 Inspection follows the pinned specification's Apply parameters and Reader
 conformance items 12–13: orientation margins have no extra version gate, and
@@ -247,7 +239,7 @@ admission.
 
 `policy_sha256` hashes compact UTF-8 JSON with recursively sorted object keys.
 Start with the inspection report, omit `file_sha256`, `policy_sha256`,
-`provenance`, `warnings`, `warning_codes`, `binding`,
+`provenance`, `warnings`, `warning_codes`,
 `declared_content_sha256` and `content_digest_verified`, and remove each
 direction/probe's diagnostic `norm`. Replace every semantic float (`alpha_default`,
 direction/layer scales, biases and orientation margins) with its eight lowercase
@@ -348,9 +340,44 @@ a stale one. `info` checks local member and tensor digests, not the HF source.
 The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
 This is not a generic peer export or an inference qualification.
 
+For an ordinary Inkling GGUF, use the experimental public-file path instead:
+
+```bash
+export HF2Q_UNSAFE_EXPERIMENTS=1
+hf2q convert "$SOURCE" --experimental-family inkling2_loop \
+  --quant NVFP4 --text-only -o inkling.gguf
+hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
+MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
+```
+
+`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
+GGUF is separate from the source-preserved bundle. Serving also accepts
+compatible public GGUFs and same-shape fine-tunes, regardless of filename or
+publisher. A compatible projector beside the model is discovered automatically;
+an unusable automatic projector leaves text serving available with one line.
+An explicitly requested unusable projector fails with the reason. Public
+drafters are not loaded while public speculation is unavailable.
+
+Without context settings, ordinary `serve --model FILE` selects the largest
+context that fits live host/Metal memory. It preserves the default four slots
+when each can retain at least 131072 tokens, reducing implicit slots before
+going below that context. Automatic context choices round down to 1024-token
+boundaries; the server reports its choice and how to raise it. Explicit
+`--ctx` and `--max-slots` are never silently reduced; a saved slot count is
+a preference that may be lowered to preserve context. Up to eight slots are
+supported when they fit. The launcher uses the same fitting policy unless
+`CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
+growth produces at most one warning per loaded cohort, not a request refusal.
+
+This path remains experimental, not release-qualified. No-header coding-client
+prefix reuse is not yet established; do not assume a follow-up avoids full
+prefill. Public-file intermediate numerical differences remain under
+qualification even where decoded rows and final predictions agree.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
-and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared
+and accepts 1-8 on supported generic serving families; experimental families
+have narrower slot limits. `--kv-cache-budget` is different: it is one shared
 physical-residency ceiling used for admission as active slots retain KV state.
 Thus `--ctx 262144 --max-slots 4` advertises 262,144 tokens to every slot, while
 `--kv-cache-budget 8GiB` limits their aggregate physical growth.
@@ -360,7 +387,8 @@ or active-slot memory.
 
 The precedence is CLI, `[serve]` in `$HOME/.hf2q/config.toml`, then the model or
 built-in default. When both `--ctx` and `[serve] ctx` are absent, hf2q uses the
-maximum declared by that model's GGUF. A requested context above the declared
+maximum declared by that model's GGUF, except the experimental Inkling
+memory-selected default described above. A requested context above the declared
 maximum fails before tensor loading; it is never silently clamped. Setup leaves
 `ctx` absent unless the operator intentionally edits in a global cap.
 
@@ -380,7 +408,21 @@ Reserved names surface as typed errors with actionable hints:
 `--quant apex` (unqualified) → suggests `apex-balanced` etc.;
 `--quant tq1_0`/`tq2_0` → "recognized ftype but out of v1 scope".
 
-Experimental DeepSeek-V4.1 conversion requires `HF2Q_UNSAFE_EXPERIMENTS=1`.
+DeepSeek-V4.1 conversion accepts any complete source with the Flash-1214
+architecture: official, re-uploaded, re-sharded or fine-tuned. It checks the
+configuration, the tokenizer and every tensor's name, shape and type, and names
+what is wrong. Only the `mtp.*` tensors are optional: without usable ones the
+result has no DSpark drafter, replies are slower, and one line says so. File
+hashes only decide whether the source is called official and whether the native
+imatrix may be used.
+
+| Profiles | Source experts |
+|---|---|
+| `deepseek41-mxfp4-lossless`, `deepseek41-mxfp4`, `deepseek41-iq3`, `deepseek41-iq2`, `mxfp4_moe`, `mxfp4_moe-engram-*` | Packed MXFP4 only |
+| Standard types such as `q4_k_m` | Packed MXFP4, BF16, F16 or F32; experimental, not yet proven on a complete model |
+
+Every V4.1 profile except `deepseek41-mxfp4-lossless` requires
+`HF2Q_UNSAFE_EXPERIMENTS=1`.
 `--quant mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}` explicitly selects
 Engram storage while preserving original MXFP4 routed experts; bare
 `mxfp4_moe` keeps Q8_0 Engram. These are not whole-model lossless profiles.
@@ -398,9 +440,8 @@ misreads it. Do not load these artifacts with the upstream peer.
 
 Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
 `--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
-with the pinned 1214 source weights. The [Unsloth calibration](docs/research/adr066-reference-inventory.json)
-is for interim local comparisons only: its text GGUF sets
-`hf2q.quantization.interim = true` and its receipt sets `imatrix.interim = true`.
+with the official 1214 weights; it is refused for any other weights. No other imatrix is
+accepted for V4.1, including Unsloth's, whose layout does not fit this model.
 Both profiles use Q8_0 for other matrices and F32 for controls.
 Conversion alone does not qualify a profile for serving.
 
@@ -746,6 +787,9 @@ release-validated launcher default. The DeepSeek launcher uses an explicit
 it. A direct `hf2q serve` uses the selected config cap or, when absent, the
 model's GGUF maximum for DeepSeek, Gemma, and Qwen alike.
 `--kv-cache-budget <SIZE>` independently caps aggregate physical KV high-water.
+`HF2Q_POOL_BUDGET_BYTES` limits the weights of all loaded models, in bytes. It
+leaves out the KV cache, prompt scratch and a 2 GiB runtime reserve, so hf2q
+uses more memory than this number.
 `--kv-persist-budget <SIZE>` caps the separate on-disk persistent-KV store
 selected by `--kv-persist PATH`; it is also available as
 `[serve] kv_persist_budget` and through `hf2q setup`.
@@ -1176,11 +1220,11 @@ hf2q serve <model> --gcd
 # Use a JSON schema as the default instead of the prose grammar:
 hf2q serve <model> --gcd-schema ./examples/recon-opportunities.schema.json
 
-# Bind a local GLP direction artifact for the selected checkpoint:
-hf2q serve <model> --glp ./vectors/refusal-direction.gguf
-
-# Attempt convention-based Hub discovery; see selection limits below:
+# Steer with the file hf2q tested for this model:
 hf2q serve <model> --glp
+
+# Or with a file you choose: a path, OWNER/REPO, or a Hugging Face file URL:
+hf2q serve <model> --glp ./vectors/refusal-direction.gguf
 
 # Override the artifact's default strength:
 hf2q serve <model> --glp ./vectors/refusal-direction.gguf --glp-alpha 0.8
@@ -1229,11 +1273,41 @@ Compatibility depends on the checkpoint, graph layers, activation site, mode,
 and strength. Binding checks the declared hook, layer range and vector width.
 Qwen 3.5/3.6/3.8 and DeepSeek-V4 (0731) support residual and FFN-writer sites.
 Gemma 4 applies steering at the post-layer residual only (a writer-site
-vector is refused by name on Gemma 4). The reader checks
-declared direction hashes and checkpoint identity. Model-card ancestors do
-not identify the checkpoint being served; converted models use an output-bound
-conversion receipt when available. A declared revision that cannot be verified
-is rejected.
+vector is refused by name on Gemma 4).
+
+**Which file `--glp` uses.** GLP is off unless you pass `--glp`. On its own,
+`--glp` uses the one file hf2q has tested for your checkpoint, and works offline
+once that file is cached. hf2q recognises the checkpoint by its weights, so
+the model's name, publisher and quantization do not matter. It compares a small
+sample of every layer's attention and output matrices with the original
+release:
+
+- *Match:* the sampled weights are what quantization of the original gives.
+  This includes low-bit files and files made with adjusted rounding (GSQ). The
+  startup line says so and names the GLP file.
+- *Differ:* the weights are changed, as in an abliterated model, or belong to
+  another release.
+- *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
+  `--glp` still uses the tested file where that file's entry allows it, as for
+  Flash-1214, and the startup line says that the model could not be confirmed as
+  the original release. Families whose other releases look the same at low bits
+  do not allow it.
+- *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
+  too little of the file.
+
+When the weights differ, hf2q cannot tell, or there is no tested file to use,
+bare `--glp` stops with one line that says how to name a file instead. The
+check does not see experts, norms or
+embeddings. Tested file today: Flash-1214.
+
+A file you name is your choice. If it does not say which model it is for, you
+get one warning. hf2q refuses it only when it is damaged, was made for another
+model, or needs something hf2q lacks, and then lists everything missing. To see
+what is published for your model:
+
+```bash
+hf2q glp-inspect --published --model ./model.gguf
+```
 
 Flash-1214 standard GLP follows the current
 [Weightless specification](https://github.com/msuiche/weightless/blob/4d3ff2216c83cd5fb1aece33a50ed742fcb1417c/docs/spec/GLP.md),
@@ -1264,14 +1338,10 @@ hf2q glp-inspect "$GLP" --model "$MODEL" --json
 hf2q info --model "$MODEL" --ctx 1048576 --max-slots 4 --glp
 ```
 
-Omit `--glp` to turn steering off. Automatic selection uses authenticated
-Hugging Face cache/downloads at an immutable revision; the gated artifact
-requires existing access and credentials. hf2q never accepts third-party terms
-automatically. Missing, changed or incompatible required bytes abort startup,
-not silently unsteered serving. Descriptor, manifest and canonical first-shard
-operands select the same checkpoint-bound generation. The audited lossless
-text set or a matching Hub conversion receipt is required; activation hashes
-the retained text shards before mapping weights. Changing vector bytes,
+Omit `--glp` to turn steering off. The tested file is downloaded
+once from Hugging Face at a fixed revision and checked against its SHA-256.
+hf2q never accepts third-party terms automatically. A missing or changed file
+stops startup; the server never runs unsteered instead. Changing vector bytes,
 layers, stream policy or effective dose isolates reusable state. Inspection
 never authorizes execution. Capacity checks still apply, and context
 is never silently reduced. On this complete audited generation, native
@@ -1290,10 +1360,8 @@ that policy when activating the local model. Do not combine `--glp` with
 `--url`; configure steering on the remote server instead.
 
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
-URLs resolve to immutable revisions. Bare `--glp` uses convention-based Hub
-discovery and rejects ambiguous repositories or files; select an explicit
-artifact when discovery cannot choose uniquely. Flash-1214 instead uses the exact
-pinned selection above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+URLs resolve to immutable revisions. Bare `--glp` never searches: it uses the
+tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
 standard project policies never invent a missing dose. Legacy native defaults
 are unchanged.
 Strength needs validation for the actual checkpoint and application site.

@@ -124,8 +124,11 @@ impl Prepared {
             self.routes.execution.value == Execution::Served,
             "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
         );
-        crate::inference::glp::flash1017::VerifiedTarget::new(gguf)
-            .context("Flash-1214 graft checkpoint mismatch")?;
+        let finding = crate::inference::glp::checkpoint::identify(gguf)?;
+        let made_for = crate::inference::glp::envelope::flash1017_checkpoint().names();
+        if let Some(warning) = finding.admit_graft(&made_for).context("Flash-1214 graft")? {
+            eprintln!("KV graft warning: {warning}");
+        }
         let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
             path, self.context,
         )?;
@@ -212,7 +215,7 @@ impl Prepared {
                     shape.slots, plan.planned_kv_bytes, shape.context
                 )),
                 (_, Some(budget)) => Some(anyhow::anyhow!(
-                    "the model needs {:.1} GB of memory and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
+                    "the model needs {:.1} GB for its weights and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
                     weights as f64 / 1e9, budget as f64 / 1e9
                 )),
                 _ => admit(&plan).err(),
@@ -606,11 +609,6 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
             && gguf.metadata_string(KEY_PAIR_SCHEMA_VERSION) == Some(PAIR_METADATA_SCHEMA_VERSION),
         "Flash-1017 manifest does not match the selected text generation"
     );
-    if cfg.num_hidden_layers == 40 {
-        let receipt = super::super::local_artifacts::split_conversion_receipt(&bundle)?
-            .context("Flash-1214 requires a source receipt; reconvert from the pinned checkpoint")?;
-        receipt.source.verify_flash1214()?;
-    }
     for (index, record) in manifest.text.shards.iter().enumerate() {
         let shard = gguf.shard_info(index).context("missing Flash-1017 shard")?;
         let member = bundle.generation_dir().join(&record.name);

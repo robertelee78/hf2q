@@ -24,7 +24,7 @@
 - Original audited baseline: hf2q `188c277e` (2026-11-01), mlx-native `=0.15.15` (`9c67e1f`). The original implementation-audit line references below describe that snapshot, not current capabilities.
 - Current source audit: hf2q `05c25c4c514c809a582bdb1d49a74e871e098df9`, published mlx-native `=0.24.0` (crate SHA-256 `522f97e41655e16367e57116e7f18fa2132ab933d3c6db390bd8a34e8d7900a6`).
 - Official target: `deepseek-ai/DeepSeek-V4.1-Flash-1214` at `1589ebaad349c28fa53ee02584ff0b48c1728522`. The 1017 checkpoint is historical only. All 48 weight identities changed, including native DSpark. Keep the shared V4.1 topology and tokenizer; use the 1214 template, encoding and tool-result boundaries. Neither a prior qualification nor a draft, GLP, prefix or cache bound to the earlier weights carries over. B2 review is required for any subsequent change.
-- Until R10 lands, full 40-layer conversion and serving require the 48 source shard sizes and SHA-256 values from B2; R10 then keeps that check only for the "official" label and the native imatrix. Local conversion records a local snapshot, not a Hub identity; keep its receipt with the generation. Reconvert older receiptless bundles. The DSpark companion must declare version `1214` and belong to the same generation. This source check does not replace independent tensor-value auditing or GLP qualification.
+- Conversion and serving judge a 40-layer source by architecture, geometry, tensor shapes and a complete catalog (R10). The 48 source shard SHA-256 values from B2 only decide the "official" label and guard the native imatrix. Local conversion records a local snapshot, not a Hub identity. The DSpark companion must declare version `1214` and belong to the same generation. This source check does not replace independent tensor-value auditing or GLP qualification.
 - Third-party references: `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` at `d84dcdef7b153330554f89c54070152486b12b8f`; the peer `3c809f443` (V4.1 merge #31086, `74bca3950`); the Unsloth fork for type tables; ds4 `c97964b`; official Rust `deepseek-recipe` `935817c`.
 - Primary served reference: mlx-serve `83e69b6f65749c5e677364985e0c1334648226ad` and `ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless` snapshot `460273ee9ae2d5744f580006950c7d5e2581a707`. B2 binds the actual running binary and effective settings separately from the source checkout.
 
@@ -116,7 +116,7 @@ The additional IQ types, reduced profiles and M5 Max release remain obligations,
 | P-1 | hf2q supports the latest pinned DeepSeek-V4.1-Flash-1214 through owned official-source conversion and qualified GGUF serving. The first target is the full-quality Lossless baseline matching mlx-serve; additional Unsloth quant support and M5 Max support for the GSQ-RCO IQ1_S build named in section M remain separately qualified obligations. |
 | P-2 | Weight types in scope: MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_S kernels, plus the existing Q2_K–Q8_0 family. IQ1_S kernels admit UD-IQ1_S and UD-IQ2_XXS. Q1_0, Q4_1 and IQ1_M are added by R5/R6. Producing IQ1 files with `hf2q convert` remains out of scope. (Amended 2026-12-22.) |
 | P-3 | The primary `deepseek41-mxfp4-lossless` profile preserves every decoded checkpoint tensor value, not only experts and Engram. Lower-quality profiles write Engram as Q8_0 (MXFP4), Q6_K (IQ3) or Q5_K (IQ2). Lossless Engram uses explicitly marked MXFP8 in the fork's type-43 layout; upstream interoperability limits are disclosed. |
-| P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix MAY be used as an explicit, receipt-bound operator input for interim IQ artifacts. |
+| P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix was allowed as an interim input until 2026-12-22; it does not fit the model (C7a). |
 | P-5 | The DeepSeek full-forward oracle defines primitive and diagnostic correctness. Production qualification additionally matches the working mlx-serve Lossless baseline under the explicit served-execution contract below; approximate CED replay is never described as exact recovery. |
 | P-6 | The full-quality release (Q6) includes text, the DSpark drafter and vision on the Q1-qualified reference-capable host. Text correctness precedes draft/vision integration. The separately qualified M5 Max release (M6) includes text and vision, without DSpark. |
 | P-7 | Four-agent joint decode is required at release, matching V4's production default. |
@@ -814,7 +814,7 @@ Acceptance:
 - The model id strips the canonical `-NNNNN-of-NNNNN` suffix in info, runtime family loaders, retained-path fallback and local pool keys.
 - Every resident-byte site uses the native body-storage plan rather than any first-shard or aggregate file-size floor: `HotSwapManager::{resident_bytes_for,retained_bytes_for}`, diagnostic activation in `src/serve/api/control.rs`, startup text-load reporting in `src/serve/mod.rs`, route-policy admission in `src/serve/dflash2_policy.rs`, and Gemma's fixed batched-prefill route budget. `src/serve/api/local_artifacts.rs` validates the storage plan while preserving file sizes/digests as artifact-integrity authority, never as resident-byte estimates.
 - Launcher preflight consumes the same native static report, sums all shard storage and excludes Engram from the resident-body memory guard. Missing, extra, duplicate, mismatched and non-first shard entries fail before admission. Metadata-only `deepseek41` info reports a rejected serve verdict until its inference graph is independently admitted and qualified; inspection is not serving qualification.
-- Unbound local split projectors retain normal compatibility checks. Runtime/cache identity uses SHA-256 over the domain `hf2q\0unverified-local\0gguf-split-content\0v1\0`, the little-endian u64 member count, and each ordered member's little-endian u64 ordinal and byte length plus its 64-byte lowercase-hex full-file SHA-256. Single-file identity remains its exact file SHA-256. This local fingerprint is not Hub or receipt authority and is never compared to a legacy `hf2q.mmproj_sha256` file binding. Single-file managed receipts and transactional pair bindings presented with split artifacts fail closed with a typed identity-kind mismatch. Static info does not hash an unbound local set.
+- Unbound local split projectors retain normal compatibility checks. The projector fingerprint uses SHA-256 over the domain `hf2q\0unverified-local\0gguf-split-content\0v1\0`, the little-endian u64 member count, and each ordered member's little-endian u64 ordinal and byte length plus its 64-byte lowercase-hex full-file SHA-256. Single-file identity remains its exact file SHA-256. This local fingerprint is not Hub or receipt authority and is never compared to a legacy `hf2q.mmproj_sha256` file binding. Single-file managed receipts and transactional pair bindings presented with split artifacts fail closed with a typed identity-kind mismatch. Static info does not hash an unbound local set. Serving does not hash it either: V4.1 names its saved conversations after the retained files (header bytes, size, inode, modification and change times of every shard), so a start costs no full read. Any write or replacement gives a new name; a copy starts cold. The device number is left out because macOS may change it at a restart.
 - Fingerprints hash native 0.27.2's exact retained shard descriptors, including metadata-only members, rather than reopen descriptive paths. Descriptor-only stability is sufficient for unverified runtime/cache identity; file/receipt authority retains its existing namespace checks. Same-length pathname replacement must never make a fingerprint describe different sources from tensor loading.
 
 Repository ownership: hf2q.
@@ -1069,7 +1069,7 @@ Acceptance:
 
 - The layout is chosen in this story between group slabs (no kernel change) and two-buffer attention kernels (a native change released per the batching plan), with measurements, and recorded by amendment.
 - Growth, migration, prefix plan checks and serialization work for both variants.
-- V4.1 anchors use a new image version (new magic, per-source sections, a fingerprint covering variant, KV/index/candidate topology, compression schedule, Engram layout, Engram artifact identity and a model content digest); 0731 anchor images stay byte-identical.
+- V4.1 anchors use a new image version (new magic, per-source sections, a fingerprint covering variant, KV/index/candidate topology, compression schedule, Engram layout, Engram artifact identity and the file identity of the model's shards); 0731 anchor images stay byte-identical.
 - The fingerprint includes the effective served numerical profile (CED/replay, attention precision, output head and draft policy). Exact windows, pending ratio-2 KV/score pools, mapped Engram history including image boundaries, and draft state survive serialization and rollback; an approximate replay image has a distinct contract.
 - A new hostile-fill proof covers the per-forward arena.
 - Per-slot bytes at 1M tokens are reported by the plan.
@@ -1203,6 +1203,12 @@ because mlx-native 0.29.50 accepts those kernels only there.
   use different attention and head precision.
 - A model larger than the default pool budget (80% of memory) loads alone if it
   fits. Only a budget set with `HF2Q_POOL_BUDGET_BYTES` refuses it.
+- `HF2Q_POOL_BUDGET_BYTES` limits loaded weights, not all memory hf2q uses. For
+  Flash-1214 it counts the weights as held in memory, with the drafter,
+  projector, GLP and graft. It leaves out the KV cache (`--kv-cache-budget`), prompt
+  scratch, Engram staging and the 2 GiB runtime reserve. `hf2q info` prints
+  the sum as "Total required load bytes": UD-Q4_K_XL without its drafter at
+  1M and four slots is 299.8 GB against the budget and 337.1 GB in all.
 
 Former four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
@@ -1992,6 +1998,8 @@ Delivery boundary: Merged to main.
 
 ### C7a. Accept a third-party imatrix as explicit input
 
+**Superseded 2026-12-22:** the Unsloth file stores one 32768-wide sum for the grouped `attn_output_a` matrices, whose rows are 4096 wide, so the real model always refused it. hf2q now refuses it by name before hashing the source; C10's native imatrix is the only V4.1 input.
+
 Outcome: Interim IQ artifacts can use the unsloth imatrix with full provenance.
 
 Requirement: hf2q MUST accept the unsloth imatrix only through an explicit operator flag, verified against the B2 lock, and MUST record its SHA-256, origin URL and dataset in the receipt and GGUF metadata; it MUST never be selected automatically.
@@ -2169,6 +2177,8 @@ Priority: Medium.
 Delivery boundary: Receipts merged to main; artifacts stay local.
 
 ### C9b. Convert interim IQ profiles with the third-party imatrix
+
+**Superseded 2026-12-22:** see C7a.
 
 Outcome: Interim IQ artifacts exist for early comparison, if the owner wants them.
 
@@ -3568,6 +3578,16 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
 
+**Result, 2026-12-23: kept, for one agent only.** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU. The new rule applies only while exactly one agent decodes; with two or more, length and noise follow the previous policy.
+
+- Rule: length from the drafter's confidence and each guess's lead over its runner-up, 0.75 of the shared noise and measured round costs. On the M5 Ultra the lead is an approximation: a runner-up in the winner's own group of 128 tokens is missed. That can lengthen a draft, never change the text. No kernel changed.
+- **Decided on prompts the choice never saw:** 12 new prompts, two alternating pairs, 500 tokens each. Thinking and prose +6.6% and +2.3%, pooled +4.5% (95% interval over prompts +2.3% to +6.8%); code +4.0% and +1.9%. Text was identical.
+- Replay criterion: exact rounds, and speed within 5% for the current rule and widths one, three and five. Rounds matched exactly. Speed was within 1% for the current rule and within 5% at width three. Width one missed on one prompt in one of two runs (10%). **Width five missed in both runs, by up to 15%**, so the speed criterion was not met. The owner's coordinator accepted this because live pairs are better evidence.
+- The recording (24 prompts, 11,906 tokens) estimated +6.4%, but about 40 variants were compared on the 12 prompts that decided it, so that figure is flattered. Six live pairs on those same prompts gave a median of +6.0% (range 1.5% to 9.2%), code +0.1%, with the same text with drafting on and off.
+- With four agents the rule slowed code by a median 4.4%, because longer drafts lengthen the round everyone shares. That is why it is limited to one agent. One four-agent pair after the limit: total +0.9%, code -0.6%, same text.
+- Real six-turn omp coding task on the build merged with R12: completed, files and tests correct, 14.9 s against 14.8 s with the old rule. That task is mostly copied code at full draft length, so it shows no harm rather than a gain.
+- Not measured: one-slot serving, which uses the same rule but was refused for memory at the default context on this host, and other quantizations.
+
 ### R2. Keep several long prompts responsive
 
 Outcome: Several agents that start together, or a short request that arrives during a long prompt, get their first token sooner.
@@ -3615,6 +3635,11 @@ Predecessors: D4, G5.
 Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
+
+**Result, 2026-12-23: measured no; nothing was built.** M5 Ultra, UD-Q4_K_XL, four agents, 12 prompts of 500 tokens per run.
+
+- Fixed depth caps (one run): one guess -8.3%, two -0.4%, three -0.4% in total speed. All are below 2%, so depth pricing is dropped.
+- Group encoding (two runs each, opposite order): putting all lanes in one group of up to 12 or 24 rows made each step 21 to 25 ms slower at equal rows, because the groups no longer overlap, and changed the text. The stop rule needs a saving of at least 4 ms. A kernel that shares only the dense work while keeping the groups was not built; a fit to today's steps puts its ceiling near 7 ms.
 
 ### R4. Give one honest answer about every file
 
@@ -3697,13 +3722,50 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: `--glp` works on a renamed or third-party copy of a supported model, and hf2q never claims more certainty about a checkpoint than its weights show.
 
-Requirement: For Flash-1214, Qwen4, Inkling 2 Mini, Qwen 3.5/3.6/3.8, Gemma 4 and the older DeepSeek-V4, stop comparing names, organization, repository, revision and receipts. Write down for each family which tensors identify the checkpoint, which storage types they may take, how values are compared across those types, and what the check cannot see. Today's Flash-1214 digest covers the output norm and 40 router biases, so a fine-tune that leaves those unchanged looks identical, and a legitimate file that stores them in another type is rejected. The check has three results: matches, differs, or cannot tell.
+Requirement: For Flash-1214, Qwen4, Inkling 2 Mini, Qwen 3.5/3.6/3.8, Gemma 4 and the older DeepSeek-V4, stop comparing names, organization, repository, revision and receipts. Write down for each family which tensors identify the checkpoint, which storage types they may take, how values are compared across those types, and what the check cannot see. Today's Flash-1214 digest covers the output norm and 40 router biases, so a fine-tune that leaves those unchanged looks identical, and a legitimate file that stores them in another type is rejected. The check has these results: matches, close, differs, or cannot tell.
+
+How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carries a small sample of each original checkpoint: 16 rows of 64 values from every layer of the matrices below. These are the matrices that ablation and fine-tuning usually change.
+
+| Family | Tensors read |
+|---|---|
+| Flash-1214, DeepSeek-V4 (0731) | `attn_output_b`, `attn_q_a`, `ffn_down_shexp` |
+| Qwen4, Qwen 3.5/3.6/3.8, Gemma 4 | `attn_output` (or `ssm_out`), `attn_q`, `attn_v`, and `ffn_down` or `ffn_down_shexp` where the layer has one |
+| Inkling 2 Mini | `attn_output`, `attn_q`, `attn_v` |
+
+- Distance: for each sampled matrix, the relative error against the original, divided by the error its storage type usually causes. Every scalar type, IQ1, IQ2 and IQ3 are compared this way.
+- Rounding: for types that code each value on its own (F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K), whether each value is the level nearest to the original among the levels its block uses. The publisher's choice of scales does not matter.
+- **Differs**: three or more matrices are over 2 times the usual error. A float matrix counts when its error is over 2%.
+- **Matches**: otherwise, when at most 3 values in 25,000 are off their nearest level; or when such values appear in at least 95% of the matrices, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value changed, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
+- **Close**: everything else near the original, such as many low-bit files and light fine-tunes.
+- **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices.
+- What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step.
+
+Survey behind the limits (2026-12-23, samples read from published files):
+
+Each cell gives the mean distance and, after the slash, how many matrices are over 2 times the usual error.
+
+| Reference | Files of the original | Other releases | Fine-tunes |
+|---|---|---|---|
+| Flash-1214 (120 matrices) | 17 files, IQ1_S to Q4_K: 1.00 to 1.03 / 0. All match | V4.1-Flash and Flash-1017, 10 files, IQ1_S to Q4_K: 8.4 to 28 / 120. All differ | 12 files: 8 differ, 4 close (1.01 to 1.29 / 0) |
+| DeepSeek-V4 0731 (129) | 2 files: 1.02 to 1.03 / 0. Both match | V4-Flash, 3 files from IQ1_S: 14 to 28 / 129. All differ | 1 differs |
+| Qwen4 (100) | 8 files: 1.08 to 1.37 / 0 to 1. Q4_K files match; 6 low-bit files close | none published | 5 files: 3 differ, 2 close (1.17 to 1.18 / 0) |
+| Inkling 2 Mini (72) | 14 files: 0.00 to 1.11 / 0. 8 match, 6 close | Inkling-2-Mini-Base, 5 files from IQ2_XXS: 14 to 86 / 72. All differ | 3 differ |
+| Qwen3.8-27B (160) | 17 files: 0.00 to 1.15 / 0. 6 match, 11 IQ1 to IQ3, Q2_K_XL and Q4_1 files close | Qwen3.6-27B and Qwen3.5-27B, 15 files from IQ2_XXS: 3.1 to 34 / 73 to 160. All differ | 9 files: 1 differs, 8 close (0.99 to 1.09 / 0 to 2) |
+| Gemma 4 26B (115) | 5 files: 1.05 to 1.09 / 0 to 1. All match | MedGemma 2 and Gemma 4 QAT, 6 files from IQ2_XXS: 5.0 to 74 / 12 to 115. All differ | 3 files: 2 differ, 1 close (1.05 / 0) |
+| Qwen3.6-35B-A3B (100) | 5 files: 1.06 to 1.14 / 0 to 1. All match | Qwen3.5-35B-A3B and AgentWorld, 9 files: 2.8 to 32 / 72 to 100. Qwen3.5-35B-A3B-Base: Q4_K_M 4.8 / 92, but IQ1 and IQ2 only 1.20 to 1.27 / 4. All differ, the last three narrowly | 3 files: 2 differ, 1 close (1.11 / 0) |
+| Qwen3.5-9B (80) | 5 files: 1.01 to 1.04 / 0. 3 match, 2 close | **Overlap.** Qwen3.5-9B-Base: Q4_K_M 1.7 / 18 differs, but IQ1 to Q2_K is 1.04 to 1.10 / 0, so close | 4 files: 1 differs, 3 close (1.00 to 1.12 / 0 to 1) |
+
+No surveyed fine-tune or other release matched. Other releases are far from low-bit originals in every family except Qwen3.5-9B, and only narrowly so for Qwen3.6-35B-A3B. A default for either of those two must not be used on a close file.
+
+One rule follows for every family. On a match, bare `--glp` uses the tested file. On a close file it does the same, when the default's `when_close` allows it, and one line says that the model could not be confirmed as the original release and which GLP file is used: the user asked for `--glp`, and refusing every low-bit file would be a trap. On any other result it stops and says how to name a file. A GLP file or graft the user names runs, with one warning when its fit is unproven, and is refused only when something shows it was made for another model: it names a different checkpoint than the one the weights match, or it is a graft whose donor is the reference checkpoint and the weights differ from it. A vector or graft made from a model names a checkpoint only when that model's weights match it; close is not enough.
+
+The check runs on every load, on the model file the engine opened, and the engine binds the same GLP bytes that were checked. An older DeepSeek-V4 residual vector that does not declare its stream convention means `mean` in the format; hf2q projects each stream, so it refuses that file rather than steer with different math.
 
 Acceptance:
 
 - A renamed vanilla file and third-party files of at least two quantizations of the same checkpoint match.
-- A fine-tune that changes the identifying tensors is reported as different. If the tensors read cannot separate a known fine-tune from the original, the family's check reads more tensors until they can, or the result is "cannot tell". A test pair with unchanged identifying tensors MUST NOT get automatic GLP. The startup line says what was compared, and never "verified" for more than that.
-- "Cannot tell" never stops ordinary loading. Bare `--glp` then stops with one line saying how to name a file explicitly; it does not steer silently.
+- A fine-tune that changes the identifying tensors is reported as different. If the tensors read cannot separate a known fine-tune from the original, the family's check reads more tensors until they can, or the result is "close" or "cannot tell". A test pair with unchanged identifying tensors MUST NOT be reported as a match. (Changed 2026-12-23: it may get the tested GLP file, with the line that says the model is not confirmed.) The startup line says what was compared, and never "verified" for more than that.
+- No result stops ordinary loading. "Differs" and "cannot tell" do not choose a GLP file. Bare `--glp` then stops with one line saying how to name a file explicitly; it does not steer silently.
 - No hf2q receipt or `general.name` is needed.
 
 Repository ownership: hf2q.
@@ -3730,6 +3792,21 @@ Acceptance:
 - A corrupted direction or probe is still refused.
 - A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
 - The proof for each default is a real cached omp session with the direction shown active in response counters.
+
+Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
+
+| Model file | `--glp` | Result |
+|---|---|---|
+| ISTA GSQ-RCO IQ1_S | bare | Match. Three-turn omp coding task passed with thinking off and on, one agent. GLP active; every request after the first reused the prefix |
+| Unsloth UD-Q4_K_XL, server without network | bare | Match. The same task passed for four agents at once, thinking off and on; no stray-language text |
+| Copy of the Unsloth file with 15 altered rows in one matrix | bare | Close. The default was used and the line said the model could not be confirmed as the original |
+| ISTA GSQ-RCO IQ1_S | exact URL, local path, `OWNER/REPO` with one file | Each steered, and the line named the file |
+| ISTA GSQ-RCO IQ1_S | Flash-1017 file, Qwen3.8 file, v4 oblique file, corrupted directions | Each refused with every reason listed |
+| Two abliterated files (Qwen3.6-35B-A3B, Gemma 4) | bare | Refused: the weights differ, with how to name a file |
+
+Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
+
+Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
 
 Repository ownership: hf2q.
 
@@ -3768,12 +3845,12 @@ Delivery boundary: Merged to main for v0.1.40 if the author's rule arrives in ti
 
 Outcome: `hf2q convert` accepts re-uploaded, re-sharded and fine-tuned weights with the Flash-1214 architecture.
 
-Requirement: Replace the comparison of 48 shard hashes, repository and revision with architecture, geometry, tensor shapes and a complete tensor catalog. Apply the same rule when the converted file loads. Use the hashes only to label a source as official and to guard the native imatrix, which is calibrated to the official weights. Only tensors under `mtp.*` are optional: if they are absent or unusable there is no drafter and one line says so. Any fault outside that prefix is an error. Structure, byte ranges, scales, tokenizer, prompt encoding and companion pairing are still checked independently of the source hashes.
+Requirement: Replace the comparison of 48 shard hashes, repository and revision with architecture, geometry, tensor shapes and a complete tensor catalog. Apply the same rule when the converted file loads. Use the hashes only to label a source as official and to guard the native imatrix, which is calibrated to the official weights. Only tensors under `mtp.*` are optional: if they are absent or unusable there is no drafter and one line says so. `--text-only` does not check the vision tensors it leaves out. Any fault outside that prefix is an error. Structure, byte ranges, scales, tokenizer, prompt encoding and companion pairing are still checked independently of the source hashes.
 
 Acceptance:
 
 - A re-sharded copy of the official weights converts to byte-identical tensors.
-- For a source with deliberately changed weights, the output tensors equal independently computed values. It loads, answers, completes an image turn, uses its own template and is not labelled official.
+- For a source with deliberately changed weights, the output tensors equal independently computed values. It loads, answers, completes an image turn, is not labelled official and is served with hf2q's native V4.1 encoding. Startup says in one line when the file's own chat template differs from the official one.
 - Outside the optional `mtp.*` tensors, a missing, duplicate or overlapping tensor, a wrong shape, a malformed scale and a companion from another model are each refused by name.
 - The native imatrix is refused for changed weights.
 - The documentation lists which profiles accept sources whose experts are not packed MXFP4. If none does, it says so and the error says the same.

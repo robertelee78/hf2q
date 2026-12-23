@@ -242,12 +242,13 @@ impl HfModelSource {
                                 "missing Engram gate factor `{key}`"
                             ))
                         })?;
-                if key_meta.shape != meta.shape
-                    || !matches!(key_meta.source_dtype, SourceDtype::F32 | SourceDtype::BF16)
-                    || !matches!(meta.source_dtype, SourceDtype::F32 | SourceDtype::BF16)
+                let float = |m: &TensorMeta| {
+                    matches!(m.source_dtype, SourceDtype::F32 | SourceDtype::BF16 | SourceDtype::F16)
+                };
+                if key_meta.shape != meta.shape || !float(key_meta) || !float(meta)
                 {
                     return Err(SourceError::InvalidDeepseek41(format!(
-                        "Engram q/k factors must have identical F32/BF16 shapes: {}",
+                        "Engram q/k factors must have the same shape and be F32, BF16 or F16: {}",
                         meta.name
                     )));
                 }

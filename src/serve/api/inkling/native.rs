@@ -76,7 +76,9 @@ impl TokenRecord<'_> {
     }
 }
 
+mod public;
 mod schedule;
+pub(crate) use public::{generate_public, info_public, serve_public};
 
 fn evidence(path: &std::path::Path) -> Result<File> {
     Ok(File::options()
@@ -122,19 +124,22 @@ fn serve_once(
     let load = || -> Result<_> {
         check_gate()?;
         let policy = app.engine_config_for_path(&args.model)?;
-        let glp = policy
-            .glp_reference
-            .as_deref()
-            .map(|reference| load_inkling_glp(reference, policy.glp_alpha))
-            .transpose()?;
-        let report = glp.as_ref().map(GlpReport::from);
+        let mut report = None;
         let (targets, tower) = Target::load_serving(
             worker,
             &args.model,
             context,
             slots,
             app.config.queue_capacity,
-            glp,
+            |model| {
+                let glp = policy
+                    .glp_reference
+                    .as_deref()
+                    .map(|reference| load_inkling_glp(reference, policy.glp_alpha, model, None))
+                    .transpose()?;
+                report = glp.as_ref().map(GlpReport::from);
+                Ok(glp)
+            },
         )?;
         Ok((targets, tower, report))
     };
@@ -168,6 +173,7 @@ fn serve_once(
         vocab.clone(),
         Target::ARITHMETIC,
         binary.to_owned(),
+        RuntimeModel::source(),
     )?;
     let stopping = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));

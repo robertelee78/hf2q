@@ -197,15 +197,30 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         ensure!(
+            // A file calibrated on weights hf2q could not identify says so by
+            // naming no checkpoint; admission warns about it.
+            *checkpoint == CheckpointIdentity::default()
+                || checkpoint.repository.as_deref() == Some(self.repository)
+                    && checkpoint.revision.as_deref() == Some(self.revision),
+            "GLP checkpoint or source/oracle lock mismatch"
+        );
+        self.validate_coordinates(target, vector, coords)
+    }
+
+    fn validate_coordinates(
+        &self,
+        target: &Target<'_>,
+        vector: &GlpVector,
+        coords: &Coordinates,
+    ) -> Result<()> {
+        ensure!(
             target.architecture == self.architecture && coords.architecture == self.architecture,
             "GLP envelope family mismatch"
         );
         ensure!(
-            checkpoint.repository.as_deref() == Some(self.repository)
-                && checkpoint.revision.as_deref() == Some(self.revision)
-                && coords.source_sha256 == self.source_sha256
+            coords.source_sha256 == self.source_sha256
                 && coords.oracle_sha256 == self.oracle_sha256,
-            "GLP checkpoint or source/oracle lock mismatch"
+            "GLP source/oracle policy mismatch"
         );
         ensure!(
             target.hidden == self.hidden && target.layers == self.layers
@@ -276,20 +291,46 @@ pub struct Envelope {
 impl Envelope {
     pub fn read(bytes: &[u8], target: &Target<'_>, dose: Option<f32>) -> Result<Self> {
         if target.architecture == inkling::ARCH {
-            return Self::read_for(bytes, target, dose, Some(&inkling::family()));
+            return Self::read_for(bytes, target, dose, Some(&inkling::family()), None);
         }
         let family = (target.architecture == V41.architecture).then_some(&V41);
-        Self::read_for(bytes, target, dose, family)
+        Self::read_for(bytes, target, dose, family, None)
     }
 
-    fn read_for(bytes: &[u8], target: &Target<'_>, dose: Option<f32>, family: Option<&Family>) -> Result<Self> {
+    /// Public weights bind by their actual content. The reviewed Inkling
+    /// site/visit policy remains mandatory; model-card ancestry is advisory.
+    pub(crate) fn read_inkling_public(
+        bytes: &[u8],
+        target: &Target<'_>,
+        dose: Option<f32>,
+        weight_identity: &str,
+    ) -> Result<Self> {
+        ensure!(target.architecture == inkling::ARCH, "expected an Inkling GLP target");
+        Self::read_for(bytes, target, dose, Some(&inkling::family()), Some(weight_identity))
+    }
+
+    fn read_for(
+        bytes: &[u8],
+        target: &Target<'_>,
+        dose: Option<f32>,
+        family: Option<&Family>,
+        public_weights: Option<&str>,
+    ) -> Result<Self> {
         ensure!(target.hidden > 0, "zero GLP hidden width");
         let (vector, checkpoint, coordinates) = GlpVector::read_envelope(bytes)?;
-        let compatibility = checkpoint.validate_for(target.checkpoint)?;
+        let compatibility = if public_weights.is_some() {
+            Compatibility::Undeclared
+        } else {
+            checkpoint.validate_for(target.checkpoint)?
+        };
         let alpha = match (family, &coordinates) {
             (None, None) => legacy(target, &vector, dose)?,
             (Some(locked), Some(coords)) => {
-                locked.validate(target, &checkpoint, &vector, coords)?;
+                if public_weights.is_some() {
+                    locked.validate_coordinates(target, &vector, coords)?;
+                } else {
+                    locked.validate(target, &checkpoint, &vector, coords)?;
+                }
                 BoundGlp::dose(&vector, dose)?
             }
             _ => bail!("missing or undeclared GLP envelope for {}", target.architecture),
@@ -306,6 +347,16 @@ impl Envelope {
                     "zero GLP projection direction at {key}");
             }
         }
+        let cache_identity = if let Some(weights) = public_weights {
+            let mut hash = Sha256::new_with_prefix(b"hf2q.glp.public-inkling.v1\0");
+            hash.update((weights.len() as u64).to_le_bytes());
+            hash.update(weights.as_bytes());
+            hash.update(alpha.to_le_bytes());
+            hash.update(bytes);
+            hash.finalize().into()
+        } else {
+            cache_identity(bytes, target, alpha)
+        };
         Ok(Self {
             vector,
             checkpoint,
@@ -314,7 +365,7 @@ impl Envelope {
             hidden,
             streams,
             alpha,
-            cache_identity: cache_identity(bytes, target, alpha),
+            cache_identity,
         })
     }
 

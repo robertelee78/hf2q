@@ -82,27 +82,15 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
     // the live, prompt and recovery suffixes begin.
     let load = || -> Result<PrefixSession> {
         let gguf = GgufFile::open(bundle.first_shard_path())?;
-        let table = gguf
-            .tensor_info(ENGRAM_TABLE_NAME)
-            .context("missing Engram")?
-            .shard_index;
-        let (mut session, _) = PrefixSession::load(
+        let (session, _) = PrefixSession::load(
             gguf,
             GpuContext::new()?,
             128,
             1,
             Execution::Diagnostic { flash: false },
-            Some(bundle.manifest().text.identity_sha256.as_str()),
             Default::default(),
             None,
         )?;
-        let identity = session.model.cache().identity;
-        let text = &bundle.manifest().text;
-        assert_eq!(hex::encode(identity.model_sha256), text.identity_sha256);
-        assert_eq!(
-            hex::encode(identity.engram_sha256),
-            text.shards[table].sha256
-        );
         Ok(session)
     };
     let mut session = load()?;

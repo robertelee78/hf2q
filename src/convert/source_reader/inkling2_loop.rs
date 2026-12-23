@@ -338,6 +338,81 @@ fn inventory(root: &Path) -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// Read the implemented text geometry without the preserved-control's source
+/// digests or optional vision/MTP files. Offsets always address this retained
+/// file; publishing code checks its stability after streaming.
+pub(crate) fn open_text_checkpoint(root: &Path) -> Result<(Catalog, Shard)> {
+    let (config, _) = read_json(root, "config.json", 64 * 1024)?;
+    let expected = serde_json::from_str::<Value>(&schema::configuration().to_string())?;
+    ensure!(
+        config["model_type"] == ENTRY.model_type
+            && config["architectures"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|name| name == ENTRY.hf_architecture)),
+        "unsupported Inkling source architecture"
+    );
+    let text = &config["text_config"];
+    for (key, value) in expected["text_config"]
+        .as_object()
+        .context("missing implemented Inkling geometry")?
+    {
+        ensure!(
+            text.get(key) == Some(value),
+            "unsupported text_config.{key}: expected {value}, got {}",
+            text.get(key).unwrap_or(&Value::Null)
+        );
+    }
+    let path = root.join(MAIN.name);
+    let length = std::fs::metadata(&path)?.len();
+    let file = StableRegularFile::open_exact(&path, length)?
+        .context("missing or unstable Inkling text checkpoint")?;
+    let mut reader = file.try_clone()?;
+    let mut prefix = [0; 8];
+    reader.read_exact(&mut prefix)?;
+    let header_length = u64::from_le_bytes(prefix);
+    ensure!(
+        header_length <= 2 << 20 && header_length <= length.saturating_sub(8),
+        "invalid Inkling safetensors header length"
+    );
+    let mut bytes = vec![0; header_length as usize];
+    reader.read_exact(&mut bytes)?;
+    let header: BTreeMap<&str, &serde_json::value::RawValue> =
+        serde_json::from_slice(&bytes)?;
+    let catalog = catalog();
+    let start = 8 + header_length;
+    let mut offsets = BTreeMap::new();
+    let mut extents = Vec::new();
+    for (name, spec) in &catalog {
+        if spec.component != Component::Text {
+            continue;
+        }
+        let raw = header
+            .get(name.as_str())
+            .with_context(|| format!("missing text tensor {name}"))?;
+        let stored: Descriptor<'_> = serde_json::from_str(raw.get())
+            .with_context(|| format!("invalid descriptor {name}"))?;
+        ensure!(
+            stored.dtype == spec.dtype.name() && stored.shape == spec.shape,
+            "{name}: unsupported source storage or geometry"
+        );
+        let [lo, hi] = stored.data_offsets;
+        ensure!(
+            hi <= length - start && hi.checked_sub(lo) == Some(spec.byte_len()),
+            "{name}: invalid source extent"
+        );
+        extents.push((lo, hi, name));
+        offsets.insert(name.clone(), start + lo);
+    }
+    extents.sort_unstable_by_key(|&(lo, _, _)| lo);
+    let mut end = 0;
+    for (lo, hi, name) in extents {
+        ensure!(lo >= end, "{name}: overlapping source tensors");
+        end = hi;
+    }
+    ensure!(file.is_stable()?, "Inkling text checkpoint changed while reading");
+    Ok((catalog, Shard { file, offsets }))
+}
+
 pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
     let catalog = inventory(root)?;
     let main = MAIN.open(root, &catalog)?;

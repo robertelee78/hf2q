@@ -107,10 +107,6 @@ fn refuses_inconsistent_sources_drafts_and_engram_before_loading() {
         ("hash_layer_count", M::U32(1)),
         (
             "attention.compress_ratios",
-            M::ArrayU32(vec![0, 0, 2, 2, 2, 1, 1, 1]),
-        ),
-        (
-            "attention.compress_ratios",
             M::ArrayU32(vec![0, 0, 4, 2, 2, 1, 1, 1, 0, 0, 0]),
         ),
         (

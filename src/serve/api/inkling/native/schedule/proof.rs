@@ -28,7 +28,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
     let span = &prompt.images[0];
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    let (targets, mut tower) = Target::load_serving(&worker, &path, 512, 2, 2, None)?;
+    let (targets, mut tower) = Target::load_serving(&worker, &path, 512, 2, 2, |_| Ok(None))?;
     let soft = {
         let width = image.width as usize;
         let height = image.height as usize;
@@ -84,6 +84,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
                 req,
                 session: None,
                 delivery,
+                image_validation: None,
                 projected: image.into_iter().collect(),
             })
             .map_err(|_| anyhow::anyhow!("cannot queue graph job"))?;
@@ -179,7 +180,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
         owner.round += 1;
         owner.service(handle, true, STAGES, Instant::now() + QUANTUM)?;
     }
-    drive(owner, tower, &mut jobs)?;
+    drive(owner, Some(tower), &mut jobs)?;
     let mut semantic = Vec::new();
     for r in receivers {
         semantic = rt.block_on(r)??;
@@ -289,6 +290,7 @@ fn converted_cohort() -> Result<()> {
                 req,
                 session: None,
                 delivery,
+                image_validation: None,
                 projected: Vec::new(),
             })?;
             let (slot, handle) = owner
@@ -409,7 +411,7 @@ fn converted_cohort() -> Result<()> {
 #[test]
 fn expired_sample_cannot_record_a_successful_terminal() -> Result<()> {
     let mut trace = Some(tempfile::tempfile()?);
-    let (delivery, mut rx) =
+    let (mut delivery, mut rx) =
         Delivery::new(Instant::now() - Duration::from_secs(2), 1, Arc::default());
     let record = TokenRecord {
         id: "expired",

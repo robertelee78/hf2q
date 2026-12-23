@@ -978,9 +978,6 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
                         tensor: m.name.clone(),
                         error,
                     })?;
-            if src.deepseek_v41 && data.iter().any(|value| !value.is_finite()) {
-                return Err(SourceError::InvalidDeepseek41(format!("{} overflows F32", m.name)));
-            }
             (SourceDtype::Mxfp4E2M1, data)
         }
         SourceDtype::I32 => {
@@ -1042,6 +1039,12 @@ fn materialize_tensor(src: &HfModelSource, m: &TensorMeta) -> Result<HfTensor, S
             m.name,
             data.len(),
             expect
+        )));
+    }
+    if src.deepseek_v41 && data.iter().any(|value| !value.is_finite()) {
+        return Err(SourceError::InvalidDeepseek41(format!(
+            "{} holds a value that is not finite",
+            m.name
         )));
     }
     Ok(HfTensor {

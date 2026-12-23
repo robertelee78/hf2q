@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
-use super::{VerifiedTarget, ARCH_DEEPSEEK41};
-use crate::inference::glp::{
-    standard::{Hook, Mode, StandardGlp, Stream},
-    CheckpointIdentity, Compatibility,
+use super::{ARCH_DEEPSEEK41, HIDDEN};
+use crate::inference::glp::standard::{
+    support::{problems, Geometry},
+    StandardGlp, Stream,
 };
 
 #[derive(Debug)]
@@ -19,64 +19,21 @@ pub(crate) struct AdmittedStandard {
 }
 
 impl AdmittedStandard {
-    pub(super) fn admit(bytes: &[u8], target: &VerifiedTarget, dose: Option<f32>) -> Result<Self> {
-        let standard = StandardGlp::from_bytes(bytes)?;
-        let fields = &standard.provenance;
-        let text = |key: &str| -> Result<Option<&str>> {
-            fields
-                .get(key)
-                .map(|value| {
-                    value
-                        .as_str()
-                        .with_context(|| format!("{key} must be a string"))
-                })
-                .transpose()
-        };
-        let checkpoint = CheckpointIdentity::from_fields(
-            fields
-                .get("general.base_model.count")
-                .is_none_or(|value| value.as_u64() == Some(1)),
-            text,
+    pub(super) fn admit(bytes: &[u8], dose: Option<f32>) -> Result<Self> {
+        let mut private = Vec::new();
+        let mut problems = problems(
+            bytes,
+            &Geometry {
+                architecture: ARCH_DEEPSEEK41.into(),
+                layers: 40,
+                hidden: HIDDEN,
+                streams: 4,
+            },
+            &mut private,
         )?;
-        ensure!(
-            checkpoint.repository.is_some(),
-            "Flash-1214 standard GLP requires an exact base repository"
-        );
-        ensure!(
-            checkpoint.validate_for(target.checkpoint())? == Compatibility::Checkpoint,
-            "Flash-1214 standard GLP requires an exact base checkpoint revision"
-        );
-        if let Some(base) = text("glp.base_model")? {
-            ensure!(
-                Some(base) == target.checkpoint.repository.as_deref(),
-                "glp.base_model differs from selected Flash-1214 checkpoint"
-            );
-        }
-        if let Some(revision) = text("glp.base_revision")? {
-            ensure!(
-                Some(revision) == target.checkpoint.revision.as_deref(),
-                "glp.base_revision differs from selected Flash-1214 checkpoint"
-            );
-        }
-        ensure!(matches!(standard.spec_version, 3 | 4) && !standard.legacy
-            && standard.mode == Mode::Project && standard.hook == Hook::HcFoldPreEngram,
-            "Flash-1214 standard GLP supports only v3/v4 project/hc_fold_pre_engram with its paired attention writer");
-        ensure!(
-            target.hidden == 5120 && standard.width == target.hidden as usize,
-            "Flash-1214 standard GLP requires H-wide directions (hidden=5120)"
-        );
-        let stream = standard.stream_convention.unwrap_or(Stream::Mean);
-        ensure!(
-            stream == Stream::Mean,
-            "Flash-1214 fold requires the arithmetic mean stream convention, not {stream:?}"
-        );
-        ensure!(
-            standard
-                .directions
-                .iter()
-                .all(|row| (1..40).contains(&row.coordinate.layer)),
-            "Flash-1214 fold GLP layer coverage must be within 1..40 (zero-based backbone layers)"
-        );
+        problems.append(&mut private);
+        ensure!(problems.is_empty(), "hf2q cannot run this file: {}", problems.join("; "));
+        let standard = StandardGlp::from_bytes(bytes)?;
         ensure!(
             standard.layer_scales.keys().all(|layer| standard
                 .directions
@@ -108,13 +65,11 @@ impl AdmittedStandard {
             strengths.insert(layer, values);
         }
         let mut hash = Sha256::new();
-        hash.update(b"hf2q.flash1214.standard.fold-paired-writer.v1\0");
+        hash.update(b"hf2q.flash1214.standard.fold-paired-writer.v2\0");
         hash.update(standard.file_sha256.as_bytes());
         hash.update(standard.policy_sha256.as_bytes());
         for identity in [
             ARCH_DEEPSEEK41,
-            target.checkpoint.repository.as_deref().unwrap(),
-            target.checkpoint.revision.as_deref().unwrap(),
             "hc_fold_pre_engram",
             "mean",
         ] {
@@ -122,7 +77,7 @@ impl AdmittedStandard {
             hash.update(identity.as_bytes());
         }
         hash.update(40u32.to_le_bytes());
-        hash.update(target.hidden.to_le_bytes());
+        hash.update(HIDDEN.to_le_bytes());
         hash.update(4u32.to_le_bytes());
         hash.update(alpha.to_bits().to_le_bytes());
         for (&layer, values) in &strengths {
@@ -178,18 +133,13 @@ impl AdmittedStandard {
         report["effective_policy_sha256"] = serde_json::json!(hex::encode(self.cache_identity));
         report["paired_attention_writer"] = serde_json::json!(true);
         report["target_architecture"] = serde_json::json!(ARCH_DEEPSEEK41);
-        let checkpoint = super::flash1017_checkpoint();
-        report["checkpoint"] = serde_json::json!({
-            "repository": checkpoint.repository, "revision": checkpoint.revision,
-            "source_inventory_verified": true,
-        });
         report
     }
 }
 
 /// Namespace dispatch, not trial parsing: any native declaration is native
 /// only, including unsupported native keys. Never retry semantic failures.
-pub(super) fn native_namespace(bytes: &[u8]) -> Result<bool> {
+pub(crate) fn native_namespace(bytes: &[u8]) -> Result<bool> {
     use crate::inference::glp::reader::Reader;
     fn string<'a>(reader: &mut Reader<'a>) -> Result<&'a str> {
         let len = reader.u64()?;

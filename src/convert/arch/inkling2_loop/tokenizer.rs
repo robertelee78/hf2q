@@ -23,6 +23,90 @@ struct Special {
 }
 
 impl InklingTokenizer {
+    /// Export the local tokenizer as ordinary GGUF, without C2 asset authentication.
+    pub(crate) fn public_gguf_metadata(root: &Path) -> Result<super::Metadata> {
+        use serde_json::Value;
+        let read = |name: &str| -> Result<Vec<u8>> {
+            crate::core::bounded_file::read_bounded_regular_nofollow(
+                &root.join(name), 128 << 20,
+            )?.with_context(|| format!("missing Inkling export input {name}"))
+        };
+        let tokenizer: Value = serde_json::from_slice(&read("tokenizer.json")?)?;
+        let config: Value = serde_json::from_slice(&read("config.json")?)?;
+        let tokenizer_config: Value = serde_json::from_slice(&read("tokenizer_config.json")?)?;
+        let text_config = config.get("text_config").unwrap_or(&config);
+        let count = text_config["unpadded_vocab_size"].as_u64()
+            .context("missing Inkling unpadded_vocab_size")?;
+        ensure!(count == u64::from(TOKENS), "unsupported Inkling vocabulary size {count}");
+        let mut tokens = vec![String::new(); count as usize];
+        let mut types = vec![5; count as usize];
+        for (text, id) in tokenizer["model"]["vocab"].as_object()
+            .context("missing Inkling BPE vocabulary")?
+        {
+            let id = id.as_u64().context("invalid Inkling vocabulary ID")? as usize;
+            ensure!(id < tokens.len() && types[id] == 5, "invalid or duplicate Inkling vocabulary ID {id}");
+            tokens[id] = text.clone();
+            types[id] = 1;
+        }
+        for token in tokenizer["added_tokens"].as_array().context("missing Inkling added_tokens")? {
+            let id = token["id"].as_u64().context("invalid Inkling added token ID")? as usize;
+            ensure!(id < tokens.len(), "Inkling added token ID outside vocabulary: {id}");
+            let text = token["content"].as_str().context("missing Inkling added token text")?;
+            ensure!(types[id] == 5 || tokens[id] == text, "conflicting Inkling added token ID {id}");
+            tokens[id] = text.into();
+            types[id] = if id < ORDINARY as usize { 1 }
+                else if token["special"].as_bool().unwrap_or(false) { 3 } else { 4 };
+        }
+        ensure!(types.iter().all(|kind| *kind != 5), "incomplete Inkling vocabulary");
+        let merges = tokenizer["model"]["merges"].as_array()
+            .context("missing ordered Inkling BPE merges")?
+            .iter().map(|merge| -> Result<String> {
+                if let Some(text) = merge.as_str() {
+                    return Ok(text.into());
+                }
+                let pair = merge.as_array().context("invalid Inkling BPE merge")?;
+                ensure!(pair.len() == 2, "invalid Inkling BPE merge pair");
+                Ok(format!("{} {}", pair[0].as_str().context("invalid merge token")?,
+                    pair[1].as_str().context("invalid merge token")?))
+            }).collect::<Result<Vec<_>>>()?;
+        let eos = config["eos_token_id"].as_u64().context("missing Inkling eos_token_id")?;
+        ensure!(eos < count && types[eos as usize] == 3, "Inkling EOS is not a control token");
+        let mut fields = vec![
+            ("tokenizer.ggml.model", M::String("gpt2".into())),
+            ("tokenizer.ggml.pre", M::String("inkling2".into())),
+            ("tokenizer.ggml.merges", M::ArrayString(merges)),
+            ("tokenizer.ggml.add_bos_token", M::Bool(false)),
+            ("tokenizer.ggml.add_space_prefix", M::Bool(false)),
+            ("tokenizer.ggml.eos_token_id", M::U32(eos as u32)),
+            ("tokenizer.ggml.eot_token_id", M::U32(eos as u32)),
+        ];
+        for (source, key) in [
+            ("bos", "tokenizer.ggml.bos_token_id"),
+            ("pad", "tokenizer.ggml.padding_token_id"),
+            ("unk", "tokenizer.ggml.unknown_token_id"),
+        ] {
+            let id_key = format!("{source}_token_id");
+            let token_key = format!("{source}_token");
+            let token = &tokenizer_config[&token_key];
+            let text = token.as_str().or_else(|| token["content"].as_str());
+            let id = config[&id_key].as_u64()
+                .or_else(|| tokenizer_config[&id_key].as_u64())
+                .or_else(|| text.and_then(|text| tokens.iter().position(|value| value == text).map(|id| id as u64)));
+            if let Some(id) = id {
+                ensure!(id < count, "Inkling {source} token ID outside vocabulary");
+                fields.push((key, M::U32(id as u32)));
+            }
+        }
+        if root.join("chat_template.jinja").try_exists()? {
+            fields.push(("tokenizer.chat_template", M::String(String::from_utf8(read("chat_template.jinja")?)?)));
+        } else if let Some(template) = tokenizer_config["chat_template"].as_str() {
+            fields.push(("tokenizer.chat_template", M::String(template.into())));
+        }
+        fields.push(("tokenizer.ggml.tokens", M::ArrayString(tokens)));
+        fields.push(("tokenizer.ggml.token_type", M::ArrayI32(types)));
+        Ok(fields)
+    }
+
     /// Export the pinned display vocabulary and original template, not an executable renderer.
     pub fn gguf_metadata(root: &Path) -> Result<super::Metadata> {
         let Tokenizer {

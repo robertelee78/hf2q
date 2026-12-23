@@ -73,6 +73,14 @@ pub fn cmd_info(
         return super::qwen4_admission::info(&args, operator_defaults);
     }
     let requested_model = args.model.clone();
+    if let Some(result) = inspect_inkling(&args, operator_defaults) {
+        match &result {
+            Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+            Err(error) if report_rejection => print_early_rejection(&requested_model, &format!("{error:#}")),
+            Err(_) => {}
+        }
+        return result;
+    }
     let inspected = (|| {
         let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;
         if let Some(snapshot) = snapshot.as_ref() {
@@ -135,6 +143,45 @@ pub fn cmd_info(
             Err(error)
         }
     }
+}
+
+/// Inkling plans its own memory. `None` for every other model.
+fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> Option<Result<()>> {
+    let file = crate::inference::gguf_storage::open(&args.model).ok()?;
+    if file.metadata_string("general.architecture") != Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        return None;
+    }
+    Some((|| {
+        super::inkling_public::refuse_options(args.kv_graft.is_some(), &args.planning)?;
+        let requested = operator_settings::requested_context(args.planning.ctx, defaults)
+            .map_err(anyhow::Error::msg)?;
+        let context = operator_settings::resolve_context_for_gguf(&file, requested)
+            .map_err(anyhow::Error::msg)?
+            .effective_tokens as usize;
+        let slots = match operator_settings::resolve_scheduler(&args.planning, defaults)
+            .map_err(anyhow::Error::msg)?
+        {
+            EngineMode::SerialFifo => 1,
+            EngineMode::SlotAware { max_slots } => max_slots as usize,
+        };
+        let kv = operator_settings::resolve_kv_cache_budget(args.planning.kv_cache_budget.as_deref(), defaults)
+            .map_err(anyhow::Error::msg)?;
+        println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
+        // As serve does: without --mmproj, one that lies beside the model.
+        let (projector, automatic) = match &args.mmproj {
+            Some(path) => (Some(path.clone()), false),
+            None => match super::managed_artifacts::resolve_local_path_projector(&args.model) {
+                Ok(found) => (found, true),
+                Err(error) => {
+                    println!("Images: off; {error:#}");
+                    (None, true)
+                }
+            },
+        };
+        super::api::inkling::native::info_public(
+            args, &file, projector.as_deref(), automatic, context, requested.is_some(), slots, kv.bytes,
+        )
+    })())
 }
 
 /// Preserve `info`'s final-line/exit-status contract for failures that occur
@@ -315,6 +362,7 @@ fn inspect(
         }
     }
 
+    let mut glp_reference = args.glp.clone();
     let mut v41 = (architecture == "deepseek41").then(|| {
         super::api::engine_deepseek41::preflight(
             &gguf,
@@ -332,12 +380,9 @@ fn inspect(
                 .glp
                 .as_deref()
                 .map(|reference| {
-                    let path = crate::inference::glp::resolve_glp_for_load(
-                        reference, &args.model, &architecture,
-                    )?;
-                    crate::inference::glp::flash1017::read_policy(
-                        &path, args.glp_alpha, &gguf,
-                    )
+                    let glp = crate::inference::glp::admit(reference, &gguf)?;
+                    glp_reference = Some(glp.exact(reference));
+                    crate::inference::glp::flash1017::read_policy(&glp.bytes, args.glp_alpha)
                 })
                 .transpose()
                 .map_err(|error| {
@@ -348,6 +393,7 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
+    engine_config.glp_reference = glp_reference;
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;
