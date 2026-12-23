@@ -16,7 +16,7 @@ pub use plan::{
 pub use position::{Cursor, Progress, Token};
 pub(crate) use prompt::{
     archive::{Archive, Journal},
-    ledger, Mark, Stash,
+    ledger, whole, Mark, Stash,
 };
 pub use transaction::{Payload, Prepared, Request, Transaction};
 
@@ -330,12 +330,23 @@ impl Cache {
         Ok(branch)
     }
 
-    pub fn grow(&mut self, capacity: usize, backend: Backend<'_>, peak_limit: usize) -> Result<()> {
-        ensure!(
-            capacity > self.capacity,
-            "Qwen4 growth requires a larger context"
-        );
-        *self = self.fork(capacity, backend, peak_limit)?;
+    /// Room for `capacity` rows. One plane after the other, so there is never
+    /// a second copy of the whole conversation.
+    pub fn grow(&mut self, device: &MlxDevice, capacity: usize) -> Result<()> {
+        let owned = self.plan.bytes(capacity, true)?;
+        for i in 0..self.storage.len() {
+            let plane = self.plan.planes[i];
+            let rows = plane.capacity(capacity, self.plan.packed);
+            if rows == plane.capacity(self.capacity, self.plan.packed) {
+                continue;
+            }
+            let mut next = Storage::new(Backend::Metal(device), plane, rows)?;
+            let old = self.visible(i)?;
+            next.write()?[..old.len()].copy_from_slice(old);
+            self.storage[i] = next;
+        }
+        self.capacity = capacity;
+        self.owned = owned;
         Ok(())
     }
 }

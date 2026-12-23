@@ -3,7 +3,8 @@
 mod image;
 mod store;
 
-use super::{Cache, Mark};
+use mlx_native::MlxDevice;
+use super::{whole, Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Context, Result};
 use image::{Part, PAGE};
@@ -24,7 +25,7 @@ impl Archive {
             store: self.0.clone(),
             slot: None,
             pages: self.0.pages(),
-            room: false,
+            ahead: 0,
         }
     }
 }
@@ -34,8 +35,8 @@ pub(crate) struct Journal {
     slot: Option<usize>,
     /// Pages of this conversation on disk, whether a root names them yet.
     pages: Rc<RefCell<Vec<Hash>>>,
-    /// The running prompt fits in the disk budget.
-    room: bool,
+    /// Disk space promised to pages of the running prompt.
+    ahead: u64,
 }
 impl Drop for Journal {
     fn drop(&mut self) {
@@ -44,9 +45,10 @@ impl Drop for Journal {
 }
 
 impl Index {
-    /// The longest saved cut that `want` continues, leaving a row to sample from.
-    fn matching(&self, plan: &Plan, capacity: usize, want: &[u8]) -> Option<usize> {
-        if self.plan != plan.fingerprint() || self.cuts[0] > capacity {
+    /// The longest saved cut over `least` that `want` continues, leaving a row
+    /// to sample from.
+    fn matching(&self, plan: &Plan, capacity: usize, want: &[u8], least: usize) -> Option<usize> {
+        if self.cuts[0] <= least || self.plan != plan.fingerprint() || self.cuts[0] > capacity {
             return None;
         }
         self.cuts
@@ -54,7 +56,10 @@ impl Index {
             .zip(self.ids)
             .filter(|&(n, id)| {
                 let end = n * Token::BYTES;
-                n != 0 && end < want.len() && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
+                n > least
+                    && end < want.len()
+                    && whole(want, n)
+                    && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
             })
             .map(|(n, _)| n)
             .max()
@@ -71,6 +76,7 @@ impl Index {
 
 impl Journal {
     pub(crate) fn reset(&mut self) {
+        self.promise(0);
         if let Some(slot) = self.slot.take() {
             self.store.release(slot);
         }
@@ -81,13 +87,27 @@ impl Journal {
         self.pages.borrow_mut().truncate(n / PAGE);
     }
 
+    /// Rows of `want` that a saved conversation holds, if more than `least`.
+    pub(crate) fn longest(
+        &self,
+        plan: &Plan,
+        capacity: usize,
+        want: &[u8],
+        least: usize,
+    ) -> Result<Option<usize>> {
+        let roots = self.store.roots()?;
+        let rows = |r: &store::Root| r.index.matching(plan, capacity, want, least);
+        Ok(roots.iter().filter_map(rows).max())
+    }
+
     /// Fill an empty cache with the saved conversation that shares the most
-    /// rows with `want`, if that is more than `least`.
+    /// rows with `want`.
     pub(crate) fn restore(
         &mut self,
         cache: &mut Cache,
+        device: &MlxDevice,
+        context: usize,
         want: &[u8],
-        least: usize,
     ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
@@ -96,13 +116,17 @@ impl Journal {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                let rows = r.index.matching(&cache.plan, cache.capacity, want)?;
-                (rows > least).then_some(((rows, r.modified), i))
+                let rows = r.index.matching(&cache.plan, context, want, 0)?;
+                Some(((rows, r.modified), i))
             })
             .max();
         let Some((_, i)) = best else { return Ok(None) };
         let mut root = roots.swap_remove(i);
         let plan = cache.plan.clone();
+        let rows = root.index.cuts[0];
+        if rows > cache.capacity {
+            cache.grow(device, rows.next_power_of_two().min(context))?;
+        }
         for (i, &hash) in root.index.pages.iter().enumerate() {
             let page = Part::page(&plan, i);
             self.store
@@ -127,44 +151,55 @@ impl Journal {
         Ok(Some(marks))
     }
 
+    fn promise(&mut self, bytes: u64) {
+        let ahead = &self.store.ahead;
+        ahead.set(ahead.get() - self.ahead + bytes);
+        self.ahead = bytes;
+    }
+
     /// Make room for a prompt of `rows` rows before it is read.
     pub(crate) fn reserve(&mut self, plan: &Plan, rows: usize) -> Result<()> {
-        self.room = false;
+        self.promise(0);
         image::check_plan(plan)?;
         let extra = (rows / PAGE).saturating_sub(self.pages.borrow().len());
         if extra > 0 {
             let bytes = (extra * Part::page(plan, 1).bytes(plan)) as u64;
             self.store.admit(self.store.roots()?, self.slot, bytes)?;
+            self.promise(bytes);
         }
-        self.room = true;
         Ok(())
     }
 
     /// Write the pages a prompt has filled so far. A long prompt is so on disk
     /// when its turn ends, and the next request need not wait for that.
     pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
-        if !std::mem::take(&mut self.room) {
+        let left = self.ahead;
+        if left == 0 {
             return Ok(());
         }
-        self.write(cache)?;
-        self.room = true;
+        // An error leaves nothing promised, which stops it for this prompt.
+        self.promise(0);
+        let bytes = self.write(cache)?;
+        self.promise(left.saturating_sub(bytes));
         Ok(())
     }
 
-    fn write(&mut self, cache: &Cache) -> Result<()> {
+    /// Returns the bytes of the new pages.
+    fn write(&mut self, cache: &Cache) -> Result<u64> {
         let mut pages = self.pages.borrow_mut();
+        let mut written = 0;
         for i in pages.len()..cache.progress.target.physical / PAGE {
             let page = Part::page(&cache.plan, i);
-            pages.push(
-                self.store
-                    .page(page.bytes(&cache.plan), |dst| page.emit(cache, dst))?,
-            );
+            let bytes = page.bytes(&cache.plan);
+            pages.push(self.store.page(bytes, |dst| page.emit(cache, dst))?);
+            written += bytes as u64;
         }
-        Ok(())
+        Ok(written)
     }
 
     /// Write the rows added since the last save, the end and two marks.
     pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
+        self.promise(0);
         let plan = &cache.plan;
         image::check_plan(plan)?;
         let n = cache.progress.target.physical;

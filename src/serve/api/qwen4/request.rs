@@ -1,6 +1,6 @@
 mod media;
 mod wire;
-pub(super) use media::Media;
+pub(super) use media::{Admitted, Caller, Media};
 
 use super::{tools::Tools, Vocabulary};
 use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
@@ -201,7 +201,8 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-    projector: Option<[u8; 32]>,
+    projector: Option<media::Projection>,
+    caller: &Caller,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
@@ -279,7 +280,7 @@ pub(super) fn prepare(
         add_generation_prompt: true,
     };
     let thinking = chat.effort().map_err(|e| invalid("reasoning_effort", e))? != Effort::Off;
-    let mut media = Media::open(&wire.parts, projector)?;
+    let mut media = Media::open(&wire.parts, projector, caller)?;
     let rendered = vocab
         .tokenizer
         .render_media(&chat, &media.layouts())

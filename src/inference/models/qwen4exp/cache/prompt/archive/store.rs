@@ -3,13 +3,14 @@
 use super::image::{CUTS, PAGE};
 use crate::core::bounded_file::StableDirectory;
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{fchmod, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     rc::Rc,
     time::SystemTime,
@@ -176,6 +177,8 @@ pub(super) struct Store {
     dir: File,
     budget: u64,
     held: Cell<[bool; ROOTS]>,
+    /// Bytes promised to prompts that are being read.
+    pub ahead: Cell<u64>,
     /// What each journal has written, named by a root or not yet.
     pages: RefCell<Vec<Rc<RefCell<Vec<Hash>>>>>,
 }
@@ -186,17 +189,30 @@ impl Store {
             budget > 0, "Qwen4 archive requires a quota"
         );
         let path = root.join("qwen4");
-        if let Ok(meta) = path.symlink_metadata() {
+        let existing = path.symlink_metadata();
+        if let Ok(meta) = &existing {
             ensure!(meta.is_dir(), "invalid Qwen4 archive directory");
         }
         let dir = StableDirectory::create_and_open(&path)?.try_clone()?;
+        // Conversations are for their owner only.
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fchmod(&dir, Mode::RWXU).context("cannot make the saved conversations private")?;
+            if existing.is_ok() {
+                eprintln!("{} is now readable by you only", path.display());
+            }
+        }
         dir.try_lock().context("Qwen4 archive already owned")?;
-        Ok(Self {
+        let store = Self {
             dir,
             budget,
             held: Cell::default(),
+            ahead: Cell::default(),
             pages: RefCell::default(),
-        })
+        };
+        // What a killed server had not finished.
+        store.sweep(&store.roots()?, 0)?;
+        Ok(store)
     }
 
     pub fn pages(&self) -> Rc<RefCell<Vec<Hash>>> {
@@ -265,6 +281,7 @@ impl Store {
     /// Make room for `pending` bytes in place of the root `slot`, forgetting
     /// the oldest conversations that no slot holds.
     pub fn admit(&self, mut roots: Vec<Root>, slot: Option<usize>, pending: u64) -> Result<()> {
+        let pending = pending + self.ahead.get();
         let full = |bytes: u64| {
             format!(
                 "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
@@ -351,12 +368,17 @@ impl Store {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut f = File::from(openat(&self.dir, PENDING, flags, Mode::RUSR | Mode::WUSR)?);
-        uncached(&f)?;
-        let dest = emit(&mut f)?;
-        ensure!(f.metadata()?.len() == len as u64, "short Qwen4 publication");
-        f.sync_all()?;
-        renameat(&self.dir, PENDING, &self.dir, dest.as_str())?;
-        Ok(())
+        (|| {
+            uncached(&f)?;
+            let dest = emit(&mut f)?;
+            ensure!(f.metadata()?.len() == len as u64, "short Qwen4 publication");
+            f.sync_all()?;
+            renameat(&self.dir, PENDING, &self.dir, dest.as_str())?;
+            Ok(())
+        })()
+        .inspect_err(|_| {
+            let _ = unlinkat(&self.dir, PENDING, AtFlags::empty());
+        })
     }
 
     /// Conversations share pages: a page that is already here is not written again.

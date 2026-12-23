@@ -22,10 +22,10 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 pub(super) struct Lane<'d> {
-    device: &'d MlxDevice,
+    pub device: &'d MlxDevice,
     pub graph: forward::Graph<'d>,
     pub table: ple::Reader<'d>,
     pub conversations: Conversations,
@@ -117,6 +117,7 @@ pub(in crate::serve) fn generate(
         &ServerConfig::default(),
         &vocab,
         None,
+        &Default::default(),
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -132,6 +133,7 @@ pub(in crate::serve) fn generate(
         start: Instant::now(),
         timeout: 0,
         shutdown: shutdown.clone(),
+        admitted: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned()?),
     };
     queue.try_send(job).ok().context("Qwen4 queue")?;
     drop(queue);

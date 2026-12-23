@@ -60,6 +60,7 @@ pub(crate) struct Job {
     start: Instant,
     timeout: u64,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    admitted: request::Admitted,
 }
 
 async fn respond(
@@ -69,6 +70,7 @@ async fn respond(
     req: Request,
     start: Instant,
     permit: mpsc::Permit<'_, Job>,
+    admitted: request::Admitted,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, ApiError> {
     let metrics = &state.metrics;
@@ -94,6 +96,7 @@ async fn respond(
         start,
         timeout: state.config.request_timeout_seconds,
         shutdown,
+        admitted,
     });
     if stream {
         Ok(generation_events_to_sse_with_metrics(

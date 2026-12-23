@@ -3,6 +3,7 @@
 use super::gpu::{Pass, Size, SMALL};
 use super::load::Block;
 use super::*;
+use mlx_native::GgmlType;
 use std::sync::LazyLock;
 use DType::{BF16, F32, U32};
 
@@ -201,6 +202,10 @@ impl Scratch {
 pub(super) struct Streams {
     pub at: &'static str,
     pub pending: bool,
+}
+
+fn blocks(w: &super::load::Bank) -> bool {
+    !matches!(w.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32)
 }
 
 impl Streams {
@@ -586,8 +591,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.stage("moe-route")?; // DBG
         self.pass.lin(w.get("ffn_down_shexp.weight")?, b("active"), b("base"), rows)?;
-        self.pass.experts(gate, b("mixed"), b("ids"), b("gate"), rows, false)?;
-        self.pass.experts(up, b("mixed"), b("ids"), b("lift"), rows, false)?;
+        self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
         self.pass.barrier();
         self.pass.run(
             "q4_swiglu",
@@ -596,8 +600,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(512, rows * 8, 256),
         )?;
         self.pass.barrier();
-        self.pass.stage("moe-gate-up")?; // DBG
-        self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true)?;
+        self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
         self.pass.barrier();
         self.pass.run(
             "q4_sum",

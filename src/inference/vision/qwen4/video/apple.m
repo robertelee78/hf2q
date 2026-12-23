@@ -51,6 +51,8 @@ bool hf2q_video_read(const char *path, const double *times, size_t count,
             AVAssetImageGenerator *reader =
                 [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
             reader.appliesPreferredTrackTransform = YES;
+            // Never larger than the original.
+            reader.maximumSize = CGSizeMake(width, height);
             size_t stride = (size_t)width * 4;
             NSMutableData *pixels = [NSMutableData dataWithLength:stride * height];
             for (size_t i = 0; i < count; i++) {

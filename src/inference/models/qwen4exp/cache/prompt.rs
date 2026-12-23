@@ -3,7 +3,7 @@
 //! conversation can resume only at its end or where a mark saved them.
 pub(super) mod archive;
 
-use super::{Cache, Component, Plan, Progress, Stream};
+use super::{Cache, Component, Plan, Progress, Stream, Token};
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -46,6 +46,14 @@ pub(crate) fn ledger<'a>(plan: &Plan, planes: &[&'a [u8]]) -> &'a [u8] {
         .iter()
         .position(|p| p.component == Component::Positions(Stream::Target))
         .map_or(&[], |i| planes[i])
+}
+
+/// Whether the first `rows` rows of a ledger name their last picture in full.
+/// Each row of a picture holds an eighth of its digest.
+pub(crate) fn whole(ledger: &[u8], rows: usize) -> bool {
+    let picture = |row: &&[u8]| Token::parse(row).is_ok_and(|t| t.media != 0);
+    let last = ledger[..rows * Token::BYTES].rchunks_exact(Token::BYTES);
+    matches!(last.take(8).take_while(picture).count(), 0 | 8)
 }
 
 impl Cache {
@@ -107,6 +115,13 @@ impl Cache {
         }
         dst.rebranch(mark.progress);
         Ok(())
+    }
+
+    /// Memory that `stash` takes with these marks, at most.
+    pub(crate) fn stash_bytes(&self, marks: &[Mark]) -> Result<usize> {
+        let marks = marks.iter().map(|m| m.bytes.len()).sum::<usize>();
+        let live = self.planes()?.into_iter().map(<[u8]>::len).sum::<usize>();
+        Ok(live + marks)
     }
 
     pub(crate) fn stash(&self, mut marks: Vec<Mark>) -> Result<Stash> {

@@ -61,7 +61,7 @@ struct Service {
     catalog: Vec<Model>,
     vocab: Arc<Vocabulary>,
     pool: Arc<Mutex<Pool>>,
-    pending: Semaphore,
+    pending: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -170,7 +170,14 @@ async fn deferred(
         metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
         ApiError::queue_full()
     };
-    let _permit = service.pending.try_acquire().map_err(|_| queue_full())?;
+    // The request keeps it until its last token, so waiting ones are bounded.
+    let admitted = service.pending.clone().try_acquire_owned();
+    let admitted = Arc::new(admitted.map_err(|_| queue_full())?);
+    let client = Arc::new(());
+    let caller = request::Caller {
+        admitted: Some(admitted.clone()),
+        client: Some(Arc::downgrade(&client)),
+    };
     let source = service.clone();
     let (index, req) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
@@ -182,7 +189,11 @@ async fn deferred(
             source.catalog[index].context,
             &source.state.config,
             &source.vocab,
-            source.catalog[index].files.projector().map(|p| p.identity()),
+            source.catalog[index].files.projector().map(|p| {
+                let memory = source.state.hardware.total_memory_bytes;
+                (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
+            }),
+            &caller,
         )?;
         Ok::<_, ApiError>((index, req))
     })
@@ -206,6 +217,7 @@ async fn deferred(
         req,
         start,
         permit,
+        admitted,
         service.shutdown.clone(),
     )
     .await
@@ -221,13 +233,14 @@ pub(in crate::serve) fn serve(
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
-        pending: Semaphore::new(config.queue_capacity),
+        pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
         catalog: vec![model],
         vocab: Arc::new(Vocabulary::new(tokenizer)?),
         pool: Arc::new(Mutex::new(Pool::new(budget, config))),
         shutdown: Arc::default(),
     });
+    crate::inference::vision::qwen4::video::sweep();
     // Load before accepting anyone: a model that cannot load ends the command
     // with the reason, and the first request does not pay for the load.
     let address = listener.local_addr()?;

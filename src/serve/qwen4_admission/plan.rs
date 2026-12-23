@@ -189,6 +189,8 @@ pub(super) struct Profile<'a> {
     pub context: usize,
     pub slots: u32,
     pub kv_limit: Option<u64>,
+    /// Decoded pictures and the encoder's memory for the largest one.
+    pub media: u64,
     pub stash: u64,
 }
 
@@ -238,10 +240,10 @@ impl Profile<'_> {
         // Not measured high-water marks. One shared graph workspace, a bounded
         // media tile, target + draft F32 logits and one host sampling copy,
         // and a separate process allowance, in addition to the B3 reserve.
-        let logits = logits_bytes(envelope.tokens, page);
+        let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             stash: self.stash,

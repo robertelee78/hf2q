@@ -5,7 +5,7 @@
 //! and media give equal state, so no client id is needed and any conversation
 //! may start from another one's prefix.
 use crate::inference::models::qwen4exp::cache::{
-    ledger, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
+    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
 };
 use crate::inference::models::qwen4exp::files;
 use crate::serve::qwen4_admission::{Runtime, MARKS};
@@ -30,6 +30,11 @@ pub(super) struct Slot {
     turn: bool,
     busy: bool,
     used: u64,
+}
+
+/// Rows to allocate for a conversation of `rows` rows.
+fn room(rows: usize, context: usize) -> usize {
+    (rows + rows / 4).next_power_of_two().max(32 << 10).min(context)
 }
 
 fn common(a: &[u8], b: &[u8]) -> usize {
@@ -67,7 +72,7 @@ impl Match {
             .iter()
             .map(Mark::rows)
             .chain([end])
-            .filter(|&n| n <= common)
+            .filter(|&n| n <= common && whole(want, n))
             .max()
             .unwrap_or(0);
         Self { common, rows }
@@ -177,7 +182,16 @@ impl Slot {
     }
 }
 
+/// Forget the oldest copies until the rest take `budget` bytes at most.
+fn make_room(stash: &mut Vec<Stash>, budget: usize) {
+    while stash.iter().map(Stash::bytes).sum::<usize>() > budget {
+        stash.remove(0);
+    }
+}
+
+/// Where the beginning of a prompt comes from, when not from its own slot.
 enum Source {
+    Disk,
     Slot(usize),
     Stash(Stash),
 }
@@ -239,6 +253,17 @@ impl Conversations {
         &mut self.slots[i]
     }
 
+    /// Let a slot hold `rows` rows. A cache grows with its conversation: a
+    /// whole context would take seconds to set up and tens of gigabytes.
+    pub(super) fn reserve(&mut self, device: &MlxDevice, i: usize, rows: usize) -> Result<()> {
+        let context = self.context;
+        let cache = self.slots[i].cache()?;
+        if cache.capacity() < rows.min(context) {
+            cache.grow(device, room(rows, context))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn caches(&mut self) -> Vec<Option<&mut Cache>> {
         self.slots.iter_mut().map(|s| s.cache.as_mut()).collect()
     }
@@ -270,6 +295,22 @@ impl Conversations {
                 (best, copied) = (m, Some(i));
             }
         }
+        // Reading from disk pays off only for a much longer beginning, or when
+        // memory holds next to nothing.
+        let mut saved = false;
+        let least = best.rows + if best.rows < SMALL { 0 } else { SMALL };
+        if limit > least {
+            if let Some(journal) = &self.slots[0].journal {
+                match journal.longest(&self.plan, self.context, want, least) {
+                    Ok(Some(rows)) => {
+                        best.rows = rows;
+                        (own, copied, saved) = (None, None, true);
+                    }
+                    Ok(None) => (),
+                    Err(error) => tracing::warn!(%error, "saved Qwen4 conversations unreadable"),
+                }
+            }
+        }
         let busy = self.slots.iter().filter(|s| s.busy);
         if busy.map(|s| s.promised(want)).max().unwrap_or(0) > best.rows + SMALL {
             return Ok(None);
@@ -296,6 +337,7 @@ impl Conversations {
         let source = match (stays, copied, own) {
             (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
             (None, None, Some(i)) => Some(Source::Slot(i)),
+            _ if saved => Some(Source::Disk),
             _ => None,
         };
         let cached = match self.fill(device, dest, source, best.rows, want) {
@@ -334,7 +376,7 @@ impl Conversations {
     }
 
     /// Bring an idle slot to the first `rows` rows of `want`: its own when no
-    /// other source is given. A saved conversation can supply more of them.
+    /// other source is given.
     fn fill(
         &mut self,
         device: &MlxDevice,
@@ -345,7 +387,11 @@ impl Conversations {
     ) -> Result<usize> {
         let stays = source.is_none() && rows > 0;
         if self.slots[dest].rows() - if stays { rows } else { 0 } > SMALL {
-            self.keep(dest)?;
+            let held = match &source {
+                Some(Source::Stash(stash)) => stash.bytes(),
+                _ => 0,
+            };
+            self.keep(dest, held)?;
         }
         let slot = &mut self.slots[dest];
         if stays {
@@ -353,40 +399,42 @@ impl Conversations {
             return Ok(rows);
         }
         slot.clear();
-        let mut saved = Ok(None);
+        let prompt = want.len() / Token::BYTES;
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);
         } else {
             slot.cache = Some(Cache::allocate(
                 self.plan.clone(),
-                self.context,
+                room(prompt, self.context),
                 Backend::Metal(device),
                 self.committed,
             )?);
         }
-        if let (Some(journal), Some(cache)) = (&mut slot.journal, &mut slot.cache) {
-            saved = journal.restore(cache, want, rows);
-        }
-        match saved {
-            Ok(Some(marks)) => {
-                slot.marks = marks;
-                let rows = slot.matches(want)?.rows;
-                slot.rewind(rows)?;
-                return Ok(rows);
-            }
-            Ok(None) => (),
-            Err(error) => {
-                tracing::warn!(%error, "saved Qwen4 conversation unusable");
-                slot.clear();
-                slot.cache()?.reset_for(&self.plan);
-            }
-        }
+        self.reserve(device, dest, prompt)?;
         let exact = |marks: &[Mark]| {
             let mark = marks.iter().find(|m| m.rows() == rows).cloned();
             mark.context("missing Qwen4 mark")
         };
         match source {
             None => (),
+            Some(Source::Disk) => {
+                let slot = &mut self.slots[dest];
+                let saved = match (&mut slot.journal, &mut slot.cache) {
+                    (Some(journal), Some(cache)) => journal.restore(cache, device, self.context, want),
+                    _ => Ok(None),
+                };
+                match saved {
+                    Ok(marks) => slot.marks = marks.unwrap_or_default(),
+                    Err(error) => {
+                        tracing::warn!(%error, "saved Qwen4 conversation unusable");
+                        slot.clear();
+                        slot.cache()?.reset_for(&self.plan);
+                    }
+                }
+                let rows = slot.matches(want)?.rows;
+                slot.rewind(rows)?;
+                return Ok(rows);
+            }
             Some(Source::Slot(i)) => {
                 let [source, slot] = self
                     .slots
@@ -406,7 +454,8 @@ impl Conversations {
                 slot.marks.clone_from(&source.marks);
                 // Still a different conversation, unless this continues it.
                 if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
-                    self.remember(source);
+                    make_room(&mut self.stash, self.budget.saturating_sub(source.bytes()));
+                    self.stash.push(source);
                 }
             }
         }
@@ -414,25 +463,19 @@ impl Conversations {
         Ok(rows)
     }
 
-    /// Copy a slot's conversation to memory, dropping the oldest copies.
-    fn keep(&mut self, i: usize) -> Result<()> {
+    /// Copy a slot's conversation to memory, unless it is larger than what is
+    /// allowed next to the `held` bytes of a copy in use.
+    fn keep(&mut self, i: usize, held: usize) -> Result<()> {
         let slot = &self.slots[i];
         let Some(cache) = &slot.cache else {
             return Ok(());
         };
-        if cache.owned().total()? / self.context * slot.rows() > self.budget {
+        let bytes = cache.stash_bytes(&slot.marks)? + held;
+        if bytes > self.budget {
             return Ok(());
         }
-        let copy = cache.stash(slot.marks.clone())?;
-        self.remember(copy);
+        make_room(&mut self.stash, self.budget - bytes);
+        self.stash.push(cache.stash(slot.marks.clone())?);
         Ok(())
-    }
-
-    fn remember(&mut self, copy: Stash) {
-        self.stash.push(copy);
-        let mut bytes: usize = self.stash.iter().map(Stash::bytes).sum();
-        while bytes > self.budget {
-            bytes -= self.stash.remove(0).bytes();
-        }
     }
 }

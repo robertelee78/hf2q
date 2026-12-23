@@ -28,7 +28,9 @@ use std::{
 };
 
 /// Rows of all lanes in one window.
-pub const WINDOW: usize = 512;
+pub const WINDOW: usize = 2048;
+/// Most rows of one window that something is sampled from.
+pub const EMITTED: usize = SMALL;
 /// Rows a lane can propose at once.
 pub const PROPOSALS: usize = 7;
 

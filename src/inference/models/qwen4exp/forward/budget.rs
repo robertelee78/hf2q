@@ -12,15 +12,15 @@ pub enum Demand {
     Prefill(usize),
 }
 
-/// Decode rows first, then prompts, shortest first: it is soon out of the
-/// way. Prompt rows and proposals never share a window.
-pub fn allot(demand: &[Demand], capacity: usize) -> Result<Vec<usize>> {
+/// Decode rows first, then the prompt of lane `first`, then the other prompts,
+/// shortest first: it is soon out of the way. Prompt rows and proposals never share a window.
+pub fn allot(demand: &[Demand], first: Option<usize>, capacity: usize) -> Result<Vec<usize>> {
     let mut rows = vec![0; demand.len()];
-    let mut prompts: Vec<(usize, usize)> = Vec::new();
+    let mut prompts = Vec::new();
     for (lane, &d) in demand.iter().enumerate() {
         if let Demand::Prefill(n) = d {
             ensure!(n != 0, "empty Qwen4 prefill");
-            prompts.push((n, lane));
+            prompts.push((first != Some(lane), n, lane));
         }
     }
     for (row, &d) in rows.iter_mut().zip(demand) {
@@ -35,7 +35,7 @@ pub fn allot(demand: &[Demand], capacity: usize) -> Result<Vec<usize>> {
         left = left.min(MIXED);
     }
     prompts.sort_unstable();
-    for (n, lane) in prompts {
+    for (_, n, lane) in prompts {
         rows[lane] = n.min(left);
         left -= rows[lane];
     }

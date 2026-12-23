@@ -42,7 +42,7 @@ impl<'d> Gpu<'d> {
         let mut registry = KernelRegistry::new();
         registry.register_source("q4_attend_tensor", TENSOR);
         let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
-        let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        let tensor = std::env::var_os("Q4NOTENSOR").is_none() /* DBG */ && tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
         Self {
             device,
             registry,
@@ -58,6 +58,18 @@ impl<'d> Gpu<'d> {
             sent: Vec::new(),
             gpu: self,
         })
+    }
+}
+
+fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
+    GgmlQuantizedMatmulIdParams {
+        n_tokens: rows as u32,
+        top_k: 8,
+        n: w.rows as u32,
+        k: w.width as u32,
+        n_experts: 256,
+        expert_stride: w.stride as u64,
+        ggml_type: w.ty,
     }
 }
 
@@ -227,8 +239,43 @@ impl Pass<'_, '_> {
         Ok(())
     }
 
+    /// Gate and up products of the experts in `ids`.
+    pub fn gate_up(
+        &mut self,
+        [gate, up]: [&Bank; 2],
+        x: &B,
+        ids: &B,
+        [y, z]: [&B; 2],
+        rows: usize,
+    ) -> Result<()> {
+        let float = matches!(gate.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32);
+        if rows <= SMALL || float || gate.ty != up.ty || gate.stride != up.stride {
+            self.experts(gate, x, ids, y, rows, false, false)?;
+            return self.experts(up, x, ids, z, rows, false, false);
+        }
+        self.schedule(rows)?;
+        let Gpu { device, registry, blocks, .. } = &mut *self.gpu;
+        let enc = &mut self.encoder;
+        let scratch = blocks.as_mut().context("Qwen4 expert schedule")?;
+        enc.memory_barrier();
+        let params = params(gate, rows);
+        quantized_matmul_id_ggml_pooled_pair(
+            enc, registry, device, x, &gate.data, &up.data, ids, y, z, scratch, &params,
+        )?;
+        Ok(())
+    }
+
+    fn schedule(&mut self, rows: usize) -> Result<()> {
+        let Gpu { device, blocks, .. } = &mut *self.gpu;
+        if blocks.as_ref().is_none_or(|s| (s.capacity_n_tokens() as usize) < rows) {
+            *blocks = Some(IdMmScratch::alloc(device, 256, rows as u32)?);
+        }
+        Ok(())
+    }
+
     /// Eight products per row with the experts in `ids`. `slotted` input has
-    /// a row for each of them.
+    /// a row for each of them. `reuse`: the last product with blocks had the
+    /// same `ids`.
     pub fn experts(
         &mut self,
         w: &Bank,
@@ -237,7 +284,9 @@ impl Pass<'_, '_> {
         y: &B,
         rows: usize,
         slotted: bool,
+        reuse: bool,
     ) -> Result<()> {
+        self.schedule(rows)?;
         let Gpu {
             device,
             registry,
@@ -282,15 +331,7 @@ impl Pass<'_, '_> {
             )?;
             return Ok(());
         }
-        let mut params = GgmlQuantizedMatmulIdParams {
-            n_tokens: rows as u32,
-            top_k: 8,
-            n: w.rows as u32,
-            k: w.width as u32,
-            n_experts: 256,
-            expert_stride: w.stride as u64,
-            ggml_type: w.ty,
-        };
+        let mut params = params(w, rows);
         if small {
             if slotted {
                 (params.n_tokens, params.top_k) = (8 * params.n_tokens, 1);
@@ -298,17 +339,16 @@ impl Pass<'_, '_> {
             quantized_matmul_id_ggml_mv(enc, registry, device, x, &w.data, ids, y, &params)?;
             return Ok(());
         }
-        if blocks.as_ref().is_none_or(|s| (s.capacity_n_tokens() as usize) < rows) {
-            *blocks = Some(IdMmScratch::alloc(device, 256, rows as u32)?);
-        }
         let scratch = blocks.as_mut().context("Qwen4 expert schedule")?;
-        // The previous product may still read the schedule this one builds.
-        enc.memory_barrier();
-        let product = if slotted {
-            quantized_matmul_id_ggml_pooled_slotted
-        } else {
-            quantized_matmul_id_ggml_pooled
+        let product = match (slotted, reuse) {
+            (true, true) => quantized_matmul_id_ggml_pooled_slotted_reusing_schedule,
+            (true, false) => quantized_matmul_id_ggml_pooled_slotted,
+            _ => quantized_matmul_id_ggml_pooled,
         };
+        if !reuse {
+            // The previous product may still read the schedule this one builds.
+            enc.memory_barrier();
+        }
         product(enc, registry, device, x, &w.data, ids, y, scratch, &params)?;
         Ok(())
     }
