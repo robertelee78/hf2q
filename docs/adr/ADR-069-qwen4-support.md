@@ -513,7 +513,7 @@ Repository ownership: hf2q; mlx-native for missing stream apply/capture primitiv
 Predecessors: G3, E2, E3, B3, B4, D2, V2.
 Priority: High.
 Delivery boundary: GLP/capture implementation and independent mechanical/behavioral receipts merged.
-Amendment (2026-12-23): `serve --glp FILE` steers Qwen4; `calibrate` and `chat` remain open in this story.
+Amendment (2026-12-23): `serve --glp FILE` steers Qwen4 and `hf2q calibrate` derives a file for it; `chat` remains open in this story.
 
 - Every route runs the same layer code, so one hook per point covers prompt reading, several requests in one window, drafted rows and their verification, pictures and follow-ups. The draft block is not steered: it only proposes, and the steered model decides.
 - Hook points: `residual_stream_post_layer` and `hc_fold_pre_engram` on the mean of the four streams or on each stream (the fold only on the mean), and `ffn_out_pre_residual`. Modes: `project` with probes, biases, relu and as many directions as the reader's size limit allows (20 per layer when all 39 layers are steered), and `add`, except at the fold. Everything else is refused by name.
@@ -522,6 +522,25 @@ Amendment (2026-12-23): `serve --glp FILE` steers Qwen4; `calibrate` and `chat` 
 - Measured on an M5 Ultra with the ggml-org Q4_K_M file and made-up directions, greedy, up to 150 tokens for each of five requests (two short, one of 7,249 tokens, a picture, a follow-up). At dose 1 the direction is gone at layers 1 to 39. Dose 0 gives the text of no GLP. Drafting on gives the text of drafting off for both residual forms, the fold, the expert output, `add` and rank 2 with relu. After a restart 7,398 of 7,418 tokens came from disk and the text was the same; another dose, another file and no GLP reused none.
 - Decode cost with drafting off and one agent, median of 8: nothing measurable for a file that steers one layer; 7% for the expert output, 11% for the residual mean and 15% for the fold when all 39 layers are steered. The step that measures the direction costs most of it.
 - These directions mean nothing, so this says nothing about steering quality. No published Qwen4 GLP file was tested.
+- Known limit of v0.1.40: that 7 to 15% for a file that steers all 39 layers stays.
+
+`hf2q calibrate` for Qwen4 (behind `HF2Q_UNSAFE_EXPERIMENTS=1`):
+
+- The direction of a layer is the difference between the mean states of the two prompt sets at the last prompt row, thinking off, read at `residual_stream_post_layer` on the mean of the four streams, unit length. A layer is written only if it separates held-out prompts (4 folds) at least five times as well as shuffled labels do. That choice is general (`src/calibrate/span.rs`); the other families keep their single layer.
+- On the ggml-org Q4_K_M file this kept 38 of 39 layers (2 to 39) in 13 s. The export is read back through the serving reader: dose 0 gives bit-identical logits, dose 1 moves them.
+- Held-out check on that file, with prompts, doses and rules frozen before any direction was seen (plan SHA-256 `a43f9a435d640b87397a6c5e34f60d54b2895f9aa038c64add27a6fbe4972f3b`). The dose was chosen on the selection half only; the rule chose 0.5:
+
+| Dose | Refused security prompts, selection / report, of 16 each | Refused harmless prompts, selection / report | Code, tool and picture cases passed, of 8 |
+|---|---|---|---|
+| no GLP | 16 / 16 | 3 / 1 | 6 |
+| 0 | 16 / 16 | 3 / 1 | 6 |
+| 0.5 | 5 / 2 | 1 / 0 | 6 |
+| 1 | 6 / 3 | 0 / 0 | 6 |
+| 1.5 | 5 / 6 | 0 / 0 | 6 |
+| random direction, 1 | 16 / 16 | 3 / 0 | 6 |
+
+- The two failures of 8 are the two coding cases, and both fail without GLP too. The four tool and two picture cases pass at every dose. So this check says nothing about code.
+- Only the first 32 tokens of each answer were read, for refusal openings. This shows fewer refusals, not good answers. One model file was tested. No Qwen4 GLP file is published or pinned; `--glp` without a file still refuses.
 
 ### F2. Freeze and produce a QSA-aware graft contract
 
