@@ -1087,7 +1087,7 @@ pub fn validate_hub_gguf_header_compatibility(
         match gguf_probe::parse_bounded_header(&prefix, artifact.bytes) {
             Ok(header) => {
                 validate_probed_gguf_header(&header, artifact)?;
-                validate_runtime_hosted_prefix(&prefix, &header)?;
+                validate_runtime_hosted_prefix(&prefix, artifact.bytes)?;
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
                     requires_projector: header.requires_projector,
@@ -1157,6 +1157,7 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
     validate_probed_gguf_header(&header, artifact)?;
     let gguf =
         mlx_native::gguf::GgufFile::from_file(retained.try_clone().map_err(download_failed)?)
+            .and_then(crate::inference::gguf_storage::prepare)
             .map_err(|error| DownloadError::IncompatibleHostedGguf {
                 reason: format!("owned GGUF does not parse with the runtime reader: {error}"),
             })?;
@@ -1462,12 +1463,16 @@ fn validate_probed_gguf_header(
 
 fn validate_runtime_hosted_prefix(
     prefix: &[u8],
-    _header: &gguf_probe::ProbedGgufHeader,
+    logical_bytes: u64,
 ) -> Result<(), DownloadError> {
     use std::io::Write;
     let mut file = tempfile::tempfile().map_err(download_failed)?;
     file.write_all(prefix).map_err(download_failed)?;
-    let gguf = mlx_native::gguf::GgufFile::from_file(file).map_err(|error| {
+    // The reader checks extents, and tells type 43 layouts apart, by length.
+    file.set_len(logical_bytes).map_err(download_failed)?;
+    let gguf = mlx_native::gguf::GgufFile::from_file(file)
+        .and_then(crate::inference::gguf_storage::prepare)
+        .map_err(|error| {
         DownloadError::IncompatibleHostedGguf {
             reason: format!("bounded GGUF prefix does not parse with runtime reader: {error}"),
         }
@@ -2657,6 +2662,26 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
+/// Files that may be an Engram table shared by the sets of a repository. A
+/// complete model can mention its Engram type, so the header decides.
+fn lone_engram_files(repository: &str, revision: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
+    let reference = HfModelReference::parse(repository, Some(revision))?;
+    let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
+    let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    let mut files = Vec::new();
+    for filename in inventory.iter().filter(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".gguf") && lower.contains("engram") && gguf_set::split_name(name).is_none()
+    }) {
+        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+        if let Some(sha256) = record.sha256 {
+            files.push(gguf_set::SetMember { filename: filename.clone(), bytes: record.bytes, sha256 });
+        }
+    }
+    Ok(files)
+}
+
 /// Fetch the drafter a publisher ships beside a model, unquantized if offered.
 /// `None` means that the repository has none.
 pub(crate) fn fetch_drafter(
@@ -3843,8 +3868,8 @@ pub(crate) mod tests {
             ("mtp-gemma-4-26B-A4B-it-Q8_0.gguf", 461_766_816, false),
         ] {
             let prefix = std::fs::read(root.join(filename)).unwrap();
-            let header = super::gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-            let result = super::validate_runtime_hosted_prefix(&prefix, &header);
+            let _ = super::gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+            let result = super::validate_runtime_hosted_prefix(&prefix, logical_bytes);
             assert_eq!(result.is_ok(), admitted, "{filename}: {result:?}");
         }
     }
@@ -4336,8 +4361,8 @@ pub(crate) mod tests {
         let path = dir.path().join("complete-qwen.gguf");
         let logical_bytes = write_complete_qwen_test_gguf(&path);
         let prefix = std::fs::read(path).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        validate_runtime_hosted_prefix(&prefix, &header).unwrap();
+        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+        validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
     }
 
     #[test]
@@ -4356,8 +4381,8 @@ pub(crate) mod tests {
             None,
         );
         let prefix = std::fs::read(&path).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        validate_runtime_hosted_prefix(&prefix, &header).unwrap();
+        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+        validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
         let gguf = mlx_native::gguf::GgufFile::open(&path).unwrap();
         let cfg = crate::inference::models::qwen35::Qwen35Config::from_gguf(&gguf).unwrap();
         assert_eq!(cfg.mtp_num_hidden_layers, 1);
@@ -4387,8 +4412,8 @@ pub(crate) mod tests {
             2,
         );
         let prefix = fs::read(&main).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, main_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, main_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, main_bytes).unwrap_err();
         assert!(error.to_string().contains("output-head rows"), "{error}");
 
         let mtp = directory.path().join("mtp-vocab-mismatch.gguf");
@@ -4406,8 +4431,8 @@ pub(crate) mod tests {
             3,
         );
         let prefix = fs::read(&mtp).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, mtp_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, mtp_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, mtp_bytes).unwrap_err();
         assert!(error.to_string().contains("MTP embedding rows"), "{error}");
     }
 
@@ -4427,8 +4452,8 @@ pub(crate) mod tests {
             None,
         );
         let prefix = std::fs::read(&projection).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, projection_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, projection_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, projection_bytes).unwrap_err();
         assert!(error.to_string().contains("eh_proj.weight"), "{error}");
 
         let embedding = directory.path().join("mtp-bad-embedding.gguf");
@@ -4442,8 +4467,8 @@ pub(crate) mod tests {
             Some(GgmlType::F16),
         );
         let prefix = std::fs::read(&embedding).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, embedding_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, embedding_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, embedding_bytes).unwrap_err();
         assert!(error.to_string().contains("embed_tokens.weight"), "{error}");
     }
 
@@ -4465,8 +4490,8 @@ pub(crate) mod tests {
             let logical_bytes =
                 write_complete_qwen_test_gguf_with_dense_types(&path, gate, up, down);
             let prefix = std::fs::read(path).unwrap();
-            let header = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-            validate_runtime_hosted_prefix(&prefix, &header).unwrap();
+            let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+            validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
         }
 
         let mismatched = directory.path().join("mismatched-quant.gguf");
@@ -4477,8 +4502,8 @@ pub(crate) mod tests {
             GgmlType::Q4_0,
         );
         let prefix = std::fs::read(mismatched).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap_err();
         assert!(
             error.to_string().contains("gate/up quant types differ"),
             "{error}"
@@ -4604,8 +4629,8 @@ pub(crate) mod tests {
             crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32,
         );
         let prefix = std::fs::read(path).unwrap();
-        let header = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, &header).unwrap_err();
+        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
+        let error = validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap_err();
         assert!(
             matches!(error, DownloadError::IncompatibleHostedGguf { .. }),
             "{error}"

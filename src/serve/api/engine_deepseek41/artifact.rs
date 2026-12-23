@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::{
-    gguf::{GgufFile, GgufHeaderLimits},
+    gguf::GgufFile,
     ops::deepseek41::DeepSeek41Shape,
 };
 use tokenizers::Tokenizer;
@@ -33,7 +33,7 @@ use crate::inference::{
         engram::reader::ENGRAM_TABLE_NAME,
         tokenizer::build_tokenizer_from_gguf,
         residency::served_bytes,
-        weights::validate_tensor_catalog,
+        weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
     vision::deepseek41::{ValidatedProjector, PROJECTOR},
@@ -117,7 +117,7 @@ impl Prepared {
         kv_budget: Option<u64>,
     ) -> Result<Option<super::ResourcePlan>> {
         if let Some(reason) = self.routes.exclusion(
-            plan.envelope, self.vision.is_some(), self.graft.is_some(), persistent,
+            plan.envelope, self.graft.is_some(), persistent,
         ) {
             self.without_draft(reason)?;
         }
@@ -207,10 +207,9 @@ impl Prepared {
 
     pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
         let vision = self.vision.as_ref()?;
-        let path = self.bundle.as_ref()?.projector_path().expect("selected vision companion");
         Some(format!(
-            "deepseek41v enabled; generation-bound projector {} ({} resident bytes; {} scratch bytes)",
-            path.display(),
+            "deepseek41v enabled; projector {} ({} resident bytes; {} scratch bytes)",
+            vision.path().display(),
             vision.resident_bytes,
             vision_admission::scratch_bytes(slots)
         ))
@@ -260,7 +259,8 @@ pub(super) fn inspect(
     mmproj: Option<&Path>,
     serving: bool,
 ) -> Result<Prepared> {
-    let enable_vision = vision_admission::validate_vision_request(path, mmproj)?;
+    let vision_request = vision_admission::request(mmproj)?;
+    let bound_vision = vision_request == vision_admission::Request::Bound;
     ensure!(
         gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41),
         "expected the deepseek41 text verifier"
@@ -273,6 +273,10 @@ pub(super) fn inspect(
         cfg.sliding_window, cfg.max_position_embeddings
     );
     validate_geometry(&cfg)?;
+    if cfg.num_hidden_layers == 40 {
+        // The rule a Hub file meets before its download, on the same contents.
+        crate::inference::models::deepseek4::admission::validate(gguf)?;
+    }
     let (resident_weight_bytes, expanded_bytes) = validate_weights(gguf, &cfg)?;
     // The contents above decide whether the model runs. A generation only adds
     // the companions and tuned reservations that hf2q measured for it.
@@ -287,8 +291,8 @@ pub(super) fn inspect(
         None => None,
     };
     ensure!(
-        !enable_vision || bundle.is_some(),
-        "HF2Q_DEEPSEEK41_VISION=on needs a model converted by hf2q with its projector"
+        !bound_vision || bundle.is_some(),
+        "HF2Q_DEEPSEEK41_VISION=on needs a model converted by hf2q with its projector; name any other with --mmproj"
     );
     let first_shard = match &bundle {
         Some(bundle) => bundle.first_shard_path().to_owned(),
@@ -312,11 +316,14 @@ pub(super) fn inspect(
     )?;
     let speculate = routes.speculation.value;
     let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
-    let Companions { mut draft, vision, pending } =
+    let Companions { mut draft, mut vision, pending } =
         match &bundle {
-            Some(bundle) => inspect_companions(gguf, bundle, speculate, enable_vision)?,
+            Some(bundle) => inspect_companions(gguf, bundle, speculate, bound_vision)?,
             None => Companions { draft: beside.filter(|_| speculate), ..Default::default() },
         };
+    if let vision_admission::Request::File(path) = &vision_request {
+        vision = Some(vision_admission::open_file(gguf, path)?);
+    }
     // Info cannot probe Metal. Reserve the worst case for served DSpark;
     // the plain plan and automatic fallback both drop the entire companion.
     if routes.execution.value == Execution::Served {
@@ -424,7 +431,11 @@ fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
 fn validate_weights(gguf: &GgufFile, cfg: &Deepseek4Config) -> Result<(u64, u64)> {
     let mut resident = 0u64;
     let mut expanded = 0u64;
-    for spec in validate_tensor_catalog(gguf, cfg)? {
+    let specs = validate_tensor_catalog(gguf, cfg)?;
+    if let Err(error) = validate_profile_storage(gguf, cfg, &specs) {
+        tracing::warn!("hf2q profile label ignored: {error}");
+    }
+    for spec in specs {
         let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
         let table = spec.name == ENGRAM_TABLE_NAME;
         ensure!(
@@ -488,23 +499,10 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
 /// A drafter published separately, next to the model or in a `dspark` folder.
 /// Its own header proves the geometry and token map; the name only finds it.
 pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
-    let mut folders = Vec::new();
-    for shard in [Some(first_shard.to_owned()), first_shard.canonicalize().ok()] {
-        let Some(folder) = shard.as_deref().and_then(Path::parent).map(Path::to_owned) else {
-            continue;
-        };
-        for base in [Some(folder.as_path()), folder.parent()].into_iter().flatten() {
-            folders.push(base.to_owned());
-            folders.push(base.join("dspark"));
-            // The Hub cache keeps the files of one revision under `snapshots`.
-            for revision in std::fs::read_dir(base.join("snapshots")).into_iter().flatten() {
-                if let Ok(revision) = revision {
-                    folders.push(revision.path());
-                    folders.push(revision.path().join("dspark"));
-                }
-            }
-        }
-    }
+    let folders: Vec<_> = crate::inference::gguf_storage::companion_folders(first_shard)
+        .into_iter()
+        .flat_map(|folder| [folder.join("dspark"), folder].into_iter().rev())
+        .collect();
     let mut found: Vec<_> = folders
         .iter()
         .filter_map(|folder| std::fs::read_dir(folder).ok())
@@ -593,15 +591,7 @@ fn inspect_companions(
             .with_context(|| format!("invalid DeepSeek-V4.1 companion {}", path.display()))?;
         let header = GgufFile::from_file_with_limits(
             file.try_clone()?,
-            GgufHeaderLimits {
-                max_read_bytes: 64 * 1024 * 1024,
-                max_declared_allocation_bytes: 64 * 1024 * 1024,
-                max_metadata_entries: 4096,
-                max_tensors: 16_384,
-                max_string_bytes: 1024 * 1024,
-                max_total_array_elements: 1_000_000,
-                max_nesting_depth: 4,
-            },
+            vision_admission::header_limits(),
         ).with_context(|| format!("read companion header {}", path.display()))?;
         ensure!(
             header.metadata_string(KEY_PAIR_GENERATION) == Some(manifest.generation.as_str())

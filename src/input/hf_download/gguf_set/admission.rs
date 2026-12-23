@@ -120,7 +120,7 @@ fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFil
 
 /// Judge the complete set from its headers before any bulk transfer. Only the
 /// contents matter: never the publisher, revision, filename or label.
-pub(super) fn preflight(set: &HubGgufSet) -> Result<Vec<Prefix>> {
+pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     set.validate()?;
     let directory = tempfile::tempdir()?;
     let mut prefixes = Vec::with_capacity(set.members.len());
@@ -130,19 +130,44 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Vec<Prefix>> {
             let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
             if gguf_contract::runtime_contract(architecture).is_none() {
                 // An explicit transfer of something hf2q does not run.
-                return Ok(vec![Prefix::new(&bytes)]);
+                return Ok(Admitted { prefixes: vec![Prefix::new(&bytes)], table: None });
             }
         }
-        let path = directory.path().join(leaf(member));
-        let mut file = std::fs::File::create_new(&path)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
-        file.set_len(member.bytes)?;
-        ensure_sparse_planning_file(&path, bytes.len() as u64, member.bytes)?;
+        sparse(directory.path(), member, &bytes)?;
         prefixes.push(Prefix::new(&bytes));
     }
-    let merged = gguf_storage::open(&directory.path().join(leaf(&set.members[0])))?;
+    let first = directory.path().join(leaf(&set.members[0]));
+    let mut merged = gguf_storage::open(&first)?;
+    let mut table = None;
+    if gguf_storage::lacks_engram(&merged) {
+        // The name finds candidates; `open` joins one only for its contents.
+        for candidate in super::super::lone_engram_files(&set.repository, &set.revision)? {
+            sparse(directory.path(), &candidate, &header(&source(set, &candidate))?)?;
+            merged = gguf_storage::open(&first)?;
+            if !gguf_storage::lacks_engram(&merged) {
+                table = Some(candidate);
+                break;
+            }
+        }
+    }
     gguf_contract::validate_hosted(&merged)?;
-    Ok(prefixes)
+    Ok(Admitted { prefixes, table })
+}
+
+pub(super) struct Admitted {
+    pub(super) prefixes: Vec<Prefix>,
+    /// An Engram table that the repository publishes outside the set.
+    pub(super) table: Option<SetMember>,
+}
+
+/// The real header at the real length, without tensor data.
+fn sparse(directory: &std::path::Path, member: &SetMember, bytes: &[u8]) -> Result<()> {
+    let path = directory.join(leaf(member));
+    let mut file = std::fs::File::create_new(&path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.set_len(member.bytes)?;
+    ensure_sparse_planning_file(&path, bytes.len() as u64, member.bytes)?;
+    Ok(())
 }
 
 fn leaf(member: &SetMember) -> &str {

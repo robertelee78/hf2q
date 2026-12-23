@@ -8,7 +8,7 @@ use crate::backends::gguf::{types::MetaValue as M, writer::GgufWriter};
 use crate::inference::models::deepseek4::{
     residency_tests::{metadata, tiny_config},
     tokenizer::build_tokenizer_from_gguf,
-    weights::{required_tensor_specs, validate_tensor_catalog, TensorRole, WeightCatalogError},
+    weights::{required_tensor_specs, validate_profile_storage, validate_tensor_catalog, TensorRole, WeightCatalogError},
     Deepseek4Config, Deepseek4Model, Deepseek4Variant,
 };
 use crate::quantize::ggml_quants::GgmlType;
@@ -300,13 +300,11 @@ fn exact_source_owners_and_projection_storage() {
         }
         writer.finalize().unwrap();
         let gguf = GgufFile::from_file(file).unwrap();
-        let result = validate_tensor_catalog(&gguf, &cfg);
-        if lossless {
-            // A label alone cannot turn all-F32 matrices into an MXFP4 artifact.
-            assert!(matches!(result, Err(WeightCatalogError::ProfileStorage { .. })));
-        } else {
-            assert_eq!(result.unwrap().len(), 227);
-        }
+        let specs = validate_tensor_catalog(&gguf, &cfg).unwrap();
+        assert_eq!(specs.len(), 227);
+        // The converter refuses a label its tensors contradict; loading does not.
+        let label = validate_profile_storage(&gguf, &cfg, &specs);
+        assert_eq!(matches!(label, Err(WeightCatalogError::ProfileStorage { .. })), lossless);
     }
 }
 

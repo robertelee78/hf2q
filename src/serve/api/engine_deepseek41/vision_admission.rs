@@ -1,35 +1,95 @@
-//! Flash-1017 uses one generation-bound projector and one serial ViT worker.
-//! Neither the CLI path assertion nor the static resource plan maps weights.
+//! One projector and one serial ViT worker per model. The projector is the one
+//! an hf2q generation binds, or the file `--mmproj` names, judged by its header.
+//! Neither the request nor the static resource plan maps weights.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{bail, ensure, Context, Result};
-use mlx_native::gguf::GgufFile;
+use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
 
 use super::{vision::MAX_IMAGES, ResourcePlan};
 use crate::core::bounded_file::StableRegularFile;
-use crate::inference::vision::deepseek41::{ValidatedProjector, VisionEncoder, MAX_IMAGE_TOKENS};
+use crate::inference::vision::deepseek41::{mapped_as_stored, ValidatedProjector, VisionEncoder, MAX_IMAGE_TOKENS};
 use crate::serve::load_info::VisionProjector;
 
-/// `--mmproj` can only assert the canonical member of the pinned first
-/// shard's generation. The split manifest, not this path, supplies the file.
-pub(in crate::serve) fn validate_vision_request(model: &Path, explicit: Option<&Path>) -> Result<bool> {
-    let enabled = match std::env::var_os("HF2Q_DEEPSEEK41_VISION").as_deref() {
-        None => false,
-        Some(value) if value == "off" => false,
-        Some(value) if value == "on" => true,
+/// Which projector a load uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Off,
+    /// `HF2Q_DEEPSEEK41_VISION=on`: the one bound to an hf2q generation.
+    Bound,
+    /// `--mmproj PATH`: this file, whoever made it.
+    File(PathBuf),
+}
+
+/// `serve --mmproj` for this process, so a reload after eviction keeps it.
+static SERVED: OnceLock<PathBuf> = OnceLock::new();
+
+pub(super) fn request(explicit: Option<&Path>) -> Result<Request> {
+    let mode = std::env::var_os("HF2Q_DEEPSEEK41_VISION");
+    let mode = match mode.as_deref() {
+        None => None,
+        Some(value) if value == "off" => Some(false),
+        Some(value) if value == "on" => Some(true),
         _ => bail!("HF2Q_DEEPSEEK41_VISION must be on or off"),
     };
+    Ok(match (explicit.or(SERVED.get().map(PathBuf::as_path)), mode) {
+        (Some(_), Some(false)) => bail!("--mmproj contradicts HF2Q_DEEPSEEK41_VISION=off"),
+        (Some(path), _) => Request::File(path.to_owned()),
+        (None, Some(true)) => Request::Bound,
+        (None, _) => Request::Off,
+    })
+}
+
+/// Take `serve --mmproj` for the family loader, which alone reads the file.
+pub(in crate::serve) fn select_projector(explicit: Option<PathBuf>) -> Result<()> {
     if let Some(path) = explicit {
-        ensure!(enabled, "deepseek41v mmproj requires HF2Q_DEEPSEEK41_VISION=on");
-        let selected = model.with_file_name("mmproj.gguf");
-        ensure!(
-            selected.canonicalize().context("missing generation-bound deepseek41v mmproj")?
-                == path.canonicalize().context("resolve explicit deepseek41v mmproj")?,
-            "explicit projector differs from the selected immutable split generation"
-        );
+        ensure!(path.is_file(), "mmproj not found: {}", path.display());
+        let _ = SERVED.set(path);
     }
-    Ok(enabled)
+    request(None).map(drop)
+}
+
+/// The file `--mmproj` names. The image router biases live in the text model,
+/// so a text-only build cannot use any projector.
+pub(super) fn open_file(text: &GgufFile, path: &Path) -> Result<Projector> {
+    ensure!(
+        text.tensor_info("blk.0.exp_probs_b_vl.bias").is_some(),
+        "this model file has no image routing weights (blk.*.exp_probs_b_vl.bias); \
+         images need a build that kept them"
+    );
+    let bytes = std::fs::metadata(path)
+        .with_context(|| format!("open mmproj {}", path.display()))?.len();
+    let mut file = [StableRegularFile::open_operator_path_exact(path, bytes)?
+        .context("the mmproj is not a regular file")?];
+    let header = GgufFile::from_file_with_limits(file[0].try_clone()?, header_limits())
+        .with_context(|| format!("read mmproj {}", path.display()))?;
+    ValidatedProjector::new(&header)
+        .and_then(|projector| projector.validate_text(text))
+        .with_context(|| format!("mmproj {} does not fit this model", path.display()))?;
+    let digest = crate::core::bounded_file::digests::sha256_members(
+        &mut file,
+        crate::serve::api::state::default_cache_dir().as_deref(),
+        |_, _| {},
+    )?
+    .remove(0)
+    .context("the mmproj changed while it was read")?;
+    let [file] = file;
+    Projector::from_verified(header, file, path, &digest)
+}
+
+/// Companion headers are small; nothing in one justifies a larger parse.
+pub(super) fn header_limits() -> GgufHeaderLimits {
+    GgufHeaderLimits {
+        max_read_bytes: 64 * 1024 * 1024,
+        max_declared_allocation_bytes: 64 * 1024 * 1024,
+        max_metadata_entries: 4096,
+        max_tensors: 16_384,
+        max_string_bytes: 1024 * 1024,
+        max_total_array_elements: 1_000_000,
+        max_nesting_depth: 4,
+    }
 }
 
 pub(super) struct Projector {
@@ -41,13 +101,19 @@ pub(super) struct Projector {
 
 impl Projector {
     pub fn new(header: GgufFile, mut file: StableRegularFile, path: &Path, digest: &str) -> Result<Self> {
-        let resident_bytes = mapped_bytes(&header)?;
         // `info` also checks the payload when vision is explicitly requested.
         // The header's cloned FD and every subsequent mmap share this inode.
         ensure!(
             file.sha256()?.as_deref() == Some(digest),
             "DeepSeek-V4.1 mmproj changed or failed its SHA-256 binding"
         );
+        Self::from_verified(header, file, path, digest)
+    }
+
+    fn from_verified(
+        header: GgufFile, file: StableRegularFile, path: &Path, digest: &str,
+    ) -> Result<Self> {
+        let resident_bytes = resident_bytes(&header)?;
         Ok(Self {
             header,
             file,
@@ -57,6 +123,10 @@ impl Projector {
             },
             resident_bytes,
         })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.metadata.mmproj_path
     }
 
     pub(super) fn digest(&self) -> &str {
@@ -83,13 +153,20 @@ impl Projector {
 
 /// V2 uses `load_tensor_mapped`, not the verifier's coalesced map. Each
 /// tensor registers a distinct Metal resource, even for shared file pages.
-fn mapped_bytes(header: &GgufFile) -> Result<u64> {
+/// A tensor the encoder expands to F32 costs its expanded size instead.
+fn resident_bytes(header: &GgufFile) -> Result<u64> {
     // SAFETY: sysconf has no pointer arguments or side effects.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
     let base = header.shard_info(0).context("missing projector shard")?.tensor_data_offset;
     let mut total = 0u64;
     for name in header.tensor_names() {
         let tensor = header.tensor_info(name).expect("validated projector tensor");
+        if !mapped_as_stored(header, name)? {
+            let elements = tensor.shape.iter().try_fold(4u64, |n, &d| n.checked_mul(d as u64));
+            total = elements.and_then(|bytes| total.checked_add(bytes))
+                .context("projector residency overflow")?;
+            continue;
+        }
         let start = base.checked_add(tensor.offset).context("projector offset overflow")?;
         let extent = (start % page).checked_add(u64::try_from(tensor.byte_len)?)
             .and_then(|bytes| bytes.checked_next_multiple_of(page))

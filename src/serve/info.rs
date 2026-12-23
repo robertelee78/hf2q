@@ -158,14 +158,6 @@ fn inspect(
         "model GGUF not found: {}",
         args.model.display()
     );
-    let pair_guard = args
-        .mmproj
-        .as_deref()
-        .map(|projector| {
-            crate::core::paired_artifact::PairReadGuard::acquire_read_only(&args.model, projector)
-                .map_err(|error| anyhow::anyhow!(error))
-        })
-        .transpose()?;
     let gguf = crate::inference::gguf_storage::open(&args.model)
         .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
     let architecture = gguf
@@ -173,6 +165,16 @@ fn inspect(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("GGUF is missing required `general.architecture`"))?
         .to_owned();
+    let pair_guard = args
+        .mmproj
+        .as_deref()
+        // The family preflight below retains and verifies its own projector.
+        .filter(|_| architecture != "deepseek41")
+        .map(|projector| {
+            crate::core::paired_artifact::PairReadGuard::acquire_read_only(&args.model, projector)
+                .map_err(|error| anyhow::anyhow!(error))
+        })
+        .transpose()?;
     if !matches!(
         architecture.as_str(),
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
@@ -546,7 +548,7 @@ fn inspect(
         None
     };
     let vision = if architecture == "deepseek41" {
-        v41_vision.unwrap_or_else(|| "deepseek41v not admitted; requires HF2Q_DEEPSEEK41_VISION=on and a paired generation".to_owned())
+        v41_vision.unwrap_or_else(|| "off; name a projector file with --mmproj to answer image questions".to_owned())
     } else {
         match (vision_contract.is_some(), projector.is_some()) {
             (true, true) => "supported; explicit compatible projector supplied".to_owned(),

@@ -12,7 +12,7 @@ pub(super) mod vision;
 mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec, RequestActivity};
-pub(in crate::serve) use vision_admission::validate_vision_request;
+pub(in crate::serve) use vision_admission::select_projector;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -283,6 +283,16 @@ impl Deepseek41LoadedModel {
             }
         } else {
             plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
+        }
+        if let Some(reason) = prepared.routes.dropped_draft() {
+            tracing::warn!(
+                "speculative decoding is off ({reason}); replies will be about half as fast{}",
+                if reason.ends_with("capacity") || reason == "kv-budget" {
+                    ". A smaller --ctx, fewer --max-slots or a smaller quantization makes room for it"
+                } else {
+                    ""
+                }
+            );
         }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(

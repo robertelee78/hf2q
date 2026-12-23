@@ -491,6 +491,13 @@ fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
     Some(GgmlType::F32)
 }
 
+/// Whether V4.1 loading rewrites this matrix from any storage it can decode, so
+/// that no kernel ever reads the stored type. A fine-tuned projection may keep
+/// its own.
+pub(super) fn always_expanded(spec: &super::weights::TensorSpec) -> bool {
+    served_type(spec).is_some() && !from_mxfp8(&spec.name)
+}
+
 /// Matrices the checkpoint publishes as MXFP8. The remaining dense ones are BF16.
 fn from_mxfp8(name: &str) -> bool {
     [

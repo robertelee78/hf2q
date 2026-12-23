@@ -113,12 +113,14 @@ inherit the plain route's wide-solo allocation profile.
 `HF2Q_DEEPSEEK41_SPECULATION=off` disables drafting only. The exhaustive
 composition matrix and DFlash2 are deferred, not passed.
 
-Optional vision retains its independent generation-bound projector checks
-and explicit activation (`VISION_MODE=on` in the launcher or
-`HF2Q_DEEPSEEK41_VISION=on`). A projector path cannot substitute bytes from
-another generation; image spans count against context and oversized requests
-are rejected. This minimum release does not claim the extended vision,
-graft, persistence or speculation combinations were requalified.
+Vision is optional. `--mmproj PATH` names any projector file for this model:
+its tensors are checked, not its name or publisher, and its weights may be
+BF16, F16, F32 or Q8_0. `HF2Q_DEEPSEEK41_VISION=on` (`VISION_MODE=on` in the
+launcher) instead uses the projector an hf2q generation binds. A text model
+published without its image routing weights cannot answer image questions, and
+the load says so. Drafting stays on with vision. When memory admission has to
+drop the drafter, startup prints the reason. Image spans count against context
+and oversized requests are rejected.
 Standalone Flash-1214 generation remains unsupported.
 
 ### Default route of a DFlash2 target (ADR-067 D6)

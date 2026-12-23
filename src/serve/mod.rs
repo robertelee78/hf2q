@@ -4678,12 +4678,8 @@ pub fn cmd_serve(
         false
     };
     if flash1017 {
-        // The family loader resolves the pinned companion, never the
-        // operator's path. Consume this assertion before generic discovery.
-        api::engine_deepseek41::validate_vision_request(
-            args.model.as_deref().expect("Flash-1017 first shard"),
-            args.mmproj.take().as_deref(),
-        )?;
+        // The family loader reads the projector; generic discovery must not.
+        api::engine_deepseek41::select_projector(args.mmproj.take())?;
         let fitted = deepseek41_mode(engine_mode);
         if fitted != engine_mode {
             eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
@@ -4986,7 +4982,9 @@ pub fn cmd_serve(
         startup_model_authority = resolved.activation_authority.take();
         startup_mmproj_sha256 = resolved.mmproj_sha256.take();
         startup_mmproj_authority = resolved.mmproj_activation_authority.take();
-        if args.mmproj.is_none() {
+        if flash1017 {
+            api::engine_deepseek41::select_projector(args.mmproj.take())?;
+        } else if args.mmproj.is_none() {
             automatic_mmproj = resolved.mmproj_path.is_some();
             args.mmproj = resolved.mmproj_path;
         }

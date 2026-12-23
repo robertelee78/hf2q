@@ -3,17 +3,133 @@
 //! Native owns shard validation and mapping geometry. This layer only selects
 //! the exact CPU-only Engram tensor before any caller can create Metal storage.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use mlx_native::gguf::{GgufFile, GgufMappedTensorPlan};
+use mlx_native::gguf::{GgufFile, GgufHeaderLimits, GgufMappedTensorPlan};
+
+use super::models::deepseek4::ARCH_DEEPSEEK41;
 
 pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    Ok(exclude_engram(GgufFile::open(native_path)?)?)
+    let mut gguf = GgufFile::open(native_path)?;
+    if lacks_engram(&gguf) {
+        if let Some(table) = detached_engram(native_path) {
+            gguf = gguf.with_detached_tensor(&table, ENGRAM_TENSOR)
+                .with_context(|| format!("Engram table {}", table.display()))?;
+        }
+    }
+    Ok(prepare(gguf)?)
+}
+
+/// Writers pad shapes with outer ones, and some keep the output projection's
+/// groups as a dimension. The rows are the same rows either way.
+fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    let restated: Vec<(String, Vec<usize>)> = gguf.tensor_names().into_iter().filter_map(|name| {
+        let shape = &gguf.tensor_info(name)?.shape;
+        let units = shape.iter().take_while(|&&dim| dim == 1).count().min(shape.len().saturating_sub(1));
+        let real = &shape[units..];
+        let real = match real {
+            &[groups, rows, width] if name.ends_with(".attn_output_a.weight") => vec![groups.checked_mul(rows)?, width],
+            _ => real.to_vec(),
+        };
+        (real != *shape).then(|| (name.to_owned(), real))
+    }).collect();
+    for (name, shape) in restated {
+        gguf = gguf.with_tensor_shape(&name, &shape)?;
+    }
+    Ok(gguf)
+}
+
+/// Some publishers ship one Engram table for several quantizations, as a file
+/// of its own beside them. Its directory identifies it; a name only sets the
+/// order in which files are tried.
+fn detached_engram(model: &Path) -> Option<PathBuf> {
+    for folder in companion_folders(model) {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")))
+            .collect();
+        files.sort_by_key(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            (!name.contains("engram"), name)
+        });
+        if let Some(table) = files.into_iter().find(|path| holds_only_engram(path)) {
+            return Some(table);
+        }
+    }
+    None
+}
+
+/// Where files published beside a model are found, nearest first.
+pub(crate) fn companion_folders(model: &Path) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    // Managed sets and Hub snapshots hold links. Look beside the link first.
+    for model in [Some(model.to_owned()), model.canonicalize().ok()].into_iter().flatten() {
+        let Some(folder) = model.parent() else { continue };
+        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        // Quantizations often have a folder each and share the files above.
+        for base in [Some(folder), folder.parent()].into_iter().flatten() {
+            folders.push(base.to_owned());
+            // The Hub cache keeps the files of one revision under `snapshots`.
+            folders.extend(std::fs::read_dir(base.join("snapshots")).into_iter().flatten()
+                .filter_map(|revision| Some(revision.ok()?.path())));
+        }
+    }
+    folders
+}
+
+pub(crate) fn lacks_engram(gguf: &GgufFile) -> bool {
+    gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41)
+        && gguf.tensor_info(ENGRAM_TENSOR).is_none()
+}
+
+/// Files published as the model itself, without a table that `open` joined.
+pub(crate) fn published_shards(gguf: &GgufFile) -> usize {
+    let count = gguf.shard_count();
+    let declared = gguf.metadata("split.count").and_then(|value| value.as_u32()).unwrap_or(1).max(1);
+    let joined = gguf.tensor_info(ENGRAM_TENSOR)
+        .is_some_and(|table| table.shard_index + 1 == count && declared as usize + 1 == count);
+    count - usize::from(joined)
+}
+
+/// The tensor count and first name sit in front of any payload, so this costs
+/// one small read for every other kind of file.
+fn holds_only_engram(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut head = [0u8; 16];
+    use std::os::unix::fs::FileExt;
+    if file.read_exact_at(&mut head, 0).is_err()
+        || head[..4] != *b"GGUF"
+        || head[8..] != 1u64.to_le_bytes()
+    {
+        return false;
+    }
+    let limits = GgufHeaderLimits {
+        max_read_bytes: 64 * 1024 * 1024,
+        max_declared_allocation_bytes: 64 * 1024 * 1024,
+        max_metadata_entries: 4096,
+        max_tensors: 1,
+        max_string_bytes: 1024 * 1024,
+        max_total_array_elements: 1_000_000,
+        max_nesting_depth: 4,
+    };
+    GgufFile::from_file_with_limits(file, limits)
+        .is_ok_and(|gguf| gguf.tensor_info(ENGRAM_TENSOR).is_some())
+}
+
+/// One view of every publisher's layout: V4.1 shapes as the runtime names them
+/// and the Engram table kept off the GPU.
+pub(crate) fn prepare(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    let gguf = if gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41) {
+        restate_shapes(gguf)?
+    } else {
+        gguf
+    };
+    exclude_engram(gguf)
 }
 
 pub(crate) fn exclude_engram(gguf: GgufFile) -> mlx_native::Result<GgufFile> {

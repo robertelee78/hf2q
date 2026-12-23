@@ -72,7 +72,7 @@ fn hosted_b2_live_header_admission() {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let set = live_set();
     let prefixes = admission::preflight(&set).unwrap();
-    assert_eq!(prefixes.len(), set.members.len());
+    assert_eq!(prefixes.prefixes.len(), set.members.len());
 }
 
 #[test]
@@ -510,4 +510,32 @@ fn any_publisher_and_selector_is_accepted() {
         set.selector = selector.into();
         set.validate().unwrap();
     }
+}
+
+/// `HF2Q_PREFLIGHT="owner/repo:selector …"`: what the Hub check says about real
+/// repositories, from header ranges alone.
+#[test]
+#[ignore = "opt-in: reads header ranges of the named Hub repositories; no bulk transfer"]
+fn hosted_preflight_of_named_repositories() {
+    let names = std::env::var("HF2Q_PREFLIGHT").expect("owner/repo:selector …");
+    let mut refused = 0;
+    for name in names.split_whitespace() {
+        let verdict = (|| -> Result<String> {
+            let spec = crate::model_spec::parse_repository_spec(name)?;
+            let catalog = resolve_hub_gguf_catalog(HfModelReference::parse(&spec.repository, None)?)?;
+            if let Some(set) = select_set(&catalog, &spec)? {
+                let admitted = admission::preflight(&set)?;
+                return Ok(format!("{} files, table {:?}", set.members.len(),
+                    admitted.table.map(|table| table.filename)));
+            }
+            let artifact = catalog.artifacts.iter()
+                .find(|file| spec.matches_hosted_filename(&file.filename))
+                .context("no such file")?;
+            validate_hub_gguf_header_compatibility(artifact)?;
+            Ok("single file".into())
+        })();
+        refused += usize::from(verdict.is_err());
+        println!("{name}: {verdict:#?}");
+    }
+    assert_eq!(refused, 0);
 }

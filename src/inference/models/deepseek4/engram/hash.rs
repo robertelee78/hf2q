@@ -100,8 +100,8 @@ impl EngramHashConfig {
                 bail!("Engram: table capacities must cover every layer");
             }
             for (layer, capacity) in capacities.iter().enumerate() {
-                let capacity = match capacity {
-                    MetadataValue::Uint32(value) if *value > 0 => u64::from(*value),
+                let capacity = match capacity.as_u32() {
+                    Some(value) if value > 0 => u64::from(value),
                     _ => bail!("Engram: table capacity must be a positive uint32"),
                 };
                 let end = total_table_rows.checked_add(capacity)
@@ -144,9 +144,10 @@ impl EngramHashConfig {
         let token_map = token_map
             .iter()
             .enumerate()
-            .map(|(index, value)| match value {
-                MetadataValue::Int32(value) if *value >= 0 => Ok(*value),
-                _ => bail!("Engram: token_map[{index}] must be a non-negative int32"),
+            .map(|(index, value)| {
+                value.as_u32().and_then(|id| i32::try_from(id).ok()).ok_or_else(|| {
+                    anyhow!("Engram: token_map[{index}] must be a non-negative int32")
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let pad_token_id = required_u32(gguf, "deepseek41.engram.pad_token_id")?;
@@ -432,7 +433,10 @@ fn required_u64_array(gguf: &GgufFile, key: &str, count: usize) -> Result<Vec<u6
         .enumerate()
         .map(|(index, value)| match value {
             MetadataValue::Uint64(value) => Ok(*value),
-            _ => bail!("Engram: {key:?}[{index}] must be a uint64"),
+            MetadataValue::Int64(value) if *value >= 0 => Ok(*value as u64),
+            value => value.as_u32().map(u64::from).ok_or_else(|| {
+                anyhow!("Engram: {key:?}[{index}] must be a non-negative integer")
+            }),
         })
         .collect()
 }
