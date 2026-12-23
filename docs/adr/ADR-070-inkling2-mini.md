@@ -436,6 +436,36 @@ Requirement: Measure and optimize source-preserved and qualified lower-bit targe
 
 Acceptance: Every adopted fusion preserves required GLP/capture sites and canonical verification decisions; Q2 owns replay of their actual captures after I5/D3 via Q1 and before release promotion. Each candidate has an isolated ablation and B3 quality/state/error bound; no new weight copy/prepared plane unless measured benefit fits admission. No whole-global-history dequantization/copy per token when a correct packed read is available. Record source-numeric kernel gains separately from approximate modes; optimize one and four lanes and cached suffixes, not only a microkernel.
 
+Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
+
+- Prompts: on GPUs with the Metal tensor API, a prompt is read in tiles of up to 1,024 tokens. Attention and the expert projections of a tile use tensor kernels. Admission takes the largest tile that fits (1,024, 512, 256 or 128 rows). Other Macs, and contexts under 64 tokens, keep the 128-row kernels and their speed; M1 to M4 were not measured.
+- Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
+- A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel.
+- The source bundle uses the same graph. It never drafted in serving and still does not; only the weight mapping and the arithmetic of its draft block remain, for D3.
+- Saved conversations of the earlier kernels do not resume: the arithmetic label in their key has changed.
+
+Speed, one run each, 60 to 200 tokens written, tokens/s per conversation:
+
+| Case | main before | now | mlx-serve 26.12.2, same GGUF through its llama.cpp |
+|---|---:|---:|---:|
+| First token, 8.5K prompt | 13.3 s | 2.8 s | 11.1 s |
+| First token, 56K prompt | 292 s | 21.5 s | 108.7 s (32K prompt) |
+| Writing, one conversation, 6K prompt | 46.3 | 57.2 | 45.0 |
+| Writing, four conversations, 6K prompts, each | 8.7 | 37.4 | 15.9 |
+
+The speeds that mlx-serve publishes (6,706 tokens/s read, 154 written) are for its own MLX pack, not for this file, and were not measured here.
+
+Accuracy: mean KL to llama.cpp over 512 teacher-forced rows, and rows with the same best token.
+
+| Text, context | llama.cpp with another batch size | before | now, prompt | now, writing |
+|---|---:|---:|---:|---:|
+| Code, 2K | 0.0008 | 0.0043, 96.7% | 0.0042, 96.5% | 0.0039, 97.3% |
+| Code, 24K | 0.0019 | 0.0028, 99.0% | 0.0039, 98.2% | being measured |
+| Prose, 2K | 0.0011 | 0.0033, 97.5% | 0.0040, 97.1% | not measured |
+| Prose, 24K | 0.0018 | 0.0032, 98.0% | 0.0034, 97.1% | not measured |
+
+At code 24K the prompt kernels are farther from llama.cpp than before. They are nearer on 50.8% of the rows, and a few rows make most of the difference, so no one-sided error is visible; the cause of these rows is not known. The Q2 quality comparison covers it. Prompts and written rows use different kernels, so a text can differ in its wording from the one before this change, and between a cached and a cold start.
+
 Validation: Direct primitive microbenchmarks explain actual target consumer traces; at least five matched warmed end-to-end pairs show latency/memory/fairness effects. Keep compatible-but-losing candidates unselected with negative verdict; indispensable graph/cache paths remain implemented.
 
 Ownership: hf2q performance owner with mlx-native kernel owner.
