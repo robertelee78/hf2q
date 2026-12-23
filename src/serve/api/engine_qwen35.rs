@@ -8185,6 +8185,10 @@ impl Qwen35DecodeState {
         );
         let decode_duration = self.decode_start.elapsed();
         let completion_tokens=self.generated_tokens.len();
+        // The token that ended the answer is not part of it.
+        if let Some(records) = self.logprobs_vec.as_mut() {
+            records.truncate(completion_tokens);
+        }
         #[cfg(test)]
         if anchor_exactness_tests::fresh_http::enabled() {
             anchor_exactness_tests::fresh_http::published(&self,completion_tokens)?;
