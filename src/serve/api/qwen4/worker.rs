@@ -179,6 +179,7 @@ pub(in crate::serve) fn generate(
         &ServerConfig::default(),
         &vocab,
         None,
+        &Default::default(),
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
     let device = MlxDevice::new()?;

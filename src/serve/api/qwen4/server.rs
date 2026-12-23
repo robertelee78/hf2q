@@ -172,7 +172,12 @@ async fn deferred(
     };
     // The request keeps it until its last token, so waiting ones are bounded.
     let admitted = service.pending.clone().try_acquire_owned();
-    let admitted = admitted.map_err(|_| queue_full())?;
+    let admitted = Arc::new(admitted.map_err(|_| queue_full())?);
+    let client = Arc::new(());
+    let caller = request::Caller {
+        admitted: Some(admitted.clone()),
+        client: Some(Arc::downgrade(&client)),
+    };
     let source = service.clone();
     let (index, req) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
@@ -188,6 +193,7 @@ async fn deferred(
                 let memory = source.state.hardware.total_memory_bytes;
                 (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
             }),
+            &caller,
         )?;
         Ok::<_, ApiError>((index, req))
     })

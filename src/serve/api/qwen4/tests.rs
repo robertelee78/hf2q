@@ -166,7 +166,7 @@ fn prepare(vocab: &Vocabulary, config: &ServerConfig, fields: Value) -> Result<R
     body.as_object_mut()
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
-    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab, None)
+    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab, None, &Default::default())
         .map_err(|e| anyhow::anyhow!("{:?}", e.error))
 }
 

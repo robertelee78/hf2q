@@ -16,7 +16,7 @@ pub(super) struct Turn {
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
-    _admitted: tokio::sync::OwnedSemaphorePermit,
+    _admitted: request::Admitted,
 }
 
 impl Job {

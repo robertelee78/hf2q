@@ -9,12 +9,12 @@ use crate::{
         vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan},
     },
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError, Weak},
     time::Duration,
 };
 
@@ -23,6 +23,24 @@ const HELD: usize = 512 << 20;
 
 /// The projector's identity and the patches one picture may have.
 pub(crate) type Projection = ([u8; 32], usize);
+
+/// A place among the requests the server accepts, free once nobody holds it.
+pub(crate) type Admitted = Arc<tokio::sync::OwnedSemaphorePermit>;
+
+/// Who waits for a request while it is prepared.
+#[derive(Default)]
+pub(crate) struct Caller {
+    pub admitted: Option<Admitted>,
+    /// Its other end drops when the client leaves.
+    pub client: Option<Weak<()>>,
+}
+
+impl Caller {
+    fn gone(&self) -> bool {
+        let client = self.client.as_ref();
+        client.is_some_and(|client| client.strong_count() == 0)
+    }
+}
 
 enum Plan {
     Image(ImagePlan),
@@ -37,14 +55,26 @@ impl Plan {
         }
     }
 
-    fn open(data: &str, video: bool, most: usize) -> Result<(Self, Prepared)> {
+    fn open(
+        data: &str,
+        video: bool,
+        most: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Self, Prepared)> {
         let bytes = STANDARD.decode(data).context("not valid base64")?;
         if video {
             static ONE: Mutex<()> = Mutex::new(());
-            let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+            let _one = loop {
+                match ONE.try_lock() {
+                    Ok(one) => break one,
+                    Err(TryLockError::Poisoned(one)) => break one.into_inner(),
+                    Err(TryLockError::WouldBlock) => ensure!(!stop(), "cancelled"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
             let file = File::new(&bytes)?;
             let plan = file.plan(most)?;
-            let pixels = plan.prepare(&file)?;
+            let pixels = plan.prepare(&file, stop)?;
             Ok((Self::Video(plan), pixels))
         } else {
             let plan = ImagePlan::new(&bytes, most)?;
@@ -60,6 +90,8 @@ pub(crate) struct Source {
     data: String,
     /// Patches one picture may have here.
     most: usize,
+    /// A decoder that outlives its request still counts as one.
+    _admitted: Option<Admitted>,
     plan: Arc<Plan>,
     pixels: Mutex<Pixels>,
 }
@@ -73,7 +105,12 @@ enum Pixels {
 }
 
 impl Source {
-    fn new(part: &Part<'_>, (projector, most): Projection, held: &mut usize) -> Result<Self> {
+    fn new(
+        part: &Part<'_>,
+        (projector, most): Projection,
+        caller: &Caller,
+        held: &mut usize,
+    ) -> Result<Self> {
         static SEEN: LazyLock<Mutex<HashMap<[u8; 32], Arc<Plan>>>> = LazyLock::new(Mutex::default);
         let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         let (kind, data) = part
@@ -82,7 +119,7 @@ impl Source {
             .and_then(|uri| uri.split_once(";base64,"))
             .context("send the file itself as a data:<type>;base64, URL")?;
         let mut hash = Sha256::new();
-        hash.update(b"hf2q.qwen4.media.v2\0");
+        hash.update(b"hf2q.qwen4.media.v3\0");
         hash.update(projector);
         hash.update([u8::from(part.video)]);
         hash.update(data);
@@ -91,7 +128,7 @@ impl Source {
         let (plan, pixels) = if let Some(plan) = known {
             (plan, Pixels::Dropped)
         } else {
-            let (plan, pixels) = Plan::open(data, part.video, most)
+            let (plan, pixels) = Plan::open(data, part.video, most, &|| caller.gone())
                 .with_context(|| format!("cannot read this {kind} file"))?;
             let plan = Arc::new(plan);
             let mut seen = seen();
@@ -111,6 +148,7 @@ impl Source {
             id,
             data: data.to_owned(),
             most,
+            _admitted: caller.admitted.clone(),
             plan,
             pixels: Mutex::new(pixels),
         })
@@ -135,7 +173,8 @@ impl Source {
                 std::thread::Builder::new()
                     .name("qwen4-media".into())
                     .spawn(move || {
-                        let read = Plan::open(&source.data, source.video(), source.most);
+                        let alone = || Arc::strong_count(&source) == 1;
+                        let read = Plan::open(&source.data, source.video(), source.most, &alone);
                         hold(&source, match read {
                             Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels)),
                             Err(_) => Pixels::Failed,
@@ -174,6 +213,7 @@ impl Media {
     pub(super) fn open(
         parts: &[Part<'_>],
         projector: Option<Projection>,
+        caller: &Caller,
     ) -> Result<Self, ApiError> {
         if parts.is_empty() {
             return Ok(Self::default());
@@ -183,7 +223,7 @@ impl Media {
         let sources = parts
             .iter()
             .map(|part| {
-                Source::new(part, projector, &mut held)
+                Source::new(part, projector, caller, &mut held)
                     .map(Arc::new)
                     .map_err(|e| invalid(&part.param, format!("{e:#}")))
             })

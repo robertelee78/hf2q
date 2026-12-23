@@ -62,7 +62,7 @@ pub(crate) struct Job {
     start: Instant,
     timeout: u64,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    admitted: tokio::sync::OwnedSemaphorePermit,
+    admitted: request::Admitted,
 }
 
 async fn respond(
@@ -72,7 +72,7 @@ async fn respond(
     req: Request,
     start: Instant,
     permit: mpsc::Permit<'_, Job>,
-    admitted: tokio::sync::OwnedSemaphorePermit,
+    admitted: request::Admitted,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, ApiError> {
     let metrics = &state.metrics;

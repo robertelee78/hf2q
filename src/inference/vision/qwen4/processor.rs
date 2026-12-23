@@ -186,10 +186,15 @@ impl VideoPlan {
         self.grid
     }
 
-    pub(crate) fn prepare(&self, file: &super::video::File) -> Result<Prepared> {
+    pub(crate) fn prepare(
+        &self,
+        file: &super::video::File,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Prepared> {
         let mut patches = Patches::new(self.size, self.grid)?;
         let mut first = None;
         file.read(self.size, &self.times, &mut |frame| {
+            ensure!(!stop(), "cancelled");
             let frame = patches.resize.apply(frame);
             match first.take() {
                 None => first = Some(frame),
