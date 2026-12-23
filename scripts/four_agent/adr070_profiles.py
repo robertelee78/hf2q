@@ -27,6 +27,7 @@ from adr070_gates import decide, load, numerical, require
 
 PROFILES = ('Q8_0', 'Q6_K', 'Q5_K_M', 'Q4_K_M')
 CONTROL = 'inkling2-a566b244-pdecode-t-eager-cpu-v1'
+BUNDLE = 'inkling2-source-bundle-v2'
 OVERLAY = 'experimental C3 GGML F32 mv/mv_id on C2 activations; BF16 producer boundaries; no H activation claim'
 VOCAB = 200058
 PROBE = [200000, 200004, 69, 7, 16, 8, 200010, 200001, 200004, 16]
@@ -186,7 +187,7 @@ def placement(row, identity):
     sample = observation['sample']
     # `control` identifies the comparator on BOTH receipts, not the kernel
     # that produced a quantized row. Pin the execution contract separately.
-    mode = CONTROL if row['profile'] == 'inkling2-source-preserved' else OVERLAY
+    mode = BUNDLE if row['profile'] == 'inkling2-source-preserved' else OVERLAY
     require(row['control'] == CONTROL and admission['identity'] == identity and admission['arithmetic'] == mode
             and sample['registry'] == before['registry'] == row['registry']
             and not admission['qualified'] and not plan['bundled'] and plan['slots'] == 1,

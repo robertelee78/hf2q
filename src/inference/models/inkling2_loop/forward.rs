@@ -114,7 +114,9 @@ impl Row {
 }
 
 impl<'a> Target<'a> {
-    pub const ARITHMETIC: &'static str = experts::CONTROL;
+    /// Names the arithmetic of the source bundle in saved conversations. It
+    /// changes with the kernels, so that no state of other kernels resumes.
+    pub const ARITHMETIC: &'static str = "inkling2-source-bundle-v2";
 
     pub fn identity(&self) -> &str {
         &self.bank.identity

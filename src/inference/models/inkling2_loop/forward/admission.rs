@@ -560,7 +560,7 @@ fn acquire(
         report: Report {
             schema: "hf2q.inkling2_loop.admission.v1",
             identity: identity.to_owned(),
-            arithmetic: experts::CONTROL,
+            arithmetic: super::Target::ARITHMETIC,
             qualified: false,
             swap_warned: Cell::new(false),
             before,
