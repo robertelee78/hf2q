@@ -152,7 +152,7 @@ impl Journal {
             .checked_sub(self.pages.len())
             .context("stale Qwen4 disk lineage")?;
         self.store
-            .admit(&roots, (Index::bytes(n) + tail + extra * size) as u64)?;
+            .admit(roots, slot, (Index::bytes(n) + tail + extra * size) as u64)?;
         index.pages.extend_from_slice(&self.pages);
         for i in self.pages.len()..full {
             index.pages.push(

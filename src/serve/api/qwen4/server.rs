@@ -47,7 +47,7 @@ impl Model {
             "object":"model", "id":self.id, "created":0, "owned_by":"hf2q",
             "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
-            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(),
+            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(), "video":self.files.projector().is_some(),
             "request_model":self.id, "selectable":true, "qualified":false,
         })
     }

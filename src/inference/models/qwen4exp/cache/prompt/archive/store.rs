@@ -252,9 +252,35 @@ impl Store {
         self.held.set(held);
     }
 
+    /// Make room for `pending` bytes in place of the root `slot`, forgetting
+    /// the oldest conversations that no slot holds.
+    pub fn admit(&self, mut roots: Vec<Root>, slot: usize, pending: u64) -> Result<()> {
+        loop {
+            let bytes = self.sweep(&roots, pending)?;
+            if bytes <= self.budget {
+                return Ok(());
+            }
+            let held = self.held.get();
+            let oldest = roots
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.slot != slot && !held[r.slot])
+                .min_by_key(|(_, r)| r.modified)
+                .map(|(i, _)| i)
+                .with_context(|| {
+                    format!(
+                        "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
+                        self.budget
+                    )
+                })?;
+            let old = roots.swap_remove(oldest);
+            unlinkat(&self.dir, root(old.slot), AtFlags::empty())?;
+        }
+    }
+
     // Reclaim only private incomplete or unreferenced frames, never a page
-    // reachable through any root.
-    pub fn admit(&self, roots: &[Root], pending: u64) -> Result<()> {
+    // reachable through any root. Returns the bytes in use.
+    fn sweep(&self, roots: &[Root], pending: u64) -> Result<u64> {
         let live: HashSet<_> = roots.iter().flat_map(|r| r.index.pages.iter()).collect();
         let mut bytes = pending;
         for root in roots {
@@ -288,12 +314,7 @@ impl Store {
                 .checked_add(meta.len())
                 .context("Qwen4 quota overflow")?;
         }
-        ensure!(
-            bytes <= self.budget,
-            "Qwen4 archive peak {bytes} exceeds quota {}",
-            self.budget
-        );
-        Ok(())
+        Ok(bytes)
     }
 
     pub fn read_page(
@@ -305,7 +326,10 @@ impl Store {
         let mut file = self.open_entry(&name(&hash))?;
         ensure!(file.metadata()?.is_file(), "invalid Qwen4 page");
         uncached(&file)?;
-        verify(&mut file, bytes, hash, load)
+        // A damaged page would otherwise be taken for a saved one forever.
+        verify(&mut file, bytes, hash, load).inspect_err(|_| {
+            let _ = unlinkat(&self.dir, name(&hash), AtFlags::empty());
+        })
     }
 
     fn stage(&self, len: usize, emit: impl FnOnce(&mut File) -> Result<String>) -> Result<()> {
