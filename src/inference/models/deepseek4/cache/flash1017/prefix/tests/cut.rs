@@ -98,7 +98,7 @@ fn served_encoder_cut() -> Result<()> {
     let draft = draft.context("missing bound draft")?;
     let opts = EncodeOptions::new(ThinkingMode::Chat);
     let prefill = |s: &mut PrefixSession, ids: &[u32]| {
-        s.prefill_with(ids, &opts, None, None, |model, chunk, left, scratch| {
+        s.prefill_with(ids, &opts, None, &Default::default(), |model, chunk, left, scratch| {
             model.prompt_chunk(chunk, &[], left, Some(&draft), scratch)
         })
     };
@@ -169,7 +169,7 @@ fn served_encoder_cut() -> Result<()> {
         assert_eq!(digest(&mut session.model, &draft, retry.logits)?, original);
         let mut restored = Vec::new();
         let failed =
-            session.prefill_with(&edited, &opts, None, None, |model, chunk, left, scratch| {
+            session.prefill_with(&edited, &opts, None, &Default::default(), |model, chunk, left, scratch| {
                 assert_eq!(model.cache().position(), cut);
                 assert_eq!(model.cache().progress().decoder, 0);
                 restored = state(model)?;
@@ -179,10 +179,10 @@ fn served_encoder_cut() -> Result<()> {
         assert_eq!(failed.err().unwrap().to_string(), "cancel after overwrite");
         let suspended = session.turn.as_ref().unwrap();
         let cache = session.model.cache();
-        let key = Key::new(cache, &opts);
+        let key = Key::new(cache, &opts, &Default::default());
         assert_eq!(suspended.prompt.position, cut);
-        assert!(suspended.probe(cache, &edited[..cut + 128], key).is_none());
-        assert!(suspended.probe(cache, &old, key).is_none());
+        assert!(suspended.probe(cache, &edited[..cut + 128], &key).is_none());
+        assert!(suspended.probe(cache, &old, &key).is_none());
         let resumed = prefill(&mut session, &edited)?;
         assert_eq!(resumed.cached_tokens, cut);
         let rebuilt = digest(&mut session.model, &draft, resumed.logits)?;

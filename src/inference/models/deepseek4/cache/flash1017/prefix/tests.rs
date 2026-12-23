@@ -155,7 +155,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let allocate = |identity| Cache::allocate(&device, cfg.clone(), 32, identity);
     let mut cache = allocate(a)?;
     let options = EncodeOptions::new(ThinkingMode::Chat);
-    let key = Key::new(&cache, &options);
+    let key = Key::new(&cache, &options, &Default::default());
     let input = [7, 17, 19, 3, 21, 23, 8, 9, 11, 29, 2];
     append(&mut cache, &input[..5])?;
     let recovery = cache.snapshot()?;
@@ -163,7 +163,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     append(&mut cache, &input[5..9])?;
     let prompt_image = image(&cache)?;
     let mut turn = Turn {
-        key,
+        key: key.clone(),
         restore_only: false,
         prompt: cache.snapshot()?,
         recovery: Some(recovery),
@@ -174,65 +174,66 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     disk::persist(&cache, &path, &turn, schedule, 0)?;
     let live = image(&cache)?;
     let mut other = allocate(b)?;
-    let foreign = Key::new(&other, &options);
+    let foreign = Key::new(&other, &options, &Default::default());
     for wrong in [
-        foreign,
-        Key { vision: Some([7; 32]), ..key },
-        Key::new(&cache, &EncodeOptions::new(ThinkingMode::Thinking)),
+        foreign.clone(),
+        Key { pictures: PromptPictures::new([(0, [7; 32])]), ..key.clone() },
+        Key::new(&cache, &EncodeOptions::new(ThinkingMode::Thinking), &Default::default()),
         Key::new(
             &cache,
             &EncodeOptions {
                 reasoning_effort: ReasoningEffort::new(1)?,
                 ..options.clone()
             },
+            &Default::default(),
         ),
     ] {
         // A leading-token hit is not enough, even when IDs happen to be
         // byte-identical (e.g. two effort values rendered in chat mode).
         for end in [11, 10, 9] {
-            assert_eq!(turn.resume(&mut cache, &input[..end], wrong)?, None);
+            assert_eq!(turn.resume(&mut cache, &input[..end], &wrong)?, None);
         }
-        let mut target = if wrong == foreign {
+        let mut target = if wrong.same_model(&foreign) {
             allocate(b)?
         } else {
             allocate(a)?
         };
-        assert_eq!(disk::resume(&mut target, &path, &input, wrong, schedule)?, None);
+        assert_eq!(disk::resume(&mut target, &path, &input, &wrong, schedule)?, None);
         assert_eq!(target.position(), 0);
     }
     assert_eq!(image(&cache)?, live);
     assert_eq!(
-        turn.resume(&mut cache, &input, key)?,
+        turn.resume(&mut cache, &input, &key)?,
         Some(PrefixSource::Live)
     );
     assert_eq!(cache.mapped_history(), &[13, 11, 9]);
     assert_eq!(
-        turn.resume(&mut cache, &input[..10], key)?,
+        turn.resume(&mut cache, &input[..10], &key)?,
         Some(PrefixSource::Prompt)
     );
     assert_eq!(cache.mapped_history(), &[11, 9, 8]);
     assert_eq!(image(&cache)?, prompt_image);
     assert_eq!(
-        turn.resume(&mut cache, &input[..9], key)?,
+        turn.resume(&mut cache, &input[..9], &key)?,
         Some(PrefixSource::Recovery)
     );
     assert_eq!(cache.mapped_history(), &[5, 3, 3]);
     assert_eq!(image(&cache)?, recovery_image);
     assert!(disk::persist(&cache, &path, &turn, schedule, 0).is_err()); // superseded snapshot
-    assert_eq!(disk::resume(&mut other, &path, &input, foreign, schedule)?, None);
+    assert_eq!(disk::resume(&mut other, &path, &input, &foreign, schedule)?, None);
     let mut restart = allocate(a)?;
     let mut edited = input;
     edited[2] += 1;
-    assert_eq!(disk::resume(&mut restart, &path, &edited, key, schedule)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &edited, &key, schedule)?, None);
     for wrong in [
         disk::Schedule::Serial { rows: 4 },
         disk::Schedule::Inflight { rows: 8, slots: 1 },
     ] {
-        assert_eq!(disk::resume(&mut restart, &path, &input, key, wrong)?, None);
+        assert_eq!(disk::resume(&mut restart, &path, &input, &key, wrong)?, None);
         assert_eq!(restart.position(), 0);
     }
     assert_eq!(
-        disk::resume(&mut restart, &path, &input, key, schedule)?,
+        disk::resume(&mut restart, &path, &input, &key, schedule)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(restart.mapped_history(), &[11, 9, 8]);
@@ -241,7 +242,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     std::fs::write(&path, bytes)?;
-    assert_eq!(disk::resume(&mut restart, &path, &input, key, schedule)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &input, &key, schedule)?, None);
     assert_eq!(image(&restart)?, prompt_image);
     Ok(())
 }
@@ -279,7 +280,7 @@ impl PrefixSession {
         &mut self,
         input: &[u32],
         options: &EncodeOptions,
-        vision: Option<[u8; 32]>,
+        pictures: &PromptPictures,
         cached: usize,
     ) -> Result<()> {
         let Some(turn) = self.turn.as_ref() else {
@@ -289,12 +290,9 @@ impl PrefixSession {
             return Ok(());
         };
         let cache = self.model.cache();
-        let key = Key {
-            vision,
-            ..Key::new(cache, options)
-        };
+        let key = Key::new(cache, options, pictures);
         ensure!(
-            key == turn.key
+            key.same_model(&turn.key) && turn.key.pictures.same_before(&key.pictures, cached)
                 && cached < input.len()
                 && cache.committed_tokens().starts_with(&input[..cached]),
             "teacher anchor identity mismatch"
@@ -317,9 +315,9 @@ impl PrefixSession {
     ) -> Result<()> {
         let turn = self.turn.take().context("teacher slice needs a donor")?;
         let cache = self.model.cache();
-        let key = Key::new(cache, options);
+        let key = Key::new(cache, options, &Default::default());
         ensure!(
-            turn.key == key
+            turn.key.same_model(&key)
                 && !cache.poisoned
                 && cut >= 128
                 && cut % 2 == 0

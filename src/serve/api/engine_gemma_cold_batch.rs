@@ -231,7 +231,7 @@ pub(super) fn stable_plan<'a>(
     let mut shapes = Vec::new();
     for (index, (prompt, params)) in requests.into_iter().enumerate() {
         let boundary = params.stable_prompt_prefix_tokens?;
-        let text = params.vision_fingerprint.is_none()
+        let text = params.pictures.is_empty()
             && gemma_full_input::effective(params).is_none()
             // A tool or response grammar is validated per lane at its
             // reservation point, as per-slot admission does.
@@ -523,7 +523,7 @@ mod tests {
             edit(&mut params[1]);
             plan_for(&ctx(), &prompts, &params).is_none()
         };
-        assert!(refused(&|p| p.vision_fingerprint = Some([7; 32])));
+        assert!(refused(&|p| p.pictures = crate::inference::vision::PromptPictures::new([(0, [7; 32])])));
         assert!(refused(&|p| p.max_tokens = 1));
         assert!(refused(&|p| p.max_tokens = 0));
         // Tool-calling turns carry a grammar (the four-agent turn 0 does).

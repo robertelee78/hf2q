@@ -59,6 +59,20 @@ impl Worker {
         Ok(())
     }
 
+    /// Compute the images of a prompt's next rows just before it reads them.
+    fn encode_images(&mut self, idx: usize) -> Result<()> {
+        let reach = self.cohort.max_rows();
+        let Some(slot) = self.slots[idx].as_mut().filter(|s| s.token.is_none()) else {
+            return Ok(());
+        };
+        let Some(images) = &mut slot.images else {
+            return Ok(());
+        };
+        let start = slot.pending.cursor();
+        images.release(start);
+        images.encode(self.vision.as_mut(), &self.supervisor, start..start + reach, &mut slot.encoded)
+    }
+
     pub(super) fn submit_step(&mut self) -> Result<Step> {
         let turn = self.next_turn();
         let mut included = [false; 4];
@@ -68,6 +82,13 @@ impl Worker {
                 .is_some_and(|s| turn.includes(i, s.token.is_some()));
             if included[i] {
                 self.catch_up(i)?;
+                match self.encode_images(i) {
+                    Err(error) if !is_worker_fatal(&self.supervisor, &error) => {
+                        self.fail_prompt(i, error);
+                        return Ok(Step::idle(i));
+                    }
+                    result => result?,
+                }
             }
         }
         if let choice::Turn::Prompt { index, live } = turn {
@@ -164,7 +185,7 @@ impl Worker {
             };
             if let Some(draft) = &self.draft {
                 let lookup = self.adaptive
-                    && slot.params.vision_fingerprint.is_none()
+                    && slot.params.pictures.is_empty()
                     && self.device.name() == "Apple M5 Ultra";
                 blocks[idx] = slot.spec.prepare(
                     &mut self.cohort,
@@ -264,11 +285,11 @@ impl Worker {
                     if active == 1
                         && remaining > 0
                         && group == Some(chunk.len())
-                        && slot.images.is_empty()
+                        && slot.encoded.is_empty()
                     {
                         solo = Some((idx, chunk, &slot.prompt.tokens()[end..end + remaining]));
                     }
-                    (idx, chunk, &slot.images, Some(remaining))
+                    (idx, chunk, &slot.encoded, Some(remaining))
                 }
             };
             sizes[idx] = lanes[count].1.len();
