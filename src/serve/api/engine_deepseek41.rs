@@ -294,9 +294,6 @@ impl Deepseek41LoadedModel {
         if let Some(lowered) = &fit.lowered {
             tracing::warn!("{lowered}");
         }
-        if prepared.stored_dense {
-            tracing::warn!("to save memory, this model's dense matrices run as stored; replies will be slower");
-        }
         if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
@@ -324,7 +321,7 @@ impl Deepseek41LoadedModel {
             crate::inference::models::deepseek4::flash1017::Modifiers {
                 glp,
                 graft: prepared.graft,
-                stored_dense: prepared.stored_dense,
+                stored_dense: prepared.routes.stored_dense,
             },
             prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
         )

@@ -43,8 +43,15 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
     let value = |name: &str| {
         routes.iter().find(|route| route.name == name).map_or("", |route| route.value.as_str())
     };
+    let stored = value("deepseek41_dense") == "stored";
+    let dense = if stored {
+        "; to save memory, its dense matrices run as stored, which is slower"
+    } else {
+        ""
+    };
     if value("deepseek41_speculation") == "dspark" {
-        return "DSpark drafter, the fastest route".to_owned();
+        let fastest = if stored { "" } else { ", the fastest route" };
+        return format!("DSpark drafter{fastest}{dense}");
     }
     let why = match value("deepseek41_speculation_reason") {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",
@@ -60,12 +67,12 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         "kv-budget" => "--kv-cache-budget is too small for it",
         "pool-budget" => "HF2Q_POOL_BUDGET_BYTES is too small for it",
         "memory-capacity" => {
-            "it does not fit in memory; a smaller --ctx, fewer --max-slots or a smaller quantization makes room"
+            "it does not fit in memory; a smaller quantization makes room, or a smaller --ctx or --max-slots if you set them"
         }
         other => other,
     };
     let half = if value("deepseek41_execution") == "served" { "" } else { " on the plain kernels" };
-    format!("no drafter{half}; replies come one token at a time ({why})")
+    format!("no drafter{half}; replies come one token at a time ({why}){dense}")
 }
 
 /// Families without a drafter differ only in the kernels they can use.

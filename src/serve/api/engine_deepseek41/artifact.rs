@@ -72,8 +72,6 @@ pub(crate) struct Prepared {
     pub bundle: Option<ResolvedSplitBundle>,
     pub first_shard: std::path::PathBuf,
     gpu: Gpu,
-    /// Set when only the publisher's own dense matrices fit in memory.
-    pub(super) stored_dense: bool,
     pending: Vec<(usize, StableRegularFile)>,
 }
 
@@ -238,7 +236,7 @@ impl Prepared {
         }
         let (shape, plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
         self.context = shape.context;
-        self.stored_dense = shape.stored_dense;
+        self.routes.stored_dense = shape.stored_dense;
         if self.routes.speculation.value && !shape.draft {
             self.without_draft(drafting.unwrap_or("memory-capacity"))?;
         }
@@ -509,7 +507,6 @@ pub(super) fn inspect(
         bundle,
         first_shard,
         gpu,
-        stored_dense: false,
         pending,
         vision,
         draft,

@@ -11,6 +11,8 @@ pub(super) struct Routes {
     pub execution: Resolved<Execution>,
     pub speculation: Resolved<bool>,
     reason: &'static str,
+    /// Set when only the publisher's own dense matrices fit.
+    pub stored_dense: bool,
 }
 
 impl Routes {
@@ -69,6 +71,7 @@ impl Routes {
             execution,
             speculation,
             reason,
+            stored_dense: false,
         })
     }
 
@@ -111,7 +114,7 @@ impl Routes {
             "off"
         };
         let source = self.speculation.source.as_str();
-        vec![
+        let mut routes = vec![
             RouteAudit::new(
                 "deepseek41_execution",
                 target,
@@ -119,6 +122,10 @@ impl Routes {
             ),
             RouteAudit::new("deepseek41_speculation", draft, source),
             RouteAudit::new("deepseek41_speculation_reason", self.reason, source),
-        ]
+        ];
+        if self.stored_dense {
+            routes.push(RouteAudit::new("deepseek41_dense", "stored", "fallback"));
+        }
+        routes
     }
 }
