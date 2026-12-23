@@ -327,8 +327,8 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-3
 | `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
 
 `bf16` keeps every matrix value of the source. In all three, the residual
-mixers, the sparse-attention index, the DeltaNet gates and the table's filter
-stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
+the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
 projector; `--text-only` leaves it out. No calibration file is used.
 
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
