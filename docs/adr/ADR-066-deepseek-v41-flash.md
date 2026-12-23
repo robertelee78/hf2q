@@ -3871,6 +3871,18 @@ Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to
 
 Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
 
+Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
+
+| Model file | Thinking | 1 agent | 4 agents |
+|---|---|---|---|
+| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | off | pass, 196 s | 4 of 4, 675 s |
+| same | on | pass, 156 s | 4 of 4, 618 s |
+| ggml-org Q4_K_M, steering at full speed (PR #1442) | on | pass, 63 s | 4 of 4, 116 s |
+
+GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the last row had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
+
+Decode speed on Q4_K_M, three prompts: 88, 92 and 48 tokens/s without `--glp`, and 87, 84 and 41 with it. One draft round takes the same time in both; the steered answers accept fewer drafts.
+
 Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5`, run on a renamed Unsloth UD-IQ2_XXS file with three-turn omp coding tasks, one run per cell.
 
 | | Result | Time | Follow-ups without cache |
