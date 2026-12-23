@@ -374,7 +374,10 @@ GGUF is separate from the source-preserved bundle. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.
-An explicitly requested unusable projector fails with the reason. Public
+An explicitly requested unusable projector fails with the reason. With a
+projector, users and tools can send PNG, JPEG, WebP and GIF pictures (the first
+frame) as `image_url` data URLs, as many as the context holds. A very large
+picture is scaled down; a damaged file is refused with the reason. Public
 drafters are not loaded while public speculation is unavailable.
 
 Without context settings, ordinary `serve --model FILE` selects the largest
