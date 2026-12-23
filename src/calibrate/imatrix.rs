@@ -1,6 +1,10 @@
 //! ADR-066 C7b. Fixed corpus, audited target and cold whole-layer observations.
 use super::{deepseek41::cold, sidecar_path};
-use crate::core::sha256::compute_file_sha256;
+use crate::core::{
+    bounded_file::{digests::sha256_members, StableRegularFile},
+    sha256::compute_file_sha256,
+    split_artifact::{text_set_identity, BundleFileRecord},
+};
 use crate::inference::glp::flash1017::AUDITED_TEXT;
 use crate::inference::models::deepseek4::flash1017::{
     imatrix::{Sums, Tap},
@@ -11,6 +15,7 @@ use crate::quantize::imatrix::{
 };
 use crate::serve::api::engine_deepseek41::Deepseek41LoadedModel;
 use anyhow::{ensure, Context, Result};
+use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -26,6 +31,33 @@ fn next_rows(remaining: usize) -> usize {
     } else {
         WIDTH.min(remaining - MIN_ROWS)
     }
+}
+
+/// The digest of the whole shard set, as the converter records it.
+fn content(gguf: &GgufFile) -> Result<String> {
+    let mut files = Vec::new();
+    let mut shards = Vec::new();
+    for index in 0..gguf.shard_count() {
+        let info = gguf.shard_info(index).context("missing shard")?;
+        let path = info.path.as_deref().context("shard without a file")?;
+        let file = gguf.try_clone_shard_file(index)?;
+        files.push(
+            StableRegularFile::from_open_file(file, path, info.file_len)?
+                .context("shard changed")?,
+        );
+        shards.push(BundleFileRecord {
+            name: path.file_name().and_then(|s| s.to_str()).context("invalid shard name")?.to_owned(),
+            bytes: info.file_len,
+            sha256: String::new(),
+        });
+    }
+    let cache = crate::serve::api::state::default_cache_dir();
+    for (shard, digest) in
+        shards.iter_mut().zip(sha256_members(&mut files, cache.as_deref(), |_, _| {})?)
+    {
+        shard.sha256 = digest.context("shard changed while hashing")?;
+    }
+    Ok(text_set_identity(&shards)?)
 }
 
 pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
@@ -50,11 +82,8 @@ pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
         "cdv3 corpus digest changed"
     );
     let gguf = crate::inference::gguf_storage::open(path)?;
+    ensure!(content(&gguf)? == AUDITED_TEXT, "C7b requires the audited C9a text shards");
     let (mut model, _) = Deepseek41LoadedModel::for_calibration(path, gguf)?;
-    ensure!(
-        hex::encode(model.session.text_digest()) == AUDITED_TEXT,
-        "C7b requires the audited C9a text shards"
-    );
     let encoding = model
         .tokenizer
         .encode(corpus.text.as_str(), false)

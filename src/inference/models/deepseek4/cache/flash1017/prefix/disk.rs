@@ -1,85 +1,63 @@
 mod store;
 pub(super) use store::Store;
 
-use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
 
 use anyhow::{ensure, Context, Result};
 use memmap2::Mmap;
 use mlx_native::gguf::GgufFile;
+use sha2::{Digest, Sha256};
 
 use super::super::{
     identity::{AttentionPrecision, CacheIdentity, DraftPolicy, OutputHead, ReplayPolicy},
     image::Decoded,
 };
 use super::{Cache, Execution, Key, PrefixSource, Turn};
-use crate::core::{
-    bounded_file::{digests::sha256_members, StableRegularFile},
-    split_artifact::{text_set_identity, BundleFileRecord},
-};
 use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
-use crate::serve::startup_progress::{load_tensors, LoadStage};
 
-/// Content identity, not provenance. Use the converter's ordered-set domain
-/// and hash each retained file only once. The Engram digest covers its GGUF
-/// tensor directory (including the wire type), not just the payload bytes.
+/// Which files these are, not what they contain: hashing a whole set takes a
+/// minute or more. Any write or replacement changes an inode or a time, and a
+/// copy starts cold. The device number is left out because macOS may change it
+/// when it restarts.
+fn member(file: &File, header_bytes: u64) -> Result<[u8; 32]> {
+    let meta = file.metadata()?;
+    let mut hash = Sha256::new();
+    hash.update(b"hf2q\0flash41-file\0v1\0");
+    hash.update(meta.ino().to_le_bytes());
+    hash.update(meta.len().to_le_bytes());
+    for time in [meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
+        hash.update(time.to_le_bytes());
+    }
+    let mut header = vec![0; usize::try_from(header_bytes.min(meta.len()))?];
+    file.read_exact_at(&mut header, 0)?;
+    hash.update(header);
+    Ok(hash.finalize().into())
+}
+
+/// Names saved conversations after the retained shards, including the one that
+/// holds the Engram table.
 pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIdentity> {
     let table = gguf
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Flash-1017 Engram table")?;
-    let mut retained = Vec::with_capacity(gguf.shard_count());
-    let mut names = Vec::with_capacity(gguf.shard_count());
+    let mut engram_sha256 = [0; 32];
+    let mut set = Sha256::new();
     for index in 0..gguf.shard_count() {
         let info = gguf
             .shard_info(index)
             .context("missing Flash-1017 member")?;
-        let path = info
-            .path
-            .as_deref()
-            .context("Flash-1017 requires file-backed members")?;
-        let file = StableRegularFile::from_open_file(
-            gguf.try_clone_shard_file(index)?,
-            path,
-            info.file_len,
-        )?
-        .context("Flash-1017 member changed before fingerprinting")?;
-        retained.push(file);
-        names.push((path, info.file_len));
+        let digest = member(&gguf.try_clone_shard_file(index)?, info.tensor_data_offset)?;
+        set.update(digest);
+        if index == table.shard_index {
+            engram_sha256 = digest;
+        }
     }
-    // Decimal MB: whole-model totals stay exact enough to show real progress.
-    let digests = sha256_members(
-        &mut retained,
-        crate::serve::api::state::default_cache_dir().as_deref(),
-        |done, total| {
-            load_tensors(
-                LoadStage::ModelVerification,
-                done / 1_000_000,
-                Some((total / 1_000_000).max(1)),
-            )
-        },
-    )?;
-    let mut members = Vec::with_capacity(retained.len());
-    for ((path, bytes), digest) in names.into_iter().zip(digests) {
-        members.push(BundleFileRecord {
-            name: path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("invalid Flash-1017 member name")?
-                .to_owned(),
-            bytes,
-            sha256: digest
-                .context("Flash-1017 member changed while hashing")?,
-        });
-    }
-    for file in retained {
-        ensure!(
-            file.descriptor_is_stable()?,
-            "Flash-1017 member changed during set fingerprinting"
-        );
-    }
-    let mut model_sha256 = [0; 32];
-    let mut engram_sha256 = [0; 32];
-    hex::decode_to_slice(text_set_identity(&members)?, &mut model_sha256)?;
-    hex::decode_to_slice(&members[table.shard_index].sha256, &mut engram_sha256)?;
+    let model_sha256 = set.finalize().into();
     let (replay, attention, flash_attention, output_head) = match execution {
         Execution::Diagnostic { flash } => (
             ReplayPolicy::Exact,

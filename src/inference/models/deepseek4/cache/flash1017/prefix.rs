@@ -337,11 +337,6 @@ impl PrefixSession {
         Ok(())
     }
 
-    /// E5 identity of the retained shards, not a second lookup by path.
-    pub(crate) fn text_digest(&mut self) -> [u8; 32] {
-        self.model.cache().identity.model_sha256
-    }
-
     pub(crate) fn reserve_slots(&mut self, count: usize) -> Result<()> {
         self.model.provision_slots(count)
     }
@@ -364,15 +359,10 @@ impl PrefixSession {
         context: usize,
         max_rows: usize,
         execution: Execution,
-        text_digest: Option<&str>,
         modifiers: Modifiers,
         draft: Option<(&GgufFile, &str)>,
     ) -> Result<(Self, Option<Draft>)> {
         let mut identity = disk::identity(&gguf, execution)?;
-        ensure!(
-            text_digest.is_none_or(|digest| hex::encode(identity.model_sha256) == digest),
-            "Flash-1017 target identity mismatch: retained shards differ from the selected manifest"
-        );
         identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());
         identity.stored_dense = modifiers.stored_dense;
         identity.graft_sha256 = modifiers.graft.as_ref().map(|bank| bank.digest());

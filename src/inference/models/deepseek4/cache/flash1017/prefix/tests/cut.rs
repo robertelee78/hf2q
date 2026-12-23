@@ -92,7 +92,6 @@ fn served_encoder_cut() -> Result<()> {
         8192,
         2048,
         Execution::Served,
-        Some(meta.text.identity_sha256.as_str()),
         Default::default(),
         Some((&companion, &side.file.sha256)),
     )?;
