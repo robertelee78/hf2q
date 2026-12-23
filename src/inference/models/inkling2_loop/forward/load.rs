@@ -2,6 +2,8 @@ use super::*;
 use mlx_native::{GgmlType, GgufFile};
 use std::collections::HashMap;
 
+pub(super) mod public;
+
 pub(super) struct Weights {
     width: usize,
     physical: Option<usize>,
@@ -10,6 +12,8 @@ pub(super) struct Weights {
     pub(super) inputs: Option<Box<[state::PackedInput; 2]>>,
     pub(super) output: Option<Box<state::PackedOutput>>,
     pub(super) expert: Option<experts::Layer>,
+    pub(super) public_expert: Option<experts::public::Layer>,
+    pub(super) matrices: HashMap<String, public::Matrix>,
     pub(super) packed: Vec<packed::Matrix>,
 }
 
@@ -30,8 +34,25 @@ impl Weights {
             .as_deref()
             .context("missing Q and gate projections")
     }
-    pub(super) fn attention_output(&self) -> Result<&state::PackedOutput> {
-        self.output.as_deref().context("missing output projection")
+    pub(super) fn project_output(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<()> {
+        if let Some(matrix) = self.matrices.get("attn_output.weight") {
+            return matrix.dispatch(e, r, d, x, y, x);
+        }
+        if let Some(matrix) = self.matrix("attn_output.weight") {
+            return matrix.dense(e, r, d, x, y);
+        }
+        self.output
+            .as_deref()
+            .context("missing output projection")?
+            .dispatch(e, r, d, x, y)?;
+        Ok(())
     }
     pub(super) fn matrix(&self, name: &str) -> Option<&packed::Matrix> {
         self.packed.iter().find(|m| m.spec.suffix() == name)
@@ -44,7 +65,11 @@ impl Weights {
         name: &str,
         x: &MlxBuffer,
         y: &MlxBuffer,
+        widening: &MlxBuffer,
     ) -> Result<()> {
+        if let Some(matrix) = self.matrices.get(name) {
+            return matrix.dispatch(e, r, d, x, y, widening);
+        }
         if !self.packed.is_empty() {
             if let Some(matrix) = self.matrix(name) {
                 return matrix.dense(e, r, d, x, y);
@@ -221,6 +246,8 @@ impl Weights {
             },
             classifier,
             expert,
+            public_expert: None,
+            matrices: HashMap::new(),
         })
     }
 }

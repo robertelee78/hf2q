@@ -32,7 +32,7 @@ impl Slot {
         let residual = alloc(d, DType::F32, &shape)?;
         let mut r = o.registry.borrow_mut();
         let row = &self.row;
-        w.attention_output()?.dispatch(
+        w.project_output(
             &mut e,
             &mut r,
             d,

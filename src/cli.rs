@@ -1617,11 +1617,19 @@ pub struct ServeArgs {
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Default context-overflow policy (Decision #23). Per-request
-    /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize",
-        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
-    pub overflow_policy: OverflowPolicyArg,
+    /// Context-overflow policy (Decision #23). Omitted uses the family's
+    /// default: reject for Inkling, summarize for other ordinary families.
+    /// Per-request `hf2q_overflow_policy` overrides this when supported.
+    #[arg(
+        long,
+        value_enum,
+        default_value_if(
+            "experimental_qwen4_ple",
+            clap::builder::ArgPredicate::IsPresent,
+            "reject"
+        )
+    )]
+    pub overflow_policy: Option<OverflowPolicyArg>,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
     /// mxbai-embed-large, bge-small-en, etc.). When supplied, the server

@@ -48,6 +48,11 @@ const CONTRACTS: &[RuntimeContract] = &[
         admission: |gguf| super::models::deepseek4::admission::validate(gguf).map(|()| Vec::new()),
         engine_checks: true,
     },
+    RuntimeContract {
+        architecture: crate::arch::entries::inkling2_loop::ENTRY.arch,
+        admission: |gguf| super::models::inkling2_loop::forward::validate_public(gguf).map(|()| Vec::new()),
+        engine_checks: false,
+    },
 ];
 
 pub(crate) fn runtime_contract(architecture: &str) -> Option<&'static RuntimeContract> {
