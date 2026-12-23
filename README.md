@@ -294,6 +294,60 @@ hf2q never guesses a sibling projector. The command does not load tensor
 payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
+The experimental Qwen4 **resource check** is different. It verifies the
+complete local BF16 bundle, queries live host and Metal limits, and prints a
+JSON budget without mapping weights or starting a server. Choose the PLE
+placement explicitly (`cpu`, `gpu` or `ssd-prefetch`); there is no default.
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q info --model qwen4.hf2q.json \
+  --experimental-qwen4-ple ssd-prefetch --ctx 8192 \
+  --scheduler inflight-batched --max-slots 4 --slot-spill-budget 0 \
+  --lcp-resume-budget 16MiB
+```
+
+`admitted` means the proposed reservation fits, including provisional
+workspace estimates. It does not mean the model can serve requests.
+Use `serve --experimental-qwen4-preflight` to stop after the resource
+check. Experimental Qwen4 text serving uses the paired BF16 model with
+speculation off.
+
+To resume across restarts, add `--kv-persist PATH` and set
+`HF2Q_QWEN4_ARCHIVE_KEY_FILE` to a file containing 32 random bytes outside
+that directory. Keep the same key, model, user and session headers on
+restart. Protect the directory: the key authenticates cached data but does
+not encrypt it. `--kv-persist-budget SIZE` limits disk use including the
+pending write. A skipped write leaves the last completed turn available;
+a missing or invalid checkpoint starts cold. Omit `--kv-persist` to keep
+prefixes in memory only.
+
+For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
+`HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
+on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
+on that directory or a text GGUF. For a GGUF, add `--mmproj "$PROJECTOR"` to
+check its vision catalog too. These commands check structure only: no download,
+weight conversion, output artifact, payload verification or serving admission.
+For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop`
+with the local HF directory to check the main, vision and bundled draft
+headers together. `info` also accepts its metadata-only catalog GGUF.
+
+To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
+
+```bash
+export HF2Q_UNSAFE_EXPERIMENTS=1
+hf2q convert "$SOURCE" --experimental-family inkling2_loop \
+  --quant inkling2-source-preserved -o inkling.hf2q.json
+hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
+```
+
+`--dry-run` reports the plan without writing or verifying payloads. Conversion
+checks the official weights, uses at most 4 MiB of tensor staging in addition
+to the catalog, tokenizer and I/O buffers, and publishes all three files together.
+Repeat the same command to verify and reuse a matching bundle; it never overwrites
+a stale one. `info` checks local member and tensor digests, not the HF source.
+The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
+This is not a generic peer export or an inference qualification.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
 and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared
@@ -1304,6 +1358,20 @@ This route uses the final native chat prompt row, not the older family's
 forced-prefix arms or refusal register. The report binds the selected pairs,
 site, normalizations and logit checks. A passing canary shows participation,
 not a quality improvement. No vector is enabled automatically.
+
+For **experimental Inkling 2 Mini**, use a verified split descriptor and the
+pinned tokenizer directory instead of a single GGUF:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
+  --layer 18 --capture-site residual --pairs 64 --out register.glp.gguf
+```
+
+Here `--layer` selects a logical visit (0–47), not a physical weight. Choose
+`writer` or `residual`; the apply site must match. The additive vector contrasts
+casual and formal wording in paired benign prompts. Use fresh output names.
+The report records the visit, corpus, hashes, lexical probes and zero/live
+canaries. A logit change is not evidence that the style improved.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.

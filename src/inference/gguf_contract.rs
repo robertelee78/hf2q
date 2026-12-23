@@ -70,6 +70,9 @@ fn validate_qwen(gguf: &GgufFile) -> Result<()> {
 /// name reaches this check.
 pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
     let architecture = gguf.metadata_string("general.architecture").unwrap_or("");
+    if architecture == crate::arch::entries::inkling2_loop::ENTRY.arch {
+        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("hosted serving"));
+    }
     let contract = runtime_contract(architecture)
         .ok_or_else(|| anyhow::anyhow!("this build cannot run {architecture:?} models"))?;
     (contract.admission)(gguf)

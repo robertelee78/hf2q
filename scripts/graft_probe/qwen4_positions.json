@@ -1,0 +1,18 @@
+{
+  "schema": "qwen4exp.qsa.reserved.v1",
+  "hf_revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "source_receipt_sha256": "17099056005d46fc69471006fb8e8a15fd625d4cecbd3296d1b4b1fbb9b744ac",
+  "tokenizer_sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+  "encoder_sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+  "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "weights": "C2 preserved BF16 text-set 3f4a5a6ee7c64b8981f673425568ad5ed9ee445d4901151b10d6e2ad8f21ace3 only; F32 wire exactly widened from BF16 cache words",
+  "catalog": "physical decoder 3,7,...,39 each owns visit 0, no aliases; no MTP bank; post-RoPE K and unrotated V in [row,2,256]",
+  "coordinates": "qwen4exp.signed-thw.live0.v1",
+  "bank": "physical [0,4), signed T=H=W=-4,-3,-2,-1; rotate learned K once before serialization; never rotate on read",
+  "rotary": {"theta":10000000,"width":64,"split_half":true,"interleaved_thw":[11,11,10]},
+  "real": "physical 4+i, absolute position i from zero, i<1048576 including real media and decode. No bank offset to valid ranks, cache cursors or real T/H/W coordinates. Allocate 4+real_capacity KV rows per owner, not fewer real rows.",
+  "media": "Keep G1 original IDs (including 248056/248057), projected embedding replacements, per-token T/H/W and delta; bind media bytes, grids, frames, projector and position stream per request. No bank media. Same visibility for every valid text/image/video query in the bound slot only.",
+  "selection": "Per inclusive valid count c in segment, best 512 complete groups of four by QSA score descending then lower group rank, including group c/4-1 in competition when divisible. Add unfinished valid ranks [4*floor(c/4),c); map valid ranks to physical real columns skipping pads. Union exactly once with all four bank rows in one softmax. Mask padding, future, other segments and unbound slots.",
+  "index": "Real-only per owner: 128-wide raw K, 4x128 Q. Open [4,256] raw128+cos64+sin64 zero unused rows. Pool four real raw K in F32, round BF16, RMS normalize then rotate at first real member; up to 262144 pools. No bank index key, raw tail or budget charge.",
+  "history": "Bank contributes zero tokens, PLE hashes, convolution steps, GDN updates, penalties or RNG draws. Never serialize as conversation. Reverify external bank, profile, schema, positions and payload digest on rebind. Disabled is no region, not four zero vectors."
+}

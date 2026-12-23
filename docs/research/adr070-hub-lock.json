@@ -1,0 +1,250 @@
+{
+  "inco": {
+    "admission": "withheld: exact training target and capture compatibility unresolved",
+    "base_model": [
+      "thinkingmachines/Inkling-2-Mini"
+    ],
+    "descriptor": {
+      "architectures": [
+        "DFlash2DraftModel"
+      ],
+      "attention_bias": false,
+      "attention_dropout": 0.0,
+      "bos_token_id": null,
+      "dflash_config": {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "final_logit_softcapping": 30.0,
+        "mask_token_id": 200056,
+        "selector_rank": 256,
+        "selector_softcap_mode": "after_correction",
+        "selector_top_k": 16,
+        "target_layer_ids": [
+          5,
+          23,
+          41,
+          48
+        ]
+      },
+      "dtype": "bfloat16",
+      "eos_token_id": null,
+      "head_dim": 128,
+      "hidden_act": "silu",
+      "hidden_size": 2304,
+      "initializer_range": 0.02,
+      "intermediate_size": 6912,
+      "is_causal": false,
+      "layer_types": [
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention"
+      ],
+      "max_position_embeddings": 1048576,
+      "max_window_layers": 5,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 5,
+      "num_key_value_heads": 8,
+      "num_target_layers": 48,
+      "pad_token_id": null,
+      "rms_norm_eps": 1e-06,
+      "rope_parameters": {
+        "rope_theta": 10000.0,
+        "rope_type": "default"
+      },
+      "sliding_window": 2048,
+      "tie_word_embeddings": false,
+      "transformers_version": "5.12.1",
+      "use_cache": false,
+      "use_sliding_window": true,
+      "vocab_size": 201024
+    },
+    "export_reference": null,
+    "files": {
+      ".gitattributes": {
+        "git_blob_sha1": "50bbb90c56f7da6c41ef378fa235a891daf5a238",
+        "sha256": "8e63f02a5caa4dbc92838d44dddcfa2c1b76f355503fcbeaa3d6512f7fe132ef",
+        "size": 1581
+      },
+      "README.md": {
+        "git_blob_sha1": "37585acb42d4aaf3f23e699fabfbda4ed4d34ab7",
+        "sha256": "e809da60c54b754707657585ef479981925cfc9a14d3d4fe5223189b354a8a91",
+        "size": 4660
+      },
+      "assets/dflash2-figure.png": {
+        "git_blob_sha1": "193b679a468160fbbd79815634125c46fd6fd403",
+        "lfs_sha256": "6d8dcc9a9472bddb644c881fe83050b5343d09bf5ffb0912e5598e55fe671e99",
+        "lfs_size": 286889,
+        "sha256": "6d8dcc9a9472bddb644c881fe83050b5343d09bf5ffb0912e5598e55fe671e99",
+        "size": 286889
+      },
+      "config.json": {
+        "git_blob_sha1": "757cd692eced9a0d8a23f13462fa9e4313f4524a",
+        "sha256": "d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa",
+        "size": 1311
+      },
+      "model.safetensors": {
+        "git_blob_sha1": "1fa0f8b0a39cb29945affa2fef31376de2f8a2c3",
+        "lfs_sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+        "lfs_size": 989975616,
+        "size": 989975616
+      },
+      "sglang_inkling_dflash2.py": {
+        "git_blob_sha1": "176ea328c1eda21415ddd55bbb4566ac62461d38",
+        "sha256": "14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50",
+        "size": 8772
+      }
+    },
+    "headers": {
+      "model.safetensors": {
+        "dtypes": {
+          "BF16": 81
+        },
+        "header_bytes": 8760,
+        "header_sha256": "ae66860d0b451696ef7df275512344963cd6d1761535d1b32a393e04add59220",
+        "http_206": [
+          "bytes 0-7/989975616",
+          "bytes 8-8767/989975616"
+        ],
+        "tensor_bytes": 989966848
+      }
+    },
+    "license": "apache-2.0",
+    "repo": "incoai/Inkling-2-Mini-DFlash2",
+    "revision": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+    "runtime_reference": "sglang_inkling_dflash2.py",
+    "training_reference": {
+      "publisher_card": "README.md",
+      "training_commit": null
+    }
+  },
+  "provenance": "Hub and bounded headers only; no weight payload proof",
+  "schema": "hf2q.hub-reference.v1",
+  "target": {
+    "base_model": null,
+    "catalog": {
+      "acceptable_use_notice": "https://thinkingmachines.ai/model-acceptable-use-policy/",
+      "indexed": 1244,
+      "separate_mtp": 54,
+      "visual": 422
+    },
+    "files": {
+      ".eval_results/Inkling-2-Mini.yaml": {
+        "git_blob_sha1": "600eb9d7958060f0eb17c9ab91a8abe4b5a57bbb",
+        "sha256": "3725c76123aff1cba937e799dfd974dcc0b5cf7c05770a9b7717f49cbbc0e2e7",
+        "size": 2293
+      },
+      ".gitattributes": {
+        "git_blob_sha1": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+        "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+        "size": 1570
+      },
+      "README.md": {
+        "git_blob_sha1": "b691cb4420be44b726cd8b71e3736b39592083ce",
+        "sha256": "275cf5967a1633d7dfd1d0891fb117999870ec6e7ac4e08cafbd65f022d7c610",
+        "size": 55148
+      },
+      "chat_template.jinja": {
+        "git_blob_sha1": "cae99e08917fe3d9ff21551a7c9a835981c69032",
+        "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+        "size": 6868
+      },
+      "config.json": {
+        "git_blob_sha1": "e6c170c3fb666c50e3b509493b6b7a8f948b7d15",
+        "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+        "size": 2722
+      },
+      "generation_config.json": {
+        "git_blob_sha1": "1b5d49d129001d2be58c2f254bfae3221eab6d96",
+        "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+        "size": 98
+      },
+      "hf_quant_config.json": {
+        "git_blob_sha1": "ec915fa4d2b07bfe26240f71e981d34778022baf",
+        "sha256": "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143",
+        "size": 67924
+      },
+      "model-00001-of-00001.safetensors": {
+        "git_blob_sha1": "7f0fa8d80a5140de6e010c49c855be80ccbe86b1",
+        "lfs_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+        "lfs_size": 19526019168,
+        "size": 19526019168
+      },
+      "model.safetensors.index.json": {
+        "git_blob_sha1": "3b835a38066039133931b604a0734dfae89a644e",
+        "sha256": "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838",
+        "size": 109300
+      },
+      "mtp.safetensors": {
+        "git_blob_sha1": "d4be15f6c0f8552e04f4278cd024afd36ad2042b",
+        "lfs_sha256": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+        "lfs_size": 635801416,
+        "size": 635801416
+      },
+      "processor_config.json": {
+        "git_blob_sha1": "0e6df76a75a15f8af795dc08346dad6741f6421e",
+        "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+        "size": 461
+      },
+      "special_tokens_map.json": {
+        "git_blob_sha1": "e4fe9735b528be1c630eb832d655fc8c4c2c309f",
+        "sha256": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0",
+        "size": 529
+      },
+      "tiktoken/tokenizer.model": {
+        "git_blob_sha1": "5206e2465982316e8d9648a88014d41e059204cf",
+        "lfs_sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8",
+        "lfs_size": 3386494,
+        "sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8",
+        "size": 3386494
+      },
+      "tokenizer.json": {
+        "git_blob_sha1": "5e55fd2939ffee98a8dd9f273b7e8c999e56f9c2",
+        "lfs_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+        "lfs_size": 26178678,
+        "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+        "size": 26178678
+      },
+      "tokenizer_config.json": {
+        "git_blob_sha1": "abf8fb60451e6c33d2cfa3c4dfab9f8c1e7516aa",
+        "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+        "size": 13235
+      }
+    },
+    "headers": {
+      "model-00001-of-00001.safetensors": {
+        "dtypes": {
+          "BF16": 994,
+          "F32": 154,
+          "F8_E4M3": 48,
+          "U8": 48
+        },
+        "header_bytes": 148408,
+        "header_sha256": "4b1fa8297cb1a0f6484c707bef69e7f0f81d08325ccf2c5b25b86d528f64acf2",
+        "http_206": [
+          "bytes 0-7/19526019168",
+          "bytes 8-148415/19526019168"
+        ],
+        "tensor_bytes": 19525870752
+      },
+      "mtp.safetensors": {
+        "dtypes": {
+          "BF16": 54
+        },
+        "header_bytes": 5664,
+        "header_sha256": "753b21c80ea24bce28d63e40a64e49fc27b4a9c59b855837b99e563868dc4bc1",
+        "http_206": [
+          "bytes 0-7/635801416",
+          "bytes 8-5671/635801416"
+        ],
+        "tensor_bytes": 635795744
+      }
+    },
+    "license": "apache-2.0",
+    "repo": "thinkingmachines/Inkling-2-Mini",
+    "revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"
+  }
+}

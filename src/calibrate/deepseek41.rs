@@ -147,7 +147,7 @@ pub(super) fn calibrate(cfg: CalibrateConfig, gguf: GgufFile) -> Result<()> {
         target.checkpoint(),
         site,
         site.as_str(),
-        Some((&coords, cfg.pairs)),
+        Some(super::ExportCoordinates::Flash(&coords, cfg.pairs)),
     )?;
 
     let probe = encode("List three prime numbers under ten.")?;
@@ -287,7 +287,7 @@ mod tests {
                 &checkpoint,
                 site,
                 site.as_str(),
-                Some((&coords, 64)),
+                Some(super::super::ExportCoordinates::Flash(&coords, 64)),
             )
             .unwrap();
             let raw = std::fs::read(&path).unwrap();

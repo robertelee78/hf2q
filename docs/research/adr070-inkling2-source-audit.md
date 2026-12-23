@@ -127,6 +127,8 @@ H config: three layers, block eight = anchor plus seven proposals; Markov rank 2
 
 D exists; an assertion that no Inkling DFlash2 checkpoint exists would be false. Its model is 989,975,616 bytes, advertised SHA-256 `217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee`. [Config](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/config.json#L1-L68): five sliding 2048 draft layers; hidden2304, query32/KV8, dim128, intermediate6912, block8, convolution2/group16, selector16/rank256, taps `[5,23,41,48]`, mask200056, softcap30 **after correction**. `model_type=qwen3` in the draft config is implementation ancestry, not license to run the target as Qwen. Exact effective tokenizer, head, captures, target revision, scaling and selector arithmetic remain compatibility checks.
 
+The [D2a resolution](#11-d2a-external-draft-compatibility) below supersedes this open compatibility question for the pinned set. It distinguishes a published inference recipe from the missing training/export authority.
+
 D's [card](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/README.md#L48-L126) reports H200 acceptance and throughput, including MTP and DFlash2. These numbers motivate ablations only, not Apple speed/quality proof. M `AGENTS.md:96–162` and `plugin.zig:845–1210` describe bundled and DFlash2 batched verification, per-slot rings, retained commits, sampled blocks and target grouping. Existing tree speculation is a candidate with its own distribution/grammar/state proof; not silently imported as a default. Prompt lookup and ordinary external autoregressive drafts must retain the common verifier/transaction contract where applicable; availability requires a genuine bound source, never fabricated weights.
 
 M useful optimization evidence to inspect, **not adopted acceptance**:
@@ -161,3 +163,66 @@ Read with [ADR-053](../adr/ADR-053-glp-gcd-serving.md), [ADR-054](../adr/ADR-054
 ## 10. Remaining bounded decisions for execution
 
 ADR070 assigns these decisions to explicit tasks before their consumers: B2 source activation quantizer oracle and renderer discrepancies; B3 frozen numeric/quality/performance bounds and host/1M envelope; N1 exact portable storage/companion convention and interoperability declaration; C3 lower-bit quant profiles and imatrix/capture precision; I1 GLP visit/hook schema; I3 graft site/position/conv producer schema; D2a/D2b alternative compatibility and adapter disposition; Q3 best qualified default matrix. None grants permission to lower quality bars after a candidate, reduce loop passes, ignore global state, fabricate companion artifacts, skip support obligations or call document approval runtime acceptance.
+
+## 11. D2a external draft compatibility
+
+**Decision: D is inconclusive-unadmitted. No external adapter selected.** The [machine record](../../scripts/fixtures/adr070-draft-authority.json) names every examined revision and its disposition. The [replay](../../scripts/adr070_draft_authority.py) binds it to [B1](adr070-hub-lock.json), [H's measured receipt](adr070-target-payload-receipt.json), the [code lock](adr069-070-reference-sources.json), [B2](adr070-oracle-decisions.md) and the [B3 control](../../scripts/fixtures/adr070-gates.json). This is a terminal research result for those pins, not evidence against the usefulness of speculation, a runtime denylist or a qualification result.
+
+### What the publisher establishes
+
+* D is the Apache-2.0 [public mirror](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/commit/4f9088ea66c21f2b99ed657d1941c306b03e84d2). Its commit title cites `incoai-internal/Inkling-2-Mini-DFlash2@6ed24812d1fb`, not a complete training/export identity. Its only predecessor contains `.gitattributes`. The public inventory is attributes, card, figure, config, checkpoint and SGLang patch. The [card](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/README.md#L35) gives a mutable image tag and model names, not image digest, exact teacher/tokenizer revisions, trainer, export run or paired tensors. H200 acceptance and throughput neither select a capture transform nor predict Apple performance.
+* [D config](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/config.json) plus its B1 header: five noncausal sliding-2048 layers, 32/8 heads ×128, width 2304, FFN 6912, RoPE 10000, dynamic convolution 2/group 16 around attention and MLP, block 8 (anchor plus seven), mask 200056, top 16/rank 256. All 81 tensors are BF16; `[2304,9216]` fusion, `[256,2304]` selector projection, distinct predecessor and successor `[201024,256]` tables. No separate tokenizer, embedding or vocabulary head. Storage size, tap count and `model_type=qwen3` do not identify a teacher.
+* The intended consumer is [H](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9), not an unspecified upstream alias. H's original checkpoint `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1` binds distinct BF16 embedding and unembedding `[201024,2304]` and embedding norm; the record pins each header span, both tokenizer representations, configuration, specials and chat template. H calls for F32 target output, 200058 valid IDs. The [patch](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/blob/4f9088ea66c21f2b99ed657d1941c306b03e84d2/sglang_inkling_dflash2.py#L39) delegates D to DSpark captures and obtains the real vocabulary from the target (TP1); [S config](https://github.com/sgl-project/sglang/blob/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/configs/inkling.py#L128-L140) explains the padded/unpadded naming. These are **required consumer identities**, not proof D was trained with those bytes.
+
+### Capture discriminator
+
+The patch's alias plus [S loop](https://github.com/sgl-project/sglang/blob/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/inkling2.py#L560-L598), [packer](https://github.com/sgl-project/sglang/blob/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/layers/aux_hidden_states.py#L30-L90) and P `inkling2-loop.cpp:84–122` support this **inference hypothesis**. S is a separately pinned public source, not identified as the image's build. Logical and physical indices are zero-based; core passes one-based. Slots below are P/B2 coordinates, not layer numbers to pass to a capture API.
+
+| Logical input | Physical | Core pass | Slot | Feature before concatenation |
+|---|---:|---:|---:|---|
+| 5 | 5 | prelude | 5 | Live partial after visit 4 |
+| 23 | 11 | 2 | 29 | Live partial after visit 22, not visit 10's output |
+| 41 | 17 | 3 | 47 | Live partial after visit 40, not visit 28's output |
+| 48 | — | terminal | — | Final depth output **then** learned RMS norm; no 49th visit |
+
+For the first three, read `state.partial` **before** the current visit's depth query, previous-pass message gates, input norms or writers. Do not sum completed blocks or substitute one of the three global query/key/value mixes. Each new pass restarts from the saved prelude; earlier-pass messages have already affected earlier visits of the current pass. For 48, combine the retained incoming blocks at logical 0, 30, 36, 42 and visit 47's outgoing partial with the final depth query, then normalize (T `modeling_inkling2_loop.py:937–952,1469–1554`; [S terminal](https://github.com/sgl-project/sglang/blob/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/inkling2.py#L501-L529)). Cast each feature to head weight dtype (BF16 here), pack in tap order per token `[tokens,9216]`, project then normalize. No GLP/graft or shortened loop assumed.
+
+The [CPU discriminator](../../scripts/adr070_oracle/external.py) reconstructs that interpretation from all five B2 synthetic positions (IDs `1,7,2,11,3`, width 32), independently of the saved DSpark capture array, and compares bitwise. The tape retains same-width counterexamples: post-visit, every global depth read and normalized input, prior pass, raw final partial and pre-norm final depth. At position 4 visit 23, live channel 0 is `0.9375`, depth query 0 is `-0.30171415`. This distinguishes interpretations; it cannot recover an undisclosed trainer.
+
+### Real-row reference, not end-to-end D outputs
+
+The five original HTTP 206 ranges total 1,433,600 bytes. The record contains inclusive byte coordinates, total file lengths and SHA-256 per range. Replay rederives them from the B1-verified headers. D's whole-file SHA is a publisher LFS identity, **not** a local payload verification. No downloaded code executes and no full checkpoint is loaded.
+
+* Four D fusion rows ×9216 over B2's four real-width synthetic context vectors give first channel `-7.689145`; interchanging middle vectors gives `-15.111907`. These vectors exercise the interface, not a real target trace.
+* Use seven normalized width-2304 rows from B2's real-shape single-layer control, anchor 4, the first 32 H unembedding rows, D's full rank projection and the corresponding two 32-row codebook tiles. No invented D weights. Rank raw dot products, lower ID first on ties. For each of the 16 candidates `c` and predecessor `p` (anchor first, then previous candidates), compute `30*tanh((raw[c] + dot(pred[p] * project(h), succ[c])) / 30)`. This follows [S's lattice](https://github.com/sgl-project/sglang/blob/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/dflash.py#L1652-L1673) **with D's patch** lines 93–131, also M `dflash2.zig:607–647`. Unpatched S and [generic Z](https://github.com/z-lab/dflash/blob/1a3834c3bcadca24a3b996ef102ec8dd957514a0/dflash/model.py#L591-L601) do not establish this ordering for Inkling.
+* F32 operations on widened BF16 operands; save logits, top IDs, projection, edges, both cap orders, unit-temperature conditional probabilities along the greedy walk and selected IDs. The tile produces `29,13,3,2,28,1,15`, also by independent per-row NumPy F64 greedy walk. Reversing codebooks gives `29,11,1,31,7,1,9`; applying cap before correction changes scores by up to `0.11136627`. B2's separate bundled control gives `9,21,43,58,38,37,8`. These are diagnostic controls, **not** full-vocabulary predictions, D backbone outputs, measured acceptance, or authenticated training arithmetic.
+
+### Finite compatibility and applicability matrix
+
+At HTTP Date `2026-12-14T04:46:41Z`, the [preserved pages](../../scripts/fixtures/adr070-draft-discovery.json) cover Hub `search` terms `inkling-2-mini-dflash` (34), `inkling-2-mini-draft` (11), `inkling-2-mini-eagle` (0), `inkling-2-mini-mtp` (59), `inkling-dflash` (36) and `inkling2-dflash` (30). Limit 100, `expand=sha`, no next links. Replay uses these snapshots, not a fresh moving search. Each of 104 unique publications has a pinned normalized full file inventory digest (including Git/LFS identities), license/base declarations and verdict. Root cards/configs where present were checked as text/data; no claim about every Hub spelling or the contents of unexamined payloads. Absence of a license tag is not a legal determination.
+
+| Scope | Verdict and reason |
+|---|---|
+| D and four other publications containing its advertised checkpoint | **Inconclusive-unadmitted**. A mirror or repack cannot supply the missing training run. |
+| Red Hat Speculators BF16 and FP8 | **Inconclusive-unadmitted**. Different five taps `0,41,42,47,48`, mask 200058, three layers. The [training card](https://huggingface.co/RedHatAI/Inkling-2-Mini-speculator.dflash2/blob/c7850bd1d133a5cf04af153df9c631ced4a838ee/README.md#L26-L61) names H `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` (only README identity differs from H in the normalized inventory) and Speculators `9a74c673c42b8c255336bf0df4353c71b5b9bb6a` **with Inkling patches**. No complete patched extraction identity and paired goldens established. Not D evidence. |
+| Two cambash23 variants; 23 other unbound DFlash editions | **Inconclusive-unadmitted**. Global layers 1/3 or block 16 change the contract. The [WiSE recipe](https://github.com/shanedertrain/photon-forge/blob/989f976caf98ba31cf3e5114449c97b0fc9dd381/recipes/dflash2_wise_ft/README.md#L13-L29) names four taps, not an exact paired extractor/export. Converted editions do not establish target feature identity. |
+| Two modified MTPs, four Loom packages, 60 target packages, one exit/dictionary kit | **Inconclusive-unadmitted** as independent trained proposals. Neither packaged targets, self-distillation/shortlists nor exit heuristics supply an authenticated replacement for D1 or an exact-H capture/output pair. |
+| Three minseo25 variable-depth drafts | **Incompatible** with this fixed target contract: trained on `thinkingmachines/TML-d24-varloop-research`, five different taps `2,31,36,41,46`, not H's fixed loop. |
+| modal-labs and inference-optimization Inkling (not Mini) | **Incompatible**: width 6144 and tap IDs beyond 48. |
+| Prompt lookup/context copy | **Applicable, unqualified**. Copy only exact eligible token IDs from this request's committed context. D2b still owes a proposal consumer and ordinary target verification; a negative D verdict grants no exemption. |
+| Autoregressive proposal | **Inconclusive-unadmitted**. No independently bound small proposer with proven token mapping established here. Require exact tokenizer correspondence, independent cache/RNG and verification. Bundled DSpark remains D1. |
+| Tree | **Conditional, unqualified**. A search/verification policy, not another checkpoint. Isolate branch state, grammar, stops, KV/conv and captures; only the canonical committed path survives. D3 owes greedy equality and sampled target-law proof, including rejection, bonus and rollback. |
+
+To change any negative disposition, independently bind the exact training target, tokenizer/head, arithmetic, extraction and export revisions to the released payload. Replay paired raw captures for prefill, continuation, verification and restore, plus projection, draft layers, selector and full proposals. No such pair was established for this set. No runtime, discovery, conversion, registry, default or speed claim follows.
+
+### Reproduction
+
+Use the [B2 CPU environment](adr070-oracle-decisions.md#reproduction-and-limits). `--fetch` creates a new external directory; `--raw` needs no network. The NPZ carries full diagnostic arrays, not just witnesses. `--compare` reports the first mismatching path/index. The [negative tests](../../scripts/test_adr070_draft_authority.py) include revision, tokenizer, equal-shaped head, order, pass, depth, terminal, selector, authority substitution and omitted-publication failures.
+
+```sh
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
+E=$(mktemp -d)
+python3 -B scripts/adr070_draft_authority.py --fetch \"$E/raw\" --dump \"$E/replay.npz\"
+python3 -B scripts/adr070_draft_authority.py --raw \"$E/raw\" --compare \"$E/replay.npz\"
+D2A_RAW=\"$E/raw\" python3 -B -m unittest discover -s scripts -p test_adr070_draft_authority.py -v
+```

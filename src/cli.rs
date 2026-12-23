@@ -129,6 +129,10 @@ pub enum Command {
 
     /// Inspect an upstream GLP v1–v4 file without loading a model or enabling steering.
     GlpInspect(GlpInspectArgs),
+    /// Experimental loopback-only Inkling text control. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. Not a qualified serving profile.
+    #[command(name = "inkling-control", hide = true)]
+    InklingControl(InklingControlArgs),
 
     /// Run the pinned Qwen3.8 source-teacher evidence canary.
     ///
@@ -160,7 +164,8 @@ pub enum Command {
 
     /// Derive a GLP direction on-device, export a GGUF and check zero and
     /// live doses. Flash-1214 uses served prompt contrast; qwen35, qwen35moe
-    /// and deepseek4 use forced prefixes. Logit movement is not proof of
+    /// and deepseek4 use forced prefixes. Experimental Inkling uses logical
+    /// visits and explicit --source. Logit movement is not proof of
     /// improved behavior.
     Calibrate(CalibrateArgs),
 
@@ -211,6 +216,69 @@ pub enum Command {
     /// surface is a belt-and-suspenders option for operators who feed
     /// hf2q's bundled `tokenizer.json` files to other tools.
     Tokenizer(TokenizerArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct InklingControlArgs {
+    /// Verified source-preserved .hf2q.json descriptor.
+    #[arg(long)]
+    pub model: PathBuf,
+    /// Wait for POST /hf2q/v1/models/activate before loading the pinned model.
+    /// SIGHUP retires the generation and returns to this waiting state.
+    #[arg(long)]
+    pub defer_load: bool,
+    /// Pinned local Inkling-2-Mini tokenizer assets.
+    #[arg(long)]
+    pub source: PathBuf,
+    #[arg(long, default_value_t = 8081, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(1..=131072))]
+    pub context: u32,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=4))]
+    pub slots: u8,
+    /// Cancel at the next scheduling boundary after this many seconds, including queue wait (0 disables).
+    #[arg(long, default_value_t = 0)]
+    pub request_timeout_seconds: u64,
+    /// JSON sampling defaults, read again on SIGHUP.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+    /// Inkling GLP envelope: local file, Hub repository or file URL.
+    /// Bare --glp selects auto-discovery. Resolved again on SIGHUP.
+    #[arg(
+        long,
+        value_name = "GLP_GGUF",
+        value_hint = clap::ValueHint::FilePath,
+        num_args = 0..=1,
+        default_missing_value = "auto",
+    )]
+    pub glp: Option<PathBuf>,
+    /// Override the vector's glp.alpha_default. Zero still validates and binds it.
+    #[arg(long, requires = "glp")]
+    pub glp_alpha: Option<f32>,
+    /// Default to the shared prose grammar in the assistant text channel.
+    #[arg(long)]
+    pub gcd: bool,
+    /// Default assistant text to this JSON schema (reloaded on SIGHUP).
+    #[arg(long, value_name = "SCHEMA_JSON", conflicts_with = "gcd")]
+    pub gcd_schema: Option<PathBuf>,
+    /// Require the server schema; reject output overrides and tool selection.
+    #[arg(long, requires = "gcd_schema")]
+    pub gcd_schema_locked: bool,
+    /// New private JSONL file containing raw prompt and generated token IDs.
+    #[arg(long)]
+    pub trace: Option<PathBuf>,
+    /// New per-slice JSONL timing and ownership log.
+    #[arg(long)]
+    pub schedule: Option<PathBuf>,
+    /// Dedicated private directory for authenticated, unencrypted snapshots.
+    #[arg(long, requires_all = ["archive_key_file", "archive_bytes"])]
+    pub archive: Option<PathBuf>,
+    /// A separate regular file containing exactly 32 random bytes.
+    #[arg(long, requires = "archive")]
+    pub archive_key_file: Option<PathBuf>,
+    /// Disk quota including pending writes.
+    #[arg(long, requires = "archive", value_parser = clap::value_parser!(u64).range(1..))]
+    pub archive_bytes: Option<u64>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -444,6 +512,40 @@ pub struct ConvertCliArgs {
     #[arg(conflicts_with = "repo")]
     pub hf_dir: Option<PathBuf>,
 
+    /// Check a local HF directory against an exact experimental catalog.
+    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Headers only; writes no files.
+    #[arg(
+        long,
+        value_name = "GGUF_ARCH",
+        requires = "hf_dir",
+        conflicts_with_all = [
+            "repo", "revision", "source_repo", "source_revision", "source_ref", "quant",
+            "output", "imatrix", "imatrix_corpus", "imatrix_out",
+            "imatrix_n_ctx", "mmproj", "text_only", "mmproj_output"
+        ]
+    )]
+    pub experimental_catalog: Option<String>,
+
+    /// Convert a pinned local checkpoint or a verified Inkling bundle.
+    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
+    /// requires --quant bf16 and includes vision unless --text-only. Inkling
+    /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
+    /// directory, including vision and MTP. Only a verified .hf2q.json can
+    /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
+    /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
+    /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
+    /// file and its independently recorded digest.
+    #[arg(
+        long, value_parser = ["qwen4exp", "qwen4exp-b2", "inkling2_loop"],
+        requires_all = ["hf_dir", "quant", "output"],
+        conflicts_with_all = [
+            "experimental_catalog", "repo", "revision", "source_repo", "source_revision",
+            "source_ref", "imatrix", "imatrix_corpus", "imatrix_out", "imatrix_n_ctx",
+            "mmproj", "mmproj_output"
+        ]
+    )]
+    pub experimental_family: Option<String>,
+
     /// Compatibility spelling for a Hugging Face model reference. Downloads
     /// use hf2q's in-process `hf-hub` client and standard Hub cache/token
     /// discovery; no Python or external Hub CLI is required.
@@ -503,6 +605,7 @@ pub struct ConvertCliArgs {
     ///     `apex-compact`, `apex-i-compact`, `apex-mini`.
     ///   - DeepSeek-V4 agent profile: `deepseek4-agentic-q2` (Q2_K
     ///     expert gate/up, Q3_K expert down, Q8_0 context path).
+    ///   - Experimental Inkling bundle only: `inkling2-source-preserved`.
     ///
     /// Reserved / out-of-scope names (per ADR §P7 AC#1 + Decision §6).
     /// Each surfaces a typed `QuantSelectorError` variant with an
@@ -534,14 +637,15 @@ pub struct ConvertCliArgs {
     pub quant: Option<String>,
 
     /// Destination file or existing directory. DeepSeek-V4.1 text/default
-    /// conversion requires .hf2q.json and publishes an immutable GGUF set;
-    /// --mmproj and other families write one GGUF. Remote models default to
-    /// the managed hf2q model directory. No implicit overwrites.
+    /// and experimental family bundles require .hf2q.json and publish an
+    /// immutable GGUF set. Inkling overlays require a new .c3.gguf file.
+    /// --mmproj and other families write one GGUF.
+    /// Remote models default to the managed model directory. No implicit overwrites.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
     /// Internal no-replace publication contract used by managed conversion.
-    #[arg(long, hide = true, default_value_t = false)]
+    #[arg(long, hide = true, default_value_t = false, conflicts_with = "experimental_catalog")]
     pub no_clobber: bool,
 
     /// Build and report the exact tensor/type/byte plan without creating
@@ -865,6 +969,10 @@ pub struct GlpInspectArgs {
 }
 
 #[derive(clap::Args, Debug)]
+// Keep the public catalog flag free of references to hidden flags: shell
+// completion projects only public arguments. Enforce exclusivity on `info`.
+#[command(group(clap::ArgGroup::new("inspection_mode")
+    .args(["experimental_catalog", "experimental_qwen4_ple"])))]
 pub struct InfoArgs {
     /// Path to the text-model GGUF to inspect.
     #[arg(
@@ -873,6 +981,23 @@ pub struct InfoArgs {
         add = clap_complete::ArgValueCompleter::new(complete::decoder_model_paths)
     )]
     pub model: PathBuf,
+
+    /// Validate a local HF directory, GGUF or .hf2q.json bundle against an
+    /// exact experimental catalog instead of previewing serving. Bundle
+    /// verification reads payloads. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
+    #[arg(
+        long,
+        value_name = "GGUF_ARCH",
+        conflicts_with_all = [
+            "ctx", "scheduler", "max_slots", "kv_cache_budget", "kv_persist_path",
+            "kv_persist_budget", "slot_spill_budget"
+        ]
+    )]
+    pub experimental_catalog: Option<String>,
+
+    /// Preview the same in-memory LCP bound as the experimental serve plan.
+    #[arg(long, requires = "experimental_qwen4_ple", value_name = "SIZE", hide = true)]
+    pub lcp_resume_budget: Option<String>,
 
     /// Exact multimodal projector GGUF that the matching serve invocation
     /// would use. No sibling-file discovery is performed.
@@ -911,6 +1036,26 @@ pub struct InfoArgs {
     pub planning: ServePlanningArgs,
 }
 
+impl InfoArgs {
+    pub(crate) fn validate_experimental_modifiers(&self) -> anyhow::Result<()> {
+        if self.experimental_catalog.is_none() && self.planning.experimental_qwen4_ple.is_none() {
+            return Ok(());
+        }
+        for (requested, flag) in [
+            (self.glp_alpha.is_some(), "--glp-alpha"),
+            (self.glp.is_some(), "--glp"),
+            (self.kv_graft.is_some(), "--kv-graft"),
+            (self.dspark.is_some(), "--dspark"),
+        ] {
+            anyhow::ensure!(
+                !requested,
+                "experimental inspection does not support {flag}"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(clap::Args, Debug)]
 pub struct CompletionsArgs {
     /// Shell to generate completions for
@@ -920,6 +1065,12 @@ pub struct CompletionsArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GenerateArgs {
+    /// Opt into the paired Qwen4 BF16 graph (requires HF2Q_UNSAFE_EXPERIMENTS=1).
+    #[arg(long, value_enum, hide = true)]
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+    #[arg(long, requires = "experimental_qwen4_ple", value_parser = clap::value_parser!(u32).range(1..), hide = true)]
+    pub ctx: Option<u32>,
+
     /// Path to GGUF model file
     #[arg(
         long,
@@ -1228,25 +1379,33 @@ pub struct ChatArgs {
 /// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local qwen35, qwen35moe or deepseek4 GGUF, or an experimental
-    /// deepseek41 Flash-1214 lossless split document (served execution,
-    /// speculation and vision off). Gemma4 serves GLP but cannot calibrate.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
+    /// descriptor, or a deepseek41 Flash-1214 lossless split document
+    /// (served execution, speculation and vision off).
+    /// Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
+
+    /// Inkling only: pinned source directory for the tokenizer. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1, explicit --layer (logical visit 0..47)
+    /// and --capture-site. Exports a casual-minus-formal additive direction
+    /// at the same site; prefix overrides are not supported.
+    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
+    pub source: Option<PathBuf>,
 
     /// Output path for the calibrated GLP GGUF. Flash-1214 requires new
     /// paths for the GGUF and its .report.json sidecar.
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
-    /// Capture graph layer (0-based index, >= 1 — layer 0 cannot be
-    /// steered). Flash-1214 uses direction.layer.N (1–39; default 26).
-    /// Other families use direction.N (deepseek4: 29; qwen35/qwen35moe:
-    /// the published GLP-49 span midpoint, clamped to the model's layers).
+    /// Inkling requires a logical visit 0..47 (direction.visit.N).
+    /// Flash-1214 uses graph layers 1..39 (direction.layer.N; default 26).
+    /// Other families use graph layers >= 1 (direction.N; deepseek4: 29;
+    /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers).
     #[arg(long)]
     pub layer: Option<usize>,
 
-    /// Contrastive pairs to capture from the embedded 64+64 corpus slice.
+    /// Contrastive pairs from the embedded family corpus (Inkling: 1..64).
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 
@@ -1335,6 +1494,10 @@ impl DiagnosticQuantArg {
 
 #[derive(clap::Args, Debug)]
 pub struct ServeArgs {
+    /// Verify the full launch including the listener without mapping weights.
+    #[arg(long, requires = "experimental_qwen4_ple", hide = true)]
+    pub experimental_qwen4_preflight: bool,
+
     /// Local GGUF path, `owner/repository[:SELECTOR]`, or `list`. A selector
     /// may be a canonical quant, publisher label, or exact repository-relative
     /// GGUF filename. Compatible local bytes take precedence over downloads.
@@ -1453,7 +1616,8 @@ pub struct ServeArgs {
 
     /// Default context-overflow policy (Decision #23). Per-request
     /// `hf2q_overflow_policy` overrides this.
-    #[arg(long, value_enum, default_value = "summarize")]
+    #[arg(long, value_enum, default_value = "summarize",
+        default_value_if("experimental_qwen4_ple", clap::builder::ArgPredicate::IsPresent, "reject"))]
     pub overflow_policy: OverflowPolicyArg,
 
     /// Path to a dedicated embedding GGUF (BERT family — nomic-embed-text,
@@ -1610,6 +1774,11 @@ pub struct ServeArgs {
 /// loads it.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServePlanningArgs {
+    /// Experimental paired Qwen4 BF16 placement. Requires
+    /// HF2Q_UNSAFE_EXPERIMENTS=1. `info` only plans; `serve` loads on demand.
+    #[arg(long, value_enum, hide = true)]
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
+
     /// Logical context limit for every conversation slot. Overrides
     /// `[serve] ctx`; when neither is set, hf2q uses the maximum declared by
     /// the model GGUF. A value above that maximum is an error, and the

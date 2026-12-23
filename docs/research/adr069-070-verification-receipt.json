@@ -1,0 +1,43 @@
+{
+  "schema": "hf2q.adr069-070.verification.v1",
+  "metadata": {
+    "069": {
+      "lock_sha256": "41b2de40c219f64958df56214439165d6135edc1f0549fc93587346b3ce7162c",
+      "proof": "publisher identities, metadata and HTTP 206 catalogs only",
+      "sources": [
+        "target",
+        "comparator",
+        "radix",
+        "inco"
+      ]
+    },
+    "070": {
+      "lock_sha256": "b72ee0cbb7a172ac4dfbef6c96be12ddc2a1e6ae707acf16ae4b24199724a72a",
+      "proof": "publisher identities, metadata and HTTP 206 catalogs only",
+      "sources": [
+        "target",
+        "inco"
+      ]
+    },
+    "sources": {
+      "verified": [
+        "T",
+        "P",
+        "V",
+        "A",
+        "M",
+        "sglang_export",
+        "sglang_capture",
+        "gufo_derivative",
+        "N",
+        "R"
+      ],
+      "lock_sha256": "a04e240ec65c15a2704339e457e8cd089fe29a92698411f8a2328da787e6b72d"
+    }
+  },
+  "refusals": {
+    "missing_members": "reference refused: local inventory mismatch: ['.gitattributes', 'LICENSE', 'README.md', 'config.json', 'model.safetensors']\n",
+    "excluded_source": "reference refused: unknown or excluded source: excluded\n",
+    "unreserved_payload": "reference refused: large payload hashing requires a reserved host window and --allow-large-payload\n"
+  }
+}

@@ -47,6 +47,7 @@ use crate::quantize::ggml_quants::SourceDtype;
 mod deepseek41;
 mod bytes;
 mod dspark;
+pub(crate) mod inkling2_loop;
 pub use bytes::RawSourceBytes;
 pub use deepseek41::{RawScaleView, RawSourceTensorView};
 
@@ -497,6 +498,11 @@ impl HfModelSource {
             ))
         })?;
         let config: serde_json::Value = serde_json::from_str(&config_raw)?;
+        if crate::arch::entries::inkling2_loop::identifies(&config) {
+            return Err(SourceError::Discover(
+                crate::arch::entries::inkling2_loop::refusal("weight conversion"),
+            ));
+        }
         let deepseek_v41 = crate::core::model_arch::deepseek41_target(&config)
             .map_err(|(_, reason)| SourceError::InvalidDeepseek41(reason.into()))?;
         if deepseek_v41 && !unsafe_experiments {

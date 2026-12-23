@@ -2945,6 +2945,12 @@ fn finite_candidates(object: &serde_json::Map<String, Value>) -> Option<Vec<Valu
     Some(values)
 }
 
+/// Validate the final native argument object against its declaration, not
+/// just against a syntactically valid branch of the wire grammar.
+pub(crate) fn accepts_instance(instance: &Value, schema: &Value) -> Result<bool, SchemaError> {
+    instance_matches_schema(instance, schema, schema, 0)
+}
+
 fn instance_matches_schema(
     instance: &Value,
     schema: &Value,

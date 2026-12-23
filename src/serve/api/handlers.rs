@@ -199,7 +199,6 @@ async fn resolve_engine_for_request(
     } else {
         return Err(ApiError::model_not_loaded(requested_model).into_response());
     };
-
     // 2. **Engine-id fast path (pre-iter-209 contract preserved)**.
     //    Pre-iter-209: `req.model` was matched against `engine.model_id()`
     //    (the loaded GGUF's `general.name` or file stem).  Iter-209
@@ -234,6 +233,15 @@ async fn resolve_engine_for_request(
         // the cache mutex).
         drop(pool_guard);
     }
+
+    crate::serve::qwen4_admission::require_ordinary_document(std::path::Path::new(&model_arg))
+        .map_err(|_| {
+            ApiError::invalid_request(
+                "split model is invalid or unavailable for activation",
+                Some("model".into()),
+            )
+            .into_response()
+        })?;
 
     // 3. Run auto-pipeline resolution under the cache lock.  This is the
     //    same code path cmd_serve's startup pre-warm dispatched against;
