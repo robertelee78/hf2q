@@ -254,12 +254,16 @@ impl Conversations {
     }
 
     /// Let a slot hold `rows` rows. A cache grows with its conversation: a
-    /// whole context would take seconds to set up and tens of gigabytes.
+    /// whole context would take seconds to set up and tens of gigabytes. Near
+    /// its end it grows by one plane per window, so that no answer pauses.
     pub(super) fn reserve(&mut self, device: &MlxDevice, i: usize, rows: usize) -> Result<()> {
         let context = self.context;
         let cache = self.slots[i].cache()?;
-        if cache.capacity() < rows.min(context) {
-            cache.grow(device, room(rows, context))?;
+        let have = cache.capacity();
+        if have < rows.min(context) {
+            cache.grow(device, room(rows, context), usize::MAX)?;
+        } else if have < context && rows > have - have / 16 {
+            cache.grow(device, (2 * have).min(context), 1)?;
         }
         Ok(())
     }

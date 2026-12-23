@@ -279,7 +279,7 @@ impl Cache {
             }
             let dst = storage.write()?;
             ensure!(
-                dst.len() == plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
+                dst.len() >= plane.capacity(self.capacity, self.plan.packed) * plane.row_bytes,
                 "Qwen4 destination extent mismatch"
             );
             slices.push(dst);
@@ -330,23 +330,28 @@ impl Cache {
         Ok(branch)
     }
 
-    /// Room for `capacity` rows. One plane after the other, so there is never
-    /// a second copy of the whole conversation.
-    pub fn grow(&mut self, device: &MlxDevice, capacity: usize) -> Result<()> {
-        let owned = self.plan.bytes(capacity, true)?;
+    /// Room for `capacity` rows, after enough calls: each one moves `planes`
+    /// planes at most, and there is never a second copy of the whole
+    /// conversation. New memory is zeroed, which takes most of the time.
+    pub fn grow(&mut self, device: &MlxDevice, capacity: usize, planes: usize) -> Result<()> {
+        let mut left = planes;
         for i in 0..self.storage.len() {
             let plane = self.plan.planes[i];
             let rows = plane.capacity(capacity, self.plan.packed);
-            if rows == plane.capacity(self.capacity, self.plan.packed) {
+            if self.storage[i].read()?.len() >= rows * plane.row_bytes {
                 continue;
             }
+            if left == 0 {
+                return Ok(());
+            }
+            left -= 1;
             let mut next = Storage::new(Backend::Metal(device), plane, rows)?;
             let old = self.visible(i)?;
             next.write()?[..old.len()].copy_from_slice(old);
             self.storage[i] = next;
         }
+        self.owned = self.plan.bytes(capacity, true)?;
         self.capacity = capacity;
-        self.owned = owned;
         Ok(())
     }
 }
