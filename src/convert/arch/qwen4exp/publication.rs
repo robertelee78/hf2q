@@ -85,6 +85,7 @@ fn receipt(
     Ok(data)
 }
 
+/// Returns the size of the GGUF files it plans or writes.
 pub(crate) fn convert(
     family: &str,
     root: &Path,
@@ -92,7 +93,7 @@ pub(crate) fn convert(
     output: &Path,
     text_only: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<u64> {
     ensure!(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         "Qwen4 conversion is experimental; set HF2Q_UNSAFE_EXPERIMENTS=1"
@@ -153,7 +154,7 @@ pub(crate) fn convert(
     let Some(workspace) = workspace else {
         eprintln!("hf2q convert dry-run: profile={} text-members={} paired-projector={} GGUF bytes={bytes} payload-chunk-bound={CHUNK}",
             name, layout.text.len(), !text_only);
-        return Ok(());
+        return Ok(bytes);
     };
     check_conversion_output_preflight(REPOSITORY, output, bytes + RECEIPT_BOUND + (1 << 20))?;
     hf::verify_shards(&mut source.shards, &pins)?;
@@ -225,7 +226,7 @@ pub(crate) fn convert(
     }
     eprintln!("hf2q convert: profile={} GGUF bytes={bytes} payload-chunk-bound={CHUNK} text-set-sha256={} descriptor={} manifest={}",
         name, published.text_set_identity(), published.descriptor_path().display(), published.manifest_path().display());
-    Ok(())
+    Ok(bytes)
 }
 
 fn verify_catalog(members: &[super::layout::Member<'_>], file: &GgufFile) -> Result<()> {
