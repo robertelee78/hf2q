@@ -39,7 +39,7 @@ fn served_verify_rows_and_all_retained_prefixes() -> Result<()> {
     let draft = draft.context("missing bound draft")?;
     let opts = EncodeOptions::new(ThinkingMode::Chat);
     let prefill = |s: &mut PrefixSession, ids: &[u32]| {
-        s.prefill_with(ids, &opts, None, None, |model, chunk, left, scratch| {
+        s.prefill_with(ids, &opts, None, &Default::default(), |model, chunk, left, scratch| {
             model.prompt_chunk(chunk, &[], left, Some(&draft), scratch)
         })
     };

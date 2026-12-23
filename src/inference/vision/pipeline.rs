@@ -33,16 +33,16 @@ pub const DEFAULT_VISION_EMBEDDING_CACHE_BYTES: usize = 512 * 1024 * 1024;
 /// soft-token splice needs.
 #[derive(Debug, Clone)]
 pub struct VisionPipelineOutput {
-    /// Stable identity of the exact post-preprocessing tensors and geometry
-    /// consumed by the vision graph. Unlike projected embeddings, this is
-    /// independent of harmless GPU floating-point scheduling differences and
-    /// is therefore safe to use for prompt/KV cache affinity.
-    pub input_fingerprint: [u8; 32],
+    /// Stable identity of each image's exact post-preprocessing tensors and
+    /// geometry. Unlike projected embeddings, this is independent of harmless
+    /// GPU floating-point scheduling differences and is therefore safe to use
+    /// for prompt/KV cache affinity.
+    pub input_fingerprints: Vec<[u8; 32]>,
     /// One projected embedding tensor per input image. For Gemma4-family
     /// arches each tensor has length `n_image_tokens * hidden`. For
     /// Qwen3-VL the per-row stride includes DeepStack residuals so each
     /// tensor has length `n_image_tokens * hidden * (1 + N_deepstack)`.
-    pub embeddings: Arc<Vec<Vec<f32>>>,
+    pub embeddings: Vec<Arc<Vec<f32>>>,
     /// Vision family tag (Gemma vs Qwen3Vl vs Unknown) — drives prompt
     /// placeholder syntax + token-id lookup.
     pub family: VisionFamily,
@@ -56,8 +56,8 @@ pub struct VisionPipelineOutput {
     pub forward_ms: u64,
 }
 
-/// Projector-local, bounded cache entry for one exact preprocessed image
-/// batch. `output.forward_ms` records the original computation; cache hits
+/// Projector-local, bounded cache entry for one exact preprocessed image.
+/// `output.forward_ms` records the original computation; cache hits
 /// return a clone with `forward_ms = 0` so request telemetry distinguishes
 /// reuse from a fresh GPU forward.
 #[derive(Debug, Clone)]
@@ -265,8 +265,10 @@ impl VisionPipelineOutput {
     }
 }
 
-/// Run the GPU ViT forward over a batch of preprocessed `VisionInput`s
-/// and return the projected embeddings + family-derived bookkeeping.
+/// Run the GPU ViT forward over preprocessed `VisionInput`s and return the
+/// projected embeddings + family-derived bookkeeping. Each image is cached by
+/// itself: the next picture of a conversation does not compute the earlier
+/// ones again.
 ///
 /// Errors:
 /// - GPU dispatch failure (kernel compile error, OOM, NaN guard).
@@ -295,17 +297,31 @@ pub fn run_vit_forward_cancellable(
         !cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)),
         "request_cancelled: vision preparation was abandoned"
     );
-    if preprocessed_inputs.is_empty() {
-        return Ok(VisionPipelineOutput {
-            input_fingerprint: vision_input_cache_key(preprocessed_inputs, hidden_size),
-            embeddings: Arc::new(Vec::new()),
-            family: mmproj.arch.vision_family(),
-            per_row_floats: hidden_size,
-            qwen3vl_image_grids: Vec::new(),
-            forward_ms: 0,
-        });
+    let mut all = VisionPipelineOutput {
+        input_fingerprints: Vec::new(),
+        embeddings: Vec::new(),
+        family: mmproj.arch.vision_family(),
+        per_row_floats: hidden_size,
+        qwen3vl_image_grids: Vec::new(),
+        forward_ms: 0,
+    };
+    for input in preprocessed_inputs {
+        let one = run_one_image(std::slice::from_ref(input), mmproj, hidden_size, cancelled)?;
+        all.input_fingerprints.extend(one.input_fingerprints);
+        all.embeddings.extend(one.embeddings);
+        all.per_row_floats = one.per_row_floats;
+        all.qwen3vl_image_grids.extend(one.qwen3vl_image_grids);
+        all.forward_ms += one.forward_ms;
     }
+    Ok(all)
+}
 
+fn run_one_image(
+    preprocessed_inputs: &[VisionInput],
+    mmproj: &LoadedMmproj,
+    hidden_size: usize,
+    cancelled: Option<&AtomicBool>,
+) -> Result<VisionPipelineOutput> {
     let cache_key = vision_input_cache_key(preprocessed_inputs, hidden_size);
     if let Some(output) = mmproj.vision_cache.reserve_or_hit(cache_key, cancelled)? {
         tracing::info!(
@@ -390,8 +406,8 @@ pub fn run_vit_forward_cancellable(
         );
 
         Ok(VisionPipelineOutput {
-            input_fingerprint: cache_key,
-            embeddings: Arc::new(embeddings),
+            input_fingerprints: vec![cache_key],
+            embeddings: embeddings.into_iter().map(Arc::new).collect(),
             family,
             per_row_floats,
             qwen3vl_image_grids,
@@ -446,7 +462,7 @@ pub fn run_vit_forward_cancellable(
 pub fn expand_image_placeholders(
     tokenizer: &Tokenizer,
     prompt_tokens: &[u32],
-    embeddings: &[Vec<f32>],
+    embeddings: &[Arc<Vec<f32>>],
     family: VisionFamily,
     per_row_floats: usize,
     hidden_size: usize,
@@ -620,8 +636,8 @@ mod tests {
 
     fn cached_output(key: [u8; 32], values: Vec<f32>) -> VisionPipelineOutput {
         VisionPipelineOutput {
-            input_fingerprint: key,
-            embeddings: Arc::new(vec![values]),
+            input_fingerprints: vec![key],
+            embeddings: vec![Arc::new(values)],
             family: VisionFamily::Gemma,
             per_row_floats: 1,
             qwen3vl_image_grids: Vec::new(),
@@ -641,7 +657,7 @@ mod tests {
             .reserve_or_hit(key, None)
             .expect("lookup")
             .expect("cache hit");
-        assert!(Arc::ptr_eq(&output.embeddings, &hit.embeddings));
+        assert!(Arc::ptr_eq(&output.embeddings[0], &hit.embeddings[0]));
         assert_eq!(hit.forward_ms, 0);
     }
 

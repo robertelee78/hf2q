@@ -145,7 +145,7 @@ fn serial_preference(
                 // identity (`preferred_gemma4_slot_for_request`).
                 let identity = anchor
                     .as_ref()
-                    .is_some_and(|anchor| anchor.vision_fingerprint.is_none());
+                    .is_some_and(|anchor| anchor.pictures.is_empty());
                 (
                     index,
                     if identity { retained.as_slice() } else { &[] },
@@ -712,7 +712,7 @@ pub(super) fn capture_boundary_anchor(
     Ok(kv.map(|kv| Gemma4PromptAnchor {
         prompt_tokens: lane.prompt[..lane.shape.boundary].to_vec(),
         kv,
-        vision_fingerprint: None,
+        pictures: Default::default(),
     }))
 }
 
@@ -1137,7 +1137,7 @@ fn publish(
         finish_gemma4_operator_request(handle, "cancelled");
         slot_fire_done(reply, state.finish(registration), true);
     } else if state.finished_at_seed() {
-        retained_tokens[slot] = state.retained_prefix();
+        state.retain(&mut retained_tokens[slot], &mut prompt_anchors[slot]);
         record_retained_slot_kv(
             scheduler,
             handle,
@@ -1225,7 +1225,7 @@ mod tests {
                         &anchors,
                         &[None, None, None, None],
                         prompt,
-                        None,
+                        &Default::default(),
                     )
                     .map(|preference| preference.slot),
                 );
