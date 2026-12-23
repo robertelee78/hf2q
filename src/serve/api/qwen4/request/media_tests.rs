@@ -78,6 +78,7 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
     );
     let plan: Value = serde_json::from_slice(&plan)?;
     let admission = media::Admission {
+        video: true,
         staging_bytes: 640 << 20,
         cancelled: &|| false,
     };
@@ -167,6 +168,7 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
         Some("context_length_exceeded")
     );
     let limited = media::Admission {
+        video: true,
         staging_bytes: 1024,
         cancelled: &|| false,
     };

@@ -1,8 +1,8 @@
 //! The G2 device, reader, weights and caches never leave their owning thread.
-use super::{request, slot::Slot, Decode, GenerationEvent, Graph, Job, Vocabulary};
+use super::{request, slot::Slot, vision::{Features, Vision}, Decode, GenerationEvent, Graph, Job, Vocabulary};
 use crate::{
     core::qwen4_encoding::{Qwen4Tokenizer, Span, VOCAB},
-    inference::models::qwen4exp::{cache, forward, mtp, ple},
+    inference::models::qwen4exp::{cache, files, forward, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -19,11 +19,13 @@ use tokio::sync::mpsc;
 
 struct Lane<'d> {
     device: &'d MlxDevice,
-    descriptor: &'d mtp::Descriptor,
+    descriptor: &'d files::Descriptor,
     projector: [u8; 32],
     graph: forward::Graph<'d>,
     table: ple::Reader<'d>,
     slot: Slot,
+    vision: Vision<'d>,
+    features: Features,
     pending: usize,
     shutdown: &'d AtomicBool,
     namespace: [u8; 32],
@@ -72,6 +74,8 @@ impl<'d> Lane<'d> {
                 runtime.anchor,
                 runtime.archive.as_ref(),
             ),
+            vision: Vision::new(source.files().projector()),
+            features: Features::default(),
             pending: runtime.pending,
             shutdown,
             namespace: [0; 32],
@@ -95,12 +99,14 @@ impl<'d> Lane<'d> {
         let cache = self.slot.cache()?;
         let start = cache.progress().target.physical;
         tokens(&mut self.tokens, start, ids, &req.media.spans);
+        self.vision
+            .gather(&req.media, start..start + ids.len(), &mut self.features)?;
         // A native failure can invalidate device state. Decoder/protocol
         // failures are lane-local and only invalidate the active transaction.
         self.fatal = true;
         let window = forward::Window {
             tokens: &self.tokens,
-            media: forward::Media::default(),
+            media: self.features.window(),
             pending_limit: self.pending,
             cancel: self.shutdown,
         };
@@ -126,6 +132,7 @@ impl Graph for Lane<'_> {
         cancel: &dyn Fn() -> bool,
     ) -> Result<(usize, &mut [f32])> {
         let ids = &req.prompt;
+        self.features = Features::default();
         let cached = self.slot.begin(
             self.device,
             self.descriptor,
@@ -180,6 +187,7 @@ pub(super) fn run(
             &shutdown,
             &mut lane.graph,
             &mut lane.table,
+            &mut lane.vision,
             jobs,
             ready,
         );
@@ -214,6 +222,7 @@ pub(in crate::serve) fn generate(
         runtime.context,
         &ServerConfig::default(),
         &vocab,
+        false,
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
     let device = MlxDevice::new()?;

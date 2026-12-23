@@ -1,5 +1,5 @@
-//! Source partition → destination order. No floating-point decode, even for
-//! vectors. The SHA-256 of the expected header + source stream + alignment
+//! Source partition → destination order. BF16 tensors are copied bit for bit;
+//! the small F32 ones are converted value by value and read back. The SHA-256 of the expected header + source stream + alignment
 //! must match the seal of the finalized, independently read output inode.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::backends::gguf::types::{MetaValue as M, ALIGNMENT};
 use crate::convert::cli_driver::split_transaction::{GenerationWorkspace, SealedBundleMember};
 
-use super::catalog::{Mapping, Tensor};
+use super::catalog::{Mapping, Order, Store, Tensor};
 use super::hf::Source;
 use super::layout::{Destination, Fields, Member};
 
@@ -24,8 +24,10 @@ fn stripes(
     dest: Destination<'_>,
     mut emit: impl FnMut(&Tensor, usize, usize) -> Result<()>,
 ) -> Result<()> {
+    // Every source tensor here is BF16; an output can be wider.
+    let bytes = |tensor: &Tensor| tensor.elements() * 2;
     match dest.mapping {
-        Mapping::One { source, .. } => emit(source, 0, source.bytes())?,
+        Mapping::One { source, .. } => emit(source, 0, bytes(source))?,
         Mapping::Join {
             sources,
             axis,
@@ -34,7 +36,7 @@ fn stripes(
             let outer = output.shape[..*axis].iter().product::<usize>();
             for row in 0..outer {
                 for source in sources {
-                    let width = source.bytes() / outer;
+                    let width = bytes(source) / outer;
                     emit(source, row * width, width)?;
                 }
             }
@@ -45,20 +47,71 @@ fn stripes(
             outputs,
         } => {
             let outer = source.shape[..*axis].iter().product::<usize>();
-            let stride = source.bytes() / outer;
+            let stride = bytes(source) / outer;
             let start = outputs[..dest.index]
                 .iter()
-                .map(Tensor::bytes)
+                .map(bytes)
                 .sum::<usize>()
                 / outer;
-            let width = dest.tensor().bytes() / outer;
+            let width = bytes(dest.tensor()) / outer;
             for row in 0..outer {
                 emit(source, row * stride + start, width)?;
+            }
+        }
+        Mapping::Heads { sources, orders, .. } => {
+            for (source, order) in sources.iter().zip(orders) {
+                // Source head behind head `i` of the shared layout.
+                let grouped = |i: usize, heads: usize| i % (heads / 2) * 2 + i / (heads / 2);
+                let rows = source.shape[0];
+                let row = bytes(source) / rows;
+                match *order {
+                    Order::Same => emit(source, 0, bytes(source))?,
+                    Order::Rows { from, head } => {
+                        if from != 0 {
+                            emit(source, 0, from * row)?;
+                        }
+                        let heads = (rows - from) / head;
+                        for i in 0..heads {
+                            emit(source, (from + grouped(i, heads) * head) * row, head * row)?;
+                        }
+                    }
+                    Order::Columns { head } => {
+                        let heads = row / 2 / head;
+                        for r in 0..rows {
+                            for i in 0..heads {
+                                emit(source, r * row + grouped(i, heads) * head * 2, head * 2)?;
+                            }
+                        }
+                    }
+                }
             }
         }
         Mapping::Control { .. } => anyhow::bail!("integer PLE controls are not BF16 tensors"),
     }
     Ok(())
+}
+
+/// Write one chunk of BF16 source values the way `store` holds them. Returns
+/// how many of them the reader will not get back exactly.
+fn convert(store: Store, source: &[u8], out: &mut Vec<u8>) -> usize {
+    out.clear();
+    if store == Store::Bf16 {
+        out.extend_from_slice(source);
+        return 0;
+    }
+    let mut lost = 0;
+    for bytes in source.chunks_exact(2) {
+        let value = half::bf16::from_le_bytes([bytes[0], bytes[1]]);
+        let x = value.to_f32();
+        let (stored, read) = match store {
+            Store::OnePlus => (1.0 + x, (1.0 + x) - 1.0),
+            Store::MinusExp => (-x.exp(), x.exp().ln()),
+            _ => (x, x),
+        };
+        lost += usize::from(half::bf16::from_f32(read) != value);
+        out.extend_from_slice(&stored.to_le_bytes());
+    }
+    lost
 }
 
 fn chunks(
@@ -127,14 +180,16 @@ pub(super) struct StoredTensor {
     absolute_offset: u64,
     bytes: usize,
     sha256: String,
+    /// Source values that the shared layout rounds (1 + w, -exp(A_log)).
+    pub rounded: usize,
 }
 
 impl StoredTensor {
-    pub(super) fn into_digest(self) -> (String, String) {
-        (self.name, self.sha256)
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    fn new(member: &Member<'_>, dest: Destination<'_>, absolute_offset: u64, hash: Sha256) -> Self {
+    fn new(member: &Member<'_>, dest: Destination<'_>, absolute_offset: u64, hash: Sha256, rounded: usize) -> Self {
         Self {
             member: member.name.clone(),
             name: dest.tensor().name.clone(),
@@ -147,14 +202,14 @@ impl StoredTensor {
             absolute_offset,
             bytes: dest.tensor().bytes(),
             sha256: hex::encode(hash.finalize()),
+            rounded,
         }
     }
 }
 
-/// Hash exactly the same byte ranges on both sides of the conversion. The
-/// reader walks physical GGUF members, never reopens the HF checkpoint.
 pub(super) struct Stream {
     scratch: Vec<u8>,
+    stored: Vec<u8>,
     pub tensors: Vec<StoredTensor>,
 }
 
@@ -162,6 +217,7 @@ impl Stream {
     pub fn new() -> Self {
         Self {
             scratch: vec![0; CHUNK],
+            stored: Vec::new(),
             tensors: Vec::new(),
         }
     }
@@ -183,19 +239,21 @@ impl Stream {
         for (index, &dest) in member.outputs.iter().enumerate() {
             writer.begin_tensor_payload(index)?;
             let mut tensor = Sha256::new();
+            let mut rounded = 0;
             stripes(dest, |input, start, len| {
                 let (file, base) = source.region(input)?;
                 chunks(file, base + start as u64, len, &mut self.scratch, |chunk| {
-                    writer.write_tensor_payload_chunk(index, chunk)?;
-                    hash.update(chunk);
-                    tensor.update(chunk);
+                    rounded += convert(dest.tensor().store, chunk, &mut self.stored);
+                    writer.write_tensor_payload_chunk(index, &self.stored)?;
+                    hash.update(&self.stored);
+                    tensor.update(&self.stored);
                     Ok(())
                 })
                 .with_context(|| format!("streaming {}", input.name))
             })?;
             writer.finish_tensor_payload(index)?;
             self.tensors
-                .push(StoredTensor::new(member, dest, offset, tensor));
+                .push(StoredTensor::new(member, dest, offset, tensor, rounded));
             let end = offset + dest.tensor().bytes() as u64;
             offset = end.next_multiple_of(ALIGNMENT);
             hash.update(&[0; 32][..(offset - end) as usize]);
@@ -209,52 +267,6 @@ impl Stream {
             member.name
         );
         Ok(seal)
-    }
-
-    pub fn verify(&mut self, member: &Member<'_>, file: &File, digest: &str) -> Result<()> {
-        let header = member.header()?;
-        ensure!(
-            file.metadata()?.len() == member.bytes(&header)?,
-            "wrong {} extent",
-            member.name
-        );
-        let mut offset = 0u64;
-        let mut hash = Sha256::new();
-        for part in header.chunks(CHUNK) {
-            file.read_exact_at(&mut self.scratch[..part.len()], offset)?;
-            ensure!(
-                &self.scratch[..part.len()] == part,
-                "{}: noncanonical GGUF header",
-                member.name
-            );
-            hash.update(part);
-            offset += part.len() as u64;
-        }
-        for &dest in &member.outputs {
-            let mut tensor = Sha256::new();
-            let size = dest.tensor().bytes();
-            chunks(file, offset, size, &mut self.scratch, |chunk| {
-                hash.update(chunk);
-                tensor.update(chunk);
-                Ok(())
-            })?;
-            self.tensors
-                .push(StoredTensor::new(member, dest, offset, tensor));
-            let end = offset + size as u64;
-            offset = end.next_multiple_of(ALIGNMENT);
-            let pad = &mut self.scratch[..(offset - end) as usize];
-            if !pad.is_empty() {
-                file.read_exact_at(pad, end)?;
-                ensure!(pad.iter().all(|&b| b == 0), "nonzero GGUF padding");
-                hash.update(pad);
-            }
-        }
-        ensure!(
-            hex::encode(hash.finalize()) == digest,
-            "{}: split SHA-256 mismatch",
-            member.name
-        );
-        Ok(())
     }
 }
 

@@ -92,6 +92,8 @@ impl Media {
 pub(super) struct Admission<'a> {
     pub staging_bytes: usize,
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
+    /// Video needs a decoder qualification of its own.
+    pub video: bool,
 }
 
 enum Input {
@@ -167,7 +169,8 @@ impl<'a> Plans<'a> {
         let Some(Admission {
             staging_bytes,
             cancelled,
-        }) = admission
+            ..
+        }) = admission.filter(|a| a.video || videos.is_empty())
         else {
             return Err(if let Some(v) = videos.first() {
                 refused(&v.param, Refusal::Unsupported)

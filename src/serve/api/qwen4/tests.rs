@@ -166,7 +166,7 @@ fn prepare(vocab: &Vocabulary, config: &ServerConfig, fields: Value) -> Result<R
     body.as_object_mut()
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
-    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab)
+    request::prepare(&serde_json::to_vec(&body)?, "chat", 8192, config, vocab, false)
         .map_err(|e| anyhow::anyhow!("{:?}", e.error))
 }
 
@@ -504,7 +504,7 @@ async fn ordinary_http_rejects_bad_controls_and_cancels_queued_stream() -> Resul
 }
 
 #[test]
-#[ignore = "exclusive B1 Metal worker; HF2Q_QWEN4_L2_OFFICIAL and HF2Q_QWEN4_SOURCE"]
+#[ignore = "exclusive Metal worker; HF2Q_QWEN4_L2_OFFICIAL (any Qwen4 GGUF) and HF2Q_QWEN4_SOURCE"]
 fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
     use crate::inference::models::qwen4exp::ple;
     use crate::serve::{
@@ -524,10 +524,8 @@ fn shared_failure_closes_worker_and_every_waiting_response() -> Result<()> {
         ..Default::default()
     };
     assert_eq!(resident_memory::process().total(), 0);
-    let expected = hex::decode("3f4a5a6ee7c64b8981f673425568ad5ed9ee445d4901151b10d6e2ad8f21ace3")?
-        .try_into()
-        .unwrap();
-    let mut runtime = qwen4_admission::activate(&path, &config, expected, u64::MAX)?;
+    let files = Arc::new(qwen4_admission::open(&path, None)?.files);
+    let mut runtime = qwen4_admission::activate(files, &path, &config, u64::MAX)?;
     // Force a real cache-transaction failure after the joined native head.
     // This is not a production fault switch and does not change any kernel.
     runtime.pending = 0;

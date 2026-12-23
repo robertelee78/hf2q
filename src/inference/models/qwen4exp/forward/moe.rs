@@ -145,7 +145,7 @@ fn routed<S>(
 }
 
 pub(super) fn apply<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
-    if b.h == 2048 && b.dtype == DType::BF16 && x.len() > b.h {
+    if b.h == 2048 && b.dtype == DType::BF16 && (x.len() > b.h || b.weights.blocks().is_some()) {
         return single::wide::shared_rows(b, x);
     }
     let shared = {

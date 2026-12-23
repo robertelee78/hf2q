@@ -1,14 +1,19 @@
+use super::super::{
+    files::{Descriptor, Files, Stored},
+    layout::{self, ExpertBank, Experts, Matrix},
+};
 use super::*;
-use crate::convert::arch::qwen4exp::VerifiedSet;
+use mlx_native::ops::grouped_delta::single::{ExactExperts, ExactProjection, Kernels, Projection};
+use mlx_native::GgmlType;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Refusal {
-    #[error("invalid Qwen4 graph source or missing authenticated companion")]
+    #[error("incomplete Qwen4 graph weights")]
     Artifact,
     #[error("unsupported Qwen4 target graph profile")]
     Profile,
-    #[error("Qwen4 target weights exceed placement budget")]
+    #[error("the Qwen4 model does not fit in the memory set aside for it")]
     Placement,
     #[error("invalid or mismatched Qwen4 target history")]
     History,
@@ -17,19 +22,18 @@ pub enum Refusal {
 }
 
 pub struct Source {
-    set: Arc<VerifiedSet>,
-    pub(super) descriptor: mtp::Descriptor,
+    files: Arc<Files>,
+    pub(super) descriptor: Descriptor,
     pub table: ple::Descriptor,
 }
 
-use mlx_native::ops::grouped_delta::single::{ExactExperts, ExactProjection, Kernels, Projection};
-
 #[derive(Default)]
 pub(super) struct Bank {
-    tensors: HashMap<String, MlxBuffer>,
-    // At most one eligible projection per bank: QKV, sparse query or untied head.
-    exact: Option<(String, ExactProjection)>,
+    tensors: HashMap<&'static str, MlxBuffer>,
+    // At most one eligible projection per bank: QKV, sparse query or head.
+    exact: Option<(&'static str, ExactProjection)>,
     experts: Option<ExactExperts>,
+    blocks: Option<Blocks>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Weights<'a>(pub &'a Bank);
@@ -38,11 +42,15 @@ impl<'a> Weights<'a> {
         self.0
             .exact
             .as_ref()
-            .filter(|(key, _)| key == suffix)
+            .filter(|(key, _)| *key == suffix)
             .map(|(_, projection)| projection)
     }
     pub(super) fn experts(self) -> Option<&'a ExactExperts> {
         self.0.experts.as_ref()
+    }
+    /// Experts that run in the block format of the file.
+    pub(super) fn blocks(self) -> Option<&'a Blocks> {
+        self.0.blocks.as_ref()
     }
     pub fn get(self, suffix: &str) -> Result<&'a MlxBuffer> {
         self.0
@@ -52,122 +60,178 @@ impl<'a> Weights<'a> {
     }
 }
 
-// Use the same ownership boundary for the admission ledger and the loader.
-// The appended block belongs to MTP, not to the target's prepared projections.
-fn target_key<'a>(
-    name: &'a str,
-    block: usize,
-    only: Option<&[usize]>,
-) -> Result<Option<(usize, &'a str)>> {
-    if name == ple::TABLE {
-        return Ok(None);
-    }
-    let Some(rest) = name.strip_prefix("blk.") else {
-        return Ok(Some((block, name)));
-    };
-    let (index, suffix) = rest.split_once('.').context(Refusal::Artifact)?;
-    let index = index.parse::<usize>()?;
-    ensure!(index <= block, Refusal::Artifact);
-    Ok((index != block && only.is_none_or(|ids| ids.contains(&index))).then_some((index, suffix)))
+/// One expert projection of a layer, mapped from the file as it is.
+pub(super) struct Quantized {
+    pub blocks: MlxBuffer,
+    pub ty: GgmlType,
+    /// Bytes from one expert to the next.
+    pub stride: u64,
+    pub rows: u32,
+    pub width: u32,
 }
 
-// C2 has verified every shape and storage type. Classify each target matrix
-// once by its authenticated profile, source dtype and projection geometry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
-    Mapped,
-    Panel,
-    Exact,
+pub(super) struct Blocks {
+    pub gate: Quantized,
+    pub up: Quantized,
+    pub down: Quantized,
 }
 
-fn ordered_profile(file: &mlx_native::GgufFile) -> bool {
-    file.metadata_string("hf2q.qwen4.profile") == Some("qwen4exp-bf16")
-        && file.metadata_u32("qwen4exp.embedding_length") == Some(2048)
+/// How the graph wants to see a weight.
+enum Form {
+    Dense(Matrix),
+    Panel(Matrix),
+    Exact(Matrix),
+    Mapped(Experts),
 }
 
-fn layout(ordered: bool, key: &str, ty: mlx_native::GgmlType, shape: &[usize]) -> Layout {
-    if !ordered || ty != mlx_native::GgmlType::BF16 {
-        return Layout::Mapped;
-    }
-    match key {
-        "attn_qkv.weight" | "attn_q.weight" | "output.weight" | "ffn_gate_up_exps.weight"
-            if shape.last() == Some(&2048) =>
-        {
-            Layout::Exact
+struct Item {
+    layer: usize,
+    key: &'static str,
+    shape: Vec<usize>,
+    form: Form,
+}
+
+struct Plan {
+    items: Vec<Item>,
+    embedding: Stored,
+    bytes: usize,
+    largest: usize,
+}
+
+fn page() -> Result<usize> {
+    // SAFETY: sysconf reads one scalar system parameter; no pointers.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    ensure!(page.is_power_of_two(), "invalid Qwen4 page size");
+    Ok(page)
+}
+
+// A mapped root owns its containing pages, including an unaligned prefix.
+fn mapped_bytes(stored: &Stored, rows: usize, page: usize) -> usize {
+    (rows * stored.row_bytes + stored.offset(0) as usize % page).next_multiple_of(page)
+}
+
+impl Plan {
+    fn new(files: &Files, dtype: DType, only: Option<&[usize]>) -> Result<Self> {
+        let g = files.geometry();
+        let page = page()?;
+        let native = dtype == DType::BF16 && g.hidden == 2048;
+        let embedding = layout::embedding(files)?;
+        let mut plan = Self {
+            items: Vec::new(),
+            bytes: mapped_bytes(&embedding, VOCAB, page),
+            largest: 0,
+            embedding,
+        };
+        for layer in 0..=g.layers {
+            if layer < g.layers && only.is_some_and(|ids| !ids.contains(&layer)) {
+                continue;
+            }
+            for m in layout::matrices(files, layer)? {
+                let form = match m.key {
+                    "attn_qkv.weight" | "attn_q.weight" | "output.weight" if native => Form::Exact,
+                    "attn_gate.weight" | "ssm_out.weight" | "attn_output.weight" if native => {
+                        Form::Panel
+                    }
+                    _ => Form::Dense,
+                };
+                plan.widened(layer, m.shape(), form(m), dtype, page);
+            }
+            if layer == g.layers {
+                continue;
+            }
+            let experts = layout::experts(files, layer)?;
+            if native && experts.packed() {
+                let bytes = [&experts.gate, &experts.up, &experts.down]
+                    .map(|b| mapped_bytes(&b.stored, experts.count * b.stride, page));
+                plan.bytes += bytes.iter().sum::<usize>();
+                plan.largest = plan.largest.max(bytes.into_iter().max().unwrap_or(0));
+                plan.items.push(Item {
+                    layer,
+                    key: "",
+                    shape: Vec::new(),
+                    form: Form::Mapped(experts),
+                });
+                continue;
+            }
+            for (m, exact) in [(experts.gate_up(), true), (experts.down(), false)] {
+                let shape = vec![experts.count, m.rows / experts.count, m.width];
+                let form = match (native, exact) {
+                    (true, true) => Form::Exact(m),
+                    (true, false) => Form::Panel(m),
+                    _ => Form::Dense(m),
+                };
+                plan.widened(layer, shape, form, dtype, page);
+            }
         }
-        "attn_gate.weight" | "ssm_out.weight" | "attn_output.weight" | "ffn_down_exps.weight" => {
-            Layout::Panel
-        }
-        _ => Layout::Mapped,
+        Ok(plan)
+    }
+
+    fn widened(
+        &mut self,
+        layer: usize,
+        shape: Vec<usize>,
+        form: Form,
+        dtype: DType,
+        page: usize,
+    ) {
+        let (Form::Dense(m) | Form::Panel(m) | Form::Exact(m)) = &form else {
+            return;
+        };
+        let bytes = m.rows * m.width * dtype.size_of();
+        // The ordinary reservation covers even an all-literal exact payload;
+        // its tags come on top. While preparing one matrix at a time, the
+        // original panel (at most 1 GiB) and the startup probes use the
+        // otherwise idle 2 GiB graph workspace.
+        let tags = match form {
+            Form::Exact(_) => (bytes / 256).next_multiple_of(page),
+            _ => 0,
+        };
+        let root = bytes.next_multiple_of(page);
+        self.bytes += root + tags;
+        self.largest = self.largest.max(root);
+        self.items.push(Item {
+            layer,
+            key: m.key,
+            shape,
+            form,
+        });
     }
 }
 
-impl Layout {
-    fn extra_bytes(self, bytes: usize, page: usize) -> Result<usize> {
-        if self == Self::Exact {
-            (bytes / 256)
-                .checked_next_multiple_of(page)
-                .context(Refusal::Placement)
-        } else {
-            Ok(0)
-        }
-    }
-}
+const VOCAB: usize = crate::core::qwen4_encoding::VOCAB as usize;
 
 impl Source {
-    // The ordinary matrix reservation covers even an all-literal payload.
-    // Add page-rounded tags. While preparing one matrix at a time, the
-    // original panel (at most 1 GiB) and startup probes use the otherwise
-    // idle 2 GiB graph workspace. No original panel survives the iteration.
-    pub(crate) fn exact_planes(
-        set: &VerifiedSet,
-        page: usize,
-        block: usize,
-        only: Option<&[usize]>,
-    ) -> Result<usize> {
-        let file = set.text();
-        let ordered = ordered_profile(file);
-        let mut bytes = 0usize;
-        for name in file.tensor_names() {
-            let Some((_, key)) = target_key(name, block, only)? else {
-                continue;
-            };
-            let info = file.tensor_info(name).context(Refusal::Artifact)?;
-            let charge = layout(ordered, key, info.ggml_type, &info.shape)
-                .extra_bytes(info.byte_len, page)?;
-            bytes = bytes.checked_add(charge).context(Refusal::Placement)?;
-        }
-        Ok(bytes)
-    }
     pub fn open(path: &Path) -> Result<Self> {
-        let set = Arc::new(VerifiedSet::open(path).context(Refusal::Artifact)?);
-        Self::from_verified(set)
+        Self::new(Arc::new(Files::open(path)?))
     }
 
-    pub(crate) fn from_verified(set: Arc<VerifiedSet>) -> Result<Self> {
-        // D1 binds generation-independent target and draft value pins, even
-        // when speculation is off. The table retains its own descriptor.
-        let draft = mtp::Source::from_verified(Arc::clone(&set)).context(Refusal::Profile)?;
-        let descriptor = draft.descriptor().clone();
-        let table = ple::Descriptor::from_set(&set)?;
+    pub(crate) fn new(files: Arc<Files>) -> Result<Self> {
         Ok(Self {
-            set,
-            descriptor,
-            table,
+            descriptor: files.descriptor().clone(),
+            table: ple::Descriptor::from_set(&files)?,
+            files,
         })
     }
 
-    pub fn descriptor(&self) -> &mtp::Descriptor {
+    pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
     }
 
+    pub(crate) fn files(&self) -> &Arc<Files> {
+        &self.files
+    }
+
+    /// Exactly what `load` will hold, known before anything is allocated.
+    pub(crate) fn weight_bytes(&self) -> Result<usize> {
+        Ok(Plan::new(&self.files, DType::BF16, None)?.bytes)
+    }
+
     // Unmapping a Metal root can leave its clean file pages on Darwin's
-    // active list. Hint only on the retired C2 body, using retained handles:
-    // shard zero is metadata and the last shard is the independent PLE table.
+    // active list. The hint is only for a model that is no longer loaded.
     #[cfg(target_os = "macos")]
     pub(crate) fn retire_weights(&self) -> Result<()> {
-        let text = self.set.text();
-        for index in 1..text.shard_count() - 1 {
+        let text = self.files.text();
+        for index in 0..text.shard_count() {
             let file = text.try_clone_shard_file(index)?;
             let map = memmap2::MmapOptions::new().map_raw_read_only(&file)?;
             // SAFETY: the temporary read-only view is never dereferenced or
@@ -196,116 +260,69 @@ impl Source {
             dtype == DType::BF16 || (d.hidden == 16 && dtype == DType::F32),
             Refusal::Profile
         );
-        let file = self.set.text();
-        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-        ensure!(page.is_power_of_two(), "invalid Qwen4 page size");
-        let ordered = dtype == DType::BF16 && ordered_profile(file);
-        let mut total = 0usize;
-        let mut plans = Vec::new();
-        for name in file.tensor_names() {
-            let Some((layer, key)) = target_key(name, d.block, only)? else {
-                continue;
-            };
-            let info = file.tensor_info(name).context(Refusal::Artifact)?;
-            let base = file
-                .shard_info(info.shard_index)
-                .context(Refusal::Artifact)?
-                .tensor_data_offset;
-            let root = if dtype == DType::BF16 {
-                info.byte_len + ((base + info.offset) % page as u64) as usize
-            } else {
-                info.byte_len * 2
-            }
-            .next_multiple_of(page);
-            let layout = layout(ordered, key, info.ggml_type, &info.shape);
-            let extra = layout.extra_bytes(info.byte_len, page)?;
-            total = total
-                .checked_add(root)
-                .and_then(|n| n.checked_add(extra))
-                .context(Refusal::Placement)?;
-            ensure!(
-                root <= device.metal_device().max_buffer_length() as usize && total <= limit,
-                Refusal::Placement
-            );
-            plans.push((name, layer, key, layout));
-        }
+        let plan = Plan::new(&self.files, dtype, only)?;
+        ensure!(
+            plan.largest <= device.metal_device().max_buffer_length() as usize
+                && plan.bytes <= limit,
+            Refusal::Placement
+        );
         let mut banks: Vec<Bank> = (0..=d.block).map(|_| Bank::default()).collect();
         let mut registry = KernelRegistry::new();
-        let mut packer = None;
-        for (name, layer, key, layout) in plans {
-            let value = if layout != Layout::Mapped {
-                let info = file.tensor_info(name).context(Refusal::Artifact)?;
-                let base = file
-                    .shard_info(info.shard_index)
-                    .context(Refusal::Artifact)?
-                    .tensor_data_offset;
-                let offset = base.checked_add(info.offset).context(Refusal::Artifact)?;
-                let bytes = info
-                    .shape
-                    .iter()
-                    .try_fold(2usize, |a, &n| a.checked_mul(n))
-                    .context(Refusal::Artifact)?;
-                ensure!(bytes == info.byte_len, Refusal::Profile);
-                let input = file.try_clone_shard_file(info.shard_index)?;
-                // Verification used a different open file description. Avoid
-                // caching a second body while filling the resident panels.
-                VerifiedSet::prepare_table_reads(&input)?;
-                // Borrow 2 MiB of graph workspace until loading finishes.
-                // Write each final panel on its device as we go, rather than
-                // faulting the whole CPU-filled body back in on first decode.
-                if packer.is_none() {
-                    packer = Some((
-                        Kernels::new(device, &mut registry)?,
-                        empty(device, DType::BF16, &[1 << 20])?,
-                    ));
+        let kernels = Kernels::new(device, &mut registry)?;
+        // Borrow 2 MiB of graph workspace until loading finishes. Write each
+        // final panel on its device as we go, rather than faulting the whole
+        // CPU-filled body back in on first decode.
+        let mut stage = empty(device, DType::BF16, &[1 << 20])?;
+        for item in plan.items {
+            let bank = &mut banks[item.layer];
+            let (matrix, exact) = match item.form {
+                Form::Mapped(experts) => {
+                    bank.blocks = Some(self.blocks(device, &experts)?);
+                    continue;
                 }
-                let (kernels, stage) = packer.as_mut().context(Refusal::Placement)?;
-                load_panels(device, &input, offset, &info.shape, kernels, stage)?
-            } else if dtype == DType::BF16 {
-                file.load_tensor_mapped(name, device)?
-            } else {
-                file.load_tensor_f32(name, device)?
-            };
-            ensure!(value.dtype() == dtype, Refusal::Profile);
-            if layout == Layout::Exact {
-                let (kernels, _) = packer.as_ref().context(Refusal::Placement)?;
-                let stored = if key == "ffn_gate_up_exps.weight" {
-                    let bank = ExactExperts::prepare(device, &mut registry, &value)?;
-                    // All operands were checked while packing. Exercise the
-                    // correction reader at both ends of the offset table.
-                    for expert in [0, 255usize] {
-                        let n = 1024 * 2048;
-                        let plane = value
-                            .slice_view((expert * n * 2) as u64, n)
-                            .with_shape(vec![64, 32, 16, 64])?;
-                        verify_exact(device, kernels, &plane, &bank.select(expert)?)?;
+                Form::Dense(m) => {
+                    let mut value = empty(device, dtype, &item.shape)?;
+                    if dtype == DType::BF16 {
+                        m.read(0, value.as_logical_mut_slice::<bf16>()?)?;
+                    } else {
+                        m.read(0, value.as_logical_mut_slice::<f32>()?)?;
                     }
-                    let bytes = bank.storage_bytes();
-                    ensure!(
-                        banks[layer].experts.replace(bank).is_none(),
-                        Refusal::Artifact
-                    );
-                    bytes
-                } else {
-                    let packed = ExactProjection::prepare(device, &mut registry, &value)?;
-                    verify_exact(device, kernels, &value, &packed)?;
-                    let bytes = packed.storage_bytes();
-                    ensure!(
-                        banks[layer]
-                            .exact
-                            .replace((key.to_owned(), packed))
-                            .is_none(),
-                        Refusal::Artifact
-                    );
-                    bytes
-                };
-                ensure!(
-                    stored <= value.data_byte_len() + value.data_byte_len() / 256,
-                    Refusal::Placement
-                );
+                    bank.tensors.insert(item.key, value);
+                    continue;
+                }
+                Form::Panel(m) => (m, false),
+                Form::Exact(m) => (m, true),
+            };
+            let value = load_panels(device, &matrix, &item.shape, &kernels, &mut stage)?;
+            if !exact {
+                bank.tensors.insert(item.key, value);
                 continue;
             }
-            banks[layer].tensors.insert(key.to_owned(), value);
+            let stored = if item.shape.len() == 3 {
+                let packed = ExactExperts::prepare(device, &mut registry, &value)?;
+                // All operands were checked while packing. Exercise the
+                // correction reader at both ends of the offset table.
+                for expert in [0, 255usize] {
+                    let n = 1024 * 2048;
+                    let plane = value
+                        .slice_view((expert * n * 2) as u64, n)
+                        .with_shape(vec![64, 32, 16, 64])?;
+                    verify_exact(device, &kernels, &plane, &packed.select(expert)?)?;
+                }
+                let bytes = packed.storage_bytes();
+                bank.experts = Some(packed);
+                bytes
+            } else {
+                let packed = ExactProjection::prepare(device, &mut registry, &value)?;
+                verify_exact(device, &kernels, &value, &packed)?;
+                let bytes = packed.storage_bytes();
+                bank.exact = Some((item.key, packed));
+                bytes
+            };
+            ensure!(
+                stored <= value.data_byte_len() + value.data_byte_len() / 256,
+                Refusal::Placement
+            );
         }
         Ok(Graph {
             dense: Dense::new(device),
@@ -313,8 +330,32 @@ impl Source {
             dtype,
             descriptor: d.clone(),
             banks,
-            weight_bytes: total,
-            paired: self.set.projector().is_some(),
+            table: plan.embedding.map(VOCAB)?,
+            embedding: plan.embedding,
+            weight_bytes: plan.bytes,
+            paired: self.files.projector().is_some(),
+        })
+    }
+
+    fn blocks(&self, device: &MlxDevice, e: &Experts) -> Result<Blocks> {
+        let map = |bank: &ExpertBank| -> Result<Quantized> {
+            let row = bank.stored.row_bytes;
+            let whole = self.files.text().load_tensor_mapped(&bank.name, device)?;
+            Ok(Quantized {
+                blocks: whole.slice_view(
+                    (bank.first * row) as u64,
+                    whole.data_byte_len() - bank.first * row,
+                ),
+                ty: bank.stored.ty,
+                stride: (bank.stride * row) as u64,
+                rows: bank.rows as u32,
+                width: bank.stored.width as u32,
+            })
+        };
+        Ok(Blocks {
+            gate: map(&e.gate)?,
+            up: map(&e.up)?,
+            down: map(&e.down)?,
         })
     }
 }
@@ -359,49 +400,29 @@ fn verify_exact(
     Ok(())
 }
 
-/// Consume an already authenticated tensor in contiguous chunks, not a
-/// second persistent mapping. The destination becomes the sole device root.
+/// Widen one matrix into device panels, a chunk at a time.
 fn load_panels(
     device: &MlxDevice,
-    file: &std::fs::File,
-    offset: u64,
+    matrix: &Matrix,
     shape: &[usize],
     kernels: &Kernels,
-    scratch: &mut MlxBuffer,
+    stage: &mut MlxBuffer,
 ) -> Result<MlxBuffer> {
-    use mlx_native::ops::grouped_delta::single::{panel_shape, PANEL_N};
-    use std::os::unix::fs::FileExt;
-    let layout = panel_shape(shape)?;
-    let packed = empty(device, DType::BF16, &layout)?;
-    let k = *shape.last().context(Refusal::Artifact)?;
-    let piece = scratch.element_count() / (PANEL_N * k) * (PANEL_N * k);
+    use mlx_native::ops::grouped_delta::single::panel_shape;
+    let packed = empty(device, DType::BF16, &panel_shape(shape)?)?;
+    let k = matrix.width;
+    // 128 rows are whole panels, whole value heads and one decoding run.
+    let piece = stage.element_count() / (128 * k) * (128 * k);
     ensure!(piece > 0, Refusal::Placement);
-    let mut cursor = offset;
     let count = packed.element_count();
     for start in (0..count).step_by(piece) {
         let n = (count - start).min(piece);
-        let words = &mut scratch.as_logical_mut_slice::<u16>()?[..n];
-        file.read_exact_at(bytemuck::cast_slice_mut(words), cursor)?;
-        let src = scratch.slice_view(0, n);
+        matrix.read(start / k, &mut stage.as_logical_mut_slice::<bf16>()?[..n])?;
+        let src = stage.slice_view(0, n);
         let dst = packed.slice_view((start * 2) as u64, n);
         let mut enc = device.command_encoder()?;
         kernels.pack_panels(&mut enc, device, &src, &dst, k)?;
         enc.commit_and_wait()?;
-        cursor += (n * 2) as u64;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // A second activation can otherwise keep tens of GiB of the input
-        // live alongside the completed device panels. Retire only the clean
-        // copy of this tensor. This hint earns no credit in admission.
-        let bytes = usize::try_from(cursor - offset)?;
-        let source = memmap2::MmapOptions::new()
-            .offset(offset)
-            .len(bytes)
-            .map_raw_read_only(file)?;
-        // SAFETY: the authenticated source is immutable, and this temporary
-        // view is never dereferenced. The packed destination is independent.
-        unsafe { source.unchecked_advise(memmap2::UncheckedAdvice::DontNeed)? };
     }
     Ok(packed)
 }

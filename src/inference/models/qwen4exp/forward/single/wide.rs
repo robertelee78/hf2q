@@ -7,9 +7,8 @@ use super::*;
 // layer or tail. Discard a mismatched shape before reserving its successor.
 pub(super) struct Prefill {
     input: B,
-    packed: B,
-    pair: B,
-    activated: B,
+    exact: Option<Exact>,
+    blocks: Option<experts::Scratch>,
     output: B,
     delta: Delta,
     gate: B,
@@ -20,14 +19,27 @@ pub(super) struct Prefill {
     router: B,
     stream: Option<Stream>,
 }
-impl Prefill {
-    fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
-        let slots = rows * 8;
+/// Compact expert rows of a BF16 bank.
+struct Exact {
+    packed: B,
+    pair: B,
+    activated: B,
+}
+impl Exact {
+    fn new(d: &MlxDevice, slots: usize) -> Result<Self> {
         Ok(Self {
-            input: empty(d, BF16, &[rows, 2048])?,
             packed: empty(d, BF16, &[slots, 2048])?,
             pair: empty(d, BF16, &[slots, 1024])?,
             activated: empty(d, BF16, &[slots, 512])?,
+        })
+    }
+}
+impl Prefill {
+    fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
+        Ok(Self {
+            input: empty(d, BF16, &[rows, 2048])?,
+            exact: None,
+            blocks: None,
             output: empty(d, BF16, &[rows, 2048])?,
             delta: Delta::new(d, rows)?,
             gate: empty(d, BF16, &[rows, 512])?,
@@ -73,18 +85,35 @@ pub(in super::super) fn delta(b: &mut Block<'_>, x: &[f32]) -> Result<Vec<f32>> 
 }
 
 pub(in super::super) fn shared_rows<S>(b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
-    let d = b.device;
-    let rows = x.len() / 2048;
-    let state = &mut workspace(b, 1)?[0];
-    state.prepare_rows(d, rows)?;
-    let s = state.prefill.as_mut().unwrap();
-    let k = &state.kernels;
-    put(&mut s.input, x)?;
-    let enc = d.command_encoder()?;
-    let enc = shared_dispatch(b, k, &state.experts, s, enc)?;
-    let mut enc = routed_dispatch(b, k, &state.experts, s, enc, None)?;
-    enc.commit_and_wait()?;
-    floats(&s.output)
+    workspace(b, 1)?[0].rows(b, x)
+}
+
+impl Single {
+    pub(super) fn rows<S>(&mut self, b: &mut Block<'_, S>, x: &[f32]) -> Result<Vec<f32>> {
+        let d = b.device;
+        self.prepare_rows(d, x.len() / 2048)?;
+        let s = self.prefill.as_mut().unwrap();
+        let k = &self.kernels;
+        put(&mut s.input, x)?;
+        let enc = d.command_encoder()?;
+        let enc = shared_dispatch(b, k, &self.experts, s, enc)?;
+        let mut enc = routed_dispatch(b, k, &self.experts, s, enc, None)?;
+        enc.commit_and_wait()?;
+        floats(&s.output)
+    }
+}
+
+impl Prefill {
+    fn shared(&self) -> experts::Shared<'_> {
+        experts::Shared {
+            router: &self.router,
+            gate: &self.gate,
+            up: &self.up,
+            scale: &self.scale,
+            activation: &self.activation,
+            output: &self.shared,
+        }
+    }
 }
 
 fn shared_dispatch<S>(
@@ -94,32 +123,9 @@ fn shared_dispatch<S>(
     s: &Prefill,
     mut enc: CommandEncoder,
 ) -> Result<CommandEncoder> {
-    let d = b.device;
-    for (key, dst) in [
-        ("ffn_gate_inp.weight", &s.router),
-        ("ffn_gate_shexp.weight", &s.gate),
-        ("ffn_up_shexp.weight", &s.up),
-    ] {
-        k.project(&mut enc, d, b.weight(key)?, &s.input, dst)?;
-    }
-    k.project(
-        &mut enc,
-        d,
-        &b.weight("ffn_gate_inp_shexp.weight")?
-            .with_shape(vec![1, 2048])?,
-        &s.input,
-        &s.scale,
-    )?;
-    enc.memory_barrier();
-    k.activate_shared(&mut enc, d, &s.gate, &s.up, &tables.silu, &s.activation)?;
-    enc.memory_barrier();
-    k.project(
-        &mut enc,
-        d,
-        b.weight("ffn_down_shexp.weight")?,
-        &s.activation,
-        &s.shared,
-    )?;
+    let (d, w) = (b.device, b.weights);
+    s.shared().project(&mut enc, d, k, w, &s.input)?;
+    s.shared().finish(&mut enc, d, k, w, &tables.silu)?;
     Ok(enc)
 }
 
@@ -127,7 +133,7 @@ fn routed_dispatch<S>(
     b: &mut Block<'_, S>,
     k: &Kernels,
     tables: &Experts,
-    s: &Prefill,
+    s: &mut Prefill,
     mut enc: CommandEncoder,
     workers: Option<&rayon::ThreadPool>,
 ) -> Result<CommandEncoder> {
@@ -137,23 +143,45 @@ fn routed_dispatch<S>(
     enc.commit_and_wait()?;
     let logits = floats(&s.router)?;
     b.capture("router", &logits);
-    let (experts, weights) = moe::route_on(BF16, logits, rows, 8, workers)?;
+    let (ids, weights) = moe::route_on(BF16, logits, rows, 8, workers)?;
     b.capture("weights", &weights);
-    b.integers("experts", &experts);
+    b.integers("experts", &ids);
     let mut enc = d.command_encoder()?;
+    if let Some(bank) = b.weights.blocks() {
+        if s.blocks.is_none() {
+            s.blocks = Some(experts::Scratch::new(d, rows)?);
+        }
+        let scratch = s.blocks.as_mut().context(Refusal::Artifact)?;
+        let (ids, weights) = scratch.routes(&ids, &weights)?;
+        s.blocks.as_ref().context(Refusal::Artifact)?.encode(
+            &mut enc,
+            b.registry,
+            d,
+            bank,
+            &s.input,
+            (&ids, &weights),
+            &s.shared(),
+            &s.output,
+        )?;
+        return Ok(enc);
+    }
+    if s.exact.is_none() {
+        s.exact = Some(Exact::new(d, rows * 8)?);
+    }
+    let scratch = s.exact.as_ref().context(Refusal::Artifact)?;
     k.routed(
         &mut enc,
         d,
-        &experts,
+        &ids,
         &weights,
         Packed {
             input: &s.input,
             gate_up_bank: b.weights.experts().context(Refusal::Artifact)?,
             down_bank: b.weight("ffn_down_exps.weight")?,
             silu: &tables.silu,
-            packed: &s.packed,
-            pair: &s.pair,
-            activated: &s.activated,
+            packed: &scratch.packed,
+            pair: &scratch.pair,
+            activated: &scratch.activated,
             output: &s.output,
         },
     )?;

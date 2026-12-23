@@ -1,6 +1,8 @@
 //! Source names and outermost-first shapes: Qwen/Qwen4-35B-A3B@c93e56b8
-//! index + all 33 headers (ADR-069 B1). Wire names: qwen4exp at 3118aeab,
-//! unmerged GR/GDN projections, packed gate/up experts. No payload transforms.
+//! index + all 33 headers (ADR-069 B1). Names, joins, head order and value
+//! forms follow the shared qwen4exp layout (llama.cpp 5c9cd370,
+//! conversion/qwen4exp.py), so other engines read hf2q's files and hf2q
+//! reads theirs. `inference::models::qwen4exp::layout` is the inverse.
 
 use std::collections::BTreeMap;
 
@@ -46,16 +48,59 @@ impl Profile {
     }
 }
 
+/// How the source's BF16 values are stored. Small tensors that the shared
+/// layout keeps in F32 hold them exactly or, for the last two, transformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Store {
+    Bf16,
+    F32,
+    /// Norm scales: 1 + w.
+    OnePlus,
+    /// `ssm_a`: -exp(A_log).
+    MinusExp,
+}
+
 #[derive(Debug)]
 pub(super) struct Tensor {
     pub name: String,
     pub shape: Shape,
+    pub store: Store,
 }
 
 impl Tensor {
     fn new(name: impl Into<String>, shape: Shape) -> Self {
-        Self { name: name.into(), shape }
+        Self { name: name.into(), shape, store: Store::Bf16 }
     }
+
+    pub fn elements(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    /// The storage of an output, by its role.
+    fn choose_store(&mut self) {
+        const F32: [&str; 6] = ["ssm_conv1d.weight", "ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight",
+            "v.patch_embd.weight", "v.patch_embd.weight.1", "v.position_embd.weight"];
+        self.store = if self.name.ends_with("ssm_a") {
+            Store::MinusExp
+        } else if self.name.contains("norm") && !self.name.contains("ssm_norm") {
+            Store::OnePlus
+        } else if self.shape.len() == 1 || F32.iter().any(|n| self.name.ends_with(n)) {
+            Store::F32
+        } else {
+            Store::Bf16
+        };
+    }
+}
+
+/// The source groups the value heads by key head (k0 k0 k1 k1 ..); the
+/// shared layout tiles them (k0 k1 .. k0 k1 ..).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Order {
+    Same,
+    /// Value heads of `head` rows each, from row `from` on.
+    Rows { from: usize, head: usize },
+    /// Value heads of `head` columns each.
+    Columns { head: usize },
 }
 
 #[derive(Debug)]
@@ -72,13 +117,15 @@ pub(super) enum Mapping {
     One { source: Tensor, output: Tensor },
     Split { source: Tensor, axis: usize, outputs: [Tensor; 2] },
     Join { sources: Vec<Tensor>, axis: usize, output: Tensor },
+    /// Projections of the same input, joined by rows; value heads tiled.
+    Heads { sources: Vec<Tensor>, orders: Vec<Order>, output: Tensor },
     Control { source: Tensor, control: Control },
 }
 
 impl Mapping {
     pub fn sources(&self) -> &[Tensor] {
         match self {
-            Self::Join { sources, .. } => sources,
+            Self::Join { sources, .. } | Self::Heads { sources, .. } => sources,
             Self::One { source, .. } | Self::Split { source, .. } | Self::Control { source, .. } => {
                 std::slice::from_ref(source)
             }
@@ -87,9 +134,17 @@ impl Mapping {
 
     pub fn outputs(&self) -> &[Tensor] {
         match self {
-            Self::One { output, .. } | Self::Join { output, .. } => std::slice::from_ref(output),
+            Self::One { output, .. } | Self::Join { output, .. } | Self::Heads { output, .. } => std::slice::from_ref(output),
             Self::Split { outputs, .. } => outputs,
             Self::Control { .. } => &[],
+        }
+    }
+
+    fn outputs_mut(&mut self) -> &mut [Tensor] {
+        match self {
+            Self::One { output, .. } | Self::Join { output, .. } | Self::Heads { output, .. } => std::slice::from_mut(output),
+            Self::Split { outputs, .. } => outputs,
+            Self::Control { .. } => &mut [],
         }
     }
 
@@ -102,6 +157,11 @@ impl Mapping {
             }
             Self::Split { source, axis, outputs } => (source, outputs.as_slice(), *axis),
             Self::Join { sources, axis, output } => (output, sources.as_slice(), *axis),
+            Self::Heads { sources, orders, output } => {
+                ensure!(sources.iter().map(Tensor::elements).sum::<usize>() == output.elements()
+                    && sources.len() == orders.len(), "invalid join for {}", output.name);
+                return Ok(());
+            }
             Self::Control { .. } => return Ok(()),
         };
         // Temporal patch slices drop their singleton axis. Other partitions
@@ -126,6 +186,7 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(test)]
     pub fn new(layers: &Plan) -> Result<Self> {
         Self::for_profile(layers, Profile::B1)
     }
@@ -160,8 +221,9 @@ impl Catalog {
             axis: 1,
             output: Tensor::new(format!("{mtp}.eh_proj.weight"), p.shape(&[2048, 4096], &[16, 32])),
         });
-        let catalog = Self { profile: p, text, vision: vision(p)? };
-        for mapping in catalog.text.iter().chain(&catalog.vision) {
+        let mut catalog = Self { profile: p, text, vision: vision(p)? };
+        for mapping in catalog.text.iter_mut().chain(&mut catalog.vision) {
+            mapping.outputs_mut().iter_mut().for_each(Tensor::choose_store);
             mapping.check_layout()?;
         }
         Ok(catalog)
@@ -202,20 +264,13 @@ fn decoder(list: &mut Vec<Mapping>, hf: &str, gguf: &str, kind: Layer, p: Profil
     let moe: &[Entry] = &[
         ("mlp.gate.weight", "ffn_gate_inp.weight", p.shape(&[256, 2048], &[8, 16])),
         ("mlp.experts.down_proj", "ffn_down_exps.weight", p.shape(&[256, 2048, 512], &[8, 16, 12])),
-        ("mlp.experts.gate_up_proj", "ffn_gate_up_exps.weight", p.shape(&[256, 1024, 2048], &[8, 24, 16])),
         ("mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight", p.shape(&[2048, 512], &[16, 12])),
         ("mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight", p.shape(&[512, 2048], &[12, 16])),
+        ("mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight", p.shape(&[1, 2048], &[1, 16])),
         ("mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight", p.shape(&[512, 2048], &[12, 16])),
     ];
     let gdn: &[Entry] = &[
-        ("linear_attn.A_log", "ssm_a", p.shape(&[32], &[4])),
-        ("linear_attn.dt_bias", "ssm_dt.bias", p.shape(&[32], &[4])),
-        ("linear_attn.in_proj_a.weight", "ssm_alpha.weight", p.shape(&[32, 2048], &[4, 16])),
-        ("linear_attn.in_proj_b.weight", "ssm_beta.weight", p.shape(&[32, 2048], &[4, 16])),
-        ("linear_attn.in_proj_qkv.weight", "attn_qkv.weight", p.shape(&[8192, 2048], &[64, 16])),
-        ("linear_attn.in_proj_z.weight", "attn_gate.weight", p.shape(&[4096, 2048], &[32, 16])),
         ("linear_attn.norm.weight", "ssm_norm.weight", p.shape(&[128], &[8])),
-        ("linear_attn.out_proj.weight", "ssm_out.weight", p.shape(&[2048, 4096], &[16, 32])),
     ];
     let qsa: &[Entry] = &[
         ("self_attn.q_proj.weight", "attn_q.weight", p.shape(&[8192, 2048], &[256, 16])),
@@ -229,23 +284,27 @@ fn decoder(list: &mut Vec<Mapping>, hf: &str, gguf: &str, kind: Layer, p: Profil
     ];
     let gr: &[Entry] = &[
         ("hc_norm", "norm", p.shape(&[8192], &[64])),
-        ("block_inject_weight", "inject", p.shape(&[4, 8192], &[4, 64])),
-        ("input_mix_weight_down", "down", p.shape(&[256, 8192], &[4, 64])),
         ("input_mix_weight_up", "up", p.shape(&[8192, 256], &[64, 4])),
     ];
     for (branch, label) in [("attn", "attn"), ("mlp", "ffn")] {
+        let hf = format!("{hf}.{branch}_hyper_connection");
         for &(source, target, shape) in gr {
-            one(list, &format!("{hf}.{branch}_hyper_connection.{source}.weight"),
-                &format!("{gguf}.hc_{label}_{target}.weight"), shape);
+            one(list, &format!("{hf}.{source}.weight"), &format!("{gguf}.hc_{label}_{target}.weight"), shape);
         }
+        heads(list, &[
+            (format!("{hf}.input_mix_weight_down.weight"), p.shape(&[256, 8192], &[4, 64]), Order::Same),
+            (format!("{hf}.block_inject_weight.weight"), p.shape(&[4, 8192], &[4, 64]), Order::Same),
+        ], format!("{gguf}.hc_{label}_down_inject.weight"), p.shape(&[260, 8192], &[8, 64]));
     }
-    list.push(Mapping::One {
-        source: Tensor::new(format!("{hf}.mlp.shared_expert_gate.weight"), p.shape(&[1, 2048], &[1, 16])),
-        output: Tensor::new(format!("{gguf}.ffn_gate_inp_shexp.weight"), p.shape(&[2048], &[16])),
+    list.push(Mapping::Split {
+        source: Tensor::new(format!("{hf}.mlp.experts.gate_up_proj"), p.shape(&[256, 1024, 2048], &[8, 24, 16])),
+        axis: 1,
+        outputs: ["gate", "up"].map(|half| Tensor::new(
+            format!("{gguf}.ffn_{half}_exps.weight"), p.shape(&[256, 512, 2048], &[8, 12, 16]))),
     });
     let attention = match kind {
         Layer::DeltaNet => {
-            conv(list, &format!("{hf}.linear_attn"), &format!("{gguf}.ssm"), p);
+            delta_net(list, &format!("{hf}.linear_attn"), gguf, p);
             gdn
         }
         Layer::Qsa => {
@@ -265,17 +324,46 @@ fn decoder(list: &mut Vec<Mapping>, hf: &str, gguf: &str, kind: Layer, p: Profil
     }
 }
 
-fn conv(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
-    list.push(Mapping::One {
-        source: Tensor::new(format!("{hf}.conv1d.weight"), p.shape(&[8192, 1, 4], &[64, 1, 4])),
-        output: Tensor::new(format!("{gguf}_conv1d.weight"), p.shape(&[8192, 4], &[64, 4])),
+fn heads(list: &mut Vec<Mapping>, sources: &[(String, Shape, Order)], output: String, shape: Shape) {
+    list.push(Mapping::Heads {
+        sources: sources.iter().map(|(name, shape, _)| Tensor::new(name, shape)).collect(),
+        orders: sources.iter().map(|(.., order)| *order).collect(),
+        output: Tensor::new(output, shape),
     });
+}
+
+fn delta_net(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
+    // Rows of Q and K together, and of one value head.
+    let (keys, head) = p.pick((4096, 128), (32, 8));
+    let values = Order::Rows { from: 0, head };
+    let each = Order::Rows { from: 0, head: 1 };
+    let mixed = Order::Rows { from: keys, head };
+    let qkv = p.shape(&[8192, 2048], &[64, 16]);
+    let per_head = p.shape(&[32], &[4]);
+    let mixer = p.shape(&[32, 2048], &[4, 16]);
+    let hf = |name: &str| format!("{hf}.{name}");
+    let gguf = |name: &str| format!("{gguf}.{name}");
+    heads(list, &[
+        (hf("in_proj_qkv.weight"), qkv, mixed),
+        (hf("in_proj_z.weight"), p.shape(&[4096, 2048], &[32, 16]), values),
+    ], gguf("attn_qkv_gate.weight"), p.shape(&[12288, 2048], &[96, 16]));
+    heads(list, &[(hf("in_proj_b.weight"), mixer, each), (hf("in_proj_a.weight"), mixer, each)],
+        gguf("ssm_beta_alpha.weight"), p.shape(&[64, 2048], &[8, 16]));
+    heads(list, &[(hf("A_log"), per_head, each)], gguf("ssm_a"), per_head);
+    heads(list, &[(hf("dt_bias"), per_head, each)], gguf("ssm_dt.bias"), per_head);
+    heads(list, &[(hf("conv1d.weight"), p.shape(&[8192, 1, 4], &[64, 1, 4]), mixed)],
+        gguf("ssm_conv1d.weight"), p.shape(&[8192, 4], &[64, 4]));
+    let out = p.shape(&[2048, 4096], &[16, 32]);
+    heads(list, &[(hf("out_proj.weight"), out, Order::Columns { head })], gguf("ssm_out.weight"), out);
 }
 
 fn ple(list: &mut Vec<Mapping>, hf: &str, gguf: &str, p: Profile) {
     let hf = format!("{hf}.ple");
     let gguf = format!("{gguf}.ple");
-    conv(list, &hf, &gguf, p);
+    list.push(Mapping::One {
+        source: Tensor::new(format!("{hf}.conv1d.weight"), p.shape(&[8192, 1, 4], &[64, 1, 4])),
+        output: Tensor::new(format!("{gguf}_conv1d.weight"), p.shape(&[8192, 4], &[64, 4])),
+    });
     let ple: &[Entry] = &[
         ("key_proj", "key", p.shape(&[8192, 2048], &[64, 16])),
         ("value_proj", "value", p.shape(&[2048, 2048], &[16, 16])),
