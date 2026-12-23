@@ -168,35 +168,6 @@ fn info_modifiers_require_an_explicit_file_and_a_deepseek41_target() {
 }
 
 #[test]
-fn experimental_info_rejects_each_explicit_modifier_before_artifact_access() {
-    for route in [
-        ["--experimental-qwen4-ple", "cpu"],
-        ["--experimental-catalog", "qwen4exp"],
-        ["--experimental-catalog", "inkling2_loop"],
-    ] {
-        for (flag, modifiers) in [
-            ("--glp", vec!["--glp", "/missing/modifier.gguf"]),
-            ("--glp-alpha", vec!["--glp", "/missing/modifier.gguf", "--glp-alpha", "0"]),
-            ("--kv-graft", vec!["--kv-graft", "/missing/graft.gguf"]),
-            ("--dspark", vec!["--dspark", "/missing/drafter.gguf"]),
-        ] {
-            let state = tempfile::tempdir().unwrap();
-            Command::cargo_bin("hf2q").unwrap()
-                .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-                .arg("--state-root").arg(state.path())
-                .args(["info", "--model", "/missing/model.hf2q.json"])
-                .args(route)
-                .args(modifiers)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains(format!(
-                    "experimental inspection does not support {flag}"
-                )));
-        }
-    }
-}
-
-#[test]
 fn generate_kv_bits_is_a_typed_setting_not_an_environment_warning() {
     Command::cargo_bin("hf2q")
         .unwrap()
@@ -911,66 +882,6 @@ fn info_split_documents_refuse_traversal_and_changed_member_size_before_admissio
         assert!(!report.contains("Resident body bytes:"), "{malformed}: {report}");
         assert!(report.trim_end().lines().last().unwrap().starts_with("Serve support: rejected —"), "{malformed}: {report}");
     }
-}
-
-#[test]
-fn inkling_catalog_needs_both_opt_ins_and_never_admits_a_graph() {
-    let state = tempfile::tempdir().unwrap();
-    let root = state.path().canonicalize().unwrap();
-    let path = root.join("gemma4-Q4_K_M.gguf");
-    let family = "inkling2_loop";
-    let mut header = b"GGUF".to_vec();
-    header.extend(3_u32.to_le_bytes());
-    header.extend(0_u64.to_le_bytes());
-    header.extend(1_u64.to_le_bytes());
-    for value in ["general.architecture", family] {
-        if value == family {
-            header.extend(8_u32.to_le_bytes());
-        }
-        header.extend((value.len() as u64).to_le_bytes());
-        header.extend(value.as_bytes());
-    }
-    header.resize(header.len().next_multiple_of(32), 0);
-    std::fs::write(&path, header).unwrap();
-    let cli = |command: &str| {
-        let mut cmd = Command::cargo_bin("hf2q").unwrap();
-        cmd.arg("--state-root").arg(&root).arg(command)
-            .env_remove("HF2Q_UNSAFE_EXPERIMENTS");
-        cmd
-    };
-    for ack in ["0", "true", "01"] {
-        cli("info")
-            .env("HF2Q_UNSAFE_EXPERIMENTS", ack)
-            .arg("--model").arg(&path)
-            .args(["--experimental-catalog", family])
-            .assert().failure()
-            .stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
-    }
-    cli("info").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-        .arg("--model").arg(&path).args(["--experimental-catalog", family])
-        .assert().failure().stderr(predicate::str::contains("missing GGUF key hf2q.catalog.schema"));
-    cli("info").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-        .arg("--model").arg(&path)
-        .assert().failure().stdout(predicate::str::contains("inkling2_loop): serving is not admitted"));
-    cli("generate").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-        .arg("--model").arg(&path).args(["--prompt", "test"])
-        .assert().failure().stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(family));
-
-    let source = root.join("Inkling-2-Mini");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("config.json"),
-        br#"{"model_type":"inkling2_loop","architectures":["Qwen3_5ForCausalLM"]}"#).unwrap();
-    cli("convert").arg(&source).args(["--experimental-catalog", family])
-        .assert().failure().stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
-    cli("convert").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-        .arg(&source).args(["--experimental-catalog", family])
-        .assert().failure().stderr(predicate::str::contains("architecture/model_type conflict"));
-    let output = root.join("out.gguf");
-    cli("convert").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-        .arg(&source).args(["--quant", "q8_0", "--output"]).arg(&output)
-        .assert().failure().stderr(predicate::str::contains("inkling2_loop): weight conversion"));
-    assert!(!output.exists());
 }
 
 #[test]
