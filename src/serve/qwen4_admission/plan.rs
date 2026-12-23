@@ -6,19 +6,10 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-// L2 admits one serialized graph and reader with a bounded window.
-// Slots can all have outstanding transactions.
 const CUTS: usize = 4;
 
-// Keep 128 rows of editable suffix on multi-window prompts. Count back
-// from the end, not from a grid boundary: prompts can have ragged tails.
-pub(in crate::serve) fn ancestor_cut(prompt: usize) -> Option<usize> {
-    (prompt > 257).then(|| prompt - 128)
-}
-
-pub(super) fn mark_count(context: usize) -> usize {
-    1 + usize::from(ancestor_cut(context).is_some())
-}
+/// Saved rows per conversation from which a changed prompt can continue.
+pub(in crate::serve) const MARKS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct Weights {
@@ -114,9 +105,8 @@ impl Slot {
     fn new(plan: &cache::Plan, context: usize, window: ple::Envelope, page: usize) -> Result<Self> {
         let mut slot = Self::default();
         let payload = plan.bytes(context, true)?.total()?;
-        // Separate allocations for the last-logit mark and optional ancestor.
         let mark = plan.prompt_bytes()?.next_multiple_of(page);
-        slot.anchor = (mark * mark_count(context)) as u64;
+        slot.anchor = (mark * MARKS) as u64;
         for &plane in plan.planes() {
             use cache::Component::*;
             let n = plane.capacity(context, false) * plane.row_bytes;
@@ -172,8 +162,7 @@ pub(super) struct Provisional {
     pub media_workspace: u64,
     pub decode_staging: u64,
     pub allocator_driver_and_metadata: u64,
-    pub slot_spill: u64,
-    pub lcp_registry: u64,
+    pub stash: u64,
     pub codecs_per_slot: Vec<cache::Extension>,
 }
 
@@ -200,8 +189,7 @@ pub(super) struct Profile<'a> {
     pub context: usize,
     pub slots: u32,
     pub kv_limit: Option<u64>,
-    pub spill: u64,
-    pub lcp: u64,
+    pub stash: u64,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -256,8 +244,7 @@ impl Profile<'_> {
             media_workspace: 512 << 20,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
-            slot_spill: self.spill,
-            lcp_registry: self.lcp,
+            stash: self.stash,
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;
@@ -274,8 +261,7 @@ impl Profile<'_> {
             provisional.media_workspace,
             provisional.decode_staging,
             provisional.allocator_driver_and_metadata,
-            provisional.slot_spill,
-            provisional.lcp_registry,
+            provisional.stash,
         ])?;
         let commitment = Commitment {
             model_file_bytes,

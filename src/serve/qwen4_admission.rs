@@ -6,7 +6,7 @@ mod plan;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
-pub(super) use plan::ancestor_cut;
+pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;
 use super::multi_model::{EngineConfig, LoadedPool};
@@ -22,9 +22,7 @@ use plan::{Profile, Terms, Weights};
 use serde::Serialize;
 use std::{path::Path, sync::Arc};
 
-// Frozen B3 bounds (scripts/fixtures/adr069-gates.json). A smaller live limit
-// always wins. Neither the system wired limit nor the Metal policy is changed.
-const WORKING_SET_MAX: u64 = 115_448_725_504;
+/// Left for the system and other programs.
 const RESERVE: u64 = 16 << 30;
 const WITHHELD: &str =
     "Qwen4 cannot share a server with other models yet; start it on its own with `hf2q serve --model <file>`";
@@ -84,7 +82,6 @@ pub(super) fn ordinary_body_bytes(path: &Path) -> Result<u64> {
 struct Limits {
     live: ple::Capacity,
     reserve: u64,
-    frozen_working_set_max: u64,
     other_process_commitments: u64,
     pool_remaining: u64,
     host_remaining: u64,
@@ -104,7 +101,6 @@ impl Limits {
             .saturating_sub(other);
         let working_set_remaining = live
             .recommended_bytes
-            .min(WORKING_SET_MAX)
             .saturating_sub(live.allocated_bytes)
             .saturating_sub(other);
         let pool_remaining =
@@ -112,7 +108,6 @@ impl Limits {
         Self {
             live,
             reserve: RESERVE,
-            frozen_working_set_max: WORKING_SET_MAX,
             other_process_commitments: other,
             pool_remaining,
             host_remaining,
@@ -137,7 +132,7 @@ impl Limits {
         } else if terms.peak > self.host_remaining {
             Some("peak exceeds available unified memory after reserve and other commitments")
         } else if terms.peak > self.working_set_remaining {
-            Some("peak exceeds the live or B3 working-set limit")
+            Some("peak exceeds what macOS lets the GPU use")
         } else if terms.peak > self.pool_remaining {
             Some("peak exceeds the remaining model pool budget")
         } else {
@@ -212,39 +207,12 @@ impl Candidate<'_> {
     }
 }
 
-fn archive_key(root: &Path) -> Result<[u8; 32]> {
-    let path = std::env::var_os("HF2Q_QWEN4_ARCHIVE_KEY_FILE")
-        .filter(|p| !p.is_empty())
-        .context("Qwen4 --kv-persist requires HF2Q_QWEN4_ARCHIVE_KEY_FILE")?;
-    let key = Path::new(&path);
-    let bytes = crate::core::bounded_file::read_bounded_regular_nofollow(key, 32)
-        .context("cannot read Qwen4 archive key")?
-        .context("missing Qwen4 archive key")?;
-    let key_bytes: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .context("expected a 32-byte Qwen4 archive key")?;
-    ensure!(key_bytes != [0; 32], "empty Qwen4 archive key");
-    // Preflight must not create the cache. Activation checks again against
-    // the opened directory before binding the key to the worker.
-    if root.try_exists()? {
-        ensure!(
-            !key.canonicalize()?.starts_with(root.canonicalize()?),
-            "keep the Qwen4 archive key outside --kv-persist"
-        );
-    }
-    Ok(key_bytes)
-}
-
 fn validate_options(config: &EngineConfig) -> Result<()> {
     ensure!(config.operator_model_path.is_none() && config.config_path.is_none()
             && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
             && config.glp_reference.is_none() && config.glp_alpha.is_none()
             && config.kv_graft_path.is_none(),
         "Qwen4 does not support --config, --tokenizer, DWQ overlays, --glp or --kv-graft yet");
-    if let Some(root) = &config.kv_persist_dir {
-        archive_key(root)?;
-    }
     let request = std::env::var(dflash2_policy::DFLASH2_ENV).ok();
     ensure!(
         dflash2_policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
@@ -309,6 +277,10 @@ fn admit(
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
+    let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
+    let stash = config
+        .slot_spill_budget_bytes
+        .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
     let mut last = None;
     for (context, slots) in attempts(
         context.effective_tokens as usize,
@@ -326,10 +298,7 @@ fn admit(
                 context,
                 slots,
                 kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
-                spill: config
-                    .slot_spill_budget_bytes
-                    .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
-                lcp: config.lcp_resume_budget.bytes(),
+                stash,
             },
         };
         match candidate.reserve(resident_memory::process(), path, pool, || {
@@ -356,6 +325,9 @@ fn resolve(
         context: args.ctx.is_some(),
         slots: args.max_slots.is_some(),
     };
+    let spill =
+        operator_settings::resolve_slot_spill_budget(args.slot_spill_budget.as_deref(), defaults)
+            .map_err(anyhow::Error::msg)?;
     let config = EngineConfig {
         experimental_qwen4_ple: args.experimental_qwen4_ple,
         requested_context: operator_settings::requested_context(args.ctx, defaults)
@@ -371,14 +343,9 @@ fn resolve(
         lcp_resume_budget: operator_settings::resolve_lcp_resume_budget(lcp, defaults)
             .map_err(anyhow::Error::msg)?
             .budget,
-        slot_spill_budget_bytes: Some(
-            operator_settings::resolve_slot_spill_budget(
-                args.slot_spill_budget.as_deref(),
-                defaults,
-            )
-            .map_err(anyhow::Error::msg)?
-            .bytes,
-        ),
+        slot_spill_budget_bytes: Some(spill)
+            .filter(|s| s.origin != operator_settings::SettingOrigin::BuiltIn)
+            .map(|s| s.bytes),
         kv_persist_dir: args.kv_persist_path.clone(),
         kv_persist_budget_bytes: settings.bytes.unwrap_or_default(),
         ..EngineConfig::default()
@@ -491,7 +458,6 @@ impl Decision {
 /// Only the admission owner constructs these budgets.
 pub(super) struct Runtime {
     pub archive: Option<cache::Archive>,
-    pub projector: [u8; 32],
     pub source: Source,
     pub context: usize,
     pub slots: usize,
@@ -499,8 +465,8 @@ pub(super) struct Runtime {
     pub weights: usize,
     pub committed: usize,
     pub pending: usize,
-    /// Per live mark; admission reserves their combined size per slot.
-    pub anchor: usize,
+    /// Memory for conversations that no slot holds.
+    pub stash: usize,
     pub peak: u64,
     pub reservation: Reservation,
 }
@@ -527,7 +493,6 @@ pub(super) fn activate(
     let mut runtime = runtime(decision, reservation, files)?;
     if let Some(root) = &config.kv_persist_dir {
         let directory = crate::core::bounded_file::StableDirectory::create_and_open(root)?;
-        let key = archive_key(directory.canonical_path())?;
         let budget = match config.kv_persist_budget_bytes {
             0 => u64::MAX,
             n => n,
@@ -535,7 +500,6 @@ pub(super) fn activate(
         runtime.archive = Some(cache::Archive::open(
             directory.canonical_path(),
             budget,
-            key,
         )?);
     }
     Ok(runtime)
@@ -546,7 +510,6 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
     let slot = terms.per_slot;
     Ok(Runtime {
         archive: None,
-        projector: files.projector().map_or([0; 32], |p| p.identity()),
         source: Source::new(files)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,
@@ -554,7 +517,7 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
         weights: terms.weights.body as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
-        anchor: slot.anchor as usize / plan::mark_count(decision.context_per_slot),
+        stash: terms.provisional.stash as usize,
         peak: terms.peak,
         reservation,
     })

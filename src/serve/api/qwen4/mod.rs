@@ -48,6 +48,9 @@ use std::{
 use tokio::sync::mpsc;
 use vocabulary::Vocabulary;
 
+/// Events a slow reader may fall behind before its request fails.
+const OUTPUT: usize = 4096;
+
 pub(crate) struct Job {
     id: String,
     req: Request,
@@ -56,7 +59,6 @@ pub(crate) struct Job {
     metrics: Arc<ServerMetrics>,
     start: Instant,
     timeout: u64,
-    namespace: [u8; 32],
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -67,7 +69,6 @@ async fn respond(
     req: Request,
     start: Instant,
     permit: mpsc::Permit<'_, Job>,
-    namespace: [u8; 32],
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response, ApiError> {
     let metrics = &state.metrics;
@@ -82,7 +83,7 @@ async fn respond(
         system_fingerprint: state.config.system_fingerprint.clone(),
         ..Default::default()
     };
-    let (tx, rx) = mpsc::channel(1024 + 1);
+    let (tx, rx) = mpsc::channel(OUTPUT);
     metrics.chat_completions_started.fetch_add(1, Relaxed);
     permit.send(Job {
         id: id.clone(),
@@ -92,7 +93,6 @@ async fn respond(
         metrics: metrics.clone(),
         start,
         timeout: state.config.request_timeout_seconds,
-        namespace,
         shutdown,
     });
     if stream {

@@ -1,7 +1,14 @@
-//! The G2 device, reader, weights and caches never leave their owning thread.
-use super::{request, vision::Vision, DeltaKind, GenerationEvent, Job, Vocabulary};
+//! The device, reader, weights and conversations never leave their owning
+//! thread. One graph serves every slot.
+use super::{
+    request::{self, Request},
+    slot::Conversations,
+    vision::{Features, Vision},
+    DeltaKind, GenerationEvent, Job, Vocabulary,
+};
 use crate::{
     core::qwen4_encoding::Qwen4Tokenizer,
+    inference::models::qwen4exp::{cache::Token, forward, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -17,6 +24,70 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+pub(super) struct Lane<'d> {
+    device: &'d MlxDevice,
+    pub graph: forward::Graph<'d>,
+    pub table: ple::Reader<'d>,
+    pub conversations: Conversations,
+    pub vision: Vision<'d>,
+    pub pending: usize,
+}
+
+/// Where one request stands in its slot.
+pub(super) struct Place {
+    pub slot: usize,
+    /// Rows found in memory or on disk.
+    pub cached: usize,
+    /// Rows read so far.
+    pub cursor: usize,
+    /// Its rows in the next window.
+    pub tokens: Vec<Token>,
+    pub features: Features,
+    /// What the draft block expects after the last sampled token.
+    pub proposals: Vec<u32>,
+    /// How far it looks ahead.
+    pub depth: usize,
+}
+
+impl<'d> Lane<'d> {
+    fn load(device: &'d MlxDevice, runtime: &'d Runtime, shutdown: &'d AtomicBool) -> Result<Self> {
+        let source = &runtime.source;
+        let charge = runtime.ple;
+        let table = source
+            .table
+            .load(charge.placement, charge.envelope, Some(device), shutdown)?;
+        ensure!(table.charge() == charge, "Qwen4 reader charge changed");
+        let graph = source.load(device, runtime.weights)?;
+        ensure!(
+            graph.weight_bytes() == runtime.weights,
+            "Qwen4 root charge changed"
+        );
+        ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
+        Ok(Self {
+            device,
+            graph,
+            table,
+            conversations: Conversations::new(runtime, source.descriptor())?,
+            vision: Vision::new(source.files().projector()),
+            pending: runtime.pending,
+        })
+    }
+
+    /// `None` when it is faster to wait for a running request; see `begin`.
+    pub(super) fn place(&mut self, req: &Request, want: &[u8]) -> Result<Option<Place>> {
+        let found = self.conversations.begin(self.device, req, want)?;
+        Ok(found.map(|(slot, cached)| Place {
+            slot,
+            cached,
+            cursor: cached,
+            tokens: Vec::new(),
+            features: Features::default(),
+            proposals: Vec::new(),
+            depth: 3,
+        }))
+    }
+}
+
 pub(super) fn run(
     runtime: Runtime,
     jobs: mpsc::Receiver<Job>,
@@ -24,31 +95,11 @@ pub(super) fn run(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let device = MlxDevice::new()?;
-    let (source, charge) = (&runtime.source, runtime.ple);
-    let mut table =
-        source
-            .table
-            .load(charge.placement, charge.envelope, Some(&device), &shutdown)?;
-    ensure!(table.charge() == charge, "Qwen4 reader charge changed");
-    let mut graph = source.load(&device, runtime.weights)?;
-    ensure!(
-        graph.weight_bytes() == runtime.weights,
-        "Qwen4 root charge changed"
-    );
-    ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
-    let mut vision = Vision::new(source.files().projector());
-    let result = super::schedule::run(
-        &device,
-        &runtime,
-        &shutdown,
-        &mut graph,
-        &mut table,
-        &mut vision,
-        jobs,
-        ready,
-    );
-    // The locals drop before the reservation does.
+    let mut lane = Lane::load(&device, &runtime, &shutdown)?;
+    ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
+    let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     runtime.reservation.teardown_marker().begin();
+    // Reverse declaration order drops lane and device before the reservation.
     result
 }
 
@@ -65,7 +116,7 @@ pub(in crate::serve) fn generate(
         runtime.context,
         &ServerConfig::default(),
         &vocab,
-        false,
+        None,
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -80,7 +131,6 @@ pub(in crate::serve) fn generate(
         metrics: Default::default(),
         start: Instant::now(),
         timeout: 0,
-        namespace: [0; 32],
         shutdown: shutdown.clone(),
     };
     queue.try_send(job).ok().context("Qwen4 queue")?;

@@ -78,9 +78,16 @@ fn check_hash(bytes: &[u8], expected: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Downloads in the Hugging Face cache are links to the files. What a link
+/// leads to is checked by hash like any other source file.
+fn real(root: &Path, name: &str) -> std::path::PathBuf {
+    let path = root.join(name);
+    path.canonicalize().unwrap_or(path)
+}
+
 fn metadata<T>(root: &Path, target: &Target, name: &str, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
     let member = &target.files[name];
-    let bytes = read_bounded_regular_nofollow(&root.join(name), member.size * 2)?
+    let bytes = read_bounded_regular_nofollow(&real(root, name), member.size * 2)?
         .with_context(|| format!("missing, oversized or unstable {name}"))?;
     let value = parse(&bytes)?;
     check_hash(&bytes, member.sha256.as_deref().context("missing B1 metadata hash")?, name)?;
@@ -174,7 +181,7 @@ pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
     let mut files = BTreeMap::new();
     for &name in p.pick(NATIVE_METADATA, B2_METADATA).iter().chain(p.pick(&COMPAT[..], &[])) {
         let member = &target.files[name];
-        let bytes = read_bounded_regular_nofollow(&root.join(name), member.size)?
+        let bytes = read_bounded_regular_nofollow(&real(root, name), member.size)?
             .with_context(|| format!("missing, oversized or unstable {name}"))?;
         check_hash(&bytes, member.sha256.as_deref().context("missing metadata hash")?, name)?;
         files.insert(name, bytes);
@@ -230,7 +237,7 @@ pub(super) fn load(root: &Path, p: Profile) -> Result<Source> {
     let mut bytes = Vec::new();
     let mut total = 0;
     for (name, header) in &target.headers {
-        let source = StableRegularFile::open_exact(&root.join(name), target.files[name].size)?
+        let source = StableRegularFile::open_exact(&real(root, name), target.files[name].size)?
             .with_context(|| format!("{name}: missing, non-regular or wrong safetensors file extent"))?;
         let mut file = source.try_clone()?;
         let mut prefix = [0; 8];

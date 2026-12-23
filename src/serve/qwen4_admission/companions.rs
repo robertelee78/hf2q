@@ -84,14 +84,14 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
                 .with_context(|| format!("cannot use the projector {}", mmproj.display()))?,
         ),
         None => projector(path).unwrap_or_else(|error| {
-            notes.push(format!("Images: off; {error:#}"));
+            notes.push(format!("Images and video: off; {error:#}"));
             None
         }),
     };
     if projector.is_some() {
-        notes.push("Images: on".into());
+        notes.push("Images and video: on".into());
     } else if notes.is_empty() {
-        notes.push("Images: off; no projector (mmproj) file next to the model".into());
+        notes.push("Images and video: off; no projector (mmproj) file next to the model".into());
     }
     // The block's own checks decide; a draft of other weights only guesses
     // badly, since the model itself picks every token.

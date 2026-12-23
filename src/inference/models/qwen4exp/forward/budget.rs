@@ -7,18 +7,15 @@ const MIXED: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Demand {
-    Idle,
     /// The last sampled token and the proposals after it.
     Decode(usize),
     Prefill(usize),
 }
 
-/// Decode rows first, then an even share for each prompt. A short prompt
-/// leaves the rest of its share to the others. Prompt rows and proposals
-/// never share a window.
-pub fn allot(demand: &[Demand], capacity: usize) -> Result<[usize; 4]> {
-    ensure!((1..=4).contains(&demand.len()), "invalid Qwen4 slot count");
-    let mut rows = [0; 4];
+/// Decode rows first, then prompts, shortest first: it is soon out of the
+/// way. Prompt rows and proposals never share a window.
+pub fn allot(demand: &[Demand], capacity: usize) -> Result<Vec<usize>> {
+    let mut rows = vec![0; demand.len()];
     let mut prompts: Vec<(usize, usize)> = Vec::new();
     for (lane, &d) in demand.iter().enumerate() {
         if let Demand::Prefill(n) = d {
@@ -32,17 +29,14 @@ pub fn allot(demand: &[Demand], capacity: usize) -> Result<[usize; 4]> {
         }
     }
     let decode: usize = rows.iter().sum();
-    ensure!(
-        capacity >= decode + prompts.len(),
-        "Qwen4 window cannot progress every active slot"
-    );
+    ensure!(capacity > decode, "Qwen4 window cannot progress every slot");
     let mut left = capacity - decode;
     if decode != 0 {
         left = left.min(MIXED);
     }
     prompts.sort_unstable();
-    for (i, &(n, lane)) in prompts.iter().enumerate() {
-        rows[lane] = n.min(left / (prompts.len() - i));
+    for (n, lane) in prompts {
+        rows[lane] = n.min(left);
         left -= rows[lane];
     }
     Ok(rows)

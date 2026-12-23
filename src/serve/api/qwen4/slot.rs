@@ -1,210 +1,438 @@
-//! A worker-private G1 slot. No sampling state is cached: every request starts
-//! a new E2 decoder. Even in the same session every reused ID must match.
-use crate::core::qwen4_encoding::Span;
-use crate::inference::models::qwen4exp::{
-    cache::{Archive, Backend, Cache, Identity, Journal, Plan, Precision, Prompt, Stream},
-    files,
+//! Every conversation the server remembers: up to four in graph slots, more
+//! copied out to memory, and saved ones on disk with `--kv-persist`.
+//!
+//! A request finds its history by its tokens alone. Equal tokens, positions
+//! and media give equal state, so no client id is needed and any conversation
+//! may start from another one's prefix.
+use crate::inference::models::qwen4exp::cache::{
+    ledger, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
 };
-use crate::serve::qwen4_admission::ancestor_cut;
-use anyhow::{ensure, Context, Result};
+use crate::inference::models::qwen4exp::files;
+use crate::serve::qwen4_admission::{Runtime, MARKS};
+use anyhow::{Context, Result};
 use mlx_native::MlxDevice;
 use sha2::{Digest, Sha256};
 
+/// Recomputing this many rows is cheaper than keeping or copying state.
+const SMALL: usize = 1024;
+
 pub(super) struct Slot {
-    context: usize,
-    committed: usize,
-    anchor: usize,
-    current: Option<Cache>,
+    cache: Option<Cache>,
     journal: Option<Journal>,
-    // E1 may normalize the assistant response, so the prompt can still
-    // match when the generated rows do not.
-    prompt: Prompt,
-    ancestor: Prompt,
-    // Desired boundary for this prefill, not evidence of a cache hit.
-    cut: Option<usize>,
+    /// Ascending rows, all within `cache`.
+    marks: Vec<Mark>,
+    /// Rows of the running prompt that still get a mark, ascending. The last
+    /// one leaves a single row, which yields the first output token.
+    cuts: Vec<usize>,
+    /// The running prompt, as token rows.
+    want: Vec<u8>,
+    /// The prompt ends a user's turn, not a tool step.
+    turn: bool,
+    busy: bool,
+    used: u64,
 }
 
-fn common_prefix(cache: &Cache, prompt: &[u32], spans: &[Span]) -> Result<usize> {
-    let rows = cache.progress().target.physical;
-    let positions = cache.positions(Stream::Target)?;
-    ensure!(positions.len() == rows, "corrupt Qwen4 prefix length");
-    // Leave the last input for the sampler. A mismatch earlier than
-    // that is a useful fork even if no saved state reaches it yet.
-    let limit = rows.min(prompt.len() - 1);
-    for (i, (token, &id)) in positions.take(limit).zip(prompt).enumerate() {
-        let token = token?;
-        if token.id != id || token.rope != Span::rope(spans, i) {
-            return Ok(i);
-        }
+fn common(a: &[u8], b: &[u8]) -> usize {
+    const BLOCK: usize = 128 * Token::BYTES;
+    let same = a
+        .chunks(BLOCK)
+        .zip(b.chunks(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    let start = same.min(a.len()).min(b.len());
+    let rows = |x: &[u8]| x[start..].len() / Token::BYTES;
+    start / Token::BYTES
+        + a[start..]
+            .chunks_exact(Token::BYTES)
+            .zip(b[start..].chunks_exact(Token::BYTES))
+            .take(rows(a).min(rows(b)))
+            .take_while(|(a, b)| a == b)
+            .count()
+}
+
+/// How much of a remembered conversation a prompt repeats, and from which
+/// saved row it can continue.
+#[derive(Clone, Copy, Default)]
+struct Match {
+    common: usize,
+    rows: usize,
+}
+
+impl Match {
+    fn new(have: &[u8], marks: &[Mark], want: &[u8]) -> Self {
+        let common = common(have, want).min(want.len() / Token::BYTES - 1);
+        let end = have.len() / Token::BYTES;
+        let rows = marks
+            .iter()
+            .map(Mark::rows)
+            .chain([end])
+            .filter(|&n| n <= common)
+            .max()
+            .unwrap_or(0);
+        Self { common, rows }
     }
-    Ok(limit)
 }
 
 impl Slot {
-    pub(super) fn new(
-        context: usize,
-        committed: usize,
-        anchor: usize,
-        archive: Option<&Archive>,
-    ) -> Self {
-        Self {
-            context,
-            committed,
-            anchor,
-            current: None,
-            journal: archive.map(Archive::journal),
-            prompt: Prompt::default(),
-            ancestor: Prompt::default(),
-            cut: None,
-        }
-    }
-
-    pub(super) fn begin(
-        &mut self,
-        device: &MlxDevice,
-        descriptor: &files::Descriptor,
-        namespace: [u8; 32],
-        projector: [u8; 32],
-        req: &super::Request,
-    ) -> Result<usize> {
-        let plan = Plan::new(&Identity {
-            conversation: namespace,
-            generation: 0,
-            model_set: descriptor.model_set,
-            profile: Sha256::digest(b"qwen4exp").into(),
-            tokenizer: descriptor.token_map,
-            encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
-            media: req.media.identity(projector)?,
-            numerics: Sha256::digest(b"qwen4exp.d2.bf16.f32-recurrent").into(),
-            precision: Precision::Bf16,
-            sampling: Sha256::digest(b"qwen4exp.e2.fresh-decoder").into(),
-            native_mtp: descriptor.draft,
-            external_draft: None,
-            steering: Vec::new(),
-            graft: None,
-            extensions: Vec::new(),
-            packed: false,
-        })?;
-        self.select(Backend::Metal(device), plan, &req.prompt, &req.media.spans)
-    }
-
-    fn select(
-        &mut self,
-        backend: Backend<'_>,
-        plan: Plan,
-        prompt: &[u32],
-        spans: &[Span],
-    ) -> Result<usize> {
-        ensure!(
-            !prompt.is_empty() && prompt.len() <= self.context,
-            "invalid Qwen4 prompt length"
-        );
-        self.cut = ancestor_cut(prompt.len());
-        if self
-            .current
+    fn rows(&self) -> usize {
+        self.cache
             .as_ref()
-            .is_some_and(|c| c.plan().fingerprint() == plan.fingerprint())
-        {
-            if let Some(rows) = self.reuse(prompt, spans)? {
-                return Ok(rows);
-            }
-        }
-        // Only empty, unpublished storage can be a disk destination. Any
-        // failed hydration leaves all planes invisible at the zero cursor.
-        if !self.current.as_mut().is_some_and(|c| c.reset_for(&plan)) {
-            self.finish(false)?;
-            self.current = Some(Cache::allocate(
-                plan,
-                self.context,
-                backend,
-                self.committed,
-            )?);
-        }
-        if let Some(journal) = &mut self.journal {
-            let cache = self.current.as_mut().context("Qwen4 slot not active")?;
-            match journal.restore(cache, [&mut self.prompt, &mut self.ancestor], prompt, spans) {
-                Ok(true) => {
-                    return self
-                        .reuse(prompt, spans)?
-                        .context("Qwen4 disk prefix mismatch")
-                }
-                Ok(false) => (),
-                Err(error) => {
-                    journal.reset();
-                    tracing::warn!(%error, "Qwen4 archive unavailable; starting cold");
-                }
-            }
-        }
-        Ok(0)
+            .map_or(0, |c| c.progress().target.physical)
     }
 
-    fn reuse(&mut self, prompt: &[u32], spans: &[Span]) -> Result<Option<usize>> {
-        let current = self.current.as_mut().context("Qwen4 slot not active")?;
-        let prefix = common_prefix(current, prompt, spans)?;
-        let end = current.progress().target.physical;
-        if self.cut.is_some() && (1..end.min(prompt.len() - 1)).contains(&prefix) {
-            // Retain the observed fork during refill, even on a full miss.
-            self.cut = Some(prefix);
-        }
-        let mark = self.prompt.rows(current);
-        let cuts = [Some(end), mark, self.ancestor.rows(current)];
-        let Some(rows) = cuts.into_iter().flatten().filter(|&n| n <= prefix).max() else {
-            return Ok(None);
+    fn matches(&self, want: &[u8]) -> Result<Match> {
+        let Some(cache) = &self.cache else {
+            return Ok(Match::default());
         };
-        if rows != end {
-            if mark == Some(rows) {
-                self.prompt.rewind_preserving(current, &mut self.ancestor)?;
-            } else {
-                self.ancestor.rewind(current)?;
-            }
-        }
-        if let Some(journal) = &mut self.journal {
-            journal.retain(rows);
-        }
-        Ok(Some(rows))
+        let have = ledger(cache.plan(), &cache.planes()?);
+        Ok(Match::new(have, &self.marks, want))
+    }
+
+    /// Rows another prompt could continue from once this one is read.
+    fn promised(&self, want: &[u8]) -> usize {
+        let common = common(&self.want, want);
+        let reached = |n: &usize| *n <= common;
+        self.cuts.iter().copied().filter(reached).max().unwrap_or(0)
     }
 
     pub(super) fn cache(&mut self) -> Result<&mut Cache> {
-        self.current.as_mut().context("Qwen4 slot not active")
+        self.cache.as_mut().context("Qwen4 slot not active")
     }
 
-    /// Both workers must stop before crossing either live mark, even
-    /// when a scheduler grant straddles it or starts at a warm prefix.
-    pub(super) fn prefill_rows(&self, cursor: usize, len: usize) -> usize {
-        if let Some(cut) = self.cut.filter(|&cut| cursor < cut) {
-            return cut - cursor;
+    /// Stop each window at the next row that gets a mark.
+    pub(super) fn prefill_rows(&self, cursor: usize) -> usize {
+        self.cuts
+            .iter()
+            .find(|&&cut| cut > cursor)
+            .map_or(1, |cut| cut - cursor)
+    }
+
+    /// Call before reading the window that starts at `cursor`.
+    pub(super) fn checkpoint(&mut self, cursor: usize) -> Result<()> {
+        if self.cuts.first() != Some(&cursor) {
+            return Ok(());
         }
-        (len - cursor - 1).max(1)
+        self.cuts.remove(0);
+        if self.marks.last().is_some_and(|m| m.rows() == cursor) {
+            return Ok(());
+        }
+        let turn = !self.cuts.is_empty() || self.turn;
+        let mark = self.cache()?.mark(turn)?;
+        if self.marks.len() >= MARKS {
+            // Keep the first one: it ends the system prompt and tools.
+            let step = self.marks.iter().skip(1).position(|m| !m.turn);
+            self.marks.remove(1 + step.unwrap_or(0));
+        }
+        self.marks.push(mark);
+        Ok(())
     }
 
-    pub(super) fn checkpoint(&mut self, len: usize) -> Result<()> {
-        let active = self.current.as_ref().context("Qwen4 slot not active")?;
-        let cursor = active.progress().target.physical;
-        if cursor + 1 == len {
-            self.prompt.save(active, self.anchor)?;
-        } else if self.cut == Some(cursor) {
-            self.ancestor.save(active, self.anchor)?;
+    /// To its end, or to a row that has a mark.
+    fn rewind(&mut self, rows: usize) -> Result<()> {
+        if rows < self.rows() {
+            let mark = self.marks.iter().find(|m| m.rows() == rows).cloned();
+            self.cache()?.rewind(&mark.context("missing Qwen4 mark")?)?;
+        }
+        self.marks.retain(|m| m.rows() <= rows);
+        if let Some(journal) = &mut self.journal {
+            journal.retain(rows);
         }
         Ok(())
     }
 
-    pub(super) fn finish(&mut self, commit: bool) -> Result<()> {
-        if commit {
-            if let (Some(journal), Some(cache)) = (&mut self.journal, &self.current) {
-                if let Err(error) = journal.save(cache, [&self.prompt, &self.ancestor]) {
-                    tracing::warn!(%error, "Qwen4 archive write skipped");
+    /// Forget the conversation but keep the memory for the next one.
+    fn clear(&mut self) {
+        if let Some(journal) = &mut self.journal {
+            journal.reset();
+        }
+        self.marks.clear();
+    }
+
+    /// Every published row is exactly what the ledger says, so a cancelled
+    /// request leaves its progress to the next one.
+    pub(super) fn finish(&mut self) {
+        self.busy = false;
+        self.cuts.clear();
+        self.want.clear();
+    }
+
+    /// Save what the prompt has read so far.
+    pub(super) fn grow(&mut self) {
+        if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
+            if let Err(error) = journal.grow(cache) {
+                tracing::warn!(%error, "Qwen4 prompt not saved to disk");
+            }
+        }
+    }
+
+    /// Slow, so only after the client has its answer.
+    pub(super) fn save(&mut self) {
+        if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
+            let first = self.marks.first().filter(|_| self.marks.len() > 1);
+            if let Err(error) = journal.save(cache, [first, self.marks.last()]) {
+                tracing::warn!(%error, "Qwen4 conversation not saved to disk");
+            }
+        }
+    }
+}
+
+enum Source {
+    Slot(usize),
+    Stash(Stash),
+}
+
+pub(super) struct Conversations {
+    context: usize,
+    committed: usize,
+    plan: Plan,
+    slots: Vec<Slot>,
+    /// Oldest first.
+    stash: Vec<Stash>,
+    budget: usize,
+    clock: u64,
+}
+
+impl Conversations {
+    pub(super) fn new(runtime: &Runtime, model: &files::Descriptor) -> Result<Self> {
+        let journal = || runtime.archive.as_ref().map(Archive::journal);
+        Ok(Self {
+            context: runtime.context,
+            committed: runtime.committed,
+            plan: Plan::new(&Identity {
+                conversation: [0; 32],
+                generation: 0,
+                model_set: model.model_set,
+                profile: Sha256::digest(b"qwen4exp").into(),
+                tokenizer: model.token_map,
+                encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
+                media: None,
+                numerics: Sha256::digest(b"qwen4exp.d2.bf16.f32-recurrent").into(),
+                precision: Precision::Bf16,
+                sampling: Sha256::digest(b"qwen4exp.e2.fresh-decoder").into(),
+                native_mtp: model.draft,
+                external_draft: None,
+                steering: Vec::new(),
+                graft: None,
+                extensions: Vec::new(),
+                packed: false,
+            })?,
+            slots: (0..runtime.slots)
+                .map(|_| Slot {
+                    cache: None,
+                    journal: journal(),
+                    marks: Vec::new(),
+                    cuts: Vec::new(),
+                    want: Vec::new(),
+                    turn: false,
+                    busy: false,
+                    used: 0,
+                })
+                .collect(),
+            stash: Vec::new(),
+            budget: runtime.stash,
+            clock: 0,
+        })
+    }
+
+    pub(super) fn slot(&mut self, i: usize) -> &mut Slot {
+        &mut self.slots[i]
+    }
+
+    pub(super) fn caches(&mut self) -> Vec<Option<&mut Cache>> {
+        self.slots.iter_mut().map(|s| s.cache.as_mut()).collect()
+    }
+
+    /// Place a request whose rows are `want` in an idle slot; returns the slot
+    /// and the rows it already holds. `None` means that a running request is
+    /// about to finish reading the same beginning, so waiting is faster.
+    pub(super) fn begin(
+        &mut self,
+        device: &MlxDevice,
+        req: &super::Request,
+        want: &[u8],
+    ) -> Result<Option<(usize, usize)>> {
+        let limit = req.prompt.len() - 1;
+        let mut best = Match::default();
+        let mut own = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let m = slot.matches(want)?;
+            // Prefer an idle slot: only that one can continue without a copy.
+            if m.rows > best.rows || m.rows > 0 && m.rows == best.rows && !slot.busy {
+                (best, own) = (m, Some(i));
+            }
+        }
+        let mut copied = None;
+        for (i, stash) in self.stash.iter().enumerate() {
+            let have = ledger(&self.plan, &stash.planes());
+            let m = Match::new(have, &stash.marks, want);
+            if m.rows > best.rows {
+                (best, copied) = (m, Some(i));
+            }
+        }
+        let busy = self.slots.iter().filter(|s| s.busy);
+        if busy.map(|s| s.promised(want)).max().unwrap_or(0) > best.rows + SMALL {
+            return Ok(None);
+        }
+
+        let idle = self.slots.iter().enumerate().filter(|(_, s)| !s.busy);
+        let oldest = idle
+            .min_by_key(|(_, s)| (s.rows() != 0, s.used))
+            .map(|(i, _)| i)
+            .context("no idle Qwen4 slot")?;
+        // The same conversation goes on where it is. A different one that
+        // only shares a beginning gets the emptiest slot.
+        let stays = own.filter(|&i| {
+            let slot = &self.slots[i];
+            let prompt = slot.marks.last().map_or(0, Mark::rows);
+            let full = self.slots[oldest].rows() != 0;
+            copied.is_none()
+                && !slot.busy
+                && (i == oldest
+                    || best.rows >= prompt
+                    || full && slot.rows() - best.rows <= SMALL)
+        });
+        let dest = stays.unwrap_or(oldest);
+        let source = match (stays, copied, own) {
+            (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
+            (None, None, Some(i)) => Some(Source::Slot(i)),
+            _ => None,
+        };
+        let cached = match self.fill(device, dest, source, best.rows, want) {
+            Ok(rows) => rows,
+            Err(error) => {
+                self.slots[dest].clear();
+                self.slots[dest].cache = None;
+                return Err(error);
+            }
+        };
+
+        // Mark where the next request may part from this one: at each user
+        // message, and where this one parted from what was known.
+        let mut cuts: Vec<_> = req.turns.clone();
+        cuts.push(best.common);
+        cuts.retain(|&n| n > cached && n < limit);
+        cuts.sort_unstable();
+        cuts.dedup();
+        if cuts.len() > MARKS - 2 {
+            cuts.drain(1..cuts.len() - (MARKS - 3));
+        }
+        cuts.push(limit);
+        self.clock += 1;
+        let slot = &mut self.slots[dest];
+        slot.cuts = cuts;
+        slot.want = want.to_vec();
+        if let Some(journal) = &mut slot.journal {
+            if let Err(error) = journal.reserve(&self.plan, req.prompt.len()) {
+                tracing::warn!(%error, "Qwen4 conversation will not be saved to disk");
+            }
+        }
+        slot.turn = req.user;
+        slot.busy = true;
+        slot.used = self.clock;
+        Ok(Some((dest, cached)))
+    }
+
+    /// Bring an idle slot to the first `rows` rows of `want`: its own when no
+    /// other source is given. A saved conversation can supply more of them.
+    fn fill(
+        &mut self,
+        device: &MlxDevice,
+        dest: usize,
+        source: Option<Source>,
+        rows: usize,
+        want: &[u8],
+    ) -> Result<usize> {
+        let stays = source.is_none() && rows > 0;
+        if self.slots[dest].rows() - if stays { rows } else { 0 } > SMALL {
+            self.keep(dest)?;
+        }
+        let slot = &mut self.slots[dest];
+        if stays {
+            slot.rewind(rows)?;
+            return Ok(rows);
+        }
+        slot.clear();
+        let mut saved = Ok(None);
+        if let Some(cache) = &mut slot.cache {
+            cache.reset_for(&self.plan);
+        } else {
+            slot.cache = Some(Cache::allocate(
+                self.plan.clone(),
+                self.context,
+                Backend::Metal(device),
+                self.committed,
+            )?);
+        }
+        if let (Some(journal), Some(cache)) = (&mut slot.journal, &mut slot.cache) {
+            saved = journal.restore(cache, want, rows);
+        }
+        match saved {
+            Ok(Some(marks)) => {
+                slot.marks = marks;
+                let rows = slot.matches(want)?.rows;
+                slot.rewind(rows)?;
+                return Ok(rows);
+            }
+            Ok(None) => (),
+            Err(error) => {
+                tracing::warn!(%error, "saved Qwen4 conversation unusable");
+                slot.clear();
+                slot.cache()?.reset_for(&self.plan);
+            }
+        }
+        let exact = |marks: &[Mark]| {
+            let mark = marks.iter().find(|m| m.rows() == rows).cloned();
+            mark.context("missing Qwen4 mark")
+        };
+        match source {
+            None => (),
+            Some(Source::Slot(i)) => {
+                let [source, slot] = self
+                    .slots
+                    .get_disjoint_mut([i, dest])
+                    .context("Qwen4 slot copied onto itself")?;
+                let mark = match source.rows() == rows {
+                    true => source.cache()?.mark(false)?,
+                    false => exact(&source.marks)?,
+                };
+                slot.cache()?.adopt(&source.cache()?.planes()?, &mark)?;
+                slot.marks.clone_from(&source.marks);
+            }
+            Some(Source::Stash(source)) => {
+                let mark = exact(&source.marks)?;
+                let slot = &mut self.slots[dest];
+                slot.cache()?.adopt(&source.planes(), &mark)?;
+                slot.marks.clone_from(&source.marks);
+                // Still a different conversation, unless this continues it.
+                if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
+                    self.remember(source);
                 }
             }
-        } else {
-            if let Some(journal) = &mut self.journal {
-                journal.reset();
-            }
-            // A G2 step publishes one window; never reuse an earlier window
-            // of a failed request as if the whole turn had succeeded.
-            self.current = None;
-            self.prompt = Prompt::default();
-            self.ancestor = Prompt::default();
         }
+        self.slots[dest].marks.retain(|m| m.rows() <= rows);
+        Ok(rows)
+    }
+
+    /// Copy a slot's conversation to memory, dropping the oldest copies.
+    fn keep(&mut self, i: usize) -> Result<()> {
+        let slot = &self.slots[i];
+        let Some(cache) = &slot.cache else {
+            return Ok(());
+        };
+        if cache.owned().total()? / self.context * slot.rows() > self.budget {
+            return Ok(());
+        }
+        let copy = cache.stash(slot.marks.clone())?;
+        self.remember(copy);
         Ok(())
+    }
+
+    fn remember(&mut self, copy: Stash) {
+        self.stash.push(copy);
+        let mut bytes: usize = self.stash.iter().map(Stash::bytes).sum();
+        while bytes > self.budget {
+            bytes -= self.stash.remove(0).bytes();
+        }
     }
 }

@@ -43,7 +43,6 @@ impl Job {
             first: None,
         })
     }
-
 }
 
 impl Turn {
