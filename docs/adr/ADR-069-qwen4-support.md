@@ -526,7 +526,7 @@ Amendment (2026-12-23): `serve --glp FILE` steers Qwen4 and `hf2q calibrate` der
 
 `hf2q calibrate` for Qwen4 (behind `HF2Q_UNSAFE_EXPERIMENTS=1`):
 
-- The direction of a layer is the difference between the mean states of the two prompt sets at the last prompt row, thinking off, read at `residual_stream_post_layer` on the mean of the four streams, unit length. A layer is written only if it separates held-out prompts (4 folds) at least five times as well as shuffled labels do. That choice is general (`src/calibrate/span.rs`); the other families keep their single layer.
+- The direction of a layer is the difference between the mean states of the two prompt sets at the last prompt row, thinking off, read at `residual_stream_post_layer` on the mean of the four streams, unit length. When the layers are chosen automatically, a layer is written only if it separates held-out prompts (4 folds) at least five times as well as shuffled labels do; `--layer N` exports that one layer without the test. That choice is general (`src/calibrate/span.rs`); the other families keep their single layer.
 - On the ggml-org Q4_K_M file this kept 38 of 39 layers (2 to 39) in 13 s. The export is read back through the serving reader: dose 0 gives bit-identical logits, dose 1 moves them.
 - Held-out check on that file, with prompts, doses and rules frozen before any direction was seen (plan SHA-256 `a43f9a435d640b87397a6c5e34f60d54b2895f9aa038c64add27a6fbe4972f3b`). The dose was chosen on the selection half only; the rule chose 0.5:
 
