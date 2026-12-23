@@ -558,8 +558,8 @@ pub struct ConvertCliArgs {
     /// Explicit pre-computed imatrix for standard or APEX quantization.
     /// Required for I-tier APEX; mutually exclusive with --imatrix-corpus.
     /// DeepSeek-V4.1 verifies exact bytes against the Flash-1214 native cdv3
-    /// or Unsloth lock. The native one is refused unless the source weights are
-    /// the official release. Unsloth IQ models are interim. Origin, datasets and mapping
+    /// calibration, the only one it accepts, and requires the official source
+    /// weights. Origin, datasets and mapping
     /// are recorded in GGUF metadata and the local/remote conversion receipt.
     /// No neighboring file is discovered or selected automatically.
     #[arg(long, conflicts_with = "imatrix_corpus")]

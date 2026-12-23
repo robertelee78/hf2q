@@ -23,7 +23,7 @@ pub(super) fn admit_source(
         check_catalog(args, source)?;
     }
     let receipt = match receipt {
-        None if flash && !args.dry_run => {
+        None if args.imatrix.is_some() || (flash && !args.dry_run) => {
             if announce {
                 eprintln!("hf2q convert: hashing the source files for the receipt; this takes minutes");
             }

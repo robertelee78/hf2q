@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 pub(super) mod admission;
 
+#[cfg(test)]
 pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF";
+#[cfg(test)]
 pub(crate) const B2_REVISION: &str = "d84dcdef7b153330554f89c54070152486b12b8f";
 pub(crate) const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 

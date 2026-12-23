@@ -675,7 +675,6 @@ fn run_convert_internal_with_imatrix_loader(
     }
     let conversion_source = match args.remote_source.as_ref() {
         Some(remote) => Some(SourceReceipt::from_remote(remote)),
-        None if args.imatrix.is_some() => Some(SourceReceipt::from_local_directory(&args.hf_dir)?),
         None => None,
     };
     if matches!(args.mode, ConvertMode::ProjectorOnly) {
@@ -732,6 +731,8 @@ fn run_convert_internal_with_imatrix_loader(
     let conversion_source = if detected_arch == ArchName::Deepseek41 {
         let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
         deepseek41::admit_source(&args, &src, conversion_source, native, emit_dry_run_summary)?
+    } else if conversion_source.is_none() && args.imatrix.is_some() {
+        Some(SourceReceipt::from_local_directory(&args.hf_dir)?)
     } else {
         conversion_source
     };

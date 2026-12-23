@@ -116,7 +116,7 @@ The additional IQ types, reduced profiles and M5 Max release remain obligations,
 | P-1 | hf2q supports the latest pinned DeepSeek-V4.1-Flash-1214 through owned official-source conversion and qualified GGUF serving. The first target is the full-quality Lossless baseline matching mlx-serve; additional Unsloth quant support and M5 Max support for the GSQ-RCO IQ1_S build named in section M remain separately qualified obligations. |
 | P-2 | Weight types in scope: MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ1_S kernels, plus the existing Q2_K–Q8_0 family. IQ1_S kernels admit UD-IQ1_S and UD-IQ2_XXS. Q1_0, Q4_1 and IQ1_M are added by R5/R6. Producing IQ1 files with `hf2q convert` remains out of scope. (Amended 2026-12-22.) |
 | P-3 | The primary `deepseek41-mxfp4-lossless` profile preserves every decoded checkpoint tensor value, not only experts and Engram. Lower-quality profiles write Engram as Q8_0 (MXFP4), Q6_K (IQ3) or Q5_K (IQ2). Lossless Engram uses explicitly marked MXFP8 in the fork's type-43 layout; upstream interoperability limits are disclosed. |
-| P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix MAY be used as an explicit, receipt-bound operator input for interim IQ artifacts. |
+| P-4 | The release imatrix for hf2q IQ profiles is hf2q-generated. The unsloth imatrix was allowed as an interim input until 2026-12-22; it does not fit the model (C7a). |
 | P-5 | The DeepSeek full-forward oracle defines primitive and diagnostic correctness. Production qualification additionally matches the working mlx-serve Lossless baseline under the explicit served-execution contract below; approximate CED replay is never described as exact recovery. |
 | P-6 | The full-quality release (Q6) includes text, the DSpark drafter and vision on the Q1-qualified reference-capable host. Text correctness precedes draft/vision integration. The separately qualified M5 Max release (M6) includes text and vision, without DSpark. |
 | P-7 | Four-agent joint decode is required at release, matching V4's production default. |
@@ -1946,6 +1946,8 @@ Delivery boundary: Merged to main.
 
 ### C7a. Accept a third-party imatrix as explicit input
 
+**Superseded 2026-12-22:** the Unsloth file stores one 32768-wide sum for the grouped `attn_output_a` matrices, whose rows are 4096 wide, so the real model always refused it. hf2q now refuses it by name before hashing the source; C10's native imatrix is the only V4.1 input.
+
 Outcome: Interim IQ artifacts can use the unsloth imatrix with full provenance.
 
 Requirement: hf2q MUST accept the unsloth imatrix only through an explicit operator flag, verified against the B2 lock, and MUST record its SHA-256, origin URL and dataset in the receipt and GGUF metadata; it MUST never be selected automatically.
@@ -2123,6 +2125,8 @@ Priority: Medium.
 Delivery boundary: Receipts merged to main; artifacts stay local.
 
 ### C9b. Convert interim IQ profiles with the third-party imatrix
+
+**Superseded 2026-12-22:** see C7a.
 
 Outcome: Interim IQ artifacts exist for early comparison, if the owner wants them.
 
@@ -3727,7 +3731,7 @@ Requirement: Replace the comparison of 48 shard hashes, repository and revision 
 Acceptance:
 
 - A re-sharded copy of the official weights converts to byte-identical tensors.
-- For a source with deliberately changed weights, the output tensors equal independently computed values. It loads, answers, completes an image turn, uses its own template and is not labelled official.
+- For a source with deliberately changed weights, the output tensors equal independently computed values. It loads, answers, completes an image turn, is not labelled official and is served with hf2q's native V4.1 encoding. Startup says in one line when the file's own chat template differs from the official one.
 - Outside the optional `mtp.*` tensors, a missing, duplicate or overlapping tensor, a wrong shape, a malformed scale and a companion from another model are each refused by name.
 - The native imatrix is refused for changed weights.
 - The documentation lists which profiles accept sources whose experts are not packed MXFP4. If none does, it says so and the error says the same.

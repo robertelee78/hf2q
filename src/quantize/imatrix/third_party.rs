@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{snapshot_file, ImatrixData, ImatrixError};
-use crate::input::hf_download::gguf_set::{B2_REPOSITORY, B2_REVISION};
 
-const REFERENCE_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
-const MEMBER: &str = "imatrix_unsloth.gguf_file";
 const C7B: &str = include_str!("../../../docs/research/ADR-066-c7b-1214-results.json");
 const C7B_ORIGIN: &str = concat!(
     "https://github.com/robertelee78/hf2q/blob/192b4c55fba09170748ba9a59aae422431ae5520/",
@@ -117,30 +114,13 @@ pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), Im
             C7B_DIGEST.clone(),
         );
     }
-    let lock: serde_json::Value = serde_json::from_str(REFERENCE_LOCK)
-        .map_err(|e| invalid(format!("invalid compiled reference lock: {e}")))?;
-    let hub = &lock["hub"]["unsloth"];
-    let member = &hub["files"][MEMBER];
-    let sha256 = member["lfs_sha256"]
-        .as_str()
-        .ok_or_else(|| invalid("missing B2 digest"))?;
-    let bytes = member["lfs_size"]
-        .as_u64()
-        .ok_or_else(|| invalid("missing B2 size"))?;
-    if hub["repo"] != B2_REPOSITORY || hub["revision"] != B2_REVISION {
-        return Err(invalid("invalid B2 imatrix repository binding"));
-    }
-    if member["size"].as_u64() != Some(bytes) {
-        return Err(invalid("B2 imatrix LFS size mismatch"));
-    }
-    authenticate(
-        path,
-        snapshot,
-        sha256,
-        bytes,
-        format!("https://huggingface.co/{B2_REPOSITORY}/resolve/{B2_REVISION}/{MEMBER}"),
-        format!("{:x}", Sha256::digest(REFERENCE_LOCK.as_bytes())),
-    )
+    // Unsloth's file holds one 32768-wide sum for the grouped attn_output_a
+    // matrices, whose rows are 4096 wide, so it never fitted this model.
+    Err(invalid(format!(
+        "{} is not hf2q's Flash-1214 calibration, the only imatrix V4.1 conversion accepts \
+         (expected SHA256 {}, got {})",
+        path.display(), native.report.imatrix_sha256, snapshot.sha256
+    )))
 }
 
 fn authenticate(
@@ -281,7 +261,7 @@ mod tests {
         assert!(load(file.path())
             .unwrap_err()
             .to_string()
-            .contains("identity mismatch"));
+            .contains("not hf2q's Flash-1214 calibration"));
         assert!(
             load_fixture(file.path(), &"0".repeat(64), bytes.len() as u64)
                 .unwrap_err()
@@ -304,7 +284,7 @@ mod tests {
         assert!(load(file.path())
             .unwrap_err()
             .to_string()
-            .contains("identity mismatch"));
+            .contains("not hf2q's Flash-1214 calibration"));
     }
 
     #[test]
@@ -335,82 +315,5 @@ mod tests {
         assert!(validate_targets(&data, &[target()]).is_err());
         data.loaded.registry = AccumulatorRegistry::new();
         assert!(validate_targets(&data, &[target()]).is_err());
-    }
-
-    #[test]
-    fn actual_locked_input_when_requested() {
-        let Some(path) = std::env::var_os("HF2Q_C7A_IMATRIX_INPUT") else {
-            return;
-        };
-        let (data, receipt) = load(Path::new(&path)).unwrap();
-        assert!(!receipt.is_native_1214());
-        assert_eq!(
-            receipt.sha256,
-            "ff73254db4d352d74e3da05565c780946b1633fb4e7320a1261efecb0fda716d"
-        );
-        assert_eq!(receipt.bytes, 789_183_808);
-        assert_eq!(
-            receipt.origin_url,
-            "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/\
-             d84dcdef7b153330554f89c54070152486b12b8f/imatrix_unsloth.gguf_file"
-        );
-        assert_eq!(
-            receipt.datasets,
-            ["unsloth_calibration_DeepSeek-V4.1-Flash-1214.txt"]
-        );
-        assert_eq!(data.tensor_pair_count(), 590);
-        assert_eq!((data.loaded.chunk_count, data.loaded.chunk_size), (792, 4096));
-        let config: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/deepseek41/config.json"
-        ))
-        .unwrap();
-        let text = &config["text_config"];
-        let dim = |name: &str| text[name].as_u64().unwrap() as usize;
-        let mut targets = Vec::new();
-        for (name, _) in data.loaded.registry.iter() {
-            let suffix = if name == "output.weight" {
-                name
-            } else {
-                let (layer, suffix) = name.strip_prefix("blk.").unwrap().split_once('.').unwrap();
-                assert!(layer.parse::<usize>().unwrap() < dim("num_hidden_layers"));
-                suffix
-            };
-            let (n_per_row, n_mat) = match suffix {
-                "attn_q_b.weight" | "indexer.attn_q_b.weight" => (dim("q_lora_rank"), 1),
-                "attn_output_a.weight" => (dim("num_attention_heads") * dim("head_dim"), 1),
-                "indexer.attn_k.weight" => (dim("head_dim"), 1),
-                "attn_output_b.weight" => (dim("o_groups") * dim("o_lora_rank"), 1),
-                "ffn_down_exps.weight" => (dim("moe_intermediate_size"), dim("n_routed_experts")),
-                "ffn_gate_exps.weight" | "ffn_up_exps.weight" => {
-                    (dim("hidden_size"), dim("n_routed_experts"))
-                }
-                "ffn_down_shexp.weight" => (dim("moe_intermediate_size"), 1),
-                "hc_attn_fn.weight" | "hc_ffn_fn.weight" => {
-                    (dim("hc_mult") * dim("hidden_size"), 1)
-                }
-                "engram_kv.weight" => (
-                    (dim("engram_max_ngram_size") - 1)
-                        * dim("engram_n_heads")
-                        * dim("engram_head_dim"),
-                    1,
-                ),
-                "attn_q_a.weight"
-                | "attn_kv.weight"
-                | "attn_compressor_gate.weight"
-                | "attn_compressor_kv.weight"
-                | "ffn_gate_shexp.weight"
-                | "ffn_up_shexp.weight"
-                | "ffn_gate_inp.weight"
-                | "indexer.proj.weight"
-                | "output.weight" => (dim("hidden_size"), 1),
-                _ => panic!("unmapped pinned input tensor {name}"),
-            };
-            targets.push(ImatrixTarget {
-                name: name.into(),
-                n_per_row,
-                n_mat,
-            });
-        }
-        validate_targets(&data, &targets).unwrap();
     }
 }

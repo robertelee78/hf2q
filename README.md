@@ -358,9 +358,8 @@ misreads it. Do not load these artifacts with the upstream peer.
 
 Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
 `--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
-with the official 1214 weights; it is refused for any other weights. The [Unsloth calibration](docs/research/adr066-reference-inventory.json)
-is for interim local comparisons only: its text GGUF sets
-`hf2q.quantization.interim = true` and its receipt sets `imatrix.interim = true`.
+with the official 1214 weights; it is refused for any other weights. No other imatrix is
+accepted for V4.1, including Unsloth's, whose layout does not fit this model.
 Both profiles use Q8_0 for other matrices and F32 for controls.
 Conversion alone does not qualify a profile for serving.
 
