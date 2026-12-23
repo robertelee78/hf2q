@@ -2,6 +2,7 @@
 //! Each image owns an independent class, position domain and attention call.
 mod attention;
 mod image;
+mod layers;
 mod math;
 mod public;
 pub(crate) mod storage;
@@ -159,11 +160,29 @@ impl Block {
     }
 }
 
+enum Layers {
+    /// Of the converted control bundle.
+    Exact(Vec<Block>),
+    Public(layers::Layers),
+}
+
+impl Layers {
+    /// Change it with any kernel or rounding of the tower: rows with equal keys
+    /// are taken as equal without comparing them.
+    fn arithmetic(&self) -> &'static str {
+        match self {
+            Self::Exact(_) => "inkling2-tower-exact/v1",
+            Self::Public(_) => "inkling2-tower-public/v1",
+        }
+    }
+}
+
 /// Owned state for one admitted image. Resume on the same tower, or drop
 /// between steps to cancel. No pixel, trace or command encoder is retained.
 pub(crate) struct Progress {
     state: MlxBuffer,
     rotary: Rotary,
+    scratch: Option<layers::Scratch>,
     count: usize,
     next_layer: Option<usize>,
 }
@@ -177,20 +196,16 @@ pub struct Tower {
     table: Vec<f32>,
     class: Vec<f32>,
     pre: Norm,
-    layers: Vec<Block>,
+    layers: Layers,
     adapter: [Linear; 2],
 }
 
 impl Tower {
-    /// Change it with any kernel or rounding of the tower: rows with equal keys
-    /// are taken as equal without comparing them.
-    const ARITHMETIC: &'static str = "inkling2-tower-v1";
-
     /// Names the rows this tower makes of a picture with these pixels.
     pub(crate) fn key(&self, pixels: [u8; 32]) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         Sha256::new()
-            .chain_update(Self::ARITHMETIC)
+            .chain_update(self.layers.arithmetic())
             .chain_update(&self.identity)
             .chain_update(pixels)
             .finalize()
@@ -247,7 +262,7 @@ impl Tower {
             table: vector(file, "v.position_embd.weight", &[1024, w])?,
             class,
             pre: Norm::load(file, "v.pre_ln", w)?,
-            layers,
+            layers: Layers::Exact(layers),
             adapter: [
                 Linear::load(&ctx, file, "mm.0", 4 * w, 4 * w, false)?,
                 Linear::load(&ctx, file, "mm.2", 4 * w, dims.output, false)?,
@@ -306,9 +321,14 @@ impl Tower {
         };
         let rotary = Rotary::new(image.grid, dims, trace)?;
         trace.f32("pre", state.shape(), state.as_slice()?)?;
+        let scratch = match &self.layers {
+            Layers::Exact(_) => None,
+            Layers::Public(_) => Some(layers::Scratch::new(ctx, 1 + 4 * count, w, &rotary)?),
+        };
         Ok(Progress {
             state,
             rotary,
+            scratch,
             count,
             next_layer: Some(0),
         })
@@ -330,20 +350,21 @@ impl Tower {
             .take()
             .context("image projection ended")?;
         let ctx = &mut self.ctx;
-        if let Some(layer) = self.layers.get(i) {
-            layer
-                .apply(
-                    ctx,
-                    &mut progress.state,
-                    &progress.rotary,
-                    self.dims,
-                    i,
-                    trace,
-                )
-                .with_context(|| format!("Inkling vision layer {i}"))?;
+        let state = &mut progress.state;
+        let more = match (&self.layers, &progress.scratch) {
+            (Layers::Exact(layers), _) => layers.get(i).map_or(Ok(false), |layer| {
+                layer
+                    .apply(ctx, state, &progress.rotary, self.dims, i, trace)
+                    .map(|()| true)
+            }),
+            (Layers::Public(layers), Some(scratch)) => layers.apply(ctx, i, state, scratch),
+            _ => anyhow::bail!("image of another projector"),
+        };
+        if more.with_context(|| format!("Inkling vision layer {i}"))? {
             progress.next_layer = Some(i + 1);
             return Ok(Poll::Pending);
         }
+        progress.scratch = None;
         let w = self.dims.width;
         let count = progress.count;
         // Drop exactly one class. Each group of four patches is contiguous

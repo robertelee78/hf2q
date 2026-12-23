@@ -151,7 +151,7 @@ impl Tower {
     /// weights; no filename, source hash, receipt or C2 bundle gate.
     pub fn from_public(file: &GgufFile, identity: &str) -> Result<Self> {
         Self::public_resources(file, 0)?;
-        let ctx = Compute::new()?;
+        let mut ctx = Compute::new()?;
         let mut rounded = 0;
         let w = OFFICIAL.width;
         let source = decoded(&file, "v.patch_embd.weight", &[w, 3, 20, 20], &mut rounded)?;
@@ -178,29 +178,14 @@ impl Tower {
         )?) {
             *x = bf(*x + y);
         }
-        let mut layers = Vec::with_capacity(OFFICIAL.depth);
-        for i in 0..OFFICIAL.depth {
-            let key = |name: &str| format!("v.blk.{i}.{name}");
-            layers.push(Block {
-                before: Norm::public(&file, &key("ln1"), w, &mut rounded)?,
-                q: Linear::public(&ctx, &file, &key("attn_q"), w, w, &mut rounded)?,
-                k: Linear::public(&ctx, &file, &key("attn_k"), w, w, &mut rounded)?,
-                v: Linear::public(&ctx, &file, &key("attn_v"), w, w, &mut rounded)?,
-                out: Linear::public(&ctx, &file, &key("attn_out"), w, w, &mut rounded)?,
-                lambda1: decoded(&file, &key("ls1.weight"), &[w], &mut rounded)?,
-                after: Norm::public(&file, &key("ln2"), w, &mut rounded)?,
-                up: Linear::public(&ctx, &file, &key("ffn_up"), w, 4 * w, &mut rounded)?,
-                down: Linear::public(&ctx, &file, &key("ffn_down"), 4 * w, w, &mut rounded)?,
-                lambda2: decoded(&file, &key("ls2.weight"), &[w], &mut rounded)?,
-            });
-        }
+        let layers = layers::Layers::load(&mut ctx, file, OFFICIAL, &mut rounded)?;
         let mut result = Self {
             identity: identity.into(),
             rounded_tensors: 0,
             dims: OFFICIAL,
             patch,
             class,
-            layers,
+            layers: Layers::Public(layers),
             table: decoded(&file, "v.position_embd.weight", &[1024, w], &mut rounded)?,
             pre: Norm::public(&file, "v.pre_ln", w, &mut rounded)?,
             adapter: [
