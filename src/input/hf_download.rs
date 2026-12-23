@@ -361,11 +361,6 @@ pub(crate) fn prepare_native_planning_source(
     let model_dir = workspace.path().join("source");
     fs::create_dir(&model_dir).map_err(download_failed)?;
 
-    let repo_root = cache_dir.join(hub_model_cache_folder(&source_plan.repository));
-    let blob_root = repo_root
-        .join("blobs")
-        .canonicalize()
-        .map_err(download_failed)?;
     for record in &source_plan.metadata_records {
         let snapshot = cached_hub_file_path(
             &cache_dir,
@@ -381,7 +376,7 @@ pub(crate) fn prepare_native_planning_source(
             ),
         })?;
         let blob = snapshot.canonicalize().map_err(download_failed)?;
-        if !blob.starts_with(&blob_root) {
+        if !in_hub_cache(&cache_dir.join(hub_model_cache_folder(&source_plan.repository)), &blob) {
             return Err(DownloadError::InvalidRepositoryInventory {
                 reason: format!(
                     "staged native metadata `{}` resolved outside its exact Hub blob namespace",
@@ -1246,6 +1241,23 @@ fn resolve_url(
     Ok(url)
 }
 
+/// Whether a resolved cache file lies in the repository's own blob folder or
+/// elsewhere in the cache. Newer `hf` versions keep large files in one `blobs`
+/// folder shared by all repositories.
+pub(crate) fn in_hub_cache(repository_cache: &Path, blob: &Path) -> bool {
+    [Some(repository_cache.join("blobs")), repository_cache.parent().map(Path::to_path_buf)]
+        .into_iter()
+        .flatten()
+        .any(|root| root.canonicalize().is_ok_and(|root| blob.starts_with(root)))
+}
+
+/// Whether `blob` is the file this repository's cache holds under `sha256`.
+fn is_hub_blob(cache_dir: &Path, repository: &str, sha256: &str, blob: &Path) -> bool {
+    let repository_cache = cache_dir.join(hub_model_cache_folder(repository));
+    in_hub_cache(&repository_cache, blob)
+        && repository_cache.join("blobs").join(sha256).canonicalize().is_ok_and(|entry| entry == blob)
+}
+
 /// Remove a cached Hub file whose bytes are not the ones its name promises,
 /// so that the next start downloads it again. Any other file is left alone.
 pub(crate) fn discard_corrupt_blob(path: &Path, actual: &str) -> bool {
@@ -1718,14 +1730,7 @@ fn authenticate_hub_artifact(
                 artifact.filename
             ),
         })?;
-    let blob_root = cache_dir
-        .join(hub_model_cache_folder(&artifact.repository))
-        .join("blobs")
-        .canonicalize()
-        .map_err(download_failed)?;
-    if blob_path.parent() != Some(blob_root.as_path())
-        || blob_path.file_name().and_then(|name| name.to_str()) != Some(artifact.sha256.as_str())
-    {
+    if !is_hub_blob(cache_dir, &artifact.repository, &artifact.sha256, &blob_path) {
         return Err(DownloadError::InvalidRepositoryInventory {
             reason: format!(
                 "downloaded hosted artifact `{}` resolved outside its authenticated repository blob store",
@@ -1949,18 +1954,7 @@ pub(crate) fn retain_managed_hub_cache_link_in(
     else {
         return Ok(None);
     };
-    let blob_root = match cache_dir
-        .join(hub_model_cache_folder(repository))
-        .join("blobs")
-        .canonicalize()
-    {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if blob_path.parent() != Some(blob_root.as_path())
-        || blob_path.file_name().and_then(|name| name.to_str()) != Some(sha256)
-    {
+    if !is_hub_blob(cache_dir, repository, sha256, &blob_path) {
         return Ok(None);
     }
     let Some(snapshot_path) =
@@ -2035,7 +2029,9 @@ pub(crate) fn managed_hub_cache_link_is_expected_dangling_in(
         .join(hub_model_cache_folder(repository))
         .join("blobs")
         .join(sha256);
-    Ok(target == expected)
+    // The shared blob folder names files by another hash. A redownload is checked
+    // against `sha256`, so any missing file in it may be fetched again.
+    Ok(target == expected || target.starts_with(cache_authority.join("blobs")))
 }
 
 #[cfg(test)]

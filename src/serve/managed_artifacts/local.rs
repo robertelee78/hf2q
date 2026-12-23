@@ -390,12 +390,8 @@ pub(super) fn retain_cached_hub_artifact(
     let Some(repository_cache) = revision_dir.and_then(Path::parent).and_then(Path::parent) else {
         return Ok(None);
     };
-    let blob_root = match repository_cache.join("blobs").canonicalize() {
-        Ok(path) => path,
-        Err(_) => return Ok(None),
-    };
     let canonical = match snapshot_path.canonicalize() {
-        Ok(path) if path.starts_with(&blob_root) && path != blob_root => path,
+        Ok(path) if crate::input::hf_download::in_hub_cache(repository_cache, &path) => path,
         _ => return Ok(None),
     };
     let Some(retained) =
