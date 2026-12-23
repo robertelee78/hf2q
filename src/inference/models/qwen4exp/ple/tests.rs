@@ -11,6 +11,7 @@ fn token(at: usize, id: u32) -> Token {
         rope: [at as u32; 3],
         segment: 0,
         valid: true,
+        media: 0,
     }
 }
 

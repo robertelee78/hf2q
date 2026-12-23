@@ -1,11 +1,10 @@
-//! A turn commits at one root rename. Settled page hashes may only cross
-//! a rewind below the actual retained row count. Never persist a cancelled
-//! request or hydrate over the bytes of a live request.
+//! Conversations on disk, for `--kv-persist`. A turn commits at one root
+//! rename. Settled page hashes may only cross a rewind below the retained rows.
 mod image;
 mod store;
 
-use super::{Cache, Prompt};
-use crate::inference::models::qwen4exp::cache::Plan;
+use super::{Cache, Mark};
+use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Context, Result};
 use image::{Part, PAGE};
 use sha2::{Digest, Sha256};
@@ -16,8 +15,8 @@ use store::{Hash, Index, Store};
 pub(crate) struct Archive(Rc<Store>);
 
 impl Archive {
-    pub(crate) fn open(root: &Path, budget: u64, key: Hash) -> Result<Self> {
-        Ok(Self(Rc::new(Store::open(root, budget, key)?)))
+    pub(crate) fn open(root: &Path, budget: u64) -> Result<Self> {
+        Ok(Self(Rc::new(Store::open(root, budget)?)))
     }
 
     pub(crate) fn journal(&self) -> Journal {
@@ -41,20 +40,19 @@ impl Drop for Journal {
 }
 
 impl Index {
-    fn match_rows(&self, plan: &Plan, capacity: usize, prompt: &[u32]) -> Option<usize> {
+    /// The longest saved cut that `want` continues, leaving a row to sample from.
+    fn matching(&self, plan: &Plan, capacity: usize, want: &[u8]) -> Option<usize> {
         if self.plan != plan.fingerprint() || self.cuts[0] > capacity {
             return None;
         }
         self.cuts
             .into_iter()
             .zip(self.ids)
-            .filter_map(|(n, expected)| {
-                if n == 0 || n >= prompt.len() {
-                    return None;
-                }
-                let actual: Hash = Sha256::digest(bytemuck::cast_slice(&prompt[..n])).into();
-                (actual == expected).then_some(n)
+            .filter(|&(n, id)| {
+                let end = n * Token::BYTES;
+                n != 0 && end < want.len() && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
             })
+            .map(|(n, _)| n)
             .max()
     }
 
@@ -79,13 +77,14 @@ impl Journal {
         self.pages.truncate(n / PAGE);
     }
 
+    /// Fill an empty cache with the saved conversation that shares the most
+    /// rows with `want`, if that is more than `least`.
     pub(crate) fn restore(
         &mut self,
         cache: &mut Cache,
-        marks: [&mut Prompt; 2],
-        prompt: &[u32],
-        spans: &[crate::core::qwen4_encoding::Span],
-    ) -> Result<bool> {
+        want: &[u8],
+        least: usize,
+    ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
         let mut roots = self.store.roots()?;
@@ -93,11 +92,11 @@ impl Journal {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                let rows = r.index.match_rows(&cache.plan, cache.capacity, prompt)?;
-                Some(((rows, r.modified), i))
+                let rows = r.index.matching(&cache.plan, cache.capacity, want)?;
+                (rows > least).then_some(((rows, r.modified), i))
             })
             .max();
-        let Some((_, i)) = best else { return Ok(false) };
+        let Some((_, i)) = best else { return Ok(None) };
         let mut root = roots.swap_remove(i);
         let page_bytes = Part::page(0).bytes(&cache.plan);
         for (i, &hash) in root.index.pages.iter().enumerate() {
@@ -105,23 +104,26 @@ impl Journal {
                 .read_page(hash, page_bytes, |src| Part::page(i).fill(cache, src))?;
         }
         let cuts = root.index.cuts;
-        let [prompt, ancestor] = marks;
+        let mut undo = [Vec::new(), Vec::new()];
         root.load(root.index.tail_bytes(&cache.plan), |src| {
             Part::tail(cuts[0]).fill(cache, src)?;
-            image::read_mark(src, &cache.plan, prompt, cuts[1])?;
-            image::read_mark(src, &cache.plan, ancestor, cuts[2])
+            for (bytes, &n) in undo.iter_mut().zip(&cuts[1..]) {
+                *bytes = image::read_mark(src, &cache.plan, n)?;
+            }
+            Ok(())
         })?;
-        image::publish(cache, [prompt, ancestor], cuts, root.index.ids, spans)?;
-        // A concurrent sibling may be borrowing this same root. Its next
-        // publication can retire those pages before we get to our own commit.
+        let marks = image::publish(cache, undo, cuts, root.index.ids)?;
+        // A sibling may own this root. Its next save can retire these pages
+        // before ours, so only an unowned root is taken over.
         if self.store.try_hold(root.slot) {
             self.slot = Some(root.slot);
             self.pages = root.index.pages;
         }
-        Ok(true)
+        Ok(Some(marks))
     }
 
-    pub(crate) fn save(&mut self, cache: &Cache, marks: [&Prompt; 2]) -> Result<()> {
+    /// Write the rows added since the last save, the end and two marks.
+    pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
         let plan = &cache.plan;
         image::check_plan(plan)?;
         let n = cache.progress.target.physical;
@@ -129,17 +131,8 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
-        let cuts = [
-            n,
-            marks[0].rows(cache).unwrap_or(0),
-            marks[1].rows(cache).unwrap_or(0),
-        ];
-        for (mark, &n) in marks.iter().zip(&cuts[1..]) {
-            ensure!(
-                n == 0 || mark.bytes.len() == image::undo_bytes(plan, n),
-                "invalid Qwen4 undo size"
-            );
-        }
+        let [a, b] = marks.map(|m| m.map_or(0, Mark::rows));
+        let cuts = [n, a, b];
         let roots = self.store.roots()?;
         let slot = match self.slot {
             Some(i) => i,
@@ -169,17 +162,15 @@ impl Journal {
         }
         self.store.publish(slot, &mut index, tail, |dst| {
             Part::tail(n).emit(cache, dst)?;
-            for (mark, &rows) in marks.iter().zip(&cuts[1..]) {
-                if rows != 0 {
-                    dst.write_all(&mark.bytes)?;
-                }
+            for mark in marks.into_iter().flatten() {
+                dst.write_all(&mark.bytes)?;
             }
             Ok(())
         })?;
-        // The worker publishes synchronously. Only claim a fresh root after
-        // success so a refused first save cannot pin an unrelated conversation.
+        // Only claim a fresh root after success, so a refused first save
+        // cannot pin an unrelated conversation.
         if self.slot.is_none() {
-            assert!(self.store.try_hold(slot));
+            ensure!(self.store.try_hold(slot), "Qwen4 archive root taken");
             self.slot = Some(slot);
         }
         self.pages = index.pages;

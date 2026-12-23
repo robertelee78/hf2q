@@ -1,26 +1,124 @@
-//! Inspect headers and timing without pixels. Only decode once the entire
-//! rendered context, output limits and reserved staging fit. Keep sources in
-//! E1 order, including stably reordered tool results.
-use super::{
-    invalid,
-    wire::{refused, Part},
-    ApiError,
-};
+//! Images and videos of a chat. Clients send every one of them again with
+//! each turn, so what was learned about one is kept by the digest of its text
+//! and its pixels are decoded again only when the encoder needs them.
+use super::{invalid, wire::Part, ApiError};
 use crate::{
     core::qwen4_encoding::{Layout, Span},
-    inference::vision::qwen4::{
-        video::{self, Refusal},
-        Grid, ImagePlan, Prepared,
+    inference::{
+        models::qwen4exp::cache::Token,
+        vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan},
     },
 };
+use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
+
+/// Decoded pixels one request may hold while it waits for the encoder.
+const HELD: usize = 512 << 20;
+
+enum Plan {
+    Image(ImagePlan),
+    Video(VideoPlan),
+}
+
+impl Plan {
+    fn grid(&self) -> Grid {
+        match self {
+            Self::Image(plan) => plan.grid(),
+            Self::Video(plan) => plan.grid(),
+        }
+    }
+
+    fn open(data: &str, video: bool) -> Result<(Self, Prepared)> {
+        let bytes = STANDARD.decode(data).context("not valid base64")?;
+        if video {
+            let file = File::new(&bytes)?;
+            let plan = file.plan()?;
+            let pixels = plan.prepare(&file)?;
+            Ok((Self::Video(plan), pixels))
+        } else {
+            let plan = ImagePlan::new(&bytes)?;
+            let pixels = plan.prepare(&bytes)?;
+            Ok((Self::Image(plan), pixels))
+        }
+    }
+}
 
 pub(crate) struct Source {
-    pub digest: [u8; 32],
-    pub clock: Option<(u32, u32)>,
-    pub pixels: Prepared,
+    /// Digest of the picture and of everything that shapes its features.
+    id: [u8; 32],
+    data: String,
+    plan: Arc<Plan>,
+    pixels: Mutex<Option<Prepared>>,
 }
+
+impl Source {
+    fn new(part: &Part<'_>, projector: [u8; 32], held: &mut usize) -> Result<Self> {
+        static SEEN: LazyLock<Mutex<HashMap<[u8; 32], Arc<Plan>>>> = LazyLock::new(Mutex::default);
+        let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let (kind, data) = part
+            .data
+            .strip_prefix("data:")
+            .and_then(|uri| uri.split_once(";base64,"))
+            .context("send the file itself as a data:<type>;base64, URL")?;
+        let mut hash = Sha256::new();
+        hash.update(b"hf2q.qwen4.media.v2\0");
+        hash.update(projector);
+        hash.update([u8::from(part.video)]);
+        hash.update(data);
+        let id = hash.finalize().into();
+        let known = seen().get(&id).cloned();
+        let (plan, pixels) = if let Some(plan) = known {
+            (plan, None)
+        } else {
+            let (plan, pixels) = Plan::open(data, part.video)
+                .with_context(|| format!("cannot read this {kind} file"))?;
+            let plan = Arc::new(plan);
+            let mut seen = seen();
+            if seen.len() >= 4096 {
+                seen.clear();
+            }
+            seen.insert(id, plan.clone());
+            *held += std::mem::size_of_val(pixels.patches());
+            (plan, (*held <= HELD).then_some(pixels))
+        };
+        Ok(Self {
+            id,
+            data: data.to_owned(),
+            plan,
+            pixels: Mutex::new(pixels),
+        })
+    }
+
+    pub(crate) fn video(&self) -> bool {
+        matches!(*self.plan, Plan::Video(_))
+    }
+
+    pub(crate) fn pixels(&self) -> Result<Prepared> {
+        let mut held = self.pixels.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.take() {
+            Some(pixels) => Ok(pixels),
+            None => Ok(Plan::open(&self.data, self.video())?.1),
+        }
+    }
+
+    fn layout(&self) -> Layout<'_> {
+        let grid = self.plan.grid();
+        Layout {
+            width: grid.width / 2,
+            height: grid.height / 2,
+            timestamps: match &*self.plan {
+                Plan::Image(_) => &[],
+                Plan::Video(plan) => plan.timestamps(),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Media {
     pub sources: Vec<Source>,
@@ -28,230 +126,66 @@ pub(crate) struct Media {
 }
 
 impl Media {
-    /// A cache plan may outlive the decoder and the projector. Bind all media,
-    /// not just grids or placeholder IDs. Exclude trailing chat text so that a
-    /// matching visual conversation can still reuse its processed prefix.
-    pub(crate) fn identity(
-        &self,
-        projector: [u8; 32],
-    ) -> anyhow::Result<Option<crate::inference::models::qwen4exp::cache::Media>> {
-        if self.sources.is_empty() {
-            return Ok(None);
-        }
-        let mut content = Sha256::new();
-        content.update(
-            b"hf2q.qwen4.inline-image.v1/avfoundation-bgra-rgb8/hf2q.qwen4.video.v1/paired-bf16\0",
-        );
-        #[cfg(target_os = "macos")]
-        {
-            use sysctl::Sysctl;
-            let build = sysctl::Ctl::new("kern.osversion")?.value_string()?;
-            anyhow::ensure!(!build.is_empty(), "missing Apple decoder build");
-            content.update(build.as_bytes());
-        }
-        let mut grids = Sha256::new();
-        let mut frames = Sha256::new();
-        for src in &self.sources {
-            content.update(src.digest);
-            let (s, d) = src.clock.unwrap_or((0, 0));
-            frames.update(s.to_le_bytes());
-            frames.update(d.to_le_bytes());
-            let grid = src.pixels.grid();
-            for v in [grid.temporal, grid.height, grid.width] {
-                grids.update((v as u64).to_le_bytes());
-            }
-            for frame in src.pixels.frames() {
-                frames.update((frame.index as u64).to_le_bytes());
-                frames.update(frame.decoded_sha256.as_bytes());
-                frames.update(frame.resized_sha256.as_bytes());
-            }
-        }
-        // Each temporal segment has a fresh base after its timestamp. Bind
-        // physical placement as well as row order and the exact spatial axes.
-        for span in &self.spans {
-            for n in [
-                span.source,
-                span.rows.start,
-                span.rows.end,
-                span.pads.start,
-                span.pads.end,
-                span.width,
-            ] {
-                grids.update((n as u64).to_le_bytes());
-            }
-        }
-        Ok(Some(crate::inference::models::qwen4exp::cache::Media {
-            content: content.finalize().into(),
-            grids: grids.finalize().into(),
-            frames: frames.finalize().into(),
-            projector,
-        }))
-    }
-}
-
-pub(super) struct Admission<'a> {
-    pub staging_bytes: usize,
-    pub cancelled: &'a (dyn Fn() -> bool + Sync),
-    /// Video needs a decoder qualification of its own.
-    pub video: bool,
-}
-
-enum Input {
-    Image(ImagePlan<Vec<u8>>, [u8; 32]),
-    Video(video::Clip),
-}
-impl Input {
-    fn grid(&self) -> Grid {
-        match self {
-            Self::Image(plan, _) => plan.grid,
-            Self::Video(clip) => clip.plan.grid(),
-        }
-    }
-    fn layout(&self) -> Layout<'_> {
-        let grid = self.grid();
-        Layout {
-            width: grid.width / 2,
-            height: grid.height / 2,
-            timestamps: match self {
-                Self::Image(..) => &[],
-                Self::Video(clip) => clip.plan.timestamps(),
-            },
-        }
-    }
-}
-
-fn image(part: &Part<'_>) -> Result<Input, ApiError> {
-    let bad = || invalid(&part.param, "invalid inline Qwen4 PNG or JPEG");
-    let (prefix, encoded) = part.data.split_once(',').ok_or_else(bad)?;
-    let (format, trailer): (image::ImageFormat, &[u8]) = match prefix {
-        "data:image/png;base64" => (image::ImageFormat::Png, b"\0\0\0\0IEND\xaeB\x60\x82"),
-        "data:image/jpeg;base64" | "data:image/jpg;base64" => {
-            (image::ImageFormat::Jpeg, b"\xff\xd9")
-        }
-        _ => {
-            return Err(ApiError::unsupported_input(
-                &part.param,
-                "only inline PNG or JPEG data URIs are supported",
-            ))
-        }
-    };
-    let bytes = STANDARD.decode(encoded).map_err(|_| bad())?;
-    if !bytes.ends_with(trailer) || image::guess_format(&bytes).ok() != Some(format) {
-        return Err(bad());
-    }
-    let digest = Sha256::digest(&bytes).into();
-    let plan = ImagePlan::new(bytes).map_err(|_| bad())?;
-    Ok(Input::Image(plan, digest))
-}
-
-pub(super) struct Plans<'a> {
-    inputs: Vec<Option<(&'a str, Input)>>,
-    cancelled: &'a (dyn Fn() -> bool + Sync),
-}
-
-impl<'a> Plans<'a> {
-    pub fn inspect(
-        body: usize,
-        parts: &'a [Part<'_>],
-        admission: Option<&Admission<'a>>,
+    pub(super) fn open(
+        parts: &[Part<'_>],
+        projector: Option<[u8; 32]>,
     ) -> Result<Self, ApiError> {
         if parts.is_empty() {
-            return Ok(Self {
-                inputs: Vec::new(),
-                cancelled: &|| false,
-            });
+            return Ok(Self::default());
         }
-        let videos: Vec<_> = parts.iter().filter(|p| p.video).collect();
-        let mut data = video::Inputs::default();
-        for p in &videos {
-            data.push(&p.data).map_err(|e| refused(&p.param, e))?;
-        }
-        let Some(Admission {
-            staging_bytes,
-            cancelled,
-            ..
-        }) = admission.filter(|a| a.video || videos.is_empty())
-        else {
-            return Err(if let Some(v) = videos.first() {
-                refused(&v.param, Refusal::Unsupported)
-            } else {
-                ApiError::no_mmproj_loaded()
-            });
-        };
-
-        let batch = video::inspect(body, data, *cancelled)
-            .map_err(|(i, e)| refused(&videos[i].param, e))?;
-        if batch.bytes > *staging_bytes {
-            return Err(refused(&videos[0].param, Refusal::Capacity));
-        }
-        let mut remaining = staging_bytes - batch.bytes;
-        let mut clips = batch.clips.into_iter();
-        let mut inputs = Vec::with_capacity(parts.len());
-        for part in parts {
-            if cancelled() {
-                return Err(ApiError::internal_error());
-            }
-            let input = if part.video {
-                Input::Video(clips.next().expect("one plan per accepted clip"))
-            } else {
-                let input = image(part)?;
-                let g = input.grid();
-                // Two temporal F32 stem slices, one resized RGB copy and F32 projections.
-                // Source decoding and resize scratch are separate L2 reservations.
-                let resized = g.width * g.height * 16 * 16;
-                remaining = remaining
-                    .checked_sub(27 * resized + 8192 * (resized / 1024))
-                    .ok_or_else(ApiError::queue_full)?;
-                input
-            };
-            inputs.push(Some((part.param.as_str(), input)));
-        }
+        let projector = projector.ok_or_else(ApiError::no_mmproj_loaded)?;
+        let mut held = 0;
+        let sources = parts
+            .iter()
+            .map(|part| {
+                Source::new(part, projector, &mut held)
+                    .map_err(|e| invalid(&part.param, format!("{e:#}")))
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
-            inputs,
-            cancelled: *cancelled,
+            sources,
+            spans: Vec::new(),
         })
     }
-    pub fn layouts(&self) -> Vec<Layout<'_>> {
-        self.inputs
-            .iter()
-            .flatten()
-            .map(|(_, p)| p.layout())
-            .collect()
+
+    pub(super) fn layouts(&self) -> Vec<Layout<'_>> {
+        self.sources.iter().map(Source::layout).collect()
     }
-    pub fn decode(mut self, mut spans: Vec<Span>) -> Result<Media, ApiError> {
-        let mut sources = Vec::with_capacity(self.inputs.len());
-        for span in &mut spans {
-            if span.rows.start == 0 {
-                let (param, input) = self.inputs[span.source]
-                    .take()
-                    .ok_or_else(ApiError::internal_error)?;
-                let source = match input {
-                    Input::Image(plan, digest) => {
-                        let pixels = plan
-                            .prepare(|| {
-                                anyhow::ensure!(!(self.cancelled)(), "cancelled");
-                                Ok(())
-                            })
-                            .map_err(|_| invalid(param, "invalid Qwen4 image"))?;
-                        Source {
-                            digest,
-                            clock: None,
-                            pixels,
-                        }
-                    }
-                    Input::Video(clip) => Source {
-                        digest: clip.digest,
-                        clock: Some(clip.clock()),
-                        pixels: clip.decode(self.cancelled).map_err(|e| refused(param, e))?,
-                    },
-                };
-                sources.push(source);
+
+    /// Ledger rows for tokens that start at row `start`. Placeholders carry
+    /// the digest of their picture, eight rows for all of it.
+    pub(crate) fn tokens(&self, start: usize, ids: &[u32], dst: &mut Vec<Token>) {
+        dst.clear();
+        let mut next = self.spans.partition_point(|s| s.pads.end <= start);
+        dst.extend(ids.iter().enumerate().map(|(i, &id)| {
+            let row = start + i;
+            while self.spans.get(next).is_some_and(|s| s.pads.end <= row) {
+                next += 1;
             }
-            span.source = sources.len() - 1;
+            let span = self.spans.get(next).filter(|s| s.pads.contains(&row));
+            let media = span.map_or(0, |span| {
+                let at = (span.rows.start + row - span.pads.start) % 8 * 4;
+                let digest = &self.sources[span.source].id[at..at + 4];
+                u32::from_le_bytes(digest.try_into().expect("four bytes"))
+            });
+            Token {
+                id,
+                absolute: row as u32,
+                rope: Span::rope(&self.spans, row),
+                segment: 0,
+                valid: true,
+                media,
+            }
+        }));
+    }
+
+    pub(crate) fn ledger(&self, ids: &[u32]) -> Vec<u8> {
+        let mut tokens = Vec::new();
+        self.tokens(0, ids, &mut tokens);
+        let mut bytes = Vec::with_capacity(ids.len() * Token::BYTES);
+        for token in tokens {
+            token.append(&mut bytes);
         }
-        if sources.len() != self.inputs.len() {
-            return Err(ApiError::internal_error());
-        }
-        Ok(Media { sources, spans })
+        bytes
     }
 }

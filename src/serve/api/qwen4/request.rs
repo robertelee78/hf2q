@@ -1,6 +1,4 @@
 mod media;
-#[cfg(test)]
-mod media_tests;
 mod wire;
 pub(super) use media::Media;
 
@@ -116,45 +114,35 @@ fn validate_history(req: &ChatCompletionRequest) -> Result<(), ApiError> {
     if req.messages.is_empty() {
         return Err(invalid("messages", "expected a nonempty chat"));
     }
+    // Calls whose result may still follow. An interrupted tool has none.
     let mut pending = HashSet::<&str>::new();
     for m in &req.messages {
         if m.role == "tool" {
-            if m.tool_call_id
-                .as_deref()
-                .is_none_or(|id| !pending.remove(id))
-                || m.content.is_none()
+            let known = m.tool_call_id.as_deref().is_some_and(|id| pending.remove(id));
+            if !known || m.content.is_none() {
+                return Err(invalid(
+                    "messages",
+                    "a tool result needs content and the id of a call just before it",
+                ));
+            }
+        } else {
+            pending.clear();
+        }
+        for call in m.tool_calls.iter().flatten() {
+            if m.role != "assistant"
+                || call.call_type != "function"
+                || call.id.is_empty()
+                || !pending.insert(call.id.as_str())
+                || call.function.name.is_empty()
+                || call.function.name.contains(['<', '>', '\r', '\n'])
+                || !safe_arguments(&call.function.arguments)
             {
                 return Err(invalid(
                     "messages",
-                    "unmatched or incomplete Qwen4 tool result",
+                    "invalid or duplicate historical function call",
                 ));
             }
-        } else if !pending.is_empty() || m.tool_call_id.is_some() {
-            return Err(invalid(
-                "messages",
-                "missing or misplaced Qwen4 tool result",
-            ));
         }
-        if let Some(calls) = m.tool_calls.as_ref() {
-            for call in calls {
-                if m.role != "assistant"
-                    || call.call_type != "function"
-                    || call.id.is_empty()
-                    || !pending.insert(call.id.as_str())
-                    || call.function.name.is_empty()
-                    || call.function.name.contains(['<', '>', '\r', '\n'])
-                    || !safe_arguments(&call.function.arguments)
-                {
-                    return Err(invalid(
-                        "messages",
-                        "invalid or duplicate historical function call",
-                    ));
-                }
-            }
-        }
-    }
-    if !pending.is_empty() {
-        return Err(invalid("messages", "each function call requires a result"));
     }
     Ok(())
 }
@@ -180,19 +168,20 @@ fn output_limit(
         return Err(invalid("max_tokens", "output limit must be positive"));
     }
     let available = context.saturating_sub(prompt);
-    let limit = requested.unwrap_or(available.min(2048));
-    if limit == 0 || limit > available {
-        return Err(ApiError::context_length_exceeded(
-            context,
-            prompt.saturating_add(limit.max(1)),
-        ));
+    if available == 0 {
+        return Err(ApiError::context_length_exceeded(context, prompt + 1));
     }
-    Ok(limit)
+    // Clients ask for the most a model can write, whatever the prompt left.
+    Ok(requested.map_or(available, |n| n.min(available)))
 }
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
-    pub media: media::Media,
+    /// Rows where a user message starts.
+    pub turns: Vec<usize>,
+    /// The last message is the user's, not a tool result.
+    pub user: bool,
+    pub media: Media,
     pub stream: bool,
     pub usage: bool,
     pub thinking: bool,
@@ -212,23 +201,7 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-    images: bool,
-) -> Result<Request, ApiError> {
-    let admission = media::Admission {
-        staging_bytes: 512 << 20,
-        cancelled: &|| false,
-        video: false,
-    };
-    prepare_inner(body, model, context, config, vocab, images.then_some(&admission))
-}
-
-fn prepare_inner(
-    body: &[u8],
-    model: &str,
-    context: usize,
-    config: &ServerConfig,
-    vocab: &Vocabulary,
-    admission: Option<&media::Admission<'_>>,
+    projector: Option<[u8; 32]>,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
@@ -306,11 +279,13 @@ fn prepare_inner(
         add_generation_prompt: true,
     };
     let thinking = chat.effort().map_err(|e| invalid("reasoning_effort", e))? != Effort::Off;
-    let plans = media::Plans::inspect(body.len(), &wire.parts, admission)?;
-    let (prompt, spans) = vocab
+    let mut media = Media::open(&wire.parts, projector)?;
+    let rendered = vocab
         .tokenizer
-        .render_media(&chat, &plans.layouts())
+        .render_media(&chat, &media.layouts())
         .map_err(|e| invalid("messages", e))?;
+    let prompt = rendered.ids;
+    media.spans = rendered.spans;
     let max_tokens = output_limit(
         context,
         prompt.len(),
@@ -375,7 +350,9 @@ fn prepare_inner(
     }
     Ok(Request {
         prompt,
-        media: plans.decode(spans)?,
+        turns: rendered.turns,
+        user: req.messages.last().is_some_and(|m| m.role == "user"),
+        media,
         stream: req.stream.unwrap_or(false),
         usage: req
             .stream_options
@@ -391,14 +368,6 @@ fn prepare_inner(
         output,
         tools,
     })
-}
-
-#[test]
-fn omitted_budget_is_bounded_by_remaining_context() {
-    assert_eq!(output_limit(4096, 4095, None).unwrap(), 1);
-    assert!(output_limit(4096, 4095, Some(2)).is_err());
-    assert!(output_limit(4096, 4096, None).is_err());
-    assert!(output_limit(4096, 4095, Some(0)).is_err());
 }
 
 #[test]

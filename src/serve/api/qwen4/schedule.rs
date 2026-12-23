@@ -1,231 +1,114 @@
-//! One thread owns the graph and every slot. A slot's window publications
-//! are private until its decoder emits Done. Failed turns cannot be resumed.
+//! Up to four requests take turns on one graph. Prompts are read shortest
+//! remainder first; when some requests already write, reading and writing get
+//! equal time, so neither a new agent nor a running one is starved.
 use super::{
-    slot::Slot,
     turn::Turn,
-    vision::{Features, Vision},
-    worker, GenerationEvent, Job,
+    worker::{Lane, Place},
+    GenerationEvent, Job,
 };
-use crate::{
-    core::qwen4_encoding::VOCAB,
-    inference::models::qwen4exp::{
-        cache::Token,
-        forward::{self, Demand},
-        ple,
-    },
-    serve::qwen4_admission::Runtime,
-};
-use anyhow::{ensure, Context, Result};
-use mlx_native::MlxDevice;
-use serde_json::json;
+use anyhow::{Context, Result};
 use std::{
-    fs::{File, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    sync::{
-        atomic::{AtomicBool, Ordering::Acquire},
-        mpsc::SyncSender,
-    },
-    time::Instant,
+    sync::atomic::{AtomicBool, Ordering::Acquire},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
-struct Seat {
-    slot: Slot,
-    owner: Option<[u8; 32]>,
-    last: Option<Instant>,
-    turn: Option<Turn>,
-    cursor: usize,
-    tokens: Vec<Token>,
-    features: Features,
+struct Waiting {
+    turn: Turn,
+    want: Vec<u8>,
 }
 
-impl Seat {
-    fn accept(&mut self, job: Job, device: &MlxDevice, runtime: &Runtime) -> Result<()> {
-        let namespace = job.namespace;
-        let Ok(mut turn) = job.begin() else {
-            return Ok(());
-        };
-        if turn.cancelled() {
-            turn.end(None);
-            return Ok(());
-        }
-        match self.slot.begin(
-            device,
-            runtime.source.descriptor(),
-            namespace,
-            runtime.projector,
-            &turn.decoder.req,
-        ) {
-            Ok(cached) => {
-                self.cursor = cached;
-                self.features = Features::default();
-                turn.cached = cached;
-                self.owner = Some(namespace);
-                self.turn = Some(turn);
-            }
-            Err(error) => {
-                tracing::error!(%error, "Qwen4 slot admission refused");
-                self.slot.finish(false)?;
-                self.owner = None;
-                turn.end(None);
-            }
-        }
-        Ok(())
-    }
+struct Active {
+    turn: Turn,
+    place: Place,
+}
 
-    fn finish(&mut self, event: Option<GenerationEvent>, trace: &mut Option<File>) -> Result<()> {
-        let turn = self.turn.take().context("idle Qwen4 finish")?;
-        let commit = event.is_some() && !turn.cancelled();
-        self.slot.finish(commit)?;
-        if !commit {
-            self.owner = None;
-        }
-        self.last = Some(Instant::now());
-        if let Some(log) = trace {
-            writeln!(
-                log,
-                "{}",
-                json!({"event":"finish","id":turn.id,"commit":commit})
-            )?;
-        }
-        turn.end(if commit { event } else { None });
-        Ok(())
-    }
-
-    fn demand(&self) -> Demand {
-        let Some(turn) = &self.turn else {
-            return Demand::Idle;
-        };
-        let prompt = turn.decoder.req.prompt.len();
-        if self.cursor < prompt {
-            Demand::Prefill(self.slot.prefill_rows(self.cursor, prompt))
-        } else {
-            Demand::Decode
-        }
-    }
-
-    fn prepare(&mut self, count: usize, vision: &mut Vision<'_>) -> Result<()> {
-        let turn = self.turn.as_ref().context("idle Qwen4 window")?;
-        let prompt = &turn.decoder.req.prompt;
-        let ids = if self.cursor < prompt.len() {
-            self.slot.checkpoint(prompt.len())?;
-            &prompt[self.cursor..self.cursor + count]
-        } else {
-            std::slice::from_ref(
-                turn.decoder
-                    .generated
-                    .last()
-                    .context("missing Qwen4 decode token")?,
-            )
-        };
-        worker::tokens(
-            &mut self.tokens,
-            self.cursor,
-            ids,
-            &turn.decoder.req.media.spans,
-        );
-        vision.gather(
-            &turn.decoder.req.media,
-            self.cursor..self.cursor + count,
-            &mut self.features,
-        )
+impl Active {
+    fn left(&self) -> usize {
+        self.turn.decoder.req.prompt.len().saturating_sub(self.place.cursor)
     }
 }
 
-struct Cohort<'a, 'd> {
-    seats: Vec<Seat>,
-    graph: &'a mut forward::Graph<'d>,
-    table: &'a mut ple::Reader<'d>,
-    vision: &'a mut Vision<'d>,
-    trace: Option<File>,
-    shutdown: &'a AtomicBool,
-    pending: usize,
+struct Schedule<'a, 'd> {
+    lane: &'a mut Lane<'d>,
+    waiting: Vec<Waiting>,
+    active: Vec<Active>,
 }
 
-impl Cohort<'_, '_> {
-    fn step(&mut self) -> Result<()> {
-        let mut demand = [Demand::Idle; 4];
-        for (i, seat) in self.seats.iter_mut().enumerate() {
-            if seat.turn.as_ref().is_some_and(Turn::cancelled) {
-                seat.finish(None, &mut self.trace)?;
-            }
-            demand[i] = seat.demand();
+impl Schedule<'_, '_> {
+    fn accept(&mut self, job: Job) {
+        if let Ok(turn) = job.begin() {
+            let req = &turn.decoder.req;
+            let want = req.media.ledger(&req.prompt);
+            self.waiting.push(Waiting { turn, want });
         }
-        let grants = forward::allot(&demand, self.table.charge().envelope.tokens)?;
-        let mut lanes = Vec::with_capacity(self.seats.len());
-        for (i, seat) in self.seats.iter_mut().enumerate() {
-            if grants[i] == 0 {
+    }
+
+    /// Give waiting requests a slot, in order of arrival. One that waits for
+    /// a shared beginning lets later ones pass.
+    fn admit(&mut self, slots: usize) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if self.waiting[i].turn.cancelled() {
+                self.waiting.remove(i).turn.end(None);
                 continue;
             }
-            if let Err(error) = seat.prepare(grants[i], self.vision) {
-                tracing::error!(%error, "Qwen4 lane preparation failed");
-                seat.finish(None, &mut self.trace)?;
+            if self.active.len() == slots {
+                i += 1;
                 continue;
             }
-            lanes.push((
-                i,
-                forward::Lane {
-                    slot: seat.slot.cache()?,
-                    window: forward::Window {
-                        tokens: &seat.tokens,
-                        media: seat.features.window(),
-                        pending_limit: self.pending,
-                        cancel: self.shutdown,
-                    },
-                },
-            ));
-        }
-        if lanes.is_empty() {
-            return Ok(());
-        }
-        lanes.sort_unstable_by_key(|(i, _)| (demand[*i] != Demand::Decode, *i));
-        let mut order = [0; 4];
-        let order = &mut order[..lanes.len()];
-        let mut windows: Vec<_> = lanes
-            .into_iter()
-            .zip(order.iter_mut())
-            .map(|((i, lane), dest)| {
-                *dest = i;
-                lane
-            })
-            .collect();
-        let mut out = self.graph.joint(&mut windows, self.table, self.shutdown)?;
-        drop(windows);
-        if let Some(log) = &mut self.trace {
-            let lanes = order.iter().map(|&i| {
-                let seat = &self.seats[i];
-                let turn = seat.turn.as_ref().expect("participating turn");
-                json!({"id":turn.id,"slot":i,"start":seat.cursor,"count":grants[i],"cached":turn.cached,
-                       "phase":if demand[i]==Demand::Decode {"decode"} else {"prefill"}})
-            }).collect::<Vec<_>>();
-            writeln!(
-                log,
-                "{}",
-                json!({"event":"step","lanes":lanes,"width":out.width})
-            )?;
-        }
-        for (&i, row) in order
-            .iter()
-            .zip(out.logits.chunks_exact_mut(VOCAB as usize))
-        {
-            let seat = &mut self.seats[i];
-            seat.cursor += grants[i];
-            let turn = seat.turn.as_mut().context("missing Qwen4 participant")?;
-            if turn.cancelled() {
-                seat.finish(None, &mut self.trace)?;
-                continue;
-            }
-            if seat.cursor < turn.decoder.req.prompt.len() {
-                continue;
-            }
-            match turn.consume(row) {
-                Ok(None) => (),
-                Ok(done) => seat.finish(done, &mut self.trace)?,
-                Err(error) => {
-                    tracing::warn!(%error, "Qwen4 lane aborted");
-                    seat.finish(None, &mut self.trace)?;
+            let Waiting { turn, want } = &self.waiting[i];
+            match self.lane.place(&turn.decoder.req, want) {
+                Ok(None) => i += 1,
+                Ok(Some(place)) => {
+                    let mut turn = self.waiting.remove(i).turn;
+                    turn.cached = place.cached;
+                    self.active.push(Active { turn, place });
                 }
+                Err(error) => {
+                    tracing::error!(%error, "Qwen4 request not started");
+                    self.waiting.remove(i).turn.end(None);
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, i: usize, done: Option<GenerationEvent>) {
+        let Active { turn, place } = self.active.remove(i);
+        let slot = self.lane.conversations.slot(place.slot);
+        slot.finish();
+        turn.end(done);
+        slot.save();
+    }
+
+    /// One window for one request. An error here ends the worker.
+    fn advance(&mut self, i: usize) -> Result<()> {
+        let Active { turn, place } = &mut self.active[i];
+        if turn.cancelled() {
+            self.finish(i, None);
+            return Ok(());
+        }
+        let result = (|| {
+            let req = &turn.decoder.req;
+            if place.cursor < req.prompt.len() {
+                if !self.lane.prefill(place, req)? {
+                    return Ok(None);
+                }
+            } else {
+                let id = *turn.decoder.generated.last().context("no Qwen4 token")?;
+                self.lane.decode(place, id, req)?;
+            }
+            turn.consume(&mut self.lane.logits)
+        })();
+        match result {
+            Ok(None) => (),
+            Ok(done) => self.finish(i, done),
+            Err(error) if self.lane.fatal => return Err(error),
+            Err(error) => {
+                if !turn.cancelled() {
+                    tracing::warn!(%error, "Qwen4 request failed");
+                }
+                self.finish(i, None);
             }
         }
         Ok(())
@@ -233,102 +116,68 @@ impl Cohort<'_, '_> {
 
     fn drive(
         &mut self,
-        device: &MlxDevice,
-        runtime: &Runtime,
+        slots: usize,
         jobs: &mut mpsc::Receiver<Job>,
+        shutdown: &AtomicBool,
     ) -> Result<()> {
-        while !self.shutdown.load(Acquire) {
-            let vacancies = self.seats.iter().filter(|s| s.turn.is_none()).count();
-            for i in 0..vacancies {
-                // Never wait for batch fill. If the queue closes, drain the
-                // admitted turns before returning the reservation to the pool.
-                let job = if i == 0 && vacancies == self.seats.len() {
-                    let Some(job) = jobs.blocking_recv() else {
-                        return Ok(());
-                    };
-                    job
-                } else {
-                    let Ok(job) = jobs.try_recv() else { break };
-                    job
+        // Reading time not yet matched by writing time.
+        let mut owed = Duration::ZERO;
+        while !shutdown.load(Acquire) {
+            if self.active.is_empty() && self.waiting.is_empty() {
+                let Some(job) = jobs.blocking_recv() else {
+                    return Ok(());
                 };
-                let seat = self
-                    .seats
-                    .iter_mut()
-                    .filter(|s| s.turn.is_none())
-                    .min_by_key(|s| (s.owner != Some(job.namespace), s.owner.is_some(), s.last))
-                    .context("Qwen4 vacancy disappeared")?;
-                seat.accept(job, device, runtime)?;
+                self.accept(job);
             }
-            self.step()?;
+            while let Ok(job) = jobs.try_recv() {
+                self.accept(job);
+            }
+            self.admit(slots);
+            let writers = self.active.iter().filter(|a| a.left() == 0).count();
+            let start = Instant::now();
+            if writers > 0 && (owed > Duration::ZERO || writers == self.active.len()) {
+                for i in (0..self.active.len()).rev() {
+                    if self.active[i].left() == 0 {
+                        self.advance(i)?;
+                    }
+                }
+                owed = owed.saturating_sub(start.elapsed());
+                continue;
+            }
+            let reading = (0..self.active.len()).filter(|&i| self.active[i].left() > 0);
+            if let Some(i) = reading.min_by_key(|&i| self.active[i].left()) {
+                self.advance(i)?;
+                owed = start.elapsed();
+            }
         }
         Ok(())
     }
 }
 
-pub(super) fn run<'d>(
-    device: &'d MlxDevice,
-    runtime: &'d Runtime,
-    shutdown: &AtomicBool,
-    graph: &mut forward::Graph<'d>,
-    table: &mut ple::Reader<'d>,
-    vision: &mut Vision<'d>,
+pub(super) fn run(
+    lane: &mut Lane<'_>,
+    slots: usize,
     mut jobs: mpsc::Receiver<Job>,
-    ready: SyncSender<u64>,
+    shutdown: &AtomicBool,
 ) -> Result<()> {
-    ensure!(
-        runtime.slots <= runtime.ple.envelope.boundaries,
-        "Qwen4 reader cannot progress all admitted slots"
-    );
-    let trace = std::env::var_os("HF2Q_QWEN4_SCHEDULE")
-        .map(|path| {
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)
-        })
-        .transpose()?;
-    let seats = (0..runtime.slots)
-        .map(|_| Seat {
-            slot: Slot::new(
-                runtime.context,
-                runtime.committed,
-                runtime.anchor,
-                runtime.archive.as_ref(),
-            ),
-            owner: None,
-            last: None,
-            turn: None,
-            cursor: 0,
-            tokens: Vec::new(),
-            features: Features::default(),
-        })
-        .collect();
-    let mut cohort = Cohort {
-        seats,
-        graph,
-        table,
-        vision,
-        trace,
-        shutdown,
-        pending: runtime.pending,
+    let mut schedule = Schedule {
+        lane,
+        waiting: Vec::new(),
+        active: Vec::new(),
     };
-    ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
-    let result = cohort.drive(device, runtime, &mut jobs);
-    // Fail-stop on any shared error. Close admission first, fail every
-    // outstanding response and discard this entire device generation.
+    let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();
-    for seat in &mut cohort.seats {
-        if let Some(turn) = seat.turn.take() {
-            turn.end(None);
-        }
+    let waiting = schedule.waiting.into_iter().map(|w| w.turn);
+    for turn in waiting.chain(schedule.active.into_iter().map(|a| a.turn)) {
+        turn.end(None);
     }
     while let Some(job) = jobs.blocking_recv() {
         if let Ok(turn) = job.begin() {
             turn.end(None);
         }
     }
-    if shutdown.load(Acquire) && result.as_ref().is_err_and(|e| e.is::<forward::Cancelled>()) {
+    // Stopping the server interrupts the window it was reading.
+    if shutdown.load(Acquire) {
         return Ok(());
     }
     result
