@@ -96,6 +96,8 @@ impl Shelf {
             .filter(|&i| {
                 let e = &self.entries[i];
                 e.key.same_model(key)
+                    // An opening holds text only.
+                    && key.pictures.before(e.tokens.len()).is_empty()
                     && input.len().saturating_sub(e.tokens.len()) > WINDOW_REPLAY
                     && input.starts_with(&e.tokens)
             })

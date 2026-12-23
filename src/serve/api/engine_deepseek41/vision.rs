@@ -16,13 +16,14 @@ use crate::inference::vision::{
 };
 
 /// Images per slot that admission reserves memory for. A conversation may hold
-/// more: they are computed one after another, when their rows are read.
+/// more: the pixels of the others are made again from the file when needed.
 pub(crate) const RESERVED_IMAGES: usize = 4;
 const IMAGE_ID: u32 = 129_264;
 
 #[derive(Clone)]
 pub(crate) struct PromptImages {
-    spans: Vec<(usize, PreparedImage)>,
+    /// First row, the image, and the file it came from.
+    spans: Vec<(usize, PreparedImage, Vec<u8>)>,
     pub pictures: PromptPictures,
 }
 
@@ -39,7 +40,7 @@ impl PromptImages {
         self.spans.len()
     }
     pub fn tokens(&self) -> usize {
-        self.spans.iter().map(|(_, image)| image.types.len()).sum()
+        self.spans.iter().map(|(_, image, _)| image.types.len()).sum()
     }
 
     /// A prompt that outgrows `context` ends early, without its last images:
@@ -74,9 +75,10 @@ impl PromptImages {
                 _ => None,
             }
             .context("expected image_url")?;
-            let rgb = (|| -> Result<_> {
+            let (file, rgb) = (|| -> Result<_> {
                 let bytes = load_image_bytes(&parse_image_url(url)?)?;
-                decode_rgb(&bytes)
+                let rgb = decode_rgb(&bytes)?;
+                Ok((bytes, rgb))
             })()
             .with_context(|| {
                 format!(
@@ -103,7 +105,11 @@ impl PromptImages {
             digest.update(&image.types);
             pictures.push((start, digest.finalize().into()));
             expanded.resize(start + image.types.len(), IMAGE_ID);
-            spans.push((start, image));
+            spans.push((start, image, file));
+            // New images are usually the last ones; the cache holds the others.
+            if let Some(early) = spans.len().checked_sub(RESERVED_IMAGES + 1) {
+                spans[early].1.patches = Vec::new();
+            }
             if expanded.len() >= context {
                 break;
             }
@@ -125,20 +131,22 @@ impl PromptImages {
         rows: Range<usize>,
         encoded: &mut Vec<ImageSpan>,
     ) -> Result<()> {
-        let needed = self.spans.iter().filter(|(start, image)| {
+        let needed = self.spans.iter().filter(|(start, image, _)| {
             *start < rows.end && start + image.types.len() > rows.start
         });
-        encoded.retain(|span| needed.clone().any(|(start, _)| *start == span.start));
+        encoded.retain(|span| needed.clone().any(|(start, ..)| *start == span.start));
         let Some(encoder) = encoder else {
             ensure!(needed.count() == 0, "DeepSeek-V4.1 vision is not enabled");
             return Ok(());
         };
-        for (start, image) in needed {
+        for (start, image, file) in needed {
             if encoded.iter().all(|span| span.start != *start) {
-                encoded.push(ImageSpan {
-                    start: *start,
-                    embeddings: encoder.encode(image)?,
-                });
+                let embeddings = if image.patches.is_empty() {
+                    encoder.encode(&prepare(&decode_rgb(file)?)?)?
+                } else {
+                    encoder.encode(image)?
+                };
+                encoded.push(ImageSpan { start: *start, embeddings });
             }
         }
         Ok(())
@@ -146,7 +154,7 @@ impl PromptImages {
 
     /// Free the images that end before `row`; the cache holds them.
     pub fn release(&mut self, row: usize) {
-        self.spans.retain(|(start, image)| start + image.types.len() > row);
+        self.spans.retain(|(start, image, _)| start + image.types.len() > row);
     }
 }
 
@@ -185,7 +193,7 @@ mod tests {
         assert_eq!(a.spans[1].0, n + 2);
         assert_eq!(tokens.len(), 2 * n + 3);
         assert_eq!(tokens[n + 1], 8);
-        for (start, image) in &a.spans {
+        for (start, image, _) in &a.spans {
             assert!(tokens[*start..*start + n].iter().all(|&id| id == IMAGE_ID));
             assert_eq!(image.types[0], 0);
             assert_eq!(image.types[n - 1], 3);
