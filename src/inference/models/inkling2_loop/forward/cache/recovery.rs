@@ -24,10 +24,10 @@ mod media;
 mod trail;
 
 pub use archive::Archive;
-pub(super) use trail::TRAIL;
 use archive::Snapshot;
 use image::{Anchor, Layout};
 use media::{Prefix, Stamp};
+pub(super) use trail::TRAIL;
 
 type Hash = [u8; 32];
 
