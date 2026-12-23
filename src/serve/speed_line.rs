@@ -58,6 +58,7 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         "drafter-unusable" => "its DSpark drafter cannot be used",
         "modifiers-or-persistence-not-qualified" => "--kv-graft and --kv-persist run without it",
         "kv-budget" => "--kv-cache-budget is too small for it",
+        "pool-budget" => "HF2Q_POOL_BUDGET_BYTES is too small for it",
         "memory-capacity" => {
             "it does not fit in memory; a smaller --ctx, fewer --max-slots or a smaller quantization makes room"
         }

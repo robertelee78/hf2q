@@ -462,7 +462,8 @@ impl LoadedPool {
         pool
     }
 
-    fn user_budget() -> Option<u64> {
+    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it.
+    pub(crate) fn user_budget() -> Option<u64> {
         std::env::var("HF2Q_POOL_BUDGET_BYTES").ok()?.parse().ok()
     }
 

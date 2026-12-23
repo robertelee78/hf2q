@@ -277,7 +277,7 @@ impl Deepseek41LoadedModel {
         let device = ctx.device().clone();
         let want = match &admission {
             Some(load) => Request::serving(load.config),
-            None => Request { slots, slots_set: true, context_set: true, persistent: false, kv_budget: None },
+            None => Request { slots, slots_set: true, context_set: true, persistent: false, kv_budget: None, pool_budget: None },
         };
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
@@ -295,7 +295,7 @@ impl Deepseek41LoadedModel {
             tracing::warn!("{lowered}");
         }
         if prepared.stored_dense {
-            tracing::warn!("memory is short, so this model's dense matrices run as stored; replies will be slower");
+            tracing::warn!("to save memory, this model's dense matrices run as stored; replies will be slower");
         }
         if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());

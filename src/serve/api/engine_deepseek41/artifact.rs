@@ -84,6 +84,8 @@ pub(crate) struct Request {
     pub context_set: bool,
     pub persistent: bool,
     pub kv_budget: Option<u64>,
+    /// What the user lets all loaded weights take.
+    pub pool_budget: Option<u64>,
 }
 
 impl Request {
@@ -95,6 +97,7 @@ impl Request {
             context_set: config.requested_context.is_some(),
             persistent: config.kv_persist_dir.is_some(),
             kv_budget: config.kv_cache_budget_bytes,
+            pool_budget: crate::serve::multi_model::LoadedPool::user_budget(),
         }
     }
 }
@@ -199,23 +202,34 @@ impl Prepared {
         let asked = self.context;
         let mut drafting = None;
         let mut last = None;
-        let mut limit = "memory";
+        // The limit that turned a shape down, and the route reason it gives.
+        let mut limit = ("memory", "memory-capacity");
         for shape in self.shapes(want) {
             let plan = self.plan(gguf, shape, glp)?;
-            let budget = want.kv_budget.filter(|&b| b != 0 && b < plan.planned_kv_bytes);
-            let refused = match budget {
-                Some(limit) => Some(anyhow::anyhow!(
-                    "--kv-cache-budget {limit} cannot hold all {} slots ({} bytes at context {}); raise it, or lower --max-slots or --ctx",
+            let weights = plan.weight_commitment_bytes()?;
+            let kv_budget = want.kv_budget.filter(|&b| b != 0 && b < plan.planned_kv_bytes);
+            let pool_budget = want.pool_budget.filter(|&b| b < weights);
+            let refused = match (kv_budget, pool_budget) {
+                (Some(budget), _) => Some(anyhow::anyhow!(
+                    "--kv-cache-budget {budget} cannot hold all {} slots ({} bytes at context {}); raise it, or lower --max-slots or --ctx",
                     shape.slots, plan.planned_kv_bytes, shape.context
                 )),
-                None => admit(&plan).err(),
+                (_, Some(budget)) => Some(anyhow::anyhow!(
+                    "the model needs {:.1} GB of memory and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
+                    weights as f64 / 1e9, budget as f64 / 1e9
+                )),
+                _ => admit(&plan).err(),
             };
-            if shape.draft && refused.is_some() {
-                drafting = Some(if budget.is_some() { "kv-budget" } else { "memory-capacity" });
-            }
             let done = refused.is_none();
             if !done {
-                limit = if budget.is_some() { "--kv-cache-budget" } else { "memory" };
+                limit = match (kv_budget, pool_budget) {
+                    (Some(_), _) => ("--kv-cache-budget", "kv-budget"),
+                    (_, Some(_)) => ("HF2Q_POOL_BUDGET_BYTES", "pool-budget"),
+                    _ => ("memory", "memory-capacity"),
+                };
+                if shape.draft {
+                    drafting = Some(limit.1);
+                }
             }
             last = Some((shape, plan, refused));
             if done {
@@ -237,10 +251,11 @@ impl Prepared {
             lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
         }
         let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
+            let limit = limit.0;
             let more = match limit {
-                "memory" if shape.slots > 1 => "fewer --max-slots or a smaller quantization",
-                "memory" => "a smaller quantization",
-                _ => "a larger --kv-cache-budget",
+                "memory" if shape.slots > 1 => "fewer --max-slots or a smaller quantization".to_owned(),
+                "memory" => "a smaller quantization".to_owned(),
+                _ => format!("a larger {limit}"),
             };
             format!(
                 "to fit in {limit} this model runs with {}{}; {more} allows more, and --ctx and --max-slots set your own values",
