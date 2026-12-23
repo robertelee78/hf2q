@@ -39,10 +39,16 @@ impl Drop for PreparationQueue {
     }
 }
 
+/// Whether a layer's routed gate, up and down types are prepared. Memory
+/// admission and the preparation itself both decide with this.
+pub(crate) fn expert_types_are_prepared(types: [GgmlType; 3]) -> bool {
+    types.into_iter().all(|t| matches!(t, GgmlType::Q4_K | GgmlType::Q6_K))
+}
+
 fn eligible(weights: &MoeFfnWeightsQ) -> bool {
-    matches!(weights.ggml_type_gate, GgmlType::Q4_K | GgmlType::Q6_K)
-        && matches!(weights.ggml_type_up, GgmlType::Q4_K | GgmlType::Q6_K)
-        && matches!(weights.ggml_type_down, GgmlType::Q4_K | GgmlType::Q6_K)
+    expert_types_are_prepared([
+        weights.ggml_type_gate, weights.ggml_type_up, weights.ggml_type_down,
+    ])
         && matches!(&*weights.experts, MoeExpertStorage::Raw(RawMoeExperts {
             gate: RawExpertRole::Ggml(_), up: RawExpertRole::Ggml(_), down: RawExpertRole::Ggml(_),
         }))

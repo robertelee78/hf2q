@@ -561,6 +561,7 @@ fn route_commitment(
 /// [experts, rows, columns] order. Completion metadata, not this prediction,
 /// authorizes the ledger's source-free transition.
 fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
+    use crate::inference::models::qwen35::canonical_experts::expert_types_are_prepared;
     let mut bytes = CanonicalCommitment::default();
     if crate::quantize::imatrix::is_active() {
         return bytes;
@@ -579,8 +580,7 @@ fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
         let role = |leaf: &str, n: usize, k: usize| {
             let name = format!("blk.{layer}.{leaf}.weight");
             facts.tensors.iter().find(|tensor| tensor.name == name)
-                .filter(|tensor| k_quant(tensor.ggml_type)
-                    && tensor.shape == [experts, n, k]
+                .filter(|tensor| tensor.shape == [experts, n, k]
                     && (experts as u64).checked_mul(n as u64)
                         .and_then(|rows| rows.checked_mul(k as u64 / 32))
                         .is_some_and(|threads| threads <= u64::from(u32::MAX)))
@@ -590,8 +590,8 @@ fn canonical_expert_storage_bound(facts: &TargetFacts) -> CanonicalCommitment {
             role("ffn_up_exps", intermediate, hidden),
             role("ffn_down_exps", hidden, intermediate),
         ) else { continue };
-        if gate.ggml_type != up.ggml_type {
-            continue; // the production raw loader refuses this domain
+        if !expert_types_are_prepared([gate.ggml_type, up.ggml_type, down.ggml_type]) {
+            continue;
         }
         for tensor in [gate, up, down] {
             let blocks = tensor.shape.iter().try_fold(1u64, |n, &d| n.checked_mul(d as u64))
