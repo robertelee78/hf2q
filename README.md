@@ -281,9 +281,9 @@ hf2q info \
 context, scheduler, concurrent-slot cap, estimated KV residency, tokenizer and
 tensor-directory validation, a model-file-plus-full-slot-KV planning estimate,
 vision capability, and either `Serve support: ready` or the exact static
-rejection reason. Add `--mmproj path.gguf` to check one explicit vision pair;
-hf2q never guesses a sibling projector. The command does not load tensor
-payloads, initialize Metal, or claim a successful runtime warmup; scratch and
+rejection reason. It names the projector next to the model that
+`serve` would use; add `--mmproj path.gguf` to check another one. The command
+does not load the model's tensor payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
 The experimental Qwen4 **resource check** is different. It verifies the
@@ -534,8 +534,11 @@ For supported multimodal text GGUFs, serve automatically uses an exact bound
 local projector or downloads the one unambiguous matching hosted `mmproj`.
 If no valid companion exists it warns and serves text-only; an explicit
 `--mmproj` remains fail-closed.
-An explicit local text-GGUF path likewise reuses a valid managed/receipt-bound,
-digest-bound, or unambiguous present sibling projector without Hub access.
+An explicit local text-GGUF path likewise reuses a valid managed/receipt-bound
+or digest-bound projector without Hub access, and otherwise the projector next
+to the model. When a publisher ships one projector in several precisions, hf2q
+uses the most precise one. It compares tensors, not names. When the files hold
+different projectors, it names them, serves text-only and waits for `--mmproj`.
 
 When you specifically need an hf2q-produced conversion, the remote form can
 derive both quant and revision-bound output from setup and hardware:

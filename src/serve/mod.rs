@@ -5066,7 +5066,7 @@ pub fn cmd_serve(
             startup_progress::TextOnlyReason::ProjectorPairRejected => {
                 tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
             }
-            _ => tracing::warn!(%error, "automatic local-path mmproj resolution failed"),
+            _ => tracing::warn!("Images: off; {error:#}"),
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
