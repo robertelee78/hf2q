@@ -61,7 +61,7 @@ struct Service {
     catalog: Vec<Model>,
     vocab: Arc<Vocabulary>,
     pool: Arc<Mutex<Pool>>,
-    pending: Semaphore,
+    pending: Arc<Semaphore>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -170,7 +170,9 @@ async fn deferred(
         metrics.chat_completions_queue_full.fetch_add(1, Relaxed);
         ApiError::queue_full()
     };
-    let _permit = service.pending.try_acquire().map_err(|_| queue_full())?;
+    // The request keeps it until its last token, so waiting ones are bounded.
+    let admitted = service.pending.clone().try_acquire_owned();
+    let admitted = admitted.map_err(|_| queue_full())?;
     let source = service.clone();
     let (index, req) = tokio::task::spawn_blocking(move || {
         let choice: Selection = serde_json::from_slice(&body)
@@ -206,6 +208,7 @@ async fn deferred(
         req,
         start,
         permit,
+        admitted,
         service.shutdown.clone(),
     )
     .await
@@ -221,7 +224,7 @@ pub(in crate::serve) fn serve(
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
-        pending: Semaphore::new(config.queue_capacity),
+        pending: Arc::new(Semaphore::new(config.queue_capacity)),
         state: state.clone(),
         catalog: vec![model],
         vocab: Arc::new(Vocabulary::new(tokenizer)?),
