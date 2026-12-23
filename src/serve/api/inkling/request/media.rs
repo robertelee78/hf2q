@@ -11,6 +11,7 @@ use crate::inference::{
     vision::resize_bicubic::resize_rgb8,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage};
 use sha2::{Digest, Sha256};
 use std::{
@@ -151,7 +152,7 @@ fn decode(bytes: &[u8]) -> Result<Pixels, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| broken(&e))?;
-    let image = match reader.format() {
+    let (mut image, turn) = match reader.format() {
         // image's own JPEG wrapper shows the readable part of a damaged file.
         Some(ImageFormat::Jpeg) => {
             let side = u16::MAX.into();
@@ -166,15 +167,19 @@ fn decode(bytes: &[u8]) -> Result<Pixels, String> {
             let (width, height) = (width as u32, height as u32);
             guard(width, height)?;
             let pixels = decoder.decode().map_err(|e| broken(&e))?;
-            RgbImage::from_raw(width, height, pixels)
+            let image = RgbImage::from_raw(width, height, pixels)
                 .map(DynamicImage::from)
-                .ok_or("the picture file is incomplete")?
+                .ok_or("the picture file is incomplete")?;
+            let turn = decoder
+                .exif()
+                .and_then(|exif| Orientation::from_exif_chunk(exif));
+            (image, turn)
         }
         Some(ImageFormat::Png | ImageFormat::WebP | ImageFormat::Gif) => {
             let mut limits = Limits::default();
             limits.max_alloc = Some(4 * MAX_DECODED_PIXELS as u64);
             reader.limits(limits);
-            let decoder = reader.into_decoder().map_err(|e| broken(&e))?;
+            let mut decoder = reader.into_decoder().map_err(|e| broken(&e))?;
             let (width, height) = decoder.dimensions();
             guard(width, height)?;
             if decoder.total_bytes() > 4 * MAX_DECODED_PIXELS as u64 {
@@ -183,11 +188,15 @@ fn decode(bytes: &[u8]) -> Result<Pixels, String> {
                     decoder.color_type()
                 ));
             }
+            let turn = decoder.orientation().ok();
             // The first frame of an animated GIF or WebP.
-            DynamicImage::from_decoder(decoder).map_err(|e| broken(&e))?
+            let image = DynamicImage::from_decoder(decoder).map_err(|e| broken(&e))?;
+            (image, turn)
         }
         _ => return Err("send a PNG, JPEG, WebP or GIF picture".into()),
     };
+    // Phones store upright photos sideways and say so in the file.
+    image.apply_orientation(turn.unwrap_or(Orientation::NoTransforms));
     let (width, height) = (image.width(), image.height());
     let size = fitted(width, height);
     let scaled = (size.width, size.height) != (width, height);
