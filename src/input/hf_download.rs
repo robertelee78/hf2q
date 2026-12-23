@@ -361,11 +361,6 @@ pub(crate) fn prepare_native_planning_source(
     let model_dir = workspace.path().join("source");
     fs::create_dir(&model_dir).map_err(download_failed)?;
 
-    let repo_root = cache_dir.join(hub_model_cache_folder(&source_plan.repository));
-    let blob_root = repo_root
-        .join("blobs")
-        .canonicalize()
-        .map_err(download_failed)?;
     for record in &source_plan.metadata_records {
         let snapshot = cached_hub_file_path(
             &cache_dir,
@@ -381,7 +376,7 @@ pub(crate) fn prepare_native_planning_source(
             ),
         })?;
         let blob = snapshot.canonicalize().map_err(download_failed)?;
-        if !blob.starts_with(&blob_root) {
+        if !in_hub_cache(&cache_dir.join(hub_model_cache_folder(&source_plan.repository)), &blob) {
             return Err(DownloadError::InvalidRepositoryInventory {
                 reason: format!(
                     "staged native metadata `{}` resolved outside its exact Hub blob namespace",
@@ -611,19 +606,7 @@ pub fn check_disk_preflight(
 /// to find the matching mount point. `None` means capacity could not be
 /// established and exact transfer admission must fail closed.
 fn get_available_space_for_path(path: &std::path::Path) -> Option<u64> {
-    // Walk up to an existing ancestor
-    let existing = {
-        let mut p = path.to_path_buf();
-        loop {
-            if p.exists() {
-                break p;
-            }
-            match p.parent() {
-                Some(parent) => p = parent.to_path_buf(),
-                None => break std::path::PathBuf::from("/"),
-            }
-        }
-    };
+    let existing = existing_ancestor(path)?.canonicalize().ok()?;
 
     use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
@@ -1253,6 +1236,57 @@ fn resolve_url(
     Ok(url)
 }
 
+/// Whether a resolved file belongs to the cached repository: it lies in the
+/// repository's folder, which may be a link to another drive, or in the
+/// `blobs` folder beside it that newer `hf` versions share between
+/// repositories. `repository_cache` is the path inside the cache.
+pub(crate) fn in_hub_cache(repository_cache: &Path, blob: &Path) -> bool {
+    [repository_cache.to_path_buf(), repository_cache.with_file_name("blobs")]
+        .iter()
+        .any(|root| root.canonicalize().is_ok_and(|root| blob.starts_with(root)))
+}
+
+/// Refuse a cache snapshot with a link that leads out of the cache. Any other
+/// directory is the user's own, and may link wherever they like.
+pub(crate) fn check_snapshot_links(directory: &Path) -> std::io::Result<()> {
+    let named = std::path::absolute(directory)?;
+    let resolved = directory.canonicalize()?;
+    let repository = [&named, &resolved].into_iter().find_map(|directory| {
+        directory
+            .ancestors()
+            .find(|path| {
+                path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("models--"))
+            })
+            .filter(|path| directory.starts_with(path.join("snapshots")))
+    });
+    let Some(repository) = repository else {
+        return Ok(());
+    };
+    let mut pending = vec![resolved.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if entry.path().canonicalize().is_ok_and(|file| !in_hub_cache(repository, &file)) {
+                return Err(std::io::Error::other(format!(
+                    "{} links to a file outside the Hugging Face cache",
+                    entry.path().display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `blob` is the file this repository's cache holds under `sha256`.
+fn is_hub_blob(cache_dir: &Path, repository: &str, sha256: &str, blob: &Path) -> bool {
+    let repository_cache = cache_dir.join(hub_model_cache_folder(repository));
+    in_hub_cache(&repository_cache, blob)
+        && repository_cache.join("blobs").join(sha256).canonicalize().is_ok_and(|entry| entry == blob)
+}
+
 /// The file of this machine's Hub cache behind `path`, when its bytes are not
 /// the ones that its name promises.
 pub(crate) fn corrupt_blob(path: &Path, actual: &str) -> Option<PathBuf> {
@@ -1734,14 +1768,7 @@ fn authenticate_hub_artifact(
                 artifact.filename
             ),
         })?;
-    let blob_root = cache_dir
-        .join(hub_model_cache_folder(&artifact.repository))
-        .join("blobs")
-        .canonicalize()
-        .map_err(download_failed)?;
-    if blob_path.parent() != Some(blob_root.as_path())
-        || blob_path.file_name().and_then(|name| name.to_str()) != Some(artifact.sha256.as_str())
-    {
+    if !is_hub_blob(cache_dir, &artifact.repository, &artifact.sha256, &blob_path) {
         return Err(DownloadError::InvalidRepositoryInventory {
             reason: format!(
                 "downloaded hosted artifact `{}` resolved outside its authenticated repository blob store",
@@ -1965,18 +1992,7 @@ pub(crate) fn retain_managed_hub_cache_link_in(
     else {
         return Ok(None);
     };
-    let blob_root = match cache_dir
-        .join(hub_model_cache_folder(repository))
-        .join("blobs")
-        .canonicalize()
-    {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if blob_path.parent() != Some(blob_root.as_path())
-        || blob_path.file_name().and_then(|name| name.to_str()) != Some(sha256)
-    {
+    if !is_hub_blob(cache_dir, repository, sha256, &blob_path) {
         return Ok(None);
     }
     let Some(snapshot_path) =
@@ -2051,7 +2067,9 @@ pub(crate) fn managed_hub_cache_link_is_expected_dangling_in(
         .join(hub_model_cache_folder(repository))
         .join("blobs")
         .join(sha256);
-    Ok(target == expected)
+    // The shared blob folder names files by another hash. A redownload is checked
+    // against `sha256`, so any missing file in it may be fetched again.
+    Ok(target == expected || target.starts_with(cache_authority.join("blobs")))
 }
 
 #[cfg(test)]
@@ -2738,15 +2756,9 @@ fn same_filesystem(_left: &Path, _right: &Path) -> bool {
     false
 }
 
-fn existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        current = candidate.parent();
-    }
-    None
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    path.ancestors().find(|path| path.exists()).map(Path::to_path_buf)
 }
 
 pub(crate) fn is_drafter(filename: &str) -> bool {
@@ -3129,18 +3141,16 @@ pub(crate) fn hub_model_repo(api: &HubApi, repo_id: &str) -> HubRepo {
 /// Bounded model listing for optional artifacts; it transfers no model files.
 pub(crate) fn search_hub_model_repos(
     api: &HubApi,
-    author: &str,
     search: &str,
     limit: usize,
 ) -> Result<Vec<String>, DownloadError> {
     api.client
         .list_models()
-        .author(author)
         .search(search)
         .limit(limit)
         .send()
         .map(|models| models.into_iter().map(|model| model.id).collect())
-        .map_err(|error| map_hub_repository_error(error, author))
+        .map_err(|error| map_hub_repository_error(error, search))
 }
 
 fn hub_model_cache_folder(repo_id: &str) -> String {

@@ -1,10 +1,10 @@
-//! The 1017 and 1214 checkpoints share geometry and vocabulary. Compare the
-//! actual source inventory, never the local directory name or display version.
+//! Which weights are the official Flash-1214 release. The answer only labels a
+//! source and guards the native imatrix, which was measured on those weights.
+//! It never decides whether a source converts or a converted file runs.
 use super::SourceReceipt;
 use crate::input::hf_download::gguf_set::B2_LOCK;
-use anyhow::{ensure, Context, Result};
-use std::collections::BTreeMap;
-use std::sync::LazyLock;
+use anyhow::{Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(serde::Deserialize)]
 struct Inventory<'a> {
@@ -20,86 +20,36 @@ struct Hub<'a> {
 
 #[derive(serde::Deserialize)]
 struct Checkpoint<'a> {
-    repo: &'a str,
-    revision: &'a str,
+    #[serde(borrow)]
     files: BTreeMap<&'a str, File<'a>>,
 }
 
 #[derive(serde::Deserialize)]
 struct File<'a> {
-    size: u64,
     #[serde(borrow)]
     lfs_sha256: Option<&'a str>,
 }
 
-static LOCK: LazyLock<serde_json::Result<Inventory<'static>>> =
-    LazyLock::new(|| serde_json::from_str(B2_LOCK));
-
 impl SourceReceipt {
-    /// The local variant remains a local snapshot, not proof of a Hub origin.
-    pub(crate) fn verify_flash1214(&self) -> Result<()> {
-        let expected = &LOCK.as_ref().context("invalid B2 inventory")?.hub.official;
+    /// Why these are not the official Flash-1214 shards, or `None` when they
+    /// are. Shard names and the repository play no part.
+    pub(crate) fn flash1214_difference(&self) -> Result<Option<String>> {
+        let inventory: Inventory =
+            serde_json::from_str(B2_LOCK).context("invalid Flash-1214 inventory")?;
+        let mut official: BTreeSet<&str> = inventory.hub.official.files.iter()
+            .filter(|(name, _)| name.ends_with(".safetensors"))
+            .filter_map(|(_, file)| file.lfs_sha256)
+            .collect();
         let files = match self {
-            Self::Remote(source) => {
-                ensure!(
-                    source.repository_id == expected.repo && source.revision == expected.revision,
-                    "expected {} at {}",
-                    expected.repo,
-                    expected.revision
-                );
-                &source.files
-            }
+            Self::Remote(source) => &source.files,
             Self::Local(source) => &source.files,
         };
-        let mut seen = std::collections::BTreeSet::new();
-        for file in files.iter().filter(|f| f.path.ends_with(".safetensors")) {
-            ensure!(
-                seen.insert(&file.path)
-                    && expected.files.get(file.path.as_str()).is_some_and(|locked| {
-                        locked.size == file.size && locked.lfs_sha256 == Some(file.sha256.as_str())
-                    }),
-                "unexpected, repeated or changed Flash-1214 source shard: {}",
-                file.path
-            );
+        for file in files.iter().filter(|file| file.path.ends_with(".safetensors")) {
+            if !official.remove(file.sha256.as_str()) {
+                return Ok(Some(format!("{} is not an official shard", file.path)));
+            }
         }
-        ensure!(seen.len() == 48, "expected all 48 Flash-1214 source shards");
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::convert::receipt::{LocalSourceKind, LocalSourceReceipt, SourceFileReceipt};
-
-    #[test]
-    fn a_matching_directory_name_cannot_substitute_for_the_1214_weights() {
-        let lock = &LOCK.as_ref().unwrap().hub.official;
-        let mut source = LocalSourceReceipt {
-            kind: LocalSourceKind::LocalDirectory,
-            root: "DeepSeek-V4.1-Flash-1214".into(),
-            snapshot_sha256: "0".repeat(64),
-            files: lock
-                .files
-                .iter()
-                .filter(|(k, _)| k.ends_with(".safetensors"))
-                .map(|(k, v)| SourceFileReceipt {
-                    path: (*k).into(),
-                    size: v.size,
-                    sha256: v.lfs_sha256.unwrap().into(),
-                    hf_lfs_sha256: None,
-                })
-                .collect(),
-        };
-        let valid = |s: &LocalSourceReceipt| SourceReceipt::Local(s.clone()).verify_flash1214();
-        valid(&source).unwrap();
-        let last = source.files.pop().unwrap();
-        assert!(valid(&source).is_err());
-        source.files.push(source.files[0].clone());
-        assert!(valid(&source).is_err());
-        source.files.pop();
-        source.files.push(last);
-        source.files[0].sha256 = "0".repeat(64);
-        assert!(valid(&source).is_err());
+        Ok((!official.is_empty())
+            .then(|| format!("{} official shards are missing", official.len())))
     }
 }

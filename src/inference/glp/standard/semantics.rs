@@ -406,31 +406,26 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
             }
         }
     }
-    let mut content = Sha256::new();
-    for (_, raw) in directions.values().chain(probes.values()) {
-        content.update(raw);
-    }
-    let content_sha256 = hex::encode(content.finalize());
-    if declared_content_sha256
-        .as_ref()
-        .is_some_and(|expected| *expected != content_sha256)
-    {
-        return fail("glp.content_sha256 does not match grouped numeric tensor payloads");
-    }
-    let probe_sha256 = if probes.is_empty() {
-        None
-    } else {
+    let hash = |rows: &mut dyn Iterator<Item = &(Row, &[u8])>| {
         let mut hash = Sha256::new();
-        for (_, raw) in probes.values() {
-            hash.update(raw);
-        }
-        Some(hex::encode(hash.finalize()))
+        rows.for_each(|(_, raw)| hash.update(raw));
+        hex::encode(hash.finalize())
     };
+    let content_sha256 = hash(&mut directions.values().chain(probes.values()));
+    let probe_sha256 = (!probes.is_empty()).then(|| hash(&mut probes.values()));
     if declared_probe_sha256
         .as_ref()
         .is_some_and(|expected| Some(expected) != probe_sha256.as_ref())
     {
         return fail("glp.probe_sha256 mismatch");
+    }
+    // A publisher may hash only the directions when a separate hash, checked
+    // above, covers the probes.
+    if declared_content_sha256.as_ref().is_some_and(|expected| {
+        *expected != content_sha256
+            && !(declared_probe_sha256.is_some() && *expected == hash(&mut directions.values()))
+    }) {
+        return fail("glp.content_sha256 does not match grouped numeric tensor payloads");
     }
     let mut warnings = Vec::new();
     let mut warning_codes = Vec::new();

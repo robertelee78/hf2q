@@ -1,32 +1,45 @@
-//! Resolve GLP modifiers without resolving or downloading the model again.
-//! Explicit local paths and canonical Hub references share loader validation.
-//! Automatic discovery is bounded to the public Weightless naming convention;
-//! ambiguous repositories/files and incomplete searches are startup errors.
+//! Turn `--glp` into one checked GLP file for the model being loaded.
+//!
+//! Bare `--glp` uses the tested file in `checkpoint.rs` for the checkpoint the
+//! weights match or come close to, and nothing else. A path, `OWNER/REPO` or Hugging Face file
+//! URL is the user's choice and only has to be runnable.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use sha2::{Digest, Sha256};
 use mlx_native::gguf::GgufFile;
+use sha2::{Digest, Sha256};
 
-use super::compatibility::{validate_glp_for_model, CheckpointIdentity};
-use super::envelope;
+use super::checkpoint::{self, Finding, Identity};
+use super::envelope::{Envelope, Target};
+use super::standard::{self, support::{self, Geometry}};
 use crate::arch::entries::inkling2_loop;
-use crate::core::bounded_file::StableRegularFile;
 use crate::input::hf_download::{self, HubApi};
 use crate::input::hf_reference::{HfModelReference, ResolvedHfModelReference};
-use crate::progress::ProgressReporter;
 
-const DISCOVERY_AUTHOR: &str = "msuiche";
-const MAX_DISCOVERY_REPOS: usize = 100;
+/// The checked bytes of one GLP file. Engines bind these, not the path again.
+pub struct Glp {
+    pub bytes: Vec<u8>,
+    /// What the user can paste back to get the same file.
+    pub source: String,
+}
 
-#[derive(Debug)]
-pub struct ResolvedGlp {
-    pub path: PathBuf,
-    /// Hub identity is absent for an explicitly selected local file.
-    pub source_repo: Option<String>,
-    pub source_revision: Option<String>,
-    pub source_filename: Option<String>,
+impl Glp {
+    /// The reference to pass on for the same file. It needs no Hub lookup.
+    pub fn exact(&self, asked: &Path) -> PathBuf {
+        if is_bare(asked) {
+            return asked.to_path_buf();
+        }
+        PathBuf::from(&self.source)
+    }
+}
+
+/// Whether a file runs on a model, for `serve`, `info` and `glp-inspect` alike.
+pub(crate) struct Verdict {
+    /// Every reason it cannot run here; empty when it can.
+    pub problems: Vec<String>,
+    /// At most one thing the user should know about a file that runs.
+    pub warning: Option<String>,
 }
 
 /// Model architectures whose serving engines bind a GLP vector. Any other
@@ -38,16 +51,6 @@ pub struct ResolvedGlp {
 /// the architecture itself is servable with `--glp`.
 pub const GLP_SERVING_ARCHITECTURES: &[&str] =
     &["qwen35", "qwen35moe", "deepseek4", "gemma4", "deepseek41"];
-
-type LoadResolutionKey = (PathBuf, PathBuf, bool);
-
-fn load_resolutions(
-) -> &'static std::sync::Mutex<std::collections::HashMap<LoadResolutionKey, PathBuf>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<LoadResolutionKey, PathBuf>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
 
 /// Why a model could not load with the server's GLP reference. Load paths
 /// keep this type in the error chain so serving can report a GLP refusal as
@@ -83,142 +86,209 @@ impl std::fmt::Display for GlpLoadError {
 
 impl std::error::Error for GlpLoadError {}
 
-/// Resolve the server-wide GLP reference for one model as it loads.
-///
-/// `hf2q serve --glp` is steering policy for every model the server loads,
-/// whether it was named at startup, activated later (as `hf2q chat --model`
-/// does), or reloaded after eviction. Every load calls this with the exact
-/// model file, so no load path can skip GLP. A reference that cannot be
-/// resolved or bound for this model fails the load; it never falls back to
-/// unsteered serving. Successful resolutions are cached per reference and
-/// model so a reload does not consult the Hub again.
-pub fn resolve_glp_for_load(
-    reference: &Path,
-    model_path: &Path,
-    architecture: &str,
-) -> std::result::Result<PathBuf, GlpLoadError> {
-    if !GLP_SERVING_ARCHITECTURES.contains(&architecture) {
-        return Err(GlpLoadError::UnsupportedArchitecture {
-            architecture: architecture.to_string(),
-            model_path: model_path.to_path_buf(),
-        });
+/// Refuse `--glp` for a family whose engine would ignore it.
+pub fn ensure_steerable(architecture: &str, model_path: &Path) -> std::result::Result<(), GlpLoadError> {
+    if GLP_SERVING_ARCHITECTURES.contains(&architecture) {
+        return Ok(());
     }
-    let split = architecture == "deepseek41";
-    if split && reference == Path::new("auto") {
-        // Authenticate the selected source inventory before any cache/Hub
-        // resolution. Never infer Flash-1214 from a name or a broad search.
-        return super::flash1017::VerifiedTarget::for_model_path(model_path)
-            .and_then(|target| resolve_flash1214_auto(&target))
-            .map(|resolved| resolved.path)
-            .map_err(GlpLoadError::Unusable);
-    }
-    resolve_cached(reference, model_path, split).map_err(GlpLoadError::Unusable)
+    Err(GlpLoadError::UnsupportedArchitecture {
+        architecture: architecture.to_string(),
+        model_path: model_path.to_path_buf(),
+    })
 }
 
-fn resolve_cached(reference: &Path, model_path: &Path, split: bool) -> Result<PathBuf> {
-    let model_key = std::fs::canonicalize(model_path)
-        .with_context(|| format!("canonicalize model {} for GLP", model_path.display()))?;
-    let key = (reference.to_path_buf(), model_key, split);
-    if let Some(path) = load_resolutions()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?
-        .get(&key)
-        .filter(|path| path.is_file())
-        .cloned()
-    {
-        return Ok(path);
-    }
-    // Flash binds the envelope to the entire retained set in the family
-    // loader. The legacy single-file reader cannot authenticate that set.
-    let resolved = if split {
-        resolve_with(reference, model_path, &mut LiveHub { api: None })
-    } else {
-        resolve_glp(reference, model_path, &ProgressReporter::new())
-    }
-    .with_context(|| format!("resolve GLP modifier {}", reference.display()))?
-    .path;
-    load_resolutions()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("GLP resolution cache poisoned"))?
-        .insert(key, resolved.clone());
-    Ok(resolved)
+/// Turn the server's `--glp` value into checked bytes for the model being
+/// loaded. Every engine calls this with the file it opened, on every load, so a
+/// model or GLP file replaced at the same path is judged again. A value that
+/// cannot be resolved or run on this model fails the load; it never falls back
+/// to unsteered serving.
+pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
+    let (glp, finding, warning) = check_for(reference, model).map_err(GlpLoadError::Unusable)?;
+    announce(&glp, &finding, warning);
+    Ok(glp)
 }
 
-/// The model path is the file already selected by the serving resolver.
-/// Repository IDs and Hugging Face tree/blob/resolve URLs use the canonical
-/// parser, including embedded revisions and nested filenames.
-pub fn resolve_glp(
-    reference: &Path,
-    model_path: &Path,
-    _progress: &ProgressReporter,
-) -> Result<ResolvedGlp> {
-    // Resolve local files before constructing the Hub client: local modifiers
-    // must continue working offline, without consulting Hub credentials.
-    let resolved = resolve_with(reference, model_path, &mut LiveHub { api: None })?;
-    let model = GgufFile::open(model_path).context("open resolved model for GLP binding")?;
-    validate_glp_for_model(&resolved.path, model_path, &model)?;
-    tracing::info!(
-        repository = ?resolved.source_repo,
-        revision = ?resolved.source_revision,
-        filename = ?resolved.source_filename,
-        path = %resolved.path.display(),
-        "resolved GLP artifact"
+/// [`admit`] without telling the operator, for decisions made before a load.
+pub fn check(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
+    Ok(check_for(reference, model).map_err(GlpLoadError::Unusable)?.0)
+}
+
+fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
+    let finding = checkpoint::identify(model)?;
+    let glp = resolve(reference, &finding)?;
+    let verdict = judge(&glp.bytes, model, &finding)
+        .with_context(|| format!("{} is not a readable GLP file", glp.source))?;
+    ensure!(
+        verdict.problems.is_empty(),
+        "hf2q cannot run {} on this model: {}",
+        glp.source,
+        verdict.problems.join("; ")
     );
-    Ok(resolved)
+    Ok((glp, finding, verdict.warning))
 }
 
-/// Inkling placement authenticates a split descriptor against H, not a single
-/// model GGUF. Re-resolve on every activation and bind the very bytes read.
-pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>) -> Result<envelope::Envelope> {
-    load_inkling_with(reference, dose, &mut LiveHub { api: None })
-        .with_context(|| format!("bind Inkling GLP modifier {}", reference.display()))
+fn is_bare(reference: &Path) -> bool {
+    reference == Path::new("auto") && !reference.is_file()
 }
 
-pub(crate) fn inkling_checkpoint() -> CheckpointIdentity {
-    CheckpointIdentity {
-        repository: Some(inkling2_loop::REPO.into()),
-        revision: Some(inkling2_loop::REVISION.into()),
-        ..Default::default()
+fn announce(glp: &Glp, finding: &Finding, warning: Option<String>) {
+    if let Some(warning) = warning {
+        eprintln!("GLP warning: {warning}");
     }
+    eprintln!("GLP: using {}; {}", glp.source, finding.text);
 }
 
-fn load_inkling_with(
-    reference: &Path,
-    dose: Option<f32>,
-    hub: &mut impl GlpHub,
-) -> Result<envelope::Envelope> {
-    let checkpoint = inkling_checkpoint();
-    let resolved = resolve_reference(reference, || discovery_search(&checkpoint), hub)?;
-    // Hub snapshots can be symlinks. Retain and check both link and file
-    // through the bounded read. All 48 F32 directions occupy only 432 KiB.
-    let size = resolved.path.metadata()?.len();
-    let bytes = StableRegularFile::open_operator_path_exact(&resolved.path, size)?
-        .context("expected a stable regular GLP file")?
-        .read_bounded(1024 * 1024)?
-        .context("Inkling GLP file changed or exceeds 1 MiB")?;
-    let target = envelope::Target {
+fn resolve(reference: &Path, finding: &Finding) -> Result<Glp> {
+    let mut hub = LiveHub { api: None };
+    if is_bare(reference) {
+        return resolve_default(finding, &mut hub);
+    }
+    resolve_reference(reference, &mut hub)
+        .with_context(|| format!("resolve --glp {}", reference.display()))
+}
+
+fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
+    const NAME_ONE: &str = "name one with --glp PATH, --glp OWNER/REPO or --glp URL";
+    if let Some((checkpoint, default)) = finding.default() {
+        return resolve_pinned(checkpoint.name(), default, hub);
+    }
+    if let Identity::Matches(checkpoint) = finding.identity {
+        bail!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name());
+    }
+    let tested = finding.nearest.and_then(|near| Some((near.name(), near.glp.as_ref()?)));
+    bail!(
+        "{}. hf2q does not pick a GLP file for it; {NAME_ONE}{}",
+        finding.text,
+        tested.map_or(String::new(), |(name, file)| format!(" (the tested one for {name} is {})", file.url()))
+    )
+}
+
+/// Errors only when the bytes are not a GLP file at all.
+pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
+    let Some(geometry) = Geometry::of(model)? else {
+        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], warning: None });
+    };
+    // Written by `hf2q calibrate`; only the engine's own reader knows the format.
+    let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
+    let (mut problems, made_for) = if native {
+        match super::flash1017::read_native(bytes, None) {
+            Ok(envelope) => (Vec::new(), envelope.checkpoint().names()),
+            Err(error) => (vec![format!("{error:#}")], Vec::new()),
+        }
+    } else {
+        (support::problems(bytes, &geometry)?, support::declared_base(bytes)?)
+    };
+    let warning = match finding.admit(&made_for) {
+        Ok(warning) => warning,
+        Err(error) => {
+            problems.push(error.to_string());
+            None
+        }
+    };
+    Ok(Verdict { problems, warning })
+}
+
+/// `hf2q glp-inspect --published`: what is on the Hub for this model, and
+/// whether hf2q can run it. Changes nothing and picks nothing.
+pub(crate) fn list_published(model_path: &Path) -> Result<()> {
+    const MAX_REPOS: usize = 50;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let model = crate::inference::gguf_storage::open(model_path).context("open the model")?;
+    let finding = checkpoint::identify(&model)?;
+    println!("{}", finding.text);
+    let nearest = finding.nearest.context("hf2q cannot search without knowing the model")?;
+    let default = nearest.glp.as_ref();
+    let used = finding.default().is_some();
+    if default.is_none() {
+        println!("hf2q has no tested GLP for {} yet.", nearest.name());
+    }
+    let mut hub = LiveHub { api: None };
+    let mut repos: std::collections::BTreeSet<_> = hf_download::search_hub_model_repos(
+        hub.api()?,
+        &format!("{} GLP", nearest.name()),
+        MAX_REPOS,
+    )?
+    .into_iter()
+    .collect();
+    repos.extend(default.map(|default| default.repository.to_owned()));
+    for repo in repos {
+        let inventory = match hub.inventory(&HfModelReference::parse(&repo, None)?) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                println!("{repo}: cannot be read: {error:#}");
+                continue;
+            }
+        };
+        for filename in inventory.filenames.iter().filter(|name| is_gguf(name)) {
+            let handle = hf_download::hub_model_repo(hub.api()?, &repo);
+            let verdict = match handle
+                .download_file_to_bytes()
+                .filename(filename.clone())
+                .revision(inventory.revision.clone())
+                .range(0..MAX_BYTES)
+                .send()
+            {
+                Err(hf_hub::HFError::Forbidden { .. } | hf_hub::HFError::AuthRequired { .. }) => {
+                    format!("cannot be read: ask for access at https://huggingface.co/{repo}")
+                }
+                Err(error) => format!("cannot be read: {error}"),
+                Ok(bytes) if bytes.len() as u64 == MAX_BYTES => "too large to be a GLP file".into(),
+                Ok(bytes) => match judge(&bytes, &model, &finding) {
+                    Err(error) => format!("not a readable GLP file: {error:#}"),
+                    Ok(Verdict { problems, .. }) if !problems.is_empty() => {
+                        format!("hf2q cannot run it: {}", problems.join("; "))
+                    }
+                    Ok(Verdict { warning, .. }) => {
+                        let tested = default
+                            .is_some_and(|d| hex::encode(Sha256::digest(&bytes)) == d.sha256);
+                        let status = match (tested, used) {
+                            (true, true) => "tested, used by bare --glp".into(),
+                            (true, false) => format!("tested on {}, not on these weights", nearest.name()),
+                            (false, _) => "not tested by hf2q".to_owned(),
+                        };
+                        match warning {
+                            Some(warning) => format!("runs; {status}; {warning}"),
+                            None => format!("runs; {status}"),
+                        }
+                    }
+                },
+            };
+            println!("https://huggingface.co/{repo}/resolve/{}/{filename}\n    {verdict}", inventory.revision);
+        }
+    }
+    Ok(())
+}
+
+fn is_gguf(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".gguf")
+}
+
+/// Inkling's own loader has no single model GGUF to hand to [`admit`]; it calls
+/// this with the text weights it is about to place.
+pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>, model: &GgufFile) -> Result<Envelope> {
+    let finding = checkpoint::identify(model)?;
+    let glp = resolve(reference, &finding)?;
+    let envelope = read_inkling_glp(&glp.bytes, dose)
+        .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
+    announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?);
+    Ok(envelope)
+}
+
+pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelope> {
+    ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
+    let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
-        checkpoint: &checkpoint,
+        checkpoint: &checkpoint::named(inkling2_loop::REPO).identity(),
         layers: 24,
         hidden: 2304,
         residual_streams: 1,
     };
-    envelope::Envelope::read(&bytes, &target, dose)
+    Envelope::read(bytes, &target, dose)
 }
 
 struct RepositoryInventory {
     revision: String,
     filenames: Vec<String>,
-}
-
-/// Isolate network I/O so adversarial inventories and mutable branch responses
-/// are exercised without live Hub access or a model/device allocation.
-trait GlpHub {
-    fn cached(&mut self, reference: &ResolvedHfModelReference, filename: &str) -> Option<PathBuf>;
-    fn search(&mut self, author: &str, search: &str, limit: usize) -> Result<Vec<String>>;
-    fn inventory(&mut self, reference: &HfModelReference) -> Result<RepositoryInventory>;
-    fn download(&mut self, reference: &ResolvedHfModelReference, filename: &str)
-        -> Result<PathBuf>;
 }
 
 struct LiveHub {
@@ -235,20 +305,9 @@ impl LiveHub {
         }
         Ok(self.api.as_ref().expect("initialized Hub API"))
     }
-}
 
-impl GlpHub for LiveHub {
     fn cached(&mut self, reference: &ResolvedHfModelReference, filename: &str) -> Option<PathBuf> {
         hf_download::cached_pinned_file(reference.repo_id(), reference.revision(), filename)
-    }
-
-    fn search(&mut self, author: &str, search: &str, limit: usize) -> Result<Vec<String>> {
-        Ok(hf_download::search_hub_model_repos(
-            self.api()?,
-            author,
-            search,
-            limit,
-        )?)
     }
 
     fn inventory(&mut self, reference: &HfModelReference) -> Result<RepositoryInventory> {
@@ -287,40 +346,11 @@ impl GlpHub for LiveHub {
     }
 }
 
-fn discovery_search(identity: &CheckpointIdentity) -> Result<String> {
-    let slug = identity.slug().context("GLP auto-discovery needs a declared model identity; select a local file or Hub reference explicitly")?;
-    Ok(format!("{}-abliterated-cyber-GLP-", slug.replace(' ', "-")))
-}
-
-fn resolve_with(
-    reference: &Path,
-    model_path: &Path,
-    hub: &mut impl GlpHub,
-) -> Result<ResolvedGlp> {
-    if reference == Path::new("auto")
-        && !reference.is_file()
-        && crate::core::split_artifact::is_split_document_path(model_path)
-    {
-        let target = super::flash1017::VerifiedTarget::for_model_path(model_path)?;
-        return resolve_flash1214_pinned_with(&target, hub);
-    }
-    resolve_reference(reference, || {
-        let model = GgufFile::open(model_path).context("open resolved model for GLP discovery")?;
-        discovery_search(&CheckpointIdentity::for_model_path(model_path, &model)?)
-    }, hub)
-}
-
-fn resolve_reference(
-    reference: &Path,
-    search: impl FnOnce() -> Result<String>,
-    hub: &mut impl GlpHub,
-) -> Result<ResolvedGlp> {
+fn resolve_reference(reference: &Path, hub: &mut LiveHub) -> Result<Glp> {
     if reference.is_file() {
-        return Ok(ResolvedGlp {
-            path: reference.to_owned(),
-            source_repo: None,
-            source_revision: None,
-            source_filename: None,
+        return Ok(Glp {
+            bytes: standard::read_bytes(reference)?,
+            source: reference.display().to_string(),
         });
     }
     let value = reference
@@ -329,96 +359,24 @@ fn resolve_reference(
     if reference.exists()
         || reference.is_absolute()
         || value.starts_with('.')
-        || (value.ends_with(".gguf") && !value.starts_with("https://"))
+        || (is_gguf(value) && !value.starts_with("https://"))
     {
-        bail!(
-            "GLP local file does not exist or is not a regular file: {}",
-            reference.display()
-        );
+        bail!("GLP local file does not exist or is not a regular file: {}", reference.display());
     }
-    let parsed = if value == "auto" {
-        let search = search()?;
-        let found = hub.search(DISCOVERY_AUTHOR, &search, MAX_DISCOVERY_REPOS + 1)?;
-        let repo = unique_discovery_repo(&search, found)?;
-        HfModelReference::parse(&repo, None)?
-    } else {
-        HfModelReference::parse(value, None)
-            .context("--glp expects a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")?
-    };
+    let parsed = HfModelReference::parse(value, None)
+        .context("--glp expects a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")?;
     resolve_hub(parsed, hub)
 }
 
-fn unique_discovery_repo(search: &str, found: Vec<String>) -> Result<String> {
-    if found.len() > MAX_DISCOVERY_REPOS {
-        bail!("GLP discovery exceeded its repository limit; select an explicit Hub reference");
-    }
-    let prefix = format!("{DISCOVERY_AUTHOR}/{search}");
-    let mut candidates = std::collections::BTreeSet::new();
-    for repo in found {
-        // A search result is not selection authority. Keep the exact author,
-        // base slug and published coverage/layer/dose convention; validate
-        // the ID independently before treating it as a candidate.
-        HfModelReference::parse(&repo, None)?;
-        if repo
-            .strip_prefix(&prefix)
-            .is_some_and(weightless_artifact_suffix)
-        {
-            candidates.insert(repo);
+fn resolve_hub(reference: HfModelReference, hub: &mut LiveHub) -> Result<Glp> {
+    // An exact file needs no lookup, so it works offline once cached.
+    if let (Some(revision), Some(filename)) = (reference.requested_revision(), reference.filename()) {
+        if let Ok(exact) = reference.clone().resolve(revision) {
+            if let Some(path) = hub.cached(&exact, filename) {
+                return Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&exact, filename) });
+            }
         }
     }
-    match candidates.len() {
-        0 => bail!(
-            "no GLP repository matches {prefix}<N>; select an explicit local file or Hub reference"
-        ),
-        1 => Ok(candidates.into_iter().next().expect("one candidate")),
-        _ => bail!(
-            "ambiguous GLP repositories: {}; select an explicit Hub reference",
-            candidates.into_iter().collect::<Vec<_>>().join(", ")
-        ),
-    }
-}
-
-/// Weightless repositories use GLP-<coverage>, optionally qualified by the
-/// published -residual site label and -L<first>-<last>-a<dose> suffix. These
-/// labels identify candidates; they never override the file's hook or dose.
-fn weightless_artifact_suffix(tail: &str) -> bool {
-    fn integer(value: &str) -> Option<u32> {
-        (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| value.parse().ok())
-            .flatten()
-    }
-    let (coverage, suffix) = match tail.split_once("-L") {
-        Some((coverage, suffix)) => (coverage, Some(suffix)),
-        None => (tail, None),
-    };
-    // Match the published qualifier exactly. Treating arbitrary text as a
-    // site label could admit a different artifact as the only candidate.
-    let coverage = coverage.strip_suffix("-residual").unwrap_or(coverage);
-    if !integer(coverage).is_some_and(|coverage| coverage > 0) {
-        return false;
-    }
-    let Some(suffix) = suffix else {
-        return true;
-    };
-    let Some((layers, dose)) = suffix.split_once("-a") else {
-        return false;
-    };
-    let Some((first, last)) = layers.split_once('-') else {
-        return false;
-    };
-    let (Some(first), Some(last)) = (integer(first), integer(last)) else {
-        return false;
-    };
-    if first == 0 || last < first {
-        return false;
-    }
-    match dose.split_once('.') {
-        Some((whole, fraction)) => integer(whole).is_some() && integer(fraction).is_some(),
-        None => integer(dose).is_some(),
-    }
-}
-
-fn resolve_hub(reference: HfModelReference, hub: &mut impl GlpHub) -> Result<ResolvedGlp> {
     let inventory = hub.inventory(&reference)?;
     let files =
         hf_download::validate_repo_inventory(inventory.filenames.iter().map(String::as_str))?;
@@ -437,7 +395,7 @@ fn resolve_hub(reference: HfModelReference, hub: &mut impl GlpHub) -> Result<Res
     let resolved = reference.resolve(&inventory.revision)?;
     let candidates: Vec<_> = files
         .into_iter()
-        .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
+        .filter(|name| is_gguf(name))
         .collect();
     let filename = if let Some(filename) = resolved.filename() {
         if !candidates.iter().any(|candidate| candidate == filename) {
@@ -449,98 +407,38 @@ fn resolve_hub(reference: HfModelReference, hub: &mut impl GlpHub) -> Result<Res
             [filename] => filename.clone(),
             [] => bail!("no GLP GGUF in {}", resolved.repo_id()),
             _ => bail!(
-                "ambiguous GLP files in {}: {}; use a full Hub file URL",
+                "{} holds several GGUF files; name one:{}",
                 resolved.repo_id(),
-                candidates.join(", ")
+                candidates
+                    .iter()
+                    .map(|name| format!("\n  --glp {}", file_url(&resolved, name)))
+                    .collect::<String>()
             ),
         }
     };
     let path = hub.download(&resolved, &filename)?;
-    Ok(ResolvedGlp {
-        path,
-        source_repo: Some(resolved.repo_id().to_owned()),
-        source_revision: Some(resolved.revision().to_owned()),
-        source_filename: Some(filename),
-    })
+    Ok(Glp { bytes: standard::read_bytes(&path)?, source: file_url(&resolved, &filename) })
 }
 
-struct PinnedArtifact {
-    repository: &'static str,
-    revision: &'static str,
-    filename: &'static str,
-    sha256: &'static str,
-    bytes: u64,
+fn file_url(repo: &ResolvedHfModelReference, filename: &str) -> String {
+    format!("https://huggingface.co/{}/resolve/{}/{filename}", repo.repo_id(), repo.revision())
 }
 
-const FLASH1214_GLP: PinnedArtifact = PinnedArtifact {
-    repository: "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40",
-    revision: "6f87d6a03d17a0adbb3cfdfb901d3d979d974fd2",
-    filename: "glp.dsv41-flash-1214-GLP-40-L1-30.gguf",
-    sha256: "8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633",
-    bytes: 617664,
-};
-
-pub(crate) fn resolve_flash1214_auto(target: &super::flash1017::VerifiedTarget) -> Result<ResolvedGlp> {
-    resolve_flash1214_pinned_with(target, &mut LiveHub { api: None })
-}
-
-fn resolve_flash1214_pinned_with(
-    target: &super::flash1017::VerifiedTarget,
-    hub: &mut impl GlpHub,
-) -> Result<ResolvedGlp> {
-    // VerifiedTarget construction retains the original receipt/source checks.
-    let expected = super::envelope::flash1017_checkpoint();
-    ensure!(target.checkpoint() == &expected, "automatic GLP requires the verified Flash-1214 checkpoint");
-    resolve_pinned_with(&FLASH1214_GLP, hub)
-}
-
-type PinnedResolutions = std::collections::HashMap<PathBuf, (u64, String)>;
-
-fn pinned_resolutions() -> &'static std::sync::Mutex<PinnedResolutions> {
-    static RESOLUTIONS: std::sync::LazyLock<std::sync::Mutex<PinnedResolutions>> =
-        std::sync::LazyLock::new(Default::default);
-    &RESOLUTIONS
-}
-
-/// Path resolution is not byte authority. The final consumer checks the pin
-/// again against its own retained read, before semantic admission/allocation.
-pub(crate) fn validate_resolved_policy_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let resolutions = pinned_resolutions().lock()
-        .map_err(|_| anyhow::anyhow!("pinned GLP resolution cache poisoned"))?;
-    if let Some((len, hash)) = resolutions.get(path) {
-        ensure!(bytes.len() as u64 == *len && hex::encode(Sha256::digest(bytes)) == *hash,
-            "resolved pinned GLP bytes changed before policy admission");
-    }
-    Ok(())
-}
-
-fn resolve_pinned_with(asset: &PinnedArtifact, hub: &mut impl GlpHub) -> Result<ResolvedGlp> {
-    let reference = HfModelReference::parse(asset.repository, Some(asset.revision))?
-        .resolve(asset.revision)?;
-    // No inventory request or credential lookup precedes the local cache.
-    // A corrupt cached file is a refusal, not permission to select other bytes.
-    let path = match hub.cached(&reference, asset.filename) {
+fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) -> Result<Glp> {
+    let reference = HfModelReference::parse(default.repository, Some(default.revision))?
+        .resolve(default.revision)?;
+    // The cache comes first, so a default works offline once downloaded.
+    let path = match hub.cached(&reference, default.filename) {
         Some(path) => path,
-        None => hub.download(&reference, asset.filename)
-            .context("required pinned Flash-1214 GLP is unavailable; use existing HF authorization or an explicit artifact")?,
+        None => hub
+            .download(&reference, default.filename)
+            .with_context(|| format!("download the tested GLP file for {name}"))?,
     };
-    let bytes = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(&path, asset.bytes)?
-        .context("pinned GLP must be a regular file of the nominated length")?
-        .read_bounded(asset.bytes)?
-        .context("pinned GLP changed while reading")?;
-    ensure!(bytes.len() as u64 == asset.bytes && hex::encode(Sha256::digest(&bytes)) == asset.sha256,
-        "pinned Flash-1214 GLP bytes do not match the nominated SHA-256");
-    pinned_resolutions().lock()
-        .map_err(|_| anyhow::anyhow!("pinned GLP resolution cache poisoned"))?
-        .insert(path.clone(), (asset.bytes, asset.sha256.into()));
-    Ok(ResolvedGlp {
-        path,
-        source_repo: Some(asset.repository.into()),
-        source_revision: Some(asset.revision.into()),
-        source_filename: Some(asset.filename.into()),
-    })
+    let bytes = standard::read_bytes(&path)?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == default.sha256,
+        "{} is not the tested GLP file for {name}: its SHA-256 differs; delete it to download it again",
+        path.display()
+    );
+    Ok(Glp { bytes, source: default.url() })
 }
-
-#[cfg(test)]
-#[path = "discovery_tests.rs"]
-mod tests;

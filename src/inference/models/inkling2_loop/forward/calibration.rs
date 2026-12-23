@@ -9,6 +9,8 @@ use crate::inference::glp::{envelope::Envelope, GlpHookPoint};
 pub(crate) struct Calibration<'a> {
     worker: &'a Worker<'a>,
     pub(crate) lane: Target<'a>,
+    /// The checkpoint the weights were recognised as, if any.
+    pub(crate) label: crate::inference::glp::CheckpointIdentity,
 }
 
 impl<'a> Calibration<'a> {
@@ -19,15 +21,17 @@ impl<'a> Calibration<'a> {
         path: &std::path::Path,
         capacity: usize,
     ) -> Result<Self> {
-        let lane = Target::place(worker, path, capacity, 1, Route::Calibration)?
+        let set = VerifiedSet::open(path)?;
+        let label = crate::inference::glp::checkpoint::identify(&set.text)?.label();
+        let lane = Target::place(worker, set, path, capacity, 1, Route::Calibration)?
             .0
             .pop()
             .context("missing calibration lane")?;
-        Ok(Self { worker, lane })
+        Ok(Self { worker, lane, label })
     }
 
     pub(crate) fn bind(self, envelope: Envelope) -> Result<Self> {
-        let Self { worker, lane } = self;
+        let Self { worker, lane, label } = self;
         let capacity = lane.capacity;
         let mut bank = Rc::clone(&lane.bank);
         let pool = Rc::clone(&lane.state.pool);
@@ -37,7 +41,7 @@ impl<'a> Calibration<'a> {
             .glp = Some(steering::Plan::new(envelope)?);
         let lane = Target::new(worker, bank, pool, capacity, VOCAB)?;
         lane.observe()?;
-        Ok(Self { worker, lane })
+        Ok(Self { worker, lane, label })
     }
 }
 

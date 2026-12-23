@@ -122,19 +122,22 @@ fn serve_once(
     let load = || -> Result<_> {
         check_gate()?;
         let policy = app.engine_config_for_path(&args.model)?;
-        let glp = policy
-            .glp_reference
-            .as_deref()
-            .map(|reference| load_inkling_glp(reference, policy.glp_alpha))
-            .transpose()?;
-        let report = glp.as_ref().map(GlpReport::from);
+        let mut report = None;
         let (targets, tower) = Target::load_serving(
             worker,
             &args.model,
             context,
             slots,
             app.config.queue_capacity,
-            glp,
+            |model| {
+                let glp = policy
+                    .glp_reference
+                    .as_deref()
+                    .map(|reference| load_inkling_glp(reference, policy.glp_alpha, model))
+                    .transpose()?;
+                report = glp.as_ref().map(GlpReport::from);
+                Ok(glp)
+            },
         )?;
         Ok((targets, tower, report))
     };

@@ -355,7 +355,7 @@ impl std::fmt::Display for PoolError {
                 budget_bytes,
             } => write!(
                 f,
-                "the model needs {:.1} GB of memory and hf2q may use {:.1} GB on this machine; \
+                "the model needs {:.1} GB for its weights and hf2q may use {:.1} GB on this machine; \
                  choose a smaller quantization, or raise HF2Q_POOL_BUDGET_BYTES if you set it",
                 *handle_bytes as f64 / 1e9,
                 *budget_bytes as f64 / 1e9,
@@ -462,7 +462,9 @@ impl LoadedPool {
         pool
     }
 
-    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it.
+    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it. It limits the weights of
+    /// all loaded models; KV caches, prompt scratch and the 2 GiB runtime
+    /// reserve come on top.
     pub(crate) fn user_budget() -> Option<u64> {
         std::env::var("HF2Q_POOL_BUDGET_BYTES").ok()?.parse().ok()
     }
@@ -864,8 +866,15 @@ pub trait ModelLoader<E>: Send + Sync {
     /// as a load-failure and does NOT admit a partial entry.
     fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<E>;
 
-    /// Whether this loader can run the file, from its header alone.
-    fn check(&self, _header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
+    /// Whether this loader can run the file with this config, before anything
+    /// is evicted for it. A `--glp` that names a moving Hub reference is
+    /// replaced by the exact file found, so the load does not ask again.
+    fn check(
+        &self,
+        _header: &mlx_native::gguf::GgufFile,
+        _path: &Path,
+        _config: Option<&mut EngineConfig>,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -891,8 +900,20 @@ pub trait ModelLoader<E>: Send + Sync {
 pub struct DefaultModelLoader;
 
 impl ModelLoader<Engine> for DefaultModelLoader {
-    fn check(&self, header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
-        crate::inference::gguf_contract::check(header).map(drop)
+    fn check(
+        &self,
+        header: &mlx_native::gguf::GgufFile,
+        path: &Path,
+        config: Option<&mut EngineConfig>,
+    ) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::check(header)?;
+        if let Some(reference) = config.and_then(|config| config.glp_reference.as_mut()) {
+            use crate::inference::glp;
+            let architecture = header.metadata_string("general.architecture").unwrap_or_default();
+            glp::ensure_steerable(architecture, path)?;
+            *reference = glp::check(reference, header)?.exact(reference);
+        }
+        Ok(())
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
@@ -1218,7 +1239,8 @@ impl std::fmt::Display for HotSwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PoolRefused(e) => write!(f, "{e}"),
-            Self::LoaderFailed(e) => write!(f, "hot-swap loader failed: {e}"),
+            // The cause is the source; naming it here too would print it twice.
+            Self::LoaderFailed(_) => write!(f, "hot-swap loader failed"),
             Self::FileSize { path, source } => write!(
                 f,
                 "hot-swap failed to read GGUF file size for {}: {source}",
@@ -1513,7 +1535,7 @@ impl<E> HotSwapManager<E> {
     fn resident_bytes_for(
         &self,
         gguf_path: &Path,
-        config: Option<&EngineConfig>,
+        mut config: Option<&mut EngineConfig>,
     ) -> Result<u64, HotSwapError> {
         std::fs::metadata(gguf_path)
             .map_err(|source| HotSwapError::FileSize {
@@ -1523,7 +1545,10 @@ impl<E> HotSwapManager<E> {
         let (header, body_bytes) = super::qwen4_admission::ordinary_header(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
         // A file that cannot run is refused for that, whatever its size.
-        self.loader.check(&header).map_err(HotSwapError::LoaderFailed)?;
+        self.loader
+            .check(&header, gguf_path, config.as_deref_mut())
+            .map_err(HotSwapError::LoaderFailed)?;
+        let config = config.as_deref();
         let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
         crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
             .map_err(HotSwapError::LoaderFailed)?;
@@ -1553,9 +1578,15 @@ impl<E> HotSwapManager<E> {
         Ok(retained)
     }
 
+    /// Refuse a load for the reasons known before it, and settle what the
+    /// config names, while the models it would replace still run.
+    pub(crate) fn check_load(&self, path: &Path, config: &mut EngineConfig) -> Result<(), HotSwapError> {
+        self.resident_bytes_for(path, Some(config)).map(drop)
+    }
+
     /// The verdict a load of this model alone would get, for `info`.
     pub(crate) fn check_alone(&self, path: &Path, config: &EngineConfig) -> Result<(), HotSwapError> {
-        let bytes = self.resident_bytes_for(path, Some(config))?;
+        let bytes = self.resident_bytes_for(path, Some(&mut config.clone()))?;
         match self.admission_plan("model", QuantType::OTHER, bytes).outcome {
             AdmissionOutcome::Impossible { reason } => Err(HotSwapError::PoolRefused(reason)),
             _ => Ok(()),
@@ -1724,7 +1755,8 @@ impl<E> HotSwapManager<E> {
 
         super::qwen4_admission::require_ordinary_document(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
-        let bytes_resident = self.resident_bytes_for(gguf_path, Some(config))?;
+        let mut loader_config = config.clone();
+        let bytes_resident = self.resident_bytes_for(gguf_path, Some(&mut loader_config))?;
         let plan = self.admission_plan(repo, quant, bytes_resident);
         if !matches!(plan.outcome, AdmissionOutcome::FitsAlongside { .. }) {
             return Ok(NonEvictingLoad::Conflict(plan));
@@ -1732,7 +1764,7 @@ impl<E> HotSwapManager<E> {
 
         let engine = self
             .loader
-            .load(gguf_path, config)
+            .load(gguf_path, &loader_config)
             .map_err(HotSwapError::LoaderFailed)?;
         let bytes_resident = self.retained_bytes_for(gguf_path, &engine, bytes_resident)?;
         let loaded_engine = Arc::new(LoadedEngine {
@@ -1870,7 +1902,7 @@ impl<E> HotSwapManager<E> {
         // fails fast without driving the loader (which would itself
         // bail at header-open time, but a clean upfront error is
         // better tracing).
-        let bytes_resident = self.resident_bytes_for(activation_path, Some(&loader_config))?;
+        let bytes_resident = self.resident_bytes_for(activation_path, Some(&mut loader_config))?;
         let startup = self.admission_plan(repo, quant, bytes_resident);
         match startup.outcome {
             AdmissionOutcome::Impossible { reason } => {
