@@ -510,6 +510,13 @@ impl Cohort {
         Ok(position == pending.end)
     }
 
+    /// A conversation is in use until its answer ends. Another one then
+    /// replaces the slot that has been idle longest.
+    pub(crate) fn touch(&mut self, slot: usize) {
+        self.clock += 1;
+        self.slots[slot].used = self.clock;
+    }
+
     pub(crate) fn release_encode_scratch(&mut self) {
         self.model.release_encode_scratch();
     }
