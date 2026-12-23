@@ -259,6 +259,7 @@ pub(in crate::serve) fn serve(
     model: Model,
     tokenizer: Qwen4Tokenizer,
     quiet: bool,
+    ready_at: impl FnOnce(u16) -> Result<()>,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let saves = config.kv_persist_dir.is_some();
@@ -334,6 +335,7 @@ pub(in crate::serve) fn serve(
         let stopping = service.clone();
         let mut signals = [signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?];
         state.mark_ready_for_gen();
+        ready_at(address.port())?;
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
                 let name = asked_to_stop(&mut signals).await;
