@@ -20,7 +20,8 @@ pub(crate) struct AdmittedStandard {
 
 impl AdmittedStandard {
     pub(super) fn admit(bytes: &[u8], dose: Option<f32>) -> Result<Self> {
-        let problems = problems(
+        let mut private = Vec::new();
+        let mut problems = problems(
             bytes,
             &Geometry {
                 architecture: ARCH_DEEPSEEK41.into(),
@@ -28,7 +29,9 @@ impl AdmittedStandard {
                 hidden: HIDDEN,
                 streams: 4,
             },
+            &mut private,
         )?;
+        problems.append(&mut private);
         ensure!(problems.is_empty(), "hf2q cannot run this file: {}", problems.join("; "));
         let standard = StandardGlp::from_bytes(bytes)?;
         ensure!(

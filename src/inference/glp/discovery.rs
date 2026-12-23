@@ -38,8 +38,10 @@ impl Glp {
 
 /// Whether a file runs on a model, for `serve`, `info` and `glp-inspect` alike.
 pub(crate) struct Verdict {
-    /// Every reason it cannot run here; empty when it can.
+    /// Every reason it cannot run here; empty when it can. Clients see these.
     pub problems: Vec<String>,
+    /// What the file or its reader said, for the log.
+    pub private: Vec<String>,
     /// At most one thing the user should know about a file that runs.
     pub warning: Option<String>,
 }
@@ -105,17 +107,24 @@ impl std::fmt::Display for Public {
     }
 }
 
-/// The last part of a path or URL, whatever the user gave.
+/// The file name in a path or web URL. A directory's name is not shown.
 fn short_name(reference: &Path) -> String {
     let text = reference.to_string_lossy();
     let path = match text.contains("://") {
-        true => url::Url::parse(&text).map_or(String::new(), |url| url.path().to_owned()),
+        true => url::Url::parse(&text).ok().filter(|url| url.scheme() == "https")
+            .map_or(String::new(), |url| url.path().to_owned()),
+        false if reference.is_dir() => String::new(),
         false => text.split(['?', '#']).next().unwrap_or_default().to_owned(),
     };
-    match path.rsplit('/').find(|part| !part.is_empty()) {
-        Some(name) => name.to_owned(),
-        None => "the given reference".into(),
+    match path.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "the given reference".into(),
     }
+}
+
+/// The model a GLP file names, for a client: a repository, or no name at all.
+fn model_name(declared: &str) -> String {
+    HfModelReference::parse(declared, None).map_or("another model".into(), |repo| repo.repo_id().to_owned())
 }
 
 impl std::error::Error for GlpLoadError {}
@@ -155,9 +164,12 @@ fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option
         .with_context(|| Public(format!("{} is not a readable GLP file", glp.name)))
         .with_context(|| format!("--glp {}", glp.source))?;
     if !verdict.problems.is_empty() {
-        let problems = verdict.problems.join("; ");
-        return Err(anyhow::Error::msg(Public(format!("hf2q cannot run {} on this model: {problems}", glp.name))))
-            .with_context(|| format!("--glp {}", glp.source));
+        let public = Public(format!("hf2q cannot run {} on this model: {}", glp.name, verdict.problems.join("; ")));
+        let error = match verdict.private.is_empty() {
+            true => anyhow::Error::msg(public),
+            false => anyhow::Error::msg(verdict.private.join("; ")).context(public),
+        };
+        return Err(error.context(format!("--glp {}", glp.source)));
     }
     Ok((glp, finding, verdict.warning))
 }
@@ -201,26 +213,32 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
 /// Errors only when the bytes are not a GLP file at all.
 pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
     let Some(geometry) = Geometry::of(model)? else {
-        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], warning: None });
+        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], private: Vec::new(), warning: None });
     };
     // Written by `hf2q calibrate`; only the engine's own reader knows the format.
     let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
+    let mut private = Vec::new();
     let (mut problems, made_for) = if native {
         match super::flash1017::read_native(bytes, None) {
             Ok(envelope) => (Vec::new(), envelope.checkpoint().names()),
-            Err(error) => (vec![format!("{error:#}")], Vec::new()),
+            Err(error) => {
+                private.push(format!("{error:#}"));
+                (vec![support::MALFORMED.into()], Vec::new())
+            }
         }
     } else {
-        (support::problems(bytes, &geometry)?, support::declared_base(bytes)?)
+        (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
     };
     let warning = match finding.admit(&made_for) {
         Ok(warning) => warning,
         Err(error) => {
-            problems.push(error.to_string());
+            let named = [model_name(&made_for[0])];
+            problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
+            private.push(error.to_string());
             None
         }
     };
-    Ok(Verdict { problems, warning })
+    Ok(Verdict { problems, private, warning })
 }
 
 /// `hf2q glp-inspect --published`: what is on the Hub for this model, and
@@ -270,8 +288,8 @@ pub(crate) fn list_published(model_path: &Path) -> Result<()> {
                 Ok(bytes) if bytes.len() as u64 == MAX_BYTES => "too large to be a GLP file".into(),
                 Ok(bytes) => match judge(&bytes, &model, &finding) {
                     Err(error) => format!("not a readable GLP file: {error:#}"),
-                    Ok(Verdict { problems, .. }) if !problems.is_empty() => {
-                        format!("hf2q cannot run it: {}", problems.join("; "))
+                    Ok(Verdict { problems, private, .. }) if !problems.is_empty() => {
+                        format!("hf2q cannot run it: {}", [problems, private].concat().join("; "))
                     }
                     Ok(Verdict { warning, .. }) => {
                         let tested = default
@@ -383,9 +401,12 @@ impl LiveHub {
 }
 
 fn read(path: &Path, source: String, name: String) -> Result<Glp> {
+    if path.metadata().is_ok_and(|file| file.len() > standard::MAX_FILE_BYTES as u64) {
+        bail!(Public(format!("{name} is too large to be a GLP file")));
+    }
     let bytes = standard::read_bytes(path)
         .with_context(|| path.display().to_string())
-        .with_context(|| Public(format!("hf2q could not read the GLP file {name}")))?;
+        .with_context(|| Public(format!("hf2q could not read {name}")))?;
     Ok(Glp { bytes, source, name })
 }
 
@@ -402,7 +423,7 @@ fn resolve_reference(reference: &Path, hub: &mut LiveHub) -> Result<Glp> {
         || value.starts_with('.')
         || (is_gguf(value) && !value.starts_with("https://"))
     {
-        bail!(Public(format!("the GLP file {name} does not exist or is not a file")));
+        bail!(Public(format!("--glp cannot use {name}; it does not exist or is not a file")));
     }
     let parsed = HfModelReference::parse(value, None)
         .with_context(|| Public(format!("--glp cannot use {name}; it takes a local file, owner/repo, or https://huggingface.co/owner/repo/resolve/revision/file.gguf")))?;
