@@ -221,6 +221,10 @@ fn inspect(
     }
     // The check that serve makes before it loads anything.
     let notices = crate::inference::gguf_contract::check(&gguf)?;
+    // Gemma also takes a tokenizer.json that lies beside the model.
+    if architecture != "gemma4" || !args.model.with_file_name("tokenizer.json").exists() {
+        crate::inference::gguf_contract::embedded_tokenizer(&gguf)?;
+    }
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let context = operator_settings::resolve_context_for_gguf(&gguf, requested)
@@ -349,10 +353,10 @@ fn inspect(
         use crate::inference::models::deepseek4::resource_admission::{CapacitySnapshot, ResourceStatus};
         let report = (|| -> Result<String> {
             // The device that a load would use, when this process may see one.
-            let device = mlx_native::MlxDevice::new().ok();
+            let device = mlx_native::MlxDevice::new();
             let host = match &device {
-                Some(device) => CapacitySnapshot::for_device(device)?,
-                None => CapacitySnapshot::for_info(),
+                Ok(device) => CapacitySnapshot::for_device(device)?,
+                Err(_) => CapacitySnapshot::for_info(),
             };
             let mut plan = super::load_resource_admission::plan(
                 &gguf, context.effective_tokens, engine_mode,
@@ -381,12 +385,15 @@ fn inspect(
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
             let capacity = charge(&plan)?;
-            fits = if device.is_some() {
+            fits = if device.is_ok() {
                 super::load_resource_admission::require_fit(&plan, &capacity)
             } else {
                 plan.refuse_deficit(&capacity)
             };
             let mut text = plan.report(&capacity, kv_budget.bytes)?;
+            if let Err(error) = &device {
+                text += &format!("Metal: not available to this process ({error})\n");
+            }
             if let Some(Ok((prepared, _))) = &v41 {
                 use std::fmt::Write;
                 writeln!(text, "DeepSeek routes: {}", crate::inference::models::route_default::audit_text(&prepared.route_audit()))?;

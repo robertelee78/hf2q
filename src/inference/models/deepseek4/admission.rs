@@ -251,8 +251,6 @@ pub(crate) fn validate_0731(gguf: &GgufFile) -> Result<Vec<String>> {
         let info = gguf.tensor_info(&spec.name).expect("validated tensor catalog");
         super::residency::validate_storage_type(&spec.name, spec.role, info.ggml_type)?;
     }
-    super::tokenizer::build_tokenizer_from_gguf(gguf)
-        .context("embedded DeepSeek-V4 tokenizer")?;
     Ok(Vec::new())
 }
 

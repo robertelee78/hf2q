@@ -2860,30 +2860,29 @@ pub(crate) fn fetch_drafter(
     Ok(Some(path))
 }
 
-/// What a file of a repository is. Its header decides; the name only does for
-/// a file that cannot be read now.
+/// What a file of a repository is. The tensors in its header decide. A file
+/// whose header cannot be read now stays on offer: the load decides.
 fn classify_by_contents(artifact: &mut HubGgufArtifact) {
-    let name = artifact.filename.to_ascii_lowercase();
-    let (mut role, mut quant_hint, mut reason) = classify_hub_gguf(&name);
-    let projector = role == "companion" && name.contains("mmproj");
-    if !projector && gguf_set::split_name(&name).is_none() {
-        match gguf_set::admission::is_model(&AuthenticatedHubFile {
+    let (mut role, mut quant_hint, mut reason) = classify_hub_gguf(&artifact.filename);
+    if gguf_set::split_name(&artifact.filename).is_none() {
+        match gguf_set::admission::not_a_model(&AuthenticatedHubFile {
             repository: &artifact.repository,
             revision: &artifact.revision,
             filename: &artifact.filename,
             bytes: artifact.bytes,
             sha256: &artifact.sha256,
             kind: "GGUF",
-        }, role == "companion") {
-            Ok(true) if role == "companion" => {
+        }) {
+            Ok(Some(part)) => (role, quant_hint, reason) = ("companion", None, Some(part.to_owned())),
+            Ok(None) => {
+                let name = artifact.filename.to_ascii_lowercase();
                 (role, quant_hint, reason) =
                     ("text_model", infer_filename_quant(name.trim_end_matches(".gguf")), None);
             }
-            Ok(false) if role == "text_model" => {
-                let part = "part of a model, such as a drafter; not a text model";
-                (role, quant_hint, reason) = ("companion", None, Some(part.to_owned()));
-            }
-            _ => {}
+            Err(error) => tracing::warn!(
+                "{} is unverified, its header could not be read: {error:#}",
+                artifact.filename
+            ),
         }
     }
     artifact.selectable = reason.is_none() && role == "text_model";
@@ -2915,14 +2914,6 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
             infer_filename_quant(stem),
             Some("complete split-set member; individual members are not selectable".to_owned()),
         );
-    }
-    if is_drafter(basename) {
-        return ("companion", None, Some("DSpark drafter companion; not a text model".to_owned()));
-    }
-    // Publishers put these prefixes on files that hold a drafter alone. A
-    // model that carries one inside has the word at the end of its name.
-    if basename.starts_with("mtp-") || basename.starts_with("dflash-") {
-        return ("companion", None, Some("drafter for a model of this repository; not a text model".to_owned()));
     }
     let quant_hint = infer_filename_quant(stem);
     ("text_model", quant_hint, None)
@@ -4541,33 +4532,6 @@ pub(crate) mod tests {
         let prefix = std::fs::read(path).unwrap();
         let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
         validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
-    }
-
-    #[test]
-    fn complete_qwen_mtp_prefix_admits_the_same_one_layer_topology_as_runtime() {
-        use crate::quantize::ggml_quants::GgmlType;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("complete-qwen-mtp.gguf");
-        let logical_bytes = write_complete_qwen_test_gguf_with_options(
-            &path,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            None,
-        );
-        let prefix = std::fs::read(&path).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
-        let gguf = mlx_native::gguf::GgufFile::open(&path).unwrap();
-        let cfg = crate::inference::models::qwen35::Qwen35Config::from_gguf(&gguf).unwrap();
-        assert_eq!(cfg.mtp_num_hidden_layers, 1);
-        crate::inference::models::qwen35::mtp_weights_load::validate_mtp_tensor_topology(
-            &gguf, &cfg,
-        )
-        .unwrap();
     }
 
     #[test]

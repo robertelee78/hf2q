@@ -193,7 +193,10 @@ fi
 
 # info makes the checks that serve makes before it loads, prints the reason
 # for a refusal, and fails when serve would refuse.
-"$HF2Q_BIN" "${INSPECT[@]}" || exit 3
+report=$("$HF2Q_BIN" "${INSPECT[@]}") || { printf '%s\n' "$report"; exit 3; }
+printf '%s\n' "$report"
+grep -q '^Architecture: deepseek41 ' <<<"$report" ||
+    fail 3 "$MODEL is not DeepSeek-V4.1-Flash-1214, the only model of this launcher; use: hf2q serve --model"
 if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi

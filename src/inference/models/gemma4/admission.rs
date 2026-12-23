@@ -19,8 +19,6 @@ pub(crate) fn validate(gguf: &GgufFile) -> Result<Vec<String>> {
     );
     let cfg = Gemma4Config::from_gguf(gguf)?;
     validate_tensors(gguf, &cfg)?;
-    super::tokenizer::build_tokenizer_from_gguf(gguf)
-        .context("Gemma embedded tokenizer admission")?;
     let template = gguf.metadata_string("tokenizer.chat_template");
     Ok(crate::core::chat_templates::serving_chat_template("gemma4", template)
         .and_then(|(_, notice)| notice)

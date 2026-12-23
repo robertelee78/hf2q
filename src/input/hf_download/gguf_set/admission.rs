@@ -128,28 +128,23 @@ pub(in crate::input::hf_download) fn is_dspark(file: &AuthenticatedHubFile<'_>) 
     Ok(dspark::inspect_drafter(&gguf).is_ok())
 }
 
-/// Whether this file holds a language model and not only a part that serves
-/// one, such as a drafter or an Engram table. Parts have few tensors, so
-/// sixteen bytes settle nearly every file. A larger read is needed only when
-/// a file with few tensors is not `named_as_part`.
-pub(in crate::input::hf_download) fn is_model(
+/// What this file is instead of a language model, from its tensors.
+pub(in crate::input::hf_download) fn not_a_model(
     file: &AuthenticatedHubFile<'_>,
-    named_as_part: bool,
-) -> Result<bool> {
-    let head = fetch(file, 0, 16.min(file.bytes))?;
-    ensure!(head.len() == 16 && head[..4] == *b"GGUF", "{} is not a GGUF", file.filename);
-    if u64::from_le_bytes(head[8..].try_into()?) >= 200 {
-        return Ok(true);
-    }
-    if named_as_part {
-        return Ok(false);
+) -> Result<Option<&'static str>> {
+    let first = fetch(file, 0, FIRST_READ.min(file.bytes))?;
+    ensure!(first.len() >= 16 && first[..4] == *b"GGUF", "it is not a GGUF");
+    // A model has hundreds of tensors behind a tokenizer of several MB. No
+    // part has both, so that much is not read for every model on offer.
+    if split::header_len(&first).is_err_and(|error| error == super::super::gguf_probe::INCOMPLETE)
+        && u64::from_le_bytes(first[8..16].try_into()?) >= 200
+    {
+        return Ok(None);
     }
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("part.gguf");
     sparse(&path, file.bytes, &header(file)?)?;
-    let gguf = GgufFile::open(&path)?;
-    let has_layers = gguf.tensor_names().iter().any(|name| name.starts_with("blk.0."));
-    Ok(has_layers && gguf.tensor_info("token_embd.weight").is_some())
+    Ok(gguf_contract::not_a_model(&GgufFile::open(&path)?))
 }
 
 fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFile<'a> {

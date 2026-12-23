@@ -6,7 +6,7 @@
 //! notice is one line about an extra that will not be used; it never stops
 //! the model.
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
 type Admission = fn(&GgufFile) -> Result<Vec<String>>;
@@ -94,7 +94,20 @@ pub(crate) fn check(gguf: &GgufFile) -> Result<Vec<String>> {
 /// `gguf` is one file or a merged split set, of which only the header has
 /// been fetched.
 pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
-    (contract(gguf)?.admission)(gguf).map(drop)
+    (contract(gguf)?.admission)(gguf)?;
+    embedded_tokenizer(gguf)
+}
+
+/// For a load without `--tokenizer`, which these families take instead of the
+/// tokenizer in the file. The other families check theirs with the tensors.
+pub(crate) fn embedded_tokenizer(gguf: &GgufFile) -> Result<()> {
+    use super::models::{deepseek4, gemma4};
+    match gguf.metadata_string("general.architecture") {
+        Some("gemma4") => gemma4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
+        Some("deepseek4") => deepseek4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
+        _ => Ok(()),
+    }
+    .context("the embedded tokenizer cannot be used; serve this file with --tokenizer")
 }
 
 /// Companion files are published beside models and under any name. Only their

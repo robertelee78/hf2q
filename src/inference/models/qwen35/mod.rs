@@ -491,20 +491,15 @@ pub(crate) fn layer_counts(gguf: &GgufFile, prefix: &str) -> (u32, u32) {
     let total = number("block_count");
     let interval = number("full_attention_interval");
     let declared = number("nextn_predict_layers").max(number("mtp.num_hidden_layers")).min(total);
-    let has = |layer: u32, tensor: &str| gguf.tensor_info(&format!("blk.{layer}.{tensor}")).is_some();
+    // The verifier's layers come in groups of `interval`, linear attention
+    // except for the last of each. A draft layer has no linear attention, so
+    // it can only stand behind a finished group.
     let starts_draft = |first: u32| {
-        // The verifier's layers come in groups of `interval`, linear attention
-        // except for the last of each. A draft layer has no linear attention,
-        // so it can only stand behind a finished group.
-        let behind = interval > 1
+        interval > 1
             && first % interval == 0
-            && !(first..total).any(|layer| has(layer, "attn_qkv.weight"));
-        // Anywhere else it must be declared and complete.
-        let complete = declared == total - first
-            && ["enorm", "hnorm", "eh_proj", "shared_head_norm"]
-                .iter()
-                .all(|part| has(first, &format!("nextn.{part}.weight")));
-        behind || complete
+            && !(first..total).any(|layer| {
+                gguf.tensor_info(&format!("blk.{layer}.attn_qkv.weight")).is_some()
+            })
     };
     let found = nextn_layers(gguf);
     if let Some(first) = found
