@@ -159,6 +159,9 @@ def main():
     print("A type is listed as not run when one role stored that way makes hf2q refuse the")
     print("file. \"Not read\" means the GGUF reader does not know the type for any family.")
     print("Integer types hold small lookup tables, never weights, and are left out.\n")
+    print("\"Runs\" says that hf2q computes the file, not that a very small quantization is still")
+    print("a good model. Qwen3.6-35B-A3B at IQ1_M loads and answers but is not reliable for coding")
+    print("with tools: it often puts quotes inside file paths, and does so in a peer engine too.\n")
     unread = set()
     for name, first in models:
         print(f"## {name}\n\n| Tensors | Runs | Read, not run | Fixed by |\n| --- | --- | --- | --- |")
