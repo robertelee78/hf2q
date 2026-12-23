@@ -7124,6 +7124,11 @@ impl Qwen35DecodeState {
             !self.params.pictures.is_empty(), self.decode_position_base != self.prompt_len) {
             return Err(reason);
         }
+        // A verified window keeps no record per token, so a request that asked
+        // for log-probs would get only the first token's.
+        if self.want_logprobs {
+            return Err(DFlash2Refusal::UnsupportedSemantics);
+        }
         if let Qwen35DraftPrefix::TargetOnly(reason) = self.draft_prefix {
             return Err(reason);
         }
