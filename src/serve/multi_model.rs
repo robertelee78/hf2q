@@ -854,7 +854,7 @@ pub trait ModelLoader<E>: Send + Sync {
     fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<E>;
 
     /// Whether this loader can run the file, from its header alone.
-    fn check(&self, _path: &Path) -> anyhow::Result<()> {
+    fn check(&self, _header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -880,9 +880,8 @@ pub trait ModelLoader<E>: Send + Sync {
 pub struct DefaultModelLoader;
 
 impl ModelLoader<Engine> for DefaultModelLoader {
-    fn check(&self, path: &Path) -> anyhow::Result<()> {
-        let gguf = crate::inference::gguf_storage::open(path)?;
-        crate::inference::gguf_contract::check(&gguf).map(drop)
+    fn check(&self, header: &mlx_native::gguf::GgufFile) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::check(header).map(drop)
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
@@ -1506,10 +1505,10 @@ impl<E> HotSwapManager<E> {
                 path: gguf_path.to_path_buf(),
                 source,
             })?;
-        let body_bytes = super::qwen4_admission::ordinary_body_bytes(gguf_path)
+        let (header, body_bytes) = super::qwen4_admission::ordinary_header(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
         // A file that cannot run is refused for that, whatever its size.
-        self.loader.check(gguf_path).map_err(HotSwapError::LoaderFailed)?;
+        self.loader.check(&header).map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
             .admission_bytes(gguf_path, config)

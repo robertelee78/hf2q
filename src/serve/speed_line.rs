@@ -17,6 +17,11 @@ pub(super) fn text(architecture: &str, selection: &Selection, routes: &[RouteAud
 
 pub(super) fn qwen(selection: &Selection) -> String {
     let reason = selection.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !selection.selected() && selection.native_mtp {
+        return format!(
+            "the model's own MTP drafter at temperature 0, one token at a time otherwise (DFlash2 is off: {reason})"
+        );
+    }
     if !selection.selected() {
         return format!("no drafter; replies come one token at a time ({reason})");
     }

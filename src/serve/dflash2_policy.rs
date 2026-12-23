@@ -191,6 +191,22 @@ pub(crate) struct TargetFacts {
     pub(crate) chunk_scan_prefill: bool,
 }
 
+impl TargetFacts {
+    /// Whether the worker of this model would draft with its own MTP layer:
+    /// joint workers of a dense model do, those of an MoE model only below the
+    /// width at which it stops paying.
+    fn native_mtp(&self) -> bool {
+        use crate::serve::api::qwen35_speculation::{default_server_policy, QwenSpeculationPolicy};
+        self.qwen_config.as_ref().is_some_and(|config| {
+            config.mtp_num_hidden_layers > 0
+                && QwenSpeculationPolicy::requested_from_environment().unwrap_or_else(|| {
+                    let slots = config.moe.as_ref().and(self.slots).unwrap_or(1);
+                    default_server_policy(slots as usize, true)
+                }) == QwenSpeculationPolicy::Auto
+        })
+    }
+}
+
 /// The geometry of a Qwen target, from its GGUF header alone.
 fn read_geometry(
     gguf: &GgufFile,
@@ -493,6 +509,8 @@ pub(crate) struct Selection {
     prior: PriorRoute,
     /// Rows one slot's KV cache can hold ([`TargetFacts::kv_rows`]).
     kv_rows: Option<usize>,
+    /// Without DFlash2, greedy requests use the model's own MTP drafter.
+    pub(crate) native_mtp: bool,
 }
 
 /// The route of a model without a drafter: every switch from the process
@@ -671,6 +689,7 @@ impl Selection {
             class: None,
             prior: prior.clone(),
             kv_rows: facts.kv_rows,
+            native_mtp: facts.native_mtp(),
         }
     }
 
@@ -701,6 +720,7 @@ impl Selection {
             class: self.class,
             prior: self.prior.clone(),
             kv_rows: self.kv_rows,
+            native_mtp: self.native_mtp,
         }
     }
 
@@ -1879,6 +1899,7 @@ fn decide_route(
         class: Some(class),
         prior,
         kv_rows: facts.kv_rows,
+        native_mtp: facts.native_mtp(),
     })
 }
 
@@ -1989,15 +2010,16 @@ pub(crate) fn resolve_for_load(
     config: &crate::serve::multi_model::EngineConfig,
     resident_bytes: u64,
 ) -> Result<Selection> {
-    resolve_with(path, config, resident_bytes, &HubDrafterStore)
+    let gguf = crate::inference::gguf_storage::open(path)?;
+    resolve_with(&gguf, config, resident_bytes, &HubDrafterStore)
 }
 
 /// The decision a load would take now, for `info`: nothing is downloaded.
 pub(crate) fn preview(
-    path: &Path,
+    gguf: &GgufFile,
     config: &crate::serve::multi_model::EngineConfig,
 ) -> Result<Selection> {
-    resolve_with(path, config, 0, &LocalDrafterStore)
+    resolve_with(gguf, config, 0, &LocalDrafterStore)
 }
 
 /// The Hugging Face cache as it is.
@@ -2034,21 +2056,18 @@ impl DrafterStore for LocalDrafterStore {
 }
 
 fn resolve_with(
-    path: &Path,
+    gguf: &GgufFile,
     config: &crate::serve::multi_model::EngineConfig,
     resident_bytes: u64,
     store: &dyn DrafterStore,
 ) -> Result<Selection> {
-    let facts = {
-        let gguf = crate::inference::gguf_storage::open(path)?;
-        super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
-        TargetFacts::read(
-            &gguf,
-            config.engine_mode,
-            config.dwq_overlay_path.is_some(),
-            config.requested_context,
-        )?
-    };
+    super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
+    let facts = TargetFacts::read(
+        gguf,
+        config.engine_mode,
+        config.dwq_overlay_path.is_some(),
+        config.requested_context,
+    )?;
     // Asking the host here also seeds the process's host answers before any
     // prefill scope or drafter load reads them.
     let host = host_routes();

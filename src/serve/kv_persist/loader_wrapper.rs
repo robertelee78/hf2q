@@ -293,8 +293,8 @@ where
         self.inner.admission_bytes(path, config)
     }
 
-    fn check(&self, path: &Path) -> Result<()> {
-        self.inner.check(path)
+    fn check(&self, header: &mlx_native::gguf::GgufFile) -> Result<()> {
+        self.inner.check(header)
     }
 
     fn retained_bytes(&self, engine: &E) -> Option<u64> {

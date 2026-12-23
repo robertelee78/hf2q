@@ -54,11 +54,16 @@ pub(crate) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
 }
 
 pub(super) fn ordinary_body_bytes(path: &Path) -> Result<u64> {
+    ordinary_header(path).map(|(_, bytes)| bytes)
+}
+
+pub(super) fn ordinary_header(path: &Path) -> Result<(mlx_native::gguf::GgufFile, u64)> {
     use crate::inference::gguf_storage;
     let header = gguf_storage::open(path)
         .with_context(|| format!("open GGUF storage for {}", path.display()))?;
     require_ordinary_arch(header.metadata_string("general.architecture"))?;
-    gguf_storage::body_bytes(&header)
+    let bytes = gguf_storage::body_bytes(&header)?;
+    Ok((header, bytes))
 }
 
 #[derive(Debug, Serialize)]

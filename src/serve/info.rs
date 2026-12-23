@@ -334,6 +334,12 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
+    let engine_config = super::multi_model::EngineConfig {
+        engine_mode,
+        requested_context: requested,
+        kv_cache_budget_bytes: kv_budget.bytes,
+        ..Default::default()
+    };
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;
@@ -344,7 +350,7 @@ fn inspect(
         let report = (|| -> Result<String> {
             // The device that a load would use, when this process may see one.
             let device = mlx_native::MlxDevice::new().ok();
-            let capacity = match &device {
+            let host = match &device {
                 Some(device) => CapacitySnapshot::for_device(device)?,
                 None => CapacitySnapshot::for_info(),
             };
@@ -354,15 +360,19 @@ fn inspect(
                     persistence: args.planning.kv_persist_path.is_some(),
                     ..Default::default()
                 },
-                capacity.physical_memory_bytes()?,
+                host.physical_memory_bytes()?,
             )?;
+            let commitment = super::dflash2_policy::preview(&gguf, &engine_config)?.commitment;
+            let charge = |plan: &_| -> Result<_> {
+                Ok(super::load_resource_admission::charge(plan, commitment, 0, &host)?.1)
+            };
             if let Some(Ok((prepared, glp))) = &mut v41 {
                 let plain = super::api::engine_deepseek41::plan_load(
                     prepared, &mut plan, glp.as_ref(), args.planning.kv_persist_path.is_some(),
                     kv_budget.bytes,
                 )?;
                 if let Some(plain) = plain {
-                    if plan.assess(&capacity)?.status == ResourceStatus::Insufficient {
+                    if plan.assess(&charge(&plan)?)?.status == ResourceStatus::Insufficient {
                         prepared.without_draft("device-or-ledger-capacity")?;
                         plan = plain;
                     }
@@ -370,6 +380,7 @@ fn inspect(
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
+            let capacity = charge(&plan)?;
             fits = if device.is_some() {
                 super::load_resource_admission::require_fit(&plan, &capacity)
             } else {
@@ -519,12 +530,6 @@ fn inspect(
         ));
     }
 
-    let engine_config = super::multi_model::EngineConfig {
-        engine_mode,
-        requested_context: requested,
-        kv_cache_budget_bytes: kv_budget.bytes,
-        ..Default::default()
-    };
     if support.is_ok() && fits.is_ok() {
         fits = (|| {
             let hardware = crate::core::hardware::HardwareProfiler::detect()?;
@@ -535,7 +540,7 @@ fn inspect(
             .check_alone(&args.model, &engine_config)
             .map_err(|error| anyhow::Error::msg(super::load_diagnostic::private_hotswap_diagnostic(&error)))?;
             if architecture.starts_with("qwen35") {
-                let selection = super::dflash2_policy::preview(&args.model, &engine_config)?;
+                let selection = super::dflash2_policy::preview(&gguf, &engine_config)?;
                 speed = Some(super::speed_line::qwen(&selection));
             }
             Ok(())

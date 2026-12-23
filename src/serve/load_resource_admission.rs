@@ -107,25 +107,17 @@ impl ServingAdmission<'_> {
         device: &MlxDevice,
         plain: Option<&'a ResourcePlan>,
     ) -> Result<bool> {
-        let terms = |p: &ResourcePlan| -> Result<_> {
-            Ok((p.weight_commitment_bytes()?, p.kv_commitment_bytes()?, p.runtime_commitment_bytes()?))
-        };
-        let (weights, kv, runtime) = terms(plan)?;
-        let alternative = plain.map(terms).transpose()?;
         let mut used_plain = false;
         let mut sampled = None;
         let commitment = self
             .reservation
             .revalidate_loading_commitment(|other, current| {
-                let (mut updated, own_extra) = revised_commitment(current, weights, kv, runtime)?;
-                let mut capacity =
-                    CapacitySnapshot::for_device(device)?.with_promises(other, own_extra)?;
-                capacity.physical_memory_bytes()?;
-                if let Some((fallback, (w, k, r))) = plain.zip(alternative) {
+                let host = CapacitySnapshot::for_device(device)?;
+                host.physical_memory_bytes()?;
+                let (mut updated, mut capacity) = charge(plan, current, other, &host)?;
+                if let Some(fallback) = plain {
                     if plan.assess(&capacity)?.status == ResourceStatus::Insufficient {
-                        let (revised, extra) = revised_commitment(current, w, k, r)?;
-                        capacity = capacity.with_promises(other, extra)?;
-                        updated = revised;
+                        (updated, capacity) = charge(fallback, current, other, &host)?;
                         plan = fallback;
                         used_plain = true;
                     }
@@ -142,6 +134,24 @@ impl ServingAdmission<'_> {
         tracing::info!(%report, "DeepSeek pre-mapping resource accounting");
         Ok(used_plain)
     }
+}
+
+/// What a load of `plan` commits to, and the host as that load finds it. Room
+/// set aside beyond the plan, such as a larger `--kv-cache-budget`, is taken.
+/// `info` asks the same question with nothing else loaded.
+pub(crate) fn charge(
+    plan: &ResourcePlan,
+    current: Commitment,
+    other: u64,
+    host: &CapacitySnapshot,
+) -> Result<(Commitment, CapacitySnapshot)> {
+    let (updated, own_extra) = revised_commitment(
+        current,
+        plan.weight_commitment_bytes()?,
+        plan.kv_commitment_bytes()?,
+        plan.runtime_commitment_bytes()?,
+    )?;
+    Ok((updated, host.clone().with_promises(other, own_extra)?))
 }
 
 fn revised_commitment(
