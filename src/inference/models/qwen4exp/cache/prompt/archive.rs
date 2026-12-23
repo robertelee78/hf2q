@@ -24,7 +24,7 @@ impl Archive {
             store: self.0.clone(),
             slot: None,
             pages: self.0.pages(),
-            room: false,
+            ahead: 0,
         }
     }
 }
@@ -34,8 +34,8 @@ pub(crate) struct Journal {
     slot: Option<usize>,
     /// Pages of this conversation on disk, whether a root names them yet.
     pages: Rc<RefCell<Vec<Hash>>>,
-    /// The running prompt fits in the disk budget.
-    room: bool,
+    /// Disk space promised to pages of the running prompt.
+    ahead: u64,
 }
 impl Drop for Journal {
     fn drop(&mut self) {
@@ -71,6 +71,7 @@ impl Index {
 
 impl Journal {
     pub(crate) fn reset(&mut self) {
+        self.promise(0);
         if let Some(slot) = self.slot.take() {
             self.store.release(slot);
         }
@@ -126,44 +127,56 @@ impl Journal {
         Ok(Some(marks))
     }
 
+    fn promise(&mut self, bytes: u64) {
+        let ahead = &self.store.ahead;
+        ahead.set(ahead.get() - self.ahead + bytes);
+        self.ahead = bytes;
+    }
+
     /// Make room for a prompt of `rows` rows before it is read.
     pub(crate) fn reserve(&mut self, plan: &Plan, rows: usize) -> Result<()> {
-        self.room = false;
+        self.promise(0);
         image::check_plan(plan)?;
         let extra = (rows / PAGE).saturating_sub(self.pages.borrow().len());
         if extra > 0 {
             let bytes = (extra * Part::page(0).bytes(plan)) as u64;
             self.store.admit(self.store.roots()?, self.slot, bytes)?;
+            self.promise(bytes);
         }
-        self.room = true;
         Ok(())
     }
 
     /// Write the pages a prompt has filled so far. A long prompt is so on disk
     /// when its turn ends, and the next request need not wait for that.
     pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
-        if !std::mem::take(&mut self.room) {
+        let left = self.ahead;
+        if left == 0 {
             return Ok(());
         }
-        self.write(cache)?;
-        self.room = true;
+        // An error leaves nothing promised, which stops it for this prompt.
+        self.promise(0);
+        let bytes = self.write(cache)?;
+        self.promise(left.saturating_sub(bytes));
         Ok(())
     }
 
-    fn write(&mut self, cache: &Cache) -> Result<()> {
+    /// Returns the bytes of the new pages.
+    fn write(&mut self, cache: &Cache) -> Result<u64> {
         let size = Part::page(0).bytes(&cache.plan);
         let mut pages = self.pages.borrow_mut();
-        for i in pages.len()..cache.progress.target.physical / PAGE {
+        let known = pages.len();
+        for i in known..cache.progress.target.physical / PAGE {
             pages.push(
                 self.store
                     .page(size, |dst| Part::page(i).emit(cache, dst))?,
             );
         }
-        Ok(())
+        Ok(((pages.len() - known) * size) as u64)
     }
 
     /// Write the rows added since the last save, the end and two marks.
     pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
+        self.promise(0);
         let plan = &cache.plan;
         image::check_plan(plan)?;
         let n = cache.progress.target.physical;

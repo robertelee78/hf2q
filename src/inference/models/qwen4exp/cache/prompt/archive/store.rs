@@ -176,6 +176,8 @@ pub(super) struct Store {
     dir: File,
     budget: u64,
     held: Cell<[bool; ROOTS]>,
+    /// Bytes promised to prompts that are being read.
+    pub ahead: Cell<u64>,
     /// What each journal has written, named by a root or not yet.
     pages: RefCell<Vec<Rc<RefCell<Vec<Hash>>>>>,
 }
@@ -195,6 +197,7 @@ impl Store {
             dir,
             budget,
             held: Cell::default(),
+            ahead: Cell::default(),
             pages: RefCell::default(),
         })
     }
@@ -265,6 +268,7 @@ impl Store {
     /// Make room for `pending` bytes in place of the root `slot`, forgetting
     /// the oldest conversations that no slot holds.
     pub fn admit(&self, mut roots: Vec<Root>, slot: Option<usize>, pending: u64) -> Result<()> {
+        let pending = pending + self.ahead.get();
         let full = |bytes: u64| {
             format!(
                 "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
