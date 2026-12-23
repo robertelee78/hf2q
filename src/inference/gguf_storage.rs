@@ -27,7 +27,8 @@ pub(crate) fn open(path: &Path) -> Result<GgufFile> {
 /// The model file a user names. The parts of a split model find each other by
 /// name, but a link may have any name: follow it, one link at a time, to the
 /// first name that says the part. The Hub cache ends in a digest, so the last
-/// name is not always the right one. Every other path stays as it is.
+/// name is not always the right one. Every other path stays as it is, also a
+/// link to a whole model whose name was left over from its parts.
 pub(crate) fn operand(path: &Path) -> PathBuf {
     let says_part = |path: &Path| {
         path.file_name().and_then(|name| name.to_str()?.strip_suffix(".gguf"))
@@ -37,7 +38,7 @@ pub(crate) fn operand(path: &Path) -> PathBuf {
     // As many links as the system itself follows.
     for _ in 0..32 {
         if says_part(&at) {
-            return at;
+            return if at == path || part_of(path).is_some() { at } else { break };
         }
         let Ok(target) = std::fs::read_link(&at) else { break };
         at = at.parent().unwrap_or(Path::new("")).join(target);
@@ -45,14 +46,17 @@ pub(crate) fn operand(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-/// A file that says it is one part of several, under a name that does not.
-fn unnamed_part(path: &Path) -> Option<String> {
+/// Which part of how many a file says it is.
+fn part_of(path: &Path) -> Option<(u32, u32)> {
     let gguf = GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?;
     let number = |key| gguf.metadata(key).and_then(|value| value.as_u32());
     let (part, count) = (number("split.no")?.checked_add(1)?, number("split.count")?);
-    if part > count {
-        return None;
-    }
+    (count > 1 && part <= count).then_some((part, count))
+}
+
+/// A file that says it is one part of several, under a name that does not.
+fn unnamed_part(path: &Path) -> Option<String> {
+    let (part, count) = part_of(path)?;
     let stem = path.file_stem()?.to_string_lossy();
     let name = |part: u32| format!("{stem}-{part:05}-of-{count:05}.gguf");
     let missing: Vec<_> = (1..=count).filter(|&other| other != part).take(8).map(name).collect();
