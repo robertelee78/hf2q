@@ -229,7 +229,6 @@ impl Drop for Queue<'_> {
 pub(super) enum Route {
     Serial,
     Calibration,
-    Bundled,
     Serving {
         queue: usize,
         glp: Option<super::steering::Plan>,
@@ -244,13 +243,7 @@ pub(super) fn reserve(
     slots: usize,
     route: &Route,
 ) -> Result<Lease> {
-    let mut plan = Plan::for_set(
-        set,
-        capacity,
-        slots,
-        page_size()?,
-        matches!(route, Route::Bundled),
-    )?;
+    let mut plan = Plan::for_set(set, capacity, slots, page_size()?)?;
     if let Route::Serving { queue, .. } = route {
         plan.add_vision(*queue)?;
     }
@@ -301,8 +294,14 @@ impl<'a> PublicPreflight<'a> {
                 .context("missing Inkling context maximum")?,
         )?
         .min(1 << 20);
-        ensure!(maximum > 0 && request.capacity > 0, "invalid Inkling context");
-        ensure!((1..=8).contains(&request.slots), "invalid Inkling slot count");
+        ensure!(
+            maximum > 0 && request.capacity > 0,
+            "invalid Inkling context"
+        );
+        ensure!(
+            (1..=8).contains(&request.slots),
+            "invalid Inkling slot count"
+        );
         ensure!(request.queue > 0, "Inkling queue capacity must be positive");
         if request.context_explicit {
             ensure!(
@@ -365,8 +364,16 @@ pub(super) fn reserve_public(
     let request = preflight.request;
     // The wide kernels read the history in blocks of 64 rows.
     let wide = wide && request.capacity >= 64;
-    let minimum_slots = if request.slots_explicit { request.slots } else { 1 };
-    let floor = if request.context_explicit { request.capacity } else { 8192 };
+    let minimum_slots = if request.slots_explicit {
+        request.slots
+    } else {
+        1
+    };
+    let floor = if request.context_explicit {
+        request.capacity
+    } else {
+        8192
+    };
     let priority = if request.context_explicit {
         request.capacity
     } else {
@@ -481,7 +488,10 @@ pub(super) fn reserve_public(
                 Err(error) => return Err(error),
             };
             let commitment = plan.owners.commitment()?;
-            Ok(((live, limits, plan, selected_projector, constraint), commitment))
+            Ok((
+                (live, limits, plan, selected_projector, constraint),
+                commitment,
+            ))
         })?;
     let reason = if plan.capacity == request.capacity && plan.slots == request.slots {
         "full requested shape fits"
@@ -515,9 +525,9 @@ pub(super) fn reserve_public(
                 // Part of the key of a saved conversation. The wide kernels
                 // round differently, so neither route may resume the other's.
                 arithmetic: if plan.wide {
-                    "inkling2-public-gguf-v2-wide-tiles"
+                    "inkling2-public-gguf-v3-wide-tiles"
                 } else {
-                    "inkling2-public-gguf-v1"
+                    "inkling2-public-gguf-v3"
                 },
                 qualified: false,
                 swap_warned: Cell::new(false),
@@ -529,22 +539,6 @@ pub(super) fn reserve_public(
         },
         geometry,
     ))
-}
-
-pub(super) fn reserve_overlay(
-    d: &MlxDevice,
-    path: &Path,
-    set: &VerifiedSet,
-    overlay: &super::profile::Overlay,
-    identity: &str,
-    capacity: usize,
-) -> Result<Lease> {
-    let plan = Plan::for_overlay(set, overlay, capacity, page_size()?)?;
-    let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
-        Sample::read(d)
-    })?;
-    lease.report.arithmetic = super::profile::ARITHMETIC;
-    Ok(lease)
 }
 
 fn acquire(

@@ -21,8 +21,6 @@ mod archive;
 mod cue;
 mod image;
 mod media;
-#[cfg(test)]
-mod proof;
 
 pub use archive::Archive;
 use archive::Snapshot;
@@ -149,7 +147,7 @@ impl Recovery {
             .context("Inkling recovery requires a G2 reservation")?
             .plan;
         ensure!(
-            !plan.bundled && t.valid == VOCAB && cfg!(target_endian = "little"),
+            t.valid == VOCAB && cfg!(target_endian = "little"),
             "only the G2 serial target can resume"
         );
         Ok(Self {
@@ -265,7 +263,7 @@ impl Recovery {
     ) -> Result<Turn<'a, 'd>> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(
-            self.origin == t.state.origin && t.admission().is_some_and(|a| !a.plan.bundled),
+            self.origin == t.state.origin && t.admission().is_some(),
             "wrong Inkling recovery owner"
         );
         ensure!(

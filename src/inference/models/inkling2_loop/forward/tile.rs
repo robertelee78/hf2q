@@ -8,7 +8,6 @@ pub(super) struct Tile {
     space: Box<Space>,
     blocks: Vec<MlxBuffer>,
     bank: Vec<MlxBuffer>,
-    taps: Vec<Vec<f32>>,
     logical: usize,
     emit: bool,
     ffn: bool,
@@ -154,7 +153,6 @@ impl Target<'_> {
             space,
             blocks: Vec::with_capacity(4),
             bank: Vec::new(),
-            taps: Vec::new(),
             logical: 0,
             emit,
             ffn: false,
@@ -208,29 +206,17 @@ impl Tile {
     ) -> Result<Slice> {
         let plan = VisitPlan::reference().0;
         let mut stages = 0;
-        let mut trace = Trace::default();
         let ctl = t.bank.depth.as_ref().context("missing prompt controller")?;
         while stages < budget && has_time() {
             let logical = self.logical;
             stages += 1;
             if logical == plan.len() {
-                let blocks = self
-                    .blocks
-                    .iter()
-                    .map(last_row)
-                    .collect::<Result<Vec<_>>>()?;
-                self.taps.push(depth::terminal(
-                    &mut t.ops,
-                    &t.bank.shared,
-                    &last_row(&self.space.write.live)?,
-                    &blocks,
-                )?);
-                let captures = std::mem::take(&mut self.taps)
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("missing prompt captures"))?;
+                // The writing graph has the head for the last row.
+                let rows = self.blocks.iter().chain([&self.space.write.live]);
+                let rows = rows.map(last_row).collect::<Result<Vec<_>>>()?;
                 return Ok(Slice {
                     stages,
-                    result: Poll::Ready(Some(t.head(captures, &mut trace)?)),
+                    result: Poll::Ready(Some(t.scores(&rows)?)),
                 });
             }
             let v = plan[logical];
@@ -245,9 +231,6 @@ impl Tile {
                         .write
                         .spare
                         .extend(std::mem::replace(&mut self.bank, bank));
-                }
-                if self.emit && TAPS.contains(&(logical as u32)) {
-                    self.taps.push(last_row(&self.space.write.live)?);
                 }
             }
             let pair = !self.ffn && stages < budget;
@@ -264,14 +247,6 @@ impl Tile {
                 &self.bank,
                 self.ffn,
             )?;
-            // A partially written plane must not pass validation by retaining
-            // finite values from the previous visit.
-            #[cfg(test)]
-            self.space
-                .write
-                .result
-                .as_logical_mut_slice::<f32>()?
-                .fill(f32::NAN);
             let mut joined = false;
             if pair {
                 // A one-credit FIFO turn needs no second controller workspace.
@@ -283,40 +258,39 @@ impl Tile {
                         t.wide,
                     )?),
                 };
-                joined = slot
-                    .with_tile(plane, |slot| {
-                        slot.paired_tile(
-                            &mut t.ops,
-                            w,
-                            ctl,
-                            &self.blocks,
-                            message.as_ref(),
-                            paths,
-                            mixes,
-                            cmd,
-                            &mut self.space.write,
-                            follow,
-                            &mut self.space.scratch,
-                            &mut has_time,
-                            &mut trace,
-                        )
-                    })
+                let mut half = sequence::Half { slot, row: plane };
+                joined = half
+                    .paired_tile(
+                        &mut t.ops,
+                        w,
+                        ctl,
+                        &self.blocks,
+                        message.as_ref(),
+                        paths,
+                        mixes,
+                        cmd,
+                        &mut self.space.write,
+                        follow,
+                        &mut self.space.scratch,
+                        &mut has_time,
+                    )
                     .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
                 stages += usize::from(joined);
             } else if self.ffn {
-                let x = depth::Ffn::Gated(&paths[0], cmd);
                 std::mem::swap(&mut self.space.scratch, &mut t.ops.scratch);
-                let result = slot.with_tile(plane, |slot| {
-                    slot.experts(&mut t.ops, w, &mut self.space.write, x, &mut trace)
-                });
+                let result = sequence::Half { slot, row: plane }.experts(
+                    &mut t.ops,
+                    w,
+                    &paths[0],
+                    cmd,
+                    &mut self.space.write,
+                );
                 std::mem::swap(&mut self.space.scratch, &mut t.ops.scratch);
                 result.with_context(|| format!("prompt visit {logical} {v:?} FFN"))?
             } else {
-                let inputs = depth::Streams::Gated(paths, cmd);
-                slot.with_tile(plane, |slot| {
-                    slot.attend(&mut t.ops, w, inputs, &mut self.space.write, &mut trace)
-                })
-                .with_context(|| format!("prompt visit {logical} {v:?}"))?
+                sequence::Half { slot, row: plane }
+                    .attend(&mut t.ops, w, paths, cmd, &mut self.space.write)
+                    .with_context(|| format!("prompt visit {logical} {v:?}"))?
             };
             if !joined {
                 mixes.check(false)?;

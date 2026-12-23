@@ -2,49 +2,6 @@ use super::*;
 use crate::core::inkling_encoding::{Chat, InklingTokenizer, END, EOS, THINK, TOKENS};
 use std::path::PathBuf;
 
-pub(crate) mod panel;
-
-/// Replay a plain, effort-none completion with the same channel masks as
-/// the HTTP consumer. Raw argmax alone does not apply the reasoning budget.
-pub(crate) struct GreedyControl(Vocabulary);
-
-impl GreedyControl {
-    pub(crate) fn new(tok: InklingTokenizer) -> Result<Self> {
-        Ok(Self(Vocabulary::new(tok)?))
-    }
-
-    pub(crate) fn tokenizer(&self) -> &InklingTokenizer {
-        &self.0.tokenizer
-    }
-
-    pub(crate) fn decoder(
-        &self,
-        body: &[u8],
-        context: usize,
-        prompt: &[u32],
-    ) -> Result<impl FnMut(&mut [f32]) -> Result<u32> + '_> {
-        let mut req = request::prepare(
-            body,
-            context,
-            &Defaults::default(),
-            &self.0,
-            &Default::default(),
-        )
-        .map_err(|e| anyhow::anyhow!("invalid recovery request: {e:?}"))?;
-        ensure!(req.prompt == prompt && req.budget == 0 && req.sampling.temperature == 0.);
-        let mut decoder = decode::Decode::new(&req, &self.0);
-        Ok(move |logits: &mut [f32]| {
-            let (token, finish) = decoder.step(&mut req, logits, |_| Ok(()))?;
-            ensure!(decoder.reasoning == 0);
-            ensure!(
-                finish == (token == EOS).then_some("stop"),
-                "incomplete recovery reply"
-            );
-            Ok(token)
-        })
-    }
-}
-
 #[test]
 fn inkling_dose_without_a_vector_is_not_silently_ignored() {
     use clap::Parser;
