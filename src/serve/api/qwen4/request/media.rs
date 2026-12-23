@@ -40,8 +40,15 @@ struct Share(usize);
 
 impl Share {
     fn take(bytes: usize) -> Option<Self> {
-        let fits = |used: usize| Some(used + bytes).filter(|&sum| sum <= KEPT);
-        USED.fetch_update(Relaxed, Relaxed, fits).ok().map(|_| Self(bytes))
+        // Same loop as the deprecated `fetch_update`; `try_update` is newer than the MSRV.
+        let mut used = USED.load(Relaxed);
+        while used + bytes <= KEPT {
+            match USED.compare_exchange_weak(used, used + bytes, Relaxed, Relaxed) {
+                Ok(_) => return Some(Self(bytes)),
+                Err(now) => used = now,
+            }
+        }
+        None
     }
 }
 
