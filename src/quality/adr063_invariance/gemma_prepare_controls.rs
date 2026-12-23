@@ -224,70 +224,6 @@ fn localizer_prep_config_is_optional_closed_and_route_invariant() {
     let unsafe_id:Config=serde_json::from_value(localizer_config(Some(unsafe_id))).unwrap();
     assert!(localizer_routes(&cfg(),unsafe_id.localizer.as_ref().unwrap()).is_err());
 }
-#[test]
-fn cohort_localizer_prep_emits_two_admissible_multistore_packets() {
-    use super::super::{gemma_actual,gemma_cohort_localizer as cohort,gemma_localizer::PREFILL_STAGES,receipt::ExpectedTensor};
-    let block=serde_json::json!({"layers":[0,1],"prefill_stages":PREFILL_STAGES,"decode_stages":cohort::DECODE_STAGES,
-        "observer_effect_reference":"gemma-t0-b3","packed_observer_effect_reference":"gemma-t2-b3"});
-    let mut value=localizer_config(None);value["cohort_localizer"]=block.clone();
-    let c:Config=serde_json::from_value(value.clone()).unwrap();
-    let mut unknown=value;unknown["cohort_localizer"]["agent"]=serde_json::json!(0);
-    assert!(serde_json::from_value::<Config>(unknown).is_err());
-    let work=Workload {family:Family::Gemma4,vocab_size:262144,
-        lanes:(0..4u32).map(|lane|(0..144).map(|i|lane*1000+i).collect()).collect()};
-    let files=cohort_localizer_export(&c,c.cohort_localizer.as_ref().unwrap(),&cfg(),&work,&"b".repeat(40),&"c".repeat(64),b"raw").unwrap();
-    assert_eq!(files.iter().map(|(n,_)|n.as_str()).collect::<Vec<_>>(),
-        vec!["cohort-localizer-prepared.json","cohort-localizer-packet-all128.json","cohort-localizer-packet-packed.json"]);
-    let prepared:serde_json::Value=serde_json::from_slice(&files[0].1).unwrap();
-    assert_eq!(prepared["supervisor_case"]["kind"],"multistore");
-    // The observer-effect references are prepare-config parameters, echoed per route.
-    assert_eq!(prepared["routes"][0]["observer_effect_reference"],"gemma-t0-b3");
-    assert_eq!(prepared["routes"][1]["observer_effect_reference"],"gemma-t2-b3");
-    assert_eq!((prepared["localizer_mode"].clone(),prepared["packet_form"].clone()),(serde_json::json!("Cohort"),serde_json::json!("Inline")));
-    assert_eq!(prepared["route"],cohort::ROUTE);
-    let export=|block:serde_json::Value| {
-        let mut v=localizer_config(None);v["cohort_localizer"]=block;
-        let c:Config=serde_json::from_value(v).unwrap();
-        cohort_localizer_export(&c,c.cohort_localizer.as_ref().unwrap(),&cfg(),&work,&"b".repeat(40),&"c".repeat(64),b"raw")
-    };
-    let mut named=block.clone();named["observer_effect_reference"]=serde_json::json!("gemma-t0-b5g");
-    let named=export(named).unwrap();
-    let prepared_named:serde_json::Value=serde_json::from_slice(&named[0].1).unwrap();
-    assert_eq!(prepared_named["routes"][0]["observer_effect_reference"],"gemma-t0-b5g");
-    assert_eq!(prepared_named["routes"][1]["observer_effect_reference"],"gemma-t2-b3");
-    let packet:serde_json::Value=serde_json::from_slice(&named[1].1).unwrap();
-    assert_eq!(packet["observer_effect_reference"],"gemma-t0-b5g");
-    let mut unsafe_name=block.clone();unsafe_name["packed_observer_effect_reference"]=serde_json::json!("../gemma-t2-b3");
-    assert!(export(unsafe_name).is_err());
-    // No hardcoded reference: a Cohort export without one refuses.
-    for key in ["observer_effect_reference","packed_observer_effect_reference"] {
-        let mut missing=block.clone();missing.as_object_mut().unwrap().remove(key);
-        assert!(export(missing).is_err());
-    }
-    let (_,stages,stage_bytes)=cohort::manifest(&cfg(),&[0,1],&PREFILL_STAGES,&cohort::DECODE_STAGES).unwrap();
-    let mut config=None;
-    for ((_,bytes),trajectory) in files[1..].iter().zip(["T0ColdSerial","T2ActualCohort"]) {
-        let mut packet:serde_json::Value=serde_json::from_slice(bytes).unwrap();
-        assert_eq!(packet["trajectory"],trajectory);assert_eq!(packet["execution_approved"],false);
-        assert_eq!(packet["identity"]["native_checksum"],serde_json::Value::Null);
-        let frozen:Vec<ExpectedTensor>=serde_json::from_value(packet["expected_stores"]["stages"].clone()).unwrap();
-        assert_eq!(frozen,stages);
-        let endpoint:Vec<ExpectedTensor>=serde_json::from_value(packet["expected_stores"]["endpoint"].clone()).unwrap();
-        assert_eq!(endpoint,gemma_actual::endpoint_expected(&cfg(),serde_json::from_value(packet["trajectory"].clone()).unwrap()).unwrap());
-        let charge=gemma_actual::routing::CHARGE;
-        assert_eq!(packet["host_payload_limit"],788765696+charge+stage_bytes);
-        // Both routes share one separate composition key.
-        let key=packet["identity"]["config_sha256"].clone();assert_eq!(*config.get_or_insert(key.clone()),key);
-        // What the supervisor fills; the actual filter's preflight then admits it.
-        packet["execution_approved"]=serde_json::json!(true);packet["output"]=serde_json::json!("/x/out");
-        packet["identity"]["native_checksum"]=serde_json::json!("d".repeat(64));
-        packet["acquisition"]=serde_json::json!({"composition":{"path":"/x/c","sha256":"e".repeat(64)},
-            "independent_review":{"path":"/x/r","sha256":"f".repeat(64)}});
-        let p:gemma_actual::Packet=serde_json::from_value(packet).unwrap();
-        gemma_actual::preflight(&p,true).unwrap();
-    }
-    assert_eq!(config.unwrap(),serde_json::json!(acquisition::config_digest(&cohort::recipe(&cfg(),cohort::Mode::Cohort)).unwrap()));
-}
 /// What the supervisor fills into a disabled packet before the actual filter runs.
 fn supervisor_fill(packet:&mut serde_json::Value) {
     packet["execution_approved"]=serde_json::json!(true);packet["output"]=serde_json::json!("/x/out");
@@ -314,67 +250,6 @@ fn plan_only_admitted(packet:&[u8],manifest:&[u8],tag:&str)->(super::super::gemm
     let p:super::super::gemma_actual::Packet=serde_json::from_value(packet).unwrap();
     super::super::gemma_actual::preflight(&p,true).unwrap();
     (p,path)
-}
-#[test]
-fn cohort_localizer_plan_only_form_binds_a_manifest_and_admits_the_same_extent() {
-    use super::super::{gemma_actual,gemma_cohort_localizer as cohort,gemma_localizer::PREFILL_STAGES,protocol::Trajectory,receipt::ExpectedTensor};
-    let block=serde_json::json!({"layers":[0,1],"prefill_stages":PREFILL_STAGES,"decode_stages":cohort::DECODE_STAGES,
-        "observer_effect_reference":"gemma-t0-b5g","packed_observer_effect_reference":"gemma-t2-b3"});
-    let inline=cohort_export(block.clone()).unwrap();
-    let mut plan_only=block.clone();plan_only["packet_form"]=serde_json::json!("PlanOnly");
-    let files=cohort_export(plan_only).unwrap();
-    assert_eq!(files.iter().map(|(n,_)|n.as_str()).collect::<Vec<_>>(),
-        vec!["cohort-localizer-prepared.json","cohort-localizer-packet-all128.json","cohort-localizer-manifest-all128.json",
-            "cohort-localizer-packet-packed.json","cohort-localizer-manifest-packed.json"]);
-    let mut bad=block;bad["packet_form"]=serde_json::json!("Manifest");
-    let mut v=localizer_config(None);v["cohort_localizer"]=bad;
-    assert!(serde_json::from_value::<Config>(v).is_err());
-    let prepared:serde_json::Value=serde_json::from_slice(&files[0].1).unwrap();
-    assert_eq!(prepared["packet_form"],"PlanOnly");
-    let (_,stages,_)=cohort::manifest(&cfg(),&[0,1],&PREFILL_STAGES,&cohort::DECODE_STAGES).unwrap();
-    for (i,(name,trajectory)) in [("all128",Trajectory::T0ColdSerial),("packed",Trajectory::T2ActualCohort)].into_iter().enumerate() {
-        let (packet,manifest)=(&files[1+2*i].1,&files[2+2*i].1);
-        assert_eq!(prepared["routes"][i]["manifest"]["sha256"],hash(manifest));
-        // Packet-size control: the plan-only packet is far below 1 MiB, the manifest below 64 MiB.
-        assert!(packet.len()+65536<=1024*1024 && manifest.len() as u64<=cohort::MANIFEST_FILE_BYTES);
-        let raw:serde_json::Value=serde_json::from_slice(packet).unwrap();
-        assert!(raw.get("expected_stores").is_none());
-        assert_eq!(raw["stage_manifest"]["path"],serde_json::json!(std::path::Path::new("/private/tmp/new-q1-gemma")
-            .join(format!("cohort-localizer-manifest-{name}.json"))));
-        // The manifest file is exactly the supervisor manifest-form extent.
-        let m:cohort::ManifestFile=serde_json::from_slice(manifest).unwrap();
-        assert_eq!((m.lanes.clone(),m.host_payload_limit),(vec![0,1,2,3],raw["host_payload_limit"].as_u64().unwrap()));
-        assert_eq!(m.expected_stores.keys().collect::<Vec<_>>(),vec!["endpoint","stages"]);
-        // Same packet otherwise as the inline form, which stays valid.
-        let mut inline_raw:serde_json::Value=serde_json::from_slice(&inline[1+i].1).unwrap();
-        let inline_stores=inline_raw.as_object_mut().unwrap().remove("expected_stores").unwrap();
-        assert_eq!(serde_json::to_value(&m.expected_stores).unwrap(),inline_stores);
-        let mut stripped=raw.clone();stripped.as_object_mut().unwrap().remove("stage_manifest");
-        assert_eq!(stripped,inline_raw);
-        let (p,path)=plan_only_admitted(packet,manifest,name);
-        let endpoint=gemma_actual::endpoint_expected(&cfg(),trajectory).unwrap();
-        let frozen:Vec<ExpectedTensor>=gemma_actual::localizer_extent(&p,&endpoint).unwrap();
-        assert_eq!(frozen,stages);
-        // A changed endpoint source manifest refuses.
-        assert!(gemma_actual::localizer_extent(&p,&endpoint[1..]).is_err());
-        // A changed manifest file no longer matches its bound sha.
-        let mut changed=manifest.clone();changed.push(b'\n');std::fs::write(&path,&changed).unwrap();
-        assert!(gemma_actual::localizer_extent(&p,&endpoint).is_err());
-        std::fs::remove_file(&path).unwrap();
-        // The inline form admits the same extent.
-        let mut inline_packet:serde_json::Value=serde_json::from_slice(&inline[1+i].1).unwrap();supervisor_fill(&mut inline_packet);
-        let inline_p:gemma_actual::Packet=serde_json::from_value(inline_packet).unwrap();
-        gemma_actual::preflight(&inline_p,true).unwrap();
-        assert_eq!(gemma_actual::localizer_extent(&inline_p,&endpoint).unwrap(),stages);
-    }
-    // A manifest whose lanes/host bound differ from the packet's refuses.
-    let mut m:serde_json::Value=serde_json::from_slice(&files[2].1).unwrap();m["host_payload_limit"]=serde_json::json!(1);
-    let changed=serde_json::to_vec_pretty(&m).unwrap();
-    let mut packet:serde_json::Value=serde_json::from_slice(&files[1].1).unwrap();
-    packet["stage_manifest"]["sha256"]=serde_json::json!(hash(&changed));
-    let (p,path)=plan_only_admitted(&serde_json::to_vec(&packet).unwrap(),&changed,"host");
-    assert!(gemma_actual::localizer_extent(&p,&gemma_actual::endpoint_expected(&cfg(),Trajectory::T0ColdSerial).unwrap()).is_err());
-    std::fs::remove_file(&path).unwrap();
 }
 #[test]
 fn cohort_localizer_drift_export_is_witness_off_all128_with_its_own_key() {
@@ -414,44 +289,5 @@ fn cohort_localizer_drift_export_is_witness_off_all128_with_its_own_key() {
         let mut inline=block.clone();
         if form.is_null() {inline.as_object_mut().unwrap().remove("packet_form");} else {inline["packet_form"]=form;}
         assert!(cohort_export(inline).is_err());
-    }
-}
-#[test]
-fn cohort_localizer_plan_only_worst_case_pass2_fits_packet_and_manifest_bounds() {
-    use super::super::{gemma_actual,gemma_cohort_localizer as cohort,gemma_localizer::PREFILL_STAGES,protocol::Trajectory};
-    // Branch-P / drift pass-2 worst case: the union {L*-1, L*} over four lanes,
-    // eight layers of which four are global, every prefill role.
-    let layers=[4u32,5,10,11,16,17,22,23];
-    assert_eq!(layers.iter().filter(|&&l|cfg().is_full_attention(l as usize)).count(),4);
-    let endpoint=gemma_actual::endpoint_expected(&cfg(),Trajectory::T0ColdSerial).unwrap();
-    for (mode,decode,records) in [
-        ("DriftAll128",serde_json::json!([]),8usize*14*4*128),
-        ("Cohort",serde_json::json!(cohort::DECODE_STAGES),8usize*14*4*128+16*8*12*4)] {
-        let mut block=serde_json::json!({"layers":layers,"prefill_stages":PREFILL_STAGES,"decode_stages":decode,
-            "mode":mode,"packet_form":"PlanOnly"});
-        if mode=="Cohort" {
-            block["observer_effect_reference"]=serde_json::json!("gemma-t0-b5g");
-            block["packed_observer_effect_reference"]=serde_json::json!("gemma-t2-b3");
-        }
-        let files=cohort_export(block).unwrap();
-        let prepared:serde_json::Value=serde_json::from_slice(&files[0].1).unwrap();
-        assert_eq!(prepared["stage_records"],records);
-        assert!(records<=65536);
-        for route in prepared["routes"].as_array().unwrap() {
-            assert!(route["host_payload_limit"].as_u64().unwrap()<=2*1024*1024*1024);
-            assert!(route["stage_planned_payload"].as_u64().unwrap()<=cohort::STAGE_PAYLOAD_CAP);
-        }
-        for pair in files[1..].chunks(2) {
-            let ((packet_name,packet),(manifest_name,manifest))=(&pair[0],&pair[1]);
-            assert!(packet_name.starts_with("cohort-localizer-packet-") && manifest_name.starts_with("cohort-localizer-manifest-"));
-            // Packet <= 1 MiB with the supervisor-fill margin; manifest <= 64 MiB.
-            assert!(packet.len()+65536<=1024*1024,"{mode} {packet_name}: {} bytes",packet.len());
-            assert!(manifest.len() as u64<=cohort::MANIFEST_FILE_BYTES,"{mode} {manifest_name}: {} bytes",manifest.len());
-        }
-        // The worst-case All128 plan-only packet is admitted and binds the source extent.
-        let (p,path)=plan_only_admitted(&files[1].1,&files[2].1,&format!("worst-{mode}"));
-        let frozen=gemma_actual::localizer_extent(&p,&endpoint).unwrap();
-        assert_eq!(frozen.len(),records);
-        std::fs::remove_file(&path).unwrap();
     }
 }

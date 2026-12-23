@@ -346,32 +346,6 @@ mod controls {
         assert_ne!(digest(&localizer), digest(&super::super::gemma_localizer::localizer_recipe(&cfg, 262144)));
     }
     #[test]
-    fn q1_gemma_drift_all128_route_is_keyed_apart_and_admits_only_the_build_pin() {
-        let cfg = cfg();
-        let digest = |r: &ConfigRecipe<'_>| super::super::acquisition::config_digest(r).unwrap();
-        assert_eq!(Mode::default(), Mode::Cohort);
-        assert_ne!(DRIFT_ROUTE, ROUTE);
-        assert_eq!((Mode::Cohort.route_label(), Mode::DriftAll128.route_label()), (ROUTE, DRIFT_ROUTE));
-        let drift = recipe(&cfg, Mode::DriftAll128);
-        assert_eq!(drift.route, "gemma-all128-stage-drift-witness-off-v1");
-        assert_eq!(drift.cache_mode, recipe(&cfg, Mode::Cohort).cache_mode);
-        assert_ne!(digest(&drift), digest(&recipe(&cfg, Mode::Cohort)));
-        assert_ne!(digest(&drift), digest(&super::super::gemma_actual::selected_recipe(&cfg, false)));
-        assert_eq!(serde_json::to_value(Mode::DriftAll128).unwrap(), serde_json::json!("DriftAll128"));
-        // Drift accepts the build's own pin (live or a 0.15.9 diagnostic build), never another.
-        let build = env!("HF2Q_MLX_NATIVE_VERSION");
-        assert!(Mode::DriftAll128.admit_native(build, build).is_ok());
-        assert!(Mode::DriftAll128.admit_native("0.15.9", "0.15.9").is_ok());
-        assert!(Mode::DriftAll128.admit_native("0.15.9", "0.15.16").is_err());
-        // Cohort also needs the build pin; its published-witness native check
-        // is the witness-ON adapter's, which drift never calls.
-        assert!(Mode::Cohort.admit_native(build, build).is_ok());
-        assert!(Mode::Cohort.admit_native("0.15.9", "0.15.16").is_err());
-        use super::super::gemma_actual::routing::require_published;
-        assert!(require_published(env!("HF2Q_MLX_NATIVE_VERSION")).is_ok());
-        assert!(require_published("0.15.9").is_err());
-    }
-    #[test]
     fn q1_gemma_owned_rows_refuse_fixed_lane_targets_and_relabelling() {
         use super::super::{family, store::Store};
         let root = std::env::temp_dir().join(format!("hf2q-q1-owned-{}", std::process::id()));

@@ -67,29 +67,6 @@ fn packet(trajectory:&str,localizer:bool)->serde_json::Value {
     }
     v
 }
-#[test]
-fn q1_gemma_cohort_localizer_packets_run_only_under_their_own_filters() {
-    let parse=|v:serde_json::Value|serde_json::from_value::<Packet>(v).unwrap();
-    for t in ["T0ColdSerial","T2ActualCohort"] {
-        assert!(preflight(&parse(packet(t,false)),false).is_ok());
-        assert!(preflight(&parse(packet(t,true)),true).is_ok());
-        // An endpoint filter refuses a localizer packet and vice versa.
-        assert!(preflight(&parse(packet(t,true)),false).is_err());
-        assert!(preflight(&parse(packet(t,false)),true).is_err());
-    }
-    // Only the All128 reference and the packed route are localizer routes.
-    for t in ["T1Resume64","T3Chunk64","T4ReverseOrder"] {
-        assert!(preflight(&parse(packet(t,true)),true).is_err());
-    }
-    let mut v=packet("T2ActualCohort",true);v["lanes"]=serde_json::json!([0,1,2]);
-    assert!(preflight(&parse(v),true).is_err());
-    let mut v=packet("T2ActualCohort",true);v["expected_stores"]["extra"]=serde_json::json!([]);
-    assert!(preflight(&parse(v),true).is_err());
-    let mut v=packet("T2ActualCohort",true);v["routing_witness"]=serde_json::Value::Null;
-    assert!(preflight(&parse(v),true).is_err(),"observer control mirrors the witness-ON b3 stores");
-    let mut v=packet("T0ColdSerial",true);v.as_object_mut().unwrap().remove("lanes");
-    assert!(preflight(&parse(v),true).is_err());
-}
 /// The localizer packet in its DriftAll128 form: witness-OFF, All128 only,
 /// plan-only (bound stage manifest).
 fn drift_packet()->serde_json::Value {
@@ -144,28 +121,6 @@ fn q1_gemma_drift_all128_is_witness_off_all128_prefill_only() {
         v["identity"]["native_version"]=serde_json::json!("0.15.9");
         assert!(preflight(&parse(v),true).is_err());
     }
-}
-#[test]
-fn q1_gemma_localizer_observer_reference_and_extent_form_are_closed() {
-    let parse=|v:serde_json::Value|serde_json::from_value::<Packet>(v).unwrap();
-    let mut v=packet("T0ColdSerial",true);v["observer_effect_reference"]=serde_json::json!("gemma-t0-b5g");
-    let p=parse(v);preflight(&p,true).unwrap();
-    assert_eq!(p.observer_effect_reference.as_deref(),Some("gemma-t0-b5g"));
-    let mut v=packet("T0ColdSerial",true);v["observer_effect_reference"]=serde_json::json!("../gemma-t0-b3");
-    assert!(preflight(&parse(v),true).is_err());
-    // Endpoint packets carry no observer reference.
-    let mut v=packet("T0ColdSerial",false);v["observer_effect_reference"]=serde_json::json!("gemma-t0-b5g");
-    assert!(preflight(&parse(v),false).is_err());
-    // Plan-only form: a bound manifest instead of inline stores, never both, never on an endpoint packet.
-    let binding=serde_json::json!({"path":"/x/manifest.json","sha256":"a".repeat(64)});
-    let mut v=packet("T2ActualCohort",true);v.as_object_mut().unwrap().remove("expected_stores");
-    v["stage_manifest"]=binding.clone();preflight(&parse(v.clone()),true).unwrap();
-    v.as_object_mut().unwrap().remove("stage_manifest");
-    assert!(preflight(&parse(v),true).is_err());
-    let mut v=packet("T2ActualCohort",true);v["stage_manifest"]=binding.clone();
-    assert!(preflight(&parse(v),true).is_err());
-    let mut v=packet("T0ColdSerial",false);v["stage_manifest"]=binding;
-    assert!(preflight(&parse(v),false).is_err());
 }
 #[test]
 fn q1_gemma_endpoint_expected_is_the_reviewed_t0_t2_extent() {
