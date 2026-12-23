@@ -27,6 +27,10 @@ use super::middleware::{
 use super::state::AppState;
 use super::{control, handlers};
 
+/// Clients send the whole conversation with each turn, with every screenshot
+/// in it. A body is read into memory only after the token was checked.
+pub(crate) const MAX_REQUEST_BYTES: usize = 512 << 20;
+
 /// Build the complete axum router with all routes and middleware.
 ///
 /// In iter 2, POST `/v1/chat/completions` and POST `/v1/embeddings` are NOT
@@ -58,11 +62,7 @@ pub fn build_router(state: AppState) -> Router {
         // same semantics as `kill <pid>`).
         .route("/shutdown", post(handlers::shutdown))
         .fallback(fallback)
-        // Grammar-bearing requests can carry megabytes of GBNF (the
-        // campaign's floored automata run ~2.3MB). The request-body limit
-        // must exceed the grammar resource cap (MAX_RAW_CONSTRAINT_BYTES,
-        // 4MB) plus JSON overhead — 8MB keeps the two caps coherent.
-        .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         // Apply layers outside-in. The axum convention is `.layer()` wraps,
         // so the last `.layer(X)` call becomes the outermost layer.
         // Order chosen: bearer_auth innermost, then request-id, then CORS.

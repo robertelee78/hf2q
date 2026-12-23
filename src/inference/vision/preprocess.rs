@@ -64,10 +64,13 @@
 //! `llama-mtmd-cli`'s for the same input bytes.
 
 use anyhow::{anyhow, Result};
-use image::{imageops::FilterType, GenericImageView, ImageBuffer, ImageFormat, Rgb, RgbImage};
+use image::{imageops::FilterType, ImageBuffer, ImageFormat, Rgb, RgbImage};
 use std::io::Cursor;
 
-const MAX_DECODED_IMAGE_PIXELS: u64 = 16_777_216;
+/// A 48-megapixel photo passes. Larger pictures are refused by their header,
+/// before a small hostile file can ask for gigabytes. Every family then scales
+/// the picture down to its own size.
+pub(crate) const MAX_DECODED_IMAGE_PIXELS: u64 = 48 << 20;
 
 fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
     let pixels = u64::from(width)
@@ -91,6 +94,26 @@ pub(crate) fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
         .map_err(|error| anyhow!("inspect image dimensions: {error}"))?;
     validate_decoded_image_extent(width, height)?;
     Ok((width, height))
+}
+
+/// Decode a PNG or JPEG. Transparency is put on white, as the Hugging Face
+/// processors of these models do; dropping it can hide dark text.
+pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<RgbImage> {
+    validate_decode_dimensions(bytes)?;
+    let image = image::load_from_memory(bytes).map_err(|e| anyhow!("decode image: {e}"))?;
+    if !image.color().has_alpha() {
+        return Ok(image.into_rgb8());
+    }
+    let image = image.into_rgba8();
+    let mut rgb = RgbImage::new(image.width(), image.height());
+    for (to, from) in rgb.pixels_mut().zip(image.pixels()) {
+        let alpha = u32::from(from[3]);
+        for channel in 0..3 {
+            let mixed = u32::from(from[channel]) * alpha + 255 * (255 - alpha);
+            to[channel] = ((mixed + 127) / 255) as u8;
+        }
+    }
+    Ok(rgb)
 }
 
 /// Preprocessing knobs for a specific ViT model family.
@@ -146,15 +169,12 @@ pub fn preprocess_rgb_chw(bytes: &[u8], config: &PreprocessConfig) -> Result<Vec
         }
     }
 
-    validate_decode_dimensions(bytes)?;
-    let img = image::load_from_memory(bytes).map_err(|e| anyhow!("decode image: {e}"))?;
-    let (_w, _h) = img.dimensions();
+    let img = image::DynamicImage::ImageRgb8(decode_rgb(bytes)?);
 
     // Resize to target × target. `FilterType::Triangle` = bilinear;
     // matches HF's default `Image.BILINEAR` resize mode.
     let resized = img.resize_exact(config.target_size, config.target_size, FilterType::Triangle);
-    // Drop alpha and ensure 8-bit depth.
-    let rgb = resized.to_rgb8();
+    let rgb = resized.into_rgb8();
     let size = config.target_size as usize;
     let hw = size * size;
 
@@ -360,9 +380,8 @@ pub fn preprocess_gemma4v(
             ));
         }
     }
-    validate_decode_dimensions(bytes)?;
-    let img = image::load_from_memory(bytes).map_err(|e| anyhow!("decode image: {e}"))?;
-    let (orig_w, orig_h) = img.dimensions();
+    let src_rgb = decode_rgb(bytes)?;
+    let (orig_w, orig_h) = src_rgb.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return Err(anyhow!("gemma4v: image has zero dimension"));
     }
@@ -382,7 +401,6 @@ pub fn preprocess_gemma4v(
     // Bilinear sampling is corner-aligned
     // with truncation-to-uint8, NOT the image crate's
     // `FilterType::Triangle` (center-aligned, round-to-nearest).
-    let src_rgb = img.to_rgb8();
     let rgb = resize_bilinear_pad_peer(&src_rgb, target_w, target_h, [0, 0, 0]);
 
     let n_patches = (n_x as usize) * (n_y as usize);
@@ -941,9 +959,8 @@ pub fn preprocess_qwen3vl(
             ));
         }
     }
-    validate_decode_dimensions(bytes)?;
-    let img = image::load_from_memory(bytes).map_err(|e| anyhow!("decode image: {e}"))?;
-    let (orig_w, orig_h) = img.dimensions();
+    let src_rgb = decode_rgb(bytes)?;
+    let (orig_w, orig_h) = src_rgb.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return Err(anyhow!("qwen3vl preprocess: image has zero dimension"));
     }
@@ -989,7 +1006,6 @@ pub fn preprocess_qwen3vl(
 
     // Step 3: bicubic resize. This is a distinct family contract; the
     // corner-aligned bilinear helper used by Gemma must not be reused here.
-    let src_rgb = img.to_rgb8();
     let resized = super::resize_bicubic::resize_rgb8(&src_rgb, target_w, target_h);
 
     // Step 4: HWC → CHW + per-channel normalize. Output shape is
@@ -1106,8 +1122,8 @@ mod tests {
 
     #[test]
     fn decoded_image_extent_is_bounded_before_pixel_allocation() {
-        validate_decoded_image_extent(4_096, 4_096).expect("official maximum");
-        assert!(validate_decoded_image_extent(4_097, 4_096).is_err());
+        validate_decoded_image_extent(8_064, 6_048).expect("a 48-megapixel photo");
+        assert!(validate_decoded_image_extent(8_192, 6_145).is_err());
         assert!(validate_decoded_image_extent(0, 4_096).is_err());
         assert!(validate_decoded_image_extent(u32::MAX, u32::MAX).is_err());
     }
