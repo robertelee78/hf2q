@@ -276,6 +276,20 @@ impl Weights {
     }
 }
 
+/// Queries, keys and the relative vectors are clipped. Only this table could
+/// push a score to minus infinity, and a softmax would hide that.
+fn bounded(layers: &[Weights]) -> Result<()> {
+    for (p, layer) in layers.iter().enumerate() {
+        let name = "attn_rel_logits.weight";
+        let table = layer.get(name)?.as_slice::<bf16>()?;
+        ensure!(
+            table.iter().all(|x| x.to_f32().abs() < 1e30),
+            "blk.{p}.{name}: damaged values"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn place(d: &MlxDevice, set: &VerifiedSet) -> Result<(Weights, Vec<Weights>)> {
     let mut shared = Weights::read_bank(d, &set.text, None, WIDTH, None, true)?;
     let q = shared
@@ -304,5 +318,6 @@ pub(super) fn place(d: &MlxDevice, set: &VerifiedSet) -> Result<(Weights, Vec<We
         layers.push(layer);
     }
     set.validate()?;
+    bounded(&layers)?;
     Ok((shared, layers))
 }

@@ -115,6 +115,7 @@ impl Span {
             }
         }
         for slot in &mut t.slots {
+            slot.clear(self.start, self.end)?;
             slot.settle(self.start);
         }
         t.state.dirty = false;
