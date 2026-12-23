@@ -64,7 +64,10 @@
 //! `llama-mtmd-cli`'s for the same input bytes.
 
 use anyhow::{anyhow, Result};
-use image::{imageops::FilterType, ImageBuffer, ImageFormat, Rgb, RgbImage};
+use image::{
+    imageops::FilterType, metadata::Orientation, ImageBuffer, ImageDecoder, ImageFormat, Rgb,
+    RgbImage,
+};
 use std::io::Cursor;
 
 /// A 48-megapixel photo passes. Larger pictures are refused by their header,
@@ -89,22 +92,42 @@ fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
+/// The decoder of a picture of an accepted size, and how to turn its pixels
+/// upright: phones store the turn beside them.
+fn open_image(bytes: &[u8]) -> Result<(impl image::ImageDecoder + '_, Orientation)> {
+    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|error| anyhow!("inspect image header: {error}"))?;
-    let (width, height) = reader
-        .into_dimensions()
+        .map_err(|error| anyhow!("inspect image header: {error}"))?
+        .into_decoder()
         .map_err(|error| anyhow!("inspect image dimensions: {error}"))?;
+    let (width, height) = decoder.dimensions();
     validate_decoded_image_extent(width, height)?;
-    Ok((width, height))
+    // A picture with a broken note about its turn is still a picture.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    Ok((decoder, orientation))
 }
 
-/// Decode a PNG or JPEG. Transparency is put on white, as the Hugging Face
-/// processors of these models do; dropping it can hide dark text.
+/// Size of the upright picture, from the header.
+pub(crate) fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let (decoder, orientation) = open_image(bytes)?;
+    let (width, height) = decoder.dimensions();
+    Ok(match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    })
+}
+
+/// Decode a PNG or JPEG and turn it upright. Transparency is put on white, as
+/// the Hugging Face processors of these models do; dropping it can hide dark
+/// text.
 pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<RgbImage> {
-    validate_decode_dimensions(bytes)?;
-    let image = image::load_from_memory(bytes).map_err(|e| anyhow!("decode image: {e}"))?;
+    let (decoder, orientation) = open_image(bytes)?;
+    let mut image =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| anyhow!("decode image: {e}"))?;
+    image.apply_orientation(orientation);
     if !image.color().has_alpha() {
         return Ok(image.into_rgb8());
     }
