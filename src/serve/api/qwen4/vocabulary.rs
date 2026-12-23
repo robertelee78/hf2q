@@ -1,4 +1,4 @@
-use crate::core::qwen4_encoding::{Qwen4Tokenizer, BASE, VOCAB};
+use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, BASE, VOCAB};
 use crate::serve::api::grammar::{
     parse_with_token_resolver,
     request::{RequestVocabulary, Resolution},
@@ -12,6 +12,8 @@ pub(super) struct Vocabulary {
     pub tokenizer: Qwen4Tokenizer,
     pub bytes: Vec<Vec<u8>>,
     pub nul: Vec<usize>,
+    /// Pieces that end in white space.
+    pub spaced: Vec<usize>,
 }
 
 impl Vocabulary {
@@ -24,10 +26,16 @@ impl Vocabulary {
             .enumerate()
             .filter_map(|(i, b)| b.contains(&0).then_some(i))
             .collect();
+        let spaced = bytes[..BASE as usize]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| std::str::from_utf8(b).ok()?.ends_with(space).then_some(i))
+            .collect();
         Ok(Self {
             tokenizer,
             bytes,
             nul,
+            spaced,
         })
     }
 }

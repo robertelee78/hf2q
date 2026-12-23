@@ -65,7 +65,7 @@ impl Lane {
         self.driver.cancel(self.slot);
         self.driver.set_prefix(self.slot, &self.retained, self.spec.as_ref());
         self.prune_witnesses();
-        self.checkpoint = self.store.deepest_prefix_of(&self.retained, None, None)
+        self.checkpoint = self.store.deepest_prefix_of(&self.retained, &Default::default())
             .filter(|anchor| anchor.prompt_tokens == self.retained)
             .map(|anchor| -> Result<Checkpoint> {
                 let hidden = self.hidden_witnesses.get(&anchor.id)
@@ -127,7 +127,7 @@ fn prefill_transaction(fixture: &mut Fixture, lane: &mut Lane, prompt: &[u32], c
     } else { None };
     let params = SamplingParams { max_tokens: limit, ..SamplingParams::default() };
     let retained = crate::serve::api::engine::Qwen35RetainedPrefix {
-        vision_fingerprint: None,
+        pictures: Default::default(),
         tokens: lane.retained.clone(), spec: lane.spec.clone(), draft_prefix: Default::default() };
     let preference = crate::serve::api::engine::Qwen35TestSlotPreference {
         cached_tokens: cached, anchor_id: None, restore_prompt_anchor: false,
@@ -210,7 +210,7 @@ fn prefill_transaction(fixture: &mut Fixture, lane: &mut Lane, prompt: &[u32], c
         lane.store.finish_capture(ticket)?;
         anchor = lane.store.stage(request, Qwen35Anchor { id: 0, request,
             prompt_tokens: prompt.to_vec(), kv: image, prefill_logits: logits,
-            vision_fingerprint: None, spec, draft: None, discard_only: false, draft_prefix: Default::default() })?;
+            pictures: Default::default(), spec, draft: None, discard_only: false, draft_prefix: Default::default() })?;
         lane.hidden_witnesses.insert(anchor, hidden);
         if let Some(witness) = witness { lane.checkpoint_witnesses.insert(anchor, witness); }
         lane.prune_witnesses();

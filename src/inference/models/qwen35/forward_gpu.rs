@@ -5922,8 +5922,9 @@ impl Qwen35Model {
         let glp_writer_site = self.glp.as_ref().is_some_and(|glp| {
             glp.vector.hook_point == crate::inference::glp::GlpHookPoint::FfnOutPreResidual
         });
+        // Any GLP vector needs the last layer committed before it is applied.
         let phase1_fusion_env_eligible = seq_len > 1
-            && !glp_writer_site
+            && self.glp.is_none()
             && !LayerEncoder::env_enabled()
             && matches!(output_head_mode, OutputHeadMode::Last)
             && capture.is_none()
@@ -8480,7 +8481,9 @@ impl Qwen35Model {
         let glp_writer_site = self.glp.as_ref().is_some_and(|glp| {
             glp.vector.hook_point == crate::inference::glp::GlpHookPoint::FfnOutPreResidual
         });
-        let partial_chain_enabled = chain_n > 1 && !legacy_per_layer_cb && !glp_writer_site;
+        // GLP steers a layer after its command buffer completes, so a group of
+        // layers in one buffer would leave all but its last layer unsteered.
+        let partial_chain_enabled = chain_n > 1 && !legacy_per_layer_cb && self.glp.is_none();
 
         // Persistent partial-chain encoder.  None when partial_chain_enabled
         // is false OR between groups (committed at group end, reopened at

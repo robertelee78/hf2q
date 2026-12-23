@@ -12,6 +12,7 @@ const MIN_PIXELS: u64 = 295_936;
 // Exclude IMAGE_START and IMAGE_END, but include one newline per row.
 const BUDGET: usize = super::MAX_IMAGE_TOKENS as usize - 2;
 
+#[derive(Clone)]
 pub struct PreparedImage {
     pub vit_h: usize,
     pub vit_w: usize,
