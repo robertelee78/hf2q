@@ -991,6 +991,16 @@ impl Deepseek4LoadedModel {
                 &gguf, &opts.model_path, quant_type.as_deref(),
             )?
         } else { None };
+        // Steered state must never resume in an unsteered or differently
+        // steered server, so each GLP choice gets its own image directory.
+        let anchor_quant_identity = match model.glp.as_ref() {
+            Some(glp) => Some(format!(
+                "{}+glp-{:016x}",
+                anchor_quant_identity.as_deref().unwrap_or("unknown"),
+                super::engine_qwen35::glp_steering_params_hash(Some(glp))
+            )),
+            None => anchor_quant_identity,
+        };
         let disk_persistor = match opts.kv_persist_dir.as_ref() {
             Some(cache_dir) => Some(Arc::new(
                 Deepseek4DiskPersistor::new(
