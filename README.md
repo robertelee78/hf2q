@@ -728,7 +728,8 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
 # full forward; changing execution can change outputs and invalidates prefixes.
-# Add VISION_MODE=on for OpenAI image_url parts (PNG or JPEG). Requires mmproj.gguf in this exact split generation.
+# Add VISION_MODE=on for OpenAI image_url parts (PNG or JPEG). Requires
+# mmproj.gguf in this exact split generation.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
