@@ -203,7 +203,7 @@ pub(crate) fn convert_public(
     for member in &members {
         ensure!(
             std::fs::symlink_metadata(&member.path).is_err(),
-            "output already exists: {}",
+            "output already exists: {}; delete it or choose another --output name",
             member.path.display()
         );
         eprintln!("hf2q convert: {} {:.1} GB", member.path.display(), member.bytes as f64 / 1e9);
