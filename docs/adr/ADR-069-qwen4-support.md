@@ -415,6 +415,7 @@ Repository ownership: hf2q.
 Predecessors: D1, G3, E2, E3.
 Priority: High.
 Delivery boundary: Native speculative runtime and independent correctness/quality evidence merged.
+Amendment (2026-12-23): the block that the file carries for drafting proposes by default whenever no prompt is being read; without one the model runs plainly. Up to seven tokens are proposed and checked in one window, one more than last time worked. Only rows the target agrees with are published, and the recurrent state of a partly kept window is computed again from its start.
 
 ### D3. Resolve external drafter training/export compatibility
 
@@ -454,6 +455,7 @@ Repository ownership: hf2q; mlx-native draft/verify primitives.
 Predecessors: D4s, D3, G3, E2, E3, B4, V2.
 Priority: High.
 Delivery boundary: Qualified compatible adapter/proposal receipts, or independently reviewed incompatible/inconclusive-unadmitted disposition with prompt/context-copy proposals still independently qualified, merged; native additions published and pinned.
+Note (2026-12-23): two DFlash2 drafters for this model are published, RadixArk's and incoai's fine-tune of it. D3 admitted neither and neither is in use, so native MTP is the only drafter in v0.1.40.
 
 ### P1. Profile, ablate and combine target/runtime optimizations
 
@@ -467,6 +469,18 @@ Repository ownership: hf2q measurements/policy; mlx-native kernels.
 Predecessors: D2, D4, G4, V2, B3, F1.
 Priority: High.
 Delivery boundary: Decision records and adopted qualified code merged; native dependencies released and pinned.
+Measured (2026-12-23), M5 Ultra, ggml-org Q4_K_M, one agent, greedy, no drafting, one to three runs each; mlx-serve 26.12 ran the same file with its own drafting off:
+
+| | before | now | mlx-serve |
+|---|---|---|---|
+| first token, 7.4K prompt | 3.4 to 3.9 s | 1.2 s | 0.8 s |
+| first token, 30K prompt | 9.4 s | 4.9 to 5.0 s | 2.9 to 3.2 s |
+| tokens/s, short prompt | not measured here | 127 to 131 | 111 to 123 |
+
+- Attention over selected blocks runs on the GPU's matrix units, four rows at a time: 8 ms instead of 100 ms per 512 rows.
+- Prompts are read 4,096 rows at a time. 8,192 was no faster and held the GPU for 1.3 s.
+- The n-gram table is mapped. Single reads of a row took 55 ms per 2,048 rows even from the file cache. `madvise(WILLNEED)` after loading takes the first 7K prompt from 1.8 to 2.5 s down to 1.5 s; a thread that read the table gave 1.9 to 2.2 s and was removed.
+- Old and new attention differ by 0.008 in mean log-probability over 150 forced tokens, at most 0.25. Against mlx-serve the mean is 0.024 and the largest difference 0.58. mlx-serve requantizes some weights, which may explain that; it is not proven.
 
 ## F. GLP, grafts and feature composition
 

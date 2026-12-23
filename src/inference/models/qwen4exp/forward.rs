@@ -520,6 +520,11 @@ impl Graph<'_> {
             let hidden = s.b[x.at].as_logical_slice::<f32>()?;
             for (row, l) in lead.iter_mut().enumerate() {
                 let id = best(&logits[row * VOCAB..][..VOCAB]);
+                if matches!(id, IMAGE_ID | VIDEO_ID) {
+                    // A placeholder without a picture is never an answer.
+                    l.depth = 0;
+                    continue;
+                }
                 let (_, list) = found
                     .iter_mut()
                     .find(|(lane, _)| *lane == l.lane)
