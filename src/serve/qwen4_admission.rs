@@ -417,7 +417,7 @@ fn fit_any(
                 if let Some(tight) = tight {
                     notes.retain(|note| !note.starts_with("Drafting:"));
                     notes.push(format!(
-                        "Drafting: off; the draft (MTP) block does not fit in memory beside {tight} tokens of context; the context is {} tokens",
+                        "Drafting: off; the draft (MTP) block does not fit in memory with {tight} tokens of context; without it the context is {} tokens",
                         decision.context_per_slot
                     ));
                 }
