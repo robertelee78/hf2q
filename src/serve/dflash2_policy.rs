@@ -1921,24 +1921,30 @@ pub(crate) fn admission_bytes(
 ) -> Option<u64> {
     let gguf = crate::inference::gguf_storage::open(path).ok()?;
     let fitted = config.and_then(|config| crate::serve::fit_slots(&gguf, config));
-    let config = fitted.as_ref().map(|(fitted, _)| fitted).or(config);
-    let facts = TargetFacts::read(
-        &gguf,
-        config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
-            config.engine_mode
-        }),
-        config.is_some_and(|config| config.dwq_overlay_path.is_some()),
-        config.and_then(|config| config.requested_context),
-    ).ok()?;
-    let env = route_profile::process_value;
     let host = host_routes();
-    Some(
-        facts
-            .model_file_bytes
-            .saturating_add(route_upper_bound(&facts, &env, &|name| {
-                host_switch_refusal(&host, name)
-            })),
-    )
+    let bound = |config: Option<&crate::serve::multi_model::EngineConfig>| {
+        let facts = TargetFacts::read(
+            &gguf,
+            config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
+                config.engine_mode
+            }),
+            config.is_some_and(|config| config.dwq_overlay_path.is_some()),
+            config.and_then(|config| config.requested_context),
+        ).ok()?;
+        let env = route_profile::process_value;
+        Some(
+            facts
+                .model_file_bytes
+                .saturating_add(route_upper_bound(&facts, &env, &|name| {
+                    host_switch_refusal(&host, name)
+                })),
+        )
+    };
+    // A load whose drafter turns out to be missing keeps the slots asked for.
+    match &fitted {
+        Some((fitted, _)) => Some(bound(Some(fitted))?.max(bound(config)?)),
+        None => bound(config),
+    }
 }
 
 /// Drafter, plane and scratch bytes of the fullest route the policy could

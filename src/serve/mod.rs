@@ -3924,14 +3924,14 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
         return Err(qwen4_admission::withhold(path, config, None));
     }
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
-    let fitted = fit_slots(&crate::inference::gguf_storage::open(path)?, config);
-    let config = match &fitted {
-        Some((fitted, line)) => {
-            tracing::warn!("{line}");
-            fitted
-        }
-        None => config,
-    };
+    let gguf = crate::inference::gguf_storage::open(path)?;
+    let fitted = fit_slots(&gguf, config);
+    let drafted = fitted.as_ref().map_or(config, |(fitted, _)| fitted);
+    // Qwen gives up slots only for its drafter: without one, the setting stands.
+    let for_drafter =
+        fitted.is_some() && gguf.metadata_string("general.architecture") != Some("deepseek41");
+    let undrafted = if for_drafter { config } else { drafted };
+    drop(gguf);
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
     // any weight is read. Several profile switches are consumed while the
@@ -3943,10 +3943,20 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     // the same total.
     let ledger = resident_memory::process();
     let (mut selection, reservation) = ledger.admit(path, |resident_bytes| {
-        let selection = dflash2_policy::resolve_for_load(path, config, resident_bytes)?;
+        let mut selection = dflash2_policy::resolve_for_load(path, drafted, resident_bytes)?;
+        if for_drafter && !selection.selected() {
+            selection = dflash2_policy::resolve_for_load(path, undrafted, resident_bytes)?
+                .without_dflash2(selection.reason);
+        }
         let commitment = selection.commitment;
         anyhow::Ok((selection, commitment))
     })?;
+    let config = if selection.selected() { drafted } else { undrafted };
+    if let Some((fitted, line)) = &fitted {
+        if config.engine_mode == fitted.engine_mode {
+            tracing::warn!("{line}");
+        }
+    }
     selection.log(path);
     let (engine, selection) = match load_engine_on_route(path, config, &mut selection, reservation) {
         // A refused `--glp` file is refused on every route.
@@ -3962,8 +3972,12 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
                 error = %format!("{error:#}"),
                 "DFlash2 route failed to load; loading the prior route"
             );
-            let mut prior =
-                selection.without_dflash2(format!("the DFlash2 route failed to load: {error:#}"));
+            let reason = format!("the DFlash2 route failed to load: {error:#}");
+            let mut prior = if for_drafter {
+                dflash2_policy::resolve_for_load(path, undrafted, 0)?.without_dflash2(reason)
+            } else {
+                selection.without_dflash2(reason)
+            };
             prior.log(path);
             // The failed attempt's reservation went with its model: it is
             // gone if the model was dropped, and still counted if a worker
@@ -3977,7 +3991,7 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
                 anyhow::Ok(((), prior.commitment))
             })?;
             (
-                load_engine_on_route(path, config, &mut prior, reservation)?,
+                load_engine_on_route(path, undrafted, &mut prior, reservation)?,
                 prior,
             )
         }
