@@ -3666,6 +3666,10 @@ How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carrie
 - **Differs**: at least two matrices have more than 1% of their values over 1.5 steps from the original. **Cannot tell**: otherwise, when under three quarters of the samples are readable, or more than 3 values in 25,000 are not the nearest level. **Matches**: everything else.
 - What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step. A light fine-tune and a quantizer that adjusts its rounding look alike, so both give "cannot tell".
 
+One rule follows for every family. hf2q picks a GLP file itself only on a match. A GLP file or graft the user names runs, with one warning when its fit is unproven, and is refused only when something shows it was made for another model: it names a different checkpoint than the one the weights match, or it is a graft and the weights differ. This keeps IQ1 and IQ2 files usable while hf2q never steers silently on a guess. A vector or graft made from a model names a checkpoint only when that model's weights match it.
+
+The check runs on every load, on the model file the engine opened, and the engine binds the same GLP bytes that were checked. An older DeepSeek-V4 residual vector that does not declare its stream convention means `mean` in the format; hf2q projects each stream, so it refuses that file rather than steer with different math.
+
 Acceptance:
 
 - A renamed vanilla file and third-party files of at least two quantizations of the same checkpoint match.

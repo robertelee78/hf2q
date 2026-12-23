@@ -36,8 +36,7 @@ fn trained_steering_routes() -> Result<()> {
     };
     let standard = if env::var_os("HF2Q_F7_STANDARD").is_some() {
         let reference = opts.glp_path.as_deref().context("F7 standard oracle needs GLP")?;
-        let path = crate::inference::glp::resolve_glp_for_load(reference, &opts.model_path, "deepseek41")?;
-        let bytes = crate::inference::glp::standard::read_bytes(&path)?;
+        let bytes = crate::inference::glp::standard::read_bytes(reference)?;
         Some(crate::inference::glp::standard::StandardGlp::from_bytes(&bytes)?)
     } else {
         None

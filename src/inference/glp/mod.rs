@@ -23,7 +23,6 @@ pub mod discovery;
 pub mod envelope;
 pub(crate) mod flash1017;
 pub mod reader;
-mod source_identity;
 pub mod standard;
 
 pub use apply::{apply_layer_add, apply_layer_project};
@@ -32,5 +31,5 @@ pub use apply_gpu::{
 };
 pub use bind::{BoundGlp, GlpResidualSite};
 pub use compatibility::{CheckpointIdentity, Compatibility};
-pub use discovery::{resolve_glp_for_load, GlpLoadError, GLP_SERVING_ARCHITECTURES};
+pub use discovery::{admit, ensure_steerable, GlpLoadError, GLP_SERVING_ARCHITECTURES};
 pub use reader::{GlpError, GlpHookPoint, GlpMode, GlpVector};

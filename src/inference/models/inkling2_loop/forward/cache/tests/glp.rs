@@ -1,7 +1,7 @@
 //! I1 converted graph differential. Generate independent GGUF controls with
 //! scripts/adr070_glp.py --mode fixtures --out "$HF2Q_INKLING_GLP".
 use super::*;
-use crate::inference::glp::{discovery::load_inkling_glp, GlpVector};
+use crate::inference::glp::{discovery::read_inkling_glp, GlpVector};
 use safetensors::SafeTensors;
 use std::{collections::HashSet, fs, time::Duration};
 
@@ -293,8 +293,8 @@ fn converted_glp() -> Result<()> {
     // Reserve one complete steering-enabled placement. A retained checkpoint
     // owns this grant too. Rebuild the lanes, not a second 40 GiB bank, for
     // each control. The HTTP witness independently exercises real reloads.
-    let initial = load_inkling_glp(&fixtures.join("writer.gguf"), None)?;
-    let (placed, _tower) = Target::load_serving(&worker, &path, 16, 2, 2, Some(initial))?;
+    let initial = read_inkling_glp(&fs::read(fixtures.join("writer.gguf"))?, None)?;
+    let (placed, _tower) = Target::load_serving(&worker, &path, 16, 2, 2, |_| Ok(Some(initial)))?;
     let pool = Rc::clone(&placed[0].state.pool);
     let mut bank = Rc::clone(&placed[0].bank);
     drop(placed);
@@ -323,7 +323,7 @@ fn converted_glp() -> Result<()> {
             _ => 1.0,
         };
         let glp = (case != "off")
-            .then(|| load_inkling_glp(&fixtures.join(format!("{file}.gguf")), Some(dose)))
+            .then(|| read_inkling_glp(&fs::read(fixtures.join(format!("{file}.gguf")))?, Some(dose)))
             .transpose()?;
         Rc::get_mut(&mut bank)
             .context("previous GLP lanes still active")?

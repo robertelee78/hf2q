@@ -250,14 +250,18 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     let width = wire.tensors[0].width as u64;
     let hidden = u64::from(model.hidden);
     let runs = match stream {
-        None => true,
+        None => flash || residual_streams == 1,
         Some("mean") => flash || residual_streams == 1,
         Some("single" | "concat") => !flash && residual_streams == 1,
         Some("per_stream") => !flash,
         Some(_) => false,
     };
     if !runs {
-        reasons.push(format!("glp.stream_convention={}", stream.unwrap_or("")));
+        // The format reads an undeclared convention as mean.
+        reasons.push(format!(
+            "glp.stream_convention={}",
+            stream.unwrap_or("mean (undeclared)")
+        ));
     }
     if width != hidden && (flash || width != hidden * u64::from(residual_streams)) {
         reasons.push(format!(
@@ -293,14 +297,9 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     Ok(reasons)
 }
 
-pub(crate) enum Base {
-    /// The file names no real model: nothing, "unknown", or a local build.
-    Unnamed,
-    Named(Vec<String>),
-}
-
-/// The model the publisher says the file was made for.
-pub(crate) fn declared_base(bytes: &[u8]) -> Result<Base> {
+/// Names of the model the publisher says the file was made for. Empty when it
+/// names no real model: nothing, "unknown", or a local build.
+pub(crate) fn declared_base(bytes: &[u8]) -> Result<Vec<String>> {
     let wire = wire::parse(bytes)?;
     let zeros = |value: &str| !value.is_empty() && value.bytes().all(|b| b == b'0');
     let local = text(&wire, "general.base_model.0.organization") == Some("local")
@@ -321,9 +320,5 @@ pub(crate) fn declared_base(bytes: &[u8]) -> Result<Base> {
     })
     .filter(|value| !value.is_empty() && value != "unknown")
     .collect();
-    Ok(if local || names.is_empty() {
-        Base::Unnamed
-    } else {
-        Base::Named(names)
-    })
+    Ok(if local { Vec::new() } else { names })
 }

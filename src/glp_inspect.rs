@@ -1,13 +1,14 @@
 //! Inspect a GLP file, or list the published ones, without loading a model.
 use crate::cli::GlpInspectArgs;
 use crate::inference::glp::checkpoint::identify;
-use crate::inference::glp::standard::{read_bytes, support, StandardGlp};
+use crate::inference::glp::discovery::{judge, list_published};
+use crate::inference::glp::standard::{read_bytes, StandardGlp};
 use anyhow::{Context, Result};
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {
     if args.published {
         let model = args.model.as_deref().context("--published needs --model")?;
-        return crate::inference::glp::discovery::list_published(model);
+        return list_published(model);
     }
     let path = args.path.as_deref().context("name a GLP file")?;
     let bytes = read_bytes(path).context("upstream GLP inspection failed")?;
@@ -18,15 +19,13 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         .as_deref()
         .map(|path| -> Result<_> {
             let gguf = crate::inference::gguf_storage::open(path)?;
-            let problems = match support::Geometry::of(&gguf)? {
-                Some(model) => support::problems(&bytes, &model)?,
-                None => vec![support::NOT_STEERED.into()],
-            };
-            Ok((identify(&gguf)?.text, problems))
+            let finding = identify(&gguf)?;
+            let verdict = judge(&bytes, &gguf, &finding)?;
+            Ok((finding.text, verdict.problems, verdict.warning))
         })
         .transpose()
         .context("target model inspection failed")?;
-    let verdict = model.as_ref().map(|(_, problems)| match problems.as_slice() {
+    let verdict = model.as_ref().map(|(_, problems, _)| match problems.as_slice() {
         [] => "hf2q can run this file on this model".to_owned(),
         problems => format!("hf2q cannot run this file on this model: {}", problems.join("; ")),
     });
@@ -34,9 +33,9 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         verdict.clone().unwrap_or_else(|| "upstream GLP inspection failed".into())
     })?;
     let mut report = vector.report();
-    if let Some((identity, problems)) = &model {
+    if let Some((identity, problems, warning)) = &model {
         report["model"] = serde_json::json!({
-            "identity": identity, "supported": problems.is_empty(), "problems": problems,
+            "identity": identity, "supported": problems.is_empty(), "problems": problems, "warning": warning,
         });
     }
     if args.json {
@@ -84,9 +83,12 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         );
         println!("File SHA-256: {}", vector.file_sha256);
         println!("Policy SHA-256: {}", vector.policy_sha256);
-        if let (Some((identity, _)), Some(verdict)) = (&model, &verdict) {
+        if let (Some((identity, _, warning)), Some(verdict)) = (&model, &verdict) {
             println!("Model: {identity}");
             println!("{verdict}");
+            if let Some(warning) = warning {
+                println!("Warning: {warning}");
+            }
         }
         for warning in &vector.warnings {
             println!("Warning: {warning}");

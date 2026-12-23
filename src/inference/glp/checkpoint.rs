@@ -19,6 +19,7 @@
 //! name, `u32` width, rows and first row, then 16 x 64 BF16 values. Make one
 //! with `scripts/glp_weight_sample.py`.
 
+use super::CheckpointIdentity;
 use anyhow::{Context, Result};
 use mlx_native::gguf::{test_only_dequantize as decode, GgufFile};
 use mlx_native::GgmlType;
@@ -44,17 +45,34 @@ impl Default {
 }
 
 pub(crate) struct Checkpoint {
-    pub name: &'static str,
+    repository: &'static str,
+    /// The commit the sample was taken from.
+    revision: &'static str,
     architectures: &'static [&'static str],
     sample: &'static [u8],
     /// What bare `--glp` uses. Add one only after real omp tasks pass with it.
     pub glp: Option<Default>,
 }
 
+impl Checkpoint {
+    pub fn name(&self) -> &'static str {
+        self.repository.rsplit('/').next().unwrap_or(self.repository)
+    }
+
+    pub fn identity(&self) -> CheckpointIdentity {
+        CheckpointIdentity {
+            repository: Some(self.repository.into()),
+            revision: Some(self.revision.into()),
+            ..CheckpointIdentity::default()
+        }
+    }
+}
+
 macro_rules! checkpoint {
-    ($name:literal, $architectures:expr, $sample:literal, $glp:expr) => {
+    ($repository:literal, $revision:literal, $architectures:expr, $sample:literal, $glp:expr) => {
         Checkpoint {
-            name: $name,
+            repository: $repository,
+            revision: $revision,
             architectures: &$architectures,
             sample: include_bytes!(concat!("checkpoints/", $sample, ".weights")),
             glp: $glp,
@@ -62,14 +80,10 @@ macro_rules! checkpoint {
     };
 }
 
-/// Samples were taken from these revisions of the original repositories:
-/// deepseek-ai/DeepSeek-V4.1-Flash-1214 1589ebaa, Qwen/Qwen4-35B-A3B c93e56b8,
-/// thinkingmachines/Inkling-2-Mini 5703cc20, Qwen/Qwen3.8-27B 37561816,
-/// Qwen/Qwen3.6-35B-A3B 345d467b, Qwen/Qwen3.5-9B c2022362,
-/// google/gemma-4-26B-A4B-it 4d7ae498, deepseek-ai/DeepSeek-V4-Flash-0731 7872f01b.
 static CHECKPOINTS: [Checkpoint; 8] = [
     checkpoint!(
-        "DeepSeek-V4.1-Flash-1214",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "1589ebaad349c28fa53ee02584ff0b48c1728522",
         ["deepseek41"],
         "deepseek-v4.1-flash-1214",
         // Same file as v0.1.39.
@@ -80,19 +94,28 @@ static CHECKPOINTS: [Checkpoint; 8] = [
             sha256: "8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633",
         })
     ),
-    checkpoint!("Qwen4-35B-A3B", ["qwen4exp"], "qwen4-35b-a3b", None),
-    checkpoint!("Inkling-2-Mini", ["inkling2_loop"], "inkling-2-mini", None),
-    checkpoint!("Qwen3.8-27B", ["qwen35", "qwen35moe"], "qwen3.8-27b", None),
+    checkpoint!("Qwen/Qwen4-35B-A3B",
+        "c93e56b88723044caa5fb44d752795e41f7a0cc8", ["qwen4exp"], "qwen4-35b-a3b", None),
+    // Later commits have the same weights; the native GLP format names this one.
     checkpoint!(
-        "Qwen3.6-35B-A3B",
+        "thinkingmachines/Inkling-2-Mini",
+        "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9", ["inkling2_loop"], "inkling-2-mini", None),
+    checkpoint!("Qwen/Qwen3.8-27B",
+        "37561816e66b5b9153b1b64c10968c18c1e6f4a0", ["qwen35", "qwen35moe"], "qwen3.8-27b", None),
+    checkpoint!(
+        "Qwen/Qwen3.6-35B-A3B",
+        "345d467b117d1fd5eda9b879a5988de9ae5f47a7",
         ["qwen35", "qwen35moe"],
         "qwen3.6-35b-a3b",
         None
     ),
-    checkpoint!("Qwen3.5-9B", ["qwen35", "qwen35moe"], "qwen3.5-9b", None),
-    checkpoint!("gemma-4-26B-A4B-it", ["gemma4"], "gemma-4-26b-a4b-it", None),
+    checkpoint!("Qwen/Qwen3.5-9B",
+        "c202236235762e1c871ad0ccb60c8ee5ba337b9a", ["qwen35", "qwen35moe"], "qwen3.5-9b", None),
+    checkpoint!("google/gemma-4-26B-A4B-it",
+        "4d7ae4984b7db7de8f8457170b3f1a419ee76d52", ["gemma4"], "gemma-4-26b-a4b-it", None),
     checkpoint!(
-        "DeepSeek-V4-Flash-0731",
+        "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "7872f01b1d1fe23eabc4c98b48bffcef5a386062",
         ["deepseek4"],
         "deepseek-v4-flash-0731",
         None
@@ -105,6 +128,9 @@ pub(crate) enum Identity {
     CannotTell,
 }
 
+/// Which models a named file runs on: hf2q picks a file itself only on a match.
+/// A file the user names runs with a warning when its fit is unproven, and is
+/// refused only when something shows it was made for another model.
 pub(crate) struct Finding {
     pub identity: Identity,
     /// The checkpoint compared against, when any has this shape.
@@ -113,11 +139,61 @@ pub(crate) struct Finding {
     pub text: String,
 }
 
+fn plain(name: &str) -> String {
+    name.rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '.')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+impl Finding {
+    /// Apply the rule above to a file made for the model called `made_for`
+    /// (empty when the file does not say). Returns at most one warning.
+    pub fn admit(&self, made_for: &[String]) -> Result<Option<String>> {
+        let Identity::Matches(checkpoint) = self.identity else {
+            return Ok(Some("it is not known whether this file fits these weights; check its output".into()));
+        };
+        let name = checkpoint.name();
+        let ours = plain(name);
+        let Some(first) = made_for.first() else {
+            return Ok(Some(format!(
+                "the file does not name the model it was made for, so whether it fits {name} is unverified"
+            )));
+        };
+        if made_for.iter().any(|name| plain(name) == ours) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            made_for.iter().any(|name| plain(name).contains(&ours)),
+            "the file was made for {first}, but the model is {name}"
+        );
+        Ok(Some(format!("the file was made for {first}, a variant of {name}")))
+    }
+
+    /// A graft is saved state computed by the original weights, so it is also
+    /// refused when the weights are known to have changed.
+    pub fn admit_graft(&self, made_for: &[String]) -> Result<Option<String>> {
+        anyhow::ensure!(!matches!(self.identity, Identity::Differs), "{}", self.text);
+        self.admit(made_for)
+    }
+
+    /// What a file made from this model may say it was made from.
+    pub fn label(&self) -> CheckpointIdentity {
+        match self.identity {
+            Identity::Matches(checkpoint) => checkpoint.identity(),
+            _ => CheckpointIdentity::default(),
+        }
+    }
+}
+
 /// The entry for an original repository, for loaders that already know it.
 pub(crate) fn named(repository: &str) -> &'static Checkpoint {
     CHECKPOINTS
         .iter()
-        .find(|checkpoint| repository.ends_with(checkpoint.name))
+        .find(|checkpoint| checkpoint.repository == repository)
         .expect("every served checkpoint has an entry")
 }
 
@@ -146,7 +222,7 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
             text: "hf2q has no reference weights for a model of this shape".into(),
         });
     };
-    let name = checkpoint.name;
+    let name = checkpoint.name();
     let Count {
         read,
         moved,

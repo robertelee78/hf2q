@@ -163,9 +163,12 @@ impl Deepseek41LoadedModel {
             &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
-            .map(|path| crate::inference::glp::flash1017::read_policy(path, opts.glp_alpha))
-            .transpose()
-            .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
+            .map(|reference| -> Result<_> {
+                let glp = crate::inference::glp::admit(reference, &gguf)?;
+                crate::inference::glp::flash1017::read_policy(&glp.bytes, opts.glp_alpha)
+                    .map_err(|error| crate::inference::glp::GlpLoadError::Unusable(error).into())
+            })
+            .transpose()?;
         let mut loaded = Self::load_prepared(
             &opts.model_path,
             gguf,
@@ -189,11 +192,6 @@ impl Deepseek41LoadedModel {
         let prepared = artifact::inspect(&gguf, path, Some(4096), None, false)?;
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
-        let finding = crate::inference::glp::checkpoint::identify(&gguf)?;
-        ensure!(
-            !matches!(finding.identity, crate::inference::glp::checkpoint::Identity::Differs),
-            "Flash-1214 calibration writes a vector for the original checkpoint, but {}", finding.text
-        );
         Self::load_prepared(path, gguf, prepared, None, 1, None, started)
     }
 

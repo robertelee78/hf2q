@@ -201,8 +201,11 @@ impl Family {
             "GLP envelope family mismatch"
         );
         ensure!(
-            checkpoint.repository.as_deref() == Some(self.repository)
-                && checkpoint.revision.as_deref() == Some(self.revision)
+            // A file calibrated on weights hf2q could not identify says so by
+            // naming no checkpoint; admission warns about it.
+            (*checkpoint == CheckpointIdentity::default()
+                || checkpoint.repository.as_deref() == Some(self.repository)
+                    && checkpoint.revision.as_deref() == Some(self.revision))
                 && coords.source_sha256 == self.source_sha256
                 && coords.oracle_sha256 == self.oracle_sha256,
             "GLP checkpoint or source/oracle lock mismatch"

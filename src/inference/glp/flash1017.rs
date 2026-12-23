@@ -1,11 +1,8 @@
 //! ADR-066 F1. Header inspection binds a declared checkpoint to the selected
 //! generation. Activation must also compare the retained shards' E5 digest.
-use std::path::Path;
-
 use anyhow::{ensure, Context, Result};
 
 use super::envelope::{flash1017_checkpoint, Envelope, Target};
-use crate::core::bounded_file::StableRegularFile;
 use crate::inference::models::deepseek4::{resource_admission::ResourcePlan, ARCH_DEEPSEEK41};
 
 // ADR-066-c9a-1214-lossless-results.json: the ordered text set, not a
@@ -95,38 +92,20 @@ fn target(checkpoint: &super::CheckpointIdentity) -> Target<'_> {
 }
 
 /// Read a file `hf2q calibrate` wrote for Flash-1214.
-pub(crate) fn read_native(path: &Path, alpha: Option<f32>) -> Result<Envelope> {
-    let bytes = read_bytes(path, MAX_VECTOR_BYTES)?;
-    Envelope::read(&bytes, &target(&flash1017_checkpoint()), alpha)
-        .context("bind Flash-1214 GLP envelope")
+pub(crate) fn read_native(bytes: &[u8], alpha: Option<f32>) -> Result<Envelope> {
+    ensure!(bytes.len() as u64 <= MAX_VECTOR_BYTES, "Flash-1214 native GLP exceeds 64 MiB");
+    Envelope::read(bytes, &target(&flash1017_checkpoint()), alpha)
+        .context("bind Flash-1214 native GLP envelope")
 }
 
-/// The file was already resolved and matched to the model by
-/// `resolve_glp_for_load`; this admits exactly the bytes it reads.
-pub(crate) fn read_policy(path: &Path, alpha: Option<f32>) -> Result<Policy> {
-    let bytes = read_bytes(path, super::standard::MAX_FILE_BYTES as u64)?;
-    if native_namespace(&bytes)? {
-        ensure!(bytes.len() as u64 <= MAX_VECTOR_BYTES, "Flash-1214 native GLP exceeds 64 MiB");
-        Ok(Policy::Native(
-            Envelope::read(&bytes, &target(&flash1017_checkpoint()), alpha)
-                .context("bind Flash-1214 native GLP envelope")?,
-        ))
+pub(crate) fn read_policy(bytes: &[u8], alpha: Option<f32>) -> Result<Policy> {
+    if native_namespace(bytes)? {
+        read_native(bytes, alpha).map(Policy::Native)
     } else {
-        Ok(Policy::Standard(
-            AdmittedStandard::admit(&bytes, alpha).context("bind Flash-1214 GLP")?,
-        ))
+        AdmittedStandard::admit(bytes, alpha)
+            .map(Policy::Standard)
+            .context("bind Flash-1214 GLP")
     }
-}
-
-fn read_bytes(path: &Path, cap: u64) -> Result<Vec<u8>> {
-    let len = std::fs::metadata(path)
-        .context("inspect Flash-1214 GLP file")?
-        .len();
-    ensure!(len <= cap, "Flash-1214 GLP exceeds byte budget");
-    StableRegularFile::open_operator_path_exact(path, len)?
-        .context("Flash-1214 GLP must be a regular file")?
-        .read_bounded(cap)?
-        .context("Flash-1214 GLP changed while reading")
 }
 
 /// Coefficients are encode-owned, not shared mutable model state. Until a

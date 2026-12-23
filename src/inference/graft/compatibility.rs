@@ -42,7 +42,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue};
 
-use crate::inference::glp::{CheckpointIdentity, Compatibility};
+use crate::inference::glp::CheckpointIdentity;
 
 use super::reader::{GraftBank, GraftHookPoint};
 
@@ -598,13 +598,14 @@ pub fn validate_graft_bank_for_model(bank: &GraftBank, model: &GraftModelShape) 
 /// compatibility level (callers warn below `Checkpoint`).
 pub fn validate_graft_for_model(
     graft_path: &Path,
-    model_path: &Path,
     model: &GgufFile,
-) -> Result<(GraftBank, Compatibility)> {
+) -> Result<GraftBank> {
     let bank = GraftBank::load(graft_path).context("load graft bank")?;
     let graft_gguf = GgufFile::open(graft_path).context("open graft GGUF metadata")?;
-    let compatibility = CheckpointIdentity::from_gguf(&graft_gguf)?
-        .validate_for(&CheckpointIdentity::for_model_path(model_path, model)?)?;
+    let made_for = CheckpointIdentity::from_gguf(&graft_gguf)?.names();
+    if let Some(warning) = crate::inference::glp::checkpoint::identify(model)?.admit_graft(&made_for)? {
+        eprintln!("KV graft warning: {warning}");
+    }
     // Site dispatch (ADR-059 site matrix): the bank's hook point selects
     // the site bind; each site owns its model families and refuses every
     // other architecture by name — a graft never binds to a family whose
@@ -624,7 +625,7 @@ pub fn validate_graft_for_model(
             staged.as_str()
         ),
     }
-    Ok((bank, compatibility))
+    Ok(bank)
 }
 
 #[cfg(test)]

@@ -328,10 +328,8 @@ fn inspect(
                 .glp
                 .as_deref()
                 .map(|reference| {
-                    let path = crate::inference::glp::resolve_glp_for_load(
-                        reference, &args.model, &architecture,
-                    )?;
-                    crate::inference::glp::flash1017::read_policy(&path, args.glp_alpha)
+                    let glp = crate::inference::glp::admit(reference, &gguf)?;
+                    crate::inference::glp::flash1017::read_policy(&glp.bytes, args.glp_alpha)
                 })
                 .transpose()
                 .map_err(|error| {
