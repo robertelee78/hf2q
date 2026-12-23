@@ -226,10 +226,9 @@ impl Deepseek4Weights {
                 .then(|| gguf.load_tensor_f32(&spec.name, &device))
                 .transpose()
                 .and_then(|wide| match wide {
-                    // The grouped kernels read BF16 only, on the grid or off.
                     Some(mut wide) if quantized => {
-                        let restored = !stored_dense && restore(wide.as_mut_slice()?);
-                        Ok((restored || grouped).then_some(wide))
+                        let restored = !stored_dense && restore(wide.as_mut_slice()?, info.ggml_type);
+                        Ok((restored || always_expanded(&spec)).then_some(wide))
                     }
                     wide => Ok(wide),
                 })
@@ -516,9 +515,10 @@ fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
 
 /// Whether V4.1 loading rewrites this matrix from any storage it can decode, so
 /// that no kernel ever reads the stored type. A fine-tuned projection may keep
-/// its own.
+/// its own, except the grouped one, which only has BF16 kernels.
 pub(super) fn always_expanded(spec: &super::weights::TensorSpec) -> bool {
-    served_type(spec).is_some() && !from_mxfp8(&spec.name)
+    served_type(spec).is_some()
+        && (!from_mxfp8(&spec.name) || spec.name.ends_with(".attn_output_a.weight"))
 }
 
 /// Matrices the checkpoint publishes as MXFP8. The remaining dense ones are BF16.
@@ -543,21 +543,24 @@ fn source_quantized(name: &str, stored: GgmlType) -> bool {
         && !matches!(stored, GgmlType::F32 | GgmlType::BF16 | GgmlType::F16)
 }
 
-/// Snap in place if these values came from the grid. A requantized source
-/// value sits within half a step of it; an unrelated one is anywhere between.
-fn restore(values: &mut [f32]) -> bool {
+/// Snap in place if these values came from the grid, by their mean distance to
+/// it in grid steps. Unrelated values average a quarter step. Measured on
+/// Flash-1214, Q8_0 of the source averages 0.036 and Q5_K at most 0.21. Q8_0
+/// is precise enough to hold a light fine-tune (0.06 for half a percent), which
+/// snapping would erase; coarser types bury one in their own rounding.
+fn restore(values: &mut [f32], stored: GgmlType) -> bool {
     let (mut offset, mut count) = (0f64, 0u32);
-    for block in values.chunks(32).step_by(997) {
+    for block in values.chunks(32).step_by(97) {
         let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
         for x in block.iter().filter(|x| max > 0. && x.abs() * 2. >= max) {
-            let bits = (x.to_bits() + (1 << 19)) & !((1 << 20) - 1);
-            offset += f64::from((f32::from_bits(bits) - x).abs() / max);
+            let near = f32::from_bits((x.to_bits() + (1 << 19)) & !((1 << 20) - 1));
+            let step = f32::from_bits(x.to_bits() & 0x7f80_0000) / 8.;
+            offset += f64::from((near - x).abs() / step);
             count += 1;
         }
     }
-    // Unrelated values average 0.012 or more. Q8_0 of the source gives 0.002
-    // and Q5_K about 0.008.
-    if count > 0 && offset / f64::from(count) > 0.0105 {
+    let limit = if stored == GgmlType::Q8_0 { 0.05 } else { 0.22 };
+    if count > 0 && offset / f64::from(count) > limit {
         return false;
     }
     snap_mxfp8(values);
