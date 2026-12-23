@@ -155,11 +155,10 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
-    let bundle = crate::core::split_artifact::resolve_split_bundle(&args.model)?;
-    let path = bundle.as_ref().map_or(args.model.as_path(), |b| b.first_shard_path());
-    let files = Arc::new(Files::open(path)?);
+    let companions::Found { files, .. } = open(&args.model, None)?;
+    let files = Arc::new(files);
     let fixed = Fixed { context: true, slots: true };
-    let (decision, reservation) = admit(&files, path, &config, fixed, None)?;
+    let (decision, reservation) = admit(&files, &args.model, &config, fixed, None)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],

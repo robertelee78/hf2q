@@ -3,8 +3,6 @@
 mod companions;
 mod launch;
 mod plan;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};

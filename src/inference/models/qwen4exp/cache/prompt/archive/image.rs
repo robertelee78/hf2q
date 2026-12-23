@@ -15,18 +15,19 @@ use std::{
 pub(super) const PAGE: usize = 1024;
 pub(super) const CUTS: usize = 3;
 
-// The served target-only graph has a single contiguous valid stream.
+// Every stream is contiguous and valid. The draft block's trails by a row.
 // Size from the plan, never lengths chosen by a disk plane. Recompute all
 // real cursors (including lookback) from the restored position ledger.
-fn shape(n: usize) -> Progress {
+fn shape(plan: &Plan, n: usize) -> Progress {
+    let cursor = |n| Cursor {
+        physical: n,
+        valid: n,
+        segment_valid: n,
+        ..Cursor::default()
+    };
     Progress {
-        target: Cursor {
-            physical: n,
-            valid: n,
-            segment_valid: n,
-            ..Cursor::default()
-        },
-        ..Progress::default()
+        target: cursor(n),
+        mtp: cursor(if plan.mtp { n.saturating_sub(1) } else { 0 }),
     }
 }
 
@@ -38,18 +39,18 @@ pub(super) struct Part {
 }
 
 impl Part {
-    pub(super) fn page(i: usize) -> Self {
+    pub(super) fn page(plan: &Plan, i: usize) -> Self {
         Self {
-            start: shape(i * PAGE),
-            end: shape((i + 1) * PAGE),
+            start: shape(plan, i * PAGE),
+            end: shape(plan, (i + 1) * PAGE),
             tail: false,
         }
     }
 
-    pub(super) fn tail(n: usize) -> Self {
+    pub(super) fn tail(plan: &Plan, n: usize) -> Self {
         Self {
-            start: shape(n / PAGE * PAGE),
-            end: shape(n),
+            start: shape(plan, n / PAGE * PAGE),
+            end: shape(plan, n),
             tail: true,
         }
     }
@@ -91,7 +92,7 @@ impl Part {
 }
 
 pub(super) fn check_plan(plan: &Plan) -> Result<()> {
-    ensure!(!plan.packed && !plan.mtp, "incompatible Qwen4 archive plan");
+    ensure!(!plan.packed, "incompatible Qwen4 archive plan");
     Ok(())
 }
 
@@ -123,7 +124,7 @@ pub(super) fn ledger(cache: &Cache) -> Result<&[u8]> {
 }
 
 pub(super) fn undo_bytes(plan: &Plan, n: usize) -> usize {
-    plan.planes().iter().map(|p| p.undo(shape(n)).len()).sum()
+    plan.planes().iter().map(|p| p.undo(shape(plan, n)).len()).sum()
 }
 
 pub(super) fn read_mark(
@@ -140,8 +141,8 @@ pub(super) fn read_mark(
     src.read_exact(&mut mark.bytes)?;
     let mut bytes = &mark.bytes[..];
     for &p in plan.planes() {
-        let (slice, rest) = bytes.split_at(p.undo(shape(n)).len());
-        validate(p, shape(n), slice)?;
+        let (slice, rest) = bytes.split_at(p.undo(shape(plan, n)).len());
+        validate(p, shape(plan, n), slice)?;
         bytes = rest;
     }
     Ok(())
@@ -158,6 +159,8 @@ pub(super) fn publish(
 ) -> Result<()> {
     let mut cursors = [Progress::default(); CUTS];
     let mut current = Progress::default();
+    let mtp = cache.plan.mtp;
+    let mut before = None;
     let index = cache.index(Component::Positions(Stream::Target))?;
     let ledger = &cache.storage[index].read()?[..cuts[0] * Token::BYTES];
     ensure!(prefixes(ledger, cuts)? == ids, "wrong Qwen4 archive prefix");
@@ -171,6 +174,9 @@ pub(super) fn publish(
             "incompatible Qwen4 position"
         );
         current.target.push(token, false)?;
+        if let Some(before) = before.replace(token).filter(|_| mtp) {
+            current.mtp.push(before, false)?;
+        }
         for (dst, n) in cursors.iter_mut().zip(cuts) {
             if n == i + 1 {
                 *dst = current;

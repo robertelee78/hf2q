@@ -93,13 +93,20 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
     } else if notes.is_empty() {
         notes.push("Images: off; no projector (mmproj) file next to the model".into());
     }
-    let draft = files.draft().is_some()
-        || directories(path)
+    // The block's own checks decide; a draft of other weights only guesses
+    // badly, since the model itself picks every token.
+    let mut files = files;
+    if files.draft().is_none() {
+        let found = directories(path)
             .iter()
             .flat_map(|dir| neighbours(dir, path))
-            .any(|path| files.open_draft(&path).is_ok());
-    notes.push(if draft {
-        "Drafting: off; hf2q does not use Qwen4's draft (MTP) block yet".into()
+            .find_map(|path| files.open_draft(&path).ok());
+        if let Some(draft) = found {
+            files = files.with_draft(draft)?;
+        }
+    }
+    notes.push(if files.draft().is_some() {
+        "Drafting: on, with the model's draft (MTP) block".into()
     } else {
         "Drafting: off; no draft (MTP) block in the model or next to it".into()
     });

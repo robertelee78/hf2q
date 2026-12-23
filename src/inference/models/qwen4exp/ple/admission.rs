@@ -1,9 +1,8 @@
 use super::super::cache::Precision;
-use super::{Descriptor, Reader, HEADS, TAIL};
-use anyhow::{ensure, Context, Result};
-use mlx_native::{ops::grouped_delta::MAX_ROWS, MlxDevice};
+use super::{Descriptor, HEADS, TAIL};
+use anyhow::{ensure, Result};
+use mlx_native::MlxDevice;
 use serde::Serialize;
-use std::sync::atomic::AtomicBool;
 
 pub(super) const BLOCK: usize = 1 << 20;
 pub(super) const STACK: usize = 512 << 10;
@@ -143,7 +142,7 @@ impl Descriptor {
             budget,
         } = envelope;
         ensure!(
-            (1..=MAX_ROWS as usize).contains(&tokens) && (1..=tokens).contains(&boundaries),
+            (1..=super::super::forward::WINDOW).contains(&tokens) && (1..=tokens).contains(&boundaries),
             "invalid Qwen4 PLE window or rollback boundary count"
         );
         let pages = |n: usize| n.next_multiple_of(budget.page);
@@ -244,156 +243,5 @@ impl Descriptor {
             "Qwen4 PLE {placement:?} exceeds admission: unified {}/{}, Metal {}/{}, largest buffer {}/{}",
             charge.unified_bytes, b.unified, charge.metal_bytes, b.metal, charge.max_buffer_bytes, b.buffer);
         Ok(charge)
-    }
-}
-
-pub(super) const PAIRS: usize = 6;
-
-/// Offline, already parity-checked warmed observations of one matched native
-/// work cell. Do not time or choose among routes during generation.
-#[derive(Clone, Debug, Serialize)]
-pub struct Measurement {
-    pub charge: Charge,
-    pub workload: [u8; 32],
-    pub calibration_ns: [[u64; PAIRS]; 2],
-    pub combined_ns: [u64; PAIRS],
-}
-
-#[derive(Debug, Serialize)]
-struct Effect {
-    subject: Placement,
-    reference: Placement,
-    ratio: f64,
-    lower: f64,
-    upper: f64,
-    half_width_pp: f64,
-}
-
-impl Effect {
-    // ADR-069 B3, scripts/four_agent/q3_stats.py: paired log ratios,
-    // two-sided 95%, exactly six whole blocks (five degrees of freedom).
-    fn paired(
-        subject: Placement,
-        reference: Placement,
-        b: &[u64; PAIRS],
-        a: &[u64; PAIRS],
-    ) -> Self {
-        let logs: [f64; PAIRS] = std::array::from_fn(|i| (b[i] as f64).ln() - (a[i] as f64).ln());
-        let mean = logs.iter().sum::<f64>() / PAIRS as f64;
-        let ss = logs.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
-        let h = 2.5706 * (ss / ((PAIRS - 1) * PAIRS) as f64).sqrt();
-        Self {
-            subject,
-            reference,
-            ratio: mean.exp(),
-            lower: (mean - h).exp(),
-            upper: (mean + h).exp(),
-            half_width_pp: 100.0 * h.exp_m1(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct Comparison {
-    envelope: Envelope,
-    model_set: [u8; 32],
-    workload: [u8; 32],
-    calibration: Vec<Effect>,
-    contrasts: Vec<Effect>,
-    adopted: Option<Placement>,
-}
-
-impl Comparison {
-    /// Missing arms, incomparable controls and unresolved ties never establish
-    /// a policy. Only routes that fit this exact resource envelope compete.
-    pub fn measured(
-        source: &Descriptor,
-        envelope: Envelope,
-        observations: &[Measurement],
-    ) -> Result<Self> {
-        let first = observations
-            .first()
-            .context("no Qwen4 PLE placement observations")?;
-        let mut calibration = Vec::with_capacity(observations.len());
-        for placement in Placement::ALL {
-            let Ok(charge) = source.admit(placement, envelope) else {
-                continue;
-            };
-            let arm = observations
-                .iter()
-                .find(|m| m.charge == charge)
-                .with_context(|| format!("missing Qwen4 PLE {placement:?} arm"))?;
-            ensure!(
-                arm.workload == first.workload
-                    && !arm.combined_ns.contains(&0)
-                    && !arm.calibration_ns.iter().any(|run| run.contains(&0)),
-                "unmatched Qwen4 PLE measurement"
-            );
-            let [a, b] = &arm.calibration_ns;
-            calibration.push(Effect::paired(placement, placement, b, a));
-        }
-        ensure!(
-            calibration.len() == observations.len(),
-            "duplicate or inadmissible PLE measurement"
-        );
-        let quiet = calibration
-            .iter()
-            .all(|aa| aa.lower >= 0.975 && aa.upper <= 1.025 && aa.half_width_pp <= 2.5);
-        let mut contrasts = Vec::new();
-        let mut adopted = None;
-        let mut count = 0;
-        for b in observations {
-            let mut matches_all = quiet;
-            for a in observations {
-                if a.charge.placement == b.charge.placement {
-                    continue;
-                }
-                let ab = Effect::paired(
-                    b.charge.placement,
-                    a.charge.placement,
-                    &b.combined_ns,
-                    &a.combined_ns,
-                );
-                matches_all &= ab.upper <= 1.0 && ab.half_width_pp <= 2.5;
-                contrasts.push(ab);
-            }
-            if matches_all {
-                count += 1;
-                adopted = Some(b.charge.placement);
-            }
-        }
-        if count != 1 {
-            adopted = None;
-        }
-        Ok(Self {
-            envelope,
-            model_set: source.identity,
-            workload: first.workload,
-            calibration,
-            contrasts,
-            adopted,
-        })
-    }
-
-    pub fn winner(&self) -> Option<Placement> {
-        self.adopted
-    }
-
-    pub fn load<'d>(
-        &self,
-        source: &'d Descriptor,
-        envelope: Envelope,
-        workload: [u8; 32],
-        device: Option<&MlxDevice>,
-        cancel: &AtomicBool,
-    ) -> Result<Reader<'d>> {
-        ensure!(
-            source.identity == self.model_set
-                && envelope == self.envelope
-                && workload == self.workload,
-            "unmatched Qwen4 PLE placement envelope"
-        );
-        let placement = self.winner().context("unresolved Qwen4 PLE placement")?;
-        source.load(placement, envelope, device, cancel)
     }
 }

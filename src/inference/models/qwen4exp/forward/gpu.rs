@@ -1,0 +1,289 @@
+//! Command encoding for the Qwen4 graph: its own kernels, and products with
+//! weights in the storage type of the file.
+use super::load::{Bank, Lin};
+use super::*;
+use mlx_native::{
+    ops::{
+        dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4},
+        dense_matmul_id::*,
+        dense_matvec_f32_rows::dispatch_dense_matvec_f32_rows,
+        dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params},
+        dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params},
+        quantized_matmul_ggml::{quantized_matmul_ggml, GgmlQuantizedMatmulParams},
+        quantized_matmul_id_ggml::*,
+    },
+    CommandEncoder, GgmlType, KernelArg, KernelRegistry, MTLSize,
+};
+
+const SOURCE: &str = include_str!("graph.metal");
+/// Up to this many rows a product treats each row by itself, so a verified
+/// row equals the row a plain decode would have computed.
+const ROWWISE: usize = 8;
+/// Up to this many rows experts run per row, not grouped by expert.
+pub(super) const SMALL: usize = 32;
+
+pub(super) enum Size {
+    Threads(usize, usize, usize),
+    Groups(usize, usize, usize),
+}
+
+pub(super) struct Gpu<'d> {
+    pub device: &'d MlxDevice,
+    registry: KernelRegistry,
+    blocks: Option<IdMmScratch>,
+    dense: Option<DenseMatmulIdScratch>,
+}
+
+impl<'d> Gpu<'d> {
+    pub fn new(device: &'d MlxDevice) -> Self {
+        Self {
+            device,
+            registry: KernelRegistry::new(),
+            blocks: None,
+            dense: None,
+        }
+    }
+
+    pub fn pass(&mut self) -> Result<Pass<'_, 'd>> {
+        Ok(Pass {
+            encoder: self.device.command_encoder()?,
+            sent: Vec::new(),
+            gpu: self,
+        })
+    }
+}
+
+/// Command buffers in submission order. All of them end before the pass
+/// does, also after an error: their scratch belongs to the graph.
+pub(super) struct Pass<'g, 'd> {
+    gpu: &'g mut Gpu<'d>,
+    encoder: CommandEncoder,
+    sent: Vec<CommandEncoder>,
+}
+
+impl Drop for Pass<'_, '_> {
+    fn drop(&mut self) {
+        for command in &self.sent {
+            let _ = command.wait_until_completed();
+        }
+    }
+}
+
+impl Pass<'_, '_> {
+    /// Start what is encoded so far.
+    pub fn send(&mut self) -> Result<()> {
+        let next = self.gpu.device.command_encoder()?;
+        let mut command = std::mem::replace(&mut self.encoder, next);
+        command.commit();
+        self.sent.push(command);
+        Ok(())
+    }
+
+    pub fn sent(&self) -> usize {
+        self.sent.len()
+    }
+
+    /// The first `count` commands are complete and their results can be read.
+    pub fn wait(&mut self, count: usize) -> Result<()> {
+        for command in self.sent.drain(..count.min(self.sent.len())) {
+            command.wait_until_completed()?;
+        }
+        Ok(())
+    }
+
+    pub fn barrier(&mut self) {
+        self.encoder.memory_barrier();
+    }
+
+    pub fn run(
+        &mut self,
+        name: &'static str,
+        params: [usize; 4],
+        buffers: &[(u64, &B, usize)],
+        size: Size,
+    ) -> Result<()> {
+        let Gpu {
+            device, registry, ..
+        } = &mut *self.gpu;
+        if !registry.is_cached(name) {
+            registry.register_source(name, SOURCE);
+        }
+        let params = params.map(|p| p as u32);
+        let mut args = vec![(0, KernelArg::Bytes(bytemuck::cast_slice(&params)))];
+        args.extend(buffers.iter().map(|&(i, b, at)| {
+            (i, KernelArg::BufferWithOffset(b, b.byte_offset() + (at * b.dtype().size_of()) as u64))
+        }));
+        let pipeline = registry.get_pipeline(name, device.metal_device())?;
+        let three = |w: usize, h: usize| MTLSize::new(w as u64, h as u64, 1);
+        match size {
+            Size::Threads(w, h, group) => {
+                self.encoder
+                    .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
+            }
+            Size::Groups(w, h, group) if name.starts_with("q4_attend") => {
+                self.encoder.encode_threadgroups_with_args_and_shared(
+                    pipeline,
+                    &args,
+                    &[(0, 32 * 256 * 2)],
+                    three(w, h),
+                    three(group, 1),
+                );
+            }
+            Size::Groups(w, h, group) => {
+                self.encoder.encode_threadgroups_with_args(
+                    pipeline,
+                    &args,
+                    three(w, h),
+                    three(group, 1),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `y[rows, w.rows] = x[rows, w.width] * w`
+    pub fn lin(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        let Gpu {
+            device, registry, ..
+        } = &mut *self.gpu;
+        let enc = &mut self.encoder;
+        let (m, n, k) = (rows as u32, w.rows as u32, w.width as u32);
+        match w.ty {
+            GgmlType::F32 if rows <= ROWWISE => {
+                dispatch_dense_matvec_f32_rows(enc, registry, device, x, &w.data, y, m, n, k)?
+            }
+            GgmlType::F32 => dense_matmul_f32_f32_tensor(
+                enc,
+                registry,
+                device,
+                &w.data,
+                x,
+                y,
+                &DenseMmF32F32Params {
+                    m,
+                    n,
+                    k,
+                    src0_batch: 1,
+                    src1_batch: 1,
+                },
+            )?,
+            GgmlType::BF16 => {
+                let product = match rows {
+                    1 => dense_gemv_bf16_f32,
+                    2..=ROWWISE => dense_gemv_bf16_f32_tiled4,
+                    _ => dense_matmul_bf16_f32_tensor,
+                };
+                product(
+                    enc,
+                    registry,
+                    device,
+                    &w.data,
+                    x,
+                    y,
+                    &DenseMmBf16F32Params {
+                        m,
+                        n,
+                        k,
+                        src0_batch: 1,
+                        src1_batch: 1,
+                    },
+                )?
+            }
+            ggml_type => quantized_matmul_ggml(
+                enc,
+                registry,
+                device,
+                x,
+                &w.data,
+                y,
+                &GgmlQuantizedMatmulParams { m, n, k, ggml_type },
+            )?,
+        }
+        Ok(())
+    }
+
+    /// Eight products per row with the experts in `ids`. `slotted` input has
+    /// a row for each of them.
+    pub fn experts(
+        &mut self,
+        w: &Bank,
+        x: &B,
+        ids: &B,
+        y: &B,
+        rows: usize,
+        slotted: bool,
+    ) -> Result<()> {
+        let Gpu {
+            device,
+            registry,
+            blocks,
+            dense,
+        } = &mut *self.gpu;
+        let enc = &mut self.encoder;
+        let small = rows <= SMALL;
+        if matches!(w.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32) {
+            if !small && dense.as_ref().is_none_or(|s| (s.max_tokens() as usize) < rows) {
+                *dense = Some(DenseMatmulIdScratch::new(device, 256, rows as u32)?);
+            }
+            dense_matmul_id(
+                enc,
+                registry,
+                device,
+                &w.data,
+                x,
+                ids,
+                y,
+                dense.as_ref().filter(|_| !small),
+                &DenseMatmulIdParams {
+                    m: rows as u32,
+                    n: w.rows as u32,
+                    k: w.width as u32,
+                    top_k: 8,
+                    n_experts: 256,
+                    expert_stride_bytes: w.stride as u64,
+                    input_layout: if slotted {
+                        DenseMatmulIdInputLayout::Slotted
+                    } else {
+                        DenseMatmulIdInputLayout::SharedPerToken
+                    },
+                    id_multiplicity: DenseMatmulIdMultiplicity::DistinctPerToken,
+                    route: if small {
+                        DenseMatmulIdRoute::Direct
+                    } else {
+                        DenseMatmulIdRoute::GroupedPrefill
+                    },
+                },
+            )?;
+            return Ok(());
+        }
+        let mut params = GgmlQuantizedMatmulIdParams {
+            n_tokens: rows as u32,
+            top_k: 8,
+            n: w.rows as u32,
+            k: w.width as u32,
+            n_experts: 256,
+            expert_stride: w.stride as u64,
+            ggml_type: w.ty,
+        };
+        if small {
+            if slotted {
+                (params.n_tokens, params.top_k) = (8 * params.n_tokens, 1);
+            }
+            quantized_matmul_id_ggml_mv(enc, registry, device, x, &w.data, ids, y, &params)?;
+            return Ok(());
+        }
+        if blocks.as_ref().is_none_or(|s| (s.capacity_n_tokens() as usize) < rows) {
+            *blocks = Some(IdMmScratch::alloc(device, 256, rows as u32)?);
+        }
+        let scratch = blocks.as_mut().context("Qwen4 expert schedule")?;
+        // The previous product may still read the schedule this one builds.
+        enc.memory_barrier();
+        let product = if slotted {
+            quantized_matmul_id_ggml_pooled_slotted
+        } else {
+            quantized_matmul_id_ggml_pooled
+        };
+        product(enc, registry, device, x, &w.data, ids, y, scratch, &params)?;
+        Ok(())
+    }
+}

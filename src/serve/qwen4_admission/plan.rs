@@ -6,16 +6,14 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-// L2 admits one serialized graph and reader with a bounded prefill window.
-// Slots can all have outstanding transactions, including at a speculative cut.
-const WINDOW: usize = 128;
-const SERIAL_WINDOW: usize = 256;
-const CUTS: usize = 8;
+// L2 admits one serialized graph and reader with a bounded window.
+// Slots can all have outstanding transactions.
+const CUTS: usize = 4;
 
-// Keep one window of editable suffix on multi-window prompts. Count back
+// Keep 128 rows of editable suffix on multi-window prompts. Count back
 // from the end, not from a grid boundary: prompts can have ragged tails.
 pub(in crate::serve) fn ancestor_cut(prompt: usize) -> Option<usize> {
-    (prompt > SERIAL_WINDOW + 1).then(|| prompt - WINDOW)
+    (prompt > 257).then(|| prompt - 128)
 }
 
 pub(super) fn mark_count(context: usize) -> usize {
@@ -63,7 +61,7 @@ pub(super) fn geometry(model: &files::Descriptor) -> Result<cache::Plan> {
         numerics: domain("qwen4exp.bf16.f32-recurrent"),
         precision: cache::Precision::Bf16,
         sampling: domain("qwen4exp.l2.provisional-codecs"),
-        native_mtp: None,
+        native_mtp: model.draft,
         external_draft: None,
         steering: Vec::new(),
         graft: None,
@@ -128,7 +126,7 @@ impl Slot {
                 Recurrent(_) => &mut slot.recurrent_f32,
                 Convolution(_) | PleConvolution => &mut slot.convolution,
                 Positions(_) | PleHashes => &mut slot.positions_and_hashes,
-                PreMixer | MtpHidden => &mut slot.draft_and_capture,
+                PreMixer => &mut slot.draft_and_capture,
                 Extension(_) => &mut slot.provisional_codecs,
             };
             *component += n as u64;
@@ -216,9 +214,7 @@ fn sum(terms: &[u64]) -> Result<u64> {
 
 fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
     super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
-    let tokens = context
-        .min(if slots == 1 { SERIAL_WINDOW } else { WINDOW })
-        .min(mlx_native::ops::grouped_delta::MAX_ROWS as usize);
+    let tokens = context.min(crate::inference::models::qwen4exp::forward::WINDOW);
     Ok(ple::Envelope {
         budget,
         tokens,

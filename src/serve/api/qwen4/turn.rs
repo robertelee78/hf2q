@@ -1,7 +1,6 @@
 //! A request owns one decoder, output reservation and clock across every
 //! scheduling cut. Never reconstruct grammar, penalties or RNG on resume.
 use super::*;
-use anyhow::Context;
 
 pub(super) struct Turn {
     pub id: String,
@@ -45,49 +44,6 @@ impl Job {
         })
     }
 
-    pub(super) fn run(self, graph: &mut impl Graph) -> Result<()> {
-        let mut turn = self.begin()?;
-        if turn.cancelled() {
-            turn.end(None);
-            return Ok(());
-        }
-        let result = (|| {
-            let (cached, mut row) = graph.prefill(&turn.decoder.req, &|| turn.cancelled())?;
-            ensure!(
-                cached < turn.decoder.req.prompt.len(),
-                "invalid cached Qwen4 prefix"
-            );
-            turn.cached = cached;
-            loop {
-                if let Some(done) = turn.consume(row)? {
-                    return Ok::<_, anyhow::Error>(done);
-                }
-                let id = *turn
-                    .decoder
-                    .generated
-                    .last()
-                    .context("missing Qwen4 token")?;
-                row = graph.decode(id, &turn.decoder.req, &|| turn.cancelled())?;
-            }
-        })();
-        let commit = result.is_ok() && !turn.cancelled();
-        graph.finish(commit)?;
-        match result {
-            Ok(event) => {
-                turn.end(commit.then_some(event));
-                Ok(())
-            }
-            Err(error) => {
-                let cancelled = turn.cancelled();
-                turn.end(None);
-                if cancelled {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }
-        }
-    }
 }
 
 impl Turn {
@@ -97,10 +53,10 @@ impl Turn {
             || self.timeout != 0 && self.start.elapsed().as_secs() >= self.timeout
     }
 
-    pub fn consume(&mut self, row: &mut [f32]) -> Result<Option<GenerationEvent>> {
+    pub fn consume(&mut self, row: &mut [f32]) -> Result<(u32, Option<GenerationEvent>)> {
         ensure!(!self.cancelled(), "cancelled Qwen4 generation");
         let decode = *self.decode.get_or_insert_with(Instant::now);
-        let (_, finish) = self.decoder.step(&self.vocab, row, |event| {
+        let (id, finish) = self.decoder.step(&self.vocab, row, |event| {
             self.first
                 .get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.0);
             self.tx
@@ -108,7 +64,7 @@ impl Turn {
                 .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
         })?;
         ensure!(!self.cancelled(), "cancelled Qwen4 output");
-        Ok(finish.map(|finish_reason| GenerationEvent::Done {
+        let done = finish.map(|finish_reason| GenerationEvent::Done {
             finish_reason,
             prompt_tokens: self.decoder.req.prompt.len(),
             completion_tokens: self.decoder.generated.len(),
@@ -121,7 +77,8 @@ impl Turn {
                 total_time_secs: Some(self.start.elapsed().as_secs_f64()),
                 ..Default::default()
             },
-        }))
+        });
+        Ok((id, done))
     }
 
     pub fn end(self, done: Option<GenerationEvent>) {

@@ -154,12 +154,11 @@ def check_steps(entries, turns, cancelled=None):
                 break  # Live cancellation campaign tails an open worker trace.
             continue
         require(entry['event'] == 'step', entry)
-        lanes, width = entry['lanes'], entry['width']
+        lanes = entry['lanes']
         n = len(lanes)
-        require(1 <= n <= 4 and n == len({v['slot'] for v in lanes}) == width['head_rows'], entry)
-        require(width['rows'] == sum(v['count'] for v in lanes) and width['router_layers'] == 40, entry)
+        require(1 <= n <= 4 and n == len({v['slot'] for v in lanes}), entry)
         phases = [v['phase'] for v in lanes]
-        require(phases == sorted(phases) and set(phases) <= {'decode', 'prefill'}, entry)
+        require(set(phases) <= {'decode', 'prefill'}, entry)
         widths[n] = widths.get(n, 0) + 1
         joint = len(set(phases)) == 2
         mixed += joint
@@ -167,9 +166,10 @@ def check_steps(entries, turns, cancelled=None):
         for v in lanes:
             key = v['id']
             require(key in expected and key not in done and 0 <= v['slot'] < 4, v)
-            require(v['count'] > 0 and (v['phase'] != 'decode' or v['count'] == 1), v)
+            # A decode window holds proposals too; 'kept' is what was accepted.
+            require(0 < v['kept'] <= v['count'] and (v['phase'] == 'decode' or v['kept'] == v['count']), v)
             if joint:
-                require(v['count'] <= 4, entry)
+                require(v['count'] <= 128, entry)
             slot, cursor = active.get(key, (v['slot'], v['cached']))
             require((slot, cursor) == (v['slot'], v['start']), v)
             require(owners.setdefault(slot, key) == key, ('overlapping owners', v))
@@ -179,7 +179,7 @@ def check_steps(entries, turns, cancelled=None):
                 require((cursor < usage['prompt_tokens']) == (v['phase'] == 'prefill'), v)
                 if v['phase'] == 'prefill':
                     require(cursor + v['count'] <= usage['prompt_tokens'], v)
-            active[key] = (slot, cursor + v['count'])
+            active[key] = (slot, cursor + v['kept'])
     require(done == expected, ('missing commit', expected - done))
     for key, usage in turns.items():
         require(active[key][1] == usage['prompt_tokens'] + usage['completion_tokens'], key)

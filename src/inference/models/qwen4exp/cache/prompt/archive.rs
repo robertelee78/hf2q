@@ -59,7 +59,7 @@ impl Index {
     }
 
     fn tail_bytes(&self, plan: &Plan) -> usize {
-        Part::tail(self.cuts[0]).bytes(plan)
+        Part::tail(plan, self.cuts[0]).bytes(plan)
             + self.cuts[1..]
                 .iter()
                 .map(|&n| image::undo_bytes(plan, n))
@@ -99,15 +99,16 @@ impl Journal {
             .max();
         let Some((_, i)) = best else { return Ok(false) };
         let mut root = roots.swap_remove(i);
-        let page_bytes = Part::page(0).bytes(&cache.plan);
+        let plan = cache.plan.clone();
         for (i, &hash) in root.index.pages.iter().enumerate() {
+            let page = Part::page(&plan, i);
             self.store
-                .read_page(hash, page_bytes, |src| Part::page(i).fill(cache, src))?;
+                .read_page(hash, page.bytes(&plan), |src| page.fill(cache, src))?;
         }
         let cuts = root.index.cuts;
         let [prompt, ancestor] = marks;
         root.load(root.index.tail_bytes(&cache.plan), |src| {
-            Part::tail(cuts[0]).fill(cache, src)?;
+            Part::tail(&plan, cuts[0]).fill(cache, src)?;
             image::read_mark(src, &cache.plan, prompt, cuts[1])?;
             image::read_mark(src, &cache.plan, ancestor, cuts[2])
         })?;
@@ -154,21 +155,22 @@ impl Journal {
             tail: [0; 32],
         };
         let tail = index.tail_bytes(plan);
-        let size = Part::page(0).bytes(plan);
         let extra = full
             .checked_sub(self.pages.len())
             .context("stale Qwen4 disk lineage")?;
+        // The first page is the smallest one.
+        let size = extra * Part::page(plan, 1).bytes(plan);
         self.store
-            .admit(&roots, (Index::bytes(n) + tail + extra * size) as u64)?;
+            .admit(&roots, (Index::bytes(n) + tail + size) as u64)?;
         index.pages.extend_from_slice(&self.pages);
         for i in self.pages.len()..full {
-            index.pages.push(
-                self.store
-                    .page(size, |dst| Part::page(i).emit(cache, dst))?,
-            );
+            let page = Part::page(plan, i);
+            index
+                .pages
+                .push(self.store.page(page.bytes(plan), |dst| page.emit(cache, dst))?);
         }
         self.store.publish(slot, &mut index, tail, |dst| {
-            Part::tail(n).emit(cache, dst)?;
+            Part::tail(plan, n).emit(cache, dst)?;
             for (mark, &rows) in marks.iter().zip(&cuts[1..]) {
                 if rows != 0 {
                     dst.write_all(&mark.bytes)?;

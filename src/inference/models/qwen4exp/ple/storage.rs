@@ -1,5 +1,5 @@
 use super::admission::{BLOCK, STACK};
-use super::{check, filled, uncached, Descriptor, Envelope, Placement, HEADS};
+use super::{check, filled, Descriptor, Envelope, Placement, HEADS};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
@@ -17,8 +17,6 @@ pub struct Timing {
     pub overlap_ns: u64,
     pub selected_bytes: usize,
     pub pread_payload_bytes: usize,
-    #[cfg(test)]
-    pub completed_preads_during_layer: usize,
 }
 
 pub(super) enum Storage {
@@ -172,7 +170,6 @@ impl Storage {
         device: Option<&MlxDevice>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        uncached(source.table.file())?;
         match placement {
             Placement::Cpu => {
                 let mut data = filled(source.hash.extent()? * source.table.row_bytes, 0u8)?;
@@ -224,10 +221,6 @@ impl Storage {
             Ok((begin, Instant::now()))
         };
         let width = source.width;
-        #[cfg(test)]
-        let progress = std::sync::atomic::AtomicUsize::new(0);
-        #[cfg(test)]
-        let mut completed_preads_during_layer = 0;
         let (read, native, pread_payload_bytes) = match self {
             Self::SsdPrefetch(pool) => {
                 let stop = AtomicBool::new(false);
@@ -244,8 +237,6 @@ impl Storage {
                     .zip(&mut clocks);
                 let native = pool.in_place_scope(|scope| {
                     let (stop, failed) = (&stop, &failed);
-                    #[cfg(test)]
-                    let progress = &progress;
                     dispatch(scope, rows.len() == 1, move |scope| {
                         for ((ids, values), clock) in lanes {
                             scope.spawn(move |_| {
@@ -259,20 +250,12 @@ impl Storage {
                                         stop.store(true, Ordering::Release);
                                         break;
                                     }
-                                    #[cfg(test)]
-                                    progress.fetch_add(1, Ordering::Release);
                                 }
                                 *clock = Some((begin, Instant::now()));
                             });
                         }
                     });
-                    #[cfg(test)]
-                    let before = progress.load(Ordering::Acquire);
                     let native = run_layer();
-                    #[cfg(test)]
-                    {
-                        completed_preads_during_layer = progress.load(Ordering::Acquire) - before;
-                    }
                     if native.is_err() {
                         stop.store(true, Ordering::Release);
                     }
@@ -322,8 +305,6 @@ impl Storage {
                 .as_nanos() as u64,
             selected_bytes,
             pread_payload_bytes,
-            #[cfg(test)]
-            completed_preads_during_layer,
         })
     }
 }
