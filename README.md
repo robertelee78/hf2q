@@ -396,6 +396,13 @@ a zero or omitted budget retains the ordinary unbounded-budget meaning.
 Cache writes are best effort: a crash can cost the last turn's reuse and
 require that turn to be read again; conversation history is not lost.
 
+Streaming tool calls announce each call's ID and name as soon as its header is
+known. Validated arguments follow when that call closes, without waiting for
+other parallel calls. If the token limit interrupts a call, SSE can show its
+header without arguments; unary output carries an empty arguments string.
+The response ends with `finish_reason: "length"`; do not execute that
+incomplete call.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
 and accepts 1-8 on supported generic serving families; some families

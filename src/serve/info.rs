@@ -69,6 +69,7 @@ pub fn cmd_info(
     report_rejection: bool,
 ) -> Result<()> {
     args.validate_experimental_modifiers()?;
+    args.model = crate::inference::gguf_storage::operand(&args.model);
     super::qwen4_admission::select(&args.model, &mut args.planning.experimental_qwen4_ple);
     if args.planning.experimental_qwen4_ple.is_some() {
         return super::qwen4_admission::info(&args, operator_defaults);
