@@ -7,9 +7,10 @@
 - **Depends on:** ADR-063, ADR-067, ADR-068
 - **Amends when the named task lands:** ADR-053/054 GLP sites/modes (F1), ADR-059 graft schemas (F2/F3), ADR-065 grafted joint lanes and sampled-speculation exclusions (D2/D4/F4), ADR-062 controls (E2), ADR-067 adapters (D2/D4), and shipping/family matrices (Q3/Q4).
 - **Related:** ADR-004, ADR-012, ADR-013, ADR-017, ADR-033, ADR-040, ADR-050, ADR-052, ADR-053, ADR-054, ADR-056, ADR-057, ADR-059, ADR-061, ADR-062, ADR-065, ADR-066, ADR-070
-- **Planned release:** v0.1.38; scheduling is not implementation, acceptance or publication evidence. Qwen4 and Inkling need not ship together. A qualification slip re-plans its milestone/version; it never gates unrelated releases or the v0.1.39 handoff.
+- **Planned release:** v0.1.40 (milestone 17), together with Inkling 2 Mini, by owner direction of 2026-12-22. Scheduling is not implementation, acceptance or publication evidence.
+- **Amendment (2026-12-22, v0.1.40 plan):** planned release is v0.1.40 (milestone 17). Section A adds two missing pieces: moving the finished code from `integrate/v0.1.38` onto main, and loading Qwen4 GGUFs from any publisher. AGENTS.md "What hf2q is for" overrides any text here that admits only hf2q's own files. C3's quality rule is corrected because the preserved source fails the present limit itself. The owner requires Qwen4 to match mlx-serve's speed and to work well in omp with `--glp` and caching before release; video and 1M context stay in v0.1.40. F2 and F3 (KV grafts) move to v0.1.41 and no longer block F4 or Q1-Q4; the text below that says grafts are never omitted describes the whole program, not v0.1.40. The published-file facts were read from real file headers on 2026-12-22; no such file has been served by hf2q.
 - **Audit baseline:** hf2q `85a947f5981ed765d31613bbae78de72ed21e6fb`, published `mlx-native =0.27.2`.
-- **Design review:** Anthropic `claude-opus-5-5`, 2026-12-11 — PASS; [review scope, hashes and dispositions](../research/new-family-design-review-2026-12-11.md).
+- **Design review:** Anthropic `claude-opus-5-5`, 2026-12-11 — PASS; [review scope, hashes and dispositions](../research/new-family-design-review-2026-12-11.md). OpenAI Codex amendment review of the v0.1.40 plan, 2026-12-22 — PASS after five rounds; [record](../research/v0140-plan-review-2026-12-22.md).
 
 ## Context and source authority
 
@@ -62,6 +63,40 @@ P1 MUST evaluate sparse QSA/index selection and attention kernels, correctly gro
 ### Shared schema integration contract
 
 One integration owner serializes shared-schema changes across ADR-066/069/070. The independently executable schema tasks are ADR-066 F1s (GLP envelope), ADR-066 F3s (graft container/region envelope), and ADR-069 D4s (DFlash2 descriptor). Each has only its declared reference/oracle and existing-reader protection prerequisites, not the F1/F3/D4 runtime, serving, media or hardware predecessors. Each delivers a separately reviewed schema subcommit/version; family contributions require their own source/oracle locks before handoff. Consumers list that schema task/version as their external blocker, never the later runtime owner task. D4s is unconditional regardless of any family's drafter compatibility verdict, including requested cross-family fields. One family's site/mode admission never changes another family's policy; Qwen4 add mode cannot open DeepSeek add mode. No parallel container/descriptor convention is permitted. Schema-only tasks freeze existing reader/control fixtures before edits and cannot open runtime admission; actual family consumers retain their existing-family hardware protections.
+
+## A. Main-branch integration and ordinary files
+
+### A1. Move the Qwen4 and Inkling code onto main
+
+Outcome: The finished Qwen4 and Inkling 2 Mini work is on main without changing any shipped family.
+Requirement: Port `origin/integrate/v0.1.38` (`56d71319`, 226 commits) onto current main for both ADR-069 and ADR-070. Main has moved 372 commits since they split, and a trial merge has 19 conflicts. Keep main's behavior where both sides changed serving, GLP discovery or download code. Leave both families behind their experimental flags. First recover the commits cited on issues but absent from GitHub (`33c46d9a`, `19179d23`, `368df756`) (they exist on the M5 Max, along with other unpushed branches), sort each unpushed branch into keep, superseded or failed, and settle open pull requests 1178 and 1336.
+Acceptance:
+- Every integration commit is on main or listed with the reason it was left out. Failed experiments and machine-local evidence stay off main.
+- Before the port, record the binary, files, prompts and settings. Flash-1214, Qwen 3.6/3.8 and Gemma 4 then each complete the same real omp task before and after. Greedy output is identical, and the median of five alternating pairs is no more than 1% slower.
+- Qwen4 and Inkling run on main at least as well as on the integration branch, on the same machine and files.
+- The published mlx-native version is pinned; no local override is used.
+Validation: Before-and-after runs of the real binary on the named families, plus independent review of the conflict resolutions.
+Repository ownership: hf2q/integration owner.
+Predecessors: None.
+Priority: High.
+Delivery boundary: Merged to main for v0.1.40.
+
+### A2. Load Qwen4 files from any publisher
+
+Outcome: Users run the Qwen4-35B-A3B GGUF they already have.
+Requirement: Read and write the established `qwen4exp` tensor names. hf2q's current names differ for the joined Gated DeltaNet inputs (`attn_qkv_gate`, `ssm_beta_alpha`), the joined branch projections (`hc_attn_down_inject`, `hc_ffn_down_inject`) and the experts (`ffn_gate_exps`, `ffn_up_exps`), so popular files do not load and hf2q's own output would not open elsewhere. The [tensor layout findings](../research/v0140-tensor-layouts-2026-12-22.md) list each difference read from the converter source; hosted file contents still need checking. This is a layout change, not only a rename. For each joined tensor, record axis order, join order, split sizes and storage-block boundaries, expert slicing, and the matching metadata and companion names, taken from the pinned converter's source and checked against decoded values. `src/convert/arch/qwen4exp/catalog.rs` writes separate `ssm_alpha`/`ssm_beta`, and `forward/gdn.rs`, `forward/moe.rs` and `forward/mixer.rs` read hf2q's layout directly, so conversion and the graph both change. No Qwen4 profile has shipped, so replace hf2q's names rather than support both in writing. Identify the model by architecture, geometry and tensors. Drop the source hash, bundle and receipt requirements from loading. Accept any storage type that has a reader and kernel for its role, split or single files, and separate `mtp-*` drafter and projector files. The per-layer n-gram table is in its own shard in the sampled files and may be IQ4_NL.
+Acceptance:
+- Unsloth UD-Q4_K_XL (36.2 GB) and ggml-org Q4_K_M (32.9 GB) each complete a real multi-turn omp coding task with tools and prefix reuse.
+- Three separate checks. (1) hf2q's own preserved-value control still equals the official source values exactly. (2) Each public file is decoded independently, with its own scales, rounding and storage types, and hf2q's reader gives the same values. (3) With those decoded values, hf2q's layer outputs match the independent reference graph within B3's limits. Quality against the control is then measured end to end. An exact match between a public BF16 file and the source is claimed only for tensors whose source values BF16 can hold.
+- A file hf2q converts passes the same load path and answers correctly in a peer revision first shown to run the public files; that revision is recorded before the work starts. Any source value the shared layout cannot hold is listed, and C2's preserved-value control is kept.
+- The files tested are recorded by revision and SHA-256 of every shard, starting with `unsloth/Qwen4-35B-A3B-GGUF@3260a77d6f04ad2a5b227b1915b6a1d148140fad` and `ggml-org/Qwen4-35B-A3B-GGUF@3491e7cd686ae33d406931faf76db98fc6cb9c06`. The converter revision and the peer command shown to run them are recorded before the work starts.
+- A renamed file and a fine-tune of the same shape load. A damaged, incomplete or unreadable-type file is refused with the reason.
+- A missing drafter or projector gives one line and the model still serves.
+Validation: Real `serve` and omp runs on the two named files, and a peer load of hf2q's own output.
+Repository ownership: hf2q, and mlx-native for any missing storage reader.
+Predecessors: A1.
+Priority: High.
+Delivery boundary: Merged to main for v0.1.40.
 
 ## B. References, oracle and frozen acceptance
 
@@ -150,7 +185,7 @@ Delivery boundary: Converter and provenance/publication proof merged to main.
 Outcome: Q8_0 and Q4_K_M artifacts and table/companion precision are honest, useful owned conversion outputs.
 Requirement: Define complete tensor-class policies, protect router/GR/PLE controls, and collect any needed native per-expert calibration through the owned forward path; table quantization and draft/projector loss remain separately identified.
 Acceptance:
-- Fixed-input codec proofs, expert slicing and actual convert→load checks pass; quantization loss is measured against C2's preserved-value control using B3 quality/task bounds.
+- Fixed-input codec proofs, expert slicing and actual convert→load checks pass; quantization loss is measured against C2's preserved-value control using B3 quality/task bounds. A bound the C2 control itself fails is invalid as a gate: replace it, before looking at further candidate results, with a bound derived from the control's own run-to-run variation and small controlled perturbations, sealed by an independent reviewer and approved by the owner on this issue as the amendment B3 requires, judge profiles by coding-task results and measured loss against the control, and keep the original failures on record.
 - No third-party prequant download, implicit imatrix or unchanged-body “lossless” claim satisfies conversion. Profile/model/cache identities stay distinct.
 Validation: Actual conversion outputs and teacher-forced/coding/media consumer comparisons with independent source-value and quality verdicts; held profiles remain experimental.
 Repository ownership: hf2q.
@@ -455,7 +490,8 @@ Acceptance:
 Validation: Independent producer/reference attention consumer over small boundary fixtures followed by exact-target bank provenance and quality receipts; producer remains developer-only.
 Repository ownership: hf2q contract; developer producer tooling.
 Predecessors: B2, G2, B3, B4.
-Priority: High.
+Priority: Low.
+Scheduled release: v0.1.41 (owner decision 2026-12-22).
 Delivery boundary: Reviewed schema/producer and artifact-quality evidence merged; large banks remain local.
 
 ### F3. Serve grafts with complete cache and draft recovery
@@ -468,19 +504,21 @@ Acceptance:
 Validation: Actual `info --kv-graft`, `serve` unary/SSE and disk-restart/cached-suffix/partial-acceptance consumers against F2 and same-bank target controls.
 Repository ownership: hf2q; mlx-native splice/read primitives.
 Predecessors: F2, G3, E3, B4, D2, D4, V2.
-Priority: High.
+Priority: Low.
+Scheduled release: v0.1.41 (owner decision 2026-12-22).
 Delivery boundary: Native graft execution and independent recovery/quality receipts merged.
 
 ### F4. Qualify the complete modifier/speculation matrix
 
 Outcome: GLP, GCD and KV-grafting remain functional together with every applicable qualified decoder.
 Requirement: Exercise modifiers individually and together with native MTP, each compatible external/proposal route and non-speculative controls; verify against the **modified** target policy, not unsteered/ungrafted logits.
+For v0.1.40 this covers GLP and GCD on every route, with the fast routes kept on under `--glp`; graft combinations follow F3.
 Acceptance:
 - Same-policy greedy decisions and constrained sampled law, exact reject/commit, zero/live/disable controls, media/tool-result continuations, four-agent isolation and cached/disk recovery hold.
 - Real coding/tool/media outcomes, semantic TTFT/gaps/fairness, cached tokens, memory and makespan retain B3 quality and resource bounds. A peer without modifiers is labelled unmatched for those cells.
 Validation: Recorded real omp multi-turn and raw-wire consumers plus modified-target spec A/Bs, independently reviewed; startup flags and synthetic banks are not full product proof.
 Repository ownership: hf2q.
-Predecessors: F1, F3, D2, D4, V2.
+Predecessors: A1, F1, D2, D4, V2.
 Priority: High.
 Delivery boundary: Complete feature-composition qualification receipts merged.
 
@@ -490,32 +528,34 @@ Delivery boundary: Complete feature-composition qualification receipts merged.
 
 Outcome: Each offered profile solves real coding/media tasks with valid OpenAI/tool/cache semantics.
 Requirement: Apply B3 teacher-forced/layer and held-out task-quality gates to C2/C3 artifacts; run pinned isolated omp through a recording proxy for at least six resumed turns and an actual code/test outcome, one/four agents, all required F4 modes and long-context cells.
+The files tested include A2's two public files as well as hf2q's own. Qualification uses the ADR-066 R13 candidate, which already has the experimental flag lifted and the proposed defaults applied. Main keeps the flag until Q3 passes.
 Acceptance:
 - Correct semantic tool names/arguments, result continuation, valid unary/SSE/[DONE], structured constraints, reasoning channels, no control leaks, prefix reuse and cancellation/recovery pass; failures/truncation remain failures.
 - Exact model/companion/binary/native/host/settings identities and per-turn cached tokens/semantic TTFT are bound; matched peers run the same real task without disabling their working fast paths.
 Validation: Actual ordinary CLI/API/omp consumers and independent artifact/layer/quality/raw-wire verdicts, including existing-family regressions for shared changes.
 Repository ownership: hf2q.
-Predecessors: C3, G4, P1, F4.
+Predecessors: A2, C3, G4, P1, F4; cross-ADR predecessor ADR-066 R13.
 Priority: High.
 Delivery boundary: Independently accepted exact-artifact quality/agentic receipts merged.
 
 ### Q2. Select fastest qualified defaults and preserve controls
 
 Outcome: Ordinary Qwen4 serving automatically uses its best qualified correct route within admitted resources.
-Requirement: Apply ADR-068 using loaded geometry/storage/tokenizer/profile/host and measured workload envelope, preserve explicit spec-off/native/external/feature controls and explain withheld switches. Automatic companion retrieval obeys normal download/identity policy; absent optional acceleration retains the qualified target route, never another engine.
+Requirement: The automatic policy below is implemented before ADR-066 R13 and is part of its candidate; this story measures it there and approves or rejects it. Apply ADR-068 using loaded geometry/storage/tokenizer/profile/host and measured workload envelope, preserve explicit spec-off/native/external/feature controls and explain withheld switches. Automatic companion retrieval obeys normal download/identity policy; absent optional acceleration retains the qualified target route, never another engine.
 Acceptance:
 - The required declared 1M envelope has passing G4 quality/resource receipts; a milestone slip cannot waive it. Cold and cached requests actually engage the selected decoder with paired target/draft state; modifier policy is never disabled for speed or incompatible cache reuse.
+- On the same real omp task, with correct results, for one and four agents on the same machine, hf2q's median prefill and median decode are each at least those of mlx-serve's best Qwen4 configuration with no noise discount, first-token and cached-turn latency stay within B3's latency allowance, and the median paired ratio of total task time is at most 1.00. Missing this blocks v0.1.40. `--glp` keeps the fast routes, and its cost is reported.
 - At least five paired warmed runs per frozen cell establish complete-task and stage performance versus valid same-policy peers and controls, preserving quality, semantic latency/fairness and resource limits. No noisy acceptance-only heuristic changes policy mid-generation.
 Validation: Ordinary no-performance-flag `serve` and request-local runtime evidence, kill-switch/explicit-route consumers, and replayable independently judged performance receipts.
 Repository ownership: hf2q.
 Predecessors: Q1, P1, F4.
 Priority: High.
-Delivery boundary: Qualified automatic policy and exact-artifact performance evidence merged.
+Delivery boundary: Verdict on the candidate's automatic policy and exact-artifact performance evidence merged. A policy change re-freezes the candidate.
 
 ### Q3. Add protected family and feature release gates
 
 Outcome: Future releases cannot silently drop Qwen4 or regress existing families' key capabilities.
-Requirement: Extend the production/r2c/agentic/cache/speculation/GLP/graft matrices with exact Qwen4 artifacts and qualified modes; preserve every previously supported family's gates and model identities. Integrate canonical launcher/preflight and supervisor cleanup.
+Requirement: Give the final verdict on the ADR-066 R13 candidate. Its flag removal and gates were implemented before the freeze; approval merges that exact runtime state. Extend the production/r2c/agentic/cache/speculation/GLP/graft matrices with exact Qwen4 artifacts and qualified modes; preserve every previously supported family's gates and model identities. Integrate canonical launcher/preflight and supervisor cleanup.
 Acceptance:
 - Exact packed clean-registry candidate passes required static/hosted/native/real-artifact gates with no wrong-family substitution, ignored hardware evidence or weakened thresholds.
 - Modifier combinations, cached draft continuity and four-agent physical execution are proven at their real consumer boundary; unfinished/new profiles remain gated rather than globally opened.
@@ -523,7 +563,7 @@ Validation: Protected release qualification of the exact candidate and artifact 
 Repository ownership: hf2q/integration owner.
 Predecessors: Q2.
 Priority: High.
-Delivery boundary: Gate integration and passing exact-artifact receipts merged.
+Delivery boundary: Release gates, the pre-publication verdict on the signed candidate and that candidate's exact runtime state merged, which removes the flag on main. ADR-066 R11 waits for it.
 
 ### Q4. Document and publish qualified Qwen4 support
 
@@ -531,15 +571,16 @@ Outcome: Users receive the qualified complete feature surface with honest hardwa
 Requirement: Update README, architecture/onboarding, ADR-017/062 family status/controls, ADR-053/054/059/067 feature tables and shipping contract only from qualification evidence; follow ADR-061 packaging/install/update/release procedures.
 Acceptance:
 - Published documentation distinguishes source-preserving and reduced profiles, media/context/slot limits, each draft/GLP/graft compatibility and known quality effects; no unsupported dense/Flash-Next models or unpublished native pins are advertised.
+- ADR-066 R11 publishes; this story then installs the published v0.1.40 and repeats Qwen4's ordinary-use run.
 - The published non-draft release contains the independently accepted implementation with website/install/update proof. Reviewed ADRs or a merged converter are not shipped model support.
 Validation: Reader walkthrough of actual supported commands plus exact published binary install/update and representative ordinary-serving consumers under ADR-061; retain explicitly skipped hardware evidence as unqualified, never accepted.
 Repository ownership: hf2q/integration owner.
-Predecessors: Q3.
+Predecessors: Q3; cross-ADR predecessor ADR-066 R11.
 Priority: High.
-Delivery boundary: Included in a published hf2q release; v0.1.38 is the planned milestone, not a gate on unrelated releases. Re-plan scheduling explicitly if qualification slips.
+Delivery boundary: Included in the published v0.1.40 release (milestone 17). Re-plan scheduling explicitly if qualification slips.
 
 ## Sequencing and accountability
 
-One document-bound Project holds every section epic B/C/N/L/G/E/V/D/F/Q and every task above; P1 belongs with D. Stable task keys are `robertelee78/hf2q:ADR-069:<ID>`. Native tasks declare their own published-and-pinned boundary; ordinary implementation/research qualification tasks deliver at merge, while Q4 delivers at release. The Project is created only after independent cross-model-family design review. Product intent authorizes preparation, not self-approval: Ready requires that review and immutable accepted ADR bytes. Ready with unfinished predecessors is queued, not executable; no blanket session/branch marks implementations Executing or Done.
+One document-bound Project holds every section epic A/B/C/N/L/G/E/V/D/F/Q and every task above; P1 belongs with D. Stable task keys are `robertelee78/hf2q:ADR-069:<ID>`. Native tasks declare their own published-and-pinned boundary; ordinary implementation/research qualification tasks deliver at merge, while Q4 delivers at release. The Project is created only after independent cross-model-family design review. Product intent authorizes preparation, not self-approval: Ready requires that review and immutable accepted ADR bytes. Ready with unfinished predecessors is queued, not executable; no blanket session/branch marks implementations Executing or Done.
 
-B1/C1/E1 can begin as their true prerequisites permit. B2/B3 precede dependent native/numerical results; conversion and graph correctness precede serving, then draft/media/modifier integration, complete paired qualification, protected gates and release. External-candidate incompatibility does not block native MTP, but required speculation investigation, GLP, GCD and graft support are never omitted. Decisions in B3/D3/F2 are bounded evidence-backed outputs; no implementation guesses past them. Preserve failed optimization findings and source-bound proof, not model artifacts or machine-local configuration.
+For v0.1.40, every open story that changes runtime code (C3, G4, V2, D2, D4, P1, F1, F4) has A1 as a predecessor in addition to those listed in its own field; research and conversion planning do not wait. A1 comes first and A2 follows it; unfinished runtime, serving and qualification tasks land on main after A1, and Q1 qualifies A2's files as well as hf2q's own. B1/C1/E1 can begin as their true prerequisites permit. B2/B3 precede dependent native/numerical results; conversion and graph correctness precede serving, then draft/media/modifier integration, complete paired qualification, protected gates and release. External-candidate incompatibility does not block native MTP, but required speculation investigation, GLP, GCD and graft support are never omitted. Decisions in B3/D3/F2 are bounded evidence-backed outputs; no implementation guesses past them. Preserve failed optimization findings and source-bound proof, not model artifacts or machine-local configuration.
