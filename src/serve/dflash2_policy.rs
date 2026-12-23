@@ -1502,6 +1502,9 @@ fn gib(bytes: u64) -> String {
 }
 
 const MEMORY_REFUSAL: &str = "its prepared planes do not fit in memory";
+/// The fallback for storage whose scratch cannot be bounded before the load.
+const BOUND_REFUSAL: &str =
+    "hf2q cannot tell how much memory its prepared planes need with this file's weights";
 const OUTPUT_MEMORY_REFUSAL: &str =
     "its additional retained verifier-output capacity does not fit in memory";
 const OUTPUT_BOUND_REFUSAL: &str =
@@ -1513,7 +1516,7 @@ fn profile_candidate(
     profile: Option<RouteProfile>,
     refusal: &dyn Fn(&SwitchRow) -> Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
-    drop_planes: bool,
+    drop_planes: Option<&str>,
     fresh_outputs: Option<&str>,
 ) -> ResolvedRoutes {
     ResolvedRoutes::resolve(profile, &|row| {
@@ -1526,7 +1529,7 @@ fn profile_candidate(
                 }
             })
             .or_else(|| {
-                (drop_planes && !row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())
+                drop_planes.filter(|_| !row.planes.is_empty()).map(str::to_owned)
             })
     }, env)
 }
@@ -1762,7 +1765,7 @@ fn decide_route(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let mut admitted = profile_candidate(profile, &refusal, env, false, None);
+    let mut admitted = profile_candidate(profile, &refusal, env, None, None);
     // A static qualification boundary, decided from the artifact's storage
     // before the load: auto qualifies a MoE target only when its batched MoE
     // verification route is admitted. Without it every row of a 32-row
@@ -1802,7 +1805,13 @@ fn decide_route(
             ));
         }
     }
-    let mut dropped = profile_candidate(profile, &refusal, env, true, None);
+    let unpooled = profile_candidate(profile, &refusal, env, None, Some(OUTPUT_MEMORY_REFUSAL));
+    let planes_off = if route_scratch_bytes(facts, &unpooled) == u64::MAX {
+        BOUND_REFUSAL
+    } else {
+        MEMORY_REFUSAL
+    };
+    let mut dropped = profile_candidate(profile, &refusal, env, Some(planes_off), None);
     let plan_memory = |routes: &ResolvedRoutes| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         Ok((
@@ -1839,7 +1848,7 @@ fn decide_route(
     if admitted.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS"))
         && route_required_bytes(facts, host, &admitted, Some(admitted_drafter)) > headroom.bytes()
     {
-        let fresh = profile_candidate(profile, &refusal, env, false, Some(fresh_reason()));
+        let fresh = profile_candidate(profile, &refusal, env, None, Some(fresh_reason()));
         if route_required_bytes(facts, host, &fresh, Some(admitted_drafter)) <= headroom.bytes() {
             admitted_scratch = route_scratch_bytes(facts, &fresh);
             admitted = fresh;
@@ -1850,7 +1859,7 @@ fn decide_route(
     {
         // Even required DFlash keeps optional pooling fresh when no candidate
         // fits. An explicit ON remains ON by the resolver's usual precedence.
-        dropped = profile_candidate(profile, &refusal, env, true, Some(fresh_reason()));
+        dropped = profile_candidate(profile, &refusal, env, Some(planes_off), Some(fresh_reason()));
         dropped_scratch = route_scratch_bytes(facts, &dropped);
     }
     let (verdict, headroom) = memory_verdict(
@@ -1898,8 +1907,12 @@ fn decide_route(
         MemoryVerdict::NoDrafter if !required => {
             let mut selection = withdrawn(
                 format!(
-                    "{qualified}; the drafter ({}) does not fit in memory: {formula}",
-                    gib(dropped_drafter.charge(dropped_scratch))
+                    "{qualified}; {}: {formula}",
+                    if dropped_scratch == u64::MAX {
+                        "hf2q cannot tell how much memory drafting needs with this file's weights".to_owned()
+                    } else {
+                        format!("the drafter ({}) does not fit in memory", gib(dropped_drafter.charge(dropped_scratch)))
+                    }
                 ),
                 warnings,
             );
@@ -1916,8 +1929,8 @@ fn decide_route(
             (
                 dropped,
                 format!(
-                    "{qualified}; prepared planes ({}) dropped from the profile, drafter {} \
-                     kept: {formula}",
+                    "{qualified}; prepared planes ({}) dropped from the profile ({planes_off}), \
+                     drafter {} kept: {formula}",
                     gib(admitted_planes),
                     gib(dropped_drafter.charge(dropped_scratch))
                 ),
@@ -2029,9 +2042,9 @@ pub(crate) fn route_upper_bound(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let routes = profile_candidate(profile, &refusal, env, false, None);
-    let dropped = profile_candidate(profile, &refusal, env, true, None);
-    let planned = |routes: &ResolvedRoutes, drop_planes| -> Result<_> {
+    let routes = profile_candidate(profile, &refusal, env, None, None);
+    let dropped = profile_candidate(profile, &refusal, env, Some(MEMORY_REFUSAL), None);
+    let planned = |routes: &ResolvedRoutes, drop_planes: bool| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         let bytes = route_bytes(routes, Some(drafter));
         // A finite pooled candidate already bounds its fresh counterpart:
@@ -2043,7 +2056,7 @@ pub(crate) fn route_upper_bound(
             return Ok(None);
         }
         let fresh = profile_candidate(
-            profile, &refusal, env, drop_planes, Some(OUTPUT_MEMORY_REFUSAL),
+            profile, &refusal, env, drop_planes.then_some(MEMORY_REFUSAL), Some(OUTPUT_MEMORY_REFUSAL),
         );
         let bytes = route_bytes(&fresh, Some(drafter));
         Ok((bytes != u64::MAX).then_some(bytes))
