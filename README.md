@@ -371,7 +371,8 @@ context that fits live host/Metal memory. It preserves the default four slots
 when each can retain at least 131072 tokens, reducing implicit slots before
 going below that context. Automatic context choices round down to 1024-token
 boundaries; the server reports its choice and how to raise it. Explicit
-context and slot settings are never silently reduced; up to eight slots are
+`--ctx` and `--max-slots` are never silently reduced; a saved slot count is
+a preference that may be lowered to preserve context. Up to eight slots are
 supported when they fit. The launcher uses the same fitting policy unless
 `CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
 growth produces at most one warning per loaded cohort, not a request refusal.

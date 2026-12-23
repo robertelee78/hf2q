@@ -79,7 +79,19 @@ fn report_companions(projector: &str) {
     eprintln!("Inkling companions: projector={projector}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)");
 }
 
-fn report_geometry(geometry: &admission::PublicGeometry, advice: &str) {
+struct TokenCount(usize);
+
+impl std::fmt::Display for TokenCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 >= 1000 {
+            write!(f, "{},{:03}", Self(self.0 / 1000), self.0 % 1000)
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
+fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usize) {
     let admission::PublicGeometry {
         capacity,
         slots,
@@ -93,17 +105,45 @@ fn report_geometry(geometry: &admission::PublicGeometry, advice: &str) {
         reason,
         constraint,
     } = geometry;
-    let constraint = constraint.as_deref().unwrap_or("none");
-    let projector = if *projector {
-        "selected"
-    } else if *projector_dropped {
-        "automatic projector dropped to preserve usable context"
+    let budget = *host_budget_bytes.min(metal_budget_bytes);
+    tracing::debug!(
+        capacity,
+        slots,
+        eager_kv_bytes,
+        checkpoint_bytes,
+        total_bytes,
+        host_budget_bytes,
+        metal_budget_bytes,
+        projector,
+        projector_dropped,
+        reason,
+        constraint = ?constraint,
+        "Inkling admission"
+    );
+    let kv_limited = constraint
+        .as_deref()
+        .is_some_and(|text| text.contains("KV budget"));
+    let advice = if *capacity >= requested_context {
+        ""
+    } else if kv_limited && *slots > 1 {
+        " For longer context use --max-slots 1 or raise --kv-cache-budget."
+    } else if kv_limited {
+        " For longer context raise --kv-cache-budget."
+    } else if *slots > 1 {
+        " For longer context use --max-slots 1."
     } else {
-        "not loaded"
+        ""
+    };
+    let companion = if *projector_dropped {
+        " Automatic projector dropped to keep usable context."
+    } else {
+        ""
     };
     eprintln!(
-        "Inkling selected context={capacity}, slots={slots}: {reason}; requested-shape constraint={constraint}; eager KV/state={eager_kv_bytes} bytes, reserved checkpoints={checkpoint_bytes} bytes, total={total_bytes} bytes / live budget={} bytes (host={host_budget_bytes}, Metal={metal_budget_bytes}); projector={projector}; {advice}",
-        host_budget_bytes.min(metal_budget_bytes)
+        "Inkling: {slots} slots with {} tokens each, using {:.1} of {:.1} GB.{advice}{companion}",
+        TokenCount(*capacity),
+        *total_bytes as f64 / 1_000_000_000.0,
+        budget as f64 / 1_000_000_000.0,
     );
 }
 
@@ -146,10 +186,7 @@ pub(crate) fn serve_public(
     let device = MlxDevice::new()?;
     let projector_file = projector(projector_path, automatic_projector, context)?;
     let companion_warning = automatic_projector && projector_file.is_none();
-    let slots_explicit = !matches!(
-        app.config.max_slots_origin,
-        crate::serve::operator_settings::SettingOrigin::BuiltIn
-    );
+    let slots_explicit = args.planning.max_slots.is_some();
     let preflight = admission::PublicPreflight::new(
         &device,
         &file,
@@ -190,10 +227,7 @@ pub(crate) fn serve_public(
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_geometry(
-        &geometry,
-        "for longer context use --max-slots 1, raise --kv-cache-budget if set, or free memory; explicit --ctx and --max-slots stay exact.",
-    );
+    report_geometry(&geometry, context);
     let context = geometry.capacity;
     let slots = geometry.slots;
     let config = Arc::make_mut(&mut app.config);
@@ -492,10 +526,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_geometry(
-        &geometry,
-        "for longer generation use a larger --ctx within the model maximum and free memory if needed.",
-    );
+    report_geometry(&geometry, context);
     if !companion_warning {
         report_companions(if tower.is_some() {
             "available"
