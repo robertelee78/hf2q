@@ -1782,7 +1782,7 @@ pub(crate) fn resolve_api_template_kwargs(
     effort: Option<EffortLevel>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut resolved = request_kwargs.cloned().unwrap_or_default();
-    if registration.is_some_and(|candidate| candidate.family == "qwen35") {
+    if registration.is_some_and(|reg| matches!(reg.family, "qwen35" | "gemma4")) {
         resolved
             .entry("preserve_thinking")
             .or_insert(serde_json::Value::Bool(true));
@@ -2160,8 +2160,8 @@ where
     // ADR-005 iter-229 Decision 4: extra Jinja context vars (e.g.
     // preserve_thinking) ride the whole render path; reserved-key
     // validation happens inside the renderer and maps to 400.
-    // Qwen's template otherwise re-renders historical assistant turns when a
-    // later ordinary user message moves `last_query_index`. That invalidates
+    // Qwen's and Gemma's templates otherwise re-render historical assistant
+    // turns when a later ordinary user message arrives. That invalidates
     // the already-cached prompt before its stable anchor. Preserve wrappers
     // from the first request so both plain and tool-bearing histories remain
     // append-only. An explicit caller value still wins.
@@ -13437,7 +13437,7 @@ mod api_thinking_default_tests {
     }
 
     #[test]
-    fn qwen_explicit_preserve_false_and_other_families_are_unchanged() {
+    fn qwen_explicit_preserve_false_wins() {
         let registration = registry::find_for("qwen3.6").expect("Qwen registration");
         let mut request = serde_json::Map::new();
         request.insert("preserve_thinking".into(), serde_json::Value::Bool(false));
@@ -13447,9 +13447,6 @@ mod api_thinking_default_tests {
             resolved.get("preserve_thinking"),
             Some(&serde_json::Value::Bool(false))
         );
-
-        let gemma = registry::find_for("gemma-4").expect("Gemma registration");
-        assert!(resolve_api_template_kwargs(Some(&gemma), None, None).is_none());
     }
 
     #[test]
