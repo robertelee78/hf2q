@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use mlx_native::gguf::GgufFile;
 use mlx_native::GgmlType;
 
@@ -644,9 +644,10 @@ impl Selection {
         let present = capacity(host.available_bytes);
         anyhow::ensure!(
             required <= budget && required <= present,
-            "mandatory canonical expert phase does not fit: required={required} \
-             budget={budget} present={present} resident={} reserve={MEMORY_RESERVE_BYTES}",
-            host.resident_bytes,
+            "the model needs {} to load and this machine has {} for it now; close other programs \
+             or choose a smaller quantization",
+            gib(required),
+            gib(budget.min(present)),
         );
         Ok(())
     }
@@ -1988,9 +1989,58 @@ pub(crate) fn resolve_for_load(
     config: &crate::serve::multi_model::EngineConfig,
     resident_bytes: u64,
 ) -> Result<Selection> {
+    resolve_with(path, config, resident_bytes, &HubDrafterStore)
+}
+
+/// The decision a load would take now, for `info`: nothing is downloaded.
+pub(crate) fn preview(
+    path: &Path,
+    config: &crate::serve::multi_model::EngineConfig,
+) -> Result<Selection> {
+    resolve_with(path, config, 0, &LocalDrafterStore)
+}
+
+/// The Hugging Face cache as it is.
+struct LocalDrafterStore;
+
+impl DrafterStore for LocalDrafterStore {
+    fn cached(&self, descriptor: &DFlash2CheckpointDescriptor) -> Option<(PathBuf, PathBuf)> {
+        HubDrafterStore.cached(descriptor)
+    }
+
+    fn download(
+        &self,
+        _descriptor: &DFlash2CheckpointDescriptor,
+    ) -> std::result::Result<(PathBuf, PathBuf), String> {
+        Err("not downloaded yet; serve downloads it".to_owned())
+    }
+
+    fn explicit_usable(
+        &self,
+        config_path: &Path,
+        weights_path: &Path,
+    ) -> std::result::Result<(), String> {
+        HubDrafterStore.explicit_usable(config_path, weights_path)
+    }
+
+    fn bind(
+        &self,
+        descriptor: &DFlash2CheckpointDescriptor,
+        config_path: &Path,
+        target: DFlash2TargetShape<'_>,
+    ) -> std::result::Result<(), String> {
+        HubDrafterStore.bind(descriptor, config_path, target)
+    }
+}
+
+fn resolve_with(
+    path: &Path,
+    config: &crate::serve::multi_model::EngineConfig,
+    resident_bytes: u64,
+    store: &dyn DrafterStore,
+) -> Result<Selection> {
     let facts = {
-        let gguf = crate::inference::gguf_storage::open(path)
-            .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
+        let gguf = crate::inference::gguf_storage::open(path)?;
         TargetFacts::read(
             &gguf,
             config.engine_mode,
@@ -2006,7 +2056,7 @@ pub(crate) fn resolve_for_load(
         &facts,
         memory_host,
         &route_profile::process_value,
-        &HubDrafterStore,
+        store,
         &|name| host_switch_refusal(&host, name),
     )
     .and_then(|selection| unprobed_host(selection, host.as_ref().err().map(String::as_str)))
@@ -2014,7 +2064,6 @@ pub(crate) fn resolve_for_load(
         selection.admit_mandatory_canonical(memory_host)?;
         Ok(selection)
     })
-    .with_context(|| format!("DFlash2 policy for {}", path.display()))
 }
 
 /// What a host that could not be asked about its kernels does to a

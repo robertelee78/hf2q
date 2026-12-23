@@ -209,10 +209,14 @@ impl Gemma4Config {
         // Per-layer head_count_kv array — same length as block_count.
         let head_count_kv_arr: Vec<u32> = match gguf.metadata("gemma4.attention.head_count_kv") {
             Some(MetadataValue::Array(arr)) => arr.iter().filter_map(|v| v.as_u32()).collect(),
-            Some(other) => anyhow::bail!(
-                "gemma4.attention.head_count_kv has unexpected type {:?}",
-                std::mem::discriminant(other)
-            ),
+            // One number means that every layer has the same count.
+            Some(other) => match other.as_u32() {
+                Some(count) => vec![count; num_layers],
+                None => anyhow::bail!(
+                    "gemma4.attention.head_count_kv is a {}, expected an integer or an array of them",
+                    crate::inference::gguf_contract::value_kind(other)
+                ),
+            },
             None => anyhow::bail!("gemma4.attention.head_count_kv missing"),
         };
         anyhow::ensure!(

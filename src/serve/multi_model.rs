@@ -344,14 +344,15 @@ impl std::fmt::Display for PoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OversizedHandle {
-                repo_id,
+                repo_id: _,
                 handle_bytes,
                 budget_bytes,
             } => write!(
                 f,
-                "model {repo_id} resident bytes {handle_bytes} exceed pool memory budget \
-                 {budget_bytes}; cannot load (consider raising the budget via the \
-                 Phase 4 hot-swap config knob, or pick a smaller quant)"
+                "the model needs {:.1} GB of memory and hf2q may use {:.1} GB on this machine; \
+                 choose a smaller quantization",
+                *handle_bytes as f64 / 1e9,
+                *budget_bytes as f64 / 1e9,
             ),
             Self::ZeroCapacity => write!(
                 f,
@@ -837,6 +838,11 @@ pub trait ModelLoader<E>: Send + Sync {
     /// as a load-failure and does NOT admit a partial entry.
     fn load(&self, path: &Path, config: &EngineConfig) -> anyhow::Result<E>;
 
+    /// Whether this loader can run the file, from its header alone.
+    fn check(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Total startup ownership beside the KV budget, including planned body
     /// storage and any drafter, prepared planes or retained scratch. The pool
     /// enforces the native body-storage floor before allocating anything.
@@ -859,6 +865,11 @@ pub trait ModelLoader<E>: Send + Sync {
 pub struct DefaultModelLoader;
 
 impl ModelLoader<Engine> for DefaultModelLoader {
+    fn check(&self, path: &Path) -> anyhow::Result<()> {
+        let gguf = crate::inference::gguf_storage::open(path)?;
+        crate::inference::gguf_contract::check(&gguf).map(drop)
+    }
+
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
@@ -1177,7 +1188,7 @@ pub enum HotSwapError {
 impl std::fmt::Display for HotSwapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PoolRefused(e) => write!(f, "hot-swap pool refused entry: {e}"),
+            Self::PoolRefused(e) => write!(f, "{e}"),
             Self::LoaderFailed(e) => write!(f, "hot-swap loader failed: {e}"),
             Self::FileSize { path, source } => write!(
                 f,
@@ -1482,6 +1493,8 @@ impl<E> HotSwapManager<E> {
             })?;
         let body_bytes = crate::inference::gguf_storage::resident_bytes(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
+        // A file that cannot run is refused for that, whatever its size.
+        self.loader.check(gguf_path).map_err(HotSwapError::LoaderFailed)?;
         Ok(self
             .loader
             .admission_bytes(gguf_path, config)
@@ -1506,6 +1519,15 @@ impl<E> HotSwapManager<E> {
             )));
         }
         Ok(retained)
+    }
+
+    /// The verdict a load of this model alone would get, for `info`.
+    pub(crate) fn check_alone(&self, path: &Path, config: &EngineConfig) -> Result<(), HotSwapError> {
+        let bytes = self.resident_bytes_for(path, Some(config))?;
+        match self.admission_plan("model", QuantType::OTHER, bytes).outcome {
+            AdmissionOutcome::Impossible { reason } => Err(HotSwapError::PoolRefused(reason)),
+            _ => Ok(()),
+        }
     }
 
     /// Read the native body-storage plan and calculate admission without loading.

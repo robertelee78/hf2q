@@ -94,11 +94,11 @@ impl Prepared {
         Ok(self)
     }
 
-    pub(crate) fn route_summary(&self) -> String {
-        crate::inference::models::route_default::audit_text(&self.routes.audit())
+    pub(crate) fn route_audit(&self) -> Vec<crate::inference::models::route_default::RouteAudit> {
+        self.routes.audit()
     }
 
-    pub(super) fn without_draft(&mut self, reason: &'static str) -> Result<()> {
+    pub(crate) fn without_draft(&mut self, reason: &'static str) -> Result<()> {
         self.routes.fallback(reason);
         self.draft = None;
         self.cache_bytes = u64::try_from(Plan::new(&self.cfg, self.context as usize, false)?.bytes())?;
@@ -301,24 +301,38 @@ pub(super) fn inspect(
         Some(_) => None,
         None => find_drafter(gguf, &first_shard),
     };
-    if bundle.is_none() && beside.is_none() {
-        tracing::warn!("no DSpark drafter found beside this model; replies will be slower");
-    }
     let manifest = bundle.as_ref().map(ResolvedSplitBundle::manifest);
     let drafter = manifest.and_then(|m| m.companions.iter()
         .find(|c| c.role == SplitCompanionRole::DsparkDrafter)
         .map(|c| c.file.sha256.as_str()))
         .or(beside.as_ref().map(|draft| draft.digest.as_str()));
-    let routes = Routes::resolve(
+    let mut routes = Routes::resolve(
         cfg.num_hidden_layers, drafter, serving,
     )?;
     let speculate = routes.speculation.value;
-    let cache_bytes = u64::try_from(Plan::new(&cfg, context as usize, speculate)?.bytes())?;
     let Companions { mut draft, mut vision, pending } =
         match &bundle {
-            Some(bundle) => inspect_companions(gguf, bundle, speculate, bound_vision)?,
+            Some(bundle) => {
+                dspark::validate_ranges(gguf, dspark::ArtifactRole::Target)?;
+                match inspect_companions(gguf, bundle, speculate, bound_vision) {
+                    Ok(companions) => companions,
+                    // Someone who asked for a companion is told why there is none.
+                    Err(error) if bound_vision || (speculate && !routes.automatic_draft()) => {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        tracing::warn!("the companions of this model cannot be used: {error:#}");
+                        if speculate {
+                            routes.fallback("drafter-unusable");
+                        }
+                        Companions::default()
+                    }
+                }
+            }
             None => Companions { draft: beside.filter(|_| speculate), ..Default::default() },
         };
+    let cache_bytes =
+        u64::try_from(Plan::new(&cfg, context as usize, routes.speculation.value)?.bytes())?;
     if let vision_admission::Request::File(path) = &vision_request {
         vision = Some(vision_admission::open_file(gguf, path)?);
     }
@@ -479,7 +493,7 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
 }
 
 /// A drafter published separately, next to the model or in a `dspark` folder.
-/// Its own header proves the geometry and token map; the name only finds it.
+/// Its tensors say what it is; the name only orders several of them.
 pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
     let folders: Vec<_> = crate::inference::gguf_storage::companion_folders(first_shard)
         .into_iter()
@@ -492,7 +506,8 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-            name.ends_with(".gguf") && (name.contains("dspark") || name.contains("dflash"))
+            // One that is named a drafter and is not one deserves a warning.
+            name.ends_with(".gguf") && (name.contains("dspark") || counts_like_a_drafter(path))
         })
         .collect();
     // Nearest folder first, then unquantized, then a stable order.
@@ -512,6 +527,13 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
             None
         }
     })
+}
+
+fn counts_like_a_drafter(path: &Path) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut head = [0; 16];
+    std::fs::File::open(path).is_ok_and(|file| file.read_exact_at(&mut head, 0).is_ok())
+        && dspark::counts_like_a_drafter(&head)
 }
 
 fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
@@ -561,13 +583,19 @@ fn inspect_companions(
             && has_drafter == path_entry_exists(&bundle.generation_dir().join("dspark.gguf"))?,
         "DeepSeek-V4.1 mmproj or DSpark companion membership disagrees with the selected generation"
     );
-    if has_drafter {
+    if speculate {
         // Both D1 inspectors pin the same token map and target geometry.
         dspark::inspect_target(text).context("DSpark target compatibility")?;
-    } else {
-        dspark::validate_ranges(text, dspark::ArtifactRole::Target)?;
     }
     for (index, companion) in manifest.companions.iter().enumerate() {
+        // An extra that will not be used cannot be wrong.
+        let used = match companion.role {
+            SplitCompanionRole::VisionProjector => enable_vision,
+            SplitCompanionRole::DsparkDrafter => speculate,
+        };
+        if !used {
+            continue;
+        }
         let path = bundle.generation_dir().join(&companion.file.name);
         let file = StableRegularFile::open_exact(&path, companion.file.bytes)?
             .with_context(|| format!("invalid DeepSeek-V4.1 companion {}", path.display()))?;
@@ -592,10 +620,7 @@ fn inspect_companions(
                 provenance::artifact_identity::require_file_authority(&header)?;
                 ValidatedProjector::new(&header)?.validate_text(text)?;
                 dspark::validate_ranges(&header, dspark::ArtifactRole::Target)?;
-                if enable_vision {
-                    result.vision = Some(Projector::new(header, file, &path, &companion.file.sha256)?);
-                    continue;
-                }
+                result.vision = Some(Projector::new(header, file, &path, &companion.file.sha256)?);
             }
             SplitCompanionRole::DsparkDrafter => {
                 let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
@@ -604,16 +629,14 @@ fn inspect_companions(
                         && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
                     "expected the lossless DeepSeek-V4.1 DSpark companion"
                 );
-                if speculate {
-                    result.draft = Some(Companion {
-                        header,
-                        digest: companion.file.sha256.clone(),
-                        bytes: companion.file.bytes,
-                    });
-                }
+                result.draft = Some(Companion {
+                    header,
+                    digest: companion.file.sha256.clone(),
+                    bytes: companion.file.bytes,
+                });
+                result.pending.push((index, file));
             }
         }
-        result.pending.push((index, file));
     }
     Ok(result)
 }

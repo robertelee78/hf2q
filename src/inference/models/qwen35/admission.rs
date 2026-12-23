@@ -1,20 +1,37 @@
 //! Runtime-owned metadata and topology admission; shared with hosted preflight.
 
-pub(crate) fn validate_qwen_runtime_admission(
-    gguf: &mlx_native::gguf::GgufFile,
-) -> Result<(), String> {
-    let key_prefix = match gguf.metadata_string("general.architecture").unwrap_or("") {
-        "qwen35" => "qwen35",
-        "qwen35moe" => "qwen35moe",
-        _ => return Ok(()),
-    };
-    for name in gguf.tensor_names() {
-        let info = gguf.tensor_info(name).expect("tensor directory entry");
-        if let Some(reason) =
-            super::tensor_admission::tensor_incompatibility(key_prefix, name, info.ggml_type)
-        {
-            return Err(reason);
+/// The notices name extras that will not be used: draft layers that do not
+/// work here, or a chat template that had to be replaced.
+pub(crate) fn validate(gguf: &mlx_native::gguf::GgufFile) -> anyhow::Result<Vec<String>> {
+    validate_runtime(gguf).map_err(anyhow::Error::msg)
+}
+
+fn validate_runtime(gguf: &mlx_native::gguf::GgufFile) -> Result<Vec<String>, String> {
+    let key_prefix = gguf.metadata_string("general.architecture").unwrap_or("");
+    let draft = crate::inference::models::qwen35::first_draft_layer(gguf)
+        .map(|layer| format!("blk.{layer}."));
+    let mut names = gguf.tensor_names();
+    names.sort_unstable();
+    let mut refused = std::collections::BTreeMap::new();
+    for name in names {
+        // Draft layers are an extra. They are judged on their own below.
+        if draft.as_deref().is_some_and(|prefix| name.starts_with(prefix)) {
+            continue;
         }
+        let ggml_type = gguf.tensor_info(name).expect("tensor directory entry").ggml_type;
+        if super::tensor_admission::tensor_incompatibility(key_prefix, name, ggml_type).is_some() {
+            refused.entry(format!("{ggml_type:?}")).or_insert((0, name)).0 += 1;
+        }
+    }
+    if !refused.is_empty() {
+        let kinds: Vec<_> = refused
+            .iter()
+            .map(|(kind, (count, name))| format!("{kind} ({count} tensors, such as {name})"))
+            .collect();
+        return Err(format!(
+            "hf2q cannot run {key_prefix} tensors stored as {}",
+            kinds.join(", ")
+        ));
     }
     let block_count = gguf
         .metadata_u32(&format!("{key_prefix}.block_count"))
@@ -25,16 +42,21 @@ pub(crate) fn validate_qwen_runtime_admission(
             "GGUF declares invalid {key_prefix}.block_count={block_count} for {tensor_count} tensors"
         ));
     }
-    let cfg = crate::inference::models::qwen35::Qwen35Config::from_gguf(gguf)
-        .map_err(|error| format!("Qwen runtime metadata admission failed: {error}"))?;
+    let (cfg, draft_problem) = crate::inference::models::qwen35::Qwen35Config::from_gguf_with_draft(gguf)
+        .map_err(|error| error.to_string())?;
     crate::inference::models::qwen35::tokenizer::build_tokenizer_from_gguf(gguf)
-        .map_err(|error| format!("Qwen tokenizer metadata admission failed: {error}"))?;
-    validate_qwen_operational_config(&cfg)
-        .map_err(|reason| format!("Qwen operational config admission failed: {reason}"))?;
-    validate_qwen_hosted_topology(gguf, &cfg)
-        .map_err(|reason| format!("Qwen tensor topology admission failed: {reason}"))?;
-    crate::inference::models::qwen35::mtp_weights_load::validate_mtp_tensor_topology(gguf, &cfg)
-        .map_err(|error| format!("Qwen MTP topology admission failed: {error}"))
+        .map_err(|error| format!("the embedded tokenizer cannot be used: {error}"))?;
+    validate_qwen_operational_config(&cfg)?;
+    validate_qwen_hosted_topology(gguf, &cfg)?;
+    let template = crate::core::chat_templates::serving_chat_template(
+        key_prefix,
+        gguf.metadata_string("tokenizer.chat_template"),
+    );
+    Ok(draft_problem
+        .map(|problem| format!("the MTP draft layers in this file will not be used: {problem}"))
+        .into_iter()
+        .chain(template.and_then(|(_, notice)| notice))
+        .collect())
 }
 
 pub(crate) fn validate_qwen_operational_config(
@@ -213,6 +235,12 @@ pub(crate) fn validate_qwen_hosted_topology(
     }
     for (layer, kind) in cfg.layer_types.iter().copied().enumerate() {
         let p = format!("blk.{layer}");
+        let fused = format!("{p}.attn_qkv_gate.weight");
+        if gguf.tensor_info(&fused).is_some() {
+            return Err(format!(
+                "`{fused}` holds several matrices fused into one, a layout hf2q does not read yet; use a file with separate attn_qkv and attn_gate tensors"
+            ));
+        }
         require_shape(gguf, &format!("{p}.attn_norm.weight"), &[h])?;
         require_shape(gguf, &format!("{p}.post_attention_norm.weight"), &[h])?;
         match kind {

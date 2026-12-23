@@ -380,25 +380,12 @@ fn validate_retained_local_runtime_tensor_layout(
 ) -> Result<()> {
     let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
     crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
-    let arch = gguf.metadata_string("general.architecture").unwrap_or("");
-    for name in gguf.tensor_names() {
-        let info = gguf
-            .tensor_info(name)
-            .expect("tensor name returned by GGUF must have tensor info");
-        if let Some(reason) = local_runtime_tensor_incompatibility(arch, name, info.ggml_type) {
-            bail!("GGUF tensor layout is not executable by this build: {reason}");
-        }
-    }
-    if let Some(contract) = crate::inference::gguf_contract::runtime_contract(arch) {
-        contract.validate_before_load(&gguf)?;
-    }
+    crate::inference::gguf_contract::check(&gguf)?;
     if !retained.is_stable()? {
         bail!("local GGUF changed during runtime layout admission");
     }
     Ok(())
 }
-
-use crate::inference::models::qwen35::tensor_admission::tensor_incompatibility as local_runtime_tensor_incompatibility;
 
 fn verify_candidate_projector(candidate: &Candidate) -> Result<Option<PathBuf>> {
     let mut silent = |_| {};

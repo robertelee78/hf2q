@@ -2572,57 +2572,6 @@ impl LoadedModel {
         }
     }
 
-    /// Reject unsupported or not-yet-servable architectures using the same
-    /// header-only dispatch contract before context metadata is interpreted.
-    /// An unknown family has no trustworthy family-specific context key, so
-    /// its architecture rejection must remain the primary diagnostic.
-    pub(crate) fn validate_architecture_for_load(
-        gguf: &mlx_native::gguf::GgufFile,
-        model_path: &Path,
-    ) -> Result<()> {
-        use crate::inference::models::qwen35::{is_qwen3_vl_arch, is_qwen3_vl_moe_arch};
-
-        let arch = gguf.metadata_string("general.architecture").unwrap_or_default();
-        if is_qwen3_vl_arch(arch) {
-            if is_qwen3_vl_moe_arch(arch) {
-                anyhow::bail!(
-                    "Qwen3-VL (MoE, general.architecture = {arch:?}) GGUFs are recognized \
-                     but no convert pipeline currently emits this variant; the dense Qwen3-VL \
-                     LM loader is iter-228a scope and cannot consume an MoE GGUF structurally. \
-                     For dense Qwen3-VL today, use a `qwen3_vl` / `qwen3vl` GGUF (e.g. \
-                     `Qwen/Qwen3-VL-2B-Instruct`). Model: {}",
-                    model_path.display(),
-                );
-            }
-            anyhow::bail!(
-                "Qwen3-VL (dense, general.architecture = {arch:?}) is recognized and its \
-                 text-LM forward is implemented (iter-8a-2), but the serve engine seam is \
-                 not wired yet (ADR-041 iter-9b): every chat / embeddings / soft-token \
-                 request would return HTTP 501. Refusing at load rather than reporting a \
-                 ready server that cannot serve (fail-closed guarantee). For text-only \
-                 chat today use a Qwen3.5/3.6 GGUF; for chat + images use a Gemma 4 \
-                 GGUF. Model: {}",
-                model_path.display(),
-            );
-        }
-
-        match arch {
-            supported if crate::inference::gguf_contract::runtime_contract(supported).is_some() => {
-                Ok(())
-            }
-            "" => anyhow::bail!(
-                "GGUF is missing required `general.architecture`; refusing to guess Gemma. \
-                 Model: {}",
-                model_path.display()
-            ),
-            other => anyhow::bail!(
-                "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4 and deepseek41. Model: {}",
-                model_path.display()
-            ),
-        }
-    }
-
     pub fn model_id(&self) -> &str {
         match self {
             LoadedModel::Gemma(g) => &g.model_id,
@@ -3464,9 +3413,8 @@ impl LoadedModel {
             .metadata_string("general.architecture")
             .map(|s| s.to_string())
             .unwrap_or_default();
-        Self::validate_architecture_for_load(&gguf, model_path)?;
-        if let Some(contract) = crate::inference::gguf_contract::runtime_contract(&arch) {
-            contract.validate_before_load(&gguf)?;
+        for notice in crate::inference::gguf_contract::check(&gguf)? {
+            tracing::warn!("{notice}");
         }
         match arch.as_str() {
             "qwen35" | "qwen35moe" => {
@@ -3496,16 +3444,7 @@ impl LoadedModel {
                 )?;
                 Ok(LoadedModel::Deepseek4(d))
             }
-            "" => anyhow::bail!(
-                "GGUF is missing required `general.architecture`; refusing to guess Gemma. \
-                 Model: {}",
-                model_path.display()
-            ),
-            other => anyhow::bail!(
-                "unsupported GGUF general.architecture={other:?}; supported runtimes in this \
-                 build are gemma4, qwen35, qwen35moe, dense qwen3_vl, deepseek4 and deepseek41. Model: {}",
-                model_path.display()
-            ),
+            other => anyhow::bail!("{other:?} has a contract but no engine"),
         }
     }
 }
@@ -3636,25 +3575,11 @@ impl GemmaLoadedModel {
         let quant_type = crate::serve::load_info::infer_quant_label(&gguf);
 
         // Chat template: GGUF embedded or hardcoded fallback.
-        let chat_template = gguf
-            .metadata_string("tokenizer.chat_template")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                // Phase A0.2b — API path uses minijinja rendering against
-                // `messages` array; the CLI fallback template's literal
-                // `{{PROMPT}}` placeholder is unbound under minijinja and
-                // collapses every prompt to ~14 boilerplate tokens (root
-                // cause of ADR-017 A0.2b flat-TTFT regression). The API
-                // fallback iterates the messages array properly.
-                tracing::warn!(
-                    "Engine load: no GGUF `tokenizer.chat_template`; \
-                     using API-path Gemma4 fallback (iterates messages \
-                     array; supports multi-turn correctly)."
-                );
-                crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE.to_string()
-            });
-        crate::core::chat_templates::validate_tool_chat_template("gemma4", &chat_template)
-            .map_err(|error| anyhow::anyhow!("Gemma4 chat template contract: {error}"))?;
+        let (chat_template, _) = crate::core::chat_templates::serving_chat_template(
+            "gemma4",
+            gguf.metadata_string("tokenizer.chat_template"),
+        )
+        .expect("Gemma 4 has a chat template");
 
         // Load GPU ctx + weights.
         //
@@ -4182,11 +4107,13 @@ impl LoadInfoBuilder for GemmaLoadedModel {
             },
             eos_token_ids: self.eos_token_ids.clone(),
             bos_token_id: gguf.metadata_u32("tokenizer.ggml.bos_token_id"),
-            chat_template_source: if gguf.metadata_string("tokenizer.chat_template").is_some() {
+            chat_template_source: if gguf.metadata_string("tokenizer.chat_template")
+                == Some(self.chat_template.as_str())
+            {
                 ChatTemplateSource::GgufEmbedded
             } else {
                 ChatTemplateSource::HardcodedFallback {
-                    name: "FALLBACK_GEMMA4_API_CHAT_TEMPLATE",
+                    name: "GEMMA4",
                 }
             },
             provenance: self.provenance.clone(),
@@ -5526,7 +5453,7 @@ impl Engine {
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.inner.tokenizer
     }
-    pub(super) fn tokenize_v41(
+    pub(in crate::serve) fn tokenize_v41(
         &self,
         prompt: &crate::core::deepseek_v41_encoding::EncodedPrompt,
     ) -> Result<Vec<u32>> {
@@ -32408,10 +32335,7 @@ fn strip_trailing_stop(text: &mut String, stops: &[String]) {
 ///     concatenated; image parts are ignored in this iter (multimodal lands
 ///     with Phase 2c). A future iter will pass typed parts to vision-aware
 ///     templates.
-///   - OpenAI `assistant` role is remapped to `model` only for hf2q's
-///     `FALLBACK_GEMMA4_API_CHAT_TEMPLATE`, which prints `m.role` directly.
-///     Every other template (including official Gemma 4 templates, which
-///     rename internally) sees roles verbatim.
+///   - Templates see roles verbatim; Gemma 4's renames `assistant` itself.
 ///   - Per-message OpenAI `tool_calls`, `tool_call_id`, and `name` are
 ///     exposed to the template. Tool-result content is not duplicated into
 ///     a synthetic response envelope; the native template owns its encoding.
@@ -32546,22 +32470,13 @@ pub(crate) fn render_chat_prompt_with_tools_generation_prompt<'a>(
         ChatEncoding::Jinja(template) => template,
     };
 
-    // Only hf2q's own fallback renders `<|turn>{{ m.role }}` directly and
-    // needs the Gemma `assistant`→`model` rename. Official / embedded
-    // Gemma 4 templates rename internally and branch on the ORIGINAL
-    // `assistant` role for tool-loop turn continuation, so they must see
-    // the OpenAI roles unchanged.
-    let remap_assistant_to_model = template_str == crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE;
     // Gemma 4 channel protocol (`<|channel>thought\n…<channel|>`): the
     // template re-adds the `thought` label around echoed reasoning.
     let gemma_channel_template = template_str.contains("<|channel>");
 
     let mut out_msgs: Vec<serde_json::Value> = Vec::with_capacity(messages.len());
     for msg in messages {
-        let mut role = msg.role.clone();
-        if remap_assistant_to_model && role == "assistant" {
-            role = "model".to_string();
-        }
+        let role = msg.role.clone();
         let content_text = msg
             .content
             .as_ref()
@@ -34885,99 +34800,6 @@ assistant:
     }
 
     #[test]
-    fn render_chat_prompt_remaps_assistant_only_for_gemma_fallback_template() {
-        // hf2q's fallback prints `m.role` directly, so it needs the
-        // assistant→model rename; any other template containing
-        // `<|turn>model` (official Gemma 4 templates rename internally)
-        // must see the OpenAI role verbatim.
-        use crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE;
-        let tmpl = "<|turn>system\n<|turn>user\n{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}<|turn>model\n";
-        let msgs = vec![
-            ChatMessage {
-                role: "user".into(),
-                content: Some(MessageContent::Text("hi".into())),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            },
-            ChatMessage {
-                role: "assistant".into(),
-                content: Some(MessageContent::Text("hello".into())),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            },
-        ];
-        let fallback = render_chat_prompt(FALLBACK_GEMMA4_API_CHAT_TEMPLATE, &msgs).unwrap();
-        assert!(fallback.contains("<|turn>model\nhello"), "{fallback}");
-        assert!(!fallback.contains("<|turn>assistant"), "{fallback}");
-        let out = render_chat_prompt(tmpl, &msgs).unwrap();
-        assert!(out.contains("user:hi"));
-        assert!(out.contains("assistant:hello"));
-        assert!(!out.contains("model:hello"));
-    }
-
-    #[test]
-    fn fallback_gemma4_api_template_appends_empty_channel_block() {
-        // iter-217 regression guard. The upstream Gemma 4 chat template
-        // (vllm/examples/tool_chat_template_gemma4.jinja:326-330) appends
-        // `<|channel>thought\n<channel|>` after `<|turn>model\n` when
-        // `enable_thinking=false` (the default). Without this empty-block,
-        // the model emits a stray `<channel|>` close marker as its first
-        // decoded token (training expects channel closed before content).
-        // The ReasoningSplitter requires both open + close in OUTPUT to
-        // extract reasoning; a lone close has no open to match and leaks
-        // verbatim into delta.content. This test pins the prompt-side
-        // empty-block so the regression is caught at build time, not by
-        // an operator inspecting curl bytes.
-        use crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE;
-        assert!(
-            FALLBACK_GEMMA4_API_CHAT_TEMPLATE
-                .ends_with("<|turn>model\n<|channel>thought\n<channel|>"),
-            "FALLBACK_GEMMA4_API_CHAT_TEMPLATE must end with the empty channel block; \
-             got tail: {:?}",
-            &FALLBACK_GEMMA4_API_CHAT_TEMPLATE
-                [FALLBACK_GEMMA4_API_CHAT_TEMPLATE.len().saturating_sub(50)..]
-        );
-    }
-
-    #[test]
-    fn fallback_gemma4_api_template_renders_with_empty_channel_block_terminator() {
-        // End-to-end render of the API fallback template: a single user
-        // message must produce a prompt that ends with the empty channel
-        // block, so the model's first decoded token continues AFTER the
-        // close marker (no leak).
-        use crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE;
-        let msgs = vec![ChatMessage {
-            role: "user".into(),
-            content: Some(MessageContent::Text("hi".into())),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-        }];
-        let out = render_chat_prompt(FALLBACK_GEMMA4_API_CHAT_TEMPLATE, &msgs).unwrap();
-        assert!(
-            out.ends_with("<|channel>thought\n<channel|>"),
-            "rendered Gemma4 fallback prompt must terminate with empty channel block; \
-             got tail: {:?}",
-            &out[out.len().saturating_sub(50)..]
-        );
-        // Sanity: the empty block lives after `<|turn>model\n`, not before.
-        let model_turn_idx = out
-            .find("<|turn>model\n")
-            .expect("`<|turn>model` marker present");
-        let channel_open_idx = out.find("<|channel>").expect("`<|channel>` open present");
-        assert!(
-            channel_open_idx > model_turn_idx,
-            "`<|channel>` must come AFTER `<|turn>model\\n` in the rendered prompt; \
-             got channel_open_idx={channel_open_idx} model_turn_idx={model_turn_idx}"
-        );
-    }
-
-    #[test]
     fn render_chat_prompt_does_not_remap_for_non_gemma_template() {
         let tmpl = "{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}";
         let msgs = vec![ChatMessage {
@@ -35471,7 +35293,7 @@ assistant:
     /// resolves tool names from `name` / `tool_call_id`, and echoes
     /// `reasoning_content` after the last user turn.
     const GEMMA4_OFFICIAL_TEMPLATE: &str =
-        include_str!("test_fixtures/gemma4-official-chat-template.jinja");
+        crate::core::chat_templates::GEMMA4;
 
     /// OpenAI tool-loop history as a coding agent sends it: assistant
     /// tool calls with empty content and empty reasoning, tool results

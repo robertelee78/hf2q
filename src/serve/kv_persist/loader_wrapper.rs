@@ -293,6 +293,10 @@ where
         self.inner.admission_bytes(path, config)
     }
 
+    fn check(&self, path: &Path) -> Result<()> {
+        self.inner.check(path)
+    }
+
     fn retained_bytes(&self, engine: &E) -> Option<u64> {
         self.inner.retained_bytes(engine)
     }

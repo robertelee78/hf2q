@@ -407,9 +407,9 @@ fn required_i32_array_4(gguf: &GgufFile, key: &str) -> Result<[u32; 4]> {
     let arr = match mv {
         MetadataValue::Array(a) => a,
         _ => bail!(
-            "qwen35 config: key '{}' has type {:?}, expected Array",
+            "qwen35 config: key '{}' is a {}, expected an array",
             key,
-            std::mem::discriminant(mv)
+            crate::inference::gguf_contract::value_kind(mv)
         ),
     };
     if arr.len() != 4 {
@@ -429,10 +429,10 @@ fn required_i32_array_4(gguf: &GgufFile, key: &str) -> Result<[u32; 4]> {
             MetadataValue::Uint8(x) => *x as u32,
             MetadataValue::Uint16(x) => *x as u32,
             other => bail!(
-                "qwen35 config: key '{}' element {} has unexpected variant {:?}",
+                "qwen35 config: key '{}' element {} is a {}, expected an integer",
                 key,
                 i,
-                std::mem::discriminant(other)
+                crate::inference::gguf_contract::value_kind(other)
             ),
         };
     }
@@ -474,7 +474,41 @@ pub fn default_layer_types(num_hidden_layers: u32, interval: u32) -> Vec<Qwen35L
         .collect()
 }
 
+/// The first block that carries MTP draft tensors.
+pub(crate) fn first_draft_layer(gguf: &GgufFile) -> Option<u32> {
+    gguf.tensor_names()
+        .into_iter()
+        .filter_map(|name| name.strip_prefix("blk.")?.split_once(".nextn.")?.0.parse().ok())
+        .min()
+}
+
+/// The number of verifier and of draft layers. The tensors decide: some
+/// writers declare a drafter and leave it out, others keep one undeclared or
+/// do not count it as a block.
+fn layer_counts(gguf: &GgufFile, prefix: &str, total: u32, interval: u32) -> (u32, u32) {
+    if let Some(first) = first_draft_layer(gguf) {
+        let verifier = first.min(total);
+        return (verifier, (total - verifier).max(1));
+    }
+    let declared = gguf
+        .metadata_u32(&format!("{prefix}.nextn_predict_layers"))
+        .or_else(|| gguf.metadata_u32(&format!("{prefix}.mtp.num_hidden_layers")))
+        .unwrap_or(0);
+    let last = total.saturating_sub(1);
+    let has = |suffix: &str| gguf.tensor_info(&format!("blk.{last}.{suffix}")).is_some();
+    // A block of the verifier's own kind is a verifier layer, whatever the
+    // metadata says.
+    let full = interval != 0 && total % interval == 0;
+    let verifier = if full { has("attn_q.weight") } else { has("attn_qkv.weight") };
+    let draft = if verifier { 0 } else { declared.min(total) };
+    (total - draft, draft)
+}
+
 impl Qwen35Config {
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
+        Self::from_gguf_with_draft(gguf).map(|(config, _)| config)
+    }
+
     /// Parse a Qwen3.5 / Qwen3.5-MoE configuration from loaded GGUF
     /// metadata.
     ///
@@ -520,7 +554,10 @@ impl Qwen35Config {
     /// {prefix}.nextn_predict_layers                  u32   default 0
     /// {prefix}.attention.output_gate                  bool  default true
     /// ```
-    pub fn from_gguf(gguf: &GgufFile) -> Result<Self> {
+    ///
+    /// Draft layers that this build cannot run are left out of the config, and
+    /// the second value says why. They only make replies faster.
+    pub(crate) fn from_gguf_with_draft(gguf: &GgufFile) -> Result<(Self, Option<String>)> {
         let arch = gguf
             .metadata_string("general.architecture")
             .ok_or_else(|| anyhow!("GGUF missing required key 'general.architecture'"))?;
@@ -537,48 +574,15 @@ impl Qwen35Config {
         let p = variant.key_prefix();
 
         let total_block_count = required_u32(gguf, &format!("{p}.block_count"))?;
-        let mtp_num_hidden_layers = gguf
-            .metadata_u32(&format!("{p}.nextn_predict_layers"))
-            .or_else(|| gguf.metadata_u32(&format!("{p}.mtp.num_hidden_layers")))
-            .unwrap_or(0);
-        // ADR-013 P14 follow-up (2026-04-30): read mtp_use_dedicated_embeddings.
-        //
-        // Resolution order:
-        //   1) Explicit metadata `{arch}.nextn.use_dedicated_embeddings` (forward-compat;
-        //      our convert pipeline writes this when MTP is present).
-        //   2) Tensor-presence inference: if `blk.{N}.nextn.embed_tokens.weight`
-        //      exists in the GGUF, the MTP block has dedicated embeddings; else it
-        //      shares the main model's `token_embd.weight`.
-        //   3) Fallback (no MTP at all): default `true` to preserve historical Qwen3.5
-        //      semantics; the loader is a no-op when mtp_num_hidden_layers == 0.
-        //
-        // The peer itself has no canonical key for this; it implicitly relies
-        // on tensor presence (its NextN/MTP tensors are currently ignored).
-        // Our key is namespaced under the existing `{arch}.nextn.*`
-        // family for cleanliness.
-        let mtp_use_dedicated_embeddings = gguf
-            .metadata(&format!("{p}.nextn.use_dedicated_embeddings"))
-            .and_then(|v| match v {
-                MetadataValue::Bool(b) => Some(*b),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                if mtp_num_hidden_layers == 0 {
-                    true
-                } else {
-                    let layer_index = total_block_count.saturating_sub(mtp_num_hidden_layers);
-                    let tname = format!("blk.{layer_index}.nextn.embed_tokens.weight");
-                    gguf.tensor_info(&tname).is_some()
-                }
-            });
-        if mtp_num_hidden_layers > total_block_count {
-            bail!(
-                "qwen35 config: {p}.nextn_predict_layers ({}) exceeds {p}.block_count ({})",
-                mtp_num_hidden_layers,
-                total_block_count
-            );
-        }
-        let num_hidden_layers = total_block_count - mtp_num_hidden_layers;
+        let full_attention_interval = required_u32(gguf, &format!("{p}.full_attention_interval"))?;
+        let (num_hidden_layers, mtp_num_hidden_layers) =
+            layer_counts(gguf, p, total_block_count, full_attention_interval);
+        // A draft layer uses its own embedding when the file holds one, and the
+        // verifier's otherwise. The value means nothing without draft layers.
+        let mtp_use_dedicated_embeddings = mtp_num_hidden_layers == 0
+            || gguf
+                .tensor_info(&format!("blk.{num_hidden_layers}.nextn.embed_tokens.weight"))
+                .is_some();
         let hidden_size = required_u32(gguf, &format!("{p}.embedding_length"))?;
         let num_attention_heads = required_u32(gguf, &format!("{p}.attention.head_count"))?;
         let num_key_value_heads = required_u32(gguf, &format!("{p}.attention.head_count_kv"))?;
@@ -601,7 +605,6 @@ impl Qwen35Config {
         let rope_theta = required_f32(gguf, &format!("{p}.rope.freq_base"))? as f64;
         let rotary_dim = required_u32(gguf, &format!("{p}.rope.dimension_count"))?;
         let mrope_section = required_i32_array_4(gguf, &format!("{p}.rope.dimension_sections"))?;
-        let full_attention_interval = required_u32(gguf, &format!("{p}.full_attention_interval"))?;
 
         // Linear attention (SSM keys).
         let ssm_state_size = required_u32(gguf, &format!("{p}.ssm.state_size"))?;
@@ -680,7 +683,7 @@ impl Qwen35Config {
 
         let layer_types = default_layer_types(num_hidden_layers, full_attention_interval);
 
-        Ok(Qwen35Config {
+        let mut config = Qwen35Config {
             variant,
             hidden_size,
             num_hidden_layers,
@@ -707,7 +710,14 @@ impl Qwen35Config {
             mtp_use_dedicated_embeddings,
             intermediate_size,
             moe,
-        })
+        };
+        let problem = mtp_weights_load::validate_mtp_tensor_topology(gguf, &config)
+            .err()
+            .map(|error| format!("{error:#}"));
+        if problem.is_some() {
+            config.mtp_num_hidden_layers = 0;
+        }
+        Ok((config, problem))
     }
 }
 

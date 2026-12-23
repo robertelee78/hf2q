@@ -60,6 +60,18 @@ pub(crate) fn plan(
     Ok(plan)
 }
 
+/// Whether the plan fits, for `info` and `serve` alike.
+pub(crate) fn require_fit(plan: &ResourcePlan, capacity: &CapacitySnapshot) -> Result<()> {
+    if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
+        // L4 adds no hosted admission contract for optional 0731 routes.
+        // Keep established generic admission, reject impossible known
+        // terms, and never turn incomplete accounting into a fit claim.
+        plan.refuse_deficit(capacity)
+    } else {
+        plan.require_admission(capacity)
+    }
+}
+
 /// A real loading reservation, not an optional approval callback. Diagnostic
 /// constructors have no serving ledger; the serving factory always supplies it.
 pub(crate) struct ServingAdmission<'a> {
@@ -118,18 +130,7 @@ impl ServingAdmission<'_> {
                         used_plain = true;
                     }
                 }
-                if plan.architecture == "deepseek4" && plan.prefill_scratch_bytes.is_none() {
-                    // L4 adds no hosted admission contract for optional 0731 routes.
-                    // Keep established generic admission, reject impossible known
-                    // terms, and never turn incomplete accounting into a fit claim.
-                    ensure!(
-                        plan.assess(&capacity)?.status != ResourceStatus::Insufficient,
-                        "DeepSeek known resource terms exceed capacity\n{}",
-                        plan.report(&capacity, None)?
-                    );
-                } else {
-                    plan.require_admission(&capacity)?;
-                }
+                require_fit(plan, &capacity)?;
                 sampled = Some(capacity);
                 Ok(updated)
             })?;

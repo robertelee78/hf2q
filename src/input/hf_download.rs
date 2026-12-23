@@ -2744,6 +2744,37 @@ fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<
     Ok(files)
 }
 
+/// A drafter published under a name that does not say so. Only headers are
+/// read, and a file that cannot be read is passed over.
+fn find_unnamed_drafter(
+    api: &HubApi,
+    repo: &HubRepo,
+    resolved: &ResolvedHfModelReference,
+    inventory: &BTreeSet<String>,
+) -> Option<String> {
+    let mut found: Vec<_> = inventory
+        .iter()
+        .filter(|name| {
+            name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
+        })
+        .filter_map(|filename| {
+            let record = fetch_expected_file_metadata(api, repo, resolved, filename).ok()?;
+            let file = AuthenticatedHubFile {
+                repository: resolved.repo_id(),
+                revision: resolved.revision(),
+                filename,
+                bytes: record.bytes,
+                sha256: record.sha256.as_deref()?,
+                kind: "GGUF",
+            };
+            gguf_set::admission::is_dspark(&file).ok()?.then(|| (record.bytes, filename.clone()))
+        })
+        .collect();
+    // The larger one is unquantized.
+    found.sort();
+    found.pop().map(|(_, filename)| filename)
+}
+
 /// Fetch the drafter a publisher ships beside a model, unquantized if offered.
 /// `None` means that the repository has none.
 pub(crate) fn fetch_drafter(
@@ -2754,14 +2785,18 @@ pub(crate) fn fetch_drafter(
     let reference = HfModelReference::parse(repository, Some(revision)).map_err(download_failed)?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    // A name is a hint that saves reading every header.
     let Some(filename) = inventory
         .iter()
         .filter(|name| is_drafter(name) && gguf_set::split_name(name).is_none())
         .min_by_key(|name| (!name.to_ascii_lowercase().contains("bf16"), name.len()))
+        .cloned()
+        .or_else(|| find_unnamed_drafter(&api, &repo, &resolved, &inventory))
     else {
         return Ok(None);
     };
-    let repo = hub_model_repo(&api, resolved.repo_id());
+    let filename = filename.as_str();
     let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
     let path = match cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
         Some(path) => path,
@@ -2804,6 +2839,11 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
     }
     if is_drafter(basename) {
         return ("companion", None, Some("DSpark drafter companion; not a text model".to_owned()));
+    }
+    // Publishers put these prefixes on files that hold a drafter alone. A
+    // model that carries one inside has the word at the end of its name.
+    if basename.starts_with("mtp-") || basename.starts_with("dflash-") {
+        return ("companion", None, Some("drafter for a model of this repository; not a text model".to_owned()));
     }
     let stem = basename.strip_suffix(".gguf").unwrap_or(basename);
     if stem.rsplit_once("-of-").is_some_and(|(left, right)| {
@@ -4455,7 +4495,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn qwen_admission_rejects_embedding_tables_smaller_than_selected_heads() {
+    fn qwen_admission_rejects_an_embedding_table_smaller_than_the_output_head() {
         use crate::quantize::ggml_quants::GgmlType;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4477,61 +4517,6 @@ pub(crate) mod tests {
         let _ = gguf_probe::parse_bounded_header(&prefix, main_bytes).unwrap();
         let error = validate_runtime_hosted_prefix(&prefix, main_bytes).unwrap_err();
         assert!(error.to_string().contains("output-head rows"), "{error}");
-
-        let mtp = directory.path().join("mtp-vocab-mismatch.gguf");
-        let mtp_bytes = write_complete_qwen_test_gguf_with_vocab_rows(
-            &mtp,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            Some(GgmlType::F32),
-            3,
-            Some(3),
-            2,
-            3,
-        );
-        let prefix = fs::read(&mtp).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, mtp_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, mtp_bytes).unwrap_err();
-        assert!(error.to_string().contains("MTP embedding rows"), "{error}");
-    }
-
-    #[test]
-    fn mtp_hosted_admission_rejects_shape_correct_non_executable_storage() {
-        use crate::quantize::ggml_quants::GgmlType;
-
-        let directory = tempfile::tempdir().unwrap();
-        let projection = directory.path().join("mtp-bad-projection.gguf");
-        let projection_bytes = write_complete_qwen_test_gguf_with_options(
-            &projection,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F16,
-            None,
-        );
-        let prefix = std::fs::read(&projection).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, projection_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, projection_bytes).unwrap_err();
-        assert!(error.to_string().contains("eh_proj.weight"), "{error}");
-
-        let embedding = directory.path().join("mtp-bad-embedding.gguf");
-        let embedding_bytes = write_complete_qwen_test_gguf_with_options(
-            &embedding,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            Some(GgmlType::F16),
-        );
-        let prefix = std::fs::read(&embedding).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, embedding_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, embedding_bytes).unwrap_err();
-        assert!(error.to_string().contains("embed_tokens.weight"), "{error}");
     }
 
     #[test]
