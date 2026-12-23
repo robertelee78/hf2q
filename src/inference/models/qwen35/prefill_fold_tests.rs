@@ -18,8 +18,8 @@
 //! quantized MoE layers (the arm the fold builds once per segment). A
 //! request that restores a folded checkpoint and diverges behind it reads
 //! what it reads behind the two-forward checkpoint. The fold is refused, so
-//! the scheduler keeps the two forwards, beside a bound GLP vector,
-//! dump-bisect and the dense-Q split profile. The ignored real-artifact
+//! the scheduler keeps the two forwards, beside dump-bisect and the
+//! dense-Q split profile. The ignored real-artifact
 //! gate in the middle of the file repeats the comparison on a served model
 //! (`HF2Q_QWEN38_GGUF` or `HF2Q_QWEN36_GGUF`) and prints both walls. The
 //! scheduler's side is in `serve::api::engine_qwen35`'s
