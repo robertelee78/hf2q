@@ -1,10 +1,14 @@
-//! The writing graph: one row for each of up to four conversations, through
-//! all visits and the head without a read by the CPU in between.
+//! The writing graph: rows of up to four conversations, through all visits and
+//! the head without a read by the CPU in between.
 //!
-//! A row writes into the cache of its conversation while the graph runs.
+//! With one row for each, a row writes into the cache of its conversation while the graph runs.
 //! `State::begin` has saved the cells it replaces, and a row counts only
 //! after the whole window has ended and passed its checks. Until then a
 //! cancel or a failure waits for the GPU and puts the saved cells back.
+//!
+//! A conversation may add rows for proposed tokens. All rows of such a window
+//! stay in the graph's own buffer, and `Target::follow` copies those that
+//! turn out right into the caches.
 use super::*;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::{
@@ -14,12 +18,17 @@ use mlx_native::{
 };
 
 mod step;
+pub(super) use step::Ahead;
 use step::Pass;
 pub(crate) use step::{step, Outcome};
 
 const SHADER: &str = include_str!("graph.metal");
-/// Rows, and so conversations, of one window.
+/// Conversations of one window.
 pub(crate) const LANES: usize = 4;
+/// Rows of one window.
+pub(crate) const ROWS: usize = 8;
+/// BF16 values of a new row in one visit: K, V, both inputs, both writers.
+const FRESH: usize = 4 * KV + 2 * WIDTH;
 /// Four blocks, the two message planes, and a half visit's input and output.
 const PLANES: usize = 8;
 /// Parts of a long attention, as in the shader.
@@ -64,7 +73,36 @@ struct Rows {
     capacity: u32,
     global: u32,
     mode: u32,
-    start: [u32; LANES],
+    fresh: u32,
+    start: [u32; ROWS],
+    lane: [u32; ROWS],
+    back: [u32; ROWS],
+}
+
+impl Rows {
+    /// The rows of a window, those of a conversation one after the other.
+    fn new(lanes: &[&mut Target<'_>]) -> Result<Self> {
+        let mut rows: Self = bytemuck::Zeroable::zeroed();
+        for (i, lane) in lanes.iter().enumerate() {
+            let pending = lane.pending.as_ref().context("no pending Inkling row")?;
+            for back in 0..=pending.proposals.len() {
+                let at = rows.rows as usize;
+                ensure!(at < ROWS, "too many rows in an Inkling window");
+                rows.start[at] = (lane.cursor + back).try_into()?;
+                rows.lane[at] = i as u32;
+                rows.back[at] = back as u32;
+                rows.rows += 1;
+            }
+        }
+        if rows.len() > lanes.len() {
+            rows.fresh = rows.rows;
+        }
+        Ok(rows)
+    }
+
+    fn len(&self) -> usize {
+        self.rows as usize
+    }
 }
 
 #[repr(C)]
@@ -130,7 +168,13 @@ pub(super) struct Graph {
     /// Between the dispatches of the message gate, as in the shader.
     stage: MlxBuffer,
     /// Workspaces by the number of rows, each made at its first use.
-    experts: [Option<moe::Scratch>; LANES],
+    experts: [Option<moe::Scratch>; ROWS],
+    /// New rows of a window with proposals, by visit.
+    fresh: Vec<MlxBuffer>,
+    /// Counts the windows, so that no row of an older one is used.
+    window: u64,
+    /// Rows of the last window that are in `fresh`.
+    fresh_rows: usize,
     /// The control vector of each logical visit that has one.
     steering: Vec<Option<(Steer, MlxBuffer)>>,
 }
@@ -169,6 +213,7 @@ impl Graph {
         sizes.extend([24 * PARTS * 130 * 4, 3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
         sizes.push(4);
         sizes.push(3 * rows * (2 * WIDTH + 72) * 4);
+        sizes.extend([2 * rows * FRESH; 48]);
         sizes
     }
 
@@ -179,7 +224,6 @@ impl Graph {
         shared: &Weights,
         glp: Option<&steering::Plan>,
     ) -> Result<Self> {
-        let rows = rows.min(LANES);
         let f = |shape: &[usize]| alloc(d, DType::F32, shape);
         let b = |shape: &[usize]| alloc(d, DType::BF16, shape);
         let kernels = KERNELS
@@ -219,6 +263,9 @@ impl Graph {
             status: alloc(d, DType::U32, &[1])?,
             stage: f(&[3 * rows, 2 * WIDTH + 72])?,
             experts: std::array::from_fn(|_| None),
+            fresh: (0..48).map(|_| b(&[rows, FRESH])).collect::<Result<_>>()?,
+            window: 0,
+            fresh_rows: 0,
             steering: match glp {
                 Some(plan) => plan
                     .directions()?
@@ -341,8 +388,9 @@ impl Graph {
         w: &Weights,
         slots: &[&Slot],
         rows: Rows,
+        fresh: &MlxBuffer,
     ) -> Result<()> {
-        let n = slots.len();
+        let n = rows.len();
         let global = rows.global != 0;
         let inputs = [
             self.input(w, n, 0)?,
@@ -375,9 +423,10 @@ impl Graph {
             &self.relative,
         ];
         self.run(e, Kernel::Query, &rows, &buffers, [24, n, 1]);
-        let lane = |i: usize| slots[if i < n { i } else { 0 }];
+        let lane = |i: usize| slots[if i < slots.len() { i } else { 0 }];
         let [kt, vt] = lane(0).kv_taps(w)?;
-        let mut buffers = [&self.key; 22];
+        let mut buffers = [fresh; 23];
+        buffers[0] = &self.key;
         buffers[1..6].copy_from_slice(&[&self.value, kt, vt, &self.dynamic[0], &self.dynamic[1]]);
         for i in 0..LANES {
             buffers[6 + i] = &lane(i).keys;
@@ -387,7 +436,8 @@ impl Graph {
         }
         self.run(e, Kernel::Kv, &rows, &buffers, [16, n, 1]);
         e.memory_barrier();
-        let mut buffers = [&self.query; 15];
+        let mut buffers = [fresh; 16];
+        buffers[0] = &self.query;
         let table = w.get("attn_rel_logits.weight")?;
         buffers[1..5].copy_from_slice(&[&self.relative, table, &self.sink, &self.gate]);
         for i in 0..LANES {
@@ -426,6 +476,7 @@ impl Graph {
         slots: &[&Slot],
         rows: Rows,
         raw: &MlxBuffer,
+        fresh: &MlxBuffer,
         finish: Finish,
         live: usize,
         result: usize,
@@ -450,15 +501,23 @@ impl Graph {
             ring(2),
             ring(3),
             &self.status,
-            &self.status,
+            fresh,
+            fresh,
         ];
-        let n = slots.len();
+        let n = rows.len();
         if let Some((steer, direction)) = steer {
             buffers[8] = direction;
+            buffers[9] = &self.status;
             let params = Steer { rows, ..*steer };
             self.run(e, Kernel::Steer, &params, &buffers, [n, 1, 1]);
         } else {
-            self.run(e, Kernel::Writer, &rows, &buffers[..9], [WIDTH / 256, n, 1]);
+            self.run(
+                e,
+                Kernel::Writer,
+                &rows,
+                &buffers[..10],
+                [WIDTH / 256, n, 1],
+            );
         }
         e.memory_barrier();
         Ok(())
@@ -475,32 +534,38 @@ impl Graph {
     ) -> Result<usize> {
         let (d, registry) = worker;
         let r = &mut *registry.borrow_mut();
-        let n = lanes.len();
-        ensure!((1..=self.rows).contains(&n), "invalid Inkling window");
-        // A later row of a conversation would replace a ring cell that an
-        // earlier row of the same window still has to read.
+        ensure!((1..=LANES).contains(&lanes.len()), "invalid Inkling window");
+        let rows = Rows::new(lanes)?;
+        let n = rows.len();
+        ensure!(n <= self.rows, "invalid Inkling window");
+        self.window += 1;
+        self.fresh_rows = rows.fresh as usize;
+        // More rows of a conversation are its proposals, never a second lane.
         for (i, lane) in lanes.iter().enumerate() {
             let keys = lane.slots[0].keys.contents_ptr();
             ensure!(
                 lanes[..i]
                     .iter()
                     .all(|x| x.slots[0].keys.contents_ptr() != keys),
-                "two rows of one Inkling conversation in a window"
+                "an Inkling conversation twice in a window"
             );
         }
         self.status.as_mut_slice::<u32>()?[0] = 0;
-        let mut start = [0; LANES];
-        let live = self.planes[0].as_mut_slice::<f32>()?;
-        for (i, lane) in lanes.iter().enumerate() {
-            let pending = lane.pending.as_ref().context("no pending Inkling row")?;
-            start[i] = lane.cursor.try_into()?;
-            live[i * WIDTH..(i + 1) * WIDTH].copy_from_slice(&pending.live);
+        let mut live = self.planes[0].as_mut_slice::<f32>()?.chunks_mut(WIDTH);
+        for pending in lanes.iter().filter_map(|lane| lane.pending.as_ref()) {
+            let proposals = pending.proposals.iter().map(|(_, live)| live);
+            for (to, from) in live
+                .by_ref()
+                .zip([&pending.live].into_iter().chain(proposals))
+            {
+                to.copy_from_slice(from);
+            }
         }
         if self.experts[n - 1].is_none() {
             self.experts[n - 1] = Some(moe::Scratch::allocate(d, n)?);
         }
         let mut experts = self.experts[n - 1].take().unwrap();
-        let result = self.encode(r, d, bank, lanes, start, &mut experts, stop);
+        let result = self.encode(r, d, bank, lanes, rows, &mut experts, stop);
         self.experts[n - 1] = Some(experts);
         let (pass, live) = result?;
         pass.finish()?;
@@ -521,11 +586,11 @@ impl Graph {
         d: &'d MlxDevice,
         bank: &Bank<'_>,
         lanes: &[&mut Target<'_>],
-        start: [u32; LANES],
+        rows: Rows,
         experts: &mut moe::Scratch,
         stop: Option<Stop>,
     ) -> Result<(Pass<'d>, usize)> {
-        let n = lanes.len();
+        let n = rows.len();
         let plan = VisitPlan::reference().0;
         let visits = stop.map_or(plan.len(), |stop| stop.visits);
         let mut pass = Pass::new(d)?;
@@ -572,13 +637,13 @@ impl Graph {
             let query = (v.physical != 0).then_some("attn_depth_query");
             self.depth(e, w, depth, &sources, bank, query, &norms[..paths])?;
             let rows = Rows {
-                rows: n as u32,
                 capacity: slots[0].capacity().try_into()?,
                 global: v.global.into(),
                 mode: paths as u32,
-                start,
+                ..rows
             };
-            self.attention(e, r, d, w, &slots, rows)?;
+            let fresh = &self.fresh[v.cache_slot as usize];
+            self.attention(e, r, d, w, &slots, rows, fresh)?;
             let residual = free.pop().context("no free Inkling plane")?;
             let finish = if v.physical % 6 == 0 {
                 Finish::Boundary
@@ -591,6 +656,7 @@ impl Graph {
                 &slots,
                 rows,
                 &self.output,
+                fresh,
                 finish,
                 live,
                 residual,
@@ -626,6 +692,7 @@ impl Graph {
                     &slots,
                     rows,
                     raw,
+                    fresh,
                     Finish::Experts,
                     residual,
                     live,
@@ -684,6 +751,7 @@ impl Graph {
             ring,
             ring,
             &self.status,
+            &self.fresh[0],
         ];
         self.run(e, Kernel::Writer, &rows, &buffers, [WIDTH / 256, 1, 1]);
         e.memory_barrier();

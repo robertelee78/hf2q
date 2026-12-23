@@ -77,7 +77,8 @@ impl Scratch {
         Ok(&mut space.accumulated)
     }
 
-    /// One row for each conversation of a window.
+    /// Rows of the writing graph. Each has its own result, whatever the
+    /// others are; the workspaces only know up to four sequences.
     pub(super) fn rows(
         &mut self,
         e: &mut mlx_native::CommandEncoder,
@@ -87,6 +88,10 @@ impl Scratch {
         input: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<&MlxBuffer> {
+        let rows = self.rows as u32;
+        if rows > graph::LANES as u32 {
+            return Ok(self.encode(e, r, d, w, rows, &[rows], input, status)?);
+        }
         let lanes = &[1; graph::LANES][..self.rows];
         Ok(self.encode(e, r, d, w, 1, lanes, input, status)?)
     }

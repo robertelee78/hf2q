@@ -86,7 +86,7 @@ impl<'a> Target<'a> {
             let graph = graph::Graph::new(
                 d,
                 &mut worker.registry.borrow_mut(),
-                lanes,
+                graph::ROWS,
                 &shared,
                 glp.as_ref(),
             )?;

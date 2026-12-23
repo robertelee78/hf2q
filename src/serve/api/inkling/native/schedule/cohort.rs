@@ -57,6 +57,30 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             };
             self.complete(a, execution, row, service)?;
         }
+        for handle in group {
+            self.follow(handle)?;
+        }
         Ok(())
+    }
+
+    /// Goes on with the rows that this window computed for proposed tokens,
+    /// as long as the conversation writes just these tokens.
+    fn follow(&mut self, handle: &SlotHandle) -> Result<()> {
+        loop {
+            let start = Instant::now();
+            let active = &mut self.lanes[handle.slot_id.0 as usize].active;
+            let Some((mut a, mut execution)) = active.take_if(|(a, _)| a.handle == *handle) else {
+                return Ok(());
+            };
+            let before = execution.target().position();
+            let token = a.next.context("missing feedback token")?;
+            let Some(row) = execution.target().follow(token)? else {
+                *active = Some((a, execution));
+                return Ok(());
+            };
+            a.next = None;
+            let service = Service::decode(start, before, 0);
+            self.complete(a, execution, Poll::Ready(Some(row)), service)?;
+        }
     }
 }

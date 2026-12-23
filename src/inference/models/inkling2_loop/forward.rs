@@ -73,6 +73,8 @@ pub struct Target<'a> {
     valid: usize,
     state: cache::State,
     pending: Option<Pending>,
+    // Rows after the cursor that the last window computed for proposals.
+    ahead: graph::Ahead,
     tile: Option<Box<tile::Tile>>,
     space: Option<Box<tile::Space>>,
     // Prompt tiles use the tensor attention.
@@ -98,6 +100,8 @@ struct Pending {
     /// The row asks for scores.
     emit: bool,
     live: Vec<f32>,
+    /// Tokens that may follow, with their input rows.
+    proposals: Vec<(u32, Vec<f32>)>,
 }
 
 pub struct Row {
@@ -211,7 +215,7 @@ impl<'a> Target<'a> {
             let graph = graph::Graph::new(
                 d,
                 &mut worker.registry.borrow_mut(),
-                lanes,
+                graph::ROWS,
                 &shared,
                 glp.as_ref(),
             )?;
@@ -272,6 +276,7 @@ impl<'a> Target<'a> {
             slots,
             ops: Ops::new(worker)?,
             pending: None,
+            ahead: Default::default(),
             tile: None,
             space: None,
             cursor: 0,
@@ -318,7 +323,13 @@ impl<'a> Target<'a> {
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
         self.space = None;
         self.state.begin(&self.slots, self.cursor)?;
-        self.pending = Some(Pending { input, emit, live });
+        self.ahead = Default::default();
+        self.pending = Some(Pending {
+            input,
+            emit,
+            live,
+            proposals: Vec::new(),
+        });
         Ok(())
     }
 
