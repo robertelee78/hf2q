@@ -687,7 +687,7 @@ fn a_target_that_differs_in_one_shape_keeps_the_route_set_of_main() {
             reshaped(&|g| g.moe_experts = 128, qwen36()),
             "moe_experts 128 != pinned 256",
         ),
-        (wide, "1..=4 physical slots, got 5"),
+        (wide, "up to 4 slots, not 5; use --max-slots 4"),
         (headerless, "does not describe a complete Qwen target"),
         (crossed, "architecture"),
     ];

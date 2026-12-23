@@ -112,7 +112,6 @@ pub enum Component {
     Pools(usize),
     RawTail(usize),
     PreMixer,
-    MtpHidden,
     Extension(Auxiliary),
 }
 
@@ -330,14 +329,13 @@ impl Plan {
         }
         if mtp {
             add(PreMixer, Target, Fixed, Some(p), g.streams_width);
-            add(MtpHidden, Mtp, Fixed, Some(p), g.streams_width);
         }
         for ext in &identity.extensions {
             ensure!(ext.bytes > 0, "empty Qwen4 extension");
             add(Extension(ext.kind), Target, Fixed, None, ext.bytes as usize);
         }
         let mut digest = Sha256::new();
-        digest.update(b"hf2q.qwen4exp.exact.v1");
+        digest.update(b"hf2q.qwen4exp.exact.v2");
         serde_json::to_writer(&mut digest, &(identity, g, &planes))?;
         Ok(Self {
             planes: planes.into(),
@@ -346,6 +344,11 @@ impl Plan {
             fingerprint: digest.finalize().into(),
             model_set: identity.model_set,
         })
+    }
+
+    /// Whether it holds the history of the native draft block.
+    pub fn drafts(&self) -> bool {
+        self.mtp
     }
 
     pub fn planes(&self) -> &[Plane] {

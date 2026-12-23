@@ -4957,6 +4957,29 @@ pub fn cmd_serve(
                 Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
+        // Images. DeepSeek V4.1 plans its memory with the projector, so there
+        // the user names it.
+        let sees = if flash1017 {
+            api::engine_deepseek41::offers_images(&header)
+        } else {
+            managed_artifacts::text_gguf_requires_projector(&header)
+        };
+        if sees && args.mmproj.is_none() && resolved.mmproj_path.is_none() {
+            use managed_artifacts::repository_projector::{local, resolve};
+            let (repository, revision) = (&resolved.repository, &resolved.revision);
+            let projector = if flash1017 {
+                let found = local(&resolved.gguf_path, &header, repository, revision);
+                Err(images_need_flag(found))
+            } else {
+                resolve(&resolved.gguf_path, &header, repository, revision, &mut report)
+            };
+            // One line says why there are no images, and it is this one.
+            resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
+            match projector {
+                Ok(path) => resolved.mmproj_path = Some(path),
+                Err(error) => resolved.warnings.push(format!("Images: off; {error:#}; serving text-only")),
+            }
+        }
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
@@ -5003,6 +5026,12 @@ pub fn cmd_serve(
         }
         qwen4_admission::select(&resolved.gguf_path, &mut args.planning.experimental_qwen4_ple);
         if args.planning.experimental_qwen4_ple.is_some() {
+            if let Some(path) = args.mmproj.as_deref().filter(|_| automatic_mmproj) {
+                if let Err(error) = crate::models::vit::qwen4::Projector::open(path) {
+                    tracing::warn!("Images: off; {}: {error:#}", path.display());
+                    args.mmproj = None;
+                }
+            }
             // Qwen4 has its own server; end the startup display before it prints.
             drop(load_progress_observer);
             drop(direct_startup_ui);
@@ -5025,6 +5054,16 @@ pub fn cmd_serve(
                         startup_progress::TextOnlyReason::ProjectorUnavailable,
                     ));
                 }
+            }
+        }
+    }
+
+    if flash1017 && repository_spec.is_none() && family_mmproj.is_none() {
+        if let Some(model) = args.model.as_deref() {
+            let text = crate::inference::gguf_storage::open(model)?;
+            if api::engine_deepseek41::offers_images(&text) {
+                let found = crate::inference::vision::beside::choose(model, &text);
+                tracing::warn!("Images: off; {:#}", images_need_flag(found));
             }
         }
     }
@@ -5112,7 +5151,7 @@ pub fn cmd_serve(
             startup_progress::TextOnlyReason::ProjectorPairRejected => {
                 tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
             }
-            _ => tracing::warn!(%error, "automatic local-path mmproj resolution failed"),
+            _ => tracing::warn!("Images: off; {error:#}"),
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
@@ -6586,6 +6625,15 @@ fn emit_startup_event(
     }
     if let Some(ui) = direct_ui {
         let _ = ui.event(event);
+    }
+}
+
+/// Why a model that takes its projector only from `--mmproj` has no images.
+fn images_need_flag(found: Result<Option<PathBuf>>) -> anyhow::Error {
+    match found {
+        Ok(Some(path)) => anyhow::anyhow!("add --mmproj {} to turn them on", path.display()),
+        Ok(None) => anyhow::anyhow!("add --mmproj <file> to turn them on"),
+        Err(error) => error,
     }
 }
 

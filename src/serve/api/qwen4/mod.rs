@@ -7,8 +7,6 @@ mod request;
 mod schedule;
 mod server;
 mod slot;
-#[cfg(test)]
-mod tests;
 mod tools;
 mod turn;
 mod vision;

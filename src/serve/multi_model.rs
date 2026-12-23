@@ -827,8 +827,8 @@ pub struct LoadedEngine<E> {
     pub engine: E,
     /// HuggingFace repo id (or path stem) — same key the pool uses.
     pub repo: String,
-    /// Canonical or loader-supplied GGUF path for exact local-artifact
-    /// resident matching. Empty only in synthetic tests.
+    /// The file this engine was loaded from, with links followed at that time.
+    /// Empty only in synthetic tests.
     pub gguf_path: PathBuf,
     /// Quantization variant resident on this engine.
     pub quant: QuantType,
@@ -918,9 +918,14 @@ impl ModelLoader<Engine> for DefaultModelLoader {
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
-        let gguf = crate::inference::gguf_storage::open(path).ok()?;
+        let failed = |error: anyhow::Error| {
+            tracing::warn!("memory estimate failed; counting the model file only: {error:#}");
+        };
+        let gguf = crate::inference::gguf_storage::open(path).map_err(failed).ok()?;
         if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?).ok();
+            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?)
+                .map_err(failed)
+                .ok();
         }
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
@@ -1268,6 +1273,10 @@ fn pool_key(repo: &str, quant: QuantType) -> String {
     format!("{repo}@{}", quant.as_str())
 }
 
+fn followed(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Inverse of [`pool_key`] for the iter-213 telemetry path.  Given a
 /// victim's composed pool key (`{repo}@{quant_str}`) plus its
 /// canonical quant string (already stored on [`LoadedHandle.quant`] —
@@ -1553,10 +1562,12 @@ impl<E> HotSwapManager<E> {
         let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
         crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
             .map_err(HotSwapError::LoaderFailed)?;
-        Ok(self
+        let bytes = self
             .loader
             .admission_bytes(gguf_path, config)
-            .map_or(body_bytes, |bytes| bytes.max(body_bytes)))
+            .map_or(body_bytes, |bytes| bytes.max(body_bytes));
+        tracing::debug!(bytes, body_bytes, "estimated memory for admission");
+        Ok(bytes)
     }
 
     fn retained_bytes_for(
@@ -1577,6 +1588,24 @@ impl<E> HotSwapManager<E> {
             )));
         }
         Ok(retained)
+    }
+
+    /// The pool name for a file requested by path. Two files can share a file
+    /// name; each gets its own engine.
+    pub(crate) fn repo_for_file(&self, repo: &str, path: &Path) -> String {
+        if repo != crate::serve::pool_key_for_path(path) {
+            return repo.to_owned();
+        }
+        let file = followed(path);
+        if let Some(loaded) = self.engines.values().find(|loaded| loaded.gguf_path == file) {
+            return loaded.repo.clone();
+        }
+        if self.engines.values().any(|loaded| loaded.repo == repo) {
+            // Clients see this name, so it tells the files apart without the path.
+            let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(file.as_os_str().as_encoded_bytes()));
+            return format!("{repo}-{}", &digest[..8]);
+        }
+        repo.to_owned()
     }
 
     /// Refuse a load for the reasons known before it, and settle what the
@@ -1745,6 +1774,7 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1760,6 +1790,7 @@ impl<E> HotSwapManager<E> {
             return Ok(NonEvictingLoad::Conflict(plan));
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(gguf_path, &loader_config)
@@ -1768,7 +1799,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: gguf_path.to_path_buf(),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
@@ -1852,6 +1883,7 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.
@@ -1901,6 +1933,7 @@ impl<E> HotSwapManager<E> {
             _ => {}
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(activation_path, &loader_config)
@@ -1910,7 +1943,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: gguf_path.to_path_buf(),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
@@ -2703,7 +2736,7 @@ mod tests {
             loader.0.lock().unwrap().as_ref(),
             Some(&(activation, Some(logical.path().to_path_buf())))
         );
-        assert_eq!(loaded.gguf_path, logical.path());
+        assert_eq!(loaded.gguf_path, logical.path().canonicalize().unwrap());
         assert_eq!(loaded.bytes_resident, 1_000);
 
         let display_engine = crate::serve::api::engine::make_synthetic_engine_for_test(

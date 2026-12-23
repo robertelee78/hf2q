@@ -15,7 +15,11 @@ pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    let mut gguf = GgufFile::open(native_path).map_err(|error| explain(error, native_path))?;
+    let mut gguf = match crate::core::bounded_file::reopen_activation(native_path)? {
+        Some(file) => GgufFile::from_file(file),
+        None => GgufFile::open(native_path),
+    }
+    .map_err(|error| explain(error, native_path))?;
     gguf = join_local_engram(gguf, native_path)?;
     Ok(prepare(gguf)?)
 }

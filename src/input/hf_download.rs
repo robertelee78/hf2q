@@ -2841,13 +2841,24 @@ pub(crate) fn fetch_drafter(
     let Some(filename) = find_drafter(&api, &repo, &resolved, &inventory) else {
         return Ok(None);
     };
-    let filename = filename.as_str();
-    let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
-    let path = match cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
+    let record = fetch_expected_file_metadata(&api, &repo, &resolved, &filename)?;
+    fetch_companion(resolved.repo_id(), resolved.revision(), &filename, &record, progress).map(Some)
+}
+
+/// One file that belongs to a model, from the cache or the Hub, checked by
+/// its published SHA-256.
+pub(crate) fn fetch_companion(
+    repository: &str,
+    revision: &str,
+    filename: &str,
+    record: &ShardIntegrity,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<PathBuf, DownloadError> {
+    let path = match cached_pinned_file(repository, revision, filename) {
         Some(path) => path,
         None => download_pinned_file_with_progress(
-            resolved.repo_id(),
-            resolved.revision(),
+            repository,
+            revision,
             filename,
             Some(record.bytes),
             record.sha256.as_deref(),
@@ -2869,7 +2880,87 @@ pub(crate) fn fetch_drafter(
             reason: format!("`{filename}` does not match its published SHA-256"),
         });
     }
-    Ok(Some(path))
+    Ok(path)
+}
+
+/// Whether the Hub answers now. A start without a network must not wait for
+/// something that the model can do without.
+fn hub_answers() -> bool {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .and_then(|client| client.head(CANONICAL_HF_ENDPOINT).send())
+        .is_ok()
+}
+
+/// The projector to use with a model of a repository, by the headers of the
+/// files there. A name only says where to look first. The outer error is a
+/// failed lookup. The inner result is the repository's answer: `None` when no
+/// projector fits, an error when it cannot be told which one belongs here.
+pub(crate) fn find_projector(
+    repository: &str,
+    revision: &str,
+    text: &mlx_native::gguf::GgufFile,
+    expected_sha256: Option<&str>,
+) -> anyhow::Result<anyhow::Result<Option<(String, ShardIntegrity)>>> {
+    anyhow::ensure!(hub_answers(), "the Hugging Face Hub cannot be reached");
+    let reference = HfModelReference::parse(repository, Some(revision))?;
+    let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
+    let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    let (named, unnamed): (Vec<_>, Vec<_>) = inventory
+        .into_iter()
+        .filter(|name| {
+            name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
+        })
+        .partition(|name| name.to_ascii_lowercase().contains("mmproj"));
+    let directory = tempfile::tempdir()?;
+    let look = |(index, filename): (usize, String)| -> anyhow::Result<Option<_>> {
+        let record = fetch_expected_file_metadata(&api, &repo, &resolved, &filename)?;
+        let Some(sha256) = record.sha256.as_deref() else {
+            return Ok(None);
+        };
+        if expected_sha256.is_some_and(|expected| !sha256.eq_ignore_ascii_case(expected)) {
+            return Ok(None);
+        }
+        // The path keeps the file's name, which an error may have to show.
+        let name = Path::new(&filename).file_name().unwrap_or_default();
+        let path = directory.path().join(index.to_string()).join(name);
+        let file = AuthenticatedHubFile {
+            repository: resolved.repo_id(),
+            revision: resolved.revision(),
+            filename: &filename,
+            bytes: record.bytes,
+            sha256,
+            kind: "GGUF",
+        };
+        let projector = gguf_set::admission::projector_header(&file, &path)?;
+        Ok(projector.then_some((path, (filename, record))))
+    };
+    for names in [named, unnamed] {
+        let mut headers = std::collections::BTreeMap::new();
+        let names: Vec<_> = names.into_iter().enumerate().collect();
+        // Side by side: the Hub takes seconds for each answer.
+        for batch in names.chunks(16) {
+            let found = std::thread::scope(|scope| {
+                let look = &look;
+                let threads: Vec<_> = (batch.iter().cloned())
+                    .map(|name| scope.spawn(move || look(name)))
+                    .collect();
+                (threads.into_iter())
+                    .map(|thread| thread.join().expect("a header read does not panic"))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })?;
+            headers.extend(found.into_iter().flatten());
+        }
+        let paths = headers.keys().cloned().collect();
+        match crate::inference::vision::beside::choose_header(paths, text) {
+            Ok(Some(best)) => return Ok(Ok(headers.remove(&best))),
+            Ok(None) => {}
+            Err(different) => return Ok(Err(different)),
+        }
+    }
+    Ok(Ok(None))
 }
 
 /// What a file of a repository is. The tensors in its header decide. A file
@@ -3745,12 +3836,16 @@ pub(crate) fn download_file(
 pub(crate) fn cached_pinned_file(repository: &str, revision: &str, filename: &str) -> Option<PathBuf> {
     validate_repo_filename(filename).ok()?;
     HfModelReference::parse(repository, Some(revision)).ok()?;
-    let path = resolve_hf_cache_dir()
+    let path = snapshot_dir(repository, revision).join(filename);
+    path.is_file().then_some(path)
+}
+
+/// Where the Hub cache keeps a revision, whether it is there or not.
+pub(crate) fn snapshot_dir(repository: &str, revision: &str) -> PathBuf {
+    resolve_hf_cache_dir()
         .join(hub_model_cache_folder(repository))
         .join("snapshots")
         .join(revision)
-        .join(filename);
-    path.is_file().then_some(path)
 }
 
 /// Download one file of a repository pinned at an exact revision into the

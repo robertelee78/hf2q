@@ -176,7 +176,7 @@ impl std::fmt::Display for QuantType {
 pub fn quant_type_from_gguf_path(path: &Path) -> Result<QuantType> {
     let gguf = crate::inference::gguf_storage::open(path)
         .with_context(|| format!("open GGUF header for pool identity: {}", path.display()))?;
-    quant_type_from_gguf(&gguf, &path.display().to_string())
+    quant_type_from_gguf(&gguf)
 }
 
 pub(crate) fn quant_type_from_gguf_file(
@@ -189,17 +189,14 @@ pub(crate) fn quant_type_from_gguf_file(
             display_path.display()
         )
     })?;
-    quant_type_from_gguf(&gguf, &display_path.display().to_string())
+    quant_type_from_gguf(&gguf)
 }
 
-fn quant_type_from_gguf(
-    gguf: &mlx_native::gguf::GgufFile,
-    display_path: &str,
-) -> Result<QuantType> {
+/// The pool identity of any file; a label hf2q has no name for is `OTHER`.
+pub(crate) fn quant_type_from_gguf(gguf: &mlx_native::gguf::GgufFile) -> Result<QuantType> {
     if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
         anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
     }
-    let _ = display_path;
     Ok(gguf
         .metadata_u32("general.file_type")
         .and_then(QuantType::from_gguf_file_type)

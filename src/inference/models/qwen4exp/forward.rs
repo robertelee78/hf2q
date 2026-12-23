@@ -1,41 +1,68 @@
-//! ADR-069 G2/G3. Preserved-value target graph. Each participating slot
-//! consumes one indivisible contiguous window per call. The speculative
-//! consumer, not the ordinary target, owns draft positions and draft state.
-mod attention;
+//! ADR-069 G2/G3/D2. The Qwen4 graph. One call packs a window of rows for
+//! each lane: prompt rows, or the last token of a conversation and the rows
+//! proposed to follow it. The caller samples the target's rows one after the
+//! other, and only the rows up to the first difference are kept.
+mod block;
 mod budget;
-mod dense;
-mod experts;
-mod gdn;
-mod joint;
+mod gpu;
 mod load;
-mod mixer;
-mod moe;
-#[cfg(test)]
-mod proof;
-mod single;
 
 use super::{
-    cache::{Cache, Component, Payload, Token},
+    cache::{Cache, Component, Payload, Stream, Token},
     files::{Descriptor, Stored},
+    layout::VOCAB,
     ple,
 };
-use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, VIDEO_ID};
+use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use anyhow::{ensure, Context, Result};
+use block::{Run, Scratch, Span, Streams};
 pub use budget::{allot, Demand};
-use dense::*;
+use gpu::{Gpu, SMALL};
 use half::bf16;
-pub use joint::{Cancelled, Joint, Lane, Width};
-use load::{Bank, Weights};
+use load::Block;
 pub use load::{Refusal, Source};
-use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
-use std::sync::atomic::{AtomicBool, Ordering};
+use mlx_native::{DType, MlxBuffer as B, MlxDevice};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// Rows of all lanes in one window.
+pub const WINDOW: usize = 4096;
+/// Most rows of one window that something is sampled from.
+pub const EMITTED: usize = SMALL;
+/// Rows a lane can propose at once.
+pub const PROPOSALS: usize = 7;
+
+const QSA: usize = LAYERS / 4;
+const ATTN: [&str; 3] = [
+    "hc_attn_norm.weight",
+    "hc_attn_down_inject.weight",
+    "hc_attn_up.weight",
+];
+const FFN: [&str; 3] = [
+    "hc_ffn_norm.weight",
+    "hc_ffn_down_inject.weight",
+    "hc_ffn_up.weight",
+];
+const OUTPUT: [&str; 3] = [
+    "output_hc_norm.weight",
+    "output_hc_down.weight",
+    "output_hc_up.weight",
+];
+const DRAFT: [&str; 3] = [
+    "nextn.hc_head_norm.weight",
+    "nextn.hc_head_down.weight",
+    "nextn.hc_head_up.weight",
+];
 
 pub struct Graph<'d> {
-    dense: Dense<'d>,
-    registry: KernelRegistry,
-    dtype: DType,
+    gpu: Gpu<'d>,
+    scratch: Scratch,
     descriptor: Descriptor,
-    banks: Vec<Bank>,
+    blocks: Vec<Block>,
+    head: Block,
+    draft: Option<Block>,
     /// Token rows in the file's own storage type, widened per lookup.
     embedding: Stored,
     table: memmap2::Mmap,
@@ -45,158 +72,48 @@ pub struct Graph<'d> {
 
 /// Soft rows in original placeholder order for this window only. They never
 /// replace the IDs used for history, n-gram lookup or position tracking.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Media<'a> {
     pub image: &'a [f32],
     pub video: &'a [f32],
 }
 
-pub struct Output {
-    pub logits: Vec<f32>,
-    pub pre_mixer: Vec<f32>,
-}
-
-pub struct Window<'a> {
+pub struct Lane<'a> {
+    pub slot: &'a mut Cache,
     pub tokens: &'a [Token],
     pub media: Media<'a>,
     pub pending_limit: usize,
-    pub cancel: &'a AtomicBool,
+    /// None for prompt rows that nothing is sampled from. Otherwise how many
+    /// of the last rows are proposals.
+    pub proposed: Option<usize>,
+    /// How many tokens to propose for the next window.
+    pub draft: usize,
 }
 
-trait Observer {
-    fn floats(&mut self, layer: usize, site: &str, x: &[f32]);
-    fn integers(&mut self, layer: usize, site: &str, x: &[i64]);
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// Rows of the window that are now part of the conversation.
+    pub rows: usize,
+    /// Proposals to follow the last sampled token.
+    pub proposals: Vec<u32>,
 }
 
-type Updates = Vec<(Component, Vec<u8>)>;
+#[derive(Debug, thiserror::Error)]
+#[error("Qwen4 cohort cancelled before publication")]
+pub struct Cancelled;
 
-struct History<'a> {
-    tokens: &'a [Token],
-    cache: &'a Cache,
-    updates: &'a mut Updates,
+fn check(stop: &AtomicBool) -> Result<()> {
+    ensure!(!stop.load(Ordering::Acquire), Cancelled);
+    Ok(())
 }
 
-// A packed projection has no privileged slot. Only a block bound to one
-// real history can run QSA, recurrence, convolution or stage cache writes.
-struct Block<'a, S = History<'a>> {
-    device: &'a MlxDevice,
-    dense: &'a Dense<'a>,
-    registry: &'a mut KernelRegistry,
-    weights: Weights<'a>,
-    layer: usize,
-    h: usize,
-    dtype: DType,
-    history: S,
-    observer: Option<&'a mut dyn Observer>,
-    qsa_probe: bool,
+fn bytes_of(b: &B, first: usize, n: usize) -> Result<&[u8]> {
+    Ok(bytemuck::cast_slice(&b.as_logical_slice::<u16>()?[first..first + n]))
 }
 
-impl<'a> std::ops::Deref for Block<'a> {
-    type Target = History<'a>;
-    fn deref(&self) -> &Self::Target {
-        &self.history
-    }
-}
-
-impl<S> Block<'_, S> {
-    fn capture(&mut self, site: &str, x: &[f32]) {
-        if let Some(o) = self.observer.as_deref_mut() {
-            o.floats(self.layer, site, x)
-        }
-    }
-    fn integers(&mut self, site: &str, x: &[i64]) {
-        if let Some(o) = self.observer.as_deref_mut() {
-            o.integers(self.layer, site, x)
-        }
-    }
-}
-
-impl Block<'_> {
-    fn update_bytes(&mut self, c: Component, x: &[u8]) -> Result<()> {
-        ensure!(!x.is_empty(), Refusal::History);
-        self.history.updates.push((c, x.to_vec()));
-        Ok(())
-    }
-    fn update(&mut self, c: Component, x: &[f32]) -> Result<()> {
-        if self.dtype == DType::F32 || matches!(c, Component::Recurrent(_)) {
-            return self.update_bytes(c, bytemuck::cast_slice(x));
-        }
-        let data = x
-            .iter()
-            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
-            .collect();
-        self.history.updates.push((c, data));
-        Ok(())
-    }
-
-    // PLE belongs to the input of its block, not the preceding block.
-    // Preserve its history even when the decoder consumes the whole suffix.
-    fn prepare_input(
-        &mut self,
-        x: &mut [f32],
-        batch: Option<&ple::Batch<'_>>,
-    ) -> Result<Option<MlxBuffer>> {
-        self.capture("input", x);
-        let mut norm = None;
-        if let Some(batch) = batch {
-            let source = bytemuck::cast_slice(batch.bf16_bits());
-            let (delta, normalized) = if self.h == 2048 && self.dtype == DType::BF16 {
-                mixer::ple_pair(self, x, source)?
-            } else {
-                mixer::ple(self, x, &decode(DType::BF16, source)?)?
-            };
-            if self.observer.is_some() {
-                let ngrams = decode(DType::BF16, source)?;
-                self.integers(
-                    "ids",
-                    &self
-                        .tokens
-                        .iter()
-                        .map(|t| i64::from(t.id))
-                        .collect::<Vec<_>>(),
-                );
-                self.integers("rows", bytemuck::cast_slice(batch.hashes()));
-                self.capture("ngrams", &ngrams);
-                self.capture("ple", &delta);
-            }
-            for (v, d) in x.iter_mut().zip(delta) {
-                *v = round(self.dtype, *v + d);
-            }
-            norm = Some(normalized);
-        }
-        Ok(norm)
-    }
-
-    fn decoder(
-        &mut self,
-        kind: Layer,
-        mut x: Vec<f32>,
-        batch: Option<&ple::Batch<'_>>,
-    ) -> Result<(Vec<f32>, Option<MlxBuffer>)> {
-        let norm = self.prepare_input(&mut x, batch)?;
-        self.capture("attn.input", &x);
-        if self.h == 2048 && self.dtype == DType::BF16 && self.tokens.len() == 1 {
-            return Ok((single::run(self, kind, x)?, norm));
-        }
-        let (mixed, inject) = mixer::read(self, "attn", &x)?;
-        self.capture("attn.mixed", &mixed);
-        self.capture("attn.inject", &inject);
-        let branch = match kind {
-            Layer::DeltaNet => gdn::apply(self, &mixed)?,
-            Layer::Qsa => attention::apply(self, &mixed)?,
-        };
-        self.capture("branch", &branch);
-        let residual = mixer::write(self, &x, &branch, &inject)?;
-        self.capture("ffn.input", &residual);
-        let (mixed, inject) = mixer::read(self, "ffn", &residual)?;
-        self.capture("ffn.mixed", &mixed);
-        self.capture("ffn.inject", &inject);
-        let writer = moe::apply(self, &mixed)?;
-        self.capture("writer", &writer);
-        let post = mixer::write(self, &residual, &writer, &inject)?;
-        self.capture("post", &post);
-        Ok((post, norm))
-    }
+fn best(logits: &[f32]) -> u32 {
+    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    logits.iter().position(|&x| x == top).unwrap_or(0) as u32
 }
 
 impl Graph<'_> {
@@ -204,68 +121,52 @@ impl Graph<'_> {
         self.weight_bytes
     }
 
-    fn embeddings(&self, ids: impl Iterator<Item = u32>) -> Result<Vec<f32>> {
-        let (h, stride) = (self.descriptor.hidden, self.embedding.row_bytes);
-        let mut x = Vec::with_capacity(ids.size_hint().0 * h);
-        for id in ids {
-            let start = id as usize * stride;
-            let raw = self
-                .table
-                .get(start..start + stride)
-                .context(Refusal::History)?;
-            let at = x.len();
-            x.resize(at + h, 0.0);
-            self.embedding.decode(raw, &mut x[at..])?;
-            for v in &mut x[at..] {
-                *v = round(self.dtype, *v);
-            }
-        }
-        Ok(x)
+    fn embed(&self, id: u32, out: &mut [f32]) -> Result<()> {
+        let stride = self.embedding.row_bytes;
+        let start = id as usize * stride;
+        let raw = self.table.get(start..start + stride).context(Refusal::History)?;
+        self.embedding.decode(raw, out)
     }
 
-    fn append_input(&self, x: &mut Vec<f32>, tokens: &[Token], media: &Media<'_>) -> Result<()> {
-        let h = self.descriptor.hidden;
-        let mut images = media.image;
-        let mut videos = media.video;
-        let embeddings = self.embeddings(tokens.iter().map(|t| t.id))?;
-        for (token, original) in tokens.iter().zip(embeddings.chunks_exact(h)) {
-            let row = match token.id {
-                IMAGE_ID | VIDEO_ID => {
-                    let src = if token.id == IMAGE_ID {
-                        &mut images
-                    } else {
-                        &mut videos
-                    };
-                    ensure!(self.paired && src.len() >= h, Refusal::Media);
-                    let (row, rest) = src.split_at(h);
-                    *src = rest;
-                    ensure!(
-                        row.iter()
-                            .all(|&v| v.is_finite() && round(self.dtype, v) == v),
-                        Refusal::Media
-                    );
-                    row
-                }
-                _ => original,
-            };
-            for _ in 0..4 {
-                x.extend_from_slice(row);
+    fn embeddings(&self, lanes: &[Lane<'_>], out: &mut Vec<f32>) -> Result<()> {
+        for lane in lanes {
+            let (mut images, mut videos) = (lane.media.image, lane.media.video);
+            for token in lane.tokens {
+                let at = out.len();
+                out.resize(at + 2048, 0.0);
+                let soft = match token.id {
+                    IMAGE_ID => &mut images,
+                    VIDEO_ID => &mut videos,
+                    id => {
+                        self.embed(id, &mut out[at..])?;
+                        continue;
+                    }
+                };
+                ensure!(self.paired && soft.len() >= 2048, Refusal::Media);
+                let (row, rest) = soft.split_at(2048);
+                *soft = rest;
+                ensure!(row.iter().all(|v| v.is_finite()), Refusal::Media);
+                out[at..].copy_from_slice(row);
             }
+            ensure!(images.is_empty() && videos.is_empty(), Refusal::Media);
         }
-        ensure!(images.is_empty() && videos.is_empty(), Refusal::Media);
         Ok(())
     }
 
-    fn validate_window(&self, slot: &Cache, tokens: &[Token]) -> Result<()> {
-        let mut cursor = slot.progress().target;
+    fn validate(&self, lane: &Lane<'_>) -> Result<()> {
+        let progress = lane.slot.progress();
+        let mut cursor = progress.target;
         ensure!(
-            self.descriptor.model_set == slot.plan().model_set()
-                && !tokens.is_empty()
-                && tokens.len() <= slot.capacity() - cursor.physical
-                && tokens.len() <= mlx_native::ops::grouped_delta::MAX_ROWS as usize,
+            self.descriptor.model_set == lane.slot.plan().model_set()
+                && !lane.tokens.is_empty()
+                && lane.tokens.len() <= lane.slot.capacity() - cursor.physical
+                && lane.proposed.is_none_or(|n| n < lane.tokens.len() && n <= PROPOSALS)
+                && lane.slot.plan().drafts() == self.draft.is_some()
+                && (self.draft.is_none()
+                    || progress.mtp.physical == cursor.physical.saturating_sub(1)),
             Refusal::History
         );
-        for &token in tokens {
+        for &token in lane.tokens {
             ensure!(
                 token.valid && token.segment == 0 && token.absolute as usize == cursor.physical,
                 Refusal::History
@@ -275,227 +176,387 @@ impl Graph<'_> {
         Ok(())
     }
 
+    /// Run one window for every lane and keep what `sample` agrees with. It
+    /// gets the logits of one row and returns the token that follows, or None
+    /// when this lane has ended. Nothing is published before all lanes are
+    /// ready, and nothing at all after an error.
     pub fn step(
         &mut self,
-        slot: &mut Cache,
+        lanes: &mut [Lane<'_>],
         table: &mut ple::Reader<'_>,
-        window: Window<'_>,
-    ) -> Result<Output> {
-        self.execute(slot, table, window, None)
-    }
-
-    fn execute(
-        &mut self,
-        slot: &mut Cache,
-        table: &mut ple::Reader<'_>,
-        window: Window<'_>,
-        observer: Option<&mut dyn Observer>,
-    ) -> Result<Output> {
-        self.process(slot, table, window, observer, true)?
-            .context(Refusal::History)
-    }
-
-    /// Advance an indivisible prompt prefix. No prediction can be consumed
-    /// at this cut. The final prompt row still uses the ordinary G2 step.
-    pub(crate) fn prefix(
-        &mut self,
-        slot: &mut Cache,
-        table: &mut ple::Reader<'_>,
-        window: Window<'_>,
-    ) -> Result<()> {
-        self.process(slot, table, window, None, false)?;
-        Ok(())
-    }
-
-    fn process(
-        &mut self,
-        slot: &mut Cache,
-        table: &mut ple::Reader<'_>,
-        window: Window<'_>,
-        mut observer: Option<&mut dyn Observer>,
-        emit: bool,
-    ) -> Result<Option<Output>> {
-        let Window {
-            tokens,
-            media,
-            pending_limit,
-            cancel,
-        } = window;
-        let h = self.descriptor.hidden;
-        self.validate_window(slot, tokens)?;
+        stop: &AtomicBool,
+        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<u32>>,
+    ) -> Result<Vec<Kept>> {
+        check(stop)?;
+        ensure!((1..=4).contains(&lanes.len()), Refusal::History);
+        let mut spans = Vec::with_capacity(lanes.len());
+        let mut rows = 0;
+        for (i, lane) in lanes.iter().enumerate() {
+            self.validate(lane)?;
+            let n = lane.tokens.len();
+            spans.push(Span::new(i, rows, n, lane.slot.progress().target.physical));
+            rows += n;
+        }
         ensure!(
-            table.charge().envelope.precision.dtype() == self.dtype,
+            rows <= WINDOW
+                && (rows <= SMALL || lanes.iter().all(|l| l.proposed.unwrap_or(0) == 0)),
             Refusal::History
         );
-        let mut hidden = Vec::with_capacity(tokens.len() * 4 * h);
-        self.append_input(&mut hidden, tokens, &media)?;
-        let ordered = observer.is_none() && h == 2048 && self.dtype == DType::BF16;
-        let chain = ordered && tokens.len() == 1;
-        let plan = qwen4::plan();
-        let mut updates = Updates::new();
-        let mut normalized = None;
-        let mut classified = None;
-        let mut destinations = self.dense.recurrent.borrow_mut();
-        // A host-backed slot stages bytes as usual. Only Metal roots can
-        // exchange ownership with the settled recurrent destinations.
-        let mut staged =
-            (ordered && slot.owned().device != 0).then(|| single::Staged::new(&mut destinations));
-        let mut early = None;
-        let mut decoder = |layer: usize,
-                           end: usize,
-                           x: Vec<f32>,
-                           batch: Option<&ple::Batch<'_>>|
-         -> Result<Vec<f32>> {
-            ensure!(!cancel.load(Ordering::Relaxed), "cancelled Qwen4 forward");
-            let mut b = Block {
-                device: self.dense.device,
-                dense: &self.dense,
-                registry: &mut self.registry,
-                weights: Weights(&self.banks[layer]),
-                layer,
-                h,
-                dtype: self.dtype,
-                history: History {
-                    tokens,
-                    cache: slot,
-                    updates: &mut updates,
-                },
-                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-                qsa_probe: false,
-            };
-            if ordered && tokens.len() > 1 {
-                let mut x = x;
-                if batch.is_some() {
-                    normalized = b.prepare_input(&mut x, batch)?;
+        let device = self.gpu.device;
+        self.scratch.reserve(device, rows, lanes.len())?;
+        self.scratch.sheet(device, &spans)?;
+        let mut embeds = Vec::with_capacity(rows * 2048);
+        self.embeddings(lanes, &mut embeds)?;
+        self.scratch.write("embeds", 0, &embeds)?;
+        for (i, row) in embeds.chunks_exact(2048).enumerate() {
+            for j in 0..4 {
+                self.scratch.write("x0", (4 * i + j) * 2048, row)?;
+            }
+        }
+        for (lane, &span) in lanes.iter().zip(&spans) {
+            for layer in (0..QSA).map(|i| 4 * i + 3) {
+                self.scratch.open(lane.slot, layer, span)?;
+            }
+        }
+        self.scratch
+            .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
+
+        // The draft block trails by one row: it reads a row's last streams
+        // together with the token after it.
+        let mut trail = Vec::new();
+        if self.draft.is_some() {
+            let mut start = 0;
+            for (lane, span) in lanes.iter().zip(&spans) {
+                let n = span.rows - usize::from(span.prefix == 0);
+                let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
+                self.scratch.open(lane.slot, LAYERS, t)?;
+                if span.prefix != 0 {
+                    let last: Vec<f32> =
+                        bytemuck::cast_slice::<u8, bf16>(lane.slot.read(Component::PreMixer)?)
+                            .iter()
+                            .map(|v| v.to_f32())
+                            .collect();
+                    self.scratch.write("first", span.lane * 8192, &last)?;
                 }
-                return single::wide::layers(
-                    &mut b,
-                    &self.banks[layer..end],
-                    &plan[layer..end],
-                    x,
-                    cancel,
-                    staged.as_mut(),
-                    batch.and_then(|p| p.workers),
-                );
-            }
-            if chain {
-                let Some(batch) = batch else {
-                    early = Some(single::submit::start_zero(
-                        &mut b,
-                        plan[0],
-                        &x,
-                        self.descriptor.block,
-                    )?);
-                    return Ok(x);
+                let before = match span.prefix {
+                    0 => None,
+                    _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
                 };
-                return single::submit::chain(
-                    &mut b,
-                    &self.banks[layer..end],
-                    &plan[layer..end],
-                    x,
-                    cancel,
-                    staged.as_mut(),
-                    batch.bf16_bits(),
-                    &mut normalized,
-                    &mut early,
-                    emit.then_some((Weights(&self.banks[end]), &mut classified)),
-                    #[cfg(test)]
-                    None,
-                );
+                let positions = before.into_iter().chain(lane.tokens.iter().copied());
+                self.scratch.phases(rows + start, positions.take(n))?;
+                start += n;
+                trail.push(t);
             }
-            let (post, norm) = b.decoder(plan[layer], x, batch)?;
-            if norm.is_some() {
-                normalized = norm;
+        }
+
+        let caches: Vec<&Cache> = lanes.iter().map(|l| &*l.slot).collect();
+        let inputs: Vec<_> = lanes.iter().map(|l| (&*l.slot, l.tokens)).collect();
+        // Rows that something is sampled from, in lane order.
+        let emit: Vec<_> = lanes
+            .iter()
+            .zip(&spans)
+            .map(|(l, s)| {
+                l.proposed
+                    .map_or(0..0, |n| s.start + s.rows - 1 - n..s.start + s.rows)
+            })
+            .collect();
+        let mut pass = self.gpu.pass()?;
+        let mut x = Streams {
+            at: "x0",
+            pending: false,
+        };
+        let blocks = &self.blocks;
+        // Only the first layer is independent of the n-gram rows.
+        let batches = {
+            let s = &self.scratch;
+            table.gather_lanes(&inputs, stop, || {
+                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0 }
+                    .layer(&blocks[0], 0, &mut x)?;
+                pass.send()
+            })?
+        };
+        let mut ngrams = Vec::with_capacity(rows * 2048);
+        for batch in &batches {
+            ngrams.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
+        }
+        self.scratch.write("ngram", 0, &ngrams)?;
+        let s = &self.scratch;
+        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0 };
+        for (layer, block) in blocks.iter().enumerate().skip(1) {
+            if layer == PLE_LAYER {
+                run.ngrams(block, &mut x)?;
             }
-            Ok(post)
-        };
-        // Only the first layer is independent of this window's n-gram read.
-        let batch = match table.gather(slot, tokens, cancel, || {
-            hidden = decoder(0, 1, std::mem::take(&mut hidden), None)?;
-            Ok(())
-        }) {
-            Ok(batch) => batch,
-            Err(err) => return single::submit::join(early, Err(err)),
-        };
-        let outcome = (|| -> Result<_> {
-            let mut layer = if chain { 0 } else { 1 };
-            while layer < self.descriptor.block {
-                // The chain resumes at its in-flight first layer. Wide prefill
-                // carries the residual on device from the PLE block onwards.
-                let end = if ordered {
-                    self.descriptor.block
-                } else {
-                    layer + 1
-                };
-                hidden = decoder(
-                    layer,
-                    end,
-                    hidden,
-                    (chain || layer == PLE_LAYER).then_some(&batch),
+            run.layer(block, layer, &mut x)?;
+            // Keep the GPU busy while the rest is encoded.
+            if layer % 8 == 1 {
+                run.pass.send()?;
+            }
+        }
+        let emitted: usize = emit.iter().map(|r| r.len()).sum();
+        if emitted != 0 {
+            run.read(&self.head, OUTPUT, &mut x)?;
+            let output = self.head.get("output.weight")?;
+            let mut at = 0;
+            let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
+            while let Some(mut range) = ranges.next() {
+                while let Some(next) = ranges.next_if(|r| r.start == range.end) {
+                    range.end = next.end;
+                }
+                let n = range.len();
+                run.pass.lin(
+                    output,
+                    &s.b["mixed"].slice_view((range.start * 2048 * 4) as u64, n * 2048),
+                    &s.b["logits"].slice_view((at * VOCAB * 4) as u64, n * VOCAB),
+                    n,
                 )?;
-                layer = end;
+                at += n;
             }
-            Ok(hidden)
-        })();
-        // Failure/cancellation inside gather or before the chain borrowed
-        // its prefix cannot leave a command touching the next turn's slot.
-        let hidden = single::submit::join(early, outcome)?;
-        let layer = self.descriptor.block;
-        let result = if emit {
-            let pre_mixer = hidden;
-            let mut b = Block {
-                device: self.dense.device,
-                dense: &self.dense,
-                registry: &mut self.registry,
-                weights: Weights(&self.banks[layer]),
-                layer,
-                h,
-                dtype: self.dtype,
-                history: (),
-                observer: observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
-                qsa_probe: false,
+        } else if self.draft.is_some() {
+            run.settle(&mut x, None)?;
+        }
+        run.pass.send()?;
+        let target = run.pass.sent();
+        let hidden = x.at;
+        let trailing: usize = trail.iter().map(|t| t.rows).sum();
+        if let (Some(w), 1..) = (&self.draft, trailing) {
+            for (span, t) in spans.iter().zip(&trail) {
+                let mut row = t.start;
+                if span.prefix != 0 {
+                    let first = (&s.b["first"], span.lane);
+                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1)?;
+                    row += 1;
+                }
+                if span.rows > 1 {
+                    let from = (&s.b[hidden], span.start);
+                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1)?;
+                }
+            }
+            let mut x = Streams { at: x.other(), pending: false };
+            run.pass.barrier();
+            let fuse = w.get("nextn.eh_proj.weight")?;
+            run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
+            let mut run = Run {
+                pass: &mut *run.pass,
+                spans: &trail,
+                rows: trailing,
+                phase: rows,
+                ..run
             };
-            let logits = if let Some(output) = classified {
-                floats(&output)?
-            } else {
-                b.capture("mtp.capture", &pre_mixer);
-                let (collapse, _) = mixer::read(&mut b, "output", &pre_mixer)?;
-                b.capture("collapse", &collapse);
-                b.linear("output.weight", &collapse)?
-            };
-            ensure!(
-                // A non-short-circuit reduction lets LLVM check several logits per lane.
-                logits.iter().fold(true, |ok, v| ok & v.is_finite()),
-                "nonfinite Qwen4 logits"
-            );
-            b.capture("logits", &logits);
-            Some(Output { logits, pre_mixer })
-        } else {
-            drop(hidden);
-            None
-        };
-        let boundaries = [tokens.len()];
-        let pending = batch.roll(
-            slot,
-            bytes(&normalized.context(Refusal::History)?)?,
-            &boundaries,
-        )?;
-        let exchange = staged.map(single::Staged::into_rows).unwrap_or_default();
-        let ready = pending.exchange(exchange).prepare(
-            slot,
-            &[],
-            pending_limit,
-            tokens.len(),
-            |_, request| {
-                let key = request.plane.component;
-                let data = updates
-                    .iter()
-                    .find(|(c, _)| *c == key)
-                    .context(Refusal::History)?;
-                Ok(Payload::Host(&data.1))
-            },
-        )?;
-        ready.publish();
-        Ok(result)
+            run.read(w, ATTN, &mut x)?;
+            run.heads(w, LAYERS)?;
+            run.pass.send()?;
+        }
+        // The caller samples while the draft block catches up.
+        pass.wait(target)?;
+        check(stop)?;
+        let mut kept = Vec::with_capacity(lanes.len());
+        let mut next = Vec::with_capacity(lanes.len());
+        let logits = self.scratch.b.get_mut("logits").context("Qwen4 scratch")?;
+        let mut logits = logits.as_logical_mut_slice::<f32>()?.chunks_exact_mut(VOCAB);
+        for (i, (lane, range)) in lanes.iter().zip(&emit).enumerate() {
+            let mut last = None;
+            let mut n = lane.tokens.len() - range.len();
+            let mut open = true;
+            for row in logits.by_ref().take(range.len()) {
+                if open {
+                    last = sample(i, row)?;
+                    n += 1;
+                    open = last.is_some() && lane.tokens.get(n).map(|t| t.id) == last;
+                }
+            }
+            next.push(last);
+            kept.push(Kept {
+                rows: if range.is_empty() { lane.tokens.len() } else { n },
+                proposals: Vec::new(),
+            });
+        }
+        drop(logits);
+        pass.wait(usize::MAX)?;
+        drop(pass);
+
+        // What the cache takes from the scratch, before drafting reuses it.
+        let mut stages = Vec::with_capacity(lanes.len());
+        for (i, (lane, span)) in lanes.iter().zip(&spans).enumerate() {
+            let n = kept[i].rows;
+            let end = span.prefix + n;
+            let mut stage = Stage::default();
+            for layer in (0..QSA).map(|i| 4 * i + 3) {
+                stage.tails.push(self.scratch.tail(layer, *span, end)?);
+            }
+            if let Some(t) = trail.get(i) {
+                stage.tails.push(self.scratch.tail(LAYERS, *t, end - 1)?);
+                if span.prefix != 0 {
+                    let last = lane.slot.positions(Stream::Target)?.last();
+                    stage.trail.push(last.context(Refusal::History)??);
+                }
+                stage.trail.extend_from_slice(&lane.tokens[..n - 1]);
+                let row = (span.start + n - 1) * 8192;
+                let row = self.scratch.b[hidden].as_logical_slice::<f32>()?[row..row + 8192].to_vec();
+                stage.last = row.iter().map(|&v| bf16::from_f32(v)).collect();
+                stage.hidden = row;
+            }
+            stages.push(stage);
+        }
+        let mut lead = Vec::new();
+        for (i, (lane, span)) in lanes.iter().zip(&spans).enumerate() {
+            let end = span.prefix + kept[i].rows;
+            let depth = lane.draft.min(PROPOSALS).min(lane.slot.capacity() - end);
+            if let (Some(id), Some(t), 1..) = (next[i], trail.get(i), depth) {
+                let mut cursor = lane.slot.progress().target;
+                for &token in &lane.tokens[..kept[i].rows] {
+                    cursor.push(token, false)?;
+                }
+                lead.push(Lead {
+                    lane: i,
+                    id,
+                    depth,
+                    row: Span { rows: 1, prefix: end - 1, ..*t },
+                    token: lane.tokens[kept[i].rows - 1],
+                    next_rope: cursor.next_rope,
+                    hidden: std::mem::take(&mut stages[i].hidden),
+                });
+            }
+        }
+        let undo: Vec<_> = spans
+            .iter()
+            .zip(&kept)
+            .filter(|(s, k)| k.rows < s.rows)
+            .map(|(s, k)| (*s, k.rows))
+            .collect();
+        for (lane, proposals) in self.propose(&caches, &undo, lead, stop)? {
+            kept[lane].proposals = proposals;
+        }
+
+        let mut states = std::mem::take(&mut self.scratch.states);
+        let s = &self.scratch;
+        let mut ready = Vec::with_capacity(lanes.len());
+        for (((((lane, span), batch), stage), state), kept) in lanes
+            .iter_mut()
+            .zip(&spans)
+            .zip(batches)
+            .zip(&stages)
+            .zip(&mut states)
+            .zip(&kept)
+        {
+            let at = span.start * 8192;
+            let normalized = bytes_of(&s.b["normalized"], at, span.rows * 8192)?;
+            let tail = if rows <= SMALL { span.start + kept.rows - 1 } else { span.lane };
+            let pending = batch.roll(lane.slot, normalized, kept.rows)?;
+            ready.push(pending.exchange(state).prepare(
+                lane.slot,
+                &stage.trail,
+                lane.pending_limit,
+                |request| {
+                    Ok(match request.plane.component {
+                        Component::Keys(_) | Component::Values(_) | Component::Pools(_) => {
+                            Payload::Placed
+                        }
+                        Component::Convolution(i) => {
+                            Payload::Host(bytes_of(&s.tails[i - i / 4], tail * 32768, 32768)?)
+                        }
+                        Component::RawTail(i) => Payload::Host(&stage.tails[i / 4]),
+                        Component::PreMixer => Payload::Host(bytemuck::cast_slice(&stage.last)),
+                        _ => return Err(Refusal::History.into()),
+                    })
+                },
+            )?);
+        }
+        check(stop)?;
+        for lane in ready {
+            lane.publish();
+        }
+        self.scratch.states = states;
+        Ok(kept)
     }
+
+    /// Restore the recurrent states of partly kept windows, and let the draft
+    /// block continue each lane from its last kept row. Draft rows are
+    /// written past the rows that the cache holds, so the next window
+    /// replaces them.
+    fn propose(
+        &mut self,
+        caches: &[&Cache],
+        undo: &[(Span, usize)],
+        mut lead: Vec<Lead>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<(usize, Vec<u32>)>> {
+        let mut found: Vec<_> = lead.iter().map(|l| (l.lane, Vec::new())).collect();
+        let mut undo = undo;
+        for step in 0.. {
+            if undo.is_empty() && lead.is_empty() {
+                break;
+            }
+            check(stop)?;
+            let mut spans = Vec::with_capacity(lead.len());
+            for (row, l) in lead.iter().enumerate() {
+                spans.push(Span { start: row, ..l.row });
+                let mut embedding = vec![0.0; 2048];
+                self.embed(l.id, &mut embedding)?;
+                self.scratch.write("embeds", row * 2048, &embedding)?;
+                self.scratch.write("carry", row * 8192, &l.hidden)?;
+                self.scratch.phases(row, std::iter::once(l.token))?;
+            }
+            self.scratch.sheet(self.gpu.device, &spans)?;
+            let s = &self.scratch;
+            let rows = lead.len();
+            let mut pass = self.gpu.pass()?;
+            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0 };
+            for (span, rows) in std::mem::take(&mut undo) {
+                run.rewind(*span, *rows)?;
+            }
+            let mut x = Streams { at: "x0", pending: false };
+            if let (Some(w), 1..) = (&self.draft, rows) {
+                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows)?;
+                run.pass.barrier();
+                run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
+                run.layer(w, LAYERS, &mut x)?;
+                run.read(w, DRAFT, &mut x)?;
+                run.pass.lin(self.head.get("output.weight")?, &s.b["mixed"], &s.b["logits"], rows)?;
+            }
+            pass.send()?;
+            pass.wait(usize::MAX)?;
+            drop(pass);
+            let logits = s.b["logits"].as_logical_slice::<f32>()?;
+            let hidden = s.b[x.at].as_logical_slice::<f32>()?;
+            for (row, l) in lead.iter_mut().enumerate() {
+                let id = best(&logits[row * VOCAB..][..VOCAB]);
+                if matches!(id, IMAGE_ID | VIDEO_ID) {
+                    // A placeholder without a picture is never an answer.
+                    l.depth = 0;
+                    continue;
+                }
+                let (_, list) = found
+                    .iter_mut()
+                    .find(|(lane, _)| *lane == l.lane)
+                    .context("Qwen4 draft lane")?;
+                list.push(id);
+                l.id = id;
+                l.depth -= 1;
+                l.row.prefix += 1;
+                l.token.rope = [l.next_rope + step; 3];
+                l.hidden.copy_from_slice(&hidden[row * 8192..][..8192]);
+            }
+            lead.retain(|l| l.depth != 0);
+        }
+        Ok(found)
+    }
+}
+
+#[derive(Default)]
+struct Stage {
+    tails: Vec<Vec<u8>>,
+    trail: Vec<Token>,
+    last: Vec<bf16>,
+    hidden: Vec<f32>,
+}
+
+struct Lead {
+    lane: usize,
+    id: u32,
+    depth: usize,
+    /// The draft row of the last kept token.
+    row: Span,
+    token: Token,
+    next_rope: u32,
+    hidden: Vec<f32>,
 }
