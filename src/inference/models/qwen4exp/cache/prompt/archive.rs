@@ -8,7 +8,7 @@ use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Context, Result};
 use image::{Part, PAGE};
 use sha2::{Digest, Sha256};
-use std::{io::Write, path::Path, rc::Rc};
+use std::{cell::RefCell, io::Write, path::Path, rc::Rc};
 use store::{Hash, Index, Store};
 
 #[derive(Clone)]
@@ -23,7 +23,8 @@ impl Archive {
         Journal {
             store: self.0.clone(),
             slot: None,
-            pages: Vec::new(),
+            pages: self.0.pages(),
+            room: false,
         }
     }
 }
@@ -31,7 +32,10 @@ impl Archive {
 pub(crate) struct Journal {
     store: Rc<Store>,
     slot: Option<usize>,
-    pages: Vec<Hash>,
+    /// Pages of this conversation on disk, whether a root names them yet.
+    pages: Rc<RefCell<Vec<Hash>>>,
+    /// The running prompt fits in the disk budget.
+    room: bool,
 }
 impl Drop for Journal {
     fn drop(&mut self) {
@@ -70,11 +74,11 @@ impl Journal {
         if let Some(slot) = self.slot.take() {
             self.store.release(slot);
         }
-        self.pages.clear();
+        self.pages.borrow_mut().clear();
     }
 
     pub(crate) fn retain(&mut self, n: usize) {
-        self.pages.truncate(n / PAGE);
+        self.pages.borrow_mut().truncate(n / PAGE);
     }
 
     /// Fill an empty cache with the saved conversation that shares the most
@@ -117,9 +121,45 @@ impl Journal {
         // before ours, so only an unowned root is taken over.
         if self.store.try_hold(root.slot) {
             self.slot = Some(root.slot);
-            self.pages = root.index.pages;
+            *self.pages.borrow_mut() = root.index.pages;
         }
         Ok(Some(marks))
+    }
+
+    /// Make room for a prompt of `rows` rows before it is read.
+    pub(crate) fn reserve(&mut self, plan: &Plan, rows: usize) -> Result<()> {
+        self.room = false;
+        image::check_plan(plan)?;
+        let extra = (rows / PAGE).saturating_sub(self.pages.borrow().len());
+        if extra > 0 {
+            let bytes = (extra * Part::page(0).bytes(plan)) as u64;
+            self.store.admit(self.store.roots()?, self.slot, bytes)?;
+        }
+        self.room = true;
+        Ok(())
+    }
+
+    /// Write the pages a prompt has filled so far. A long prompt is so on disk
+    /// when its turn ends, and the next request need not wait for that.
+    pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
+        if !std::mem::take(&mut self.room) {
+            return Ok(());
+        }
+        self.write(cache)?;
+        self.room = true;
+        Ok(())
+    }
+
+    fn write(&mut self, cache: &Cache) -> Result<()> {
+        let size = Part::page(0).bytes(&cache.plan);
+        let mut pages = self.pages.borrow_mut();
+        for i in pages.len()..cache.progress.target.physical / PAGE {
+            pages.push(
+                self.store
+                    .page(size, |dst| Part::page(i).emit(cache, dst))?,
+            );
+        }
+        Ok(())
     }
 
     /// Write the rows added since the last save, the end and two marks.
@@ -143,23 +183,18 @@ impl Journal {
             plan: plan.fingerprint(),
             cuts,
             ids: image::prefixes(image::ledger(cache)?, cuts)?,
-            pages: Vec::with_capacity(full),
+            pages: Vec::new(),
             tail: [0; 32],
         };
         let tail = index.tail_bytes(plan);
         let size = Part::page(0).bytes(plan);
         let extra = full
-            .checked_sub(self.pages.len())
+            .checked_sub(self.pages.borrow().len())
             .context("stale Qwen4 disk lineage")?;
         self.store
-            .admit(roots, slot, (Index::bytes(n) + tail + extra * size) as u64)?;
-        index.pages.extend_from_slice(&self.pages);
-        for i in self.pages.len()..full {
-            index.pages.push(
-                self.store
-                    .page(size, |dst| Part::page(i).emit(cache, dst))?,
-            );
-        }
+            .admit(roots, Some(slot), (Index::bytes(n) + tail + extra * size) as u64)?;
+        self.write(cache)?;
+        index.pages.clone_from(&self.pages.borrow());
         self.store.publish(slot, &mut index, tail, |dst| {
             Part::tail(n).emit(cache, dst)?;
             for mark in marks.into_iter().flatten() {
@@ -173,7 +208,6 @@ impl Journal {
             ensure!(self.store.try_hold(slot), "Qwen4 archive root taken");
             self.slot = Some(slot);
         }
-        self.pages = index.pages;
         Ok(())
     }
 }

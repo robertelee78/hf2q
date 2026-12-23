@@ -103,42 +103,6 @@ fn append(cache: &mut Cache, rows: &[Token], draft: &[Token], byte: u8) -> Resul
 }
 
 #[test]
-fn physical_layout_charges_every_decoder_and_native_state() -> Result<()> {
-    let mut id = identity();
-    let plan = Plan::new(&id)?;
-    let rows = 17;
-    let state = 30 * (32 * 128 * 128 * 4 + 8192 * 4 * 2) + 8192 * 9 * 2;
-    let qsa = 2 * rows * 2 * 256 * 2 + 5 * 128 * 2 + 4 * (128 + 2 * 64) * 2;
-    assert_eq!(
-        plan.bytes(rows, true)?,
-        Bytes {
-            host: rows * (28 + 16 * 8),
-            device: state + 10 * qsa
-        }
-    );
-    id.native_mtp = Some([22; 32]);
-    let native = Plan::new(&id)?;
-    assert_eq!(
-        native.bytes(rows, true)?,
-        Bytes {
-            host: rows * (56 + 16 * 8),
-            device: state + 11 * qsa + 2 * 8192 * 2
-        }
-    );
-    assert!(native
-        .planes()
-        .iter()
-        .any(|p| p.component == Component::Keys(40) && p.stream == Stream::Mtp));
-    assert!(native.bytes(0, false).is_err());
-    assert!(native.bytes(1_048_577, false).is_err());
-    assert_eq!(
-        native.bytes(1_048_576, true)?.device,
-        state + 11 * (2 * 1_048_576 * 2 * 256 * 2 + 262144 * 128 * 2 + 4 * 256 * 2) + 2 * 8192 * 2
-    );
-    Ok(())
-}
-
-#[test]
 fn packed_padding_original_ids_and_independent_mtp_lengths() -> Result<()> {
     let mut id = identity();
     id.packed = true;

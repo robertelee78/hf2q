@@ -289,6 +289,7 @@ Repository ownership: hf2q.
 Predecessors: G2.
 Priority: High.
 Delivery boundary: Scheduler integration and source-bound hardware/isolation receipts merged.
+Amendment (2026-12-23): requests take turns on one fast graph instead of sharing one physical batch. The joint forward was measured and dropped from serving: on an M5 Ultra with the ggml-org Q4_K_M file it read 459 tokens/s and wrote 13 to 16 tokens/s, against 1,323 and 65 to 80 for the single-request graph. Four new agents with 17K-token prompts waited 233 s each for their first token with it. Prompts are read shortest remainder first, and reading and writing get equal time while both are wanted. The batching clause of the acceptance above no longer applies; isolation, cancellation and fairness do.
 
 ### G4. Qualify long context and cache lifecycle
 
@@ -302,6 +303,7 @@ Repository ownership: hf2q.
 Predecessors: A1, G3, L2, E3.
 Priority: High.
 Delivery boundary: Long-context and lifecycle qualification receipts merged to main.
+Amendment (2026-12-23): a request finds its history by its token rows alone (ID, position and media digest), in the slots, in memory and, with `--kv-persist`, on disk. No client ID or session header takes part, and any conversation may continue from another one's prefix. A recurrent state resumes only at a saved mark, so one is kept at each user message, where a prompt parts from known history, and one row before the prompt ends. Saved conversations need no key; every page is checked by its hash, and the oldest are forgotten over the disk budget. Memory limits come from the running system, not from a recorded machine.
 
 ## E. Encoding, API and multimodal serving
 
@@ -358,6 +360,7 @@ Repository ownership: hf2q media/API integration owner.
 Predecessors: B1, B2.
 Priority: High.
 Delivery boundary: Reviewed wire/decoder/metadata/resource decision and independent fixtures merged.
+Decision (2026-12-23): a video is a `video_url` content part that holds the file itself as a `data:video/...;base64,` URL, the same form as `image_url`. Apple's AVFoundation decodes it, so MP4 and QuickTime with H.264 or HEVC work, with rotation and variable frame rate. Frames are taken at 2 per second of real time, 4 to 768 of them, and each pair carries its own timestamp. A file that cannot be read is refused with the reason. This replaces the earlier frozen MP4 subset and its own demuxer.
 
 ### V1. Convert and run the paired vision encoder
 

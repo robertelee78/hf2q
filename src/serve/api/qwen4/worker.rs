@@ -98,6 +98,9 @@ impl<'d> Lane<'d> {
         let ids = &req.prompt[place.cursor..place.cursor + count];
         let last = place.cursor + count == req.prompt.len();
         self.read(place, ids, &req.media, last)?;
+        if !last {
+            self.conversations.slot(place.slot).grow();
+        }
         Ok(last)
     }
 

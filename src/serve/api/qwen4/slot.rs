@@ -157,6 +157,15 @@ impl Slot {
         self.want.clear();
     }
 
+    /// Save what the prompt has read so far.
+    pub(super) fn grow(&mut self) {
+        if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
+            if let Err(error) = journal.grow(cache) {
+                tracing::warn!(%error, "Qwen4 prompt not saved to disk");
+            }
+        }
+    }
+
     /// Slow, so only after the client has its answer.
     pub(super) fn save(&mut self) {
         if let (Some(journal), Some(cache)) = (&mut self.journal, &self.cache) {
@@ -309,6 +318,11 @@ impl Conversations {
         let slot = &mut self.slots[dest];
         slot.cuts = cuts;
         slot.want = want.to_vec();
+        if let Some(journal) = &mut slot.journal {
+            if let Err(error) = journal.reserve(&self.plan, req.prompt.len()) {
+                tracing::warn!(%error, "Qwen4 conversation will not be saved to disk");
+            }
+        }
         slot.turn = req.user;
         slot.busy = true;
         slot.used = self.clock;

@@ -6,11 +6,12 @@ use anyhow::{ensure, Context, Result};
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
+    rc::Rc,
     time::SystemTime,
 };
 
@@ -175,6 +176,8 @@ pub(super) struct Store {
     dir: File,
     budget: u64,
     held: Cell<[bool; ROOTS]>,
+    /// What each journal has written, named by a root or not yet.
+    pages: RefCell<Vec<Rc<RefCell<Vec<Hash>>>>>,
 }
 
 impl Store {
@@ -192,7 +195,14 @@ impl Store {
             dir,
             budget,
             held: Cell::default(),
+            pages: RefCell::default(),
         })
+    }
+
+    pub fn pages(&self) -> Rc<RefCell<Vec<Hash>>> {
+        let pages = Rc::default();
+        self.pages.borrow_mut().push(Rc::clone(&pages));
+        pages
     }
 
     fn open_entry(&self, name: &str) -> rustix::io::Result<File> {
@@ -254,7 +264,14 @@ impl Store {
 
     /// Make room for `pending` bytes in place of the root `slot`, forgetting
     /// the oldest conversations that no slot holds.
-    pub fn admit(&self, mut roots: Vec<Root>, slot: usize, pending: u64) -> Result<()> {
+    pub fn admit(&self, mut roots: Vec<Root>, slot: Option<usize>, pending: u64) -> Result<()> {
+        let full = |bytes: u64| {
+            format!(
+                "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
+                self.budget
+            )
+        };
+        ensure!(pending <= self.budget, full(pending));
         loop {
             let bytes = self.sweep(&roots, pending)?;
             if bytes <= self.budget {
@@ -264,24 +281,22 @@ impl Store {
             let oldest = roots
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.slot != slot && !held[r.slot])
+                .filter(|(_, r)| Some(r.slot) != slot && !held[r.slot])
                 .min_by_key(|(_, r)| r.modified)
                 .map(|(i, _)| i)
-                .with_context(|| {
-                    format!(
-                        "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
-                        self.budget
-                    )
-                })?;
+                .with_context(|| full(bytes))?;
             let old = roots.swap_remove(oldest);
             unlinkat(&self.dir, root(old.slot), AtFlags::empty())?;
         }
     }
 
     // Reclaim only private incomplete or unreferenced frames, never a page
-    // reachable through any root. Returns the bytes in use.
+    // reachable through any root or running conversation. Returns the bytes in use.
     fn sweep(&self, roots: &[Root], pending: u64) -> Result<u64> {
-        let live: HashSet<_> = roots.iter().flat_map(|r| r.index.pages.iter()).collect();
+        let mut live: HashSet<_> = roots.iter().flat_map(|r| r.index.pages.clone()).collect();
+        for pages in self.pages.borrow().iter() {
+            live.extend(pages.borrow().iter());
+        }
         let mut bytes = pending;
         for root in roots {
             bytes = bytes
