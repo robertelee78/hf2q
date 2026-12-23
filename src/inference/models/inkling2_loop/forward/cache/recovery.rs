@@ -321,10 +321,11 @@ impl Recovery {
                     self.save(t, ledger.session, input, Snapshot::Anchor(anchor))?;
             }
         }
-        // A cancelled follow-up can still leave the successful ancestor's
-        // append-only global prefix resident. Publish only that anchor, never
-        // derive a latest image from its now-speculative live lane.
-        if !live {
+        // The lane of a cancelled or cut turn holds rows that nobody kept. The
+        // append-only global prefix of a saved position is still resident, so
+        // publish the newest of those, never an image of the lane itself.
+        let mark = ledger.trail.last().filter(|m| m.position() <= t.cursor);
+        if !live && mark.is_none() {
             return Ok(false);
         }
         if ledger
@@ -332,26 +333,29 @@ impl Recovery {
             .as_ref()
             .is_some_and(|(_, saved)| archive.current(saved))
         {
-            return Ok(true);
+            return Ok(live);
         }
         if !ready() {
             return Ok(false);
         }
+        let (position, snapshot) = if let Some(mark) = mark.filter(|_| !live) {
+            (mark.position(), Snapshot::Anchor(mark))
+        } else if let Some(undo) = &ledger.prompt_undo {
+            let undo = bytemuck::cast_slice(&undo.data[..]);
+            (position, Snapshot::BeforeCue(undo))
+        } else if let Some(anchor) = prompt_anchor {
+            (position, Snapshot::Anchor(anchor))
+        } else {
+            (position, Snapshot::Live)
+        };
         let input = ledger
             .input()
             .through(position)
             .context("partial Inkling archive prompt")?;
-        let snapshot = if let Some(undo) = &ledger.prompt_undo {
-            Snapshot::BeforeCue(bytemuck::cast_slice(&undo.data[..]))
-        } else if let Some(anchor) = prompt_anchor {
-            Snapshot::Anchor(anchor)
-        } else {
-            Snapshot::Live
-        };
         ledger.publication = self
             .save(t, ledger.session, input, snapshot)?
             .map(|saved| (position, saved));
-        Ok(ledger.publication.is_some())
+        Ok(live && ledger.publication.is_some())
     }
 
     fn save(
