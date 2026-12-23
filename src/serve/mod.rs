@@ -5026,6 +5026,12 @@ pub fn cmd_serve(
         }
         qwen4_admission::select(&resolved.gguf_path, &mut args.planning.experimental_qwen4_ple);
         if args.planning.experimental_qwen4_ple.is_some() {
+            if let Some(path) = args.mmproj.as_deref().filter(|_| automatic_mmproj) {
+                if let Err(error) = crate::models::vit::qwen4::Projector::open(path) {
+                    tracing::warn!("Images: off; {}: {error:#}", path.display());
+                    args.mmproj = None;
+                }
+            }
             // Qwen4 has its own server; end the startup display before it prints.
             drop(load_progress_observer);
             drop(direct_startup_ui);

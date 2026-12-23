@@ -16,11 +16,16 @@ pub(crate) fn local(
     revision: &str,
 ) -> Result<Option<PathBuf>> {
     let model = std::path::absolute(model)?;
-    let snapshot = snapshot_dir(repository, revision);
-    let folders = fs::read_dir(&snapshot).into_iter().flatten().flatten();
     let mut dirs = beside::directories(&model);
-    dirs.push(snapshot);
-    dirs.extend(folders.map(|entry| entry.path()).filter(|p| p.is_dir()));
+    let mut next = dirs.len();
+    dirs.push(snapshot_dir(repository, revision));
+    while let Some(dir) = dirs.get(next).filter(|_| next < 256) {
+        let folders = fs::read_dir(dir).into_iter().flatten().flatten();
+        let folders = folders.map(|entry| entry.path());
+        let folders: Vec<_> = folders.filter(|path| path.is_dir()).collect();
+        dirs.extend(folders);
+        next += 1;
+    }
     match expected(text)?.as_deref() {
         Some(expected) => bound_projector(&dirs, &model, expected),
         None => beside::choose_in(dirs, &model, text),
