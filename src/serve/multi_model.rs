@@ -906,6 +906,7 @@ impl ModelLoader<Engine> for DefaultModelLoader {
         path: &Path,
         config: Option<&mut EngineConfig>,
     ) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::require_model(header)?;
         crate::inference::gguf_contract::check(header)?;
         if let Some(reference) = config.and_then(|config| config.glp_reference.as_mut()) {
             use crate::inference::glp;
@@ -1744,9 +1745,6 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
-        if config.experimental_qwen4_ple.is_some() {
-            return Err(self.qwen4_preflight(gguf_path, config));
-        }
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1840,20 +1838,6 @@ impl<E> HotSwapManager<E> {
         self.load_or_get_from_authority(repo, quant, gguf_path, gguf_path, config)
     }
 
-    // C2 BF16 has no pool key. Decide before even an LRU hit or a proposed
-    // eviction: an unqualified load must never displace a running model.
-    fn qwen4_preflight(&self, path: &Path, config: &EngineConfig) -> HotSwapError {
-        let remaining = self
-            .pool
-            .memory_budget_bytes()
-            .saturating_sub(self.pool.total_resident_bytes());
-        HotSwapError::LoaderFailed(super::qwen4_admission::withhold(
-            path,
-            config,
-            Some(remaining),
-        ))
-    }
-
     /// Load through a retained descriptor path while publishing the stable
     /// operator path as the resident identity. This closes the pathname
     /// swap-and-restore window for structurally admitted manual artifacts
@@ -1868,9 +1852,6 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
-        if config.experimental_qwen4_ple.is_some() {
-            return Err(self.qwen4_preflight(activation_path, config));
-        }
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.

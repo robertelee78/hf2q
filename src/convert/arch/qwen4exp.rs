@@ -1,5 +1,5 @@
 //! ADR-069: the exact Qwen4 checkpoint and source-preserving split output.
-//! Conversion and inspection are experimental, never runtime registration.
+//! Conversion is experimental, never runtime registration.
 
 mod catalog;
 mod gguf;
@@ -7,50 +7,29 @@ mod hf;
 mod layout;
 mod publication;
 mod stream;
-pub(crate) use publication::{convert, VerifiedSet};
-#[cfg(test)]
-pub(crate) use publication::open_paired;
+pub(crate) use publication::convert;
 #[cfg(test)]
 mod tests;
 
-use std::fs::File;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 
 use crate::arch::entries::qwen4exp::ENTRY;
-use crate::input::config_parser::qwen4::{plan, PART_ROWS, PLE_LAYER, ROTARY_DIM, TABLE_PARTS};
+use crate::input::config_parser::qwen4::{PART_ROWS, PLE_LAYER, ROTARY_DIM, TABLE_PARTS};
 use crate::input::hf_download::qwen4::{REPOSITORY, REVISION};
-use catalog::{Catalog, Mapping};
+use catalog::Mapping;
 
-fn open(path: &Path) -> Result<File> {
-    let file = File::options().read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path).with_context(|| format!("open {}", path.display()))?;
-    ensure!(file.metadata()?.is_file(), "expected regular file: {}", path.display());
-    Ok(file)
-}
-
+/// Check a checkpoint directory before converting it. For a GGUF, `hf2q info`
+/// without a catalog gives the full answer.
 pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
-    if !path.is_dir() && crate::core::split_artifact::is_split_document_path(path) {
-        ensure!(projector.is_none(), "a Qwen4 split manifest owns its projector; omit --mmproj");
-        return publication::inspect(path);
+    if !path.is_dir() {
+        let found = crate::serve::qwen4_admission::open(path, projector)?;
+        return Ok(crate::serve::qwen4_admission::describe(&found.files));
     }
-    let (catalog, inspected) = if path.is_dir() {
-        ensure!(projector.is_none(), "HF Qwen4 headers already include vision; --mmproj requires a text GGUF");
-        (hf::inspect(path)?, "HF config + index + 33 B1 headers (1466 tensors: 1102 text, 31 MTP, 333 vision)")
-    } else {
-        let catalog = Catalog::new(&plan())?;
-        gguf::inspect(path, &catalog, false).context("Qwen4 text/MTP GGUF catalog")?;
-        let inspected = if let Some(projector) = projector {
-            gguf::inspect(projector, &catalog, true).context("Qwen4 vision GGUF catalog")?;
-            "GGUF text/MTP + vision headers"
-        } else {
-            "GGUF text/MTP header only (projector not inspected)"
-        };
-        (catalog, inspected)
-    };
+    ensure!(projector.is_none(), "HF Qwen4 headers already include vision; --mmproj requires a text GGUF");
+    let catalog = hf::inspect(path)?;
+    let inspected = "HF config + index + 33 B1 headers (1466 tensors: 1102 text, 31 MTP, 333 vision)";
     let count = |items: &[Mapping]| items.iter().map(|item| item.outputs().len()).sum::<usize>();
     let text = count(&catalog.text);
     let vision = count(&catalog.vision);

@@ -832,10 +832,12 @@ fn tokenize_rendered_prompt_peer_style(
 /// ADR-013 P11: routes `qwen35` / `qwen35moe` GGUF architectures to the
 /// dedicated Qwen3.5 forward path (`cmd_generate_qwen35`) before attempting
 /// the Gemma4 path, so the two model families share the same CLI surface.
-pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
+pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
+    qwen4_admission::select(&args.model, &mut args.experimental_qwen4_ple);
     if args.experimental_qwen4_ple.is_some() {
         return qwen4_admission::generate(args);
     }
+    anyhow::ensure!(args.ctx.is_none(), "generate --ctx is only supported for Qwen4");
     let model_path = &args.model;
     anyhow::ensure!(
         model_path.exists(),
@@ -3920,9 +3922,6 @@ impl multi_model::EngineConfig {
 
 pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<api::engine::Engine> {
     startup_progress::load_stage(startup_progress::LoadStage::Admission);
-    if config.experimental_qwen4_ple.is_some() {
-        return Err(qwen4_admission::withhold(path, config, None));
-    }
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
     let gguf = crate::inference::gguf_storage::open(path)?;
     let fitted = fit_slots(&gguf, config);
@@ -4610,9 +4609,11 @@ pub fn cmd_serve(
     if repository_spec.is_none() && args.output.is_some() {
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
+    if let Some(model) = args.model.as_deref() {
+        qwen4_admission::select(model, &mut args.planning.experimental_qwen4_ple);
+    }
     if args.planning.experimental_qwen4_ple.is_none() {
-        // Ordinary serving pins the selected generation once. Experimental
-        // Qwen4 admission needs the descriptor itself, never its first shard.
+        // Ordinary serving pins the selected generation once.
         if let Some(path) = args.model.as_deref() {
             if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
                 qwen4_admission::require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
@@ -4797,9 +4798,13 @@ pub fn cmd_serve(
         // --gcd-schema is (requires attribute); the grammar above is Some.
         gcd_schema_locked: args.gcd_schema_locked,
     };
-    if args.planning.experimental_qwen4_ple.is_some() {
-        return qwen4_admission::serve(&args, config, operator_defaults, repository_spec.as_ref());
+    if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
+        return qwen4_admission::serve(&args, config, operator_defaults);
     }
+    anyhow::ensure!(
+        !args.experimental_qwen4_preflight,
+        "--experimental-qwen4-preflight needs a local Qwen4 model file"
+    );
 
     // Warn when exposing beyond localhost. Decision #7 + #13 — public-internet
     // is NOT a supported deployment target.
@@ -5018,6 +5023,14 @@ pub fn cmd_serve(
         } else if args.mmproj.is_none() {
             automatic_mmproj = resolved.mmproj_path.is_some();
             args.mmproj = resolved.mmproj_path;
+        }
+        qwen4_admission::select(&resolved.gguf_path, &mut args.planning.experimental_qwen4_ple);
+        if args.planning.experimental_qwen4_ple.is_some() {
+            // Qwen4 has its own server; end the startup display before it prints.
+            drop(load_progress_observer);
+            drop(direct_startup_ui);
+            drop(startup_log_capture);
+            return qwen4_admission::serve(&args, config, operator_defaults);
         }
     }
 

@@ -404,7 +404,7 @@ fn chunks(
 }
 
 pub(super) fn replay(
-    set: &VerifiedSet,
+    set: &Files,
     source: &Descriptor,
     device: &MlxDevice,
     cap: usize,

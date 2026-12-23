@@ -10,6 +10,8 @@
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::Tokenizer;
 
+use crate::core::tokenizer_adapter::byte_level_byte;
+
 /// The bytes token `token` contributes to the output stream.
 ///
 /// Equal to `tokenizer.decode(&[token], false)` whenever that rendering is
@@ -63,19 +65,6 @@ fn decoder_contains(decoder: &DecoderWrapper, wanted: &dyn Fn(&DecoderWrapper) -
             .iter()
             .any(|inner| decoder_contains(inner, wanted)),
         other => wanted(other),
-    }
-}
-
-/// Inverse of GPT-2 `bytes_to_unicode`: printable bytes map to themselves;
-/// the 68 others map, in ascending byte order, to U+0100..=U+0143.
-fn byte_level_byte(c: char) -> Option<u8> {
-    let cp = c as u32;
-    match cp {
-        0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF => Some(cp as u8),
-        0x100..=0x120 => Some((cp - 0x100) as u8),
-        0x121..=0x142 => Some((cp - 0x121 + 0x7F) as u8),
-        0x143 => Some(0xAD),
-        _ => None,
     }
 }
 

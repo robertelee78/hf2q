@@ -145,18 +145,6 @@ fn coordinates(tokens: &[Token]) -> Vec<i64> {
 }
 
 #[test]
-fn malformed_artifact_has_typed_refusal() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let doc = dir.path().join("bad.hf2q.json");
-    fs::write(&doc, b"{}")?;
-    let err = Source::open(&doc)
-        .err()
-        .context("malformed source admitted")?;
-    assert_eq!(err.downcast_ref::<Refusal>(), Some(&Refusal::Artifact));
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires reviewed B2 media, converted split set and Metal"]
 fn tiny_target() -> Result<()> {
     let (recipe, review) = recipe()?;

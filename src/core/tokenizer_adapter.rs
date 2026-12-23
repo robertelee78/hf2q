@@ -267,6 +267,19 @@ pub fn fix_tokenizer_json_bos(
     Ok(true)
 }
 
+/// Inverse of GPT-2 `bytes_to_unicode`: printable bytes map to themselves;
+/// the 68 others map, in ascending byte order, to U+0100..=U+0143.
+pub(crate) fn byte_level_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    match cp {
+        0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF => Some(cp as u8),
+        0x100..=0x120 => Some((cp - 0x100) as u8),
+        0x121..=0x142 => Some((cp - 0x121 + 0x7F) as u8),
+        0x143 => Some(0xAD),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
