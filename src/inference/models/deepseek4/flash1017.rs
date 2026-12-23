@@ -50,6 +50,7 @@ use attention::Rotary;
 use ced::{Intent, Step};
 use draft::GraphWeights;
 pub use draft::{Draft, DraftBlock, MainTaps};
+pub(crate) use draft::Forecast;
 use gather::LayerRows;
 use half::slice::HalfFloatSliceExt;
 use image::ImageRows;
@@ -95,7 +96,8 @@ thread_local! {
 
 enum HeadOutput {
     Owned,
-    ProposalScratch,
+    /// `leads` keeps what a lone agent's length rule needs from the scores.
+    ProposalScratch { leads: bool },
 }
 
 enum Gather<'a> {

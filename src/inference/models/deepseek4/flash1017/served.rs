@@ -158,7 +158,9 @@ impl Encode<'_, '_> {
         let shape = vec![self.rows, self.cfg.vocab_size as usize];
         let out = match output {
             HeadOutput::Owned => alloc_persistent(self.device, DType::F32, shape, "Head8 logits")?,
-            HeadOutput::ProposalScratch => alloc(self.device, DType::F32, shape, "Head8 logits")?,
+            HeadOutput::ProposalScratch { .. } => {
+                alloc(self.device, DType::F32, shape, "Head8 logits")?
+            }
         };
         self.session.barrier_between(
             &[normalized, &h.codes, &h.scales, &h.biases],
