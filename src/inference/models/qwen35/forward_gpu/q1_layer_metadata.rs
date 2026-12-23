@@ -7,8 +7,8 @@ fn weight(name:&str,buffer:&MlxBuffer,codec:GgmlType)->Value {
         "native_kernel_route":"UnknownNotObserved"})
 }
 pub(super) fn ffn(w:&DenseFfnWeightsGpuQ)->Value {
-    json!({"gate":weight("gate",&w.gate_q,w.ggml_type_gate_up),
-        "up":weight("up",&w.up_q,w.ggml_type_gate_up),
+    json!({"gate":weight("gate",&w.gate_q,w.ggml_type_gate),
+        "up":weight("up",&w.up_q,w.ggml_type_up),
         "down":weight("down",&w.down_q,w.ggml_type_down),
         "gate_up_n":w.intermediate_size,"gate_up_k":w.hidden_size,
         "down_n":w.hidden_size,"down_k":w.intermediate_size})

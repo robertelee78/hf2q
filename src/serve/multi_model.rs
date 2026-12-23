@@ -174,12 +174,12 @@ pub struct EngineConfig {
     /// full-context slot cache and fails startup rather than falling back if
     /// that family cannot honor the requested mode.
     pub engine_mode: crate::serve::api::engine::EngineMode,
+    /// The slot count was typed for this run with `--max-slots`. A saved or
+    /// built-in one is a preference, and a model may run fewer.
+    pub max_slots_from_cli: bool,
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
-    /// Nobody chose the slot count in `engine_mode`, so a model that does not
-    /// fit in memory with it may run fewer.
-    pub slots_by_default: bool,
     /// Aggregate physical KV-cache budget for SlotAware full-context slots.
     /// Logical context capacity is independent of this value. `None`/zero
     /// preserves the unbounded legacy behavior.
@@ -214,7 +214,7 @@ impl std::fmt::Debug for EngineConfig {
             // assertions see what mode the engine spawn will request.
             .field("engine_mode", &self.engine_mode)
             .field("requested_context", &self.requested_context)
-            .field("slots_by_default", &self.slots_by_default)
+            .field("max_slots_from_cli", &self.max_slots_from_cli)
             .field("kv_cache_budget_bytes", &self.kv_cache_budget_bytes)
             .field("kv_persist_dir", &self.kv_persist_dir)
             .field("kv_persist_budget_bytes", &self.kv_persist_budget_bytes)
@@ -906,6 +906,7 @@ impl ModelLoader<Engine> for DefaultModelLoader {
         path: &Path,
         config: Option<&mut EngineConfig>,
     ) -> anyhow::Result<()> {
+        crate::inference::gguf_contract::require_model(header)?;
         crate::inference::gguf_contract::check(header)?;
         if let Some(reference) = config.and_then(|config| config.glp_reference.as_mut()) {
             use crate::inference::glp;
@@ -1744,9 +1745,6 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
-        if config.experimental_qwen4_ple.is_some() {
-            return Err(self.qwen4_preflight(gguf_path, config));
-        }
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1840,20 +1838,6 @@ impl<E> HotSwapManager<E> {
         self.load_or_get_from_authority(repo, quant, gguf_path, gguf_path, config)
     }
 
-    // C2 BF16 has no pool key. Decide before even an LRU hit or a proposed
-    // eviction: an unqualified load must never displace a running model.
-    fn qwen4_preflight(&self, path: &Path, config: &EngineConfig) -> HotSwapError {
-        let remaining = self
-            .pool
-            .memory_budget_bytes()
-            .saturating_sub(self.pool.total_resident_bytes());
-        HotSwapError::LoaderFailed(super::qwen4_admission::withhold(
-            path,
-            config,
-            Some(remaining),
-        ))
-    }
-
     /// Load through a retained descriptor path while publishing the stable
     /// operator path as the resident identity. This closes the pathname
     /// swap-and-restore window for structurally admitted manual artifacts
@@ -1868,9 +1852,6 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
-        if config.experimental_qwen4_ple.is_some() {
-            return Err(self.qwen4_preflight(activation_path, config));
-        }
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.

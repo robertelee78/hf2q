@@ -176,7 +176,8 @@ pub(super) fn build_moe_ffn_layer_live_tiles_into(
             && shape.hidden_size % 256 == 0
             && shape.moe_intermediate_size % 256 == 0
             && shape.shared_intermediate_size % 256 == 0
-            && quantized(weights.ggml_type_gate_up)
+            && quantized(weights.ggml_type_gate)
+            && weights.ggml_type_up == weights.ggml_type_gate
             && quantized(weights.ggml_type_down)
             && !crate::quantize::imatrix::is_active(),
         "{QWEN_MOE_LIVE_TILES_ENV}=1 requires top-k 1/6/8, expert widths that are multiples of \

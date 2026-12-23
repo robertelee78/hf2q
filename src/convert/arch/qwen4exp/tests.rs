@@ -1,16 +1,14 @@
-mod publication;
 mod source;
 
 use std::collections::BTreeSet;
-use std::io::Write;
 
 use clap::Parser;
 use serde_json::json;
-use tempfile::NamedTempFile;
 
 use super::*;
+use super::catalog::Catalog;
+use crate::input::config_parser::qwen4::plan;
 use crate::arch::ArchRegistry;
-use crate::backends::gguf::types::{write_gguf_string, write_metadata_kv, MetaValue as M};
 use crate::cli::Cli;
 use crate::core::model_arch::detect_model_arch;
 
@@ -95,7 +93,7 @@ fn b1_inventory_and_numeric_partitions() {
     assert!(!outputs.contains("blk.2.ple_norm_key.weight"));
     assert!(outputs.contains("blk.40.indexer.k_proj.weight"));
     assert!(!outputs.contains("blk.40.ssm_a"));
-    assert_eq!(outputs.len(), 1013 + 334);
+    assert_eq!(outputs.len(), 912 + 334);
 }
 
 #[test]
@@ -117,81 +115,5 @@ fn integer_controls_reproduce_b2_media_rows() {
             assert_eq!(offset + hash % size, expected[i]);
             offset += size;
         }
-    }
-}
-
-// Only the header occupies disk blocks. The logical extent is real so the
-// same production range checks run without allocating or reading weights.
-fn fixture(vision: bool, change: impl FnOnce(&mut Vec<(&'static str, M)>, &mut Vec<catalog::Tensor>)) -> NamedTempFile {
-    let catalog = Catalog::new(&plan()).unwrap();
-    let mut metadata = gguf::metadata(&catalog, vision);
-    let mappings = if vision { &catalog.vision } else { &catalog.text };
-    let mut tensors = mappings.iter().flat_map(Mapping::outputs).map(|tensor| catalog::Tensor {
-        name: tensor.name.clone(), shape: tensor.shape,
-    }).collect::<Vec<_>>();
-    change(&mut metadata, &mut tensors);
-    let mut bytes = b"GGUF\x03\0\0\0".to_vec();
-    bytes.extend((tensors.len() as u64).to_le_bytes());
-    bytes.extend((metadata.len() as u64).to_le_bytes());
-    for (key, value) in metadata {
-        write_metadata_kv(&mut bytes, key, &value).unwrap();
-    }
-    let mut offset = 0u64;
-    for tensor in tensors {
-        write_gguf_string(&mut bytes, &tensor.name).unwrap();
-        bytes.extend((tensor.shape.len() as u32).to_le_bytes());
-        for dim in tensor.shape.iter().rev() {
-            bytes.extend((*dim as u64).to_le_bytes());
-        }
-        bytes.extend(30u32.to_le_bytes()); // BF16
-        bytes.extend(offset.to_le_bytes());
-        offset += (tensor.shape.iter().product::<usize>() as u64 * 2).next_multiple_of(32);
-    }
-    let mut file = NamedTempFile::new().unwrap();
-    file.write_all(&bytes).unwrap();
-    file.as_file().set_len((bytes.len() as u64).next_multiple_of(32) + offset).unwrap();
-    file
-}
-
-#[test]
-fn complete_gguf_and_projector_require_exact_directories() {
-    let text = fixture(false, |_, _| {});
-    let projector = fixture(true, |_, _| {});
-    let report = inspect(text.path(), Some(projector.path())).unwrap();
-    assert!(report.contains("1013 text/MTP tensors, 334 projector tensors"));
-    let bad_projector = fixture(true, |_, tensors| {
-        tensors.retain(|t| t.name != "v.patch_embd.weight.1");
-    });
-    let error = inspect(text.path(), Some(bad_projector.path())).unwrap_err();
-    assert!(format!("{error:#}").contains("v.patch_embd.weight.1"));
-    let bad = fixture(false, |_, tensors| {
-        tensors.iter_mut().find(|t| t.name == "blk.40.nextn.hnorm.weight").unwrap().shape = &[2048];
-    });
-    let error = inspect(bad.path(), None).unwrap_err();
-    assert!(format!("{error:#}").contains("blk.40.nextn.hnorm.weight"));
-    let extra = fixture(false, |_, tensors| {
-        tensors.push(catalog::Tensor { name: "output_norm.weight".into(), shape: &[2048] });
-    });
-    let error = inspect(extra.path(), None).unwrap_err();
-    assert!(format!("{error:#}").contains("unexpected Qwen4 GGUF tensor"));
-}
-
-#[test]
-fn reject_arch_aliases_wrong_geometry_and_rounded_ple_metadata() {
-    for (key, value) in [
-        ("general.architecture", M::String("qwen35moe".into())),
-        ("qwen4exp.expert_count", M::U32(512)),
-        ("qwen4exp.rope.dimension_count", M::U32(32)),
-        ("qwen4exp.ple.layers", M::ArrayI32(vec![2])),
-        ("qwen4exp.attention.compress_ratios", M::ArrayI32(vec![4; 41])),
-        ("qwen4exp.ple.layer_multipliers", M::ArrayF32(gguf::MULTIPLIERS.map(|x| x as f32).to_vec())),
-        ("qwen4exp.ple.head_offsets", M::ArrayU64(vec![0; 16])),
-        ("qwen4exp.ple.video_token_id", M::U32(248056)),
-    ] {
-        let file = fixture(false, |meta, _| {
-            meta.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
-        });
-        let error = inspect(file.path(), None).unwrap_err();
-        assert!(format!("{error:#}").contains(key), "{error:#}");
     }
 }

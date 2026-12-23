@@ -5,7 +5,7 @@ use super::*;
 mod step;
 #[path = "deepseek41/choice.rs"]
 mod choice;
-use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
+use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan, MIN_SLICE};
 use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
@@ -68,6 +68,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 struct Worker {
     interleave: bool,
     owed: usize,
+    /// A short prompt went first since the last long span finished.
+    passed: bool,
     cohort: Cohort,
     draft: Option<Draft>,
     adaptive: bool,
@@ -376,6 +378,9 @@ impl Worker {
                     .cohort
                     .advance(idx, &mut slot.pending)
                     .map_err(SlotAwareGpuFatal::invariant)?;
+                if sizes[idx] > choice::SHORT {
+                    self.passed = false;
+                }
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
                 let ledger = self.cohort.committed_tokens(idx)
@@ -547,6 +552,7 @@ pub(super) fn run(
     let mut worker = Worker {
         interleave: adaptive && model.draft.is_some() && cohort.can_interleave(),
         owed: 0,
+        passed: false,
         vision: model.vision,
         draft: model.draft,
         adaptive,

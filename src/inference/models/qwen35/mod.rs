@@ -48,7 +48,7 @@ pub mod fa_prefill_arena;
 pub mod fa_projections_arena;
 pub mod ffn;
 pub mod expert_storage;
-mod canonical_experts;
+pub(crate) mod canonical_experts;
 mod gpu_expert_dispatch;
 #[cfg(test)]
 mod gpu_expert_test_support;

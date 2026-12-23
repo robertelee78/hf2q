@@ -1,21 +1,11 @@
-//! The C1 catalog is the BF16 source-layout description, not a general
-//! qwen4exp loader or permission to serve a compatible-looking artifact.
-//! GGUF dimensions are reversed by the bounded reader before comparison.
-
-use std::io::Read;
-use std::path::Path;
-
-use anyhow::{ensure, Context, Result};
-use mlx_native::gguf::{GgufFile, GgufHeaderLimits, MetadataValue as V};
-use mlx_native::GgmlType;
+//! Metadata of a converted Qwen4 file, under the shared qwen4exp keys.
 
 use crate::arch::entries::qwen4exp::ENTRY;
-use crate::backends::gguf::types::{MetaValue as M, ALIGNMENT, GGUF_MAGIC, GGUF_VERSION};
+use crate::backends::gguf::types::MetaValue as M;
 use crate::core::provenance::KEY_SOURCE_SHA256;
 use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, ROTARY_DIM, VIDEO_ID, VISION_LAYERS};
 
 use super::catalog::{Catalog, Control, Mapping};
-use super::open;
 
 // B1 native LFS manifest (33 shards and tiktoken.model) under the canonical
 // hf2q.source_sha256 convention. This checks a declaration, not its payload.
@@ -48,12 +38,16 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
     let p = catalog.profile;
     let mut fields = vec![
         ("general.architecture", M::String(if vision { "clip" } else { ENTRY.arch }.into())),
+        ("general.type", M::String(if vision { "mmproj" } else { "model" }.into())),
+        ("general.name", M::String("Qwen4-35B-A3B".into())),
+        ("general.quantization_version", M::U32(2)),
         (KEY_SOURCE_SHA256, M::String(p.pick(SOURCE, B2_SOURCE).into())),
     ];
     if vision {
         fields.extend([
             ("clip.has_vision_encoder", M::Bool(true)),
             ("clip.has_text_encoder", M::Bool(false)),
+            ("clip.use_gelu", M::Bool(true)),
             ("clip.projector_type", M::String("qwen3vl_merger".into())),
             ("clip.vision.image_size", M::U32(p.pick(768, 64))),
             ("clip.vision.patch_size", M::U32(16)),
@@ -71,8 +65,9 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
         return fields;
     }
     let plan = qwen4::plan();
-    let ratios = plan[..p.layers()].iter().chain(&plan[qwen4::LAYERS..])
-        .map(|l| if *l == Layer::Qsa { 4 } else { 0 }).collect();
+    let layers = || plan[..p.layers()].iter().chain(&plan[qwen4::LAYERS..]);
+    let ratios = layers().map(|l| if *l == Layer::Qsa { 4 } else { 0 }).collect();
+    let recurrent = layers().map(|l| *l != Layer::Qsa).collect();
     fields.extend([
         ("qwen4exp.block_count", M::U32(p.layers() as u32 + 1)),
         ("qwen4exp.nextn_predict_layers", M::U32(1)),
@@ -94,6 +89,7 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
         ("qwen4exp.attention.indexer.key_length", M::U32(p.pick(128, 16))),
         ("qwen4exp.attention.indexer.top_k", M::U32(p.pick(2048, 8))),
         ("qwen4exp.attention.compress_ratios", M::ArrayI32(ratios)),
+        ("qwen4exp.attention.recurrent_layers", M::ArrayBool(recurrent)),
         ("qwen4exp.ssm.conv_kernel", M::U32(4)),
         ("qwen4exp.ssm.state_size", M::U32(p.pick(128, 8))),
         ("qwen4exp.ssm.group_count", M::U32(p.pick(16, 2))),
@@ -111,8 +107,6 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
         ("qwen4exp.ple.eos_token_id", M::U32(248044)),
         ("qwen4exp.ple.image_token_id", M::U32(IMAGE_ID)),
         ("qwen4exp.ple.video_token_id", M::U32(VIDEO_ID)),
-        ("tokenizer.ggml.bos_token_id", M::U32(248044)),
-        ("tokenizer.ggml.eos_token_id", M::U32(248046)),
     ]);
     for mapping in &catalog.text {
         if let Mapping::Control { control, .. } = mapping {
@@ -130,61 +124,4 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
         }
     }
     fields
-}
-
-fn matches(actual: Option<&V>, expected: &M) -> bool {
-    let Some(actual) = actual else { return false };
-    match (actual, expected) {
-        (V::String(a), M::String(b)) => a == b,
-        (V::Bool(a), M::Bool(b)) => a == b,
-        (V::Uint32(a), M::U32(b)) => a == b,
-        (V::Float32(a), M::F32(b)) => a == b,
-        (V::Array(a), M::ArrayI32(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, n)| matches!(v, V::Int32(x) if x == n)),
-        (V::Array(a), M::ArrayU64(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, n)| matches!(v, V::Uint64(x) if x == n)),
-        (V::Array(a), M::ArrayBool(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, n)| matches!(v, V::Bool(x) if x == n)),
-        (V::Array(a), M::ArrayF32(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, n)| matches!(v, V::Float32(x) if x == n)),
-        _ => false,
-    }
-}
-
-pub(super) fn inspect(path: &Path, catalog: &Catalog, vision: bool) -> Result<()> {
-    let mut file = open(path)?;
-    let mut prefix = [0; 24];
-    file.read_exact(&mut prefix).context("reading Qwen4 GGUF prefix")?;
-    ensure!(prefix[..4] == GGUF_MAGIC && prefix[4..8] == GGUF_VERSION.to_le_bytes(), "expected GGUF v3");
-    let fields = metadata(catalog, vision);
-    // The native metadata map replaces duplicate keys. Check the declared
-    // count too, so repeated keys cannot hide in an otherwise exact directory.
-    ensure!(prefix[16..24] == (fields.len() as u64).to_le_bytes(), "wrong Qwen4 GGUF metadata count");
-    let limits = GgufHeaderLimits {
-        max_read_bytes: 1 << 20,
-        max_declared_allocation_bytes: 4 << 20,
-        max_metadata_entries: fields.len() as u64,
-        max_tensors: 1466,
-        max_string_bytes: 512,
-        max_total_array_elements: 512,
-        max_nesting_depth: 1,
-    };
-    let file = GgufFile::from_file_with_limits(file, limits)?;
-    for (key, expected) in fields {
-        ensure!(matches(file.metadata(key), &expected), "missing or incompatible Qwen4 GGUF metadata {key}: expected {expected:?}");
-    }
-    let mappings = if vision { &catalog.vision } else { &catalog.text };
-    let mut extents = Vec::with_capacity(file.tensor_count());
-    for output in mappings.iter().flat_map(Mapping::outputs) {
-        let info = file.tensor_info(&output.name).with_context(|| format!("missing Qwen4 tensor {}", output.name))?;
-        ensure!(info.shape == output.shape && info.ggml_type == GgmlType::BF16,
-            "{}: expected BF16 {:?}, got {:?} {:?}", output.name, output.shape, info.ggml_type, info.shape);
-        extents.push((info.offset, info.byte_len as u64));
-    }
-    ensure!(file.tensor_count() == extents.len(), "unexpected Qwen4 GGUF tensor(s)");
-    let shard = file.shard_info(0).context("missing Qwen4 GGUF member")?;
-    extents.sort_unstable();
-    let mut cursor = 0;
-    for (offset, len) in extents {
-        ensure!(offset == cursor, "Qwen4 GGUF offset gap or overlap at {cursor}");
-        cursor += len.next_multiple_of(ALIGNMENT);
-    }
-    ensure!(shard.tensor_data_offset + cursor == shard.file_len, "wrong Qwen4 GGUF data extent");
-    Ok(())
 }

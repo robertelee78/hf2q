@@ -55,6 +55,7 @@ pub(in crate::inference::models::qwen4exp) fn positions(
                 absolute: i as u32,
                 segment: 0,
                 valid: true,
+                media: 0,
                 rope: std::array::from_fn(|axis| integer(pos, axis * n + i)),
             }
         })
@@ -65,6 +66,7 @@ pub(in crate::inference::models::qwen4exp) fn positions(
         absolute: n as u32,
         rope: target[n - 1].rope.map(|v| v + 1),
         valid: true,
+        media: 0,
         segment: 0,
     });
     (target, draft)

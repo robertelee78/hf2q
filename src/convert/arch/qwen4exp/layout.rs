@@ -11,10 +11,9 @@ use crate::core::paired_artifact::{
     KEY_PAIR_GENERATION, KEY_PAIR_SCHEMA_VERSION, PAIR_METADATA_SCHEMA_VERSION,
 };
 use crate::core::provenance::{KEY_MMPROJ_SHA256, KEY_PRODUCER_VERSION};
-use crate::core::qwen4_encoding::EOS;
 use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
 
-use super::catalog::{Catalog, Mapping, Tensor};
+use super::catalog::{Catalog, Mapping, Store, Tensor};
 use super::gguf;
 
 pub(super) const PROJECTOR: &str = "mmproj.gguf";
@@ -24,7 +23,11 @@ pub(super) type Fields = Vec<(String, M)>;
 
 impl Tensor {
     pub fn bytes(&self) -> usize {
-        self.shape.iter().product::<usize>() * 2
+        self.elements() * if self.store == Store::Bf16 { 2 } else { 4 }
+    }
+
+    pub fn ggml_type(&self) -> GgmlType {
+        if self.store == Store::Bf16 { GgmlType::BF16 } else { GgmlType::F32 }
     }
 }
 
@@ -62,7 +65,7 @@ impl Member<'_> {
             writer.reserve_tensor_info(
                 &tensor.name,
                 &dims[..tensor.shape.len()],
-                GgmlType::BF16,
+                tensor.ggml_type(),
             )?;
         }
         writer.pad_to_alignment()?;
@@ -106,28 +109,6 @@ fn fields(catalog: &Catalog, generation: &str, producer: &str, vision: bool) -> 
         (KEY_PAIR_GENERATION, M::String(generation.into())),
         ("general.file_type", M::U32(GgufFtype::BF16 as u32)),
     ]);
-    if vision {
-        fields.extend([
-            ("hf2q.qwen4.temporal_patch_size", M::U32(2)),
-            (
-                "hf2q.qwen4.activation",
-                M::String("gelu_pytorch_tanh".into()),
-            ),
-            ("hf2q.qwen4.projector_precision", M::String("BF16".into())),
-        ]);
-    } else {
-        fields.extend([
-            ("tokenizer.ggml.model", M::String("qwen4".into())),
-            ("tokenizer.ggml.add_bos_token", M::Bool(false)),
-            (
-                "tokenizer.qwen4.eos_token_ids",
-                M::ArrayI32(EOS.map(|n| n as i32).into()),
-            ),
-            ("hf2q.qwen4.body_precision", M::String("BF16".into())),
-            ("hf2q.qwen4.table_precision", M::String("BF16".into())),
-            ("hf2q.qwen4.mtp_precision", M::String("BF16".into())),
-        ]);
-    }
     fields
         .into_iter()
         .map(|(key, value)| (key.into(), value))
@@ -145,7 +126,7 @@ impl<'a> Layout<'a> {
         catalog: &'a Catalog,
         generation: &str,
         producer: &str,
-        tokenizer: Vec<(&'static str, String)>,
+        tokenizer: Fields,
         projector: Option<&str>,
     ) -> Result<Self> {
         let vision = projector.map(|_| Member {
@@ -157,14 +138,11 @@ impl<'a> Layout<'a> {
         if let Some(digest) = projector {
             metadata.push((KEY_MMPROJ_SHA256.into(), M::String(digest.into())));
         }
-        metadata.extend(
-            tokenizer
-                .into_iter()
-                .map(|(key, value)| (key.into(), M::String(value))),
-        );
+        metadata.extend(tokenizer);
         // Keep the PLE table alone in the final member. The fixed B1/B2
-        // catalogs need < 128 KiB of tensor headers. Reserve 1 MiB here and
-        // check the actual serialized length before any file creation.
+        // catalogs need < 128 KiB of tensor headers and the vocabulary
+        // about 11 MiB. Reserve 16 MiB here and check the actual serialized
+        // length before any file creation.
         let mut groups = vec![Vec::new()];
         let mut current = Vec::new();
         let mut bytes = 0;
@@ -178,7 +156,7 @@ impl<'a> Layout<'a> {
                 continue;
             }
             let size = (tensor.bytes() as u64).next_multiple_of(ALIGNMENT);
-            if bytes + size > MAX_NON_ENGRAM_BYTES - (1 << 20) {
+            if bytes + size > MAX_NON_ENGRAM_BYTES - (16 << 20) {
                 groups.push(std::mem::take(&mut current));
                 bytes = 0;
             }

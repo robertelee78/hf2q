@@ -182,6 +182,7 @@ fn real_continuations() -> Result<()> {
         absolute: i as u32,
         rope: [i as u32; 3],
         valid: true,
+        media: 0,
         segment: 0,
     };
     let input = graph.embeddings((0..N).flat_map(|i| [0, 1, 7, 9].map(|j| id(i + j))))?;

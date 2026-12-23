@@ -1,7 +1,8 @@
 use super::super::cache::{self, Backend, Payload, Precision, Request, Stream};
 use super::*;
 use crate::input::config_parser::qwen4::{IMAGE_ID, VIDEO_ID};
-use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::{fs::File, os::unix::fs::FileExt};
 
 fn token(at: usize, id: u32) -> Token {
     Token {
@@ -10,6 +11,7 @@ fn token(at: usize, id: u32) -> Token {
         rope: [at as u32; 3],
         segment: 0,
         valid: true,
+        media: 0,
     }
 }
 
@@ -37,8 +39,7 @@ pub(crate) fn tiny() -> Result<Descriptor> {
     let data: Vec<u16> = (0..rows).map(|row| 0x8000 | row as u16).collect();
     file.write_all_at(bytemuck::cast_slice(&data), start)?;
     Ok(Descriptor {
-        file,
-        start,
+        table: Stored::bf16(file, start, 1),
         hash,
         rows,
         width: 1,
@@ -158,7 +159,7 @@ fn cached_file_budget_counts_straddling_rows() -> Result<()> {
     let e = envelope();
     let pages = e.tokens * HEADS * e.budget.page;
     for (start, expected) in [(256, pages), (257, 2 * pages)] {
-        d.start = start;
+        d.table = Stored::bf16(tempfile::tempfile()?, start, 128);
         let cost = d.charge(Placement::SsdPrefetch, e)?;
         assert_eq!(cost.cached_file_pages_bytes, expected);
         assert_eq!(cost.file_window_bytes, HEADS * 2 * e.budget.page);
@@ -325,18 +326,19 @@ fn partial_parallel_table_read_does_not_poison_retry() -> Result<()> {
     let slot = cache()?;
     let ticket = slot.ticket();
     let tokens = [token(0, IMAGE_ID), token(1, VIDEO_ID), token(2, 7)];
-    let end = d.file.metadata()?.len();
-    let mut tail = vec![0u8; (end - d.start) as usize / 2];
+    let file = d.table.file();
+    let end = file.metadata()?.len();
+    let mut tail = vec![0u8; (end - d.table.offset(0)) as usize / 2];
     let at = end - tail.len() as u64;
-    d.file.read_exact_at(&mut tail, at)?;
-    d.file.set_len(at)?;
+    file.read_exact_at(&mut tail, at)?;
+    file.set_len(at)?;
     for n in [3, 1] {
         assert!(reader
             .gather(&slot, &tokens[..n], &cancel, || Ok(()))
             .is_err());
         assert_eq!(ticket, slot.ticket());
     }
-    d.file.write_all_at(&tail, at)?;
+    file.write_all_at(&tail, at)?;
     for n in [3, 1] {
         let batch = reader.gather(&slot, &tokens[..n], &cancel, || Ok(()))?;
         for (&id, &bits) in batch.hashes().as_flattened().iter().zip(batch.bf16_bits()) {
@@ -352,8 +354,8 @@ fn descriptor_survives_replacement_and_cancel_retry_does_not_publish() -> Result
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("table");
     let mut out = File::create(&path)?;
-    std::io::copy(&mut d.file, &mut out)?;
-    d.file = File::open(&path)?;
+    std::io::copy(&mut d.table.file(), &mut out)?;
+    d.table = Stored::bf16(File::open(&path)?, 173, 1);
     std::fs::remove_file(&path)?;
     std::fs::write(path, [0; 8])?;
     let mut slot = cache()?;
