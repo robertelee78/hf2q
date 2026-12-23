@@ -15,9 +15,10 @@ pub(crate) const LOCK: &str = include_str!("../../../docs/research/adr069-hub-lo
 const WEIGHT_BYTES: u64 = 113_646_722_552;
 const SHARDS: usize = 33;
 
-// The complete Hub listing is checked, but .gitattributes and tokenizer-compat/
-// are not native inputs. In particular, never substitute the Jinja tokenizer for
-// the original BPE. Python sources are authenticated data, never executed.
+// The complete Hub listing is checked. From tokenizer-compat/ only the merges
+// and the chat template are used, copied into the GGUF for other engines;
+// hf2q's own tokenizer stays the original BPE. Python sources are authenticated
+// data, never executed.
 pub(crate) const NATIVE_METADATA: &[&str] = &[
     "LICENSE",
     "README-tokenizer.md",
@@ -33,6 +34,8 @@ pub(crate) const NATIVE_METADATA: &[&str] = &[
     "qwen4_detector.py",
     "tiktoken.model",
     "tokenization_qwen4.py",
+    "tokenizer-compat/chat_template.jinja",
+    "tokenizer-compat/merges.txt",
     "tokenizer_config.json",
     "video_preprocessor_config.json",
 ];

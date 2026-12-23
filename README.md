@@ -314,6 +314,24 @@ that no longer fit in the running slots stay in memory within
 `--kv-persist-budget SIZE` limits the disk space. The directory holds your
 conversations unencrypted.
 
+To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
+local directory and a new output name:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+```
+
+| `--quant` | Size | Experts | N-gram table | Other matrices |
+|---|---:|---|---|---|
+| `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
+| `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
+| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+
+`bf16` keeps every matrix value of the source. In all three, the residual
+mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
+the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+projector; `--text-only` leaves it out. No calibration file is used.
+
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
@@ -370,10 +388,26 @@ supported when they fit. The launcher uses the same fitting policy unless
 `CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
 growth produces at most one warning per loaded cohort, not a request refusal.
 
-This path remains experimental, not release-qualified. No-header coding-client
-prefix reuse is not yet established; do not assume a follow-up avoids full
-prefill. Public-file intermediate numerical differences remain under
-qualification even where decoded rows and final predictions agree.
+Follow-up requests reuse matching native token prefixes without a client-specific
+session header. Changed messages, images or inference/GLP policy cannot reuse
+incompatible state. `--kv-persist PATH` also enables native restart recovery.
+hf2q creates and reuses its private cache key automatically; keep its state
+directory for restarts. If persistence is unavailable, serving continues with
+in-memory reuse and a warning. Use `--kv-persist-budget` to bound disk use;
+a zero or omitted budget retains the ordinary unbounded-budget meaning.
+Cache writes are best effort: a crash can cost the last turn's reuse and
+require that turn to be read again; conversation history is not lost.
+
+Streaming tool calls announce each call's ID and name as soon as its header is
+known. Validated arguments follow when that call closes, without waiting for
+other parallel calls. If the token limit interrupts a call, SSE can show its
+header without arguments; unary output carries an empty arguments string.
+The response ends with `finish_reason: "length"`; do not execute that
+incomplete call.
+
+This path remains experimental, not release-qualified. Public-file intermediate
+numerical differences remain under qualification even where decoded rows and
+final predictions agree.
 
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
@@ -1297,7 +1331,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, and the startup line says that the model could not be confirmed as
+  Flash-1214 and Gemma 4, and the startup line says that the model could not be confirmed as
   the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1306,7 +1340,9 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested file today: Flash-1214.
+embeddings. Tested files today: Flash-1214 and Gemma 4 26B A4B. The Gemma file's
+publisher asks you to accept its terms on Hugging Face and log in before the
+first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
 get one warning. hf2q refuses it only when it is damaged, was made for another
