@@ -3,13 +3,14 @@
 use super::image::{CUTS, PAGE};
 use crate::core::bounded_file::StableDirectory;
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{fchmod, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     rc::Rc,
     time::SystemTime,
@@ -188,10 +189,19 @@ impl Store {
             budget > 0, "Qwen4 archive requires a quota"
         );
         let path = root.join("qwen4");
-        if let Ok(meta) = path.symlink_metadata() {
+        let existing = path.symlink_metadata();
+        if let Ok(meta) = &existing {
             ensure!(meta.is_dir(), "invalid Qwen4 archive directory");
         }
         let dir = StableDirectory::create_and_open(&path)?.try_clone()?;
+        // Conversations are for their owner only.
+        let mode = dir.metadata()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            fchmod(&dir, Mode::RWXU).context("cannot make the saved conversations private")?;
+            if existing.is_ok() {
+                eprintln!("{} is now readable by you only", path.display());
+            }
+        }
         dir.try_lock().context("Qwen4 archive already owned")?;
         let store = Self {
             dir,
