@@ -7108,12 +7108,19 @@ impl Gemma4PrefillState {
                 error,
             });
         }
+        let start = crate::serve::forward_prefill::gemma_slot_prefill_start(
+            plan.start,
+            plan.end,
+            soft_token_ranges
+                .iter()
+                .any(|range| range.start >= plan.start && range.end <= plan.end),
+        );
         let started = Instant::now();
         let max_decode_tokens = self.params.max_tokens.max(1);
         let soft_tokens: Vec<crate::serve::forward_prefill::SoftTokenInjection<'_>> = self
             .soft_token_data
             .iter()
-            .filter(|soft| soft.range.start >= plan.start && soft.range.end <= plan.end)
+            .filter(|soft| soft.range.start >= start && soft.range.end <= plan.end)
             .map(|soft| crate::serve::forward_prefill::SoftTokenInjection {
                 range: soft.range.clone(),
                 embeddings: &soft.embeddings,
@@ -7121,7 +7128,7 @@ impl Gemma4PrefillState {
             .collect();
         let first_token =
             match supervised_gemma4_gpu_call(supervisor, "gemma4_bounded_prefill", || {
-                if plan.start == 0 {
+                if start == 0 {
                     guard
                         .model
                         .weights
@@ -7150,7 +7157,7 @@ impl Gemma4PrefillState {
                             guard.hybrid.as_mut(),
                             guard.dense.as_mut(),
                             guard.mlx.as_mut(),
-                            plan.start,
+                            start,
                         )
                 }
             }) {

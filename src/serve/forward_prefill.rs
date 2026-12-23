@@ -69,13 +69,27 @@ fn validate_linear_prefill_argmax(value: f32, token_index: usize) -> Result<()> 
 
 fn gemma_use_batched_slot_prefill(
     prompt_len: usize,
-    has_soft_tokens: bool,
     cached_tokens: usize,
 ) -> bool {
-    !has_soft_tokens
-        && (cached_tokens > 0
-            || gemma_slot_prefill_batched_work_eligible(prompt_len, has_soft_tokens))
-        && std::env::var("HF2Q_PREFILL_SLOT_BATCHED").as_deref() != Ok("0")
+    // Only the batched path can read rows that the slot already holds.
+    cached_tokens > 0
+        || (gemma_slot_prefill_batched_work_eligible(prompt_len, false)
+            && std::env::var("HF2Q_PREFILL_SLOT_BATCHED").as_deref() != Ok("0"))
+}
+
+/// First row to read for the rows `start..end` of a slot. The full-TQ cache
+/// (`HF2Q_HYBRID_KV=0`) and the 4-bit cache (`HF2Q_TQ_CODEBOOK_BITS=4`) cannot
+/// append more than a few text rows to rows they hold, so they read the prompt
+/// from its beginning.
+pub(crate) fn gemma_slot_prefill_start(start: usize, end: usize, has_soft_tokens: bool) -> usize {
+    let appends = INVESTIGATION_ENV.use_dense
+        || (INVESTIGATION_ENV.hybrid_kv
+            && crate::serve::api::tq_packed_descriptor::effective_gemma_tq_codebook_bits() != 0);
+    if appends || (!has_soft_tokens && end - start < GEMMA_SLOT_BATCHED_PREFILL_MIN_TOKENS) {
+        start
+    } else {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5110,7 +5124,7 @@ impl MlxModelWeights {
             // post-fix). Gated DEFAULT-OFF (`HF2Q_PREFILL_SLOT_BATCHED=1`) pending the
             // long-prompt parity+determinism gate; saves/restores `self.{dense_kvs,
             // dense_sdpa_tmp}` (forward_prefill_batched's dense handoff) to preserve the
-            // hybrid slot-aware contract. Soft-token (vision) prefills stay on per-token.
+            // hybrid slot-aware contract.
             // The N=8 SHORT-prompt lever still needs a purpose-built MULTI-SEQ prefill.
             // iter-G(b) DEFAULT-ON (2026-06-25): gives ~18× long-prompt
             // slot-aware prefill (batched-per-layer vs per-token). A later repeated
@@ -5119,10 +5133,9 @@ impl MlxModelWeights {
             // conservative 32-token boundary now uses the linear path. A tiny live
             // suffix is appended through the proven per-token slot decode primitive;
             // larger suffixes retain the suffix-aware batched path. Opt out via
-            // HF2Q_PREFILL_SLOT_BATCHED=0. Soft-token prefills stay linear.
+            // HF2Q_PREFILL_SLOT_BATCHED=0.
             let use_batched_slot_prefill = gemma_use_batched_slot_prefill(
                 prompt_tokens.len(),
-                !soft_tokens.is_empty(),
                 cached_tokens,
             );
             let result = if cached_tokens > 0 && use_batched_slot_prefill {
@@ -5130,6 +5143,7 @@ impl MlxModelWeights {
                 let prior_dense_sdpa_tmp = self.dense_sdpa_tmp.take();
                 let r = self.forward_prefill_batched_live_resume_slot_mounted(
                     &prompt_tokens[cached_tokens..],
+                    soft_tokens,
                     max_decode_tokens,
                     cached_tokens,
                     gpu,
@@ -5142,6 +5156,7 @@ impl MlxModelWeights {
                 let prior_dense_sdpa_tmp = self.dense_sdpa_tmp.take();
                 let r = self.forward_prefill_batched_slot_mounted(
                     prompt_tokens,
+                    soft_tokens,
                     max_decode_tokens,
                     0,
                     gpu,
@@ -5373,9 +5388,8 @@ impl MlxModelWeights {
         // workload. `forward_prefill_batched` already carries the HB K+V
         // write branch (forward_prefill_batched.rs:~2981, codex-verified),
         // reading the mounted `self.leg_hb_encoded` slot views exactly as
-        // the per-token sibling does. Same gating as the hybrid mount:
-        // soft-token prefills fall back per-token; opt out via
-        // HF2Q_PREFILL_SLOT_BATCHED=0.
+        // the per-token sibling does. Same gating as the hybrid mount;
+        // opt out via HF2Q_PREFILL_SLOT_BATCHED=0.
         //
         // `restored_lcp = None` on the fallback: LCP partial-prefix resume
         // is iter-2D scope (dense F32 LCP-eligible regime); iter-2A-cont
@@ -5383,7 +5397,6 @@ impl MlxModelWeights {
         // (orthogonal sub-deferral).
         let use_batched_slot_prefill = gemma_use_batched_slot_prefill(
             prompt_tokens.len(),
-            !soft_tokens.is_empty(),
             cached_tokens,
         );
         let result = if cached_tokens > 0 && use_batched_slot_prefill {
@@ -5391,6 +5404,7 @@ impl MlxModelWeights {
             let prior_dense_sdpa_tmp = self.dense_sdpa_tmp.take();
             let r = self.forward_prefill_batched_live_resume_slot_mounted(
                 &prompt_tokens[cached_tokens..],
+                soft_tokens,
                 max_decode_tokens,
                 cached_tokens,
                 gpu,
@@ -5401,8 +5415,13 @@ impl MlxModelWeights {
         } else if use_batched_slot_prefill {
             let prior_dense_kvs = self.dense_kvs.take();
             let prior_dense_sdpa_tmp = self.dense_sdpa_tmp.take();
-            let r =
-                self.forward_prefill_batched_slot_mounted(prompt_tokens, max_decode_tokens, 0, gpu);
+            let r = self.forward_prefill_batched_slot_mounted(
+                prompt_tokens,
+                soft_tokens,
+                max_decode_tokens,
+                0,
+                gpu,
+            );
             self.dense_kvs = prior_dense_kvs;
             self.dense_sdpa_tmp = prior_dense_sdpa_tmp;
             r
