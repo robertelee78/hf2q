@@ -3726,7 +3726,7 @@ Delivery boundary: Merged to main for v0.1.40 if the author's rule arrives in ti
 
 Outcome: `hf2q convert` accepts re-uploaded, re-sharded and fine-tuned weights with the Flash-1214 architecture.
 
-Requirement: Replace the comparison of 48 shard hashes, repository and revision with architecture, geometry, tensor shapes and a complete tensor catalog. Apply the same rule when the converted file loads. Use the hashes only to label a source as official and to guard the native imatrix, which is calibrated to the official weights. Only tensors under `mtp.*` are optional: if they are absent or unusable there is no drafter and one line says so. Any fault outside that prefix is an error. Structure, byte ranges, scales, tokenizer, prompt encoding and companion pairing are still checked independently of the source hashes.
+Requirement: Replace the comparison of 48 shard hashes, repository and revision with architecture, geometry, tensor shapes and a complete tensor catalog. Apply the same rule when the converted file loads. Use the hashes only to label a source as official and to guard the native imatrix, which is calibrated to the official weights. Only tensors under `mtp.*` are optional: if they are absent or unusable there is no drafter and one line says so. `--text-only` does not check the vision tensors it leaves out. Any fault outside that prefix is an error. Structure, byte ranges, scales, tokenizer, prompt encoding and companion pairing are still checked independently of the source hashes.
 
 Acceptance:
 

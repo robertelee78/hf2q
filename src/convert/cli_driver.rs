@@ -714,7 +714,7 @@ fn run_convert_internal_with_imatrix_loader(
         tracing::warn!(
             target: "convert",
             excluded = excluded_dspark_count,
-            "DeepSeek MTP tensors excluded from base tensor namespace; V4.1 emits its separate owned drafter companion"
+            "the draft layers (mtp.*) are not part of the text model"
         );
     }
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Load both ADR-066 C8b synthetic pairs with the pinned CPU peer, without inference.
 
-Run deepseek41_iq_paired_checkpoint first, then pass its HF2Q_IQ_FIXTURE_DIR
-as --fixtures and the B5 receipt's peer.archive_url download as --archive.
+Pass the pair that the deepseek41_iq_paired_checkpoint test wrote (that test
+was last present at 811d6d47) as --fixtures and the B5 receipt's peer.archive_url download as --archive.
 Requires Python 3.12+, CMake, Ninja and C/C++17 compilers. No network access,
 installed peer or shared build cache is needed. Only a complete pass emits JSON.
 """

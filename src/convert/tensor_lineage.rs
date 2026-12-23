@@ -37,8 +37,6 @@ mod raw_mxfp4;
 pub(crate) use raw_mxfp4::prepare_raw_mxfp4_receipt;
 pub(crate) use raw_mxfp4::prepare_split_raw_mxfp4_receipt;
 #[cfg(test)]
-pub(crate) use raw_mxfp4::RawMxfp4SourceIdentity;
-#[cfg(test)]
 pub(crate) use receipt::stored_tensor_conversion_receipt_sha256;
 pub(crate) use receipt::{
     build_verified_source_to_stored_conversion, clear_stale_tensor_conversion_receipt,

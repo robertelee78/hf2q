@@ -16,14 +16,9 @@ pub(super) fn admit_source(
     native_imatrix: bool,
     announce: bool,
 ) -> Result<Option<SourceReceipt>, ConvertError> {
-    // Only this crate's own tests convert a model with another layer count.
-    let flash = !cfg!(test)
-        || source.config["text_config"]["num_hidden_layers"].as_u64() == Some(40);
-    if flash {
-        check_catalog(args, source)?;
-    }
+    check_catalog(args, source)?;
     let receipt = match receipt {
-        None if args.imatrix.is_some() || (flash && !args.dry_run) => {
+        None if args.imatrix.is_some() || !args.dry_run => {
             if announce {
                 eprintln!("hf2q convert: hashing the source files for the receipt; this takes minutes");
             }
@@ -35,7 +30,7 @@ pub(super) fn admit_source(
     let hashed = receipt.as_ref().filter(|receipt| {
         receipt.as_remote().is_none_or(|remote| !remote.files.is_empty())
     });
-    let Some(hashed) = hashed.filter(|_| flash || native_imatrix) else {
+    let Some(hashed) = hashed else {
         return Ok(receipt);
     };
     let difference = hashed.flash1214_difference().map_err(|error| invalid(error.to_string()))?;
