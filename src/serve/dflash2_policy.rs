@@ -1090,10 +1090,13 @@ fn joint_prefill_refusal(facts: &TargetFacts) -> Option<String> {
     }
     stored.sort();
     stored.dedup();
+    let has = if stored.iter().all(|ty| ty == "Q4_K" || ty == "Q6_K") {
+        "this file pairs them in a way hf2q cannot join".to_owned()
+    } else {
+        format!("this file also has {}", stored.join("/"))
+    };
     Some(format!(
-        "prompts of several agents are read one after another: that needs every layer in Q4_K or \
-         Q6_K, and this file also has {}",
-        stored.join("/")
+        "prompt parts are read one after another: joining them needs every layer in Q4_K or Q6_K, and {has}"
     ))
 }
 
@@ -1899,6 +1902,11 @@ fn decide_route(
         plane_bytes,
         scratch_bytes,
     };
+    let no_drafter = if dropped_scratch == u64::MAX {
+        "hf2q cannot tell how much memory drafting needs with this file's weights".to_owned()
+    } else {
+        format!("the drafter ({}) does not fit in memory", gib(dropped_drafter.charge(dropped_scratch)))
+    };
     let (routes, reason, memory) = match verdict {
         MemoryVerdict::Full => (
             admitted,
@@ -1908,12 +1916,7 @@ fn decide_route(
         MemoryVerdict::NoDrafter if !required => {
             let mut selection = withdrawn(
                 format!(
-                    "{qualified}; {}: {formula}",
-                    if dropped_scratch == u64::MAX {
-                        "hf2q cannot tell how much memory drafting needs with this file's weights".to_owned()
-                    } else {
-                        format!("the drafter ({}) does not fit in memory", gib(dropped_drafter.charge(dropped_scratch)))
-                    }
+                    "{qualified}; {no_drafter}: {formula}"
                 ),
                 warnings,
             );
@@ -1922,10 +1925,7 @@ fn decide_route(
         }
         MemoryVerdict::DropPlanes | MemoryVerdict::NoDrafter => {
             if verdict == MemoryVerdict::NoDrafter {
-                warnings.push(format!(
-                    "{DFLASH2_ENV}=1 keeps the drafter ({}) although it does not fit: {formula}",
-                    gib(dropped_drafter.charge(dropped_scratch))
-                ));
+                warnings.push(format!("{DFLASH2_ENV}=1 keeps the drafter although {no_drafter}: {formula}"));
             }
             (
                 dropped,

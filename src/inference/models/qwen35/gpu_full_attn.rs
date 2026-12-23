@@ -2030,6 +2030,22 @@ fn project_attention_output(
         q_total,
         hidden_size,
     ) {
+        // A prompt forward that skips host waits, or joins several segments,
+        // owns this product through its scratch, as on the prepared kernel.
+        if seq_len > 1 && prefill_prepared::route_in_scope() {
+            let mut out = super::decode_pool::pooled_alloc_buffer(
+                device,
+                (seq_len * hidden_size) as usize * 4,
+                DType::F32,
+                vec![seq_len as usize, hidden_size as usize],
+            )
+            .map_err(|e| anyhow!("alloc attention output (pooled): {e}"))?;
+            apply_linear_projection_f32_into_with_ggml_type(
+                encoder, registry, device, gated, &weights.wo, weights.wo_ggml_type,
+                &mut out, seq_len, q_total, hidden_size,
+            )?;
+            return Ok(out);
+        }
         return apply_linear_projection_f32_pooled_with_ggml_type(
             encoder,
             registry,
