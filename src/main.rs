@@ -491,11 +491,29 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json"
                     )));
                 };
-                if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.mmproj {
+                if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
+                    || args.imatrix_n_ctx.is_some() || args.mmproj || args.mmproj_output.is_some()
+                {
                     return Err(AppError::Input(anyhow::anyhow!(
-                        "Qwen4 conversion takes no imatrix and writes its projector with the model; \
-                         leave out --imatrix, --imatrix-corpus and --mmproj"
+                        "Qwen4 conversion takes no imatrix and stores its projector as mmproj.gguf inside \
+                         the --output set; leave out --imatrix*, --mmproj and --mmproj-output"
                     )));
+                }
+                if args.revision.is_some() {
+                    return Err(AppError::Input(anyhow::anyhow!(
+                        "--revision selects a download; to check a local directory use --source-ref REPO@REVISION"
+                    )));
+                }
+                let claimed = match (&args.source_ref, &args.source_repo, &args.source_revision) {
+                    (Some(reference), ..) => Some(reference.clone()),
+                    (None, Some(repo), Some(revision)) => Some(format!("{repo}@{revision}")),
+                    (None, Some(_), None) => return Err(AppError::Input(anyhow::anyhow!(
+                        "convert: --source-repo requires an exact immutable --source-revision"
+                    ))),
+                    _ => None,
+                };
+                if let Some(claimed) = claimed {
+                    prepare_hub_verified_local_source(&claimed, source)?;
                 }
                 return convert::arch::qwen4exp::convert("qwen4exp", source, quant, output, args.text_only, args.dry_run)
                     .map_err(AppError::Input);
@@ -1497,9 +1515,8 @@ fn conversion_output_kind(
     projector_only: bool,
 ) -> Result<ConversionOutputKind, AppError> {
     let config: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(hf_dir.join("config.json")).map_err(|error| {
-            AppError::Input(anyhow::anyhow!("read source config.json: {error}"))
-        })?,
+        &core::bounded_file::read_source_config(hf_dir)
+            .map_err(|error| AppError::Input(error.into()))?,
     )
     .map_err(|error| AppError::Input(anyhow::anyhow!("parse source config.json: {error}")))?;
     let arch = crate::core::model_arch::detect_model_arch(&config).map_err(|error| {

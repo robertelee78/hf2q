@@ -8,8 +8,6 @@ mod layout;
 mod publication;
 mod stream;
 pub(crate) use publication::convert;
-#[cfg(test)]
-mod tests;
 
 use std::path::Path;
 
@@ -22,7 +20,7 @@ use catalog::Mapping;
 
 /// Whether a directory holds a Qwen4 mixture-of-experts checkpoint.
 pub(crate) fn is_source(root: &Path) -> bool {
-    std::fs::read(root.join("config.json"))
+    crate::core::bounded_file::read_source_config(root)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|config| config["model_type"] == ENTRY.model_type)

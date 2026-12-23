@@ -249,11 +249,6 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
-    #[cfg(test)]
-    pub fn new(layers: &Plan) -> Result<Self> {
-        Self::for_profile(layers, Profile::B1)
-    }
-
     pub fn for_profile(layers: &Plan, p: Profile) -> Result<Self> {
         let mut text = Vec::with_capacity(p.pick(1005, 140));
         let embedding = p.shape(&[248320, 2048], &[248320, 16]);

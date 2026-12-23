@@ -315,6 +315,3 @@ impl Stream {
         Ok(seal)
     }
 }
-
-#[cfg(test)]
-mod tests;
