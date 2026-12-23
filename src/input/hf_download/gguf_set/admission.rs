@@ -134,21 +134,22 @@ pub(in crate::input::hf_download) fn not_a_model(
 ) -> Result<Option<&'static str>> {
     let first = fetch(file, 0, FIRST_READ.min(file.bytes))?;
     ensure!(first.len() >= 16 && first[..4] == *b"GGUF", "it is not a GGUF");
-    let bytes = match split::header_len(&first) {
-        Ok(length) => &first[..length],
-        // Only a tokenizer fills more than the first read. The rest is not
-        // fetched for every file on offer: each model that hf2q runs has
-        // hundreds of tensors, and a drafter has a few dozen.
-        Err(error) if error == super::super::gguf_probe::INCOMPLETE => {
-            let tensors = u64::from_le_bytes(first[8..16].try_into()?);
-            return Ok((tensors < 200)
-                .then_some("this holds only a drafter, not a model; serve the model it was made for"));
-        }
-        Err(error) => anyhow::bail!(error),
-    };
+    // A long header is a tokenizer, and nearly always a whole model's. With
+    // hundreds of tensors behind it the file stays on offer without the other
+    // megabytes; its full header is read before it is ever chosen.
+    if split::header_len(&first).is_err_and(|error| error == super::super::gguf_probe::INCOMPLETE)
+        && u64::from_le_bytes(first[8..16].try_into()?) >= 200
+    {
+        return Ok(None);
+    }
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("part.gguf");
-    sparse(&path, file.bytes, bytes)?;
+    sparse(&path, file.bytes, &header(file)?)?;
+    if gguf_storage::holds_only_engram(&path) {
+        return Ok(Some("this holds only the Engram table of a DeepSeek V4.1 model"));
+    }
+    // One shard of a set, under whatever name, does not open alone. It says
+    // nothing about the set, so it stays on offer as unverified.
     Ok(gguf_contract::not_a_model(&GgufFile::open(&path)?))
 }
 
