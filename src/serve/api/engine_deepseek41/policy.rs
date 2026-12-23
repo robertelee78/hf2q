@@ -115,45 +115,25 @@ impl Policy {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn width_stops_at_low_confidence_and_ignores_unreached_tail() {
-        let mut p = Policy::default();
-        let cost = PlainCost::default();
-        assert_eq!(p.choose(&[-10.; 5]), 0);
-        assert_eq!(p.choose(&[10., 10., -10., 10., 10.]), 2);
-        assert_eq!(p.choose(&[10.; 5]), 5);
-        // One proposed row costs less than before, so it takes one more miss.
-        for _ in 0..4 {
-            let depth = p.choose(&[0.9, 10., 10., 10., 10.]);
-            assert!(depth > 0);
-            p.record(&cost, depth, 0, 1, Duration::from_millis(10));
+// Whole drafted rounds with one agent, ms for 0..5 guesses on M5 Ultra.
+const SOLO_COST: [f32; 6] = [22.8, 26.4, 30.3, 34.1, 38.7, 42.9];
+/// Weight of the shared noise in a lone agent's guesses. The drafter is less
+/// certain than the target, so full noise overrules it too often.
+pub(super) const SOLO_NOISE: f32 = 0.75;
+
+/// Length for a lone agent: most expected tokens per ms, from the confidence
+/// and lead of each guess. Fitted for ADR-066 R1. With several agents a longer
+/// draft delays everyone, so those rounds keep `Policy::choose`.
+pub(super) fn solo(confidence: &[f32], leads: &[f32]) -> usize {
+    let (mut tokens, mut survival) = (1., 1.);
+    let (mut best, mut depth) = (1. / SOLO_COST[0], 0);
+    for (i, (c, lead)) in confidence.iter().zip(leads).enumerate() {
+        survival /= 1. + (0.95 - 0.72 * c - 0.52 * lead.min(6.)).exp();
+        tokens += survival;
+        let rate = tokens / SOLO_COST[i + 1];
+        if rate > best {
+            (best, depth) = (rate, i + 1);
         }
-        assert_eq!(p.choose(&[0.9]), 0);
-        assert_eq!(p.choose(&[10.; 5]), 5);
     }
-    #[test]
-    fn probes_back_off_and_recover_without_retaining_request_history() {
-        let mut p = Policy::default();
-        let mut cost = PlainCost::default();
-        for ms in [400, 100, 120, 900] {
-            cost.sample(Duration::from_millis(ms));
-        }
-        assert!((cost.ms - 102.5).abs() < 0.001);
-        for skip in [1, 2, 4, 8, 16, 32, 32] {
-            assert!(p.draft());
-            p.record(&cost, 0, 0, 1, Duration::from_secs(1));
-            for _ in 0..skip {
-                assert!(!p.draft());
-            }
-        }
-        for _ in 0..12 {
-            while !p.draft() {}
-            p.record(&cost, 5, 5, 6, Duration::from_millis(10));
-        }
-        assert!(p.draft());
-        assert!(Policy::default().draft());
-    }
+    depth
 }

@@ -243,7 +243,7 @@ pub struct InklingControlArgs {
     #[arg(long)]
     pub profile: Option<PathBuf>,
     /// Inkling GLP envelope: local file, Hub repository or file URL.
-    /// Bare --glp selects auto-discovery. Resolved again on SIGHUP.
+    /// Bare --glp uses the file hf2q tested. Resolved again on SIGHUP.
     #[arg(
         long,
         value_name = "GLP_GGUF",
@@ -662,7 +662,8 @@ pub struct ConvertCliArgs {
     /// Explicit pre-computed imatrix for standard or APEX quantization.
     /// Required for I-tier APEX; mutually exclusive with --imatrix-corpus.
     /// DeepSeek-V4.1 verifies exact bytes against the Flash-1214 native cdv3
-    /// or Unsloth lock. Unsloth IQ models are interim. Origin, datasets and mapping
+    /// calibration, the only one it accepts, and requires the official source
+    /// weights. Origin, datasets and mapping
     /// are recorded in GGUF metadata and the local/remote conversion receipt.
     /// No neighboring file is discovered or selected automatically.
     #[arg(long, conflicts_with = "imatrix_corpus")]
@@ -953,16 +954,21 @@ pub struct SmokeArgs {
 
 #[derive(clap::Args, Debug)]
 pub struct GlpInspectArgs {
-    /// Local upstream GLP GGUF v3 file; no discovery or downloads.
-    #[arg(value_hint = clap::ValueHint::FilePath)]
-    pub path: PathBuf,
+    /// Local upstream GLP GGUF v3 file.
+    #[arg(value_hint = clap::ValueHint::FilePath, required_unless_present = "published")]
+    pub path: Option<PathBuf>,
+
+    /// List the GLP files on Hugging Face for --model and whether
+    /// hf2q can run each. Selects and installs nothing.
+    #[arg(long, requires = "model", conflicts_with_all = ["path", "json"])]
+    pub published: bool,
 
     /// Emit the complete format report as JSON.
     #[arg(long)]
     pub json: bool,
 
-    /// Evaluate the unchanged shipped GLP binding rules against this local
-    /// model's metadata. Does not load weights, initialize Metal or serve.
+    /// Also say whether hf2q can run the file on this local model, and every
+    /// reason when it cannot. Reads a sample of the weights; loads nothing.
     #[arg(long, value_name = "MODEL", value_hint = clap::ValueHint::FilePath)]
     pub model: Option<PathBuf>,
 }
@@ -1011,9 +1017,8 @@ pub struct InfoArgs {
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     pub dspark: Option<PathBuf>,
 
-    /// Inspect a checkpoint-bound Flash-1214 GLP policy without activating it.
-    /// Bare --glp selects the pinned standard artifact, using the authenticated
-    /// Hub cache/download flow; an explicit path overrides selection.
+    /// Inspect the GLP policy `serve --glp` would use, without activating it.
+    /// Takes the same values: none for the tested file, a path or a Hub reference.
     #[arg(
         long,
         value_name = "GLP_GGUF",
@@ -1324,8 +1329,7 @@ pub struct ChatArgs {
 
     /// ADR-053: apply a GLP steering vector (GGUF) on the chat-owned server.
     /// Always start a private server rather than attach without the requested
-    /// policy. Flash-1017 requires an explicit vector; other supported families
-    /// can use bare --glp for fail-closed discovery.
+    /// policy. Takes the same values as `serve --glp`.
     #[arg(
         long,
         value_name = "GLP_GGUF",
@@ -1659,12 +1663,12 @@ pub struct ServeArgs {
     /// its declared, family-supported hook at inference time; base weights
     /// are never modified. Accepts a local file, owner/repo, or a canonical
     /// Hugging Face file URL (which can pin a revision and filename).
-    /// Conformance or declared checkpoint-compatibility errors, ambiguous
-    /// repositories/files, wrong width, or direction.0 abort startup.
+    /// A file hf2q cannot run on this model stops startup and lists why.
     ///
+    /// With no value, uses the file hf2q tested for this checkpoint, which it
+    /// recognises by its weights, not its name. If the weights are a fine-tune
+    /// or cannot be told apart from one, name a file instead.
     /// GLP concept credit: Matt Suiche (m@msuiche.com), weightless/GLP spec.
-    /// With no value (`--glp` bare), auto-discovers the vector bound to the
-    /// served model under the weightless Hub convention (fail-closed).
     #[arg(
         long,
         value_name = "GLP_GGUF",

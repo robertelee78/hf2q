@@ -108,7 +108,9 @@ pub(super) fn calibrate(cfg: CalibrateConfig, gguf: GgufFile) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
     let staged = tempfile::NamedTempFile::new_in(directory)?.into_temp_path();
-    let (mut model, target) = Deepseek41LoadedModel::for_calibration(&cfg.model, gguf)?;
+    let finding = crate::inference::glp::checkpoint::identify(&gguf)?;
+    eprintln!("[calibrate] {}", finding.text);
+    let mut model = Deepseek41LoadedModel::for_calibration(&cfg.model, gguf)?;
     let tokenizer = V41PromptTokenizer::new(model.tokenizer)?;
     let encode = |text: &str| -> Result<Vec<u32>> {
         let (_, ids) = tokenizer.encode_messages(
@@ -144,7 +146,7 @@ pub(super) fn calibrate(cfg: CalibrateConfig, gguf: GgufFile) -> Result<()> {
         &values,
         cfg.alpha,
         &digest,
-        target.checkpoint(),
+        &finding.label(),
         site,
         site.as_str(),
         Some(super::ExportCoordinates::Flash(&coords, cfg.pairs)),
@@ -158,7 +160,7 @@ pub(super) fn calibrate(cfg: CalibrateConfig, gguf: GgufFile) -> Result<()> {
         "invalid Flash-1214 baseline logits"
     );
     let mut delta = |dose| -> Result<f32> {
-        let envelope = target.read(&staged, dose)?;
+        let envelope = crate::inference::glp::flash1017::read_native(&std::fs::read(&staged)?, dose)?;
         let vector = envelope.vector();
         ensure!(
             envelope.alpha() == dose.unwrap_or(cfg.alpha)

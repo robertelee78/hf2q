@@ -2844,7 +2844,7 @@ fn derive_and_dump_graft_rows(
         .extract_full_attn_rows_for_graft(crate::serve::multi_seq_kv::SlotId(0), n_slots)
         .context("HF2Q_GRAFT_DERIVE: extract donor rows")?;
 
-    let identity = crate::inference::glp::CheckpointIdentity::for_model_path(model_path, gguf)?;
+    let identity = crate::inference::glp::checkpoint::identify(gguf)?.label();
     let arch = gguf
         .metadata_string("general.architecture")
         .context("HF2Q_GRAFT_DERIVE: model GGUF missing general.architecture")?;
@@ -3940,7 +3940,11 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     })?;
     selection.log(path);
     let (engine, selection) = match load_engine_on_route(path, config, &mut selection, reservation) {
-        Err(error) if selection.falls_back_on_load_error() => {
+        // A refused `--glp` file is refused on every route.
+        Err(error)
+            if selection.falls_back_on_load_error()
+                && error.downcast_ref::<crate::inference::glp::GlpLoadError>().is_none() =>
+        {
             // Auto never fails startup for a reason of its own making: a
             // load that fails with DFlash2 selected is repeated on the prior
             // route, whose errors are the model's own.
@@ -4068,7 +4072,7 @@ fn load_and_spawn_on_route(
     let fitted;
     let mut config = config;
     startup_progress::load_stage(startup_progress::LoadStage::Header);
-    let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
+    let (resolved_context, model_id_uses_filename_fallback) = {
         let gguf = crate::inference::gguf_storage::open(path)?;
         let model_id_uses_filename_fallback = gguf.metadata_string("general.name").is_none();
         let arch = gguf
@@ -4094,14 +4098,12 @@ fn load_and_spawn_on_route(
             arch = %arch,
             "Validated GGUF header"
         );
-        // ADR-053: `--glp` is server-wide policy, so it is resolved here for
-        // the exact model being loaded, on every load path.
-        let glp_path = config
-            .glp_reference
-            .as_deref()
-            .map(|reference| crate::inference::glp::resolve_glp_for_load(reference, path, &arch))
-            .transpose()?;
-        (resolved, model_id_uses_filename_fallback, glp_path)
+        // The engines that steer check the file against the model they open; the
+        // others would ignore it.
+        if config.glp_reference.is_some() {
+            crate::inference::glp::ensure_steerable(&arch, path)?;
+        }
+        (resolved, model_id_uses_filename_fallback)
     };
 
     let load_opts = api::engine::LoadOptions {
@@ -4111,7 +4113,7 @@ fn load_and_spawn_on_route(
         // ADR-020 AC#5 Iter D — propagated from `cmd_serve`'s
         // `args.dwq_overlay` via `multi_model::EngineConfig`.
         dwq_overlay_path: config.dwq_overlay_path.clone(),
-        glp_path,
+        glp_path: config.glp_reference.clone(),
         glp_alpha: config.glp_alpha,
         kv_graft_path: config.kv_graft_path.clone(),
         mmproj_path: config.mmproj_path.clone(),
@@ -4205,12 +4207,19 @@ fn load_and_spawn_on_route(
         api::engine::LoadedModel::Qwen35(q) => q.model.weight_device().cloned(),
         _ => None,
     };
+    let engine_mode = match (&loaded, config.engine_mode) {
+        // The loader may have run fewer slots than the default to fit memory.
+        (api::engine::LoadedModel::Deepseek41(d), api::engine::EngineMode::SlotAware { .. }) => {
+            api::engine::EngineMode::SlotAware { max_slots: d.session.slot_count() as u32 }
+        }
+        (_, mode) => mode,
+    };
     startup_progress::load_stage(startup_progress::LoadStage::WorkerProvisioning);
     let engine = api::engine::Engine::spawn_with_mode(
         loaded,
         config.queue_capacity,
         config.kv_cache_budget_bytes,
-        config.engine_mode,
+        engine_mode,
         // Taken when the worker thread is created: it owns the model from
         // there on, and with it the reservation. A spawn that fails before
         // that leaves the reservation here.
@@ -4808,6 +4817,7 @@ pub fn cmd_serve(
         lcp_resume_budget,
         engine_mode,
         requested_context,
+        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         kv_cache_budget_bytes,
         kv_persist_dir: kv_persist_dir.clone(),
         kv_persist_budget_bytes,
@@ -5530,21 +5540,6 @@ pub fn cmd_serve(
         engine_config.tokenizer_path = args.tokenizer.clone();
         engine_config.config_path = args.config.clone();
         engine_config.dwq_overlay_path = args.dwq_overlay.clone();
-        // Check the GLP modifier against the startup model before loading its
-        // weights, so a bad reference fails fast. This is the same resolver
-        // every load uses, and it caches the result for that load.
-        if let Some(reference) = args.glp.as_deref() {
-            let architecture = crate::inference::gguf_storage::open(&resolved.gguf_path)?
-                .metadata_string("general.architecture")
-                .map(str::to_string)
-                .unwrap_or_default();
-            crate::inference::glp::resolve_glp_for_load(
-                reference,
-                &resolved.gguf_path,
-                &architecture,
-            )
-            .map_err(anyhow::Error::new)?;
-        }
         // ADR-059: the graft modifier is an explicit local file only — no
         // resolver, no Hub discovery (a bank is checkpoint-, RoPE-, and
         // quant-lane bound; discovery cannot safely choose among
@@ -8020,6 +8015,7 @@ mod tests {
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8070,6 +8066,7 @@ mod tests {
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8114,6 +8111,7 @@ mod tests {
             dwq_overlay_path: None,
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8190,6 +8188,7 @@ mod tests {
                 // SerialFifo default (the ADR-005 byte-equivalent route).
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
                 requested_context: None,
+                slots_by_default: false,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,
                 kv_persist_budget_bytes: 0,

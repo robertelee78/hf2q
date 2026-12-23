@@ -74,6 +74,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             replay: ReplayPolicy::Exact,
             attention: AttentionPrecision::Bf16,
             flash_attention: flash,
+            stored_dense: false,
             output_head: OutputHead::AsLoaded,
             draft: DraftPolicy::Disabled,
         };
@@ -157,6 +158,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         replay: ReplayPolicy::CedLastWindow,
         attention: AttentionPrecision::F16,
         flash_attention: true,
+        stored_dense: false,
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };
@@ -230,7 +232,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         ensure!(values.iter().all(|x| x.is_finite()));
         digest.update(bytemuck::cast_slice(values));
         if let Some(draft) = &draft {
-            let (ids, confidence) = draft.predict(model, 1002, None)?;
+            let (ids, confidence, _) = draft.predict(model, 1002, None)?;
             let ids = ids.as_logical_slice::<i32>()?;
             let confidence = confidence.as_logical_slice::<f32>()?;
             assert_eq!(ids.len(), 6);
@@ -282,7 +284,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
             digest.update(bytemuck::cast_slice(values));
             model.cache().write_image(&mut digest)?;
             if let Some(draft) = &draft {
-                let (ids, confidence) = draft.predict(model, 1002, None)?;
+                let (ids, confidence, _) = draft.predict(model, 1002, None)?;
                 digest.update(bytemuck::cast_slice(ids.as_logical_slice::<i32>()?));
                 digest.update(bytemuck::cast_slice(confidence.as_logical_slice::<f32>()?));
             }
@@ -572,6 +574,7 @@ fn trained_diagnostic_layers() -> Result<()> {
         replay: ReplayPolicy::Exact,
         attention: AttentionPrecision::Bf16,
         flash_attention: false,
+        stored_dense: false,
         output_head: OutputHead::AsLoaded,
         // The observer runs the draft separately, not as a target-cache participant.
         draft: DraftPolicy::Disabled,

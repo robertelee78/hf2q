@@ -174,9 +174,9 @@ impl Destination {
         }
     }
 
-    fn create(&self, name: &str, bytes: u64) -> Result<Option<File>> {
+    fn create(&self, name: &str) -> Result<Option<File>> {
         match self {
-            Self::New { workspace, .. } => Ok(Some(workspace.create_stream(name, bytes)?)),
+            Self::New { workspace, .. } => Ok(Some(workspace.create_stream(name)?)),
             Self::Existing(_) => Ok(None),
         }
     }
@@ -222,7 +222,7 @@ impl Destination {
         source: &Shard,
         tensors: &mut Vec<StoredTensor>,
     ) -> Result<BundleFileRecord> {
-        let output = self.create(member.name, member.bytes)?;
+        let output = self.create(member.name)?;
         let (sha256, stored) = member.plan.stream(
             member.name,
             &member.kv,
@@ -467,7 +467,7 @@ pub(crate) fn convert(
         bytes: data.len() as u64,
         sha256: hex::encode(Sha256::digest(&data)),
     };
-    if let Some(mut file) = destination.create(INKLING_RECEIPT, record.bytes)? {
+    if let Some(mut file) = destination.create(INKLING_RECEIPT)? {
         file.write_all(&data)?;
     }
     destination.verify(&record)?;

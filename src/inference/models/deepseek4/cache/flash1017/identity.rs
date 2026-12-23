@@ -61,6 +61,8 @@ pub struct CacheIdentity {
     pub flash_attention: bool,
     pub output_head: OutputHead,
     pub draft: DraftPolicy,
+    /// Quantized projections run as stored instead of restored to their grid.
+    pub stored_dense: bool,
 }
 
 impl CacheIdentity {
@@ -112,6 +114,9 @@ impl CacheIdentity {
         if let Some(key) = self.graft_sha256 {
             hash.update(b"\0graft\0flash1214\0v1\0");
             hash.update(key);
+        }
+        if self.stored_dense {
+            hash.update(b"\0stored-dense\0v1\0");
         }
         Ok(hash.finalize().into())
     }

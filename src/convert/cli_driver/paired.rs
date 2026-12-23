@@ -359,6 +359,7 @@ fn preflight_pair_plan(
 ) -> Result<(), ConvertError> {
     let planned_projector = super::plan_projector_output_bytes_for_source(
         &args.hf_dir,
+        &args.selector,
         args.remote_source.clone(),
         Some(generation),
     )?;

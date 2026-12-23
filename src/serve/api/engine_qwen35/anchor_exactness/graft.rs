@@ -14,8 +14,8 @@ pub(super) fn changed_identity(fixture: &mut Fixture) -> Result<()> {
     let authority_sha256 = super::case_evidence::authority(fixture, "graft-identity-change", &authority)?;
     let old_identity = fixture.qwen().model.kv_graft.as_ref().context("original real bound graft")?.identity_hash;
     let gguf = acquisition::open_model(&fixture.packet.model)?;
-    let (bank, _) = crate::inference::graft::validate_graft_for_model(
-        &changed_path, &fixture.packet.model, &gguf)?;
+    let bank = crate::inference::graft::validate_graft_for_model(
+        &changed_path, &gguf)?;
     let bound = crate::inference::graft::BoundGraft::bind(bank);
     ensure!(bound.identity_hash != old_identity, "changed graft has the same actual activation identity");
     let new_identity = bound.identity_hash;

@@ -1,48 +1,7 @@
 //! Ordinary Inkling startup policy. Native execution and HTTP stay on the
 //! same worker/parser/scheduler used by the separate source control.
 use super::*;
-use crate::inference::glp::{
-    compatibility::CheckpointIdentity,
-    envelope::{self, Envelope},
-};
 use mlx_native::gguf::GgufFile;
-
-pub(super) fn load_glp(
-    reference: &Path,
-    model_path: &Path,
-    file: &GgufFile,
-    dose: Option<f32>,
-    weight_identity: &str,
-) -> Result<Envelope> {
-    let resolved = crate::inference::glp::discovery::resolve_glp(
-        reference,
-        model_path,
-        &crate::progress::ProgressReporter::new(),
-    )?;
-    let size = resolved.path.metadata()?.len();
-    let bytes = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(
-        &resolved.path,
-        size,
-    )?
-    .context("expected a stable regular Inkling GLP file")?
-    .read_bounded(1024 * 1024)?
-    .context("Inkling GLP changed or exceeds 1 MiB")?;
-    // Ancestry is not evidence of a served checkpoint. The public envelope
-    // reader binds the actual tensor identity separately from display metadata.
-    let checkpoint = CheckpointIdentity::default();
-    let target = envelope::Target {
-        architecture: crate::arch::entries::inkling2_loop::ENTRY.arch,
-        checkpoint: &checkpoint,
-        layers: file
-            .metadata_u32("inkling2_loop.block_count")
-            .context("missing Inkling block count")?,
-        hidden: file
-            .metadata_u32("inkling2_loop.embedding_length")
-            .context("missing Inkling width")?,
-        residual_streams: 1,
-    };
-    Envelope::read_inkling_public(&bytes, &target, dose, weight_identity)
-}
 
 pub(super) fn validate_config(path: Option<&Path>, file: &GgufFile) -> Result<()> {
     let Some(path) = path else {

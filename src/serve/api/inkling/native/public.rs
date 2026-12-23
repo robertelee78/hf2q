@@ -206,12 +206,11 @@ pub(crate) fn serve_public(
         .glp
         .as_deref()
         .map(|reference| {
-            crate::serve::inkling_public::load_glp(
+            crate::inference::glp::discovery::load_inkling_glp(
                 reference,
-                path,
-                &file,
                 args.glp_alpha,
-                &weight_identity,
+                &file,
+                Some(&weight_identity),
             )
         })
         .transpose()?;

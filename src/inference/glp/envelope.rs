@@ -197,8 +197,11 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         ensure!(
-            checkpoint.repository.as_deref() == Some(self.repository)
-                && checkpoint.revision.as_deref() == Some(self.revision),
+            // A file calibrated on weights hf2q could not identify says so by
+            // naming no checkpoint; admission warns about it.
+            *checkpoint == CheckpointIdentity::default()
+                || checkpoint.repository.as_deref() == Some(self.repository)
+                    && checkpoint.revision.as_deref() == Some(self.revision),
             "GLP checkpoint or source/oracle lock mismatch"
         );
         self.validate_coordinates(target, vector, coords)
