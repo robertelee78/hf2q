@@ -256,7 +256,7 @@ pub(crate) fn convert_public(
     let mut staged = Vec::new();
     for member in &members {
         match member.write(parent, &source) {
-            Ok(file) => staged.push((file, &member.path)),
+            Ok(file) => staged.push((file, member)),
             Err(error) if member.drafter.is_some() => {
                 eprintln!("hf2q convert: the drafter is left out: {error:#}")
             }
@@ -267,11 +267,15 @@ pub(crate) fn convert_public(
         source.file.is_stable()?,
         "Inkling source changed while streaming"
     );
-    for (file, path) in staged {
-        file.persist_noclobber(path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("publishing {}", path.display()))?;
-        eprintln!("published {}", path.display());
+    for (file, member) in staged {
+        let path = member.path.display();
+        match file.persist_noclobber(&member.path) {
+            Ok(_) => eprintln!("published {path}"),
+            Err(error) if member.drafter.is_some() => {
+                eprintln!("hf2q convert: the drafter is left out: publishing {path}: {}", error.error)
+            }
+            Err(error) => return Err(error.error).with_context(|| format!("publishing {path}")),
+        }
     }
     File::open(parent)?.sync_all()?;
     Ok(bytes)
