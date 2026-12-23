@@ -119,7 +119,7 @@ fn converted_agentic_live_recovery_and_restart() -> Result<()> {
     // Interrupt a cached follow-up after it has overwritten live windows.
     // The next attempt must restore the last prompt, not the partial suffix.
     let mut advanced = false;
-    let cancelled = session.prefill_with(&third, &options, None, None, |model, chunk, remaining, scratch| {
+    let cancelled = session.prefill_with(&third, &options, None, &Default::default(), |model, chunk, remaining, scratch| {
         ensure!(!advanced, "client disconnected");
         advanced = true;
         model.prompt_chunk(chunk, &[], remaining, None, scratch)

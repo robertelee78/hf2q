@@ -32,7 +32,7 @@ use crate::inference::{
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
         residency::{added_bytes, replaced},
-        resource_admission::is_v41_elementwise,
+        resource_admission::{is_v41_elementwise, ScratchEnvelope},
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
@@ -80,7 +80,6 @@ pub(crate) struct Request {
     pub slots: u32,
     pub slots_set: bool,
     pub context_set: bool,
-    pub persistent: bool,
     pub kv_budget: Option<u64>,
     /// What the user lets all loaded weights take.
     pub pool_budget: Option<u64>,
@@ -92,7 +91,6 @@ impl Request {
             slots: crate::serve::deepseek41_slots(config.engine_mode),
             slots_set: config.max_slots_from_cli,
             context_set: config.requested_context.is_some(),
-            persistent: config.kv_persist_dir.is_some(),
             kv_budget: config.kv_cache_budget_bytes,
             pool_budget: crate::serve::multi_model::LoadedPool::user_budget(),
         }
@@ -196,7 +194,7 @@ impl Prepared {
         want: &Request,
         mut admit: impl FnMut(&super::ResourcePlan) -> Result<()>,
     ) -> Result<Fit> {
-        if let Some(reason) = self.routes.exclusion(self.graft.is_some(), want.persistent) {
+        if let Some(reason) = self.routes.exclusion(self.graft.is_some()) {
             self.without_draft(reason)?;
         }
         let asked = self.context;
@@ -357,13 +355,13 @@ impl Prepared {
         Ok(plan)
     }
 
-    pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
+    pub(crate) fn vision_summary(&self, envelope: &ScratchEnvelope) -> Option<String> {
         let vision = self.vision.as_ref()?;
         Some(format!(
             "deepseek41v enabled; projector {} ({} resident bytes; {} scratch bytes)",
             vision.path().display(),
             vision.resident_bytes,
-            vision_admission::scratch_bytes(slots)
+            vision_admission::scratch_bytes(envelope.slots, envelope.prefill_rows)
         ))
     }
 

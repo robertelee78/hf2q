@@ -33,7 +33,7 @@ impl Pair {
     {
         let production = Qwen35Anchor { id: 0, request, prompt_tokens: vec![7; depth],
             kv: HybridKvSlotAnchor::test_with_payload_owner(depth, payload.clone()),
-            prefill_logits: vec![request as f32; 11], vision_fingerprint: None, spec: None,
+            prefill_logits: vec![request as f32; 11], pictures: Default::default(), spec: None,
             draft: None, discard_only: false, draft_prefix: Default::default() };
         let ancillary = production.owned_bytes() - payload.len();
         let oracle = c1::Anchor { id: self.production.next_id, request,

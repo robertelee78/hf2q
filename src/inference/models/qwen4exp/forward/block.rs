@@ -236,6 +236,7 @@ pub(super) struct Run<'a, 'g, 'd> {
     /// First row in "phase".
     pub phase: usize,
     pub glp: Option<&'a super::steer::Steering>,
+    pub seen: Option<&'a RefCell<Vec<Vec<f32>>>>,
 }
 
 impl Run<'_, '_, '_> {

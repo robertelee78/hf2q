@@ -260,7 +260,7 @@ fn host_buffer<T: bytemuck::Pod>(
 impl Qwen35Model {
     /// Decode route of this model's MoE FFN layers, from the loaded weights:
     /// `batched_native` (every MoE layer has native router/shared storage,
-    /// `HF2Q_QWEN_MOE_BATCHED=1`), `per_row_bf16`, `mixed`, or `none` for a
+    /// the default), `per_row_bf16`, `mixed`, or `none` for a
     /// dense artifact.
     pub(crate) fn moe_ffn_decode_route(&self) -> &'static str {
         let (mut moe, mut native) = (0_usize, 0_usize);

@@ -25,7 +25,7 @@ struct Entry {
     modified: SystemTime,
 }
 
-fn namespace(schedule: Schedule, key: Key) -> [u8; 32] {
+fn namespace(schedule: Schedule, key: &Key) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(schedule.scope(key));
     hash.update(key.fingerprint);
@@ -133,10 +133,10 @@ impl Store {
         &self,
         cache: &mut Cache,
         input: &[u32],
-        key: Key,
+        key: &Key,
         schedule: Schedule,
     ) -> Result<Option<PrefixSource>> {
-        if key.vision.is_some() {
+        if !key.pictures.is_empty() {
             return Ok(None);
         }
         let candidates: Vec<_> = self.matching(namespace(schedule, key), input).collect();
@@ -154,14 +154,14 @@ impl Store {
         turn: &Turn,
         schedule: Schedule,
     ) -> Result<()> {
-        if turn.key.vision.is_some() {
+        if !turn.key.pictures.is_empty() {
             return Ok(());
         }
         let tokens = cache
             .committed_tokens()
             .get(..turn.prompt.position)
             .context("prompt was superseded")?;
-        let ns = namespace(schedule, turn.key);
+        let ns = namespace(schedule, &turn.key);
         let mut hash = Sha256::new();
         for id in tokens {
             hash.update(id.to_le_bytes());
