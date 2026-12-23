@@ -171,12 +171,13 @@ impl HubGgufSet {
     /// What its headers say, or why this build cannot run the set. Its
     /// projector is looked for when the set is opened.
     pub(crate) fn probe(&self) -> Result<HubGgufHeaderCompatibility, DownloadError> {
-        let (architecture, file_type) = admission::probe(self)?;
+        let admission::Admitted { architecture, file_type, resident_bytes, full_precision, .. } = admission::probe(self)?;
         Ok(HubGgufHeaderCompatibility {
             architecture,
             requires_projector: false,
             quant: file_type.and_then(QuantType::from_gguf_file_type).unwrap_or(QuantType::OTHER),
-            full_precision: is_full_precision(file_type),
+            full_precision,
+            resident_bytes,
         })
     }
 

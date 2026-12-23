@@ -1073,6 +1073,8 @@ pub struct HubGgufHeaderCompatibility {
     pub quant: crate::serve::quant_select::QuantType,
     /// Most weights take 16 or 32 bits each.
     pub full_precision: bool,
+    /// What a set keeps in memory, if that was worked out.
+    pub resident_bytes: Option<u64>,
 }
 
 /// Whether `general.file_type` names F32, F16 or BF16.
@@ -1109,6 +1111,7 @@ pub fn validate_hub_gguf_header_compatibility(
                     quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
                         .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
                     full_precision: is_full_precision(header.file_type),
+                    resident_bytes: None,
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1195,6 +1198,7 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
         quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
             .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
         full_precision: is_full_precision(header.file_type),
+        resident_bytes: None,
     })
 }
 

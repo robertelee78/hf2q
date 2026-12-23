@@ -447,6 +447,31 @@ fn resolve_repository_core_with_sources(
     let set_named = |filename: &str| sets.iter().find(|set| set.members[0].filename == filename);
     let mut too_large = false;
     let choices = sets.iter().map(|set| set.as_choice()).collect::<Result<Vec<_>>>()?;
+    // A set may hold a table that stays on the SSD. Its file size decides if it
+    // fits; if not, its headers say what it keeps in memory.
+    let fits_now = |bytes| {
+        automatic_artifact_admissible(bytes, hardware.available_memory_bytes, pool_budget_bytes)
+    };
+    let mut probed = std::collections::BTreeMap::new();
+    let large = choices.iter().filter(|set| !fits_now(set.bytes)).collect::<Vec<_>>();
+    for batch in large.chunks(16) {
+        std::thread::scope(|scope| {
+            let probes = batch.iter().map(|artifact| {
+                scope.spawn(|| Some((artifact.filename.clone(), set_named(&artifact.filename)?.probe().ok()?)))
+            }).collect::<Vec<_>>();
+            probed.extend(probes.into_iter().filter_map(|probe| probe.join().expect("header probe")));
+        });
+    }
+    let in_memory = |probed: &std::collections::BTreeMap<String, HubGgufHeaderCompatibility>, file: &str, bytes| {
+        probed.get(file).and_then(|known| known.resident_bytes).unwrap_or(bytes)
+    };
+    let named_type = catalog
+        .artifacts
+        .iter()
+        .chain(&choices)
+        .filter(|artifact| artifact.quant_hint.is_some())
+        .map(|artifact| artifact.filename.clone())
+        .collect::<std::collections::BTreeSet<_>>();
     let selectable = catalog
         .artifacts
         .iter()
@@ -459,11 +484,7 @@ fn resolve_repository_core_with_sources(
         .chain(choices)
         .filter(|artifact| {
             if spec.requested_selector().is_some()
-                || automatic_artifact_admissible(
-                    artifact.bytes,
-                    hardware.available_memory_bytes,
-                    pool_budget_bytes,
-                )
+                || fits_now(in_memory(&probed, &artifact.filename, artifact.bytes))
             {
                 true
             } else {
@@ -480,7 +501,6 @@ fn resolve_repository_core_with_sources(
 
     // Discover runtime quant from bounded metadata when the publisher label
     // supplies no canonical hint. Preserve that exact artifact, not an alias.
-    let mut probed = std::collections::BTreeMap::new();
     let mut admitted_hints = Vec::new();
     let mut offered_sets = Vec::new();
     // Side by side, so that a long list stays quick.
@@ -490,7 +510,10 @@ fn resolve_repository_core_with_sources(
             let probes = batch.iter().map(|artifact| {
                 scope.spawn(|| match (&artifact.quant_hint, set_named(&artifact.filename)) {
                     (Some(_), _) => None,
-                    (None, Some(set)) => Some(set.probe()),
+                    (None, Some(set)) => Some(match probed.get(&artifact.filename) {
+                        Some(known) => Ok(known.clone()),
+                        None => set.probe(),
+                    }),
                     (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)),
                 })
             }).collect::<Vec<_>>();
@@ -611,24 +634,29 @@ fn resolve_repository_core_with_sources(
         let working_set = mlx_native::MlxDevice::new()
             .map_or(0, |device| device.metal_device().recommended_max_working_set_size());
         let fits = |bytes| automatic_artifact_admissible(bytes, working_set, pool_budget_bytes);
-        let runs = |file: &str| {
-            let known = match (probed.get(file), set_named(file)) {
-                (Some(known), _) => Some(known.clone()),
-                (None, Some(set)) => set.probe().ok(),
-                (None, None) => catalog
-                    .artifacts
-                    .iter()
-                    .find(|artifact| artifact.filename == file)
-                    .and_then(|artifact| validate_hub_gguf_header_compatibility(artifact).ok()),
-            };
-            known.is_some_and(|known| !known.full_precision)
+        // A file that was not looked at yet has its type in its name. The
+        // others without an answer cannot run.
+        let known = |file: &str| match (probed.get(file), set_named(file)) {
+            (Some(known), _) => Some(known.clone()),
+            _ if !named_type.contains(file) => None,
+            (None, Some(set)) => set.probe().ok(),
+            (None, None) => catalog
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.filename == file)
+                .and_then(|artifact| validate_hub_gguf_header_compatibility(artifact).ok()),
         };
         gguf_set::labels(&catalog)
             .unwrap_or_default()
-            .iter()
-            .rev()
-            .find(|(bytes, _, file)| fits(*bytes) && runs(file))
-            .map(|(_, label, _)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
+            .into_iter()
+            .filter_map(|(bytes, label, file)| {
+                let known = known(&file).filter(|known| !known.full_precision)?;
+                let memory = known.resident_bytes.unwrap_or(bytes);
+                // Of equally large models, the smaller file: only its table differs.
+                fits(memory).then_some((memory.div_ceil(1_000_000_000), std::cmp::Reverse(bytes), label))
+            })
+            .max()
+            .map(|(_, _, label)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
             .unwrap_or_default()
     };
     let selected = if loose.is_none() {

@@ -149,11 +149,11 @@ pub(in crate::input::hf_download) fn not_a_model(
 
 /// Whether this build can run the set, judged like a single file, and the type
 /// that its header names.
-pub(super) fn probe(set: &HubGgufSet) -> Result<(String, Option<u32>), DownloadError> {
+pub(super) fn probe(set: &HubGgufSet) -> Result<Admitted, DownloadError> {
     preflight(set)
         .and_then(|admitted| {
             ensure!(admitted.runnable, "hf2q does not implement this model");
-            Ok((admitted.architecture, admitted.file_type))
+            Ok(admitted)
         })
         .map_err(incompatible)
 }
@@ -198,6 +198,8 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
                     runnable: false,
                     architecture: model,
                     file_type,
+                    resident_bytes: None,
+                    full_precision: false,
                 });
             }
             file_type = split::file_type(&bytes).map_err(anyhow::Error::msg)?;
@@ -210,7 +212,9 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
     )?;
     gguf_contract::validate_hosted(&merged)?;
-    Ok(Admitted { prefixes, table, runnable: true, architecture: model, file_type })
+    let resident_bytes = gguf_storage::body_bytes(&merged).ok();
+    let full_precision = mostly_unquantized(&merged);
+    Ok(Admitted { prefixes, table, runnable: true, architecture: model, file_type, resident_bytes, full_precision })
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
@@ -272,8 +276,28 @@ pub(super) struct Admitted {
     /// An Engram table that the repository publishes outside the set.
     pub(super) table: Option<SetMember>,
     runnable: bool,
-    architecture: String,
-    file_type: Option<u32>,
+    pub(super) architecture: String,
+    pub(super) file_type: Option<u32>,
+    /// What stays in memory, without a table that is read from the SSD.
+    pub(super) resident_bytes: Option<u64>,
+    pub(super) full_precision: bool,
+}
+
+/// Whether F32, F16 and BF16 take most of what stays in memory. The header's
+/// own type is not reliable: some files name one for another layout.
+fn mostly_unquantized(gguf: &GgufFile) -> bool {
+    use mlx_native::GgmlType;
+    let (mut full, mut total) = (0, 0);
+    for name in gguf.tensor_names() {
+        let Some(info) = gguf.tensor_info(name).filter(|_| !gguf.is_tensor_excluded(name)) else {
+            continue;
+        };
+        total += info.byte_len;
+        if matches!(info.ggml_type, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) {
+            full += info.byte_len;
+        }
+    }
+    full > total / 2
 }
 
 /// The real header at the real length, without tensor data.
