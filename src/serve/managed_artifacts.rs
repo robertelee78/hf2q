@@ -785,11 +785,14 @@ fn resolve_local_path_projector_required_with_expected(
 fn bound_projector(path: &Path, expected: &str) -> Result<PathBuf> {
     let parent = path.parent().context("local text GGUF has no parent")?;
     for candidate in crate::inference::vision::beside::files(parent, path) {
+        // Only projectors are hashed: other files can hold many gigabytes.
+        let Some(header) = crate::inference::vision::beside::open(&candidate) else {
+            continue;
+        };
         let bytes = fs::metadata(&candidate)?.len();
         if crate::core::bounded_file::sha256_operator_path_exact(&candidate, bytes)?
             .is_some_and(|digest| digest.eq_ignore_ascii_case(expected))
         {
-            let header = crate::inference::gguf_storage::open(&candidate)?;
             crate::core::provenance::artifact_identity::require_file_authority(&header)?;
             return Ok(candidate);
         }

@@ -4,7 +4,9 @@
 
 use anyhow::{bail, Result};
 use mlx_native::gguf::GgufFile;
+use mlx_native::gguf::GgufShardError::NonFirstEntry;
 use mlx_native::GgmlType::{BF16, F16, F32, Q8_0};
+use mlx_native::{GgmlType, MlxError};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -74,31 +76,70 @@ pub(crate) fn files(dir: &Path, model: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Opens `path` when it holds a projector. A projector that cannot be used is
+/// named, because another one may be chosen in its place.
+pub(crate) fn open(path: &Path) -> Option<GgufFile> {
+    let skipped = |reason: &str| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        tracing::warn!("skipped {name}: {reason}");
+    };
+    let gguf = match crate::inference::gguf_storage::open(path) {
+        Ok(gguf) => gguf,
+        Err(error) => {
+            match error.downcast_ref::<MlxError>() {
+                // A split file is entered through shard 1.
+                Some(MlxError::GgufShardError(NonFirstEntry { .. })) => {}
+                Some(_) => skipped("incomplete or damaged"),
+                None => skipped(&format!("{error:#}")),
+            }
+            return None;
+        }
+    };
+    let names = gguf.tensor_names();
+    let holds = |prefix: &str| names.iter().any(|name| name.starts_with(prefix));
+    if !holds("v.") || !holds("mm.") {
+        return None;
+    }
+    if crate::inference::gguf_contract::check_extents(&gguf).is_err() {
+        skipped("incomplete or damaged");
+        return None;
+    }
+    Some(gguf)
+}
+
 fn candidates(dir: &Path, model: &Path, text_width: Option<usize>) -> Vec<Candidate> {
     files(dir, model)
         .into_iter()
         .filter_map(|path| {
-            // A split projector is one candidate, entered through shard 1.
-            let gguf = crate::inference::gguf_storage::open(&path).ok()?;
-            crate::inference::gguf_contract::check_extents(&gguf).ok()?;
-            let names = gguf.tensor_names();
-            let projector = names.iter().any(|name| name.starts_with("v."))
-                && names.iter().any(|name| name.starts_with("mm."));
+            let gguf = open(&path)?;
             let fits = output_width(&gguf)
                 .zip(text_width)
                 .is_none_or(|(output, text)| output == text);
-            let bytes = names
+            let bytes = gguf
+                .tensor_names()
                 .iter()
                 .filter_map(|name| Some(gguf.tensor_info(name)?.byte_len))
                 .sum();
-            (projector && fits).then_some(Candidate { path, gguf, bytes })
+            fits.then_some(Candidate { path, gguf, bytes })
         })
         .collect()
 }
 
-/// Whether two files hold one projector in different precisions. The names,
-/// shapes and unquantized norms and biases are then equal. A fine-tune can
-/// keep all of those, so the weights must agree up to rounding too.
+/// The most that storing 32 values can have changed one of them: half a step
+/// of the type. Q8_0 has a scale for 32 values, itself rounded to F16.
+fn rounding(kind: GgmlType, value: f32, largest: f32) -> Option<f32> {
+    match kind {
+        F32 => Some(0.0),
+        BF16 => Some(value / 256.0),
+        F16 => Some(value / 2048.0 + 2f32.powi(-25)),
+        Q8_0 => Some(largest / 254.0 + largest / 2048.0 + 127.0 * 2f32.powi(-25)),
+        _ => None,
+    }
+}
+
+/// Whether two files hold one projector in different precisions: the same
+/// tensors, whose values are equal where the types are, and otherwise differ
+/// by no more than the rounding of the two types.
 fn same(a: &GgufFile, b: &GgufFile) -> Result<bool> {
     let shapes = |file: &GgufFile| -> BTreeMap<String, Vec<usize>> {
         let shape = |name: &str| Some((name.to_owned(), file.tensor_info(name)?.shape.clone()));
@@ -108,25 +149,24 @@ fn same(a: &GgufFile, b: &GgufFile) -> Result<bool> {
     if tensors != shapes(b) {
         return Ok(false);
     }
-    let equal = |(name, shape): (&String, &Vec<usize>)| -> Result<bool> {
+    let equal = |(name, _): (&String, &Vec<usize>)| -> Result<bool> {
+        let kind = |file: &GgufFile| file.tensor_info(name).map(|info| info.ggml_type);
+        let (Some(kind_a), Some(kind_b)) = (kind(a), kind(b)) else {
+            return Ok(false);
+        };
         let (x, y) = (a.read_tensor_f32_host(name)?, b.read_tensor_f32_host(name)?);
-        if shape.len() < 2 {
+        if kind_a == kind_b {
             return Ok(x == y);
         }
-        // The largest error of a type, relative to the largest of 32 values.
-        // Block scales are F16, which adds up to 1e-5 to near-zero blocks.
-        let rounding = [a, b]
-            .iter()
-            .filter_map(|file| Some(file.tensor_info(name)?.ggml_type))
-            .map(|kind| match kind {
-                F32 | F16 | BF16 => 1.0 / 256.0,
-                Q8_0 => 1.0 / 100.0,
-                _ => 1.0 / 8.0,
-            })
-            .fold(0f32, f32::max);
         let near = |(x, y): (&[f32], &[f32])| {
-            let largest = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-            x.iter().zip(y).all(|(x, y)| (x - y).abs() <= largest * rounding + 1e-5)
+            let largest = x.iter().chain(y).fold(0f32, |m, v| m.max(v.abs()));
+            x.iter().zip(y).all(|(x, y)| {
+                let value = x.abs().max(y.abs());
+                rounding(kind_a, value, largest)
+                    .zip(rounding(kind_b, value, largest))
+                    // The factor covers the arithmetic of this comparison.
+                    .is_some_and(|(a, b)| (x - y).abs() <= (a + b) * 1.0001)
+            })
         };
         Ok(x.chunks(32).zip(y.chunks(32)).all(near))
     };
