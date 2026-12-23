@@ -5,7 +5,7 @@ use crate::core::bounded_file::StableRegularFile;
 pub(crate) use crate::core::provenance::artifact_identity::set::{
     hub_set_digest, SetIdentity, SetMember,
 };
-use crate::model_spec::RepositoryModelSpec;
+use crate::model_spec::{parse_repository_spec, RepositoryModelSpec};
 use crate::serve::quant_select::QuantType;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
@@ -434,18 +434,34 @@ pub(crate) fn catalog_sets(catalog: &HubGgufCatalog) -> Result<Vec<HubGgufSet>> 
 /// What a user may write after `repository:` for each model on offer, with
 /// its size and (first) file, smallest first.
 pub(crate) fn labels(catalog: &HubGgufCatalog) -> Result<Vec<(u64, String, String)>> {
-    let single = |file: &HubGgufArtifact| {
-        let stem = &file.filename[..file.filename.len() - ".gguf".len()];
-        let label = selector_for(stem);
-        // A name without a known ending is only found in full.
-        let label = if stem.rsplit('/').next() == Some(label.as_str()) { file.filename.clone() } else { label };
-        (file.bytes, label, file.filename.clone())
+    let singles = || catalog.artifacts.iter().filter(|file| file.selectable);
+    let finds = |label: &str, filename: &str| {
+        let Ok(spec) = parse_repository_spec(&format!("{}:{label}", catalog.repository)) else {
+            return false;
+        };
+        match select_set(catalog, &spec) {
+            Ok(Some(set)) => set.members[0].filename == filename,
+            Ok(None) => singles()
+                .filter(|file| spec.matches_hosted_filename(&file.filename))
+                .map(|file| file.filename.as_str())
+                .eq([filename]),
+            Err(_) => false,
+        }
     };
     let mut labels = Vec::new();
     for set in catalog_sets(catalog)? {
         labels.push((set.bytes()?, set.selector, set.members[0].filename.clone()));
     }
-    labels.extend(catalog.artifacts.iter().filter(|file| file.selectable).map(single));
+    labels.extend(singles().map(|file| {
+        let stem = &file.filename[..file.filename.len() - ".gguf".len()];
+        (file.bytes, selector_for(stem), file.filename.clone())
+    }));
+    // A label that does not lead to this one file gives way to its full name.
+    for (_, label, filename) in &mut labels {
+        if !finds(label, filename) {
+            label.clone_from(filename);
+        }
+    }
     labels.sort();
     Ok(labels)
 }

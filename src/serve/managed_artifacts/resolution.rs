@@ -389,6 +389,12 @@ fn resolve_repository_core_with_sources(
         Ok(catalog) => catalog,
         Err(error) => {
             let Some((mut candidate, authority)) = initial_local else {
+                // Without a connection, the set that was served last time.
+                if spec.requested_selector().is_none() {
+                    if let Some(set) = sets::newest(&spec.repository, cache.root())? {
+                        return Ok(ResolvedRepositoryArtifact::Set(sets::relocate(set, explicit_output)?));
+                    }
+                }
                 return Err(error).with_context(|| {
                     format!("resolve hosted GGUF metadata for {}", spec.repository)
                 });
@@ -548,6 +554,7 @@ fn resolve_repository_core_with_sources(
             .iter()
             .filter_map(|artifact| set_named(&artifact.filename))
             .filter_map(|set| Some((set.cached_since()?, set)))
+            .filter(|(_, set)| probed.contains_key(&set.members[0].filename) || set.probe().is_ok())
             .max_by_key(|(since, _)| *since);
         if let Some((_, set)) = held {
             return prepare_set(set, explicit_output, cache.root(), progress);
