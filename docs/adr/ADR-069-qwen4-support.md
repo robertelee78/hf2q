@@ -289,7 +289,7 @@ Repository ownership: hf2q.
 Predecessors: G2.
 Priority: High.
 Delivery boundary: Scheduler integration and source-bound hardware/isolation receipts merged.
-Amendment (2026-12-23): requests take turns on one fast graph instead of sharing one physical batch. The joint forward was measured and dropped from serving: on an M5 Ultra with the ggml-org Q4_K_M file it read 459 tokens/s and wrote 13 to 16 tokens/s, against 1,323 and 65 to 80 for the single-request graph. Four new agents with 17K-token prompts waited 233 s each for their first token with it. Prompts are read shortest remainder first, and reading and writing get equal time while both are wanted. The batching clause of the acceptance above no longer applies; isolation, cancellation and fairness do.
+Amendment (2026-12-23): requests take turns on one fast graph instead of sharing one physical batch. The joint forward was measured and dropped from serving: on an M5 Ultra with the ggml-org Q4_K_M file it read 459 tokens/s and wrote 13 to 16 tokens/s, against 1,323 and 65 to 80 for the single-request graph. Four new agents with 17K-token prompts waited 233 s each for their first token with it. Prompts are read shortest remainder first, and reading and writing get equal time while both are wanted. The batching clause of the acceptance above no longer applies; isolation, cancellation and fairness do. Condition: Q2's four-agent comparison with mlx-serve is unchanged. If taking turns loses there, G3 reopens.
 
 ### G4. Qualify long context and cache lifecycle
 
@@ -561,7 +561,7 @@ Outcome: Future releases cannot silently drop Qwen4 or regress existing families
 Requirement: Give the final verdict on the ADR-066 R13 candidate. Its flag removal and gates were implemented by R13 before the freeze. This story approves or rejects; ADR-066 R11 merges the candidate once, after both families are approved. The production, r2c, agentic, cache, speculation, GLP and GCD matrices cover Qwen4 (grafts are v0.1.41). Prepare and merge the user documentation from qualification evidence before publication; keep the gates and model identities of the other families, except that DeepSeek's release qualification moves to Flash-1214 in ADR-066 R13; no 0731 or 1017 model is needed or counts for v0.1.40. Check the launcher, preflight and supervisor cleanup that R13 implemented; a runtime correction goes through R13's re-freeze.
 Acceptance:
 - Exact packed clean-registry candidate passes required static/hosted/native/real-artifact gates with no wrong-family substitution, ignored hardware evidence or weakened thresholds.
-- Modifier combinations, cached draft continuity and four-agent physical execution are proven at their real consumer boundary; unfinished/new profiles remain gated rather than globally opened.
+- Modifier combinations, cached draft continuity and four-agent execution are proven at their real consumer boundary; unfinished/new profiles remain gated rather than globally opened.
 Validation: Protected release qualification of the exact candidate and artifact matrix, including independent receipt read-back; do not dispatch competing release-driver workflows.
 Repository ownership: hf2q/integration owner.
 Predecessors: Q2.
