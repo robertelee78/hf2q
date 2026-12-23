@@ -61,6 +61,17 @@ impl<'a> Parser<'a> {
             next_call: prior_calls,
         }
     }
+    /// The CALL author is known, but its arguments are not yet validated.
+    /// Only a subsequent complete invocation is callable.
+    pub fn tool_header(&self) -> Result<(String, String)> {
+        ensure!(
+            matches!(self.phase, Phase::Body(CALL)),
+            "incomplete Inkling tool header"
+        );
+        let name = std::str::from_utf8(&self.author)?;
+        Ok((call_id(name, self.next_call), name.to_owned()))
+    }
+
     pub fn feed(&mut self, ids: &[u32], mut emit: impl FnMut(Event<'_>)) -> Result<()> {
         for &id in ids {
             if let Err(e) = self.token(id, &mut emit) {
@@ -123,7 +134,7 @@ impl<'a> Parser<'a> {
                         Output::InvokeText {
                             name,
                             text: body,
-                            id: format!("functions.unknown:{i}"),
+                            id: call_id("unknown", i),
                         }
                     } else {
                         let json::Fields(fields) = serde_json::from_str(&body)?;
@@ -135,7 +146,7 @@ impl<'a> Parser<'a> {
                         let args = fields.get("args").context("missing args")?;
                         json::object(args, false)?;
                         Output::InvokeTool {
-                            id: format!("functions.{name}:{i}"),
+                            id: call_id(&name, i),
                             name,
                             arguments: args.get().to_owned(),
                         }
@@ -156,6 +167,10 @@ impl<'a> Parser<'a> {
         });
     }
 }
+fn call_id(name: &str, index: usize) -> String {
+    format!("functions.{name}:{index}")
+}
+
 fn channel(kind: u32) -> Option<Channel> {
     match kind {
         TEXT => Some(Channel::Text),
