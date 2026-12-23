@@ -289,7 +289,7 @@ Repository ownership: hf2q.
 Predecessors: G2.
 Priority: High.
 Delivery boundary: Scheduler integration and source-bound hardware/isolation receipts merged.
-Amendment (2026-12-23): requests take turns on one fast graph instead of sharing one physical batch. The joint forward was measured and dropped from serving: on an M5 Ultra with the ggml-org Q4_K_M file it read 459 tokens/s and wrote 13 to 16 tokens/s, against 1,323 and 65 to 80 for the single-request graph. Four new agents with 17K-token prompts waited 233 s each for their first token with it. Prompts are read shortest remainder first, and reading and writing get equal time while both are wanted. The batching clause of the acceptance above no longer applies; isolation, cancellation and fairness do. Condition: Q2's four-agent comparison with mlx-serve is unchanged. If taking turns loses there, G3 reopens.
+Amendment (2026-12-23): up to four requests share each window of the fast graph. The first joint forward was slow (459 tokens/s read, 13 to 16 written, on an M5 Ultra with the ggml-org Q4_K_M file) and requests took turns for a while; it was replaced by one graph that takes rows of several requests at once. With it, one run of four agents that each wrote 400 tokens gave 184 tokens/s together, against 135 to 171 for one agent alone in the same run, which is the most that taking turns could give. One agent alone runs the same graph as before. mlx-serve gave 291 for the four, so Q2's comparison is still open. Writing requests get their rows in every window. Prompts are read shortest remainder first, and every fourth window starts with the one that has waited longest.
 
 ### G4. Qualify long context and cache lifecycle
 
