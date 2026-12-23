@@ -3575,6 +3575,8 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 - Replay criterion: exact rounds, and speed within 5% for the current rule and widths one, three and five. Rounds matched exactly. Speed was within 1% for the current rule and within 5% at width three. Width one missed on one prompt in one of two runs (10%). **Width five missed in both runs, by up to 15%**, so the speed criterion was not met. The owner's coordinator accepted this because live pairs are better evidence.
 - The recording (24 prompts, 11,906 tokens) estimated +6.4%, but about 40 variants were compared on the 12 prompts that decided it, so that figure is flattered. Six live pairs on those same prompts gave a median of +6.0% (range 1.5% to 9.2%), code +0.1%, with the same text with drafting on and off.
 - With four agents the rule slowed code by a median 4.4%, because longer drafts lengthen the round everyone shares. That is why it is limited to one agent. One four-agent pair after the limit: total +0.9%, code -0.6%, same text.
+- Real six-turn omp coding task on the build merged with R12: completed, files and tests correct, 14.9 s against 14.8 s with the old rule. That task is mostly copied code at full draft length, so it shows no harm rather than a gain.
+- Not measured: one-slot serving, which uses the same rule but was refused for memory at the default context on this host, and other quantizations.
 
 ### R2. Keep several long prompts responsive
 
