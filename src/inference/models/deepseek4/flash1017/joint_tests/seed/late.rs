@@ -340,7 +340,7 @@ fn trained_forecast_seed() -> Result<()> {
         let mut receipt = Sha256::new();
         for (i, width) in [6, 3, 1, 4, 5, 2, 6, 3].into_iter().enumerate() {
             if let Some(delta) = ahead {
-                draft.predict_cohort(&mut model, [None, None, Some(ids[pos + delta]), None], [None; 4])?;
+                draft.predict_cohort(&mut model, [None, None, Some(ids[pos + delta]), None], [None; 4], true)?;
             }
             let keep = if i == 4 { None } else { Some(1.max(width - 1)) };
             let req = [(2, &ids[pos..pos + width], &[] as &[ImageSpan], None)];

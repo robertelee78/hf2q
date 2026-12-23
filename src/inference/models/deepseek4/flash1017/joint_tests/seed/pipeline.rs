@@ -39,7 +39,7 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
             });
             if trial == 0 {
                 draft::FAIL_AFTER_SUBMIT.set(true);
-                let failed = draft.predict_cohort(&mut model, seeds, [None; 4]);
+                let failed = draft.predict_cohort(&mut model, seeds, [None; 4], false);
                 draft::FAIL_AFTER_SUBMIT.set(false);
                 if std::env::var_os("MLX_UNRETAINED_REFS").is_some() {
                     // The synchronous fallback never submitted a prefix.
@@ -55,12 +55,12 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
                     POISON_SCRATCH.set(pass == 0);
                     let start = std::time::Instant::now();
                     let outputs = if joint {
-                        draft.predict_cohort(&mut model, seeds, [None; 4])?
+                        draft.predict_cohort(&mut model, seeds, [None; 4], false)?
                     } else {
                         let mut out = [const { None }; 4];
                         for (slot, seed) in seeds.into_iter().enumerate() {
                             if let Some(token) = seed {
-                                out[slot] = Some(draft.predict_at(&mut model, slot, token, None)?);
+                                out[slot] = Some(draft.predict_at(&mut model, slot, token, None, false)?);
                             }
                         }
                         out
@@ -70,7 +70,7 @@ fn trained_joint_proposal_pipeline() -> Result<()> {
                     let mut hash = Sha256::new();
                     for (seed, output) in seeds.into_iter().zip(outputs) {
                         assert_eq!(seed.is_some(), output.is_some());
-                        if let Some((ids, scores)) = output {
+                        if let Some((ids, scores, _)) = output {
                             let ids = ids.as_logical_slice::<i32>()?;
                             let scores = scores.as_logical_slice::<f32>()?;
                             assert_eq!(ids[0] as u32, seed.unwrap());
