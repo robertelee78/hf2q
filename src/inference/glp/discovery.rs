@@ -24,6 +24,16 @@ pub struct Glp {
     pub source: String,
 }
 
+impl Glp {
+    /// The reference to pass on for the same file. It needs no Hub lookup.
+    pub fn exact(&self, asked: &Path) -> PathBuf {
+        if is_bare(asked) {
+            return asked.to_path_buf();
+        }
+        PathBuf::from(&self.source)
+    }
+}
+
 /// Whether a file runs on a model, for `serve`, `info` and `glp-inspect` alike.
 pub(crate) struct Verdict {
     /// Every reason it cannot run here; empty when it can.
@@ -98,9 +108,9 @@ pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, Glp
     Ok(glp)
 }
 
-/// [`admit`] without telling the operator, for planning memory before a load.
-pub fn check(reference: &Path, model: &GgufFile) -> Result<Glp> {
-    Ok(check_for(reference, model)?.0)
+/// [`admit`] without telling the operator, for decisions made before a load.
+pub fn check(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
+    Ok(check_for(reference, model).map_err(GlpLoadError::Unusable)?.0)
 }
 
 fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
@@ -117,6 +127,10 @@ fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option
     Ok((glp, finding, verdict.warning))
 }
 
+fn is_bare(reference: &Path) -> bool {
+    reference == Path::new("auto") && !reference.is_file()
+}
+
 fn announce(glp: &Glp, finding: &Finding, warning: Option<String>) {
     if let Some(warning) = warning {
         eprintln!("GLP warning: {warning}");
@@ -126,7 +140,7 @@ fn announce(glp: &Glp, finding: &Finding, warning: Option<String>) {
 
 fn resolve(reference: &Path, finding: &Finding) -> Result<Glp> {
     let mut hub = LiveHub { api: None };
-    if reference == Path::new("auto") && !reference.is_file() {
+    if is_bare(reference) {
         return resolve_default(finding, &mut hub);
     }
     resolve_reference(reference, &mut hub)
