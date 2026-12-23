@@ -503,12 +503,4 @@ impl Archive {
 }
 
 #[cfg(test)]
-pub(super) fn resign_fixture(bytes: &mut [u8], key: &Hash) {
-    let (content, tag) = bytes.split_at_mut(bytes.len() - TAG);
-    let mut mac = Mac::new(key);
-    mac.inner.update(content);
-    tag.copy_from_slice(&mac.tag());
-}
-
-#[cfg(test)]
 mod tests;

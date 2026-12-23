@@ -30,7 +30,9 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 /// one video are decoded at a time. A slot has the pixels of one source, and
 /// the features of the one it reads and of the next.
 pub(in crate::serve) fn memory(most: usize, slots: usize) -> u64 {
-    let decoding = (most + VIDEO_PATCHES) * PATCH_PIXELS;
+    // As stored with 16 bits and transparency, twice while it is turned.
+    let decoded = 16 * crate::inference::vision::preprocess::MAX_DECODED_IMAGE_PIXELS as usize;
+    let decoding = (most + VIDEO_PATCHES) * PATCH_PIXELS + decoded;
     let slot = most.max(VIDEO_PATCHES) * (PATCH_PIXELS + 2 * PATCH_FEATURES);
     (KEPT + decoding + slots * slot) as u64
 }

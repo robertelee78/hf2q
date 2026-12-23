@@ -58,9 +58,6 @@ impl Model {
     }
 }
 
-/// A long history repeats every screenshot and video it holds.
-const BODY: usize = 512 << 20;
-
 struct Service {
     state: AppState,
     catalog: Vec<Model>,
@@ -228,11 +225,12 @@ async fn deferred(
     .await
 }
 
-async fn asked_to_stop(signals: &mut [Signal; 2]) {
+/// Returns the name of the signal.
+async fn asked_to_stop(signals: &mut [Signal; 2]) -> &'static str {
     let [interrupt, terminate] = signals;
     tokio::select! {
-        _ = interrupt.recv() => tracing::info!("received SIGINT, shutting down"),
-        _ = terminate.recv() => tracing::info!("received SIGTERM, shutting down"),
+        _ = interrupt.recv() => "SIGINT",
+        _ = terminate.recv() => "SIGTERM",
     }
 }
 
@@ -242,8 +240,11 @@ async fn stop_now(mut signals: [Signal; 2], saves: bool) {
     let second = asked_to_stop(&mut signals);
     if tokio::time::timeout(Duration::from_secs(1), second).await.is_err() {
         if saves {
-            let line = "saving the last conversation, press Ctrl-C again to quit without it";
-            let _ = writeln!(std::io::stderr(), "{line}");
+            // A terminal that takes no output must not hold up the second one.
+            std::thread::spawn(|| {
+                let line = "saving the last conversation, press Ctrl-C again to quit without it";
+                let _ = writeln!(std::io::stderr(), "{line}");
+            });
         }
         asked_to_stop(&mut signals).await;
     }
@@ -322,7 +323,7 @@ pub(in crate::serve) fn serve(
         .route("/v1/models", get(catalog))
         .route("/v1/models/:id", get(one))
         .route("/v1/chat/completions", post(deferred))
-        .layer(DefaultBodyLimit::max(BODY))
+        .layer(DefaultBodyLimit::max(crate::serve::api::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(state.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&state.config.cors_allowed_origins))
@@ -335,10 +336,11 @@ pub(in crate::serve) fn serve(
         state.mark_ready_for_gen();
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
-                asked_to_stop(&mut signals).await;
+                let name = asked_to_stop(&mut signals).await;
                 stopping.shutdown.store(true, Release);
                 stopping.state.mark_not_ready();
                 tokio::spawn(stop_now(signals, saves));
+                tracing::info!("received {name}, shutting down");
             })
             .await;
         service.shutdown.store(true, Release);

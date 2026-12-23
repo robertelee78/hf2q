@@ -126,7 +126,7 @@ impl ImagePlan {
     }
 
     pub(crate) fn prepare(&self, bytes: &[u8]) -> Result<Prepared> {
-        let rgb = image::load_from_memory(bytes)?.into_rgb8();
+        let rgb = super::super::preprocess::decode_rgb(bytes)?;
         let mut patches = Patches::new(self.size, self.grid)?;
         patches.pair(&patches.resize.apply(rgb), None);
         Ok(patches.done)

@@ -85,6 +85,7 @@ pub(in crate::serve) fn serve(
         .with_context(|| format!("bind {}:{}", server.host, server.port))?;
     let path = args.model.as_deref().context("Qwen4 needs a model file")?;
     let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
+    check_glp(&files, &mut config)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let (files, decision, reservation) = fit(files, path, &config, fixed, &mut notes)?;
     drop(reservation);
