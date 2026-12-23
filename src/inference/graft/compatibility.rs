@@ -437,9 +437,9 @@ impl GraftModelShape {
                         arr.iter().filter_map(|v| v.as_u32()).collect()
                     }
                     Some(other) => bail!(
-                        "graft bind: gemma4.attention.head_count_kv has unexpected \
-                         type {:?}",
-                        std::mem::discriminant(other)
+                        "graft bind: gemma4.attention.head_count_kv is a {}, \
+                         expected an array",
+                        crate::inference::gguf_contract::value_kind(other)
                     ),
                     None => bail!("graft bind: gemma4.attention.head_count_kv missing"),
                 };

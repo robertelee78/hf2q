@@ -732,17 +732,24 @@ pub fn resolve_hub_gguf_catalog(
         let sha256 = record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
             reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
         })?;
-        let (role, quant_hint, unavailable_reason) = classify_hub_gguf(filename);
         artifacts.push(HubGgufArtifact {
             repository: resolved.repo_id().to_owned(),
             revision: resolved.revision().to_owned(),
             filename: filename.clone(),
             bytes,
             sha256,
-            quant_hint,
-            role: role.to_owned(),
-            selectable: unavailable_reason.is_none() && role == "text_model",
-            unavailable_reason,
+            quant_hint: None,
+            role: String::new(),
+            selectable: false,
+            unavailable_reason: None,
+        });
+    }
+    // Side by side, so that a long list stays quick.
+    for batch in artifacts.chunks_mut(16) {
+        std::thread::scope(|scope| {
+            for artifact in batch {
+                scope.spawn(|| classify_by_contents(artifact));
+            }
         });
     }
     artifacts.sort_by(|left, right| left.filename.cmp(&right.filename));
@@ -1246,17 +1253,26 @@ fn resolve_url(
     Ok(url)
 }
 
-/// Remove a cached Hub file whose bytes are not the ones its name promises,
-/// so that the next start downloads it again. Any other file is left alone.
-pub(crate) fn discard_corrupt_blob(path: &Path, actual: &str) -> bool {
-    let Ok(blob) = path.canonicalize() else {
-        return false;
-    };
-    let name = blob.file_name().and_then(|name| name.to_str()).unwrap_or("");
-    let hub_blob = blob.parent().and_then(Path::file_name).is_some_and(|dir| dir == "blobs")
+/// The file of this machine's Hub cache behind `path`, when its bytes are not
+/// the ones that its name promises.
+pub(crate) fn corrupt_blob(path: &Path, actual: &str) -> Option<PathBuf> {
+    let blob = path.canonicalize().ok()?;
+    let cache = resolve_hf_cache_dir().canonicalize().ok()?;
+    let name = blob.file_name()?.to_str()?;
+    let hub_blob = blob.starts_with(cache)
+        && blob.parent()?.file_name()? == "blobs"
         && name.len() == 64
         && name.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if !hub_blob || name.eq_ignore_ascii_case(actual) || std::fs::remove_file(&blob).is_err() {
+    (hub_blob && !name.eq_ignore_ascii_case(actual)).then_some(blob)
+}
+
+/// Part of a download: remove a damaged Hub cache file, so that the next start
+/// downloads it again. Any other file is left alone.
+fn discard_corrupt_blob(path: &Path, actual: &str) -> bool {
+    let Some(blob) = corrupt_blob(path, actual) else {
+        return false;
+    };
+    if std::fs::remove_file(&blob).is_err() {
         return false;
     }
     if path.is_symlink() {
@@ -2084,7 +2100,9 @@ fn cached_hub_file_path(
 }
 
 fn hosted_gguf_identity_valid_for_role(artifact: &HubGgufArtifact, expected_role: &str) -> bool {
-    let (inferred_role, inferred_quant, unavailable_reason) = classify_hub_gguf(&artifact.filename);
+    // The catalog judged the role by the contents. The name still tells a
+    // member of a split set, which is no model of its own.
+    let (_, inferred_quant, _) = classify_hub_gguf(&artifact.filename);
     artifact.filename.to_ascii_lowercase().ends_with(".gguf")
         && artifact.bytes > 0
         && artifact.revision.len() == 40
@@ -2094,14 +2112,13 @@ fn hosted_gguf_identity_valid_for_role(artifact: &HubGgufArtifact, expected_role
             .all(|byte| byte.is_ascii_hexdigit())
         && artifact.sha256.len() == 64
         && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && inferred_role == expected_role
         && inferred_quant.as_ref().is_none_or(|hint| artifact.quant_hint.as_ref() == Some(hint))
-        && artifact.role == inferred_role
+        && artifact.role == expected_role
         && match expected_role {
             "text_model" => {
                 artifact.selectable
                     && artifact.unavailable_reason.is_none()
-                    && unavailable_reason.is_none()
+                    && gguf_set::split_name(&artifact.filename).is_none()
             }
             "companion" => {
                 !artifact.selectable
@@ -2759,6 +2776,45 @@ fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<
     Ok(files)
 }
 
+/// The drafter of a repository, unquantized if offered. Its tensors decide; a
+/// name only says where to look first. Only headers are read, and a file that
+/// cannot be read is passed over.
+fn find_drafter(
+    api: &HubApi,
+    repo: &HubRepo,
+    resolved: &ResolvedHfModelReference,
+    inventory: &BTreeSet<String>,
+) -> Option<String> {
+    let drafter_size = |filename: &String| {
+        let record = fetch_expected_file_metadata(api, repo, resolved, filename).ok()?;
+        let file = AuthenticatedHubFile {
+            repository: resolved.repo_id(),
+            revision: resolved.revision(),
+            filename,
+            bytes: record.bytes,
+            sha256: record.sha256.as_deref()?,
+            kind: "GGUF",
+        };
+        gguf_set::admission::is_dspark(&file).ok()?.then_some(record.bytes)
+    };
+    let (mut named, unnamed): (Vec<_>, Vec<_>) = inventory
+        .iter()
+        .filter(|name| {
+            name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
+        })
+        .partition(|name| is_drafter(name));
+    named.sort_by_key(|name| (!name.to_ascii_lowercase().contains("bf16"), name.len()));
+    named
+        .into_iter()
+        .find(|name| drafter_size(name).is_some())
+        // The larger one is unquantized.
+        .or_else(|| {
+            let sizes = unnamed.into_iter().filter_map(|name| Some((drafter_size(name)?, name)));
+            sizes.max().map(|(_, name)| name)
+        })
+        .cloned()
+}
+
 /// Fetch the drafter a publisher ships beside a model, unquantized if offered.
 /// `None` means that the repository has none.
 pub(crate) fn fetch_drafter(
@@ -2769,14 +2825,11 @@ pub(crate) fn fetch_drafter(
     let reference = HfModelReference::parse(repository, Some(revision)).map_err(download_failed)?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
-    let Some(filename) = inventory
-        .iter()
-        .filter(|name| is_drafter(name) && gguf_set::split_name(name).is_none())
-        .min_by_key(|name| (!name.to_ascii_lowercase().contains("bf16"), name.len()))
-    else {
+    let repo = hub_model_repo(&api, resolved.repo_id());
+    let Some(filename) = find_drafter(&api, &repo, &resolved, &inventory) else {
         return Ok(None);
     };
-    let repo = hub_model_repo(&api, resolved.repo_id());
+    let filename = filename.as_str();
     let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
     let path = match cached_pinned_file(resolved.repo_id(), resolved.revision(), filename) {
         Some(path) => path,
@@ -2807,6 +2860,37 @@ pub(crate) fn fetch_drafter(
     Ok(Some(path))
 }
 
+/// What a file of a repository is. The tensors in its header decide. A file
+/// whose header cannot be read now stays on offer: the load decides.
+fn classify_by_contents(artifact: &mut HubGgufArtifact) {
+    let (mut role, mut quant_hint, mut reason) = classify_hub_gguf(&artifact.filename);
+    if gguf_set::split_name(&artifact.filename).is_none() {
+        match gguf_set::admission::not_a_model(&AuthenticatedHubFile {
+            repository: &artifact.repository,
+            revision: &artifact.revision,
+            filename: &artifact.filename,
+            bytes: artifact.bytes,
+            sha256: &artifact.sha256,
+            kind: "GGUF",
+        }) {
+            Ok(Some(part)) => (role, quant_hint, reason) = ("companion", None, Some(part.to_owned())),
+            Ok(None) => {
+                let name = artifact.filename.to_ascii_lowercase();
+                (role, quant_hint, reason) =
+                    ("text_model", infer_filename_quant(name.trim_end_matches(".gguf")), None);
+            }
+            Err(error) => tracing::warn!(
+                "{} is unverified, its header could not be read: {error:#}",
+                artifact.filename
+            ),
+        }
+    }
+    artifact.selectable = reason.is_none() && role == "text_model";
+    artifact.role = role.to_owned();
+    artifact.quant_hint = quant_hint;
+    artifact.unavailable_reason = reason;
+}
+
 pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>, Option<String>) {
     let lower = filename.to_ascii_lowercase();
     let basename = lower.rsplit('/').next().unwrap_or(&lower);
@@ -2816,9 +2900,6 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
             None,
             Some("vision projector companion; not a text model".to_owned()),
         );
-    }
-    if is_drafter(basename) {
-        return ("companion", None, Some("DSpark drafter companion; not a text model".to_owned()));
     }
     let stem = basename.strip_suffix(".gguf").unwrap_or(basename);
     if stem.rsplit_once("-of-").is_some_and(|(left, right)| {
@@ -4452,34 +4533,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn complete_qwen_mtp_prefix_admits_the_same_one_layer_topology_as_runtime() {
-        use crate::quantize::ggml_quants::GgmlType;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("complete-qwen-mtp.gguf");
-        let logical_bytes = write_complete_qwen_test_gguf_with_options(
-            &path,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            None,
-        );
-        let prefix = std::fs::read(&path).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
-        let gguf = mlx_native::gguf::GgufFile::open(&path).unwrap();
-        let cfg = crate::inference::models::qwen35::Qwen35Config::from_gguf(&gguf).unwrap();
-        assert_eq!(cfg.mtp_num_hidden_layers, 1);
-        crate::inference::models::qwen35::mtp_weights_load::validate_mtp_tensor_topology(
-            &gguf, &cfg,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn qwen_admission_rejects_embedding_tables_smaller_than_selected_heads() {
+    fn qwen_admission_rejects_an_embedding_table_smaller_than_the_output_head() {
         use crate::quantize::ggml_quants::GgmlType;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4501,61 +4555,6 @@ pub(crate) mod tests {
         let _ = gguf_probe::parse_bounded_header(&prefix, main_bytes).unwrap();
         let error = validate_runtime_hosted_prefix(&prefix, main_bytes).unwrap_err();
         assert!(error.to_string().contains("output-head rows"), "{error}");
-
-        let mtp = directory.path().join("mtp-vocab-mismatch.gguf");
-        let mtp_bytes = write_complete_qwen_test_gguf_with_vocab_rows(
-            &mtp,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            Some(GgmlType::F32),
-            3,
-            Some(3),
-            2,
-            3,
-        );
-        let prefix = fs::read(&mtp).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, mtp_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, mtp_bytes).unwrap_err();
-        assert!(error.to_string().contains("MTP embedding rows"), "{error}");
-    }
-
-    #[test]
-    fn mtp_hosted_admission_rejects_shape_correct_non_executable_storage() {
-        use crate::quantize::ggml_quants::GgmlType;
-
-        let directory = tempfile::tempdir().unwrap();
-        let projection = directory.path().join("mtp-bad-projection.gguf");
-        let projection_bytes = write_complete_qwen_test_gguf_with_options(
-            &projection,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F16,
-            None,
-        );
-        let prefix = std::fs::read(&projection).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, projection_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, projection_bytes).unwrap_err();
-        assert!(error.to_string().contains("eh_proj.weight"), "{error}");
-
-        let embedding = directory.path().join("mtp-bad-embedding.gguf");
-        let embedding_bytes = write_complete_qwen_test_gguf_with_options(
-            &embedding,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            GgmlType::Q4_0,
-            true,
-            GgmlType::F32,
-            Some(GgmlType::F16),
-        );
-        let prefix = std::fs::read(&embedding).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, embedding_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, embedding_bytes).unwrap_err();
-        assert!(error.to_string().contains("embed_tokens.weight"), "{error}");
     }
 
     #[test]

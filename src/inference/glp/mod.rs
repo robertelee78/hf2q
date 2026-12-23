@@ -31,5 +31,5 @@ pub use apply_gpu::{
 };
 pub use bind::{BoundGlp, GlpResidualSite};
 pub use compatibility::{CheckpointIdentity, Compatibility};
-pub use discovery::{admit, ensure_steerable, GlpLoadError, GLP_SERVING_ARCHITECTURES};
+pub use discovery::{admit, check, ensure_steerable, GlpLoadError, GLP_SERVING_ARCHITECTURES};
 pub use reader::{GlpError, GlpHookPoint, GlpMode, GlpVector};

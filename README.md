@@ -634,7 +634,7 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 
 # DeepSeek-V4.1-Flash-1214: audited lossless split set, text by default.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
-# On the qualified M5 Ultra, the launcher uses served execution and DSpark.
+# On an Apple M5 with macOS 26, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
@@ -649,12 +649,12 @@ MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
 curl http://127.0.0.1:8081/v1/models
 ```
 
-Flash-1214 automatic drafting covers the audited lossless text and DSpark
-pair on a 512 GiB M5 Ultra, with the default prefill settings. Use four
-slots at 8,192 (launcher default), 262,144, 524,288 or 1,048,576 tokens
-per slot, or a single slot at 8,192, 81,920 or 262,144. The two largest
-sizes also require the matching projector file, even for text. Vision,
-GLP, grafts and disk persistence do not automatically enable drafting.
+Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
+on any Apple M5 with macOS 26 or later; other Macs run the plain graph. Startup
+says so on a chip hf2q has not been tested on. Vision and GLP keep drafting on;
+grafts and disk persistence do not automatically enable it. If the default
+context and slots do not fit in memory, hf2q lowers them and prints the new
+values before it gives up drafting. Values you set are kept.
 For inflight chat, an omitted completion limit fits the remaining context.
 An explicit limit must fit alongside the prompt, even with one drafting slot.
 `hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
@@ -1291,9 +1291,7 @@ once from Hugging Face at a fixed revision and checked against its SHA-256.
 hf2q never accepts third-party terms automatically. A missing or changed file
 stops startup; the server never runs unsteered instead. Changing vector bytes,
 layers, stream policy or effective dose isolates reusable state. Inspection
-never authorizes execution. The four-slot 1M GLP memory profile is scoped to
-the verified L40 bytes on the 512 GiB M5 Ultra; a different conformant policy
-does not inherit that measurement. Capacity checks still apply, and context
+never authorizes execution. Capacity checks still apply, and context
 is never silently reduced. On this complete audited generation, native
 DSpark and L40 GLP run together by default; no performance opt-in is needed.
 The GLP graph retains 2,048-row arenas rather than borrowing the plain

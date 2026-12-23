@@ -48,7 +48,7 @@ fn info_missing_model_is_a_static_preflight_rejection() {
         .assert()
         .failure()
         .stdout(predicate::str::contains(
-            "Validation: static preflight (tensor payloads not decoded or uploaded; Metal not initialized)",
+            "Validation: static preflight (header only; weights not read)",
         ))
         .stdout(predicate::str::contains("Serve support: rejected"))
         .stderr(predicate::str::is_empty());
@@ -223,7 +223,7 @@ fn info_reports_all_local_shards_without_activating_experimental_serving() {
     }
     assert!(report.contains("Engram range [") && report.contains("Body range ["), "{report}");
     assert!(report.contains("local identity unverified-local"), "{report}");
-    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(report.contains("weights not read"), "{report}");
     assert_synthetic_model_is_refused(&report);
 }
 
@@ -260,7 +260,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
         assert!(output.stderr.is_empty(), "{option:?}");
         let report = String::from_utf8(output.stdout).unwrap();
         assert!(report.contains(reason), "{report}");
-        assert!(report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("weights not read"), "{report}");
         let verdict = report.trim_end().lines().last().unwrap();
         assert!(verdict.starts_with("Serve support: rejected — "), "{report}");
         assert!(!verdict.contains("requires HF2Q_UNSAFE_EXPERIMENTS"), "{report}");
@@ -462,7 +462,7 @@ fn info_glp_binds_dose_and_identity_without_metal() {
     let identity = |alpha: &str| {
         let result = inspect(alpha).assert().success();
         let report = std::str::from_utf8(&result.get_output().stdout).unwrap();
-        assert!(report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("weights not read"), "{report}");
         let line = report.lines().find(|s| s.starts_with("GLP: hook=")).unwrap();
         assert!(line.contains(&format!(" alpha={alpha} layers=[")), "{line}");
         let digest = line.split_once("cache_identity=").unwrap().1.split_whitespace().next().unwrap();
@@ -476,144 +476,6 @@ fn info_glp_binds_dose_and_identity_without_metal() {
             predicate::str::contains("Serve support: rejected — GLP inspection failed:")
                 .and(predicate::str::contains("finite non-negative")),
         );
-}
-
-#[test]
-#[ignore = "requires MODEL (audited C9a Flash-1214) and 512 GiB M5 Ultra"]
-fn g6_four_slots_charge_measured_policy_without_loosening_other_routes() {
-    let state = tempfile::tempdir().unwrap();
-    let model = std::env::var_os("MODEL").unwrap();
-    let inspect = |context: &str, mode: &str| {
-        let mut cmd = Command::cargo_bin("hf2q").unwrap();
-        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-            .env("HF2Q_DEEPSEEK41_EXECUTION", "served")
-            .env("HF2Q_DEEPSEEK41_VISION", "on")
-            .env("HF2Q_DEEPSEEK41_SPECULATION", mode)
-            .env_remove("MLX_UNRETAINED_REFS")
-            .env_remove("MLX_NO_RESIDENCY_SET")
-            .env("HF2Q_DEEPSEEK_PREFILL_WINDOWS", "16")
-            .arg("--state-root")
-            .arg(state.path())
-            .args(["info", "--model"])
-            .arg(&model)
-            .args(["--ctx", context, "--scheduler", "inflight-batched", "--max-slots", "4"]);
-        cmd
-    };
-    for (context, mode, kv, scratch, total) in [
-        ("524288", "off", 6_731_956_224u64, 85_005_287_424u64, 414_805_030_405u64),
-        ("1048576", "off", 13_442_842_624, 91_716_173_824, 428_226_803_205),
-        ("524288", "dspark", 6_733_529_088, 86_222_389_248, 425_415_605_637),
-        ("1048576", "dspark", 13_444_415_488, 92_933_275_648, 438_837_378_437),
-    ] {
-        let policy = if mode == "dspark" { "four-slot DSpark policy" } else { "four-slot policy" };
-        inspect(context, mode)
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("Metal not initialized"))
-            .stdout(predicate::str::contains(if mode == "dspark" {
-                "8192 solo text Encode or terminal Replay / 2048 joint"
-            } else {
-                "max aggregate prefill rows=2048"
-            }))
-            .stdout(predicate::str::contains(format!(
-                "Planned KV for configured context and slots bytes: {kv}\n"
-            )))
-            .stdout(predicate::str::contains(format!(
-                "Prefill scratch retained-history bound bytes: {scratch} (G6 Flash-1214 M5 Ultra {policy}"
-            )))
-            .stdout(predicate::str::contains(format!("Total required load bytes: {total}\n")));
-        inspect(context, mode)
-            .arg("--kv-cache-budget")
-            .arg((kv - 1).to_string())
-            .assert()
-            .failure()
-            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
-    }
-    for (mode, key, value) in [
-        ("off", "HF2Q_DEEPSEEK41_EXECUTION", "diagnostic"),
-        ("off", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
-        ("dspark", "HF2Q_DEEPSEEK_PREFILL_WINDOWS", "32"),
-        ("dspark", "MLX_UNRETAINED_REFS", "1"),
-        ("dspark", "MLX_NO_RESIDENCY_SET", "1"),
-    ] {
-        inspect("1048576", mode)
-            .env(key, value)
-            .assert()
-            .failure()
-            .stdout(predicate::str::contains("PROVISIONAL V4.1"))
-            .stdout(predicate::str::contains("G6 Flash-1214").not());
-    }
-}
-
-#[test]
-#[ignore = "requires MODEL (audited C9a Flash-1214) and 512 GiB M5 Ultra"]
-fn flash1214_text_defaults_preserve_plain_capacity_and_explicit_overrides() {
-    let state = tempfile::tempdir().unwrap();
-    let model = std::env::var_os("MODEL").unwrap();
-    let inspect = || {
-        let mut cmd = Command::cargo_bin("hf2q").unwrap();
-        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-            .env_remove("HF2Q_DEEPSEEK41_EXECUTION")
-            .env_remove("HF2Q_DEEPSEEK41_SPECULATION")
-            .env_remove("HF2Q_DEEPSEEK41_VISION")
-            .env_remove("HF2Q_DEEPSEEK_PREFILL_WINDOWS")
-            .env_remove("MLX_UNRETAINED_REFS")
-            .env_remove("MLX_NO_RESIDENCY_SET")
-            .arg("--state-root")
-            .arg(state.path())
-            .args(["info", "--model"])
-            .arg(&model);
-        cmd
-    };
-    let spec = "HF2Q_DEEPSEEK41_SPECULATION";
-    let enabled = "deepseek41_execution=served (default) deepseek41_speculation=dspark (default)";
-    inspect().assert().success().stdout(predicate::str::contains(enabled));
-    for (context, kv, plain) in [
-        ("524288", 6_733_529_088u64, 6_731_956_224u64),
-        ("1048576", 13_444_415_488, 13_442_842_624),
-    ] {
-        let bounded = |budget: u64| {
-            let mut cmd = inspect();
-            cmd.args(["--ctx", context, "--kv-cache-budget", &budget.to_string()]);
-            cmd
-        };
-        bounded(kv).assert().success()
-            .stdout(predicate::str::contains(enabled))
-            .stdout(predicate::str::contains("Metal not initialized"))
-            .stdout(predicate::str::contains("four-slot DSpark policy"))
-            .stdout(predicate::str::contains("max aggregate prefill rows=8192"))
-            .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {kv}\n")));
-        bounded(kv - 1).env(spec, "dspark").assert().failure()
-            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
-        for bytes in [kv - 1, plain] {
-            bounded(bytes).assert().success()
-                .stdout(predicate::str::contains("deepseek41_speculation_reason=kv-budget (fallback)"))
-                .stdout(predicate::str::contains("max aggregate prefill rows=2048"))
-                .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {plain}\n")));
-        }
-        bounded(plain - 1).assert().failure()
-            .stdout(predicate::str::contains("resource_admission_failed: --kv-cache-budget"));
-        bounded(kv).env(spec, "off").assert().success()
-            .stdout(predicate::str::contains("deepseek41_execution=served (default) deepseek41_speculation=off (env)"))
-            .stdout(predicate::str::contains(format!("Planned KV for configured context and slots bytes: {plain}\n")));
-    }
-    inspect().args(["--ctx", "524289"]).assert().success()
-        .stdout(predicate::str::contains("slots-or-context-not-qualified"))
-        .stdout(predicate::str::contains("four-slot policy"));
-    for slots in ["1", "2", "3", "4"] {
-        let route = if matches!(slots, "1" | "4") { enabled } else { "slots-or-context-not-qualified" };
-        inspect().args(["--ctx", "8192", "--max-slots", slots]).assert().success()
-            .stdout(predicate::str::contains(route));
-    }
-    inspect().args(["--ctx", "262144"]).env("HF2Q_DEEPSEEK41_VISION", "on")
-        .assert().success().stdout(predicate::str::contains("vision-not-qualified"));
-    inspect().args(["--ctx", "8192"]).env("HF2Q_DEEPSEEK41_EXECUTION", "diagnostic")
-        .assert().success().stdout(predicate::str::contains("diagnostic-target"));
-    for key in ["MLX_UNRETAINED_REFS", "MLX_NO_RESIDENCY_SET"] {
-        inspect().env(key, "1").assert().success()
-            .stdout(predicate::str::contains("requires-2048-rows-and-retained-references"))
-            .stdout(predicate::str::contains("four-slot policy"));
-    }
 }
 
 #[test]
@@ -644,7 +506,7 @@ fn info_charges_verified_donor_once_and_preserves_real_kv() {
             .success();
         let before = std::str::from_utf8(&baseline.get_output().stdout).unwrap();
         let after = std::str::from_utf8(&trained.get_output().stdout).unwrap();
-        assert!(after.contains("Metal not initialized"));
+        assert!(after.contains("weights not read"));
         assert!(!before.contains("KV graft:"));
         assert!(after.contains(concat!(
             "KV graft: owners=4 rows=15 context=4096 shared_bytes=15360 sha256=",
@@ -697,7 +559,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
     let serial = ["--scheduler", "fifo-serial", "--max-slots", "1"];
     let accepted = inspect(&serial).assert().success();
     let report = std::str::from_utf8(&accepted.get_output().stdout).unwrap();
-    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(report.contains("weights not read"), "{report}");
     assert!(
         report.contains("Scheduler: fifo-serial (CLI); max concurrent slots: 1;"),
         "{report}"
@@ -705,7 +567,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
     assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
     assert_eq!(
         report.trim_end().lines().last(),
-        Some("Serve support: ready (text-only; Metal admission pending)")
+        Some("Serve support: ready (text-only)")
     );
     let per_slot: u64 = report
         .lines()
@@ -739,7 +601,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
             .assert()
             .failure()
             .stdout(predicate::str::contains(
-                "Serve support: rejected — resource_admission_failed: --kv-cache-budget",
+                "Serve support: rejected — --kv-cache-budget",
             ))
             .stdout(predicate::str::contains("admission remains demand-based").not());
     }
@@ -756,7 +618,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
             .assert()
             .success()
             .stdout(predicate::str::contains(format!("Persistent KV store: {}", disk.display())))
-            .stdout(predicate::str::contains("Metal not initialized"));
+            .stdout(predicate::str::contains("weights not read"));
     }
     assert!(!disk.exists());
 }
@@ -780,7 +642,7 @@ fn info_rejects_malformed_local_split_sets_before_storage_admission() {
         let report = String::from_utf8(output.stdout).unwrap();
         assert!(!report.contains("Resident body bytes:"), "{malformed}: {report}");
         assert!(report.trim_end().lines().last().unwrap().starts_with(
-            "Serve support: rejected — GGUF header parse failed:"
+            "Serve support: rejected — "
         ), "{malformed}: {report}");
     }
 }
@@ -856,7 +718,7 @@ fn info_resolves_public_and_portable_split_documents_without_serving_authority()
         assert!(report.contains(&format!("Split document: {}", document.display())), "{report}");
         assert!(report.contains("Split authority: unverified-local membership; payloads not authenticated"), "{report}");
         assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
-        assert!(report.contains("Shard 4:") && report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("Shard 4:") && report.contains("weights not read"), "{report}");
         assert_synthetic_model_is_refused(&report);
     }
 }

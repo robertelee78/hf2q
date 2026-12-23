@@ -93,21 +93,28 @@ pub fn ensure_steerable(architecture: &str, model_path: &Path) -> std::result::R
 /// cannot be resolved or run on this model fails the load; it never falls back
 /// to unsteered serving.
 pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
-    let admit = || -> Result<Glp> {
-        let finding = checkpoint::identify(model)?;
-        let glp = resolve(reference, &finding)?;
-        let verdict = judge(&glp.bytes, model, &finding)
-            .with_context(|| format!("{} is not a readable GLP file", glp.source))?;
-        ensure!(
-            verdict.problems.is_empty(),
-            "hf2q cannot run {} on this model: {}",
-            glp.source,
-            verdict.problems.join("; ")
-        );
-        announce(&glp, &finding, verdict.warning);
-        Ok(glp)
-    };
-    admit().map_err(GlpLoadError::Unusable)
+    let (glp, finding, warning) = check_for(reference, model).map_err(GlpLoadError::Unusable)?;
+    announce(&glp, &finding, warning);
+    Ok(glp)
+}
+
+/// [`admit`] without telling the operator, for planning memory before a load.
+pub fn check(reference: &Path, model: &GgufFile) -> Result<Glp> {
+    Ok(check_for(reference, model)?.0)
+}
+
+fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option<String>)> {
+    let finding = checkpoint::identify(model)?;
+    let glp = resolve(reference, &finding)?;
+    let verdict = judge(&glp.bytes, model, &finding)
+        .with_context(|| format!("{} is not a readable GLP file", glp.source))?;
+    ensure!(
+        verdict.problems.is_empty(),
+        "hf2q cannot run {} on this model: {}",
+        glp.source,
+        verdict.problems.join("; ")
+    );
+    Ok((glp, finding, verdict.warning))
 }
 
 fn announce(glp: &Glp, finding: &Finding, warning: Option<String>) {

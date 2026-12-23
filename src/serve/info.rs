@@ -19,10 +19,7 @@ use crate::setup::ServeDefaultsV2;
 
 use super::api::engine::{EngineMode, VisionConsumerContract};
 use super::config::Gemma4Config;
-use super::info_catalog::{
-    validate_family_context_floor, validate_gemma_tensors, validate_qwen35_tensors,
-    validate_tensor_headers,
-};
+use super::info_catalog::validate_family_context_floor;
 use super::operator_settings::{
     self, EffectiveServeBehavior, ResolvedContext, ResolvedKvBudget, ResolvedSchedulerOrigins,
 };
@@ -58,6 +55,11 @@ pub(super) struct StaticInspection {
     pub(super) projector: Option<PathBuf>,
     pub(super) glp: Option<String>,
     pub(super) graft: Option<String>,
+    /// Extras this model will be served without, one line each.
+    pub(super) notices: Vec<String>,
+    /// Whether an empty server could hold the model on this machine now.
+    pub(super) fits: Result<()>,
+    pub(super) speed: Option<String>,
     pub(super) support: Result<&'static str>,
 }
 
@@ -124,7 +126,7 @@ pub fn cmd_info(
     match inspected {
         Ok(report) => {
             super::info_report::print_report(&report);
-            report.support.map(|_| ())
+            report.support.and(report.fits)
         }
         Err(error) => {
             if report_rejection {
@@ -151,7 +153,7 @@ pub(crate) fn print_early_rejection(model: &Path, reason: &str) {
     };
     println!("Model: {}", model.display());
     println!(
-        "Validation: static preflight (tensor payloads not decoded or uploaded; Metal not initialized)"
+        "Validation: static preflight (header only; weights not read)"
     );
     println!("Serve support: rejected — {reason}");
 }
@@ -165,16 +167,12 @@ fn inspect(
         "model GGUF not found: {}",
         args.model.display()
     );
-    let mut gguf = crate::inference::gguf_storage::open(&args.model)
-        .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error:#}"))?;
+    let mut gguf = crate::inference::gguf_storage::open(&args.model)?;
     let architecture = gguf
         .metadata_string("general.architecture")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("GGUF is missing required `general.architecture`"))?
         .to_owned();
-    if architecture == crate::arch::entries::inkling2_loop::ENTRY.arch {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
-    }
     let pair_guard = args
         .mmproj
         .as_deref()
@@ -187,16 +185,7 @@ fn inspect(
         .transpose()?;
     if pair_guard.is_some() {
         // Judge the generation the lock protects, not the one it replaced.
-        gguf = crate::inference::gguf_storage::open(&args.model)
-            .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error:#}"))?;
-    }
-    if !matches!(
-        architecture.as_str(),
-        "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"
-    ) {
-        anyhow::bail!(
-            "unsupported GGUF general.architecture={architecture:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and profile-qualified deepseek41"
-        );
+        gguf = crate::inference::gguf_storage::open(&args.model)?;
     }
     if let Some(path) = &args.kv_graft {
         anyhow::ensure!(
@@ -230,9 +219,12 @@ fn inspect(
         dspark::inspect_drafter(&drafter)?;
         dspark::inspect_target(&gguf)?;
     }
+    // The check that serve makes before it loads anything.
+    let notices = crate::inference::gguf_contract::check(&gguf)?;
+    crate::inference::gguf_contract::check_tokenizer(&gguf, &args.model, None)?;
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
-    let context = operator_settings::resolve_context_for_gguf(&gguf, requested)
+    let mut context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
     let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
@@ -276,7 +268,6 @@ fn inspect(
     )
     .map_err(anyhow::Error::msg)?;
 
-    validate_tensor_headers(&gguf)?;
     let storage = crate::inference::gguf_storage::plan(&gguf)?;
     let file_bytes = crate::inference::gguf_storage::file_bytes(&gguf)?;
     let body_bytes = u64::try_from(storage.storage_plan().physical_byte_len())?;
@@ -340,49 +331,70 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
-    let mut v41_admission = None;
+    let engine_config = super::multi_model::EngineConfig {
+        engine_mode,
+        requested_context: requested,
+        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
+        kv_cache_budget_bytes: kv_budget.bytes,
+        kv_persist_dir: args.planning.kv_persist_path.clone(),
+        mmproj_path: args.mmproj.clone(),
+        glp_reference: args.glp.clone(),
+        glp_alpha: args.glp_alpha,
+        kv_graft_path: args.kv_graft.clone(),
+        ..Default::default()
+    };
+    let mut fits: Result<()> = Ok(());
+    let mut speed = None;
     let mut v41_vision = None;
     let mut glp = None;
     let mut graft = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
-        use crate::inference::models::deepseek4::resource_admission::CapacitySnapshot;
         let report = (|| -> Result<String> {
-            let capacity = CapacitySnapshot::for_info();
+            // The device that a load would use, when this process may see one.
+            let host = super::load_resource_admission::EmptyHost::new(&gguf, &engine_config)?;
             let mut plan = super::load_resource_admission::plan(
                 &gguf, context.effective_tokens, engine_mode,
                 super::load_resource_admission::AllocationProfile {
                     persistence: args.planning.kv_persist_path.is_some(),
                     ..Default::default()
                 },
-                capacity.physical_memory_bytes()?,
+                host.physical_memory_bytes()?,
             )?;
+            let mut lowered = None;
+            let mut verdict = None;
             if let Some(Ok((prepared, glp))) = &mut v41 {
-                prepared.plan_companions(
-                    &mut plan, glp.as_ref(), args.planning.kv_persist_path.is_some(), kv_budget.bytes,
-                )?;
-                if let Some(policy) = glp {
-                    let rows = plan.envelope.prefill_rows.min(u64::from(prepared.context));
-                    let slots = plan.envelope.slots;
-                    crate::inference::glp::flash1017::plan(policy, &mut plan, rows, slots)?;
+                let want = super::api::engine_deepseek41::Request::serving(&engine_config);
+                let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| host.admit(plan))?;
+                plan = fit.plan;
+                lowered = fit.lowered;
+                verdict = Some(fit.refused.map_or(Ok(()), Err));
+                context.effective_tokens = prepared.context;
+                if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
+                    *max_slots = plan.envelope.slots;
                 }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
+                speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
+            let capacity = host.capacity(&plan)?;
+            fits = verdict.unwrap_or_else(|| host.admit(&plan));
             let mut text = plan.report(&capacity, kv_budget.bytes)?;
+            if let Some(error) = &host.no_metal {
+                text += &format!("Metal: not available to this process ({error})\n");
+            }
             if let Some(Ok((prepared, _))) = &v41 {
                 use std::fmt::Write;
-                writeln!(text, "DeepSeek routes: {}", prepared.route_summary())?;
-            }
-            if architecture == "deepseek41" {
-                // `for_info` deliberately has no Metal sample. Reject a known
-                // host deficit now; device headroom is checked before mapping.
-                v41_admission = Some((
-                    plan.planned_kv_bytes,
-                    plan.assess(&capacity)?.violates_physical,
-                ));
+                writeln!(text, "DeepSeek routes: {}", crate::inference::models::route_default::audit_text(&prepared.route_audit()))?;
+                if let Some(lowered) = lowered {
+                    writeln!(text, "Memory: {lowered}")?;
+                }
             }
             Ok(text)
         })();
-        Some(report.unwrap_or_else(|error| format!("Resource admission: unavailable — {error:#}\n")))
+        Some(report.unwrap_or_else(|error| {
+            let text = format!("Resource admission: unavailable — {error:#}\n");
+            fits = Err(error);
+            text
+        }))
     } else {
         None
     };
@@ -394,15 +406,6 @@ fn inspect(
         "gemma4" => {
             let cfg = Gemma4Config::from_gguf(&gguf)
                 .context("Gemma 4 metadata/config validation failed")?;
-            validate_gemma_tensors(&gguf, &cfg)?;
-            crate::inference::models::gemma4::tokenizer::build_tokenizer_from_gguf(&gguf)
-                .context("Gemma 4 embedded tokenizer validation failed")?;
-            let template = gguf
-                .metadata_string("tokenizer.chat_template")
-                .unwrap_or(crate::serve::FALLBACK_GEMMA4_API_CHAT_TEMPLATE);
-            crate::core::chat_templates::validate_tool_chat_template("gemma4", template).map_err(
-                |error| anyhow::anyhow!("Gemma 4 chat-template validation failed: {error}"),
-            )?;
             let contract = vision_contract(
                 &gguf,
                 ArchProfile::Gemma4Siglip,
@@ -419,17 +422,9 @@ fn inspect(
         "qwen35" | "qwen35moe" => {
             let cfg = Qwen35Model::load_config_only(&gguf)
                 .context("Qwen3.5/3.6 metadata/config validation failed")?;
-            validate_qwen35_tensors(&gguf, &cfg)?;
             let tokenizer =
                 crate::inference::models::qwen35::tokenizer::build_tokenizer_from_gguf(&gguf)
                     .context("Qwen embedded tokenizer validation failed")?;
-            let template = gguf
-                .metadata_string("tokenizer.chat_template")
-                .unwrap_or(crate::core::chat_templates::QWEN3_CHATML);
-            crate::core::chat_templates::validate_tool_chat_template(&architecture, template)
-                .map_err(|error| {
-                    anyhow::anyhow!("Qwen chat-template validation failed: {error}")
-                })?;
             let has_vision_markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
                 .iter()
                 .all(|token| tokenizer.token_to_id(token).is_some());
@@ -456,10 +451,6 @@ fn inspect(
         "deepseek4" => {
             let cfg = Deepseek4Model::load_config_only(&gguf)
                 .context("DeepSeek-V4 metadata/config validation failed")?;
-            crate::inference::models::deepseek4::weights::validate_tensor_catalog(&gguf, &cfg)
-                .map_err(|error| anyhow::anyhow!("DeepSeek-V4 tensor catalog: {error}"))?;
-            crate::inference::models::deepseek4::tokenizer::build_tokenizer_from_gguf(&gguf)
-                .context("DeepSeek-V4 embedded tokenizer validation failed")?;
             (
                 "DeepSeek V4 Flash",
                 6_880,
@@ -488,55 +479,17 @@ fn inspect(
                 if let Some(path) = &args.dspark {
                     prepared.check_draft_path(path)?;
                 }
-                let slots = super::deepseek41_slots(engine_mode);
-                let (kv_bytes, insufficient) = v41_admission
-                    .context("resource_admission_failed: deepseek41 host plan unavailable")?;
-                anyhow::ensure!(
-                    !insufficient,
-                    "resource_admission_failed: physical memory minus OS reserve is insufficient"
-                );
-                let per_slot = prepared.cache_bytes;
-                let total = per_slot
-                    .checked_mul(u64::from(slots))
-                    .context("resource_admission_failed: deepseek41 aggregate KV size overflow")?;
-                anyhow::ensure!(
-                    kv_bytes == total,
-                    "resource_admission_failed: planned KV {kv_bytes} differs from the 1017 cache layout ({slots} slots at {per_slot} bytes each)"
-                );
-                if let Some(budget) = kv_budget.bytes {
-                    anyhow::ensure!(
-                        budget >= kv_bytes,
-                        "resource_admission_failed: --kv-cache-budget {budget} is below the deepseek41 requirement of {kv_bytes} bytes ({slots} slots at {per_slot} bytes each)"
-                    );
-                }
                 if v41_vision.is_some() {
-                    Ok("ready (text + vision; Metal admission pending)")
+                    Ok("ready (text + vision)")
                 } else {
-                    Ok("ready (text-only; Metal admission pending)")
+                    Ok("ready (text-only)")
                 }
             })();
             // The exact shared-source plan owns sizing, including the partial
             // ratio-two group at odd contexts. There is no linear estimate.
             ("DeepSeek V4.1 Flash", 0, 0, None)
         }
-        "qwen3_vl" | "qwen3vl" => {
-            support = Err(anyhow::anyhow!(
-                    "Qwen3-VL architecture {architecture:?} is recognized, but the serve engine seam is not wired (ADR-041 iter-9b); serving would reject this model before tensor loading"
-                ));
-            ("Qwen 3 VL", 0, 0, None)
-        }
-        "qwen3_vl_moe" | "qwen3vlmoe" => {
-            support = Err(anyhow::anyhow!(
-                    "Qwen3-VL MoE architecture {architecture:?} is recognized, but no supported hf2q serve pipeline can consume it"
-                ));
-            ("Qwen 3 VL MoE", 0, 0, None)
-        }
-        other => {
-            support = Err(anyhow::anyhow!(
-                "unsupported GGUF general.architecture={other:?}; supported serve runtimes are gemma4, qwen35, qwen35moe, deepseek4, and profile-qualified deepseek41"
-            ));
-            ("Unsupported", 0, 0, None)
-        }
+        other => anyhow::bail!("{other:?} has a contract but no report"),
     };
 
     // Flash-1017 has a generation-bound encoder, not a generic mmproj
@@ -572,6 +525,23 @@ fn inspect(
         support = Err(anyhow::anyhow!(
             "capability_unsupported: the text artifact has no exact vision-consumer contract"
         ));
+    }
+
+    if support.is_ok() && fits.is_ok() {
+        fits = (|| {
+            let hardware = crate::core::hardware::HardwareProfiler::detect()?;
+            super::multi_model::HotSwapManager::new(
+                super::multi_model::LoadedPool::from_hardware(&hardware),
+                std::sync::Arc::new(super::multi_model::DefaultModelLoader),
+            )
+            .check_alone(&args.model, &engine_config)
+            .map_err(|error| anyhow::Error::msg(super::load_diagnostic::private_hotswap_diagnostic(&error)))?;
+            if architecture.starts_with("qwen35") {
+                let selection = super::dflash2_policy::preview(&gguf, &engine_config)?;
+                speed = Some(super::speed_line::qwen(&selection));
+            }
+            Ok(())
+        })();
     }
 
     let model_id = gguf
@@ -623,6 +593,9 @@ fn inspect(
         projector,
         glp,
         graft,
+        notices,
+        fits,
+        speed,
         support,
     })
 }
@@ -657,7 +630,8 @@ fn validate_projector(
     anyhow::ensure!(path.is_file(), "mmproj GGUF not found: {}", path.display());
     let gguf = crate::inference::gguf_storage::open(path)
         .map_err(|error| anyhow::anyhow!("mmproj GGUF header parse failed: {error}"))?;
-    validate_tensor_headers(&gguf).context("mmproj tensor directory validation failed")?;
+    crate::inference::gguf_contract::check_extents(&gguf)
+        .context("mmproj tensor directory validation failed")?;
     crate::core::provenance::artifact_identity::validate_pair_authority(text_gguf, &gguf)?;
     let cfg = MmprojConfig::from_gguf(&gguf).context("mmproj config validation failed")?;
     let names = gguf.tensor_names();
