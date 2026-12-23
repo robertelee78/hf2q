@@ -128,8 +128,8 @@ static CHECKPOINTS: [Checkpoint; 8] = [
         "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
         ["qwen35", "qwen35moe"],
         "qwen3.8-27b",
-        // omp coding tasks with thinking on and off, one agent and four, on an
-        // Unsloth UD-Q4_K_XL file (ADR-066 R8).
+        // omp coding tasks with thinking on and off, one agent and four, on
+        // Unsloth UD-Q4_K_XL and ggml-org Q4_K_M files (ADR-066 R8).
         Some(Default {
             repository: "msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49",
             revision: "5f1be31cfde653f24fe74c71047433012b8ede9e",
