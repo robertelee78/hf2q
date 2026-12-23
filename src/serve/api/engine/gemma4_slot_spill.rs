@@ -156,8 +156,7 @@ pub(super) fn gemma4_resume_candidate<'a>(
     anchor: Option<&'a Gemma4PromptAnchor>,
     pictures: &PromptPictures,
 ) -> (&'a [u32], Option<&'a [u32]>) {
-    // Rows newer than the anchor may hold a picture its list lacks. A request
-    // with a picture there then does not match.
+    // The list covers the rows after the anchor too.
     let fits = |rows: usize| anchor.is_some_and(|a| a.pictures.same_before(pictures, rows));
     (
         if fits(retained.len()) { retained } else { &[] },

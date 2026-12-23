@@ -8009,6 +8009,15 @@ impl Gemma4DecodeState {
         })
     }
 
+    /// Leave this conversation in its idle slot. The anchor may be older than
+    /// the last pictures, and its list also speaks for the rows after it.
+    fn retain(&self, retained: &mut Vec<u32>, anchor: &mut Option<Gemma4PromptAnchor>) {
+        *retained = self.retained_prefix();
+        if let Some(anchor) = anchor {
+            anchor.pictures = self.pictures.clone();
+        }
+    }
+
     fn retained_prefix(&self) -> Vec<u32> {
         self.prompt_tokens
             .iter()
@@ -14656,7 +14665,7 @@ fn admit_gemma4_slot_routed(
     }
 
     if state.finished_at_seed() {
-        retained_tokens[handle.slot_id.0 as usize] = state.retained_prefix();
+        state.retain(&mut retained_tokens[handle.slot_id.0 as usize], &mut prompt_anchors[handle.slot_id.0 as usize]);
         record_retained_slot_kv(
             scheduler,
             handle,
@@ -14814,7 +14823,7 @@ fn install_gemma4_prefill_advance(
                 let result = state.finish(registration);
                 slot_fire_done(reply, result, true);
             } else if state.finished_at_seed() {
-                retained_tokens[slot_idx] = state.retained_prefix();
+                state.retain(&mut retained_tokens[slot_idx], &mut prompt_anchors[slot_idx]);
                 record_retained_slot_kv(
                     scheduler,
                     handle,
@@ -16091,7 +16100,7 @@ fn admit_gemma4_slots_batched(
             continue;
         }
         if state.finished_at_seed() {
-            retained_tokens[handle.slot_id.0 as usize] = state.retained_prefix();
+            state.retain(&mut retained_tokens[handle.slot_id.0 as usize], &mut prompt_anchors[handle.slot_id.0 as usize]);
             record_retained_slot_kv(
                 scheduler,
                 handle,
@@ -16970,7 +16979,7 @@ fn decode_batch_gemma4(
 
         let client_dropped = slot_emit_token(&mut reply, &tick);
         if tick.finished && !client_dropped {
-            retained_tokens[slot_idx] = state.retained_prefix();
+            state.retain(&mut retained_tokens[slot_idx], &mut prompt_anchors[slot_idx]);
             record_retained_slot_kv(
                 scheduler,
                 handle,

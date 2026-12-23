@@ -1137,7 +1137,7 @@ fn publish(
         finish_gemma4_operator_request(handle, "cancelled");
         slot_fire_done(reply, state.finish(registration), true);
     } else if state.finished_at_seed() {
-        retained_tokens[slot] = state.retained_prefix();
+        state.retain(&mut retained_tokens[slot], &mut prompt_anchors[slot]);
         record_retained_slot_kv(
             scheduler,
             handle,
