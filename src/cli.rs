@@ -1387,7 +1387,8 @@ pub struct ChatArgs {
 pub struct CalibrateArgs {
     /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
     /// descriptor, or a deepseek41 Flash-1214 lossless split document
-    /// (served execution, speculation and vision off).
+    /// (served execution, speculation and vision off), or a Qwen4 GGUF
+    /// (one direction per layer that tells the prompts apart).
     /// Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
@@ -1407,7 +1408,8 @@ pub struct CalibrateArgs {
     /// Inkling requires a logical visit 0..47 (direction.visit.N).
     /// Flash-1214 uses graph layers 1..39 (direction.layer.N; default 26).
     /// Other families use graph layers >= 1 (direction.N; deepseek4: 29;
-    /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers).
+    /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers;
+    /// qwen4exp: every layer that qualifies).
     #[arg(long)]
     pub layer: Option<usize>,
 
