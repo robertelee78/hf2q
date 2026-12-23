@@ -213,7 +213,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             budget,
             budget / slots as u64,
         );
-        scheduler.set_prefill_chunk_tokens(Target::PREFILL_ROWS as u32);
+        scheduler.set_prefill_chunk_tokens(owners[0].0.prefill_rows() as u32);
         let lanes = owners
             .iter_mut()
             .map(|(target, recovery)| Lane {

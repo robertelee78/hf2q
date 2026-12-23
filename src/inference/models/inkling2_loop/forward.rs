@@ -34,6 +34,7 @@ mod proof;
 mod sequence;
 mod steering;
 mod tile;
+mod wide;
 use load::Weights;
 use ops::*;
 use sequence::Slot;
@@ -82,6 +83,10 @@ pub struct Target<'a> {
     state: cache::State,
     pending: Option<Pending>,
     tile: Option<Box<tile::Tile>>,
+    space: Option<Box<tile::Space>>,
+    // Prompt tiles use the tensor attention.
+    wide: bool,
+    prompt_rows: usize,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -286,13 +291,21 @@ impl<'a> Target<'a> {
         if let Some(plan) = &bank.glp {
             plan.attach(&mut slots);
         }
+        // Admission allowed for the tiles of the wide kernels, or for the
+        // narrow ones where the kernels cannot run.
+        let plan = pool.plan();
+        let wide = plan.is_some_and(|plan| plan.wide);
+        let prompt_rows = plan.map_or(Self::PREFILL_ROWS, |plan| plan.prompt_rows);
         Ok(Self {
+            wide,
+            prompt_rows,
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,
             slots,
             ops: Ops::new(worker, width)?,
             pending: None,
             tile: None,
+            space: None,
             cursor: 0,
             capacity,
             valid,
@@ -345,6 +358,7 @@ impl<'a> Target<'a> {
     }
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
+        self.space = None;
         self.state.begin(&self.slots, self.cursor)?;
         self.pending = Some(Pending::new(input, live, emit));
         Ok(())

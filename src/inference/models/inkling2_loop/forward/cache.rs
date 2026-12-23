@@ -48,6 +48,10 @@ impl Pool {
             lease,
         })
     }
+
+    pub(super) fn plan(&self) -> Option<&admission::Plan> {
+        self.lease.as_ref().map(|lease| &lease.report.plan)
+    }
 }
 
 pub struct Checkpoint {

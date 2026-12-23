@@ -263,16 +263,18 @@ struct Mix {
     rows: usize,
     used: usize,
     pairs: usize,
+    wide: bool,
 }
 
 impl Mix {
-    fn new(d: &MlxDevice, rows: usize, queries: usize, sources: usize) -> Result<Self> {
+    fn new(d: &MlxDevice, rows: usize, queries: usize, sources: usize, wide: bool) -> Result<Self> {
         Ok(Self {
             values: alloc(d, DType::F32, &[queries * rows, WIDTH])?,
             stats: alloc(d, DType::F32, &[queries * rows, 2 * sources])?,
             rows,
             used: 0,
             pairs: 0,
+            wide,
         })
     }
     fn plane(&self, i: usize) -> Result<MlxBuffer> {
@@ -302,8 +304,11 @@ impl Mix {
             .values
             .slice_view(0, self.used * WIDTH)
             .with_shape(vec![self.used, WIDTH])?;
-        ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?;
-        Ok(())
+        if self.wide {
+            wide::mix(e, r, d, sources, query, &stats, &dest)
+        } else {
+            Ok(ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?)
+        }
     }
     fn check_stats(&self) -> Result<()> {
         for pair in self.stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
@@ -393,16 +398,19 @@ pub(super) struct Gate {
     gain: MlxBuffer,
     pub(super) result: MlxBuffer,
     gated: bool,
+    // Set by the wide kernels themselves, which need no separate scan.
+    status: Option<MlxBuffer>,
 }
 impl Gate {
-    fn new(d: &MlxDevice, rows: usize) -> Result<Gate> {
+    fn new(d: &MlxDevice, rows: usize, wide: bool) -> Result<Gate> {
         Ok(Gate {
-            pair: alloc(d, DType::F32, &[rows, 2 * WIDTH])?,
-            mid: alloc(d, DType::F32, &[rows, 64])?,
+            pair: wide::padded(d, DType::F32, &[rows, 2 * WIDTH])?,
+            mid: wide::padded(d, DType::F32, &[rows, 64])?,
             forget: alloc(d, DType::F32, &[rows, WIDTH])?,
             gain: alloc(d, DType::F32, &[rows, WIDTH])?,
             result: alloc(d, DType::BF16, &[rows, WIDTH])?,
             gated: false,
+            status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -419,6 +427,24 @@ impl Gate {
         msg: Option<&MlxBuffer>,
     ) -> Result<()> {
         self.gated = msg.is_some();
+        if let Some(status) = &mut self.status {
+            status.as_mut_slice::<u32>()?[0] = 0;
+            let Some(message) = msg else {
+                return wide::norm(e, r, d, x, gamma, &self.result, status);
+            };
+            let gate = wide::Gate {
+                pair: &self.pair,
+                mid: &self.mid,
+                forget: &self.forget,
+                gain: &self.gain,
+                weights: [
+                    w.get(DOWN[i])?,
+                    w.get(FORGET_GAIN[2 * i])?,
+                    w.get(FORGET_GAIN[2 * i + 1])?,
+                ],
+            };
+            return wide::gate(e, r, d, x, message, &gate, gamma, &self.result, status);
+        }
         if let Some(message) = msg {
             ctl.tile(
                 e,
@@ -446,7 +472,7 @@ impl Gate {
     // A separate GPU scan loses to the vectorized host check on short tiles.
     // The existing half-visit fence also drains this check on longer prompts.
     pub(super) fn device_check(&self) -> bool {
-        self.gated && self.result.shape()[0] >= 60
+        self.gated && self.status.is_none() && self.result.shape()[0] >= 60
     }
     pub(super) fn encode_check(
         &self,
@@ -469,6 +495,11 @@ impl Gate {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
+        if let Some(status) = &self.status {
+            if status.as_slice::<u32>()?[0] == 0 {
+                return Ok(());
+            }
+        }
         if self.gated {
             for buf in [&self.pair, &self.mid, &self.forget, &self.gain] {
                 sequence::finite("prompt controller", buf.as_logical_slice()?)?;
@@ -477,6 +508,10 @@ impl Gate {
         ensure!(
             sequence::finite_bf16(self.result.as_logical_slice()?),
             "nonfinite prompt blend"
+        );
+        ensure!(
+            self.status.is_none(),
+            "Inkling gate validation disagrees with host"
         );
         Ok(())
     }
@@ -500,10 +535,10 @@ pub(super) struct Follow {
     pub(super) residual: MlxBuffer,
 }
 impl Follow {
-    pub(super) fn new(d: &MlxDevice, n: usize) -> Result<Self> {
+    pub(super) fn new(d: &MlxDevice, n: usize, wide: bool) -> Result<Self> {
         Ok(Self {
-            mix: Mix::new(d, n, 1, 5)?,
-            gate: Gate::new(d, n)?,
+            mix: Mix::new(d, n, 1, 5, wide)?,
+            gate: Gate::new(d, n, wide)?,
             residual: alloc(d, DType::F32, &[n, WIDTH])?,
         })
     }
@@ -563,11 +598,11 @@ impl Gates {
         self.messages.plane(3)
     }
 
-    pub(super) fn new(d: &MlxDevice, rows: usize) -> Result<Self> {
-        let gate = || Gate::new(d, rows);
+    pub(super) fn new(d: &MlxDevice, rows: usize, wide: bool) -> Result<Self> {
+        let gate = || Gate::new(d, rows, wide);
         Ok(Self {
-            depth: Mix::new(d, rows, 3, 5)?,
-            messages: Mix::new(d, rows, 4, 2)?,
+            depth: Mix::new(d, rows, 3, 5, wide)?,
+            messages: Mix::new(d, rows, 4, 2, wide)?,
             paths: [gate()?, gate()?, gate()?],
         })
     }

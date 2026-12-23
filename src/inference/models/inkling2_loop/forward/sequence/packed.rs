@@ -208,7 +208,7 @@ pub(in super::super) fn attend(
         let mut rows = Vec::with_capacity(n);
         for (b, mut write) in branches.iter_mut().zip(finished) {
             b.slot
-                .finish_planes(&mut write.result, &write.live, &mut trace)?;
+                .finish_planes(&mut write.result, &write.live, false, &mut trace)?;
             rows.push(floats(&write.result)?);
         }
         return Ok(Output::Joined(rows));
@@ -282,7 +282,7 @@ pub(in super::super) fn finish(
         gate.check()?;
         moe::check_status(status, w)?;
         for (lane, write) in lanes.iter_mut().zip(&mut writes) {
-            lane.slots[index].finish_planes(&mut write.result, &write.live, &mut trace)?;
+            lane.slots[index].finish_planes(&mut write.result, &write.live, false, &mut trace)?;
         }
     }
     for (lane, write) in lanes.iter_mut().zip(writes) {

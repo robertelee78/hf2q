@@ -58,8 +58,8 @@ impl Scratch {
             self.wave = None;
             let plane = || alloc(d, DType::F32, &[n, WIDTH]);
             self.wave = Some(Wave {
-                gates: depth::Gates::new(d, n)?,
-                follow: depth::Follow::new(d, n)?,
+                gates: depth::Gates::new(d, n, false)?,
+                follow: depth::Follow::new(d, n, false)?,
                 live: plane()?,
                 blocks: [plane()?, plane()?, plane()?, plane()?],
                 bank: [plane()?, plane()?],

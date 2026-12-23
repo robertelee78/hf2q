@@ -41,7 +41,9 @@ impl Slot {
         w: &Weights,
         batch: state::Batch,
     ) -> Result<()> {
-        let scratch_shape = batch.attention_scratch_shape();
+        let scratch_shape = (!self.row.wide)
+            .then(|| batch.attention_scratch_shape())
+            .flatten();
         if let Some(shape) = scratch_shape {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
@@ -68,6 +70,28 @@ impl Slot {
             &row.key,
             &row.value,
         )?;
+        if row.wide {
+            let history = wide::History {
+                start: self.cursor.try_into()?,
+                rows: row.q.shape()[0].try_into()?,
+                capacity: self.capacity().try_into()?,
+                global: u32::from(matches!(self.mode, state::Attention::Global { .. })),
+            };
+            let buffers = [
+                &row.query,
+                &row.relative,
+                w.get("attn_rel_logits.weight")?,
+                &row.sink,
+                &row.gate,
+                &self.keys,
+                &self.values,
+                &row.key,
+                &row.value,
+                &row.gated,
+            ];
+            wide::attention(e, r, d, history, &buffers)?;
+            return Ok(());
+        }
         batch.dispatch_attention(
             e,
             r,
@@ -354,17 +378,28 @@ impl Slot {
         std::mem::swap(&mut write.live, &mut follow.residual);
         // Keep both saves alive through the fence. Only the attention save
         // becomes a depth block; the FFN boundary copy is never a new block.
-        let _ffn_save = std::mem::replace(&mut write.save, save);
+        let ffn_save = std::mem::replace(&mut write.save, save);
         encoded?;
         // Gate and attention checks own bit zero. Long paired visits also
         // validate active mix values and the residual in the same command.
         let scan = self.device_attention_check() && write.live.shape()[0] >= 60;
         if scan {
             mixes.encode_check(batch, &mut e, o, follow)?;
+            batch.dispatch_prompt_check(
+                &mut e,
+                &mut o.registry.borrow_mut(),
+                o.device,
+                &write.result,
+                &write.result,
+                None,
+                None,
+                o.scratch.status()?,
+            )?;
         }
         e.commit_and_wait()?;
         // Consume just bit one. Revisit failed values on the CPU in original
         // diagnostic order, including any simultaneous attention failure.
+        write.spare.extend(ffn_save);
         let failed = if scan {
             let flags = &mut o.scratch.status()?.as_logical_mut_slice::<u32>()?[0];
             let mix_error = *flags & 2 != 0;
@@ -388,7 +423,7 @@ impl Slot {
             follow.check_mix()?;
         }
         moe::check_visit(experts, gate, w, trace, &self.row.raw[3])?;
-        self.finish_planes(&mut write.result, &follow.residual, trace)?;
+        self.finish_planes(&mut write.result, &follow.residual, verified, trace)?;
         mixes.check(verified)?;
         ensure!(!failed, "Inkling prompt validation disagrees with host");
         Ok(true)
@@ -474,9 +509,14 @@ impl Slot {
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], self.shape.width];
         let live = &data.live;
-        data.save = (boundary || trace)
-            .then(|| alloc(d, DType::F32, &shape))
-            .transpose()?;
+        data.save = if boundary || trace {
+            Some(match data.spare.pop() {
+                Some(plane) => plane,
+                None => alloc(d, DType::F32, &shape)?,
+            })
+        } else {
+            None
+        };
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
         if expose_ffn {
@@ -546,6 +586,8 @@ pub(in super::super) struct Writeback {
     pub(in super::super) result: MlxBuffer,
     writer: Option<MlxBuffer>,
     pub(in super::super) save: Option<MlxBuffer>,
+    // Boundary planes of finished blocks, all of this tile's shape.
+    pub(in super::super) spare: Vec<MlxBuffer>,
 }
 impl Writeback {
     pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
@@ -558,6 +600,7 @@ impl Writeback {
             result,
             writer: None,
             save: None,
+            spare: Vec::new(),
         }
     }
 

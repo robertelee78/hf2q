@@ -360,6 +360,7 @@ pub(super) fn reserve_public(
     has_glp: bool,
     projector: Option<&GgufFile>,
     automatic_projector: bool,
+    wide: bool,
 ) -> Result<(Lease, PublicGeometry)> {
     let request = preflight.request;
     let minimum_slots = if request.slots_explicit { request.slots } else { 1 };
@@ -389,7 +390,7 @@ pub(super) fn reserve_public(
                 }
                 Ok(())
             };
-            let fit = |projector| -> Result<(Plan, Option<String>)> {
+            let fit_rows = |projector, rows| -> Result<(Plan, Option<String>)> {
                 let build = |capacity, slots| -> Result<Plan> {
                     let mut plan = Plan::public_from_bank(
                         preflight.bank,
@@ -398,6 +399,7 @@ pub(super) fn reserve_public(
                         live.page,
                         request.queue,
                         projector,
+                        rows,
                     )?;
                     if has_glp {
                         plan.add_glp()?;
@@ -449,6 +451,26 @@ pub(super) fn reserve_public(
                 }
                 Ok((build(low / 1024 * 1024, selected_slots)?, Some(constraint)))
             };
+            // A wide prompt tile takes memory from the implicit context, but
+            // never a slot, nor context below the long-context priority. A
+            // smaller machine gets a narrower tile instead of a refusal.
+            let fit = |projector| -> Result<(Plan, Option<String>)> {
+                if !wide {
+                    return fit_rows(projector, None);
+                }
+                let [wider @ .., narrow] = super::Target::WIDE_ROWS;
+                let base = fit_rows(projector, Some(narrow))?;
+                for rows in wider {
+                    if let Ok(fitted) = fit_rows(projector, Some(rows)) {
+                        if fitted.0.slots == base.0.slots
+                            && fitted.0.capacity >= base.0.capacity.min(priority)
+                        {
+                            return Ok(fitted);
+                        }
+                    }
+                }
+                Ok(base)
+            };
             let ((plan, constraint), selected_projector) = match fit(projector) {
                 Ok(fitted) => (fitted, projector.is_some()),
                 // Retain an automatic projector whenever a usable shape fits.
@@ -488,7 +510,13 @@ pub(super) fn reserve_public(
             report: Report {
                 schema: "hf2q.inkling2_loop.admission.v1",
                 identity: identity.to_owned(),
-                arithmetic: "inkling2-public-gguf-v1",
+                // Part of the key of a saved conversation. The wide kernels
+                // round differently, so neither route may resume the other's.
+                arithmetic: if plan.wide {
+                    "inkling2-public-gguf-v2-wide-tiles"
+                } else {
+                    "inkling2-public-gguf-v1"
+                },
                 qualified: false,
                 swap_warned: Cell::new(false),
                 before,

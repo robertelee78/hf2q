@@ -64,6 +64,8 @@ pub(super) struct Row {
     value: MlxBuffer,
     gated: MlxBuffer,
     scratch: Option<MlxBuffer>,
+    // Use the tensor attention, whose planes are padded to whole blocks.
+    wide: bool,
 }
 
 // Scan finite tiles as an integer maximum so the CPU can check whole vectors.
@@ -143,6 +145,7 @@ impl Row {
             value: b(&[rows, kv, dim])?,
             gated: f(&[rows, heads, dim])?,
             scratch: None,
+            wide: false,
         })
     }
 
@@ -159,8 +162,16 @@ impl Row {
         Ok(())
     }
 
-    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool) -> Result<Self> {
-        Self::new(d, rows, global, H)
+    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool, wide: bool) -> Result<Self> {
+        let mut row = Self::new(d, rows, global, H)?;
+        if wide {
+            row.query = wide::padded(d, DType::BF16, &[rows, H.heads, H.dim])?;
+            row.relative = wide::padded(d, DType::BF16, &[rows, H.heads, H.relative])?;
+            row.key = wide::padded(d, DType::BF16, &[rows, H.kv, H.dim])?;
+            row.value = wide::padded(d, DType::BF16, &[rows, H.kv, H.dim])?;
+            row.wide = true;
+        }
+        Ok(row)
     }
 
     // The local, non-messaged path broadcasts one input. Global and
@@ -339,14 +350,19 @@ impl Slot {
             "incorrect attention mode for physical layer {}",
             w.physical()
         );
-        finite("live", live)?;
-        Ok(state::Batch::serial_tile(
-            self.mode,
-            state::Lane {
-                start: self.cursor as u32,
-                valid: rows as u32,
-            },
-        )?)
+        // A wide tile starts from the previous visit's checked output.
+        if !self.row.wide {
+            finite("live", live)?;
+        }
+        let lane = state::Lane {
+            start: self.cursor as u32,
+            valid: rows as u32,
+        };
+        Ok(if self.row.wide {
+            state::Batch::new(self.mode, lane.valid, &[lane])?
+        } else {
+            state::Batch::serial_tile(self.mode, lane)?
+        })
     }
 
     fn validate(&self, w: &Weights, inputs: &[Vec<f32>], live: &[f32]) -> Result<state::Batch> {
@@ -451,19 +467,20 @@ impl Slot {
             let out = moe::tiny(o, w, &values, trace)?;
             let batch = self.stage_output(w, residual, &out)?;
             self.writer(o, w, batch, write, true, trace, None)?;
-            return self.finish_output(write.result.as_logical_slice()?, trace);
+            return self.finish_output(write.result.as_logical_slice()?, false, trace);
         }
         let batch = self.pending_batch(w, residual)?;
         let (command, gate) = moe::encode_visit(o, w, x, &mut self.row.raw[3], trace.enabled())?;
         self.writer(o, w, batch, write, true, trace, Some(command))?;
         moe::check_visit(&o.scratch, gate, w, trace, &self.row.raw[3])?;
-        self.finish_planes(&mut write.result, &write.live, trace)
+        self.finish_planes(&mut write.result, &write.live, false, trace)
     }
 
     fn finish_planes(
         &mut self,
         result: &mut MlxBuffer,
         residual: &MlxBuffer,
+        checked: bool,
         trace: &mut Trace,
     ) -> Result<()> {
         if let Some(site) = &self.steering {
@@ -473,7 +490,9 @@ impl Slot {
                 trace,
             )?;
         }
-        self.finish_output(result.as_logical_slice()?, trace)
+        // The device checked the output, but not what steering wrote after it.
+        let checked = checked && self.steering.is_none();
+        self.finish_output(result.as_logical_slice()?, checked, trace)
     }
 
     #[cfg(test)]
@@ -490,8 +509,10 @@ impl Slot {
         Ok(batch)
     }
 
-    fn finish_output(&mut self, result: &[f32], trace: &mut Trace) -> Result<()> {
-        finite("output", result)?;
+    fn finish_output(&mut self, result: &[f32], checked: bool, trace: &mut Trace) -> Result<()> {
+        if !checked {
+            finite("output", result)?;
+        }
         #[cfg(test)]
         if self.shape.width == TINY.width {
             self.tiny_commit()?;

@@ -254,7 +254,7 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(capacity: u32, page: u64, public: bool) -> Result<Self> {
+    fn new(capacity: u32, page: u64, public: bool, prompt_rows: usize) -> Result<Self> {
         let visits = VisitPlan::reference().0;
         let n = visits.len() as u64;
         let globals = visits.iter().filter(|v| v.global).count() as u64;
@@ -312,7 +312,11 @@ impl Lane {
         // undo. Round rows separately to upper-bound every ragged tail.
         // Only local KV can wrap. One global prompt plane is shared across
         // visits; a split tile needs at least two rows after the first block.
-        let rows = u64::from(capacity).min(super::super::Target::PREFILL_ROWS as u64);
+        // Tensor operands are allocated in blocks of 64 rows.
+        let rows = match u64::from(capacity).min(prompt_rows as u64) {
+            rows if public => rows.next_multiple_of(64),
+            rows => rows,
+        };
         let prompt_scratch = if rows == 1 {
             0
         } else {
@@ -387,6 +391,9 @@ pub(crate) struct Plan {
     pub(crate) capacity: usize,
     pub(crate) slots: usize,
     pub(crate) bundled: bool,
+    /// Rows of a full prompt tile, and whether the wide kernels run it.
+    pub(crate) prompt_rows: usize,
+    pub(crate) wide: bool,
     pub(crate) page: u64,
     pub(crate) largest_buffer: u64,
     pub(crate) charge: u64,
@@ -398,7 +405,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub(super) fn add_glp(&mut self) -> Result<()> {
         // One bounded GGUF, 48 shared F32 vectors, one boundary save per lane.
-        let rows = self.capacity.min(super::super::Target::PREFILL_ROWS) as u64;
+        let rows = self.capacity.min(self.prompt_rows) as u64;
         let plane = round(4 * W * rows, self.page)?;
         self.owners.modifiers = sum(&[
             round(1 << 20, self.page)?,
@@ -456,10 +463,11 @@ impl Plan {
         page: u64,
         queue: usize,
         projector: Option<&GgufFile>,
+        wide_rows: Option<usize>,
     ) -> Result<Self> {
         use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_TOKENS};
 
-        let mut plan = Self::build_mode(bank, capacity, slots, page, true)?;
+        let mut plan = Self::build_mode(bank, capacity, slots, page, true, wide_rows)?;
         if let Some(file) = projector {
             let tokens = capacity.min(MAX_IMAGE_TOKENS);
             plan.add_public_projector(file, vision::Tower::public_resources(file, tokens)?)?;
@@ -536,7 +544,7 @@ impl Plan {
     }
 
     pub(super) fn build(bank: Bank, capacity: usize, slots: usize, page: u64) -> Result<Self> {
-        Self::build_mode(bank, capacity, slots, page, false)
+        Self::build_mode(bank, capacity, slots, page, false, None)
     }
 
     fn build_mode(
@@ -545,11 +553,13 @@ impl Plan {
         slots: usize,
         page: u64,
         public: bool,
+        wide_rows: Option<usize>,
     ) -> Result<Self> {
+        let prompt_rows = wide_rows.unwrap_or(super::super::Target::PREFILL_ROWS);
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
         ensure!((1..=8).contains(&slots), "invalid Inkling slot count");
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
-        let lane = Lane::new(capacity as u32, page, public)?;
+        let lane = Lane::new(capacity as u32, page, public, prompt_rows)?;
         let count = slots as u64;
         let p = |bytes| round(bytes, page);
         let mut owners = Owners {
@@ -672,7 +682,7 @@ impl Plan {
         // padded head. Host snapshots are not individual Metal allocations.
         let mut largest_buffer = bank.largest.max(2 * K * WINDOW.max(capacity as u64));
         if public {
-            let rows = capacity.min(super::super::Target::PREFILL_ROWS) as u64;
+            let rows = capacity.min(prompt_rows) as u64;
             largest_buffer = largest_buffer
                 .max(public_routing(rows, page)?.1)
                 .max(public_routing(count, page)?.1);
@@ -691,6 +701,8 @@ impl Plan {
             capacity,
             slots,
             bundled,
+            prompt_rows,
+            wide: wide_rows.is_some(),
             page,
             largest_buffer,
             charge,
