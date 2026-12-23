@@ -1230,12 +1230,13 @@ the model's name, publisher and quantization do not matter. It compares a small
 sample of every layer's attention and output matrices with the original
 release:
 
-- *Match:* the sampled weights are what plain quantization of the original
-  gives. The startup line says so and names the GLP file.
-- *Differ:* the weights are changed, as in an abliterated or fine-tuned model.
-- *Cannot tell:* the types in the file hide the difference (dense IQ1–IQ3), or
-  a few weights are off, as in a light fine-tune or a file made with adjusted
-  rounding such as GSQ.
+- *Match:* the sampled weights are what quantization of the original gives.
+  This includes low-bit files and files made with adjusted rounding (GSQ). The
+  startup line says so and names the GLP file.
+- *Differ:* the weights are changed, as in an abliterated model, or belong to
+  another release.
+- *Cannot tell:* a few weights are off, as in a light fine-tune, or over half
+  of the sampled matrices are stored as IQ1, IQ2 or IQ3.
 
 For the last two, and for models without a tested file, bare `--glp` stops with
 one line and you name a file instead. The check does not see experts, norms or
@@ -1303,10 +1304,8 @@ that policy when activating the local model. Do not combine `--glp` with
 `--url`; configure steering on the remote server instead.
 
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
-URLs resolve to immutable revisions. Bare `--glp` uses convention-based Hub
-discovery and rejects ambiguous repositories or files; select an explicit
-artifact when discovery cannot choose uniquely. Flash-1214 instead uses the exact
-pinned selection above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+URLs resolve to immutable revisions. Bare `--glp` never searches: it uses the
+tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
 standard project policies never invent a missing dose. Legacy native defaults
 are unchanged.
 Strength needs validation for the actual checkpoint and application site.

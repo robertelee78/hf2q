@@ -596,7 +596,9 @@ fn write_glp_gguf(
     // transfer instead of guessing. A same-site pair is expressed by
     // capturing at the hook's site (#300).
     w.write_metadata_kv("glp.derived_at", &MetaValue::String(derived_at.into()))?;
-    w.write_metadata_kv("glp.spec_version", &MetaValue::U32(1))?;
+    // `glp.stream_convention` came with version 4.
+    let version = if each_stream { 4 } else { 1 };
+    w.write_metadata_kv("glp.spec_version", &MetaValue::U32(version))?;
     w.write_metadata_kv("glp.alpha_default", &MetaValue::F32(alpha))?;
     w.write_metadata_kv(
         "glp.content_sha256",

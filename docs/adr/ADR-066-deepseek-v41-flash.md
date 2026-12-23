@@ -3661,12 +3661,27 @@ How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carrie
 | Qwen4, Qwen 3.5/3.6/3.8, Gemma 4 | `attn_output` (or `ssm_out`), `attn_q`, `attn_v`, and `ffn_down` or `ffn_down_shexp` where the layer has one |
 | Inkling 2 Mini | `attn_output`, `attn_q`, `attn_v` |
 
-- Storage types compared: F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K and Q2_K. The sampled matrices in any other type, such as IQ1, IQ2 and IQ3, count as unreadable.
-- Comparison: a float value must equal the original. A coded value must be the level nearest to the original among the levels its block uses, so the publisher's choice of scales does not matter.
-- **Differs**: at least two matrices have more than 1% of their values over 1.5 steps from the original. **Cannot tell**: otherwise, when under three quarters of the samples are readable, or more than 3 values in 25,000 are not the nearest level. **Matches**: everything else.
-- What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step. A light fine-tune and a quantizer that adjusts its rounding look alike, so both give "cannot tell".
+- Distance: for each sampled matrix, the relative error against the original, divided by the error its storage type usually causes. Every scalar type, IQ1, IQ2 and IQ3 are compared this way.
+- Rounding: for types that code each value on its own (F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K), whether each value is the level nearest to the original among the levels its block uses. The publisher's choice of scales does not matter.
+- **Differs**: three or more matrices are over 2 times the usual error. **Matches**: otherwise, when at most 3 values in 25,000 are off their nearest level; or when such values appear in at least 95% of the matrices, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2, which is what a quantizer that adjusts its rounding (GSQ) leaves. **Cannot tell**: everything else, and any file with over half of the sampled matrices in types that code groups of values.
+- What it cannot see: experts, norms, routers, embeddings, rows outside the sample, and edits smaller than the rounding step.
 
-One rule follows for every family. hf2q picks a GLP file itself only on a match. A GLP file or graft the user names runs, with one warning when its fit is unproven, and is refused only when something shows it was made for another model: it names a different checkpoint than the one the weights match, or another release of the model the weights are close to, or it is a graft and the weights differ. This keeps IQ1 and IQ2 files usable while hf2q never steers silently on a guess. A vector or graft made from a model names a checkpoint only when that model's weights match it.
+Survey behind the limits (2026-12-23, samples read from published files):
+
+| Reference | Files of the original | Another release | Fine-tunes |
+|---|---|---|---|
+| Flash-1214 | 16 files from 7 publishers, IQ1_S to Q4_K: mean distance 1.00 to 1.03, no matrix over 2; all match | Flash-1017, 7 files: mean 8.4 to 22.6, all 120 matrices over 2; all differ | 13 files: 9 differ, 4 cannot tell |
+| Qwen3.8-27B | mean 0.98 to 1.15; Q4_K, Q2_K and one IQ3_XXS file match; five IQ1 to IQ3 files and Q2_K_XL cannot tell | Qwen3.6-27B, 6 files: mean 3.1 to 34; all differ | 9 files: 1 differs, 8 cannot tell |
+| Qwen3.6-35B-A3B | mean 1.06 to 1.14, all 5 match | Qwen3.5-35B-A3B, 3 files: mean 8.9 to 32; all differ | 3 files: 2 differ, 1 cannot tell |
+| Gemma 4 26B | mean 1.05 to 1.09, all 5 match | not surveyed | 3 files: 2 differ, 1 cannot tell |
+| Qwen3.5-9B | mean 1.01 to 1.04; 3 match; Q4_0 and IQ2_XXS cannot tell | not surveyed | 4 files: 1 differs, 3 cannot tell |
+| Inkling 2 Mini | mean 1.01 to 1.05; Q4_K_XL and NVFP4 match; Unsloth IQ1 to Q2_K cannot tell | not surveyed | 2 files differ |
+| Qwen4 | Q8_0 and Q4_K_XL match; Unsloth IQ1 to Q3_K and ISTA IQ2_S (mean 1.08 to 1.37) cannot tell | not surveyed | 3 files: 2 differ, 1 cannot tell |
+| DeepSeek-V4 (0731) | mean 1.02 to 1.03, both match | not surveyed | 1 file differs |
+
+No surveyed fine-tune matched.
+
+One rule follows for every family. hf2q picks a GLP file itself only on a match. A GLP file or graft the user names runs, with one warning when its fit is unproven, and is refused only when something shows it was made for another model: it names a different checkpoint than the one the weights match, or it is a graft whose donor is the reference checkpoint and the weights differ from it. This keeps IQ1 and IQ2 files usable while hf2q never steers silently on a guess. A vector or graft made from a model names a checkpoint only when that model's weights match it.
 
 The check runs on every load, on the model file the engine opened, and the engine binds the same GLP bytes that were checked. An older DeepSeek-V4 residual vector that does not declare its stream convention means `mean` in the format; hf2q projects each stream, so it refuses that file rather than steer with different math.
 
