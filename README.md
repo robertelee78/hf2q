@@ -314,6 +314,24 @@ that no longer fit in the running slots stay in memory within
 `--kv-persist-budget SIZE` limits the disk space. The directory holds your
 conversations unencrypted.
 
+To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
+local directory and a new output name:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+```
+
+| `--quant` | Size | Experts | N-gram table | Other matrices |
+|---|---:|---|---|---|
+| `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
+| `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
+| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+
+`bf16` keeps every matrix value of the source. In all three, the residual
+mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
+the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+projector; `--text-only` leaves it out. No calibration file is used.
+
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
