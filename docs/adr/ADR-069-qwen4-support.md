@@ -193,6 +193,21 @@ Predecessors: A1, A2, C2, G2, B3. Calibration research may start after A1; final
 Priority: High.
 Delivery boundary: Profile implementation and exact-artifact qualification receipts merged to main.
 
+Preliminary results (2026-12-23, M5 Ultra, one model loaded at a time). The quality campaign on the release candidate is still open.
+
+| Output of `convert` | Size | Time | Peak memory | KL divergence from lossless | Perplexity | Same first token |
+|---|---|---|---|---|---|---|
+| lossless BF16 | 113.7 GB | 190 s | 105 MB | reference | 2.7327 | reference |
+| Q8_0 | 61.2 GB | 120 s | 462 MB | 0.0101 | 2.7481 | 97.2 % |
+| Q4_K_M | 34.5 GB | 218 s | 354 MB | 0.0286 | 2.7545 | 95.2 % |
+| ggml-org Q4_K_M, for comparison | not measured | not converted here | not converted here | 0.0286 | 2.7486 | 95.1 % |
+
+- Loss was measured in the peer engine over 8 pieces of 2048 tokens of this repository's own source code and documentation, so these are small-sample figures. The three converted files load there and in hf2q.
+- An independent reader found all 912 tensors of the lossless output equal to the official source. The relative error of the routed experts is about 0.073 in Q4_K_M, of its n-gram table 0.076, and of Q8_0 tensors 0.005 to 0.011.
+- No importance matrix is used, and none was collected.
+- The converter accepts only the official source at its pinned revision. A fine-tuned Qwen4 is refused.
+- The three conversions ran before the last changes to publishing and to source options. A later complete conversion by repository name was not done, because the 114 GB source had been removed; planning by repository name was repeated on the merged code.
+
 ## N. Native primitives and loading
 
 ### N1. Provide QSA index and sparse attention primitives

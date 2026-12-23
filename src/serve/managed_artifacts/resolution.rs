@@ -233,10 +233,56 @@ pub(crate) fn resolve_repository_with_progress(
     configured_quant: Option<&str>,
     progress: &mut StartupProgress<'_>,
 ) -> Result<ResolvedRepositoryArtifact> {
-    resolve_repository_operand_with_catalog(
+    // A projector or part of a set alone starts nothing.
+    let cached = cached_gguf_catalog(&spec.repository, |catalog| {
+        catalog.artifacts.iter().any(|artifact| {
+            artifact.selectable && spec.matches_hosted_filename(&artifact.filename)
+        }) || match spec.requested_selector() {
+            Some(_) => gguf_set::select_set(catalog, spec).is_ok_and(|set| set.is_some()),
+            None => gguf_set::catalog_sets(catalog).is_ok_and(|sets| !sets.is_empty()),
+        }
+    });
+    // Seconds to wait for an answer. A slow connection needs the longer time.
+    let wait = if cached.is_some() { 5 } else { 20 };
+    let error = match resolve_repository_operand_with_catalog(
         spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
-        configured_quant, progress, resolve_hub_gguf_catalog,
-    )
+        configured_quant, progress, |reference| resolve_hub_gguf_catalog_within(reference, wait),
+    ) {
+        Err(error) => error,
+        done => return done,
+    };
+    // Only a missing or damaged file stops a start, not the state of the site.
+    let site_trouble = |error: &anyhow::Error| match error.downcast_ref::<DownloadError>()? {
+        DownloadError::DownloadFailed { .. } => Some("could not be reached"),
+        DownloadError::AuthError { .. } => Some("refused access"),
+        DownloadError::RepoNotFound { .. } => Some("does not have this repository"),
+        DownloadError::InvalidRepositoryInventory { .. } => Some("has no usable file list"),
+        _ => None,
+    };
+    let Some(why) = site_trouble(&error) else {
+        return Err(error);
+    };
+    let Some(cached) = cached else {
+        // The set that was served last time.
+        if spec.requested_selector().is_none() {
+            if let Some(set) = sets::newest(&spec.repository, cache.root())? {
+                eprintln!("Hugging Face {why}; using the last served files of {}", spec.repository);
+                return Ok(ResolvedRepositoryArtifact::Set(sets::relocate(set, explicit_output)?));
+            }
+        }
+        return Err(error);
+    };
+    eprintln!(
+        "Hugging Face {why}; using the cached copy of revision {} of {}",
+        cached.revision, cached.repository
+    );
+    match resolve_repository_operand_with_catalog(
+        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
+        configured_quant, progress, |_| Ok(cached.clone()),
+    ) {
+        Err(again) if site_trouble(&again).is_some() => Err(error),
+        done => done,
+    }
 }
 
 pub(super) fn resolve_repository_operand_with_catalog(
@@ -430,11 +476,45 @@ fn resolve_repository_core_with_sources(
             return candidate.into_resolved(mmproj, warnings, authority).map(ResolvedRepositoryArtifact::Single);
         }
     };
-    if initial_local.is_none() && spec.requested_selector().is_some() {
-        if let Some(set) = crate::input::hf_download::gguf_set::select_set(&catalog, spec)? {
-            return prepare_set(&set, explicit_output, cache.root(), progress);
+    let mut sets = Vec::new();
+    if initial_local.is_none() {
+        if spec.requested_selector().is_some() {
+            if let Some(set) = gguf_set::select_set(&catalog, spec)? {
+                return prepare_set(&set, explicit_output, cache.root(), progress);
+            }
+        } else {
+            // Without a label, complete sets are weighed like single files.
+            sets = gguf_set::catalog_sets(&catalog)?;
         }
     }
+    let set_named = |filename: &str| sets.iter().find(|set| set.members[0].filename == filename);
+    let mut too_large = false;
+    let choices = sets.iter().map(|set| set.as_choice()).collect::<Result<Vec<_>>>()?;
+    // A set may hold a table that stays on the SSD. Its file size decides if it
+    // fits; if not, its headers say what it keeps in memory.
+    let fits_now = |bytes| {
+        automatic_artifact_admissible(bytes, hardware.available_memory_bytes, pool_budget_bytes)
+    };
+    let mut probed = std::collections::BTreeMap::new();
+    let large = choices.iter().filter(|set| !fits_now(set.bytes)).collect::<Vec<_>>();
+    for batch in large.chunks(16) {
+        std::thread::scope(|scope| {
+            let probes = batch.iter().map(|artifact| {
+                scope.spawn(|| Some((artifact.filename.clone(), set_named(&artifact.filename)?.probe().ok()?)))
+            }).collect::<Vec<_>>();
+            probed.extend(probes.into_iter().filter_map(|probe| probe.join().expect("header probe")));
+        });
+    }
+    let in_memory = |probed: &std::collections::BTreeMap<String, HubGgufHeaderCompatibility>, file: &str, bytes| {
+        probed.get(file).and_then(|known| known.resident_bytes).unwrap_or(bytes)
+    };
+    let named_type = catalog
+        .artifacts
+        .iter()
+        .chain(&choices)
+        .filter(|artifact| artifact.quant_hint.is_some())
+        .map(|artifact| artifact.filename.clone())
+        .collect::<std::collections::BTreeSet<_>>();
     let selectable = catalog
         .artifacts
         .iter()
@@ -444,19 +524,14 @@ fn resolve_repository_core_with_sources(
                 && spec.matches_hosted_filename(&artifact.filename)
         })
         .cloned()
-        .collect::<Vec<_>>();
-    let selectable = selectable
-        .into_iter()
+        .chain(choices)
         .filter(|artifact| {
             if spec.requested_selector().is_some()
-                || automatic_artifact_admissible(
-                    artifact.bytes,
-                    hardware.available_memory_bytes,
-                    pool_budget_bytes,
-                )
+                || fits_now(in_memory(&probed, &artifact.filename, artifact.bytes))
             {
                 true
             } else {
+                too_large = true;
                 warnings.push(format!(
                     "ignored hosted {} ({} bytes): current automatic admission budget is {} bytes",
                     artifact.filename, artifact.bytes, hardware.available_memory_bytes
@@ -465,17 +540,35 @@ fn resolve_repository_core_with_sources(
             }
         })
         .collect::<Vec<_>>();
+    let all_too_large = too_large && selectable.is_empty();
 
     // Discover runtime quant from bounded metadata when the publisher label
     // supplies no canonical hint. Preserve that exact artifact, not an alias.
-    let mut probed = std::collections::BTreeMap::new();
     let mut admitted_hints = Vec::new();
-    for mut artifact in selectable {
-        if artifact.quant_hint.is_none() {
-            match validate_hub_gguf_header_compatibility(&artifact) {
-                Ok(compatibility) => {
-                    artifact.quant_hint = Some(compatibility.quant.as_str().to_owned());
-                    probed.insert(artifact.filename.clone(), compatibility);
+    let mut offered_sets = Vec::new();
+    // Side by side, so that a long list stays quick.
+    let mut headers = Vec::new();
+    for batch in selectable.chunks(16) {
+        std::thread::scope(|scope| {
+            let probes = batch.iter().map(|artifact| {
+                scope.spawn(|| match (&artifact.quant_hint, set_named(&artifact.filename)) {
+                    (Some(_), _) => None,
+                    (None, Some(set)) => Some(match probed.get(&artifact.filename) {
+                        Some(known) => Ok(known.clone()),
+                        None => set.probe(),
+                    }),
+                    (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)),
+                })
+            }).collect::<Vec<_>>();
+            headers.extend(probes.into_iter().map(|probe| probe.join().expect("header probe")));
+        });
+    }
+    for (mut artifact, header) in selectable.into_iter().zip(headers) {
+        if let Some(header) = header {
+            match header {
+                Ok(known) => {
+                    artifact.quant_hint = Some(known.quant.as_str().to_owned());
+                    probed.insert(artifact.filename.clone(), known);
                 }
                 Err(DownloadError::IncompatibleHostedGguf { reason }) => {
                     warnings.push(format!(
@@ -487,7 +580,11 @@ fn resolve_repository_core_with_sources(
                 Err(error) => return Err(error.into()),
             }
         }
-        admitted_hints.push(artifact);
+        if set_named(&artifact.filename).is_some() {
+            offered_sets.push(artifact);
+        } else {
+            admitted_hints.push(artifact);
+        }
     }
     let selectable = admitted_hints;
 
@@ -514,6 +611,18 @@ fn resolve_repository_core_with_sources(
     )?;
     let materialized =
         |candidate: &local::ExactHostedLocal| system_time_secs(candidate.materialized);
+    // A set that this machine already holds goes before a download, like a file.
+    if manual.is_none() && cached.is_none() {
+        let held = offered_sets
+            .iter()
+            .filter_map(|artifact| set_named(&artifact.filename))
+            .filter_map(|set| Some((set.cached_since()?, set)))
+            .filter(|(_, set)| probed.contains_key(&set.members[0].filename) || set.probe().is_ok())
+            .max_by_key(|(since, _)| *since);
+        if let Some((_, set)) = held {
+            return prepare_set(set, explicit_output, cache.root(), progress);
+        }
+    }
     let (mut loose, loose_origin) = match (manual, cached) {
         (Some(manual), Some(cached)) if materialized(&cached) > materialized(&manual) => {
             (Some(cached), "hf_hub_cache_structural")
@@ -561,26 +670,77 @@ fn resolve_repository_core_with_sources(
     // by quant, byte length, and (when needed) basename. Do not make an
     // automatic recommendation displace compatible bytes the operator owns.
     let mut selected_requires_projector = false;
+    let offered = [selectable.as_slice(), offered_sets.as_slice()].concat();
+    // The largest quantized model that this Mac can run with nothing else
+    // open, as a command to copy.
+    let suggestion = || {
+        let working_set = mlx_native::MlxDevice::new()
+            .map_or(0, |device| device.metal_device().recommended_max_working_set_size());
+        let fits = |bytes| automatic_artifact_admissible(bytes, working_set, pool_budget_bytes);
+        // A file that was not looked at yet has its type in its name. The
+        // others without an answer cannot run.
+        let known = |file: &str| match (probed.get(file), set_named(file)) {
+            (Some(known), _) => Some(known.clone()),
+            _ if !named_type.contains(file) => None,
+            (None, Some(set)) => set.probe().ok(),
+            (None, None) => catalog
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.filename == file)
+                .and_then(|artifact| validate_hub_gguf_header_compatibility(artifact).ok()),
+        };
+        gguf_set::labels(&catalog)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(bytes, label, file)| {
+                let known = known(&file).filter(|known| !known.full_precision)?;
+                let memory = known.resident_bytes.unwrap_or(bytes);
+                // Of equally large models, the smaller file: only its table differs.
+                fits(memory).then_some((memory.div_ceil(100_000_000), std::cmp::Reverse(bytes), label))
+            })
+            .max()
+            .map(|(_, _, label)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
+            .unwrap_or_default()
+    };
     let selected = if loose.is_none() {
         select_compatible_hosted(
-            &selectable,
+            &offered,
             spec.quant,
             recommended,
             spec.is_hosted_only()
                 .then(|| spec.requested_selector().unwrap()),
             |artifact| {
-                let compatibility = match probed.get(&artifact.filename) {
-                    Some(known) => known.clone(),
-                    None => validate_hub_gguf_header_compatibility(artifact)?,
+                let known = match (probed.get(&artifact.filename), set_named(&artifact.filename)) {
+                    (Some(known), _) => known.clone(),
+                    (None, Some(set)) => set.probe()?,
+                    (None, None) => validate_hub_gguf_header_compatibility(artifact)?,
                 };
-                selected_requires_projector = compatibility.requires_projector;
+                selected_requires_projector = known.requires_projector;
                 Ok(())
             },
             &mut warnings,
-        )?
+        )
+        .map_err(|error| {
+            if error.is::<DownloadError>() {
+                error
+            } else {
+                let labels = choose_a_label(&catalog);
+                match spec.requested_selector() {
+                    Some(_) => anyhow::anyhow!("{error}. {labels}"),
+                    None => anyhow::anyhow!(
+                        "hf2q cannot choose between the models in {}. {labels}{}",
+                        catalog.repository,
+                        suggestion()
+                    ),
+                }
+            }
+        })?
     } else {
         None
     };
+    if let Some(set) = selected.as_ref().and_then(|artifact| set_named(&artifact.filename)) {
+        return prepare_set(set, explicit_output, cache.root(), progress);
+    }
     if spec.is_hosted_only() && loose.is_none() && selected.is_none() {
         let available = catalog
             .artifacts
@@ -597,13 +757,38 @@ fn resolve_repository_core_with_sources(
     let (native_fallback_quant, native_product_bytes) = if loose.is_none() && selected.is_none() {
         let source_reference =
             HfModelReference::parse(&catalog.repository, Some(catalog.revision.as_str()))?;
-        let prepared = crate::input::hf_download::prepare_native_planning_source(source_reference)
-            .with_context(|| {
-                format!(
-                    "prepare exact native source plan for {}@{}",
-                    catalog.repository, catalog.revision
-                )
-            })?;
+        let prepared = match prepare_native_planning_source(source_reference.clone()) {
+            Ok(prepared) => prepared,
+            // Nothing to convert: only the files on offer can be meant.
+            Err(_) if only_gguf(source_reference, &catalog) => {
+                let repository = &catalog.repository;
+                let labels = choose_a_label(&catalog);
+                if all_too_large {
+                    bail!("every model in {repository} needs more than the {} GB of memory that is available now. {labels}{}",
+                        hardware.available_memory_bytes.min(pool_budget_bytes) / 1_000_000_000, suggestion());
+                }
+                if let Some(label) = spec.requested_selector() {
+                    bail!("nothing in {repository} matches {label:?}. {labels}");
+                }
+                if warnings.is_empty() {
+                    bail!("hf2q cannot choose between the models in {repository}. {labels}{}", suggestion());
+                }
+                // Many files are usually left out for the same reason.
+                let reasons = warnings
+                    .iter()
+                    .map(|warning| warning.split_once(": ").map_or(warning.as_str(), |(_, reason)| reason))
+                    .collect::<std::collections::BTreeSet<_>>();
+                bail!("no model in {repository} could be chosen: {}. {labels}{}", reasons.into_iter().collect::<Vec<_>>().join("; "), suggestion())
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "prepare exact native source plan for {}@{}",
+                        catalog.repository, catalog.revision
+                    )
+                })
+            }
+        };
         let source_plan = prepared.source_plan();
         if source_plan.repository != catalog.repository
             || !source_plan.revision.eq_ignore_ascii_case(&catalog.revision)
@@ -1153,6 +1338,26 @@ fn resolve_repository_core_with_sources(
         report_local_ready(&candidate, progress);
     }
     candidate.into_resolved(mmproj, warnings, None).map(ResolvedRepositoryArtifact::Single)
+}
+
+/// Whether a repository offers GGUF files and no source weights, or none that
+/// can be had now.
+fn only_gguf(reference: HfModelReference, catalog: &HubGgufCatalog) -> bool {
+    !catalog.artifacts.is_empty()
+        && resolve_model_reference(reference)
+            .map_or(true, |repository| !repository.has_source_weights())
+}
+
+fn choose_a_label(catalog: &HubGgufCatalog) -> String {
+    let labels = gguf_set::labels(catalog)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(bytes, label, _)| format!("{label} ({} GB)", bytes.div_ceil(1_000_000_000)))
+        .collect::<Vec<_>>();
+    if labels.is_empty() {
+        return "It offers no model that can be named: files of a split set are missing, or a name has unusual characters".to_owned();
+    }
+    format!("Name one as {}:LABEL, with LABEL one of {}", catalog.repository, labels.join(", "))
 }
 
 fn plan_native_quant_products(
