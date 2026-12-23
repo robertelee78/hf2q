@@ -28,9 +28,6 @@ from adr066_reference_task_fixture import (IMAGE_DATA_URL, IMAGE_EXPECTED, IMAGE
 from deepseek_omp_task import SETTINGS
 
 PORT = 18084
-# True: follow-ups reuse the conversation without a client id, and --kv-persist
-# brings it back after a restart. Inkling has neither yet (#1392).
-KEEPS_CONVERSATIONS = {'qwen4': True, 'inkling': False}
 AFTER_RESTART = 'Without calling a tool, repeat the exact text that sentinel.txt contained. Reply with only that text.'
 
 
@@ -65,9 +62,8 @@ def request(path, body=None):
 class Server:
     def __init__(self, family, model, work, log):
         script = Path(__file__).with_name(f'serve_{family}_opencode.sh')
-        argv = ['bash', str(script), '--state-root', str(work / 'state')]
-        if KEEPS_CONVERSATIONS[family]:
-            argv += ['--kv-persist', str(work / 'conversations')]
+        argv = ['bash', str(script), '--state-root', str(work / 'state'),
+                '--kv-persist', str(work / 'conversations')]
         env = {**os.environ, 'MODEL': str(model), 'PORT': str(PORT), 'HF2Q_UNSAFE_EXPERIMENTS': '1'}
         (work / 'state').mkdir(exist_ok=True)
         self.log = log
@@ -94,7 +90,7 @@ class Server:
             raise SystemExit('FAIL: the server did not stop within 60 seconds')
 
 
-def turn(client, name, prompt, expected, evidence, reuse, tool=None):
+def turn(client, name, prompt, expected, evidence, tool=None):
     """One omp run; returns the prompt tokens its first request read and reused."""
     argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'],
             '--thinking', client['thinking'], '--session-dir', client['session_dir']]
@@ -115,20 +111,20 @@ def turn(client, name, prompt, expected, evidence, reuse, tool=None):
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
     require(text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
     usage = replies[0]['usage']
-    require(not reuse or usage['cacheRead'] > usage['input'],
+    require(name == 'start' or usage['cacheRead'] > usage['input'],
             f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
     return {'turn': name, 'read': usage['input'], 'reused': usage['cacheRead']}
 
 
-def coding_task(root, omp, model, thinking, evidence, reuse):
+def coding_task(root, omp, model, thinking, evidence):
     """The six turns, then compare the files the agent left with the ones it was asked for."""
     sentinel = 'gate' + os.urandom(6).hex()
     settings = SETTINGS if thinking == 'off' else {**SETTINGS, 'max_tokens': 8192}
     client = prepare_client(root, omp, PORT, model, thinking, sentinel, settings, hf2q_family='gate')
     began = time.monotonic()
-    turns = [turn(client, 'start', client['bootstrap_prompt'], bootstrap_content(sentinel), evidence, False)]
+    turns = [turn(client, 'start', client['bootstrap_prompt'], bootstrap_content(sentinel), evidence)]
     for index in range(len(TURNS)):
-        turns.append(turn(client, str(index), client['prompts'][index], final_content(index, sentinel), evidence, reuse,
+        turns.append(turn(client, str(index), client['prompts'][index], final_content(index, sentinel), evidence,
                           expected_call(index, Path(client['workspace']), sentinel)['name']))
     seconds = round(time.monotonic() - began, 1)
     for name, wanted in fixture_files(sentinel, final=True).items():
@@ -138,7 +134,6 @@ def coding_task(root, omp, model, thinking, evidence, reuse):
 
 
 def check(family, model, omp, out, work):
-    reuse = KEEPS_CONVERSATIONS[family]
     (work / 'omp').mkdir()
     verify_client(omp, work / 'omp')
     with Server(family, model, work, out / 'server.log') as server:
@@ -147,20 +142,19 @@ def check(family, model, omp, out, work):
                 {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
                 {'type': 'text', 'text': IMAGE_PROMPT}]}]})['choices'][0]['message']['content']
         require(picture.strip().lower() == IMAGE_EXPECTED, f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}')
-        client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone', reuse)
+        client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone')
         with ThreadPoolExecutor(4) as pool:
-            jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}', reuse)
+            jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}')
                     for n in range(1, 5)]
             together = [job.result()[1] for job in jobs]
     with Server(family, model, work, out / 'server-restarted.log'):
-        restarted = turn(client, 'restarted', AFTER_RESTART, client['sentinel'], out / 'alone', reuse)
-    return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted,
-            'conversations_kept': reuse}
+        restarted = turn(client, 'restarted', AFTER_RESTART, client['sentinel'], out / 'alone')
+    return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted}
 
 
 def main():
     family, out = sys.argv[1], Path(sys.argv[2])
-    require(family in KEEPS_CONVERSATIONS, f'unknown family {family}')
+    require(family in ('qwen4', 'inkling'), f'unknown family {family}')
     name = family.upper() + '_MODEL'
     required = os.environ.get('CACHE_RELEASE_REQUIRE_OMP') == '1'
     out.mkdir(parents=True)
