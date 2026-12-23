@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use super::{is_hex, quant_from_file_type};
+use super::is_hex;
 use crate::serve::quant_select::QuantType;
 
 #[derive(Debug)]
@@ -77,11 +77,7 @@ pub(crate) fn verify_retained_local_artifact_with_progress(
     let header = mlx_native::gguf::GgufFile::from_file(opened.try_clone()?)
         .context("open selected local GGUF after hashing")?;
     crate::core::provenance::artifact_identity::require_file_authority(&header)?;
-    if header
-        .metadata_u32("general.file_type")
-        .and_then(quant_from_file_type)
-        != Some(request.quant)
-    {
+    if crate::serve::quant_select::quant_type_from_gguf(&header)? != request.quant {
         bail!("selected local artifact GGUF quant no longer matches its hf2q authority");
     }
     if !opened.is_stable()? {

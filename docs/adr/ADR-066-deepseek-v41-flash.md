@@ -3816,6 +3816,17 @@ Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to
 
 Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
 
+Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5`, run on a renamed Unsloth UD-IQ2_XXS file with three-turn omp coding tasks, one run per cell.
+
+| | Result | Time | Follow-ups without cache |
+|---|---|---|---|
+| Thinking off, 1 agent | pass | 28 s | 0 of 13 |
+| Thinking off, 4 agents | 4 of 4 | 47 s | 0 of 52 |
+| Thinking on, 1 agent | pass | 72 s | 0 of 16 |
+| Thinking on, 4 agents | 4 of 4 | 187 s | 0 of 61 |
+
+No reasoning appeared as answer text. One answer looped inside its thinking to the 8,192-token limit, at temperature 0. Steering costs about 3% decode speed (119.5 against 123.5 tokens/s, median of six answers). The repository is gated: without an accepted licence and a login, bare `--glp` stops and says how to get access.
+
 Repository ownership: hf2q.
 
 Validation: Real `serve --glp` with the default, a path and a URL.

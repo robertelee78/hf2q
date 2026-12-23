@@ -41,7 +41,8 @@ operator or the session driving the current release before heavy host work
 Exactly one release driver dispatches cache-lifecycle/release workflows. Merges
 to main are never blocked by gate runs. Gate models are pinned via repo Actions
 variables (`<FAMILY>_MODEL_PATH`/`_SHA256`); an agent MUST NOT delete anything
-under `/opt/hf2q/models/`; it is release-gate infrastructure.
+under `/opt/hf2q/models/` or `~/models/`, whichever the variables point to; it
+is release-gate infrastructure.
 
 Two writers MUST NOT share one worktree. One integration owner reconciles
 manifests, lockfiles, ADRs, and final commits. Machine-managed Claude/Codex

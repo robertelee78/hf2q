@@ -533,6 +533,15 @@ pub(super) fn materialize_hub_with(
     )
 }
 
+/// The verified set of a repository that was stored last.
+pub(super) fn newest(repository: &str, cache_root: &Path) -> Result<Option<ResolvedManagedSet>> {
+    list(cache_root, Some(repository))?
+        .into_iter()
+        .max_by_key(|entry| fs::metadata(&entry.directory).and_then(|found| found.modified()).ok())
+        .map(|entry| load_entry_with_hash(&entry.authority, StableRegularFile::sha256))
+        .transpose()
+}
+
 pub(super) fn find_local(
     spec: &RepositoryModelSpec,
     model_dirs: &[PathBuf],
