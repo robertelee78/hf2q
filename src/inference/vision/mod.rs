@@ -55,8 +55,8 @@ pub mod vit_dump;
 pub mod vit_gpu;
 pub mod vit_gpu_qwen3vl;
 
-/// No PNG or JPEG of an accepted size needs more.
-const MAX_ENCODED_IMAGE_BYTES: usize = 3 * preprocess::MAX_DECODED_IMAGE_PIXELS as usize;
+/// The largest accepted picture without compression, 8 bits and transparency.
+const MAX_ENCODED_IMAGE_BYTES: usize = (4 * preprocess::MAX_DECODED_IMAGE_PIXELS + (1 << 20)) as usize;
 
 #[allow(unused_imports)]
 pub use preprocess::{preprocess_rgb_chw, PreprocessConfig, GEMMA4_VISION_CONFIG};

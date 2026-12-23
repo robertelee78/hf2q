@@ -13,8 +13,7 @@ use crate::inference::vision::{
     preprocess::decode_rgb,
 };
 
-/// Of the whole conversation, because clients send every picture again.
-pub(crate) const MAX_IMAGES: usize = 32;
+pub(crate) const MAX_IMAGES: usize = 4;
 const IMAGE_ID: u32 = 129_264;
 
 pub(crate) struct PromptImages {
@@ -195,6 +194,6 @@ mod tests {
         )
         .unwrap_err()
         .to_string()
-        .contains("1 to 32"));
+        .contains("1 to 4"));
     }
 }

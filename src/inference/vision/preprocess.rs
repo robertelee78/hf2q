@@ -72,13 +72,17 @@ use std::io::Cursor;
 /// the picture down to its own size.
 pub(crate) const MAX_DECODED_IMAGE_PIXELS: u64 = 48 << 20;
 
+/// Longest side a JPEG can have. A longer strip would not get smaller when a
+/// family scales it down, because its short side has a minimum.
+const MAX_SIDE: u32 = 65_535;
+
 fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or_else(|| anyhow!("decoded image dimensions overflow: {width}x{height}"))?;
-    if pixels == 0 || pixels > MAX_DECODED_IMAGE_PIXELS {
+    if pixels == 0 || pixels > MAX_DECODED_IMAGE_PIXELS || width.max(height) > MAX_SIDE {
         return Err(anyhow!(
-            "decoded image dimensions {width}x{height} exceed the {}-pixel safety cap",
+            "decoded image dimensions {width}x{height} exceed {} pixels or {MAX_SIDE} pixels on one side",
             MAX_DECODED_IMAGE_PIXELS
         ));
     }
