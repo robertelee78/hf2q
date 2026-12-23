@@ -53,6 +53,11 @@ const CONTRACTS: &[RuntimeContract] = &[
         admission: super::models::qwen4exp::files::validate,
         engine_checks: false,
     },
+    RuntimeContract {
+        architecture: crate::arch::entries::inkling2_loop::ENTRY.arch,
+        admission: |gguf| super::models::inkling2_loop::forward::validate_public(gguf).map(|()| Vec::new()),
+        engine_checks: false,
+    },
 ];
 
 pub(crate) fn runtime_contract(architecture: &str) -> Option<&'static RuntimeContract> {
@@ -71,15 +76,18 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
-    if let Some(contract) = runtime_contract(architecture) {
-        return Ok(contract);
+    if architecture == crate::arch::entries::qwen4exp::ENTRY.arch {
+        crate::serve::qwen4_admission::check_gate()?;
+    } else {
+        crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
     }
-    crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
-    let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
-    bail!(
-        "hf2q does not implement {architecture:?} models; it runs {}",
-        known.join(", ")
-    )
+    runtime_contract(architecture).ok_or_else(|| {
+        let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
+        anyhow!(
+            "hf2q does not implement {architecture:?} models; it runs {}",
+            known.join(", ")
+        )
+    })
 }
 
 /// Refuse a file that the shared engine cannot load, before its settings are

@@ -340,9 +340,44 @@ a stale one. `info` checks local member and tensor digests, not the HF source.
 The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
 This is not a generic peer export or an inference qualification.
 
+For an ordinary Inkling GGUF, use the experimental public-file path instead:
+
+```bash
+export HF2Q_UNSAFE_EXPERIMENTS=1
+hf2q convert "$SOURCE" --experimental-family inkling2_loop \
+  --quant NVFP4 --text-only -o inkling.gguf
+hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
+MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
+```
+
+`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
+GGUF is separate from the source-preserved bundle. Serving also accepts
+compatible public GGUFs and same-shape fine-tunes, regardless of filename or
+publisher. A compatible projector beside the model is discovered automatically;
+an unusable automatic projector leaves text serving available with one line.
+An explicitly requested unusable projector fails with the reason. Public
+drafters are not loaded while public speculation is unavailable.
+
+Without context settings, ordinary `serve --model FILE` selects the largest
+context that fits live host/Metal memory. It preserves the default four slots
+when each can retain at least 131072 tokens, reducing implicit slots before
+going below that context. Automatic context choices round down to 1024-token
+boundaries; the server reports its choice and how to raise it. Explicit
+`--ctx` and `--max-slots` are never silently reduced; a saved slot count is
+a preference that may be lowered to preserve context. Up to eight slots are
+supported when they fit. The launcher uses the same fitting policy unless
+`CTX`, `SCHEDULER` or `MAX_SLOTS` explicitly overrides it. System-wide swap
+growth produces at most one warning per loaded cohort, not a request refusal.
+
+This path remains experimental, not release-qualified. No-header coding-client
+prefix reuse is not yet established; do not assume a follow-up avoids full
+prefill. Public-file intermediate numerical differences remain under
+qualification even where decoded rows and final predictions agree.
+
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
-and accepts 1-8 on every family. `--kv-cache-budget` is different: it is one shared
+and accepts 1-8 on supported generic serving families; experimental families
+have narrower slot limits. `--kv-cache-budget` is different: it is one shared
 physical-residency ceiling used for admission as active slots retain KV state.
 Thus `--ctx 262144 --max-slots 4` advertises 262,144 tokens to every slot, while
 `--kv-cache-budget 8GiB` limits their aggregate physical growth.
@@ -352,7 +387,8 @@ or active-slot memory.
 
 The precedence is CLI, `[serve]` in `$HOME/.hf2q/config.toml`, then the model or
 built-in default. When both `--ctx` and `[serve] ctx` are absent, hf2q uses the
-maximum declared by that model's GGUF. A requested context above the declared
+maximum declared by that model's GGUF, except the experimental Inkling
+memory-selected default described above. A requested context above the declared
 maximum fails before tensor loading; it is never silently clamped. Setup leaves
 `ctx` absent unless the operator intentionally edits in a global cap.
 

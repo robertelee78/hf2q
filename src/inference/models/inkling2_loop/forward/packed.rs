@@ -55,6 +55,7 @@ impl<'a> ProfileTarget<'a> {
             // The overlay digest covers the physical plan, source, imatrix and arithmetic.
             let bank = Rc::new(Bank {
                 identity: sha256.to_owned(),
+                tokenizer_identity: None,
                 shared,
                 layers,
                 depth: Some(state::ordered::gate::Controller::new(d)?),

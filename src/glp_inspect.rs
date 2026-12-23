@@ -21,7 +21,7 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
             let gguf = crate::inference::gguf_storage::open(path)?;
             let finding = identify(&gguf)?;
             let verdict = judge(&bytes, &gguf, &finding)?;
-            Ok((finding.text, verdict.problems, verdict.warning))
+            Ok((finding.text, [verdict.problems, verdict.private].concat(), verdict.warning))
         })
         .transpose()
         .context("target model inspection failed")?;

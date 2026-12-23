@@ -467,6 +467,17 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     .map_err(|error| AppError::Input(error.into()))?;
             }
             if let Some(family) = &args.experimental_family {
+                if family == arch::entries::inkling2_loop::ENTRY.arch
+                    && matches!(args.quant.as_deref(), Some("Q8_0" | "NVFP4"))
+                {
+                    return convert::arch::inkling2_loop::convert_public(
+                        args.hf_dir.as_deref().expect("clap requires hf_dir"),
+                        args.quant.as_deref().expect("clap requires quant"),
+                        args.output.as_deref().expect("clap requires output"),
+                        args.text_only,
+                        args.dry_run,
+                    ).map_err(AppError::Input);
+                }
                 let convert = if family == arch::entries::inkling2_loop::ENTRY.arch {
                     convert::arch::inkling2_loop::convert
                 } else {

@@ -8,6 +8,7 @@ mod tests;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
+pub(crate) use launch::check_gate;
 pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;
@@ -67,7 +68,7 @@ pub(crate) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
         "{WITHHELD}"
     );
     if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+        super::api::inkling::check_gate()?;
     }
     Ok(())
 }

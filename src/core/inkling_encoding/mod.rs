@@ -1,5 +1,6 @@
 //! Inkling 2 Mini's native token protocol. Templates are export data, never executable input.
 //! Only the renderer inserts controls. The tokenizer's other 966 model rows have no text meaning.
+mod gguf;
 mod json;
 mod parser;
 mod render;
@@ -58,7 +59,18 @@ pub(crate) fn asset(root: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub struct InklingTokenizer(CoreBPE);
+enum Encoding {
+    Source(CoreBPE),
+    Public {
+        tokenizer: tokenizers::Tokenizer,
+        spellings: Vec<Vec<u8>>,
+    },
+}
+
+pub struct InklingTokenizer {
+    encoding: Encoding,
+    identity: String,
+}
 
 impl InklingTokenizer {
     pub fn load(root: &Path) -> Result<Self> {
@@ -75,13 +87,17 @@ impl InklingTokenizer {
         let config: Value = serde_json::from_slice(&asset(root, "tokenizer_config.json")?)?;
         let flat = asset(root, "tiktoken/tokenizer.model")?;
         let mut lines = std::str::from_utf8(&flat)?.lines();
+        let mut identity = Sha256::new_with_prefix(b"inkling2-corebpe-v1");
+        gguf::hash_field(&mut identity, regex.as_bytes());
         let mut next = |id: u32| -> Result<Vec<u8>> {
             let (data, rank) = lines
                 .next()
                 .and_then(|line| line.split_once(' '))
                 .context("missing Inkling rank")?;
             ensure!(rank.parse::<u32>()? == id, "noncontiguous Inkling rank");
-            Ok(STANDARD.decode(data)?)
+            let bytes = STANDARD.decode(data)?;
+            gguf::hash_field(&mut identity, &bytes);
+            Ok(bytes)
         };
         let ranks = (0..ORDINARY)
             .map(|id| Ok((next(id)?, id)))
@@ -97,17 +113,41 @@ impl InklingTokenizer {
             })
             .collect::<Result<_>>()?;
         ensure!(lines.next().is_none(), "extra Inkling ranks");
-        Ok(Self(CoreBPE::new(ranks, reserved, regex)?))
+        Ok(Self {
+            encoding: Encoding::Source(CoreBPE::new(ranks, reserved, regex)?),
+            identity: hex::encode(identity.finalize()),
+        })
+    }
+
+    /// Identity of this instance's actual encoding and decoding semantics.
+    pub fn semantic_identity(&self) -> &str {
+        &self.identity
     }
 
     pub fn ordinary(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self.0.encode(text, &Default::default())?.0)
+        match &self.encoding {
+            Encoding::Source(bpe) => Ok(bpe.encode(text, &Default::default())?.0),
+            Encoding::Public { tokenizer, .. } => tokenizer
+                .encode(text, false)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .map_err(|error| anyhow::anyhow!("Inkling BPE: {error}")),
+        }
     }
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         ensure!(
             ids.iter().all(|&id| id < TOKENS),
             "no Inkling spelling for padded logit"
         );
-        Ok(self.0.decode_bytes(ids)?)
+        match &self.encoding {
+            Encoding::Source(bpe) => Ok(bpe.decode_bytes(ids)?),
+            Encoding::Public { spellings, .. } => {
+                let len = ids.iter().map(|&id| spellings[id as usize].len()).sum();
+                let mut bytes = Vec::with_capacity(len);
+                for &id in ids {
+                    bytes.extend_from_slice(&spellings[id as usize]);
+                }
+                Ok(bytes)
+            }
+        }
     }
 }

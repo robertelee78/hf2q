@@ -1,0 +1,815 @@
+//! Ordinary public GGUF experts: immutable mapped storage and lane-private F32 arithmetic.
+use super::{alloc, E, H, K, S};
+use anyhow::{ensure, Context, Result};
+use mlx_native::ggml_capability::{
+    ggml_capability, ggml_expert_bytes, ggml_matrix_bytes, ggml_packed_row_bytes, ExpertMmSchedule,
+    GgmlCapabilityRequest, GgmlExpertInputLayout, GgmlExpertShape, GgmlInvocation,
+    GgmlRoutingPolicy, GgmlScratchRequirement, GgmlWorkloadClass, GGML_CAPABILITY_SCHEMA_VERSION,
+};
+use mlx_native::gguf::GgufMappedTensorSet;
+use mlx_native::ops::dense_matmul_id::{
+    dense_matmul_id, dense_matmul_id_capability, DenseMatmulIdInputLayout,
+    DenseMatmulIdMultiplicity, DenseMatmulIdParams, DenseMatmulIdRoute,
+};
+use mlx_native::ops::encode_helpers::{as_bytes, KernelArg};
+use mlx_native::ops::quantized_matmul_ggml::{
+    quantized_matmul_ggml_with_policy, GgmlQuantizedMatmulParams,
+};
+use mlx_native::ops::quantized_matmul_id_ggml::{
+    quantized_matmul_id_ggml_pooled_with_policy, quantized_matmul_id_nvfp4_pooled,
+    GgmlQuantizedMatmulIdParams, IdMmScratch,
+};
+use mlx_native::{
+    metal, CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice,
+};
+
+const SHADER: &str = include_str!("public.metal");
+
+fn scalar(kind: GgmlType) -> Option<DType> {
+    match kind {
+        GgmlType::F32 => Some(DType::F32),
+        GgmlType::F16 => Some(DType::F16),
+        GgmlType::BF16 => Some(DType::BF16),
+        _ => None,
+    }
+}
+
+fn row_bytes(kind: GgmlType, k: usize) -> Result<u64> {
+    match scalar(kind) {
+        Some(dtype) => Ok((k * dtype.size_of()) as u64),
+        None => Ok(ggml_packed_row_bytes(kind, k as u32)?),
+    }
+}
+
+fn scalar_params(rows: u32, n: usize, k: usize, slots: u32, stride: u64) -> DenseMatmulIdParams {
+    DenseMatmulIdParams {
+        m: rows,
+        n: n as u32,
+        k: k as u32,
+        top_k: slots,
+        n_experts: E as u32,
+        expert_stride_bytes: stride,
+        input_layout: DenseMatmulIdInputLayout::SharedPerToken,
+        id_multiplicity: DenseMatmulIdMultiplicity::DistinctPerToken,
+        route: DenseMatmulIdRoute::Direct,
+    }
+}
+
+fn request(
+    kind: GgmlType,
+    rows: u32,
+    n: usize,
+    k: usize,
+    slots: u32,
+    stride: u64,
+    routing: GgmlRoutingPolicy,
+) -> GgmlCapabilityRequest {
+    GgmlCapabilityRequest {
+        schema_version: GGML_CAPABILITY_SCHEMA_VERSION,
+        invocation: GgmlInvocation::ExpertPooled {
+            shape: GgmlExpertShape {
+                n_tokens: rows,
+                n: n as u32,
+                k: k as u32,
+                top_k: slots,
+                n_experts: E as u32,
+                expert_stride_bytes: stride,
+                ids_are_distinct_per_token: true,
+                ids_within_expert_range: true,
+            },
+            input_layout: GgmlExpertInputLayout::SharedPerToken,
+        },
+        ggml_type: kind,
+        workload: if rows == 1 {
+            GgmlWorkloadClass::DecodeSingle
+        } else {
+            GgmlWorkloadClass::Prompt
+        },
+        routing,
+    }
+}
+
+struct Bank {
+    weights: MlxBuffer,
+    outer: Option<MlxBuffer>,
+    kind: GgmlType,
+    stride: u64,
+    n: usize,
+    k: usize,
+    owned_bytes: usize,
+}
+
+impl Bank {
+    fn directory(
+        file: &GgufFile,
+        name: &str,
+        n: usize,
+        k: usize,
+        joined: bool,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<u64> {
+        let info = file
+            .tensor_info(name)
+            .with_context(|| format!("missing public expert {name}"))?;
+        ensure!(
+            info.shape == [E, n, k],
+            "invalid public expert shape for {name}"
+        );
+        let stride = row_bytes(info.ggml_type, k)? * n as u64;
+        ensure!(
+            info.byte_len as u64 == E as u64 * stride,
+            "invalid expert extent for {name}"
+        );
+        let rows = if joined { n / 2 } else { n };
+        if let Some(dtype) = scalar(info.ggml_type) {
+            let cap =
+                dense_matmul_id_capability(dtype, &scalar_params(1, rows, k, S as u32, stride))?;
+            ensure!(
+                cap.required_weight_bytes <= info.byte_len,
+                "short scalar expert {name}"
+            );
+        } else if info.ggml_type == GgmlType::NVFP4 {
+            let required =
+                ggml_expert_bytes(info.ggml_type, E as u32, rows as u32, k as u32, stride)?;
+            ensure!(
+                required <= info.byte_len as u64,
+                "short NVFP4 expert {name}"
+            );
+            let scale = format!(
+                "{}.scale",
+                name.strip_suffix(".weight")
+                    .context("expert weight suffix")?
+            );
+            if let Some(info) = file.tensor_info(&scale) {
+                ensure!(
+                    info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
+                    "{scale}: public NVFP4 scale requires F32 [128]"
+                );
+            }
+        } else {
+            let cap = ggml_capability(request(
+                info.ggml_type,
+                1,
+                rows,
+                k,
+                S as u32,
+                stride,
+                routing,
+            ));
+            ensure!(
+                cap.executable,
+                "unsupported public expert {name}: {}",
+                cap.diagnostic
+            );
+        }
+        Ok(stride)
+    }
+
+    fn load(
+        d: &MlxDevice,
+        file: &GgufFile,
+        mapped: &GgufMappedTensorSet<'_>,
+        name: &str,
+        n: usize,
+        k: usize,
+        joined: bool,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<(Self, usize)> {
+        let stride = Self::directory(file, name, n, k, joined, routing)?;
+        let info = file
+            .tensor_info(name)
+            .context("validated public expert disappeared")?;
+        let mut owned_bytes = 0;
+        let bank = Self {
+            weights: mapped.load_tensor(name)?,
+            outer: if info.ggml_type == GgmlType::NVFP4 {
+                // This validates the public association, including finite direct multipliers.
+                let factors = file.nvfp4_scale(name)?;
+                let scale = format!(
+                    "{}.scale",
+                    name.strip_suffix(".weight")
+                        .context("expert weight suffix")?
+                );
+                Some(if file.tensor_info(&scale).is_some() {
+                    mapped.load_tensor(&scale)?
+                } else {
+                    let mut outer = alloc(d, DType::F32, &[E])?;
+                    owned_bytes = outer.data_byte_len();
+                    outer.as_mut_slice::<f32>()?.copy_from_slice(&factors);
+                    outer
+                })
+            } else {
+                None
+            },
+            kind: info.ggml_type,
+            stride,
+            n: if joined { n / 2 } else { n },
+            k,
+            owned_bytes,
+        };
+        bank.validate(1, S as u32, routing)?;
+        let bytes =
+            info.byte_len + bank.outer.as_ref().map_or(0, MlxBuffer::data_byte_len) - owned_bytes;
+        Ok((bank, bytes))
+    }
+
+    fn half(&self, offset_rows: usize) -> Result<Self> {
+        let offset = offset_rows as u64 * row_bytes(self.kind, self.k)?;
+        let elements =
+            (self.weights.data_byte_len() - offset as usize) / self.weights.dtype().size_of();
+        Ok(Self {
+            weights: self.weights.slice_view(offset, elements),
+            outer: self.outer.clone(),
+            kind: self.kind,
+            stride: self.stride,
+            n: self.n,
+            k: self.k,
+            owned_bytes: 0,
+        })
+    }
+
+    fn validate(&self, rows: u32, slots: u32, routing: GgmlRoutingPolicy) -> Result<()> {
+        if let Some(dtype) = scalar(self.kind) {
+            let cap = dense_matmul_id_capability(
+                dtype,
+                &scalar_params(rows, self.n, self.k, slots, self.stride),
+            )?;
+            ensure!(
+                cap.required_weight_bytes <= self.weights.data_byte_len(),
+                "short scalar expert view"
+            );
+        } else if self.kind == GgmlType::NVFP4 {
+            // The dedicated public NVFP4 ID API is newer than the generic
+            // capability vocabulary. Validate its real byte/outer contract,
+            // never substitute another codec to obtain a capability receipt.
+            let bytes = ggml_expert_bytes(
+                self.kind,
+                E as u32,
+                self.n as u32,
+                self.k as u32,
+                self.stride,
+            )?;
+            ensure!(
+                bytes <= self.weights.data_byte_len() as u64 && self.outer.is_some(),
+                "invalid public NVFP4 expert view"
+            );
+        } else {
+            let cap = ggml_capability(request(
+                self.kind,
+                rows,
+                self.n,
+                self.k,
+                slots,
+                self.stride,
+                routing,
+            ));
+            ensure!(
+                cap.executable,
+                "unsupported public expert role {:?}, N={}, K={}: {:?}",
+                self.kind,
+                self.n,
+                self.k,
+                cap.rejection_code
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        input: &MlxBuffer,
+        ids: &MlxBuffer,
+        output: &MlxBuffer,
+        scratch: &mut IdMmScratch,
+        rows: u32,
+        slots: u32,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<()> {
+        if scalar(self.kind).is_some() {
+            dense_matmul_id(
+                e,
+                r,
+                d,
+                &self.weights,
+                input,
+                ids,
+                output,
+                None,
+                &scalar_params(rows, self.n, self.k, slots, self.stride),
+            )?;
+        } else {
+            let params = GgmlQuantizedMatmulIdParams {
+                n_tokens: rows,
+                top_k: slots,
+                n: self.n as u32,
+                k: self.k as u32,
+                n_experts: E as u32,
+                expert_stride: self.stride,
+                ggml_type: self.kind,
+            };
+            if let Some(outer) = &self.outer {
+                quantized_matmul_id_nvfp4_pooled(
+                    e,
+                    r,
+                    d,
+                    input,
+                    &self.weights,
+                    outer,
+                    ids,
+                    output,
+                    scratch,
+                    &params,
+                    &routing,
+                )?;
+            } else {
+                quantized_matmul_id_ggml_pooled_with_policy(
+                    e,
+                    r,
+                    d,
+                    input,
+                    &self.weights,
+                    ids,
+                    output,
+                    scratch,
+                    &params,
+                    &routing,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Layer {
+    gate: Bank,
+    up: Bank,
+    down: Bank,
+    router: MlxBuffer,
+    router_type: GgmlType,
+    bias: MlxBuffer,
+    routing: GgmlRoutingPolicy,
+    mapped_bytes: usize,
+}
+
+impl Layer {
+    /// Complete expert directory preflight; never reads tensor payloads or scales.
+    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<()> {
+        ensure!(physical < 24, "invalid public expert physical layer");
+        let routing = mlx_native::ggml_routing_policy_from_environment();
+        let name = |suffix| format!("blk.{physical}.{suffix}");
+        let joined = name("ffn_gate_up_exps.weight");
+        if file.tensor_info(&joined).is_some() {
+            Bank::directory(file, &joined, 2 * H, K, true, routing)?;
+        } else {
+            Bank::directory(file, &name("ffn_gate_exps.weight"), H, K, false, routing)?;
+            Bank::directory(file, &name("ffn_up_exps.weight"), H, K, false, routing)?;
+        }
+        Bank::directory(file, &name("ffn_down_exps.weight"), K, H, false, routing)?;
+        Self::router_directory(file, physical, routing)?;
+        Ok(())
+    }
+
+    fn router_directory(
+        file: &GgufFile,
+        physical: usize,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<GgmlType> {
+        let router_name = format!("blk.{physical}.ffn_gate_inp.weight");
+        let info = file
+            .tensor_info(&router_name)
+            .context("missing public router")?;
+        ensure!(
+            info.shape == [E, K]
+                && info.byte_len as u64 == E as u64 * row_bytes(info.ggml_type, K)?,
+            "public router requires complete [128,2304] storage"
+        );
+        if scalar(info.ggml_type).is_none() {
+            let cap = ggml_capability(GgmlCapabilityRequest {
+                schema_version: GGML_CAPABILITY_SCHEMA_VERSION,
+                invocation: GgmlInvocation::DenseAuto {
+                    m: 1,
+                    n: E as u32,
+                    k: K as u32,
+                },
+                ggml_type: info.ggml_type,
+                workload: GgmlWorkloadClass::DecodeSingle,
+                routing,
+            });
+            ensure!(
+                cap.executable,
+                "unsupported public router storage: {}",
+                cap.diagnostic
+            );
+        }
+        let bias_name = format!("blk.{physical}.exp_probs_b.bias");
+        let bias = file
+            .tensor_info(&bias_name)
+            .context("missing public router correction")?;
+        ensure!(
+            bias.shape == [E] && bias.ggml_type == GgmlType::F32 && bias.byte_len == E * 4,
+            "public router correction requires F32 [128]"
+        );
+        Ok(info.ggml_type)
+    }
+
+    pub fn load(
+        d: &MlxDevice,
+        file: &GgufFile,
+        physical: usize,
+        mapped: &GgufMappedTensorSet<'_>,
+    ) -> Result<Self> {
+        ensure!(physical < 24, "invalid public expert physical layer");
+        let routing = mlx_native::ggml_routing_policy_from_environment();
+        let name = |suffix| format!("blk.{physical}.{suffix}");
+        let joined = name("ffn_gate_up_exps.weight");
+        let (gate, up, bytes) = if file.tensor_info(&joined).is_some() {
+            let (gate, bytes) = Bank::load(d, file, mapped, &joined, 2 * H, K, true, routing)?;
+            let up = gate.half(H)?;
+            (gate, up, bytes)
+        } else {
+            let (gate, a) = Bank::load(
+                d,
+                file,
+                mapped,
+                &name("ffn_gate_exps.weight"),
+                H,
+                K,
+                false,
+                routing,
+            )?;
+            let (up, b) = Bank::load(
+                d,
+                file,
+                mapped,
+                &name("ffn_up_exps.weight"),
+                H,
+                K,
+                false,
+                routing,
+            )?;
+            (gate, up, a + b)
+        };
+        let (down, down_bytes) = Bank::load(
+            d,
+            file,
+            mapped,
+            &name("ffn_down_exps.weight"),
+            K,
+            H,
+            false,
+            routing,
+        )?;
+        let router_name = name("ffn_gate_inp.weight");
+        let bias_name = name("exp_probs_b.bias");
+        let router_type = Self::router_directory(file, physical, routing)?;
+        let router = mapped.load_tensor(&router_name)?;
+        let bias = mapped.load_tensor(&bias_name)?;
+        let mapped_bytes = bytes + down_bytes + router.data_byte_len() + bias.data_byte_len();
+        Ok(Self {
+            gate,
+            up,
+            down,
+            router,
+            router_type,
+            bias,
+            routing,
+            mapped_bytes,
+        })
+    }
+
+    /// Logical immutable mapped bytes; joined half views are counted only once.
+    /// The model's shared mapped-set plan, not this sum, owns page rounding.
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    /// Anonymous immutable bytes, only unity factors for NVFP4 without a scale tensor.
+    pub fn owned_bytes(&self) -> usize {
+        self.gate.owned_bytes + self.up.owned_bytes + self.down.owned_bytes
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    rows: u32,
+    stride: u32,
+    lanes: u32,
+    input_kind: u32,
+    router_kind: u32,
+    valid: [u32; 4],
+}
+
+fn kind(dtype: DType) -> Result<u32> {
+    match dtype {
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(2),
+        _ => anyhow::bail!("invalid public MoE scalar dtype {dtype:?}"),
+    }
+}
+
+fn rows(stride: u32, valid: &[u32]) -> Result<usize> {
+    mlx_native::ops::inkling_expert::Batch::new(stride, valid)?;
+    Ok(stride as usize * valid.len())
+}
+
+fn schedule_bytes(rows: usize) -> Result<usize> {
+    // Match IdMmScratch::alloc_with_top_k(E, rows*S, 1): capacity covers both
+    // W13's [rows,8] routes and flattened W2's [rows*8,1] routes.
+    let tokens = u32::try_from(
+        rows.checked_mul(S)
+            .context("public route extent overflow")?,
+    )?;
+    let mut htpe = 0;
+    let mut hids = 0;
+    for schedule in [
+        ExpertMmSchedule::UniformGrid,
+        ExpertMmSchedule::CompactTiles,
+    ] {
+        let routing = GgmlRoutingPolicy {
+            expert_mm_threshold: 1,
+            expert_mm_schedule: schedule,
+            ..Default::default()
+        };
+        let cap = ggml_capability(request(
+            GgmlType::Q8_0,
+            tokens,
+            K,
+            H,
+            1,
+            ggml_matrix_bytes(GgmlType::Q8_0, K as u32, H as u32)?,
+            routing,
+        ));
+        ensure!(
+            cap.executable,
+            "cannot size public expert routing scratch: {}",
+            cap.diagnostic
+        );
+        let GgmlScratchRequirement::ExpertMm {
+            htpe_bytes,
+            hids_bytes,
+            ..
+        } = cap.scratch
+        else {
+            anyhow::bail!("missing public expert routing scratch contract");
+        };
+        htpe = htpe.max(usize::try_from(htpe_bytes)?);
+        hids = hids.max(usize::try_from(hids_bytes)?);
+    }
+    Ok(htpe + hids)
+}
+
+struct Kernels {
+    input: metal::ComputePipelineState,
+    router: metal::ComputePipelineState,
+    top8: metal::ComputePipelineState,
+    activation: metal::ComputePipelineState,
+    reduce: metal::ComputePipelineState,
+}
+
+impl Kernels {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
+        let mut pipeline = |name: &str| -> Result<metal::ComputePipelineState> {
+            r.try_register_source(name, SHADER)?;
+            Ok(r.get_pipeline(name, d.metal_device())?.clone())
+        };
+        Ok(Self {
+            input: pipeline("inkling_public_input")?,
+            router: pipeline("inkling_public_router")?,
+            top8: pipeline("inkling_public_top8")?,
+            activation: pipeline("inkling_public_activation")?,
+            reduce: pipeline("inkling_public_reduce")?,
+        })
+    }
+}
+
+pub struct Workspace {
+    pub(crate) input: MlxBuffer,
+    pub(crate) logits: MlxBuffer,
+    pub(crate) ids: MlxBuffer,
+    pub(crate) weights: MlxBuffer,
+    pub(crate) gate: MlxBuffer,
+    pub(crate) up: MlxBuffer,
+    pub(crate) mid: MlxBuffer,
+    pub(crate) down: MlxBuffer,
+    pub(crate) accumulated: MlxBuffer,
+    scratch: IdMmScratch,
+    rows: usize,
+    trace_input: Option<MlxBuffer>,
+    kernels: Option<Kernels>,
+}
+
+impl Workspace {
+    /// Exact payload, including the reusable F32 input, excluding caller U32 status.
+    pub fn bytes(stride: u32, valid: &[u32]) -> Result<usize> {
+        let rows = rows(stride, valid)?;
+        let planes = rows
+            .checked_mul(4 * (2 * K + E + 2 * S + 3 * S * H + S * K))
+            .context("public workspace size overflow")?;
+        planes
+            .checked_add(schedule_bytes(rows)?)
+            .context("public workspace size overflow")
+    }
+
+    pub fn new(d: &MlxDevice, stride: u32, valid: &[u32], allowance: usize) -> Result<Self> {
+        ensure!(
+            Self::bytes(stride, valid)? <= allowance,
+            "public expert workspace exceeds admission"
+        );
+        let rows = rows(stride, valid)?;
+        Ok(Self {
+            input: alloc(d, DType::F32, &[rows, K])?,
+            logits: alloc(d, DType::F32, &[rows, E])?,
+            ids: alloc(d, DType::U32, &[rows, S])?,
+            weights: alloc(d, DType::F32, &[rows, S])?,
+            gate: alloc(d, DType::F32, &[rows * S, H])?,
+            up: alloc(d, DType::F32, &[rows * S, H])?,
+            mid: alloc(d, DType::F32, &[rows * S, H])?,
+            down: alloc(d, DType::F32, &[rows * S, K])?,
+            accumulated: alloc(d, DType::F32, &[rows, K])?,
+            scratch: IdMmScratch::alloc_with_top_k(d, E as u32, u32::try_from(rows * S)?, 1)?,
+            rows,
+            trace_input: None,
+            kernels: None,
+        })
+    }
+
+    pub(crate) fn trace_input(&self) -> Result<&MlxBuffer> {
+        self.trace_input
+            .as_ref()
+            .context("public MoE has not encoded an input")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        layer: &Layer,
+        stride: u32,
+        valid: &[u32],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        ensure!(
+            rows(stride, valid)? == self.rows && input.element_count() == self.rows * K,
+            "public expert workspace shape mismatch"
+        );
+        ensure!(
+            status.dtype() == DType::U32 && status.element_count() == 1,
+            "invalid public expert status"
+        );
+        let mut p = Params {
+            rows: self.rows as u32,
+            stride,
+            lanes: valid.len() as u32,
+            input_kind: kind(input.dtype())?,
+            router_kind: scalar(layer.router_type)
+                .map(kind)
+                .transpose()?
+                .unwrap_or(0),
+            valid: [0; 4],
+        };
+        p.valid[..valid.len()].copy_from_slice(valid);
+        // Scratch and these retained pipelines belong to the same worker/device.
+        if self.kernels.is_none() {
+            self.kernels = Some(Kernels::new(r, d)?);
+        }
+        let kernels = self
+            .kernels
+            .as_ref()
+            .context("missing public MoE pipelines")?;
+        let input = if input.dtype() != DType::F32 || valid.iter().any(|&n| n != stride) {
+            dispatch(
+                e,
+                &kernels.input,
+                &p,
+                &[input, &self.input, status],
+                self.rows * K,
+                128,
+            )?;
+            &self.input
+        } else {
+            input
+        };
+        self.trace_input = Some(input.clone());
+        if scalar(layer.router_type).is_some() {
+            dispatch(
+                e,
+                &kernels.router,
+                &p,
+                &[input, &layer.router, &self.logits, status],
+                self.rows * E * 32,
+                32,
+            )?;
+        } else {
+            quantized_matmul_ggml_with_policy(
+                e,
+                r,
+                d,
+                input,
+                &layer.router,
+                &self.logits,
+                &GgmlQuantizedMatmulParams {
+                    m: self.rows as u32,
+                    n: E as u32,
+                    k: K as u32,
+                    ggml_type: layer.router_type,
+                },
+                &layer.routing,
+            )?;
+        }
+        dispatch(
+            e,
+            &kernels.top8,
+            &p,
+            &[&self.logits, &layer.bias, &self.ids, &self.weights, status],
+            self.rows * 32,
+            32,
+        )?;
+        layer.gate.encode(
+            e,
+            r,
+            d,
+            input,
+            &self.ids,
+            &self.gate,
+            &mut self.scratch,
+            self.rows as u32,
+            S as u32,
+            layer.routing,
+        )?;
+        layer.up.encode(
+            e,
+            r,
+            d,
+            input,
+            &self.ids,
+            &self.up,
+            &mut self.scratch,
+            self.rows as u32,
+            S as u32,
+            layer.routing,
+        )?;
+        dispatch(
+            e,
+            &kernels.activation,
+            &p,
+            &[&self.gate, &self.up, &self.mid, status],
+            self.rows * S * H,
+            128,
+        )?;
+        layer.down.encode(
+            e,
+            r,
+            d,
+            &self.mid,
+            &self.ids,
+            &self.down,
+            &mut self.scratch,
+            (self.rows * S) as u32,
+            1,
+            layer.routing,
+        )?;
+        dispatch(
+            e,
+            &kernels.reduce,
+            &p,
+            &[&self.down, &self.weights, &self.accumulated, status],
+            self.rows * K,
+            128,
+        )?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch(
+    e: &mut CommandEncoder,
+    pipeline: &metal::ComputePipelineStateRef,
+    p: &Params,
+    buffers: &[&MlxBuffer],
+    threads: usize,
+    group: usize,
+) -> Result<()> {
+    let mut args: [(u64, KernelArg<'_>); 6] =
+        std::array::from_fn(|_| (0, KernelArg::Bytes(as_bytes(p))));
+    for (i, buffer) in buffers.iter().enumerate() {
+        args[i + 1] = ((i + 1) as u64, KernelArg::Buffer(buffer));
+    }
+    e.memory_barrier();
+    e.encode_threadgroups_with_args(
+        pipeline,
+        &args[..buffers.len() + 1],
+        metal::MTLSize::new(threads.div_ceil(group) as u64, 1, 1),
+        metal::MTLSize::new(group as u64, 1, 1),
+    );
+    e.memory_barrier();
+    Ok(())
+}
