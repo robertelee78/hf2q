@@ -196,7 +196,8 @@ pub(super) fn scratch_bytes(slots: u32, rows: u64) -> u64 {
     const ATTENTION: u64 = 512 * (WIDTH * (TILES + 3) + 16 * (TILES + TILES - 1 + 3)) * 4;
     const AXIS: u64 = 3 * TOKENS * 32 * 4;
     // Each lane retains its own BF16 patch inputs, token types and spans.
-    const PATCHES: u64 = RESERVED_IMAGES as u64 * ROWS * 588 * 2;
+    // One more is in work.
+    const PATCHES: u64 = (RESERVED_IMAGES as u64 + 1) * ROWS * 588 * 2;
     let images = (rows / TOKENS + 2).max(RESERVED_IMAGES as u64);
     let lane = PATCHES + images * TOKENS * (1 + 5120 * 2);
     BLOCK + ATTENTION + AXIS + u64::from(slots) * lane

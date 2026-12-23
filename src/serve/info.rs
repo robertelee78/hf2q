@@ -447,7 +447,7 @@ fn inspect(
                 if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
                     *max_slots = plan.envelope.slots;
                 }
-                v41_vision = prepared.vision_summary(plan.envelope.slots);
+                v41_vision = prepared.vision_summary(&plan.envelope);
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
             let capacity = host.capacity(&plan)?;

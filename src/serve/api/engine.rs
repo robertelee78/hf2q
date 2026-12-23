@@ -17361,6 +17361,8 @@ fn recover_gemma4_slot_after_cancellation(
         && live_token_count == retained_tokens.len()
         && validate_gemma4_slot_cursor(guard, handle.slot_id, live_token_count).is_ok()
     {
+        // The rows stay, and so does what says which pictures they hold.
+        *prompt_anchor = prompt_anchor.take().or(rollback_anchor);
         return Ok(());
     }
 
