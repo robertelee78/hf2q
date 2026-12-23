@@ -1,6 +1,7 @@
 //! Journal only live ring cells a causal prompt tile can overwrite. Keep
 //! the older single-step trim point intact until all visits have finished.
 use super::*;
+use rayon::prelude::*;
 
 pub(in super::super) struct Span {
     start: usize,
@@ -15,6 +16,7 @@ impl Span {
     pub(in super::super) fn begin(
         t: &mut Target<'_>,
         mut inputs: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
+        mut saved: Vec<u16>,
     ) -> Result<Self> {
         let start = t.cursor;
         let n = inputs.len();
@@ -29,7 +31,15 @@ impl Span {
             .flatten()
             .map(|r| r.len())
             .sum();
-        let mut saved = allocate(cells)?;
+        // Reused across the tiles of a prompt, so only the first one grows it.
+        if saved.len() < cells {
+            saved
+                .try_reserve_exact(cells - saved.len())
+                .context("Inkling history allocation")?;
+        }
+        saved.resize(cells, 0);
+        let mut copies = Vec::with_capacity(4 * t.slots.len());
+        let mut rest = saved.as_mut_slice();
         let mut history = Vec::with_capacity(t.slots.len());
         let mut planes = Vec::with_capacity(6);
         let trim = &mut t.state.staging;
@@ -42,9 +52,12 @@ impl Span {
             // The last four writers may instead come from this tile.
             slot.destinations(end, false, &mut planes)?;
             for (i, ((plane, rs), r)) in planes.drain(..).zip(bands).zip(undo).enumerate() {
+                let plane: &[u16] = plane;
                 for band in rs {
                     if !band.is_empty() {
-                        saved.extend_from_slice(&plane[band]);
+                        let (part, tail) = std::mem::take(&mut rest).split_at_mut(band.len());
+                        rest = tail;
+                        copies.push((part, &plane[band]));
                     }
                 }
                 if i == 2 {
@@ -57,6 +70,9 @@ impl Span {
                 }
             }
         }
+        copies
+            .into_par_iter()
+            .for_each(|(part, band)| part.copy_from_slice(band));
         t.state.dirty = true;
         Ok(Self {
             start,
@@ -105,7 +121,8 @@ impl Span {
         Ok(())
     }
 
-    pub(in super::super) fn publish(self, t: &mut Target<'_>) {
+    /// Returns the undo storage for the next tile.
+    pub(in super::super) fn publish(self, t: &mut Target<'_>) -> Vec<u16> {
         t.state.previous = Some(self.previous);
         t.state.prefix = self.prefix;
         std::mem::swap(&mut t.state.staging, &mut t.state.undo);
@@ -114,5 +131,6 @@ impl Span {
             slot.settle(self.end);
         }
         t.state.dirty = false;
+        self.saved
     }
 }
