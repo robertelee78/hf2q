@@ -85,6 +85,19 @@ pub(crate) struct Request {
     pub kv_budget: Option<u64>,
 }
 
+impl Request {
+    pub fn serving(config: &crate::serve::multi_model::EngineConfig) -> Self {
+        let mode = crate::serve::deepseek41_mode(config.engine_mode);
+        Self {
+            slots: crate::serve::deepseek41_slots(mode),
+            slots_set: !config.slots_by_default,
+            context_set: config.requested_context.is_some(),
+            persistent: config.kv_persist_dir.is_some(),
+            kv_budget: config.kv_cache_budget_bytes,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Shape {
     context: u32,
@@ -123,36 +136,42 @@ impl Prepared {
         crate::inference::models::route_default::audit_text(&self.routes.audit())
     }
 
-    /// The shapes worth trying, best first. Defaults shrink before drafting is
-    /// given up, and quantized matrices stay as stored only as a last resort.
+    /// The shapes worth trying, best first. Defaults shrink to 128K and one
+    /// conversation before dense matrices stay as stored, and those before
+    /// drafting is given up. Shorter contexts are the last resort.
     fn shapes(&self, want: &Request) -> Vec<Shape> {
-        const FLOOR: u32 = 131_072;
+        const LONG: u32 = 131_072;
         let context_set = want.context_set || self.graft.is_some();
-        let contexts = [self.context, 524_288, 262_144, FLOOR].into_iter().enumerate()
-            .filter(|&(i, context)| i == 0 || (!context_set && context < self.context))
-            .map(|(_, context)| context);
-        // At each number of conversations, the longest context that fits.
-        let sizes: Vec<_> = [want.slots, 2, 1].into_iter().enumerate()
-            .filter(|&(i, slots)| i == 0 || (!want.slots_set && slots < want.slots))
-            .flat_map(|(_, slots)| contexts.clone().map(move |context| (context, slots)))
+        let asked = self.context;
+        let halves = std::iter::successors(Some(524_288u32), |context| Some(context / 2))
+            .take_while(|&context| context >= self.cfg.sliding_window)
+            .filter(|&context| !context_set && context < asked);
+        let (long, short): (Vec<_>, Vec<_>) = halves.partition(|&context| context >= LONG);
+        let slots: Vec<_> = [2, 1].into_iter()
+            .filter(|&slots| !want.slots_set && slots < want.slots)
             .collect();
-        let (least, _) = *sizes.last().expect("the requested size");
-        let shape = |draft, stored_dense| move |&(context, slots): &(u32, u32)| {
-            Shape { context, slots, draft, stored_dense }
+        let slots = [vec![want.slots], slots].concat();
+        let drafts: &[bool] = match (self.routes.speculation.value, self.routes.automatic_draft()) {
+            (true, true) => &[true, false],
+            (true, false) => &[true],
+            (false, _) => &[false],
         };
+        let modes: Vec<_> = drafts.iter()
+            .flat_map(|&draft| [(draft, false), (draft, true)])
+            .collect();
         let mut shapes = Vec::new();
-        if self.routes.speculation.value {
-            shapes.extend(sizes.iter().map(shape(true, false)));
-            if !self.routes.automatic_draft() {
-                return shapes;
+        for &(draft, stored_dense) in &modes {
+            for &slots in &slots {
+                for &context in std::iter::once(&asked).chain(&long) {
+                    shapes.push(Shape { context, slots, draft, stored_dense });
+                }
             }
         }
-        shapes.extend(sizes.iter().map(shape(false, false)));
-        shapes.extend(sizes.iter().map(shape(false, true)));
-        if !context_set {
-            let slots = sizes.last().expect("the requested size").1;
-            shapes.extend([65_536, 32_768].into_iter().filter(|&context| context < least)
-                .map(|context| Shape { context, slots, draft: false, stored_dense: true }));
+        let slots = *slots.last().expect("the requested slots");
+        for context in short {
+            for &(draft, stored_dense) in &modes {
+                shapes.push(Shape { context, slots, draft, stored_dense });
+            }
         }
         shapes
     }
@@ -173,6 +192,7 @@ impl Prepared {
         let asked = self.context;
         let mut drafting = None;
         let mut last = None;
+        let mut limit = "memory";
         for shape in self.shapes(want) {
             let plan = self.plan(gguf, shape, glp)?;
             let budget = want.kv_budget.filter(|&b| b != 0 && b < plan.planned_kv_bytes);
@@ -187,6 +207,9 @@ impl Prepared {
                 drafting = Some(if budget.is_some() { "kv-budget" } else { "memory-capacity" });
             }
             let done = refused.is_none();
+            if !done {
+                limit = if budget.is_some() { "--kv-cache-budget" } else { "memory" };
+            }
             last = Some((shape, plan, refused));
             if done {
                 break;
@@ -208,7 +231,16 @@ impl Prepared {
             lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
         }
         let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
-            format!("to fit in memory this model runs with {}; set --ctx or --max-slots to choose", lowered.join(" and "))
+            let more = match limit {
+                "memory" if shape.slots > 1 => "fewer --max-slots or a smaller quantization",
+                "memory" => "a smaller quantization",
+                _ => "a larger --kv-cache-budget",
+            };
+            format!(
+                "to fit in {limit} this model runs with {}{}; {more} allows more, and --ctx and --max-slots set your own values",
+                lowered.join(" and "),
+                if shape.context < 32_768 { ", too short for most coding agents" } else { "" }
+            )
         });
         Ok(Fit { plan, refused, lowered })
     }

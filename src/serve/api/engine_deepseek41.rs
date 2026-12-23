@@ -153,26 +153,21 @@ pub(crate) fn preflight(
 /// loader then gives the reason.
 pub(crate) fn resident_weight_bytes(
     path: &Path,
-    config: Option<&crate::serve::multi_model::EngineConfig>,
+    config: &crate::serve::multi_model::EngineConfig,
 ) -> Result<u64> {
     let gguf = gguf_storage::open(path)?;
     let context = crate::serve::operator_settings::resolve_context_for_gguf(
-        &gguf, config.and_then(|c| c.requested_context),
+        &gguf, config.requested_context,
     ).map_err(anyhow::Error::msg)?;
     let mut prepared = artifact::inspect(
-        &gguf, path, Some(context.effective_tokens),
-        config.and_then(|c| c.mmproj_path.as_deref()), g6::Gpu::expected(),
-    )?.with_graft(config.and_then(|c| c.kv_graft_path.as_deref()), &gguf)?;
-    let mode = config.map_or(EngineMode::SlotAware { max_slots: 4 }, |c| c.engine_mode);
-    let want = Request {
-        slots: crate::serve::deepseek41_slots(crate::serve::deepseek41_mode(mode)),
-        slots_set: config.is_some_and(|c| !c.slots_by_default),
-        context_set: config.is_some_and(|c| c.requested_context.is_some()),
-        persistent: config.is_some_and(|c| c.kv_persist_dir.is_some()),
-        kv_budget: config.and_then(|c| c.kv_cache_budget_bytes),
-    };
+        &gguf, path, Some(context.effective_tokens), config.mmproj_path.as_deref(), g6::Gpu::expected(),
+    )?.with_graft(config.kv_graft_path.as_deref(), &gguf)?;
+    let glp = config.glp_reference.as_deref().map(|reference| {
+        let path = crate::inference::glp::resolve_glp_for_load(reference, path, ARCH_DEEPSEEK41)?;
+        crate::inference::glp::flash1017::read_policy(&path, config.glp_alpha, &gguf)
+    }).transpose()?;
     let capacity = CapacitySnapshot::for_info();
-    let fit = prepared.fit(&gguf, None, &want, |plan| {
+    let fit = prepared.fit(&gguf, glp.as_ref(), &Request::serving(config), |plan| {
         ensure!(!plan.assess(&capacity)?.violates_physical, "too little memory");
         Ok(())
     })?;
@@ -226,7 +221,7 @@ impl Deepseek41LoadedModel {
             prepared,
             glp,
             slots,
-            admission.map(|load| (load, opts)),
+            admission,
             ctx,
             started,
         )?;
@@ -258,7 +253,7 @@ impl Deepseek41LoadedModel {
         mut prepared: artifact::Prepared,
         glp: Option<crate::inference::glp::flash1017::Policy>,
         slots: u32,
-        mut admission: Option<(ServingAdmission<'_>, &LoadOptions)>,
+        mut admission: Option<ServingAdmission<'_>>,
         ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
@@ -274,23 +269,14 @@ impl Deepseek41LoadedModel {
         let on_disk_bytes = gguf_storage::file_bytes(&gguf)?;
         let model_path = prepared.first_shard.clone();
         let device = ctx.device().clone();
-        let mut want = artifact::Request {
-            slots,
-            slots_set: true,
-            context_set: true,
-            persistent: false,
-            kv_budget: None,
+        let want = match &admission {
+            Some(load) => Request::serving(load.config),
+            None => Request { slots, slots_set: true, context_set: true, persistent: false, kv_budget: None },
         };
-        if let Some((load, opts)) = &admission {
-            want.slots_set = !load.config.slots_by_default;
-            want.context_set = load.config.requested_context.is_some();
-            want.persistent = opts.kv_persist_dir.is_some();
-            want.kv_budget = load.config.kv_cache_budget_bytes;
-        }
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
         let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &mut admission {
-            Some((load, _)) => load.reserve(plan, &device),
+            Some(load) => load.reserve(plan, &device),
             None => plan.require_admission(&CapacitySnapshot::for_device(&device)?),
         })?;
         if let Some(error) = fit.refused {

@@ -887,7 +887,7 @@ impl ModelLoader<Engine> for DefaultModelLoader {
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
         let gguf = crate::inference::gguf_storage::open(path).ok()?;
         if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config).ok();
+            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?).ok();
         }
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }

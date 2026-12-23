@@ -329,13 +329,16 @@ impl Encode<'_, '_> {
             && matches!(self.weights, GraphWeights::Target(_))
             && self.packed_experts(&prefix);
         let mut operand = linear::ProjectionInput::new(input);
-        // The fused decode kernel also reads the shared expert, unquantized.
-        let fused = lossless_target
-            && ["gate", "up", "down"].iter().all(|op| {
-                self.weights
-                    .projection_ref(&format!("{prefix}.ffn_{op}_shexp.weight"))
-                    .is_ok_and(|(_, source)| source == mlx_native::GgmlType::F32)
-            });
+        // The fused decode kernel also reads the shared expert, unquantized and
+        // all three matrices in one storage.
+        let shared = ["gate", "up", "down"].map(|op| {
+            self.weights
+                .projection_ref(&format!("{prefix}.ffn_{op}_shexp.weight"))
+                .ok()
+                .filter(|(_, source)| *source == mlx_native::GgmlType::F32)
+                .map(|(weight, _)| weight.ggml_type)
+        });
+        let fused = lossless_target && shared[0].is_some() && shared.iter().all(|s| *s == shared[0]);
         if fused && self.rows <= 6 && self.floor.is_none() && text_mask.is_none() {
             return self.served_experts(&mut operand, &routes, &prefix, true, expansion, None);
         }

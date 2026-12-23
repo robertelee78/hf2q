@@ -1186,9 +1186,11 @@ because mlx-native 0.29.50 accepts those kernels only there.
   tokens: all wired memory on the host, other programs included, peaked at
   353.6 GB. Four of four hidden numbers were found and swap did not grow.
 - If the defaults do not fit, hf2q tries contexts of 512K, 256K and 128K at the
-  chosen slots, then the same contexts at two slots and at one, all before
-  drafting is dropped. Values the user set are never changed. Last, the packed
-  copies are left out and the file's own dense matrices are used. Every
+  chosen slots, then the same contexts at two slots and at one. If none fits it
+  repeats this with the file's own dense matrices instead of the packed copies,
+  and only then without drafting. Contexts below 128K are the last resort, down
+  to the graph's minimum. Values the user set are never changed, and an explicit
+  `dspark` is refused only after the stored matrices were tried too. Every
   reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
   512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
 - Why stored and not packed on that Mac, measured on the M5 Ultra without a
