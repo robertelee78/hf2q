@@ -7,8 +7,6 @@ pub(crate) mod native;
 mod request;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub(crate) use tests::{panel::PanelRequest, GreedyControl};
 
 use super::{
     middleware::{bearer_auth, cors_layer, request_id_layer},

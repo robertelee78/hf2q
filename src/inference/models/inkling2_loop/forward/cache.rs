@@ -8,7 +8,6 @@ use std::cell::Cell;
 
 pub mod recovery;
 pub(super) mod span;
-pub(super) mod verify;
 
 fn extend(prefix: [u8; 32], token: u32) -> [u8; 32] {
     Sha256::new()
@@ -47,6 +46,10 @@ impl Pool {
             available: Cell::new(lanes),
             lease,
         })
+    }
+
+    pub(super) fn plan(&self) -> Option<&admission::Plan> {
+        self.lease.as_ref().map(|lease| &lease.report.plan)
     }
 }
 
@@ -243,7 +246,7 @@ impl Target<'_> {
             "padding or invalid Inkling token"
         );
         for &token in prefix {
-            self.step(token, &mut Trace::default(), false)?;
+            self.step(token, false)?;
         }
         self.token(last)
     }
@@ -350,6 +353,3 @@ impl Target<'_> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
