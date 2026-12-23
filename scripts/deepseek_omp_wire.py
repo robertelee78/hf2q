@@ -78,10 +78,11 @@ class HF2QProxy(RecordingProxy):
 
 class TaskStream(SSE):
     """hf2q attaches usage to the finish choice, unlike the reference's empty choices."""
-    def __init__(self):
+    def __init__(self, *, require_timing=True):
         super().__init__()
         self.semantic = []
         self.timing = None
+        self.require_timing = require_timing
 
     def dispatch(self, data, received_ns):
         require(self.event == 'message' and not self.done, 'unexpected SSE event or data after DONE')
@@ -122,8 +123,13 @@ class TaskStream(SSE):
         self.finish = choice.get('finish_reason')
         self.usage = value.get('usage')
         self.timing = value.get('x_hf2q_timing')
-        require((self.finish is None) == (self.usage is None) == (self.timing is None),
-                'usage and timings must accompany the single terminal choice')
+        require((self.finish is None) == (self.usage is None),
+                'usage must accompany the single terminal choice')
+        if self.require_timing:
+            require((self.finish is None) == (self.timing is None),
+                    'usage and timings must accompany the single terminal choice')
+        else:
+            require(self.timing is None or self.finish is not None, 'nonterminal timing object')
 
     def result(self, body, record):
         p, c, n = usage_counts(self.usage)
@@ -134,7 +140,8 @@ class TaskStream(SSE):
         first = self.first['semantic']
         start, end = record['started_ns'], record['finished_ns']
         require(start < first <= end, 'invalid proxy time boundaries')
-        return {**observed, 'calls': calls, 'timings': self.timing, 'rates': rates(self.timing, p, c, n),
+        return {**observed, 'calls': calls, 'timings': self.timing,
+                'rates': rates(self.timing, p, c, n) if self.require_timing else available_rates(self.timing, p, c, n),
                 'semantic_ttft_ms': (first - start) / 1e6, 'client_e2e_ms': (end - start) / 1e6,
                 'semantic_events': len(self.semantic), 'max_semantic_gap_ms': max(
                     ((b - a) / 1e6 for a, b in zip(self.semantic, self.semantic[1:])), default=None)}
@@ -150,13 +157,30 @@ def rates(timing, p, c, n):
             'source': 'hf2q per-request server durations, not additive across slots'}
 
 
-def read_stream(directory):
+def available_rates(timing, p, c, n):
+    """Never infer compute durations from wire latency; absent counters stay unmeasured."""
+    if timing is None:
+        return {'status': 'unmeasured', 'reason': 'server exposes no x_hf2q_timing'}
+    result = {'status': 'unmeasured', 'source': 'x_hf2q_timing; not additive across slots'}
+    for key, count, name in (('prefill_time_secs', p - c, 'prefill_tokens_per_sec'),
+                             ('decode_time_secs', n, 'decode_tokens_per_sec')):
+        duration = timing.get(key)
+        if duration is not None:
+            require(type(duration) in (int, float) and math.isfinite(duration) and duration >= 0,
+                    'invalid server duration: ' + key)
+        result[name] = count / duration if duration else None
+        if duration is not None:
+            result['status'] = 'server-measured'
+    return result
+
+
+def read_stream(directory, *, require_timing=True):
     record = loads((directory / 'transport.json').read_bytes())
     require(record['complete'] and not record.get('error') and record['route'] == ROUTE, 'failed transaction')
     for key in ('request', 'response'):
         require(digest(directory / (key + '.http')) == record[key + '_sha256'], 'changed wire bytes')
     body = request_body(directory)
-    stream = TaskStream()
+    stream = TaskStream(require_timing=require_timing)
     parser = StreamFraming(stream)
     with (directory / 'response.http').open('rb') as raw:
         previous = record['send_finished_ns']
@@ -172,10 +196,20 @@ def read_stream(directory):
     return body, stream.result(body, record), record
 
 
-def unary(port, directory, body, expected=None, text=None):
+def unary(port, directory, body, expected=None, text=None, *, require_timing=True):
     request = {**body, 'stream': False}
     request.pop('stream_options', None)
     _, record = exchange(port, ROUTE, request, directory, TIMEOUT, MAX_BYTES)
+    require(request_body(directory) == request, 'unary settings or history changed')
+    return read_unary(directory, body, expected, text, require_timing=require_timing)
+
+
+def read_unary(directory, body, expected=None, text=None, *, require_timing=True):
+    from adr066_reference_wire import replay
+    value, record = replay(directory)
+    require(not record.get('error') and record['route'] == ROUTE, 'failed unary transaction')
+    request = {**body, 'stream': False}
+    request.pop('stream_options', None)
     require(request_body(directory) == request, 'unary settings or history changed')
     head, _, raw = (Path(directory) / 'response.http').read_bytes().partition(b'\r\n\r\n')
     _, headers = _headers(head)
@@ -191,8 +225,10 @@ def unary(port, directory, body, expected=None, text=None):
         calls.append({'id': call['id'], 'name': call['function']['name'], 'arguments': loads(call['function']['arguments'])})
     p, c, n = usage_counts(value['usage'])
     require(n <= request['max_tokens'], 'unary budget exceeded')
-    timing = value['x_hf2q_timing']
+    timing = value['x_hf2q_timing'] if require_timing else value.get('x_hf2q_timing')
     return {'response_id': value['id'], 'content': message.get('content') or '', 'calls': calls,
             'reasoning': message.get('reasoning_content') or '', 'finish_reason': choice['finish_reason'],
-            'usage': value['usage'], 'rates': rates(timing, p, c, n), 'timings': timing,
+            'usage': value['usage'],
+            'rates': rates(timing, p, c, n) if require_timing else available_rates(timing, p, c, n),
+            'timings': timing,
             'client_e2e_ms': (record['finished_ns'] - record['started_ns']) / 1e6}

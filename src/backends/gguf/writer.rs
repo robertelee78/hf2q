@@ -509,6 +509,23 @@ impl<W: Write + Seek> GgufWriter<W> {
     }
 }
 
+impl GgufWriter<std::io::Cursor<Vec<u8>>> {
+    /// Expected directory for a stream written in reservation order. This
+    /// only sizes and hashes a plan; the real writer still seeks back and
+    /// commits measured offsets after validating each actual payload.
+    pub(crate) fn planned_header(mut self) -> Result<Vec<u8>> {
+        let mut offset = 0u64;
+        for fixup in self.fixups {
+            self.writer.set_position(fixup.file_pos_of_offset_field);
+            self.writer.write_all(&offset.to_le_bytes())?;
+            offset = offset.checked_add(fixup.expected_byte_len as u64)
+                .and_then(|n| n.checked_next_multiple_of(ALIGNMENT))
+                .ok_or_else(|| std::io::Error::other("GGUF planned offset overflow"))?;
+        }
+        Ok(self.writer.into_inner())
+    }
+}
+
 /// Split `dims` (GGUF order, innermost first) into `(row_count, n_per_row)`.
 ///
 /// GGUF stores tensors in row-major innermost-first order: for a 2D

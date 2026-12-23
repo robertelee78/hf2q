@@ -34,6 +34,7 @@
 pub mod config;
 pub mod convert;
 pub mod gguf_emit;
+pub mod qwen4;
 
 use std::path::{Path, PathBuf};
 

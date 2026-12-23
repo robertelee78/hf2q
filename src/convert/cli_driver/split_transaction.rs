@@ -231,6 +231,32 @@ impl GenerationWorkspace {
         Ok(())
     }
 
+    /// Register the exact private inode before streaming the first byte.
+    /// A crash during a multi-GB write can then be recovered on restart;
+    /// a substituted pathname or a sealed file edited in place cannot.
+    pub(crate) fn create_stream(&self, name: &str, limit: u64) -> Result<std::fs::File> {
+        use rustix::fs::{openat, Mode, OFlags};
+        self.validate_namespace()?;
+        validate_name(name)?;
+        let file = std::fs::File::from(openat(
+            &self.stage.file,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ).map_err(|e| crate::core::split_artifact::io(&self.stage.path.join(name), e.into()))?);
+        let metadata = file.metadata()
+            .map_err(|e| crate::core::split_artifact::io(&self.stage.path.join(name), e))?;
+        let identity = crate::core::split_artifact::filesystem::Identity::of(&metadata);
+        let mut intent = self.intent.borrow_mut();
+        intent.value.members.push(IntentMember {
+            name: name.into(),
+            identity,
+            writing_limit: Some(limit),
+        });
+        intent.save(&self.transactions, &self.key)?;
+        Ok(file)
+    }
+
     pub(crate) fn seal_member(&self, name: &str) -> Result<SealedBundleMember> {
         self.validate_namespace()?;
         let file = self.stage.open_file(name)?;
@@ -287,16 +313,21 @@ impl GenerationWorkspace {
         if let Some(prior) = intent
             .value
             .members
-            .iter()
+            .iter_mut()
             .find(|member| member.name == name)
         {
-            if prior.identity != file.identity {
+            if !prior.matches(&file.identity) {
                 return Err(invalid("a sealed staged member was replaced"));
+            }
+            if prior.writing_limit.take().is_some() {
+                prior.identity = file.identity.clone();
+                intent.save(&self.transactions, &self.key)?;
             }
         } else {
             intent.value.members.push(IntentMember {
                 name: name.into(),
                 identity: file.identity.clone(),
+                writing_limit: None,
             });
             intent.save(&self.transactions, &self.key)?;
         }

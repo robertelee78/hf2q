@@ -5,5 +5,7 @@
 //! each add their own file in their own ADR. Per mantra: populated-
 //! stub is still a stub. No placeholder files.
 
+pub(crate) mod inkling2_loop;
 pub mod qwen35;
 pub mod qwen35moe;
+pub(crate) mod qwen4exp;

@@ -1,0 +1,245 @@
+{
+  "schema": "hf2q.family-sources.v1",
+  "sources": {
+    "A": {
+      "fouroversix_mae": [
+        "F32, enable_fp_fusion=False; row amax=max(abs(x)); encoder=min(div_rn(1536,amax),F32_MAX)",
+        "decoder=div_rn(1,encoder); outer=amax*(1/1536)",
+        "16 lanes: for factor in (1/6,0.25), scale=F32(E4M3(min(blockmax*(encoder*factor),448)))",
+        "inverse=min(div_rn(1,scale*decoder),F32_MAX); round x*inverse to saturated finite E2M1 nearest-even, signed zero",
+        "abs(((rounded*scale)*outer)-x); adjacent pairwise F32 sums 16->8->4->2->1",
+        "choose 4 iff error4 < error6; ties select 6"
+      ],
+      "github_id": 599547518,
+      "license": "Apache-2.0",
+      "repo": "vllm-project/vllm",
+      "revision": "566b244ac548b61d2f5f26e7867554156fc1873c",
+      "sha256": {
+        "LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "vllm/models/inkling2/nvidia/ops/block_scales.py": "db4f0eff580e40072c3e5533a903fb5c5727cfb4fbc0499425522947248b6dc8",
+        "vllm/models/inkling2/nvidia/ops/nvfp4.py": "7830385a15c4b57f12aaf4b84103724de0b4a0ba3cf3bafef16bb1e42c9151bd"
+      },
+      "tree": "14c696c2ef961d6d1bdb682b9089ffb153247302"
+    },
+    "M": {
+      "github_id": 1159656889,
+      "license": "MIT",
+      "repo": "ddalcu/mlx-serve",
+      "revision": "b0e52437536096902a49df6864194af9d32dd31f",
+      "scope": "clean source checkout only; third-party terms in NOTICE; no execution or pack proof",
+      "sha256": {
+        "CHANGELOG.md": "b6fe5b991b1e72b1f21e4ef0ceed5981cd373ab0927b75949e1f85f3d5508ccb",
+        "LICENSE": "dfe22e0f100fe7f2c2808f1af6f488e7339cf8deb7504153602b4169ed7d90b4",
+        "LICENSE-APACHE-2.0": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "NOTICE": "8c646f0b1b5004ac3452137a69ff511c9c9c1c5d5ac019dcd7f0acd92bf811a3",
+        "benchmarks.md": "92dac47e2b62f0320668533072bb55f2d04d68a31f23e91f0d4067fc97372e7e",
+        "build.zig": "1dae3a25a48fc6643e27b54671ebe40c5f90d4ecaac6cc9e5b25a3f44fd172a2",
+        "build.zig.zon": "2c1f903295b7de180322738ef9a4e681eb9b3a160e89e80f6e6f046844b5e801",
+        "docs/performance.md": "69312c6c0aaa2041d82f756dca42ed11df80968c14f31535453bcae709b46ed2",
+        "lib/fqms/LICENSE": "0740ee1d8869b715e5d492ec4961a415a543f4a556d79b3a9ba6fda4d38c6fd0",
+        "lib/xatlas/LICENSE": "2c16d5b1c2808277fe975b4f70f0fd9afc9b3bcf04e6c676665a82cb2d5579e3",
+        "src/engines/mlx/spec/dflash_tree.zig": "8dbe6e3469e81524726ea6607e99d48c5dd91a294ab055c1896fa704de626b65",
+        "src/engines/mlx/spec/mtp/chain.zig": "adb0b3c6c22158a49509cdf51334dfca1fb71b61f10bcbfeaae5a645fbe6ed89",
+        "src/plugins/inkling2/AGENTS.md": "4f19998ffd1eb7c5e3c4f41f09a8555df308190e8062b0d2b857c5a45803484e",
+        "src/plugins/inkling2/config.zig": "68f4060e913ebfdaa1e6000eaefe6b3b15c9a39a75c068e9faff6ec8f7adc189",
+        "src/plugins/inkling2/dflash2.zig": "ea1f532917143077aa436f2ed7528d879c49e5fa2d01dd48cc31fa14e70f4bcd",
+        "src/plugins/inkling2/draft.zig": "53d85f5dc4385e5b05cc22c616414159749f57db3315b53c177e31de91c5a17f",
+        "src/plugins/inkling2/kernels.zig": "e245568e34a512f60a39774fcfedb02369b71a8b882d78e5859a915b1ca8fa59",
+        "src/plugins/inkling2/layers.zig": "e9958ef28cedf2ae6079a23b1d03c20aad8a4ff708847f3bbd6e5277befee1e5",
+        "src/plugins/inkling2/plugin.zig": "e92820aa2fcdb8e038e66da347bffa2bb47cfca4206aec641788904467a7cadd",
+        "src/plugins/inkling2/rel.zig": "99283fa9d087ac20fc14edf5470e04d7979eddc43783ba0641a5fe793ed6d3a9",
+        "src/plugins/inkling2/vision.zig": "e4872306c2be618735debaa660b3a570eda3856e30b081a33969916a1d7bb4c5",
+        "src/plugins/qwen4_exp/config.zig": "86757339231716368d8c9e79a4eb4068af57076e5f078bc08692eaf2d2110710",
+        "src/plugins/qwen4_exp/forward.zig": "0593834820e40661d0e3d9102f6663aa4cd7d370f8c234442d748f8c6c56a623",
+        "src/plugins/qwen4_exp/hc.zig": "dbc81b723c5cc1d517e92f367c7add55f40a1dd083347e4cad61ece2fcf1b3bb",
+        "src/plugins/qwen4_exp/mtp.zig": "32b8b73a3dfb3b60bfc9baa265d50ae8c34e7c1de53ec901a056d75c885e07ff",
+        "src/plugins/qwen4_exp/ple.zig": "d61871febac6b2e3b9cd45575512138c52d08a6b8099277e3f4b9fc4a9fb6b8b",
+        "src/plugins/qwen4_exp/plugin.zig": "10924ff613e9b05b08466ae3ad0d4ab58c019cfc5d206fd72c232d2b8ae8dda4",
+        "src/plugins/qwen4_exp/qsa/checkpoint.zig": "92d79321c62d1d718459bb7ec32405c5c2a4accc9c2483e8122b53f73606de93",
+        "src/plugins/qwen4_exp/trunk/gdn.zig": "c52be51a77104f479fecfbbaa00adc35b6f2bccc72195a89fb844423a1b8df18",
+        "src/sdk/config/model.zig": "20320faa6e798772c55ff5939099bd7bd74adf70cb146728dbe311898b6e3599"
+      },
+      "tree": "afcf8c8c917d79478dc1428a88f52226281ded1b"
+    },
+    "N": {
+      "audit": {
+        "crate": "mlx-native-0.27.2",
+        "license": "MIT AND Apache-2.0",
+        "members_sha256": {
+          ".cargo_vcs_info.json": "a922ee95e3692774293ef8ed97dbca9914a4590871a2636d6d97bbe5e7bf0144",
+          "Cargo.toml": "af48abb10721d6f054fdef9d917c208fdd2e8c35cf591c3043df746083cec9da",
+          "LICENSE": "23be383b21c1b08b2612a3166c05398c0610bdb6a110f4b9b06e593df8543a49",
+          "LICENSE-APACHE-candle": "bcdf212301424da998ab9d0e8cfb800e273c846e7cc71f22c7bbf303b2a2cf2d",
+          "LICENSE-APACHE-splash": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "LICENSE-MIT-llamacpp": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+          "src/gguf/header.rs": "d3051714c70c6941a4e9a53ae9efa9e28fc15d96b326c730b6fd83e9f48d6903",
+          "src/gguf/microscaling.rs": "9b4d6d3fa9c22890a75cb766ecdf1b6dbe32ee43d84a52eab1efea10a33fd9e1",
+          "src/gguf/mod.rs": "0de35e71e44bb8d7c339aa117c0ad2e50b55c1e881f013262f6f5df4ac28b47b",
+          "src/shaders/gated_delta_net_decode.metal": "5376dbe20a707b23664d32300eafdfab989f0c8d6fe49079fb9a6fb24400ee6f"
+        },
+        "sha256": "1fbdcdfaa713fe5d96d74bb58762a012c461843c2ec94dac75b95d0c0eb904c4",
+        "vcs_revision": "8b97a894589c142f404d34e17f17f45b908a09f8"
+      },
+      "current": {
+        "crate": "mlx-native-0.28.2",
+        "license": "MIT AND Apache-2.0",
+        "members_sha256": {
+          ".cargo_vcs_info.json": "48fa6ca16f62a3625d01d8ae1b2b9a9fb784af689716011fc315c61497d98216",
+          "Cargo.toml": "a78bc5239834b153bc49ae148e44f060c16a997eec4fd01daf5c666c43434e19",
+          "LICENSE": "23be383b21c1b08b2612a3166c05398c0610bdb6a110f4b9b06e593df8543a49",
+          "LICENSE-APACHE-candle": "bcdf212301424da998ab9d0e8cfb800e273c846e7cc71f22c7bbf303b2a2cf2d",
+          "LICENSE-APACHE-splash": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "LICENSE-MIT-llamacpp": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+          "src/gguf/header.rs": "d3051714c70c6941a4e9a53ae9efa9e28fc15d96b326c730b6fd83e9f48d6903",
+          "src/gguf/microscaling.rs": "bcf2ed82876263004a22340a744ae48d15659d3b0446750dd2f12a940c88e812",
+          "src/gguf/mod.rs": "2171d9f60de5576f3c04439bcf5c844600fbef51d4d8508115f23100be8a5c30",
+          "src/shaders/gated_delta_net_decode.metal": "5376dbe20a707b23664d32300eafdfab989f0c8d6fe49079fb9a6fb24400ee6f"
+        },
+        "sha256": "2082cea070b5eedd93f59c9b14cc82cda41d0f698ad28a98f62a7c925a795798",
+        "vcs_revision": "e6cb27cde0162f4b552fccfa67c70aabaf26b076"
+      }
+    },
+    "P": {
+      "github_id": 612354784,
+      "license": "MIT",
+      "repo": "ggml-org/llama.cpp",
+      "revision": "3118aeab4c604f6a9bb958e0230b377101ae1357",
+      "sha256": {
+        "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+        "conversion/inkling2.py": "582e5ccd57e5dd85cdcb6eae2cb0d84e051ad0736ad89e719c1220da41c6d74a",
+        "conversion/qwen4exp.py": "7ee6dacd35f8456cd6cfaaec53245a964860bfc7fea8c021db91bcfc5c54aea9",
+        "gguf-py/gguf/constants.py": "0417e8a46bb4309f5e01d256e3899726ac003f5b01486f2b5a15725df15b5fae",
+        "src/models/inkling2-loop.cpp": "b5983c6ef955b54d35187933fb0295988997385a12d608c762eb67d06b473772",
+        "src/models/qwen4exp.cpp": "1aab3acced6a2e2d5edb5187e101b2e9fb66a21360d20966cd4f0fc737a10620",
+        "tools/mtmd/models/inkling2v.cpp": "a8cc18c703b2827ca1591a63e53d2ac0be058f29961a959244d2da4f1a4415ec"
+      },
+      "tree": "554f9dc8087d6d556be94ffc5c9341a3753ade53"
+    },
+    "R": {
+      "license": "Apache-2.0",
+      "members_sha256": {
+        "tml_renderers-0.5.1.dist-info/METADATA": "291903ed112216e4ed56e3b942c3e6e8547f2a01e16f1dcbddf86fcc0b06b5c5",
+        "tml_renderers-0.5.1.dist-info/RECORD": "37f1b42139bb00389cd46c0908bd670cbc8e561c73161d1b73f1687d56b17976",
+        "tml_renderers-0.5.1.dist-info/WHEEL": "96f985b465650f71b86992fc892c82e72b15557fbb9855563b0c8a6b1fa6d712",
+        "tml_renderers-0.5.1.dist-info/licenses/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "tml_renderers-0.5.1.dist-info/licenses/NOTICE": "249d15d16a0866bec2c0bb5362d0a77937c8ddadacd8717e3f5a5ece3bd3d0eb",
+        "tml_renderers-0.5.1.dist-info/licenses/THIRD_PARTY_LICENSES.md": "5aa0bcf9f835ea9ac9c8c3bc0fea1834cc411243248b859e0cc7e7649116ff1e",
+        "tml_renderers/__init__.py": "0df1f0bf3e5138722c06e20684b14ac76e476d9d809c9968faabc6651760fcfd",
+        "tml_renderers/_tml_renderers.abi3.so": "50dbc77530ef7641c70d45e698a40febf04cb7931ee5574a732db65af9e1f8eb",
+        "tml_renderers/chat.py": "64cc12f095155c745521debb0f56e9d8d7aa23c303285735065d99490aa0b257",
+        "tml_renderers/chat.pyi": "22d5515e0ef5ae38bb04ed11abc3508cec6bc508b0313465d1c1b4f3c2e83311",
+        "tml_renderers/parse_errors.py": "82adf2db4de1e763fb02cd8556fcc29401dab18e161c671ce5c06f06bd0296f5",
+        "tml_renderers/parse_errors.pyi": "3102af46c6b552e336068ca5a032884cb333592d93c06f57c9f34d3e36ff384b",
+        "tml_renderers/py.typed": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tml_renderers/renderer.py": "03c7e3ce63010bef3b5c236aca3fb25e1b66528f4a30716698494efed627d79d",
+        "tml_renderers/renderers.py": "42f769571d6ca792922f9ed0e11f04fea5f8b6b786094c28f49d4b345c1ab157",
+        "tml_renderers/renderers.pyi": "f03c4707e04984db04adc0acd4938c1136ffb3a3c6dd05e8239d9cbfa50dbc80",
+        "tml_renderers/tinker.py": "1d4b4f3ccb8ea2412a3e212b94fb938f2600c85452ea4f77d0c73ef854a606ac",
+        "tml_renderers/tokenizers.py": "92ae2f970bc8c1905fa4c23042a26a7d1bd0d72bffd10ae9bd3012bda371f006",
+        "tml_renderers/tokenizers.pyi": "7a1e5101b15014a6ebbe831ad4b4b9fa1379d1d6e45feaca74532dbd861fc61f",
+        "tml_renderers/v0.py": "86c0b7078daa5d5337deabfa9c5e3454c24372424734d37c64f244640c53668f"
+      },
+      "parser": "tml_renderers.renderer.Parser",
+      "renderer": "tml_renderers.renderers.Inkling2",
+      "sha256": "49c720f9ba5e2d0012b1a8ee75f2c2835c69db99716bcfbea51b6f3d7f93ee3e",
+      "tokenizer": "tml_renderers.tokenizers.H200kBaseChatTokenizer",
+      "version": "0.5.1",
+      "wheel": "tml_renderers-0.5.1-cp311-abi3-macosx_11_0_arm64.whl"
+    },
+    "T": {
+      "github_id": 155220641,
+      "license": "Apache-2.0",
+      "repo": "huggingface/transformers",
+      "revision": "228fb4590c2bb124b01671631881fe1e2b120884",
+      "sha256": {
+        "LICENSE": "77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049",
+        "src/transformers/cache_utils.py": "6e232e4b8451b7b0e9b6bd3704c3966a0a973366ee6b6753e193883472d40a68",
+        "src/transformers/models/inkling2/image_processing_inkling2.py": "8ff8684fbd347492d4e0a47dc911724058a29ae92e2ec46a8ce5016673311053",
+        "src/transformers/models/inkling2/modeling_inkling2.py": "2bf39b944328761f887e34770531488404d0290858d2e5874747143038eb1caa",
+        "src/transformers/models/inkling2/processing_inkling2.py": "a5b5b8f06ef19748f022158b6ef383233d9672a52df6efba12f6d902ca28ad70",
+        "src/transformers/models/inkling2_loop/configuration_inkling2_loop.py": "8a19527388c03075e604790e0aaf8c3cc94621d9f4e6071c1a30a7626c90c1cd",
+        "src/transformers/models/inkling2_loop/modeling_inkling2_loop.py": "b4c72d82fcacb13b8d0b15e7d79a886212a0e2ad2fc00db95a9cb25c0aa07d9f",
+        "src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py": "771d755615627b064dc4fdeb28a706d4b8b9b8e5bc5aea051fd9244714e74ae0",
+        "src/transformers/models/qwen3_vl/video_processing_qwen3_vl.py": "c83026050475845ae6d6dca901b1f6ba56197c3a5e77c0aabff3497ce03faff6",
+        "src/transformers/models/qwen4/modeling_qwen4.py": "c255825e273e680e8a6bd2237ac9e32ecef7e25877ce17b0950c7c2aa8911f48",
+        "src/transformers/models/qwen4_exp/configuration_qwen4_exp.py": "162e5680285dd07146c64cf0eea8c623e65291da26e5f18ca8943231c020d1e6",
+        "src/transformers/models/qwen4_exp/modeling_qwen4_exp.py": "72e7108443e9dffcef5342c4ee2655153eee7463c57b0242364970c3a181bf88",
+        "src/transformers/models/qwen4_exp/modular_qwen4_exp.py": "7a91bee7ad7b3d091ee867a911bac2bfb3f89642dfcc97496ce5f4879aad7f55",
+        "src/transformers/models/qwen4_moe/configuration_qwen4_moe.py": "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a",
+        "src/transformers/models/qwen4_moe/modeling_qwen4_moe.py": "d88acb1a6e0949a82bd3302f74ca7cf389dc3d7004cbeb3f356441b39d5e849f",
+        "src/transformers/models/qwen4_moe/modular_qwen4_moe.py": "54fbb694745434bb0245852188d113eaf741ac17ee1e93593bdc911222e6c827",
+        "src/transformers/vision_utils.py": "bcecd5a92b3266b9926272a549d2b1a0f1fe7646c698c0fa19bd96f976085356"
+      },
+      "tree": "13b9af5822ec65895b546233b535038ec5ce8afa"
+    },
+    "V": {
+      "github_id": 787462297,
+      "license": "MIT",
+      "repo": "Neywa-Labs/mlx-vlm",
+      "revision": "502f350f3aa86d38e1bf34f2d6cc4884e432f04f",
+      "sha256": {
+        "LICENSE": "f74c448746be3376e27dee43e2be9ec9d55f4820cd7466c603a6c7d1fd2d25b8",
+        "mlx_vlm/models/cache.py": "f3fc8d8eeb41b1ed01618a8e0348051be393e7531620acc28a61e0fd3a7d2f28",
+        "mlx_vlm/models/inkling2/language.py": "ddc4bf8cf2f41089da6c588cc918f4a684b9dd6d55c1c236c54006f7d2a67085",
+        "mlx_vlm/models/inkling2/vision.py": "cf1fe0eb17cab802b25c09921faf45ec1c975a14cf518e300fa0e68573806e6a",
+        "mlx_vlm/models/qwen3_5/gated_delta.py": "71da97ef25a013e185c4d19168b39c452b90f40d5462f4d08ff084a82e922d2f",
+        "mlx_vlm/models/qwen3_5/language.py": "2e45aedaa9a85755c7072f9e40e7376810a2309484f1dbe0e5fe7603b19e42c1",
+        "mlx_vlm/models/qwen4/processing_qwen4.py": "2cea89c206e55b15c2a5ce2aa6f78f70a2a2133e5ab85baef8b0a3000c17b4f1",
+        "mlx_vlm/models/qwen4_exp/config.py": "86cd464f003b40e563897d48b87eb9cdf58d747079d9e81ec6c978911ec1bc45",
+        "mlx_vlm/models/qwen4_exp/language.py": "94d2bfdd4cf520d3ea0961be7d0fd93ba3097e52d06e730acad8ad3a071d1c1a",
+        "mlx_vlm/models/qwen4_exp/ple_storage.py": "31ec5f19e05658593ad14e81cc29f49f673b089276723b417291c1a59383e61b",
+        "mlx_vlm/models/qwen4_exp/qsa_kernel.py": "809944d65b8d30c7e3f18c13324b1820ce4763461535ed5fd0d53f15c5073bc4",
+        "mlx_vlm/models/qwen4_exp/qwen4_exp.py": "6841f7306927335707c27bbc362c962df277499093ff124d788aa5df241786e0",
+        "mlx_vlm/models/qwen4_exp/vision.py": "a1db23800b564caaedcc79d6a27d76e3186b9315cb68b612d61afbfa69487600",
+        "mlx_vlm/models/qwen4_moe/__init__.py": "10da237d750b0a3051d65098ee46cc71911fadfd549c23f9e5f2e3e5b8a7ba4f",
+        "mlx_vlm/models/qwen4_moe/config.py": "0d08e9040c94050360c0c90490d8fe85de963db377f52e61c5a73602a98f48f3",
+        "mlx_vlm/models/qwen4_moe_text/qwen4_moe_text.py": "370df736c8aec9cbd3c1ac5c231408633a5fcfb6eec7ab1880c21d01225d39f6",
+        "mlx_vlm/models/qwen4_text/qwen4_text.py": "93621263e781c665b06f37c20ba1a6a65b28f4df23ff5d668469fbb24e9a5a0c",
+        "mlx_vlm/quantization/nvfp4.py": "a1ef4a7e8d1d21fe32490273873ba182d6ae3618fb671147eb3363976ad7de5c",
+        "mlx_vlm/speculative/cache_state.py": "f42beb9025e913cc56d0419e178330097a96896d4866c999699d02af5d1dd923",
+        "mlx_vlm/speculative/drafters/dflash2/dflash2.py": "a2f5dee5f87eb450a3f8334b59676d12ff652b8a4f357c958e578bd6ea1e22c8",
+        "mlx_vlm/speculative/drafters/inkling2_dspark/config.py": "7da808345b40788f9a5df3880faec3fbf2e110370842a09d60ecfc456717a130",
+        "mlx_vlm/speculative/drafters/inkling2_dspark/dspark.py": "0c73586b7e84b047372f87e53b4e3e6ddcf7c51c39df704cf93bb8984a9cec02",
+        "mlx_vlm/speculative/drafters/inkling2_dspark/split.py": "2e1d59f8f85f7a6dc99eb3eb16bfb1b191484c45500a729f755f3ec473625b39",
+        "mlx_vlm/speculative/drafters/qwen4_exp_mtp/qwen4_exp_mtp.py": "6e5c98e924689153650f461d561bba4c6c7cf4a3c14b9e37d2dead812b8712cb"
+      },
+      "tree": "c6e21c42f2cd27635e853e140a48b94f8cab57a2"
+    },
+    "gufo_derivative": {
+      "github_id": 1331203700,
+      "license": "MIT",
+      "repo": "gufo-org/gufo",
+      "revision": "bfcd8e8cb1e627d13559f6f27b2fc868cd7fd358",
+      "sha256": {
+        "LICENSE": "dc53ee4f56ce33a1587e64df04b0d9ace8abd3e875e2b00f6f9f292405bf1001",
+        "NOTICE": "1b3ff28795aee16e23503b9543024073b9c78cff2d5c2aa306b09afb5d4e6cb3",
+        "docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md": "3182a3ed974292bc7aa6ecbe8d25b3efeb668ef57650b6e27bd89193e3f9a1fc",
+        "tools/models/qwen4_35b_a3b/convert_dflash2.py": "e06ab45ed97343af93fe205bc394e0ebb648b99d51b69c4e4fb50854ee7b9e63"
+      },
+      "tree": "a78d881fa4d6c3c72ff24fe08ff6a9d500267fbb"
+    },
+    "sglang_capture": {
+      "github_id": 740303686,
+      "license": "Apache-2.0",
+      "repo": "sgl-project/sglang",
+      "revision": "13e05b54003749cfd2763d612cc52fd68e82f0ff",
+      "sha256": {
+        "LICENSE": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747",
+        "python/sglang/srt/models/qwen4_exp.py": "2d5f7c891239c2a802827482c67d8a1edeb47436ad510c5b9edff329775a1a71"
+      },
+      "tree": "efdefff0455d62ed175d375398883efcc0595d75"
+    },
+    "sglang_export": {
+      "github_id": 740303686,
+      "license": "Apache-2.0",
+      "repo": "sgl-project/sglang",
+      "revision": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0",
+      "sha256": {
+        "LICENSE": "1495e1e757ef4d0925a2350563cf5754bb23c51701a8ec4fb3c5cdcbedae6747",
+        "python/sglang/srt/models/qwen4_exp.py": "b4a52533df28b1db1440b2f37cdff81922ab99fbfe92c28fc02ca21b3f4206ac",
+        "python/sglang/srt/models/qwen4_exp_mtp.py": "5417ea8c0a2a5deec1b31bc6265b53ea83577c0892b4245a7779d9e3f0b61fc9"
+      },
+      "tree": "851e6b64d60fa9a5e6f2ae6697f020bbf86bd318"
+    }
+  }
+}

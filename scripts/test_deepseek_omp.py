@@ -5,7 +5,8 @@ from adr066_reference_wire import encode
 from deepseek_omp_cache import check_prefix, check_transaction, token_hash
 from deepseek_omp_compare import fairness, limit
 from deepseek_omp_task import check_1017_reasoning, cold_cached_bounds, parity, semantic_call
-from deepseek_omp_wire import StreamFraming, TaskStream
+from deepseek_omp_wire import StreamFraming, TaskStream, available_rates
+from omp_port_control import compare_reports
 
 
 class WireEdges(unittest.TestCase):
@@ -153,6 +154,87 @@ class MatchedLimits(unittest.TestCase):
             return {(i, 0): {'semantic_ttft_ms': value if i == 3 else 10} for i in range(4)}
         with self.assertRaisesRegex(ValueError, 'safety cap'):
             fairness([block(10)] * 5, [block(10)] * 4 + [block(16)], 'semantic_ttft_ms')
+
+
+class PortControlEdges(unittest.TestCase):
+    @staticmethod
+    def reports(ratios=None):
+        # Classifier inputs only, never synthetic task/transport qualification.
+        before, after = [], []
+        for pair, ratio in enumerate(ratios or [1] * 5, 1):
+            for arm, destination in (('before', before), ('after', after)):
+                order = (arm == 'after') if pair % 2 else (arm == 'before')
+                start = pair * 100 + int(order) * 20
+                destination.append({
+                    'status': 'observed-needs-five-pair-comparison', 'arm': arm, 'pair': pair,
+                    'plan': {'server_settings': {'context': 8192}}, 'sources': {}, 'omp': {},
+                    'sampling': {'temperature': 0}, 'thinking': 'off', 'host': {'boot': 'same-boot'},
+                    'server': {'pid': pair * 2 + int(arm == 'after')},
+                    'fixture': {'verified': True}, 'task_ms': 100 * (ratio if arm == 'after' else 1),
+                    'capture_started_ns': start, 'capture_finished_ns': start + 10,
+                    'observations': [{'body': {'messages': ['fixed workspace/sentinel/prompt']},
+                                      'generated': {'content': 'same'},
+                                      'prefix': {'cached_tokens': 0 if not index else 10}}
+                                     for index in range(13)]})
+        return before, after
+
+    def test_port_control_rejects_mismatched_inputs_and_settings(self):
+        for key in ('plan', 'sampling'):
+            before, after = self.reports()
+            after[2][key] = {'changed': True}
+            with self.assertRaisesRegex(ValueError, 'inputs/settings'):
+                compare_reports(before, after)
+        before, after = self.reports()
+        after[0]['observations'][0]['body']['messages'][0] = 'different actual workspace'
+        with self.assertRaisesRegex(ValueError, 'request input'):
+            compare_reports(before, after)
+        before, after = self.reports()
+        after[1]['capture_started_ns'] = before[1]['capture_finished_ns'] + 1
+        after[1]['capture_finished_ns'] = after[1]['capture_started_ns'] + 10
+        with self.assertRaisesRegex(ValueError, 'alternating'):
+            compare_reports(before, after)
+
+    def test_port_control_rejects_failed_task_fixture_and_changed_output(self):
+        for changed, message in (({'status': 'failed'}, 'failed task'),
+                                 ({'fixture': {'verified': False}}, 'failed fixture')):
+            before, after = self.reports()
+            after[3].update(changed)
+            with self.assertRaisesRegex(ValueError, message):
+                compare_reports(before, after)
+        before, after = self.reports()
+        after[4]['observations'][7]['generated'] = {'calls': [{'name': 'write', 'arguments': {'content': 'wrong'}}]}
+        with self.assertRaisesRegex(ValueError, 'output/tool arguments'):
+            compare_reports(before, after)
+
+    def test_port_control_rejects_missing_prefix_reuse_without_fabricating_rates(self):
+        before, after = self.reports()
+        after[0]['observations'][12]['prefix']['cached_tokens'] = 0
+        with self.assertRaisesRegex(ValueError, 'prefix reuse'):
+            compare_reports(before, after)
+        self.assertEqual(available_rates(None, 100, 90, 10)['status'], 'unmeasured')
+        stream = TaskStream(require_timing=False)
+        stream.feed(WireEdges.event({'role': 'assistant', 'content': 'ok'}), 10)
+        terminal = {'id': 'r', 'object': 'chat.completion.chunk', 'model': 'm',
+                    'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 10, 'completion_tokens': 1, 'total_tokens': 11,
+                              'prompt_tokens_details': {'cached_tokens': 0}}}
+        stream.feed(b'data: ' + encode(terminal) + b'\n\ndata: [DONE]\n\n', 20)
+        self.assertEqual(stream.result({'max_tokens': 2, 'model': 'm'},
+                                      {'started_ns': 1, 'finished_ns': 30})['rates']['status'], 'unmeasured')
+        strict = TaskStream()
+        strict.feed(WireEdges.event({'role': 'assistant', 'content': 'ok'}), 10)
+        with self.assertRaisesRegex(ValueError, 'timings'):
+            strict.feed(b'data: ' + encode(terminal) + b'\n\n', 20)
+
+    def test_port_control_one_percent_boundary_uses_all_five_pairs(self):
+        result = compare_reports(*self.reports([1.01] * 5))
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(len(result['pairs']), 5)
+        self.assertEqual(compare_reports(*self.reports([1.010001] * 5))['status'], 'fail')
+        self.assertEqual(compare_reports(*self.reports([0.1, 1.02, 1.02, 1.02, 1.02]))['status'], 'fail')
+        before, after = self.reports()
+        with self.assertRaisesRegex(ValueError, 'all five'):
+            compare_reports(before[:1], after[:1])
 
 
 if __name__ == '__main__':

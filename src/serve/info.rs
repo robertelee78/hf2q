@@ -66,6 +66,9 @@ pub fn cmd_info(
     operator_defaults: Option<&ServeDefaultsV2>,
     report_rejection: bool,
 ) -> Result<()> {
+    if args.planning.experimental_qwen4_ple.is_some() {
+        return super::qwen4_admission::info(&args, operator_defaults);
+    }
     let requested_model = args.model.clone();
     let inspected = (|| {
         let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;
@@ -173,6 +176,9 @@ fn inspect(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow::anyhow!("GGUF is missing required `general.architecture`"))?
         .to_owned();
+    if architecture == crate::arch::entries::inkling2_loop::ENTRY.arch {
+        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+    }
     if !matches!(
         architecture.as_str(),
         "gemma4" | "qwen35" | "qwen35moe" | "deepseek4" | "deepseek41" | "qwen3_vl" | "qwen3vl" | "qwen3vlmoe"

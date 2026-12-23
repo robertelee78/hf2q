@@ -887,3 +887,122 @@ fn info_split_documents_refuse_traversal_and_changed_member_size_before_admissio
         assert!(report.trim_end().lines().last().unwrap().starts_with("Serve support: rejected —"), "{malformed}: {report}");
     }
 }
+
+#[test]
+fn inkling_catalog_needs_both_opt_ins_and_never_admits_a_graph() {
+    let state = tempfile::tempdir().unwrap();
+    let root = state.path().canonicalize().unwrap();
+    let path = root.join("gemma4-Q4_K_M.gguf");
+    let family = "inkling2_loop";
+    let mut header = b"GGUF".to_vec();
+    header.extend(3_u32.to_le_bytes());
+    header.extend(0_u64.to_le_bytes());
+    header.extend(1_u64.to_le_bytes());
+    for value in ["general.architecture", family] {
+        if value == family {
+            header.extend(8_u32.to_le_bytes());
+        }
+        header.extend((value.len() as u64).to_le_bytes());
+        header.extend(value.as_bytes());
+    }
+    header.resize(header.len().next_multiple_of(32), 0);
+    std::fs::write(&path, header).unwrap();
+    let cli = |command: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.arg("--state-root").arg(&root).arg(command)
+            .env_remove("HF2Q_UNSAFE_EXPERIMENTS");
+        cmd
+    };
+    for ack in ["0", "true", "01"] {
+        cli("info")
+            .env("HF2Q_UNSAFE_EXPERIMENTS", ack)
+            .arg("--model").arg(&path)
+            .args(["--experimental-catalog", family])
+            .assert().failure()
+            .stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    }
+    cli("info").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg("--model").arg(&path).args(["--experimental-catalog", family])
+        .assert().failure().stderr(predicate::str::contains("missing GGUF key hf2q.catalog.schema"));
+    cli("info").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg("--model").arg(&path)
+        .assert().failure().stdout(predicate::str::contains("inkling2_loop): serving is not admitted"));
+    cli("generate").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg("--model").arg(&path).args(["--prompt", "test"])
+        .assert().failure().stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("inkling2_loop): generation is not admitted"));
+
+    let source = root.join("Inkling-2-Mini");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("config.json"),
+        br#"{"model_type":"inkling2_loop","architectures":["Qwen3_5ForCausalLM"]}"#).unwrap();
+    cli("convert").arg(&source).args(["--experimental-catalog", family])
+        .assert().failure().stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    cli("convert").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg(&source).args(["--experimental-catalog", family])
+        .assert().failure().stderr(predicate::str::contains("architecture/model_type conflict"));
+    let output = root.join("out.gguf");
+    cli("convert").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+        .arg(&source).args(["--quant", "q8_0", "--output"]).arg(&output)
+        .assert().failure().stderr(predicate::str::contains("inkling2_loop): weight conversion"));
+    assert!(!output.exists());
+}
+
+#[test]
+fn inkling_bundle_rejects_ambiguous_or_incomplete_conversion_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("model.hf2q.json");
+    let convert = |profile: &str| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env_remove("HF2Q_UNSAFE_EXPERIMENTS")
+            .arg("convert").arg(root.path())
+            .args(["--experimental-family", "inkling2_loop", "--quant", profile, "--output"])
+            .arg(&output);
+        cmd
+    };
+    let profile = "inkling2-source-preserved";
+    convert(profile).assert().failure().stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    for wrong in ["bf16", "q8_0", "nvfp4"] {
+        convert(wrong).env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .assert().failure().stderr(predicate::str::contains("requires --quant inkling2-source-preserved"));
+    }
+    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--text-only")
+        .assert().failure().stderr(predicate::str::contains("requires both vision and MTP"));
+    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--mmproj")
+        .assert().failure().stderr(predicate::str::contains("cannot be used with"));
+    assert!(!output.exists());
+    assert!(!root.path().join(".hf2q-split-generations").exists());
+}
+
+#[test]
+fn inkling_overlay_refuses_implicit_calibration_or_destination_substitution() {
+    let root = tempfile::tempdir().unwrap();
+    let output = root.path().join("candidate.c3.gguf");
+    let convert = |quant: &str, dest: &std::path::Path| {
+        let mut cmd = Command::cargo_bin("hf2q").unwrap();
+        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+            .env_remove("HF2Q_INKLING_IMATRIX")
+            .env_remove("HF2Q_INKLING_IMATRIX_SHA256")
+            .arg("convert")
+            .arg(root.path().join("control.hf2q.json"))
+            .args(["--experimental-family", "inkling2_loop", "--quant", quant, "-o"])
+            .arg(dest);
+        cmd
+    };
+    for quant in ["Q8_0", "q6_k", "q5_k_m", "q4_k_m"] {
+        convert(quant, &output).assert().code(3).stderr(predicate::str::contains("missing Inkling imatrix"));
+        convert(quant, &output).env("HF2Q_INKLING_IMATRIX", root.path().join("foreign.json"))
+            .assert().code(3).stderr(predicate::str::contains("missing preselection freeze"));
+    }
+    convert("q4_k_s", &output).assert().code(3).stderr(predicate::str::contains("unknown Inkling C3 profile"));
+    convert("q8_0", &output).env_remove("HF2Q_UNSAFE_EXPERIMENTS")
+        .assert().code(3).stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+    for suffix in ["invalid.gguf", "source.hf2q.json"] {
+        convert("q6_k", &root.path().join(suffix))
+            .env("HF2Q_INKLING_IMATRIX", root.path().join("imatrix.json"))
+            .env("HF2Q_INKLING_IMATRIX_SHA256", "0".repeat(64))
+            .assert().code(3).stderr(predicate::str::contains("dependent .c3.gguf"));
+        assert!(!root.path().join(suffix).exists());
+    }
+    assert!(!output.exists());
+}
