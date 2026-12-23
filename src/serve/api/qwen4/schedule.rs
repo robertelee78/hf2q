@@ -1,5 +1,5 @@
-//! Up to four requests take turns on one graph. Prompts are read shortest
-//! remainder first; when some requests already write, reading and writing get
+//! Up to four requests take turns on one graph. Prompts are mostly read
+//! shortest remainder first; when some requests already write, reading and writing get
 //! equal time, so neither a new agent nor a running one is starved.
 use super::{
     turn::Turn,
@@ -32,7 +32,10 @@ impl Active {
 struct Schedule<'a, 'd> {
     lane: &'a mut Lane<'d>,
     waiting: Vec<Waiting>,
+    /// In order of arrival.
     active: Vec<Active>,
+    /// Prompt windows read so far.
+    windows: usize,
 }
 
 impl Schedule<'_, '_> {
@@ -81,13 +84,31 @@ impl Schedule<'_, '_> {
         slot.save();
     }
 
+    /// Free the slots of clients that have gone.
+    fn reap(&mut self) {
+        for i in (0..self.active.len()).rev() {
+            if self.active[i].turn.cancelled() {
+                self.finish(i, None);
+            }
+        }
+    }
+
+    /// The prompt to read next: the shortest remainder, so a small question
+    /// need not wait for a long one, but every fourth window goes to the one
+    /// that has waited longest.
+    fn reader(&mut self) -> Option<usize> {
+        self.windows += 1;
+        let mut reading = (0..self.active.len()).filter(|&i| self.active[i].left() > 0);
+        if self.windows % 4 == 0 {
+            reading.next()
+        } else {
+            reading.min_by_key(|&i| self.active[i].left())
+        }
+    }
+
     /// One window for one request. An error here ends the worker.
     fn advance(&mut self, i: usize) -> Result<()> {
         let Active { turn, place } = &mut self.active[i];
-        if turn.cancelled() {
-            self.finish(i, None);
-            return Ok(());
-        }
         let result = (|| {
             let req = &turn.decoder.req;
             if place.cursor < req.prompt.len() {
@@ -132,6 +153,7 @@ impl Schedule<'_, '_> {
             while let Ok(job) = jobs.try_recv() {
                 self.accept(job);
             }
+            self.reap();
             self.admit(slots);
             let writers = self.active.iter().filter(|a| a.left() == 0).count();
             let start = Instant::now();
@@ -144,8 +166,7 @@ impl Schedule<'_, '_> {
                 owed = owed.saturating_sub(start.elapsed());
                 continue;
             }
-            let reading = (0..self.active.len()).filter(|&i| self.active[i].left() > 0);
-            if let Some(i) = reading.min_by_key(|&i| self.active[i].left()) {
+            if let Some(i) = self.reader() {
                 self.advance(i)?;
                 owed = start.elapsed();
             }
@@ -164,6 +185,7 @@ pub(super) fn run(
         lane,
         waiting: Vec::new(),
         active: Vec::new(),
+        windows: 0,
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();
