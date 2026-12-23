@@ -598,29 +598,13 @@ fn inspect_receipt(
     // `output.path` is deliberately not dereferenced: receipts are movable
     // beside their exact digest-bound GGUF. The sibling filename, root
     // containment, size, and deferred SHA authority define activation.
-    let receipt_quant = QuantType::from_canonical_str(&receipt.quant_selector).ok();
     let quant_hint = bounded_quant_hint(&receipt.quant_selector)?;
-    let (quant, selectable, unavailable_reason) = match receipt_quant {
-        Some(expected) => {
-            let header = crate::inference::gguf_storage::open(&canonical)
-                .context("cannot parse supported GGUF header")?;
-            crate::core::provenance::artifact_identity::require_file_authority(&header)?;
-            crate::inference::gguf_storage::plan(&header)
-                .context("cannot plan supported GGUF storage")?;
-            let actual = header
-                .metadata_u32("general.file_type")
-                .and_then(quant_from_file_type);
-            if actual != Some(expected) {
-                bail!("receipt quant does not match GGUF header");
-            }
-            (Some(expected), true, None)
-        }
-        None => (
-            None,
-            false,
-            Some("GGUF quant is not supported by the current mlx-native diagnostic loader".into()),
-        ),
-    };
+    let header = crate::inference::gguf_storage::open(&canonical)
+        .context("cannot parse supported GGUF header")?;
+    crate::core::provenance::artifact_identity::require_file_authority(&header)?;
+    crate::inference::gguf_storage::plan(&header)
+        .context("cannot plan supported GGUF storage")?;
+    let quant = crate::serve::quant_select::quant_type_from_gguf(&header)?;
     Ok(Some(LocalGgufArtifact {
         repository: source.repository_id.clone(),
         revision: source.revision.to_ascii_lowercase(),
@@ -630,9 +614,9 @@ fn inspect_receipt(
         bytes: receipt.output.size,
         sha256: Some(receipt.output.sha256.to_ascii_lowercase()),
         quant_hint,
-        quant,
-        selectable,
-        unavailable_reason,
+        quant: Some(quant),
+        selectable: true,
+        unavailable_reason: None,
         provenance: LocalArtifactProvenance::ConversionReceipt,
         split_bundle: None,
     }))
@@ -732,13 +716,9 @@ fn discover_cache_model(
             push_warning(warnings, "ignored a managed-cache artifact with invalid storage");
             continue;
         }
-        if header
-            .metadata_u32("general.file_type")
-            .and_then(quant_from_file_type)
-            != Some(quant)
-        {
+        let Ok(quant) = crate::serve::quant_select::quant_type_from_gguf(&header) else {
             continue;
-        }
+        };
         insert_artifact(
             artifacts,
             conflicts,
@@ -855,7 +835,7 @@ fn bounded_quant_hint(value: &str) -> Result<String> {
         || value.len() > 32
         || !value
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
         bail!("receipt quant selector is malformed");
     }
@@ -878,10 +858,6 @@ fn push_warning(warnings: &mut Vec<String>, warning: &str) {
 
 fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-pub(super) fn quant_from_file_type(file_type: u32) -> Option<QuantType> {
-    QuantType::from_gguf_file_type(file_type)
 }
 
 #[cfg(test)]
