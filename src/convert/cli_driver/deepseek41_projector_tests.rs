@@ -36,6 +36,8 @@ fn config() -> Value {
         "../../../tests/fixtures/deepseek41/config.json"
     ))
     .unwrap();
+    // 41 layers: these text tensors are a stub, not a complete Flash-1214 model.
+    value["text_config"]["num_hidden_layers"] = json!(41);
     value["text_config"]["vocab_size"] = json!(8);
     value["text_config"]["engram_layer_ids"] = json!([]);
     value["text_config"]["engram_num_embeddings"] = json!([]);

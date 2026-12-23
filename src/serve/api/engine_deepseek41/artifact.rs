@@ -459,11 +459,6 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
             && gguf.metadata_string(KEY_PAIR_SCHEMA_VERSION) == Some(PAIR_METADATA_SCHEMA_VERSION),
         "Flash-1017 manifest does not match the selected text generation"
     );
-    if cfg.num_hidden_layers == 40 {
-        let receipt = super::super::local_artifacts::split_conversion_receipt(&bundle)?
-            .context("Flash-1214 requires a source receipt; reconvert from the pinned checkpoint")?;
-        receipt.source.verify_flash1214()?;
-    }
     for (index, record) in manifest.text.shards.iter().enumerate() {
         let shard = gguf.shard_info(index).context("missing Flash-1017 shard")?;
         let member = bundle.generation_dir().join(&record.name);

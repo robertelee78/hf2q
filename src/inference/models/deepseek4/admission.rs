@@ -20,7 +20,7 @@ fn stated(gguf: &GgufFile, key: &str, expected: u32) -> bool {
     gguf.metadata(key).is_none_or(|value| value.as_u32() == Some(expected))
 }
 
-fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
+pub(crate) fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
     // Bound layer-plan construction even for metadata that would otherwise
     // look like a larger or synthetic member of the same architecture.
     ensure!(
@@ -48,7 +48,7 @@ fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
             && stated(gguf, "deepseek41.embedding_length_out", 20_480)
             && cfg.swiglu_clamp_experts == [10.0; 40]
             && cfg.swiglu_clamp_shared == [10.0; 40],
-        "incompatible Flash-1017 vocabulary, attention, YaRN or SwiGLU metadata"
+        "incompatible Flash-1214 vocabulary, attention, YaRN or SwiGLU metadata"
     );
     ensure!(
         cfg.layer_plans
@@ -59,7 +59,7 @@ fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
                 20,
                 &[1, 14]
             ),
-        "incompatible Flash-1017 KV, index, candidate or Engram source schedule"
+        "incompatible Flash-1214 KV, index, candidate or Engram source schedule"
     );
     // The layout digest covers every bucket offset/size, multiplier, layer,
     // mapped ID, n-gram geometry and compressed pad ID in the pinned header.

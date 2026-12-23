@@ -1,4 +1,4 @@
-//! Owned official mtp.* → standalone lossless native drafter, inside C5 only.
+//! Owned mtp.* → standalone lossless native drafter, inside C5 only.
 use super::*;
 use crate::convert::arch::deepseek41::dspark as arch;
 use crate::convert::orchestrator::{PlanEntry, RawMxfp4ExpertEvidence};
@@ -219,28 +219,7 @@ impl DrafterPlan {
         ),
         ConvertError,
     > {
-        // Official DSparkBlock.forward is text-only. Equality is validated, not
-        // inferred from that graph: a differing VL vector must never disappear.
-        let mut biases = Vec::new();
-        for layer in 0..3 {
-            let text = format!("mtp.{layer}.ffn.gate.bias");
-            let vl = format!("mtp.{layer}.ffn.gate.bias_vl");
-            let a = source.decode_dspark_rows(&text, 0..1)?;
-            let b = source.decode_dspark_rows(&vl, 0..1)?;
-            if !a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()) {
-                return Err(invalid(format!(
-                    "{vl}: differs from text bias; cannot omit losslessly"
-                )));
-            }
-            biases.push(BiasDisposition {
-                source_name: vl.clone(),
-                text_source_name: text,
-                disposition: "validated_equal_text_only_branch".into(),
-                source_payload: span_evidence(source.raw_source_tensor(&vl)?.bytes)?,
-                source_dtype: format!("{:?}", source.raw_source_tensor(&vl)?.source_dtype),
-                decoded_f32_sha256: hash_f32(&b),
-            });
-        }
+        let biases = text_only_biases(source)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -383,7 +362,7 @@ impl DrafterPlan {
         Ok((
             Lineage {
                 schema_version: 1,
-                scope: "official_mtp_all_decoded_values_and_raw_fp4_v1".into(),
+                scope: "mtp_all_decoded_values_and_raw_fp4_v1".into(),
                 source_identity,
                 profile: "dspark-bf16-mxfp4-lossless".into(),
                 target_text_identity_sha256: String::new(),
@@ -397,6 +376,42 @@ impl DrafterPlan {
             raw_receipt,
         ))
     }
+}
+
+/// Whether a write failed on these weights, so the model can do without its
+/// drafter. A full disk or a failed read is not that.
+pub(super) fn unusable(error: &ConvertError) -> bool {
+    matches!(
+        error,
+        ConvertError::Source(source) | ConvertError::Orchestrator(OrchestratorError::Source(source))
+            if !matches!(source, SourceError::Io(_))
+    )
+}
+
+/// Official DSparkBlock.forward is text-only. Equality is validated, not
+/// inferred from that graph: a differing VL vector must never disappear.
+pub(super) fn text_only_biases(source: &HfModelSource) -> Result<Vec<BiasDisposition>, ConvertError> {
+    let mut biases = Vec::new();
+    for layer in 0..3 {
+        let text = format!("mtp.{layer}.ffn.gate.bias");
+        let vl = format!("mtp.{layer}.ffn.gate.bias_vl");
+        let a = source.decode_dspark_rows(&text, 0..1)?;
+        let b = source.decode_dspark_rows(&vl, 0..1)?;
+        if !a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()) {
+            return Err(invalid(format!(
+                "{vl}: differs from text bias; cannot omit losslessly"
+            )));
+        }
+        biases.push(BiasDisposition {
+            source_name: vl.clone(),
+            text_source_name: text,
+            disposition: "validated_equal_text_only_branch".into(),
+            source_payload: span_evidence(source.raw_source_tensor(&vl)?.bytes)?,
+            source_dtype: format!("{:?}", source.raw_source_tensor(&vl)?.source_dtype),
+            decoded_f32_sha256: hash_f32(&b),
+        });
+    }
+    Ok(biases)
 }
 
 fn span_evidence(span: RawSourceBytes<'_>) -> Result<RawSourceTensorEvidence, ConvertError> {

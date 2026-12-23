@@ -343,7 +343,7 @@ fn c10_native_iq_admission_rejects_another_source_before_publication() {
         assert!(!receipt.is_native_1214());
         let output = request.output.clone();
         let err = run_convert(request).unwrap_err().to_string();
-        assert!(err.contains("Flash-1214 source shard"), "{err}");
+        assert!(err.contains("measured on the official weights"), "{err}");
         assert!(!output.exists() && !copy.exists());
     }
 }

@@ -28,6 +28,22 @@ pub(super) struct SplitContext {
     projector_peak: Option<PeakChunkBoundReceipt>,
     drafter: Option<(HfModelSource, dspark::DrafterPlan)>,
     drafter_bytes: u64,
+    /// Why the source yields no drafter. The model converts without one.
+    no_drafter: Option<String>,
+}
+
+/// Every `mtp.*` problem ends here, before anything is written.
+fn open_drafter(args: &ConvertArgs) -> Result<(HfModelSource, dspark::DrafterPlan), ConvertError> {
+    let source = HfModelSource::open_dspark(&args.hf_dir, &args.selector)?;
+    let plan = dspark::DrafterPlan::new(&source, args)?;
+    if !args.dry_run {
+        dspark::text_only_biases(&source)?;
+    }
+    Ok((source, plan))
+}
+
+fn report_no_drafter(reason: &str) {
+    eprintln!("hf2q convert: no DSpark drafter, so replies will be slower: {reason}");
 }
 
 impl SplitContext {
@@ -75,12 +91,13 @@ impl SplitContext {
             .as_ref()
             .map(RemoteConversionSource::source_sha256);
         let planned_generation = "00000000-0000-0000-0000-000000000000";
-        let drafter = if source.excluded_mtp_tensor_count() > 0 {
-            let source = HfModelSource::open_dspark(&args.hf_dir, &args.selector)?;
-            let plan = dspark::DrafterPlan::new(&source, args)?;
-            Some((source, plan))
+        let (drafter, no_drafter) = if source.excluded_mtp_tensor_count() == 0 {
+            (None, Some("the source has no mtp.* tensors".to_owned()))
         } else {
-            None
+            match open_drafter(args) {
+                Ok(drafter) => (Some(drafter), None),
+                Err(error) => (None, Some(error.to_string())),
+            }
         };
         let drafter_bytes = drafter.as_ref()
             .map(|(_, plan)| plan.planned_bytes(planned_generation)).transpose()?.unwrap_or(0);
@@ -101,6 +118,7 @@ impl SplitContext {
                 projector_peak: None,
                 drafter,
                 drafter_bytes,
+                no_drafter,
             });
         }
         if args.no_clobber && std::fs::symlink_metadata(&args.output).is_ok() {
@@ -151,6 +169,7 @@ impl SplitContext {
             projector_peak,
             drafter,
             drafter_bytes,
+            no_drafter,
         })
     }
 
@@ -175,6 +194,9 @@ impl SplitContext {
         conversion_source: Option<&SourceReceipt>,
         imatrix_receipt: Option<&crate::quantize::imatrix::third_party::ImatrixInputReceipt>,
     ) -> Result<ConvertRunOutcome, ConvertError> {
+        if let Some(reason) = self.no_drafter.as_deref().filter(|_| emit_summary) {
+            report_no_drafter(reason);
+        }
         let prepared = orchestrator.prepare_split_write("model", MAX_MEMBER_BYTES)?;
         let planned_output_bytes = prepared
             .total_output_bytes()
@@ -328,9 +350,19 @@ impl SplitContext {
             members.push(projector);
         }
         let mut drafter_lineage = None;
-        if let Some((source, plan)) = self.drafter {
+        let mut written = None;
+        if let Some((source, plan)) = &self.drafter {
             let path = workspace.staged_path(dspark::DRAFTER).map_err(error)?;
-            let (mut lineage, raw_receipt) = plan.write(&source, &path, &self.generation, args)?;
+            match plan.write(source, &path, &self.generation, args) {
+                Ok(drafter) => written = Some(drafter),
+                Err(failure) if dspark::unusable(&failure) => {
+                    std::fs::remove_file(&path)?;
+                    report_no_drafter(&failure.to_string());
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        if let Some((mut lineage, raw_receipt)) = written {
             let member = workspace.seal_member(dspark::DRAFTER).map_err(error)?;
             if member.record().bytes != self.drafter_bytes || member.record().sha256 != lineage.drafter_sha256 {
                 return Err(error("drafter exact size/sealed identity differs"));
