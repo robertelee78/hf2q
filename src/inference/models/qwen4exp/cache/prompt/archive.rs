@@ -44,9 +44,10 @@ impl Drop for Journal {
 }
 
 impl Index {
-    /// The longest saved cut that `want` continues, leaving a row to sample from.
-    fn matching(&self, plan: &Plan, capacity: usize, want: &[u8]) -> Option<usize> {
-        if self.plan != plan.fingerprint() || self.cuts[0] > capacity {
+    /// The longest saved cut over `least` that `want` continues, leaving a row
+    /// to sample from.
+    fn matching(&self, plan: &Plan, capacity: usize, want: &[u8], least: usize) -> Option<usize> {
+        if self.cuts[0] <= least || self.plan != plan.fingerprint() || self.cuts[0] > capacity {
             return None;
         }
         self.cuts
@@ -54,7 +55,7 @@ impl Index {
             .zip(self.ids)
             .filter(|&(n, id)| {
                 let end = n * Token::BYTES;
-                n != 0 && end < want.len() && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
+                n > least && end < want.len() && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
             })
             .map(|(n, _)| n)
             .max()
@@ -82,13 +83,25 @@ impl Journal {
         self.pages.borrow_mut().truncate(n / PAGE);
     }
 
+    /// Rows of `want` that a saved conversation holds, if more than `least`.
+    pub(crate) fn longest(
+        &self,
+        plan: &Plan,
+        capacity: usize,
+        want: &[u8],
+        least: usize,
+    ) -> Result<Option<usize>> {
+        let roots = self.store.roots()?;
+        let rows = |r: &store::Root| r.index.matching(plan, capacity, want, least);
+        Ok(roots.iter().filter_map(rows).max())
+    }
+
     /// Fill an empty cache with the saved conversation that shares the most
-    /// rows with `want`, if that is more than `least`.
+    /// rows with `want`.
     pub(crate) fn restore(
         &mut self,
         cache: &mut Cache,
         want: &[u8],
-        least: usize,
     ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
@@ -97,8 +110,8 @@ impl Journal {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                let rows = r.index.matching(&cache.plan, cache.capacity, want)?;
-                (rows > least).then_some(((rows, r.modified), i))
+                let rows = r.index.matching(&cache.plan, cache.capacity, want, 0)?;
+                Some(((rows, r.modified), i))
             })
             .max();
         let Some((_, i)) = best else { return Ok(None) };

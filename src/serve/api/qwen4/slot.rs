@@ -177,7 +177,9 @@ impl Slot {
     }
 }
 
+/// Where the beginning of a prompt comes from, when not from its own slot.
 enum Source {
+    Disk,
     Slot(usize),
     Stash(Stash),
 }
@@ -266,6 +268,20 @@ impl Conversations {
                 (best, copied) = (m, Some(i));
             }
         }
+        // Reading from disk pays off only for a longer beginning.
+        let mut saved = false;
+        if limit > best.rows + SMALL {
+            if let Some(journal) = &self.slots[0].journal {
+                match journal.longest(&self.plan, self.context, want, best.rows + SMALL) {
+                    Ok(Some(rows)) => {
+                        best.rows = rows;
+                        (own, copied, saved) = (None, None, true);
+                    }
+                    Ok(None) => (),
+                    Err(error) => tracing::warn!(%error, "saved Qwen4 conversations unreadable"),
+                }
+            }
+        }
         let busy = self.slots.iter().filter(|s| s.busy);
         if busy.map(|s| s.promised(want)).max().unwrap_or(0) > best.rows + SMALL {
             return Ok(None);
@@ -292,6 +308,7 @@ impl Conversations {
         let source = match (stays, copied, own) {
             (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
             (None, None, Some(i)) => Some(Source::Slot(i)),
+            _ if saved => Some(Source::Disk),
             _ => None,
         };
         let cached = match self.fill(device, dest, source, best.rows, want) {
@@ -330,7 +347,7 @@ impl Conversations {
     }
 
     /// Bring an idle slot to the first `rows` rows of `want`: its own when no
-    /// other source is given. A saved conversation can supply more of them.
+    /// other source is given.
     fn fill(
         &mut self,
         device: &MlxDevice,
@@ -349,7 +366,6 @@ impl Conversations {
             return Ok(rows);
         }
         slot.clear();
-        let mut saved = Ok(None);
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);
         } else {
@@ -360,29 +376,30 @@ impl Conversations {
                 self.committed,
             )?);
         }
-        if let (Some(journal), Some(cache)) = (&mut slot.journal, &mut slot.cache) {
-            saved = journal.restore(cache, want, rows);
-        }
-        match saved {
-            Ok(Some(marks)) => {
-                slot.marks = marks;
-                let rows = slot.matches(want)?.rows;
-                slot.rewind(rows)?;
-                return Ok(rows);
-            }
-            Ok(None) => (),
-            Err(error) => {
-                tracing::warn!(%error, "saved Qwen4 conversation unusable");
-                slot.clear();
-                slot.cache()?.reset_for(&self.plan);
-            }
-        }
         let exact = |marks: &[Mark]| {
             let mark = marks.iter().find(|m| m.rows() == rows).cloned();
             mark.context("missing Qwen4 mark")
         };
         match source {
             None => (),
+            Some(Source::Disk) => {
+                let slot = &mut self.slots[dest];
+                let saved = match (&mut slot.journal, &mut slot.cache) {
+                    (Some(journal), Some(cache)) => journal.restore(cache, want),
+                    _ => Ok(None),
+                };
+                match saved {
+                    Ok(marks) => slot.marks = marks.unwrap_or_default(),
+                    Err(error) => {
+                        tracing::warn!(%error, "saved Qwen4 conversation unusable");
+                        slot.clear();
+                        slot.cache()?.reset_for(&self.plan);
+                    }
+                }
+                let rows = slot.matches(want)?.rows;
+                slot.rewind(rows)?;
+                return Ok(rows);
+            }
             Some(Source::Slot(i)) => {
                 let [source, slot] = self
                     .slots
