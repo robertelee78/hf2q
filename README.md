@@ -359,10 +359,11 @@ and those of layers 20-23 in 8 bits.
 |---|---|---|---|
 | `q8_0` | Q8_0 | Q8_0 | Q8_0 |
 | `nvfp4` | kept as they are | Q8_0 | Q8_0 |
-| `q4_k_m` | kept as they are | Q4_K, output side Q8_0 | Q4_K |
+| `q4_k_m` | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
 
-`hf2q convert` says which tensors it kept. The file holds the text model;
-the vision projector is a separate file. Serving also accepts
+`hf2q convert` says which tensors it kept. The vision projector goes to
+`NAME-mmproj.gguf` beside the model, with every source value kept, and is found
+there automatically; `--text-only` leaves it out. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.

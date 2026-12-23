@@ -1,10 +1,10 @@
 //! Ordinary peer-readable text GGUF. C2's operand-preserving bundle is separate.
 use std::fs::File;
 use std::io::{Cursor, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::backends::gguf::{types::MetaValue as M, writer::GgufWriter};
-use crate::convert::source_reader::inkling2_loop::open_text_checkpoint;
+use crate::convert::source_reader::inkling2_loop::{open_text_checkpoint, Shard};
 use crate::core::inkling_encoding::InklingTokenizer;
 use crate::input::hf_download::check_conversion_output_preflight;
 use crate::quantize::ggml_quants::GgmlType;
@@ -163,7 +163,8 @@ fn writer<W: Write + Seek>(
 /// Export the local raw checkpoint using standard storage spellings; see
 /// [`Profile`]. MXFP8 experts are always re-encoded (wire 43 is not public
 /// MXFP8). Controls, norms, taps, router and small data use F32.
-/// Returns the planned file size.
+/// Unless `text_only`, the vision projector goes to a second file beside the
+/// model, `NAME-mmproj.gguf`. Returns the planned size of both files.
 /// Optional vision and drafter files are not read or required by this text writer.
 pub(crate) fn convert_public(
     root: &Path,
@@ -181,33 +182,47 @@ pub(crate) fn convert_public(
         root.is_dir(),
         "Inkling public export requires a local HF checkpoint"
     );
-    ensure!(
-        !output.try_exists()? && std::fs::symlink_metadata(output).is_err(),
-        "output already exists: {}",
-        output.display()
-    );
-    let (catalog, source) = open_text_checkpoint(root)?;
-    let entries = plan::plan(&catalog, profile)?;
-    let fields = metadata(root, profile)?;
-    let header = writer(Cursor::new(Vec::new()), &fields, &entries)?.planned_header()?;
-    let bytes = header.len() as u64
-        + entries
-            .iter()
-            .map(|entry| entry.bytes().next_multiple_of(32))
-            .sum::<u64>();
-    let kept = entries.iter().filter(|entry| entry.kind == GgmlType::NVFP4);
-    let kept_bytes = kept.clone().map(plan::Entry::bytes).sum::<u64>();
-    eprintln!("hf2q convert: Inkling 2 Mini {quant}, {:.1} GB", bytes as f64 / 1e9);
-    if kept_bytes > 0 {
+    let (catalog, source, vision) = open_text_checkpoint(root, !text_only)?;
+    let mut members = Vec::new();
+    // The projector is published first, so a model never appears without it.
+    if vision {
+        let stem = output.file_stem().context("the output has no file name")?;
+        let name = format!("{}-mmproj.gguf", stem.to_string_lossy());
+        members.push(Member::new(
+            output.with_file_name(name),
+            projector_metadata(),
+            plan::projector(&catalog)?,
+        )?);
+    }
+    members.push(Member::new(
+        output.to_owned(),
+        metadata(root, profile)?,
+        plan::plan(&catalog, profile)?,
+    )?);
+    let bytes = members.iter().map(|member| member.bytes).sum::<u64>();
+    for member in &members {
+        ensure!(
+            std::fs::symlink_metadata(&member.path).is_err(),
+            "output already exists: {}",
+            member.path.display()
+        );
+        eprintln!("hf2q convert: {} {:.1} GB", member.path.display(), member.bytes as f64 / 1e9);
+    }
+    let kept = members
+        .iter()
+        .flat_map(|member| &member.entries)
+        .filter(|entry| entry.kind == GgmlType::NVFP4);
+    let count = kept.clone().count();
+    if count > 0 {
         eprintln!(
-            "hf2q convert: {} expert matrices ({:.1} GB) keep the 4-bit NVFP4 form they have in the source; they are not converted again",
-            kept.count(),
-            kept_bytes as f64 / 1e9
+            "hf2q convert: {count} expert matrices ({:.1} GB) keep the 4-bit NVFP4 form they have in the source; they are not converted again",
+            kept.map(plan::Entry::bytes).sum::<u64>() as f64 / 1e9
         );
     }
-    if !text_only {
-        eprintln!("hf2q convert: this file holds the text model; the vision projector and drafter are not included");
+    if !text_only && !vision {
+        eprintln!("hf2q convert: the source has no vision tensors; the model will not read pictures");
     }
+    eprintln!("hf2q convert: the drafter is not included");
     if dry_run {
         return Ok(bytes);
     }
@@ -217,25 +232,92 @@ pub(crate) fn convert_public(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let staged = tempfile::NamedTempFile::new_in(parent)?;
-    let mut writer = writer(staged.as_file().try_clone()?, &fields, &entries)?;
-    stream::stream(&entries, &source, &mut writer)?;
-    writer.finalize()?;
-    let file = writer.into_inner();
-    file.sync_all()?;
-    ensure!(
-        file.metadata()?.len() == bytes,
-        "public GGUF extent differs from plan"
-    );
+    // Nothing gets its final name before every file is complete on disk.
+    let mut staged = Vec::new();
+    for member in &members {
+        staged.push((member.write(parent, &source)?, &member.path));
+    }
     ensure!(
         source.file.is_stable()?,
         "Inkling source changed while streaming"
     );
-    staged
-        .persist_noclobber(output)
-        .map_err(|error| error.error)
-        .with_context(|| format!("publishing {}", output.display()))?;
+    let mut published = Vec::new();
+    for (file, path) in staged {
+        if let Err(error) = file.persist_noclobber(path) {
+            for path in published {
+                std::fs::remove_file(path)?;
+            }
+            return Err(error.error).with_context(|| format!("publishing {}", path.display()));
+        }
+        published.push(path);
+    }
     File::open(parent)?.sync_all()?;
-    eprintln!("published {}", output.display());
+    for path in published {
+        eprintln!("published {}", path.display());
+    }
     Ok(bytes)
+}
+
+/// One GGUF file of the conversion.
+struct Member<'a> {
+    path: PathBuf,
+    fields: Metadata,
+    entries: Vec<plan::Entry<'a>>,
+    bytes: u64,
+}
+
+impl<'a> Member<'a> {
+    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>) -> Result<Self> {
+        let header = writer(Cursor::new(Vec::new()), &fields, &entries)?.planned_header()?;
+        let payload = entries
+            .iter()
+            .map(|entry| entry.bytes().next_multiple_of(32))
+            .sum::<u64>();
+        Ok(Self {
+            path,
+            fields,
+            entries,
+            bytes: header.len() as u64 + payload,
+        })
+    }
+
+    fn write(&self, parent: &Path, source: &Shard) -> Result<tempfile::NamedTempFile> {
+        let staged = tempfile::NamedTempFile::new_in(parent)?;
+        let mut writer = writer(staged.as_file().try_clone()?, &self.fields, &self.entries)?;
+        stream::stream(&self.entries, source, &mut writer)?;
+        writer.finalize()?;
+        let file = writer.into_inner();
+        file.sync_all()?;
+        ensure!(
+            file.metadata()?.len() == self.bytes,
+            "{}: size differs from the plan",
+            self.path.display()
+        );
+        Ok(staged)
+    }
+}
+
+/// The layout of the publisher-independent `clip` projector files.
+fn projector_metadata() -> Metadata {
+    use M::{ArrayF32, Bool, String as Text, F32, U32};
+    vec![
+        ("general.architecture", Text("clip".into())),
+        ("general.type", Text("mmproj".into())),
+        ("general.name", Text("Inkling 2 Mini".into())),
+        ("general.file_type", U32(32)),
+        ("general.quantization_version", U32(2)),
+        ("clip.has_vision_encoder", Bool(true)),
+        ("clip.vision.projector_type", Text("inkling2v".into())),
+        ("clip.vision.projection_dim", U32(2304)),
+        ("clip.vision.image_size", U32(640)),
+        ("clip.vision.patch_size", U32(20)),
+        ("clip.vision.embedding_length", U32(1024)),
+        ("clip.vision.feed_forward_length", U32(4096)),
+        ("clip.vision.block_count", U32(23)),
+        ("clip.vision.attention.head_count", U32(16)),
+        ("clip.vision.attention.layer_norm_epsilon", F32(1e-5)),
+        ("clip.vision.spatial_merge_size", U32(2)),
+        ("clip.vision.image_mean", ArrayF32(vec![0.5; 3])),
+        ("clip.vision.image_std", ArrayF32(vec![0.5; 3])),
+    ]
 }

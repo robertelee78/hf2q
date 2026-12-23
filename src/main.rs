@@ -538,7 +538,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 if let Some(claimed) = claimed {
                     prepare_hub_verified_local_source(&claimed, source)?;
                 }
-                return family.convert(source, quant, output, args.text_only, args.dry_run)
+                let output = match family {
+                    OwnConverter::Qwen4 => output.to_owned(),
+                    OwnConverter::Inkling => local_conversion_output(
+                        source, Some(output), quant, ConversionOutputKind::Single, None,
+                    ).map_err(AppError::Input)?,
+                };
+                return family.convert(source, quant, &output, args.text_only, args.dry_run)
                     .map(drop)
                     .map_err(AppError::Input);
             }
@@ -578,7 +584,7 @@ impl OwnConverter {
             return Err(AppError::Input(anyhow::anyhow!(match self {
                 Self::Qwen4 => "Qwen4 conversion takes no imatrix and stores its projector as mmproj.gguf inside \
                      the --output set; leave out --imatrix*, --mmproj and --mmproj-output",
-                Self::Inkling => "Inkling conversion takes no imatrix and writes the text model only; \
+                Self::Inkling => "Inkling conversion takes no imatrix and writes its projector beside the model; \
                      leave out --imatrix*, --mmproj and --mmproj-output",
             })));
         }
@@ -1096,15 +1102,22 @@ fn cmd_convert(
     let source_ref = args.source_ref.clone();
     require_local_source_ref_positional(source_ref.as_deref().or(source_repo.as_deref()), &input)?;
     // Only Inkling publishes its own NVFP4 tensors, so it is no general file type.
-    if let (ConvertInput::Remote { reference, .. }, Some("nvfp4")) =
-        (&input, args.quant.as_deref().map(str::to_ascii_lowercase).as_deref())
-    {
-        let prepared = crate::input::hf_download::prepare_native_planning_source(reference.clone())
-            .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
-        return match OwnConverter::of(prepared.path()) {
-            Some(family) => convert_own_download(family, &args, "nvfp4", &prepared),
-            None => Err(AppError::Input(anyhow::anyhow!("--quant nvfp4 is for Inkling 2 Mini only"))),
-        };
+    if let ConvertInput::Remote { reference, operand_quant } = &input {
+        let names = [args.quant.as_deref(), operand_quant.as_deref()];
+        let is_nvfp4 = |name: &str| name.eq_ignore_ascii_case("nvfp4");
+        if names.into_iter().flatten().any(is_nvfp4) {
+            if !names.into_iter().flatten().all(is_nvfp4) {
+                return Err(AppError::Input(anyhow::anyhow!(
+                    "the model's quant suffix and --quant name different file types"
+                )));
+            }
+            let prepared = crate::input::hf_download::prepare_native_planning_source(reference.clone())
+                .map_err(|error| AppError::Conversion(anyhow::anyhow!("{error}")))?;
+            return match OwnConverter::of(prepared.path()) {
+                Some(family) => convert_own_download(family, &args, "nvfp4", &prepared),
+                None => Err(AppError::Input(anyhow::anyhow!("--quant nvfp4 is for Inkling 2 Mini only"))),
+            };
+        }
     }
     let operand_quant = match &input {
         ConvertInput::Local(_) => None,

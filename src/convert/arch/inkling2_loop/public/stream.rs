@@ -80,11 +80,20 @@ fn emit_values(
     width: usize,
     values: &[f32],
 ) -> Result<()> {
-    if kind == GgmlType::F32 {
+    match kind {
         // Typed host F32 is little endian on all supported Apple Silicon targets.
-        writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?;
-    } else {
-        writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?;
+        GgmlType::F32 => {
+            writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?
+        }
+        // Only for BF16 sources, whose values come back exactly.
+        GgmlType::BF16 => {
+            let bytes = values
+                .iter()
+                .flat_map(|&value| half::bf16::from_f32(value).to_le_bytes())
+                .collect::<Vec<_>>();
+            writer.write_tensor_payload_chunk(index, &bytes)?
+        }
+        _ => writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?,
     }
     Ok(())
 }
@@ -162,6 +171,19 @@ fn dense(
 ) -> Result<()> {
     let width = entry.dims[0] as usize;
     let rows = entry.dims[1..].iter().product::<u64>() as usize;
+    if let Transform::Patches = transform {
+        let mut values = vec![0.; width * rows];
+        let mut raw = vec![0; if dtype == Dtype::BF16 { values.len() * 2 } else { 0 }];
+        reader.values(name, dtype, 0, &mut raw, &mut values)?;
+        let pixels = width * entry.dims[1] as usize;
+        let mut output = vec![0.; values.len()];
+        for (planes, patch) in output.chunks_exact_mut(3 * pixels).zip(values.chunks_exact(3 * pixels)) {
+            for (at, value) in planes.iter_mut().enumerate() {
+                *value = patch[3 * (at % pixels) + at / pixels];
+            }
+        }
+        return emit_values(writer, index, entry.kind, width, &output);
+    }
     if let Transform::Transpose {
         rows: source_rows,
         cols,

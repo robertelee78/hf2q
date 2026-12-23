@@ -9,6 +9,8 @@ pub(super) enum Transform {
         cols: usize,
         reverse_rows: bool,
     },
+    /// Pixel patches as RGB planes: the source keeps the three colours together.
+    Patches,
 }
 
 #[derive(Clone, Copy)]
@@ -146,7 +148,10 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
                 let dims = shape.into_iter().rev().collect::<Vec<_>>();
                 entries.push(Entry {
                     name: destination,
-                    kind: if quantizable {
+                    // The output matrix is the most sensitive one.
+                    kind: if tensor.destination == "output.weight" {
+                        GgmlType::Q8_0
+                    } else if quantizable {
                         profile.matrix(dims[0] as usize)
                     } else {
                         GgmlType::F32
@@ -216,8 +221,54 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
             },
         });
     }
+    check(&entries)?;
+    Ok(entries)
+}
+
+/// The vision projector in the layout other engines read. Every value of the
+/// source is kept: matrices as BF16, the rest as F32.
+pub(super) fn projector(catalog: &Catalog) -> Result<Vec<Entry<'_>>> {
+    let mut entries = Vec::new();
+    for (name, tensor) in catalog.iter().filter(|(_, t)| t.component == Component::Vision) {
+        let (destination, dims, kind, transform) = match tensor.destination.as_str() {
+            "v.patch_embd.weight" => (
+                tensor.destination.clone(),
+                vec![20, 20, 3, 1024],
+                GgmlType::F32,
+                Transform::Patches,
+            ),
+            target => {
+                let matrix = tensor.shape.len() == 2 && target != "v.position_embd.weight";
+                (
+                    match target {
+                        "v.cls_position_embd" => "v.class_position_embd.weight".into(),
+                        "mm.0.weight" => "mm.1.weight".into(),
+                        _ => target.replace(".gamma", ".weight"),
+                    },
+                    tensor.shape.iter().rev().map(|&n| u64::from(n)).collect(),
+                    if matrix { GgmlType::BF16 } else { GgmlType::F32 },
+                    Transform::Identity,
+                )
+            }
+        };
+        entries.push(Entry {
+            name: destination,
+            dims,
+            kind,
+            source: Source::Dense {
+                name,
+                dtype: tensor.dtype,
+                transform,
+            },
+        });
+    }
+    check(&entries)?;
+    Ok(entries)
+}
+
+fn check(entries: &[Entry<'_>]) -> Result<()> {
     let mut names = std::collections::HashSet::new();
-    for entry in &entries {
+    for entry in entries {
         ensure!(
             names.insert(&entry.name),
             "duplicate public tensor {}",
@@ -229,5 +280,5 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
             entry.name
         );
     }
-    Ok(entries)
+    Ok(())
 }
