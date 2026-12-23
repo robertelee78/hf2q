@@ -186,6 +186,7 @@ impl Layers {
             ctx.registry
                 .register_source(format!("inkling_vision_{name}"), SOURCE);
         }
+        mlx_native::ops::flash_attn_prefill::register(&mut ctx.registry);
         register_vit_custom_shaders(&mut ctx.registry);
         register_bert_custom_shaders(&mut ctx.registry);
         let w = dims.width;
