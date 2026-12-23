@@ -106,11 +106,6 @@ impl Routes {
         self.reason = reason;
     }
 
-    /// Why a drafter that would have run by default was left out.
-    pub fn dropped_draft(self) -> Option<&'static str> {
-        (self.speculation == Resolved::fallback(false)).then_some(self.reason)
-    }
-
     pub fn validate_device(self, device: &str) -> Result<()> {
         ensure!(
             (self.execution.source != RouteSource::Default && !self.automatic_draft())
