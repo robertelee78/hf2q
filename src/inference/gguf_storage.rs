@@ -15,7 +15,11 @@ pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    let mut gguf = GgufFile::open(native_path).map_err(|error| explain(error, native_path))?;
+    let mut gguf = match crate::core::bounded_file::reopen_activation(native_path)? {
+        Some(file) => GgufFile::from_file(file),
+        None => GgufFile::open(native_path),
+    }
+    .map_err(|error| explain(error, native_path))?;
     gguf = join_local_engram(gguf, native_path)?;
     Ok(prepare(gguf)?)
 }
@@ -247,7 +251,29 @@ pub(crate) fn prepare(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
     } else {
         gguf
     };
-    exclude_engram(gguf)
+    exclude_engram(split_joined_projections(gguf)?)
+}
+
+/// Some converters store two Qwen projections of the same input as one tensor:
+/// QKV rows then output-gate rows, and beta rows then alpha rows. Name the two
+/// row ranges as every other publisher does; the bytes stay where they are.
+fn split_joined_projections(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    let rows = |gguf: &GgufFile, name: &str| Some(*gguf.tensor_info(name)?.shape.first()?);
+    let joined: Vec<(String, [(String, usize); 2])> = gguf.tensor_names().into_iter().filter_map(|name| {
+        let total = rows(&gguf, name)?;
+        let (block, [first, second], first_rows) = if let Some(block) = name.strip_suffix(".attn_qkv_gate.weight") {
+            // The convolution runs over the QKV channels alone.
+            (block, ["attn_qkv", "attn_gate"], rows(&gguf, &format!("{block}.ssm_conv1d.weight"))?)
+        } else {
+            (name.strip_suffix(".ssm_beta_alpha.weight")?, ["ssm_beta", "ssm_alpha"], total / 2)
+        };
+        let part = |role: &str, rows| (format!("{block}.{role}.weight"), rows);
+        Some((name.to_owned(), [part(first, first_rows), part(second, total.checked_sub(first_rows)?)]))
+    }).collect();
+    for (name, [first, second]) in joined {
+        gguf = gguf.with_split_rows(&name, &[(&first.0, first.1), (&second.0, second.1)])?;
+    }
+    Ok(gguf)
 }
 
 pub(crate) fn exclude_engram(gguf: GgufFile) -> mlx_native::Result<GgufFile> {

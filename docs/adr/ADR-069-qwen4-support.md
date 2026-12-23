@@ -289,7 +289,7 @@ Repository ownership: hf2q.
 Predecessors: G2.
 Priority: High.
 Delivery boundary: Scheduler integration and source-bound hardware/isolation receipts merged.
-Amendment (2026-12-23): up to four requests share each window of the fast graph. The first joint forward was slow (459 tokens/s read, 13 to 16 written, on an M5 Ultra with the ggml-org Q4_K_M file) and requests took turns for a while; it was replaced by one graph that takes rows of several requests at once. With it, one run of four agents that each wrote 400 tokens gave 184 tokens/s together, against 135 to 171 for one agent alone in the same run, which is the most that taking turns could give. One agent alone runs the same graph as before. mlx-serve gave 291 for the four, so Q2's comparison is still open. Writing requests get their rows in every window. Prompts are read shortest remainder first, and every fourth window starts with the one that has waited longest.
+Amendment (2026-12-23): up to four requests share each window of the fast graph. The first joint forward was slow (459 tokens/s read, 13 to 16 written, on an M5 Ultra with the ggml-org Q4_K_M file) and requests took turns for a while; it was replaced by one graph that takes rows of several requests at once. With it, four agents that each wrote 400 tokens gave 392 to 398 tokens/s together in two runs, and 318 and 319 without drafting. mlx-serve gave 285 and 291 in two earlier runs. Q2's comparison on a real task is still open. Writing requests get their rows in every window. Prompts are read shortest remainder first, and every fourth window starts with the one that has waited longest.
 
 ### G4. Qualify long context and cache lifecycle
 
@@ -415,7 +415,7 @@ Repository ownership: hf2q.
 Predecessors: D1, G3, E2, E3.
 Priority: High.
 Delivery boundary: Native speculative runtime and independent correctness/quality evidence merged.
-Amendment (2026-12-23): the block that the file carries for drafting proposes by default whenever no prompt is being read; without one the model runs plainly. Up to seven tokens are proposed and checked in one window, one more than last time worked. Only rows the target agrees with are published, and the recurrent state of a partly kept window is computed again from its start.
+Amendment (2026-12-23): the block that the file carries for drafting proposes by default whenever no prompt is being read; without one the model runs plainly. For one agent up to seven tokens are proposed and checked in one window, one more than last time worked. Rows of one agent take time from the others, so two, three and four agents look at most three, two and one tokens ahead. In two runs in opposite order that gave 320 tokens/s for two (204 without drafting), 366 for three (274) and 395 for four (319); seven tokens for each gave 286, 337 and 337. Only rows the target agrees with are published, and the recurrent state of a partly kept window is computed again from its start.
 Amendment (2026-12-23), accuracy: Qwen4 reacts strongly to rounding, so its next-token scores move with any change of kernel or batch size. On one 1,024-token text (ggml-org Q4_K_M, 511 scored positions) the peer engine against itself, with batches of 512 and of 1, has a mean KL of 0.013, a worst of 0.42 and the same best token at 96.7% of positions. hf2q against the peer has 0.013 to 0.015 (worst 0.35 to 0.64, 96.7 to 97.7%) whether it reads in windows of 512 or row by row. The kernels for windows of more than 32 rows round their input to 16 bits and differ from the F32 kernels by about 0.03 to 0.1% per product (worst row 0.3%). An answer that is being written must still not depend on other requests, so windows of up to 32 rows are computed in groups of eight with kernels whose rows do not depend on each other: windows of 1 and of 32 give bit-identical scores, and four requests with their prompts in the cache wrote the same text together as alone in 12 of 12 answers. Two cases can still change a text: a prompt that is read in other windows, and an answer that shares its windows with a prompt being read.
 
 ### D3. Resolve external drafter training/export compatibility
@@ -470,13 +470,14 @@ Repository ownership: hf2q measurements/policy; mlx-native kernels.
 Predecessors: D2, D4, G4, V2, B3, F1.
 Priority: High.
 Delivery boundary: Decision records and adopted qualified code merged; native dependencies released and pinned.
-Measured (2026-12-23), M5 Ultra, ggml-org Q4_K_M, one agent, greedy, no drafting, one to three runs each; mlx-serve 26.12 ran the same file with its own drafting off:
+Measured (2026-12-23), M5 Ultra, ggml-org Q4_K_M, one agent, greedy, no drafting unless noted, one to three runs each; mlx-serve 26.12 ran the same file with its own drafting off, too:
 
 | | before | now | mlx-serve |
 |---|---|---|---|
 | first token, 7.4K prompt | 3.4 to 3.9 s | 1.2 s | 0.8 s |
 | first token, 30K prompt | 9.4 s | 4.9 to 5.0 s | 2.9 to 3.2 s |
-| tokens/s, short prompt | not measured here | 127 to 131 | 111 to 123 |
+| tokens/s, short prompt | not measured here | 120 to 122 | 111 to 123 |
+| the same with drafting on both sides | no drafting | Rust 219 to 220, prose 154 to 162, shell script 205 to 213 | 262 to 276, 181 to 194, 230 to 258 |
 
 - Attention over selected blocks runs on the GPU's matrix units, four rows at a time: 8 ms instead of 100 ms per 512 rows.
 - Prompts are read 4,096 rows at a time. 8,192 was no faster and held the GPU for 1.3 s.

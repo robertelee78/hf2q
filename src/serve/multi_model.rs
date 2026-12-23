@@ -174,12 +174,12 @@ pub struct EngineConfig {
     /// full-context slot cache and fails startup rather than falling back if
     /// that family cannot honor the requested mode.
     pub engine_mode: crate::serve::api::engine::EngineMode,
+    /// The slot count was typed for this run with `--max-slots`. A saved or
+    /// built-in one is a preference, and a model may run fewer.
+    pub max_slots_from_cli: bool,
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
-    /// Nobody chose the slot count in `engine_mode`, so a model that does not
-    /// fit in memory with it may run fewer.
-    pub slots_by_default: bool,
     /// Aggregate physical KV-cache budget for SlotAware full-context slots.
     /// Logical context capacity is independent of this value. `None`/zero
     /// preserves the unbounded legacy behavior.
@@ -214,7 +214,7 @@ impl std::fmt::Debug for EngineConfig {
             // assertions see what mode the engine spawn will request.
             .field("engine_mode", &self.engine_mode)
             .field("requested_context", &self.requested_context)
-            .field("slots_by_default", &self.slots_by_default)
+            .field("max_slots_from_cli", &self.max_slots_from_cli)
             .field("kv_cache_budget_bytes", &self.kv_cache_budget_bytes)
             .field("kv_persist_dir", &self.kv_persist_dir)
             .field("kv_persist_budget_bytes", &self.kv_persist_budget_bytes)
@@ -918,9 +918,14 @@ impl ModelLoader<Engine> for DefaultModelLoader {
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
-        let gguf = crate::inference::gguf_storage::open(path).ok()?;
+        let failed = |error: anyhow::Error| {
+            tracing::warn!("memory estimate failed; counting the model file only: {error:#}");
+        };
+        let gguf = crate::inference::gguf_storage::open(path).map_err(failed).ok()?;
         if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?).ok();
+            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?)
+                .map_err(failed)
+                .ok();
         }
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
@@ -1553,10 +1558,12 @@ impl<E> HotSwapManager<E> {
         let tokenizer = config.and_then(|config| config.tokenizer_path.as_deref());
         crate::inference::gguf_contract::check_tokenizer(&header, gguf_path, tokenizer)
             .map_err(HotSwapError::LoaderFailed)?;
-        Ok(self
+        let bytes = self
             .loader
             .admission_bytes(gguf_path, config)
-            .map_or(body_bytes, |bytes| bytes.max(body_bytes)))
+            .map_or(body_bytes, |bytes| bytes.max(body_bytes));
+        tracing::debug!(bytes, body_bytes, "estimated memory for admission");
+        Ok(bytes)
     }
 
     fn retained_bytes_for(

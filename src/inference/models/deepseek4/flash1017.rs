@@ -16,7 +16,7 @@ mod hc;
 pub(crate) mod imatrix;
  mod index;
 mod joint;
-pub(crate) use joint::Flight;
+pub(crate) use joint::{Flight, SpanRead, MIN_SLICE};
 #[cfg(test)]
 mod joint_tests;
 mod linear;
@@ -1176,9 +1176,10 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<MlxBuffer> {
         // Verification owns its pending projections outside layer scratch.
         // Only B3 holds immutable views until the whole submission finishes.
-        let recycle = self.served.is_some();
+        #[cfg(not(test))]
+        let recycle = true;
         #[cfg(test)]
-        let recycle = recycle && !trace::capturing();
+        let recycle = !trace::capturing();
         let _layer = recycle.then(|| LayerScratch::enter(scratch));
         let glp_coefficients = self.standard_coefficients(layer, glp)?;
         let state = self.attention_residual(

@@ -96,7 +96,7 @@ fn dtype(ty: GgmlType) -> DType {
 
 fn runs(bank: &ExpertBank) -> bool {
     use GgmlType::*;
-    bank.stored.plain() && !matches!(bank.stored.ty, MXFP8 | F8_E4M3)
+    bank.stored.plain() && !matches!(bank.stored.ty, Q2_0 | MXFP8 | F8_E4M3)
 }
 
 fn page() -> Result<usize> {

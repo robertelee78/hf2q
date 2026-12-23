@@ -9,6 +9,9 @@ using namespace mpp::tensor_ops;
 struct Params { uint rows, a, b, c; };
 
 constant uint LIST = 2056;
+// Below every score; closed cells are far below that again. The compiler may
+// assume that nothing is infinite, and differences of these stay finite.
+constant float LOWEST = -FLT_MAX / 4;
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 // Eight query heads of four rows against 64 keys of one key head at a time,
@@ -44,7 +47,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
     const ushort cells = o0.get_capacity();
     for (ushort i = 0; i < cells; ++i) o0[i] = o1[i] = o2[i] = o3[i] = 0.0f;
     float top[OWN], sum[OWN];
-    for (ushort i = 0; i < OWN; ++i) { top[i] = -FLT_MAX / 2; sum[i] = 0; }
+    for (ushort i = 0; i < OWN; ++i) { top[i] = LOWEST; sum[i] = 0; }
     if (tid == 0) moved[0] = 0;
 
     for (uint at = 0; at < count; at += C / 4) {
@@ -86,7 +89,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
             float2 s;
             UNROLL for (ushort j = 0; j < 2; ++j) {
                 const bool open = (seen[j] >> (28 + r) & 1) && cols[j] <= p.a + row + r;
-                s[j] = open ? scores[at_row * C + j * 32 + lane] * 0.0625f : -INFINITY;
+                s[j] = open ? scores[at_row * C + j * 32 + lane] * 0.0625f : 2 * LOWEST;
             }
             const float peak = simd_max(max(s.x, s.y));
             float fade = 1.0f;

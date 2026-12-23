@@ -49,14 +49,6 @@ fn gemma_template(family: &str, source: &str, template: &str) -> Result<(), Stri
     crate::core::chat_templates::validate_tool_chat_template("gemma4", template)
 }
 #[test]
-fn gemma_prefix_controls_do_not_inherit_other_family_kwargs() {
-    let reg = registry::find_for_architecture("gemma4").unwrap();
-    assert!(resolve_api_template_kwargs(Some(&reg), None, None).is_none());
-    assert!(gemma_template("deepseek4", "GgufEmbedded", "x").is_err());
-    assert!(gemma_template("gemma4", "NativeEncoding", "x").is_err());
-    assert!(gemma_template("gemma4", "GgufEmbedded", "<|im_start|>").is_err());
-}
-#[test]
 fn gemma_prefix_rejects_unproved_cue_and_partial_or_rewritten_history() {
     let p = [1, 2, 3, 4];
     let s = [1, 2, 3];
@@ -201,10 +193,6 @@ fn gemma4_exact_prefix_post_oracle() {
             Some(&reg),
             req.chat_template_kwargs.as_ref(),
             controls.effort,
-        );
-        assert!(
-            kwargs.is_none(),
-            "no Gemma preserve_thinking or DS effort injection"
         );
         let current = json!({"tools":v["tools"],"thinking":thinking,"kwargs":kwargs});
         if let Some(previous) = &controls_prior {

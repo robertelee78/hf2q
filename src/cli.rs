@@ -530,8 +530,9 @@ pub struct ConvertCliArgs {
     /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
     /// requires --quant bf16 and includes vision unless --text-only. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
-    /// directory, including vision and MTP. Only a verified .hf2q.json can
-    /// be the input to q8_0/q6_k/q5_k_m/q4_k_m. These write a dependent
+    /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
+    /// ordinary GGUF. Only a verified .hf2q.json can be the input to
+    /// q8_0/q6_k/q5_k_m/q4_k_m overlays. These write a dependent
     /// .c3.gguf overlay, not a standalone model. Set HF2Q_INKLING_IMATRIX
     /// and HF2Q_INKLING_IMATRIX_SHA256 to the frozen Inkling calibration
     /// file and its independently recorded digest.

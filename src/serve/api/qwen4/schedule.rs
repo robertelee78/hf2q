@@ -67,7 +67,7 @@ impl Schedule<'_, '_> {
                     self.active.push(Active { turn, place });
                 }
                 Err(error) => {
-                    tracing::error!(%error, "Qwen4 request not started");
+                    tracing::error!("Qwen4 request not started: {error:#}");
                     self.waiting.remove(i).turn.end(None);
                 }
             }
@@ -150,7 +150,7 @@ impl Schedule<'_, '_> {
                 Ok(false) => grants[i] = 0,
                 Err(error) => {
                     if !turn.cancelled() {
-                        tracing::warn!(%error, "Qwen4 request failed");
+                        tracing::warn!("Qwen4 request failed: {error:#}");
                     }
                     self.finish(i, None);
                     return Ok(());
@@ -162,6 +162,12 @@ impl Schedule<'_, '_> {
         }
 
         let mut caches = lane.conversations.caches();
+        // Rows of one request take time from the others, so several look less
+        // far ahead: three tokens for two of them, one for four.
+        let far = match grants.iter().filter(|&&n| n > 0).count() {
+            1 => PROPOSALS,
+            n => 5 - n,
+        };
         let mut order = Vec::with_capacity(grants.len());
         let mut lanes = Vec::with_capacity(grants.len());
         let mut turns = Vec::with_capacity(grants.len());
@@ -188,7 +194,7 @@ impl Schedule<'_, '_> {
                 draft: if reading {
                     0
                 } else {
-                    place.depth.min(left.saturating_sub(2))
+                    place.depth.min(far).min(left.saturating_sub(2))
                 },
             });
             order.push(i);
@@ -206,7 +212,7 @@ impl Schedule<'_, '_> {
                     }
                     Err(error) => {
                         if !turn.cancelled() {
-                            tracing::warn!(%error, "Qwen4 request failed");
+                            tracing::warn!("Qwen4 request failed: {error:#}");
                         }
                         *end = Some(None);
                         None
@@ -285,5 +291,5 @@ pub(super) fn run(
     if shutdown.load(Acquire) {
         return Ok(());
     }
-    result
+    result.inspect_err(|error| tracing::error!("Qwen4 worker stopped: {error:#}"))
 }

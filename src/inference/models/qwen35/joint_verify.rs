@@ -56,7 +56,8 @@ use crate::serve::multi_seq_kv::SlotId;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Qwen35JointVerifyLane<'a> {
     pub slot_id: SlotId,
-    /// Position of `tokens[0]`: the slot's committed cursor.
+    /// RoPE position of `tokens[0]`. After a picture it is lower than the
+    /// slot's committed cursor.
     pub position: i32,
     /// The pending committed token, then the drafts.
     pub tokens: &'a [u32],
@@ -406,12 +407,14 @@ impl Qwen35Model {
                     lane.tokens.len()
                 );
             }
-            let position = u32::try_from(lane.position).with_context(|| {
-                format!(
-                    "Qwen {} verify position must be non-negative",
-                    layout.label()
-                )
-            })?;
+            let position = kv_cache.sequence_len_for_slot(slot)?;
+            ensure!(
+                u32::try_from(lane.position).is_ok_and(|rope| rope <= position),
+                "Qwen {} verify lane {} position {} is outside its {position} cached tokens",
+                layout.label(),
+                slot.0,
+                lane.position
+            );
             kv_cache
                 .validate_sequence_len_for_slot(slot, position as usize)
                 .with_context(|| {

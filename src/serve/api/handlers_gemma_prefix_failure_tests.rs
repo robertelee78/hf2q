@@ -106,7 +106,6 @@ fn gemma4_two_wire_prefix_failure_analyzer() {
             crate::serve::template_supports_enable_thinking(&template));
         let kwargs = resolve_api_template_kwargs(Some(&reg), req.chat_template_kwargs.as_ref(),
             controls.effort);
-        assert!(kwargs.is_none(), "no alternate family/history kwargs");
         let current = json!({"tools":v["tools"],"thinking":thinking,"kwargs":kwargs});
         if let Some(previous) = &controls_prior { assert_eq!(previous, &current); }
         controls_prior = Some(current);

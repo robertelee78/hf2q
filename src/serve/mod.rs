@@ -733,9 +733,10 @@ fn render_jinja_template_with_specials(
     bos_token: &str,
     eos_token: &str,
 ) -> Result<String> {
+    let template = crate::core::chat_templates::without_generation_marks(template_str);
     let mut env = build_chat_template_env(RaisePolicy::Lenient);
 
-    env.add_template("chat", template_str)
+    env.add_template("chat", &template)
         .context("Failed to parse chat template as Jinja2")?;
     let tmpl = env
         .get_template("chat")
@@ -3922,6 +3923,14 @@ impl multi_model::EngineConfig {
 pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<api::engine::Engine> {
     startup_progress::load_stage(startup_progress::LoadStage::Admission);
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
+    let gguf = crate::inference::gguf_storage::open(path)?;
+    let fitted = fit_slots(&gguf, config);
+    let drafted = fitted.as_ref().map_or(config, |(fitted, _)| fitted);
+    // Qwen gives up slots only for its drafter: without one, the setting stands.
+    let for_drafter =
+        fitted.is_some() && gguf.metadata_string("general.architecture") != Some("deepseek41");
+    let undrafted = if for_drafter { config } else { drafted };
+    drop(gguf);
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
     // any weight is read. Several profile switches are consumed while the
@@ -3933,10 +3942,20 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     // the same total.
     let ledger = resident_memory::process();
     let (mut selection, reservation) = ledger.admit(path, |resident_bytes| {
-        let selection = dflash2_policy::resolve_for_load(path, config, resident_bytes)?;
+        let mut selection = dflash2_policy::resolve_for_load(path, drafted, resident_bytes)?;
+        if for_drafter && !selection.selected() {
+            selection = dflash2_policy::resolve_for_load(path, undrafted, resident_bytes)?
+                .without_dflash2(selection.reason);
+        }
         let commitment = selection.commitment;
         anyhow::Ok((selection, commitment))
     })?;
+    let config = if selection.selected() { drafted } else { undrafted };
+    if let Some((fitted, line)) = &fitted {
+        if config.engine_mode == fitted.engine_mode {
+            tracing::warn!("{line}");
+        }
+    }
     selection.log(path);
     let (engine, selection) = match load_engine_on_route(path, config, &mut selection, reservation) {
         // A refused `--glp` file is refused on every route.
@@ -3952,8 +3971,12 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
                 error = %format!("{error:#}"),
                 "DFlash2 route failed to load; loading the prior route"
             );
-            let mut prior =
-                selection.without_dflash2(format!("the DFlash2 route failed to load: {error:#}"));
+            let reason = format!("the DFlash2 route failed to load: {error:#}");
+            let mut prior = if for_drafter {
+                dflash2_policy::resolve_for_load(path, undrafted, 0)?.without_dflash2(reason)
+            } else {
+                selection.without_dflash2(reason)
+            };
             prior.log(path);
             // The failed attempt's reservation went with its model: it is
             // gone if the model was dropped, and still counted if a worker
@@ -3967,7 +3990,7 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
                 anyhow::Ok(((), prior.commitment))
             })?;
             (
-                load_engine_on_route(path, config, &mut prior, reservation)?,
+                load_engine_on_route(path, undrafted, &mut prior, reservation)?,
                 prior,
             )
         }
@@ -3982,9 +4005,8 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
-/// V4.1 runs at most four conversations at once. A larger setting, often a
-/// saved default for another model, is a preference and not a reason to stop.
-pub(crate) fn deepseek41_mode(mode: api::engine::EngineMode) -> api::engine::EngineMode {
+/// V4.1, and drafting for Qwen, run at most four conversations at once.
+fn at_most_four_slots(mode: api::engine::EngineMode) -> api::engine::EngineMode {
     use api::engine::EngineMode;
     match mode {
         EngineMode::SlotAware { max_slots } if max_slots > 4 => {
@@ -3994,9 +4016,35 @@ pub(crate) fn deepseek41_mode(mode: api::engine::EngineMode) -> api::engine::Eng
     }
 }
 
+/// The slots to run this file with when more were set than suit it, and one
+/// line that says why. A saved setting, often a default for another model, is
+/// a preference: it neither stops V4.1 nor turns off drafting for Qwen, where
+/// `--max-slots` still chooses more slots over drafting.
+pub(crate) fn fit_slots(
+    gguf: &mlx_native::gguf::GgufFile,
+    config: &multi_model::EngineConfig,
+) -> Option<(multi_model::EngineConfig, String)> {
+    let api::engine::EngineMode::SlotAware { max_slots } = config.engine_mode else {
+        return None;
+    };
+    let engine_mode = at_most_four_slots(config.engine_mode);
+    if engine_mode == config.engine_mode {
+        return None;
+    }
+    let fitted = multi_model::EngineConfig { engine_mode, ..config.clone() };
+    let line = if gguf.metadata_string("general.architecture") == Some("deepseek41") {
+        format!("DeepSeek V4.1 runs at most 4 conversations at once, not {max_slots}")
+    } else if !config.max_slots_from_cli && dflash2_policy::would_draft(gguf, &fitted) {
+        format!("4 slots, because drafting supports up to 4; use --max-slots {max_slots} for {max_slots} without drafting")
+    } else {
+        return None;
+    };
+    Some((fitted, line))
+}
+
 /// Keep a one-lane inflight scheduler distinct from an explicit serial one.
 fn deepseek41_slots(mode: api::engine::EngineMode) -> u32 {
-    match deepseek41_mode(mode) {
+    match at_most_four_slots(mode) {
         api::engine::EngineMode::SerialFifo => 1,
         api::engine::EngineMode::SlotAware { max_slots } => max_slots,
     }
@@ -4068,8 +4116,6 @@ fn load_and_spawn_on_route(
     // the Qwen35 variant returns HTTP 501 with an operator-actionable
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
-    let fitted;
-    let mut config = config;
     startup_progress::load_stage(startup_progress::LoadStage::Header);
     let (resolved_context, model_id_uses_filename_fallback) = {
         let gguf = crate::inference::gguf_storage::open(path)?;
@@ -4079,14 +4125,6 @@ fn load_and_spawn_on_route(
             .map(|s| s.to_string())
             .unwrap_or_default();
         crate::inference::gguf_contract::require_model(&gguf)?;
-        if arch == "deepseek41" && deepseek41_mode(config.engine_mode) != config.engine_mode {
-            tracing::warn!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
-            fitted = multi_model::EngineConfig {
-                engine_mode: deepseek41_mode(config.engine_mode),
-                ..config.clone()
-            };
-            config = &fitted;
-        }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
             .map_err(anyhow::Error::msg)?;
         info_catalog::validate_family_context_floor(&gguf, resolved).map_err(anyhow::Error::msg)?;
@@ -4647,7 +4685,7 @@ pub fn cmd_serve(
         .clone()
         .or_else(api::state::default_cache_dir);
 
-    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+    let engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let mut flash1017 = if args.planning.experimental_qwen4_ple.is_none() {
         if let Some(path) = args.model.as_deref().filter(|p| p.is_file()) {
@@ -4663,11 +4701,6 @@ pub fn cmd_serve(
     if flash1017 {
         // The family loader reads the projector; generic discovery must not.
         family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
-        let fitted = deepseek41_mode(engine_mode);
-        if fitted != engine_mode {
-            eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
-            engine_mode = fitted;
-        }
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
@@ -4821,8 +4854,8 @@ pub fn cmd_serve(
         mmproj_path: None,
         lcp_resume_budget,
         engine_mode,
+        max_slots_from_cli: args.planning.max_slots.is_some(),
         requested_context,
-        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         kv_cache_budget_bytes,
         kv_persist_dir: kv_persist_dir.clone(),
         kv_persist_budget_bytes,
@@ -4924,6 +4957,29 @@ pub fn cmd_serve(
                 Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
+        // Images. DeepSeek V4.1 plans its memory with the projector, so there
+        // the user names it.
+        let sees = if flash1017 {
+            api::engine_deepseek41::offers_images(&header)
+        } else {
+            managed_artifacts::text_gguf_requires_projector(&header)
+        };
+        if sees && args.mmproj.is_none() && resolved.mmproj_path.is_none() {
+            use managed_artifacts::repository_projector::{local, resolve};
+            let (repository, revision) = (&resolved.repository, &resolved.revision);
+            let projector = if flash1017 {
+                let found = local(&resolved.gguf_path, &header, repository, revision);
+                Err(images_need_flag(found))
+            } else {
+                resolve(&resolved.gguf_path, &header, repository, revision, &mut report)
+            };
+            // One line says why there are no images, and it is this one.
+            resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
+            match projector {
+                Ok(path) => resolved.mmproj_path = Some(path),
+                Err(error) => resolved.warnings.push(format!("Images: off; {error:#}; serving text-only")),
+            }
+        }
         drop(report);
         drop(cache_guard);
         for warning in &resolved.warnings {
@@ -4970,6 +5026,12 @@ pub fn cmd_serve(
         }
         qwen4_admission::select(&resolved.gguf_path, &mut args.planning.experimental_qwen4_ple);
         if args.planning.experimental_qwen4_ple.is_some() {
+            if let Some(path) = args.mmproj.as_deref().filter(|_| automatic_mmproj) {
+                if let Err(error) = crate::models::vit::qwen4::Projector::open(path) {
+                    tracing::warn!("Images: off; {}: {error:#}", path.display());
+                    args.mmproj = None;
+                }
+            }
             // Qwen4 has its own server; end the startup display before it prints.
             drop(load_progress_observer);
             drop(direct_startup_ui);
@@ -4992,6 +5054,16 @@ pub fn cmd_serve(
                         startup_progress::TextOnlyReason::ProjectorUnavailable,
                     ));
                 }
+            }
+        }
+    }
+
+    if flash1017 && repository_spec.is_none() && family_mmproj.is_none() {
+        if let Some(model) = args.model.as_deref() {
+            let text = crate::inference::gguf_storage::open(model)?;
+            if api::engine_deepseek41::offers_images(&text) {
+                let found = crate::inference::vision::beside::choose(model, &text);
+                tracing::warn!("Images: off; {:#}", images_need_flag(found));
             }
         }
     }
@@ -5079,7 +5151,7 @@ pub fn cmd_serve(
             startup_progress::TextOnlyReason::ProjectorPairRejected => {
                 tracing::warn!(%error, "automatic mmproj pair lock rejected; continuing text-only");
             }
-            _ => tracing::warn!(%error, "automatic local-path mmproj resolution failed"),
+            _ => tracing::warn!("Images: off; {error:#}"),
         }
         emit_startup_event(
             chat_startup_progress.as_mut(),
@@ -6556,6 +6628,15 @@ fn emit_startup_event(
     }
 }
 
+/// Why a model that takes its projector only from `--mmproj` has no images.
+fn images_need_flag(found: Result<Option<PathBuf>>) -> anyhow::Error {
+    match found {
+        Ok(Some(path)) => anyhow::anyhow!("add --mmproj {} to turn them on", path.display()),
+        Ok(None) => anyhow::anyhow!("add --mmproj <file> to turn them on"),
+        Err(error) => error,
+    }
+}
+
 fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {
     warning.contains("serving text-only").then(|| {
         if warning.contains("pair preflight") || warning.contains("pair lock") {
@@ -8027,8 +8108,8 @@ mod tests {
             // ADR-040 Phase C iter-4 (C4) — test path stays on the
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8078,8 +8159,8 @@ mod tests {
             // ADR-040 Phase C iter-4 (C4) — test path stays on the
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8123,8 +8204,8 @@ mod tests {
             kv_metrics_sink: None,
             dwq_overlay_path: None,
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8200,8 +8281,8 @@ mod tests {
                 // ADR-040 Phase C iter-4 (C4) — test path stays on the
                 // SerialFifo default (the ADR-005 byte-equivalent route).
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+                max_slots_from_cli: false,
                 requested_context: None,
-                slots_by_default: false,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,
                 kv_persist_budget_bytes: 0,

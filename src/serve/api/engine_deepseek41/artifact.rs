@@ -88,10 +88,9 @@ pub(crate) struct Request {
 
 impl Request {
     pub fn serving(config: &crate::serve::multi_model::EngineConfig) -> Self {
-        let mode = crate::serve::deepseek41_mode(config.engine_mode);
         Self {
-            slots: crate::serve::deepseek41_slots(mode),
-            slots_set: !config.slots_by_default,
+            slots: crate::serve::deepseek41_slots(config.engine_mode),
+            slots_set: config.max_slots_from_cli,
             context_set: config.requested_context.is_some(),
             persistent: config.kv_persist_dir.is_some(),
             kv_budget: config.kv_cache_budget_bytes,
@@ -277,15 +276,15 @@ impl Prepared {
         shape: Shape,
         glp: Option<&crate::inference::glp::flash1017::Policy>,
     ) -> Result<super::ResourcePlan> {
+        let execution = self.routes.execution.value;
+        let served = execution == Execution::Served;
         let mut plan = super::load_resource_admission::plan(
             gguf,
             shape.context,
             super::EngineMode::SlotAware { max_slots: shape.slots },
-            Default::default(),
+            super::load_resource_admission::AllocationProfile { plain: !served, ..Default::default() },
             super::CapacitySnapshot::for_info().physical_memory_bytes()?,
         )?;
-        let execution = self.routes.execution.value;
-        let served = execution == Execution::Served;
         // Tensors the graph cannot read as stored are copied. The stored form
         // is then left out of the mapping, except for a page at either end.
         let (mut kept, mut loading) = (0u64, 0u64);
@@ -311,7 +310,7 @@ impl Prepared {
             // Grouped prompts of 8192 rows are fitted to four slots.
             let wide = self.gpu.wide && self.graft.is_none() && g6::retained()
                 && shape.slots == 4 && plan.envelope.prefill_rows == 2048 && shape.context >= 8192;
-            g6::plan(&mut plan, &self.cfg, wide, loading)?;
+            g6::plan(&mut plan, &self.cfg, wide, shape.draft, loading)?;
         }
         if let Some(vision) = &self.vision {
             vision.plan(&mut plan)?;

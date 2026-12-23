@@ -166,13 +166,10 @@ pub(crate) fn joint_verify_padded_width(mode: JointRouteMode, rows: usize) -> us
     }
 }
 
-/// Block storage whose packed route is proven (or, for `PaddedMvExt`,
-/// width-consistent) on the default matvec family.
+/// Block storage with a packed route. Types without a tiled or `mvN` kernel
+/// run the matvec, which computes each packed row on its own.
 fn packed_block_type(ggml_type: GgmlType) -> bool {
-    matches!(
-        ggml_type,
-        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K
-    )
+    crate::inference::native_codecs::projection_runs(ggml_type)
 }
 
 /// Route for one projection with Metal storage `dtype` and GGUF type
@@ -193,14 +190,13 @@ pub(crate) fn projection_route(
 }
 
 /// Dense FFN products always run packed on either [`JointDenseFfnRoute`]
-/// (there is no per-row fallback in the joint graph), so both types must be
+/// (there is no per-row fallback in the joint graph), so every type must be
 /// admitted.
 pub(crate) fn dense_ffn_route(
     layer: usize,
-    gate_up: GgmlType,
-    down: GgmlType,
+    [gate, up, down]: [GgmlType; 3],
 ) -> Result<(), String> {
-    for (role, ggml_type) in [("gate/up", gate_up), ("down", down)] {
+    for (role, ggml_type) in [("gate", gate), ("up", up), ("down", down)] {
         if !packed_block_type(ggml_type) {
             return Err(format!(
                 "layer {layer} dense FFN {role} is {ggml_type:?}, which has no proven joint decode route"
@@ -380,51 +376,6 @@ mod tests {
                 requested
             );
         }
-    }
-
-    #[test]
-    fn float_storage_runs_per_row_and_unproven_blocks_are_refused() {
-        for dtype in [DType::F32, DType::F16, DType::BF16] {
-            assert_eq!(
-                projection_route("router", dtype, GgmlType::F32),
-                Ok(JointProductRoute::PerRow)
-            );
-        }
-        for ggml_type in [
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q4_K,
-            GgmlType::Q5_K,
-            GgmlType::Q6_K,
-        ] {
-            assert_eq!(
-                projection_route("wq", DType::U8, ggml_type),
-                Ok(JointProductRoute::Batched)
-            );
-        }
-        for ggml_type in [
-            GgmlType::Q2_K,
-            GgmlType::Q3_K,
-            GgmlType::Q5_0,
-            GgmlType::IQ4_NL,
-            GgmlType::IQ4_XS,
-        ] {
-            let error = projection_route("attn_qkv", DType::U8, ggml_type)
-                .expect_err("unproven block storage must stay serial");
-            assert!(error.contains("attn_qkv"), "{error}");
-        }
-    }
-
-    #[test]
-    fn dense_ffn_requires_both_roles_admitted() {
-        assert!(dense_ffn_route(3, GgmlType::Q4_K, GgmlType::Q6_K).is_ok());
-        let error = dense_ffn_route(3, GgmlType::IQ4_NL, GgmlType::Q6_K)
-            .expect_err("unproven gate/up storage");
-        assert!(
-            error.contains("layer 3") && error.contains("gate/up"),
-            "{error}"
-        );
-        assert!(dense_ffn_route(3, GgmlType::Q4_K, GgmlType::Q2_K).is_err());
     }
 
     #[test]

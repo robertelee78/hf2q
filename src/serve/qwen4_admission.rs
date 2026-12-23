@@ -341,6 +341,32 @@ fn admit(
     Err(last.context("no Qwen4 slot requested")?)
 }
 
+/// A draft in a file of its own must not stop a model that fits without it.
+fn fit(
+    files: Files,
+    path: &Path,
+    config: &EngineConfig,
+    fixed: Fixed,
+    notes: &mut Vec<String>,
+) -> Result<(Arc<Files>, Decision, Reservation)> {
+    let files = Arc::new(files);
+    let error = match admit(&files, path, config, fixed, None) {
+        Ok((decision, reservation)) => return Ok((files, decision, reservation)),
+        Err(error) => error,
+    };
+    let Some(mut files) = Arc::into_inner(files) else {
+        return Err(error);
+    };
+    if !files.drop_draft() {
+        return Err(error);
+    }
+    let files = Arc::new(files);
+    let (decision, reservation) = admit(&files, path, config, fixed, None)?;
+    notes.retain(|note| !note.starts_with("Drafting:"));
+    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
+    Ok((files, decision, reservation))
+}
+
 fn resolve(
     args: &cli::ServePlanningArgs,
     defaults: Option<&ServeDefaultsV2>,
@@ -442,20 +468,21 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
     println!("Model Information\nModel: {}", args.model.display());
     let result = (|| {
         args.validate_experimental_modifiers()?;
-        let companions::Found { files, notes } = open(&args.model, args.mmproj.as_deref())?;
+        let companions::Found { files, mut notes } = open(&args.model, args.mmproj.as_deref())?;
         println!("{}", describe(&files));
-        for note in notes {
-            println!("{note}");
-        }
         let (mut config, fixed) =
             resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
         fit_slots(&mut config, false);
         config.glp_reference.clone_from(&args.glp);
         config.glp_alpha = args.glp_alpha;
         if let Some(glp) = check_glp(&files, &mut config)? {
-            println!("GLP: {glp} runs on this model");
+            notes.push(format!("GLP: {glp} runs on this model"));
         }
-        let (decision, _) = admit(&Arc::new(files), &args.model, &config, fixed, None)?;
+        let fitted = fit(files, &args.model, &config, fixed, &mut notes);
+        for note in notes {
+            println!("{note}");
+        }
+        let (_, decision, _) = fitted?;
         println!("{}", decision.summary());
         Ok(())
     })();

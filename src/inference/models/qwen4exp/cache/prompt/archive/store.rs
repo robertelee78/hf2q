@@ -232,7 +232,7 @@ impl Store {
             let index = match Index::read(&mut file) {
                 Ok(index) => index,
                 Err(error) => {
-                    tracing::warn!(%error, slot, "ignoring a saved Qwen4 conversation");
+                    tracing::warn!(slot, "ignoring a saved Qwen4 conversation: {error:#}");
                     continue;
                 }
             };

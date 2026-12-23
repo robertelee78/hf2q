@@ -515,8 +515,8 @@ pub fn effective_repetition_penalty(params: &SamplingParams) -> f64 {
 }
 
 /// Configure a grammar whose enforcement begins at a native boundary. AUTO
-/// tool grammars wake on the tool-open marker. Required calls and structured
-/// responses whose prompt already opened reasoning wake on the reasoning-close
+/// tool grammars wake on the tool-open marker. Required calls (except Gemma's)
+/// and structured responses whose prompt already opened reasoning wake on the reasoning-close
 /// marker, so hidden reasoning remains unconstrained and only the semantic
 /// answer is matched. The runtime scans token bytes itself, including markers
 /// split across tokens and marker-plus-body tokens.
@@ -533,7 +533,11 @@ pub(super) fn arm_lazy_tool_grammar(
         GrammarKind::ToolCallBodyAuto => {
             registration.and_then(|registration| registration.tool_open)
         }
-        GrammarKind::ToolCallBodyRequired if reasoning_forced_open => {
+        // Gemma starts the required call at once, inside or outside a thought
+        // channel: its tool opener closes the channel.
+        GrammarKind::ToolCallBodyRequired
+            if reasoning_forced_open && registration.is_none_or(|reg| reg.family != "gemma4") =>
+        {
             registration.and_then(|registration| registration.reasoning_close)
         }
         GrammarKind::ResponseFormat | GrammarKind::ToolCallBodyRequired => return,
@@ -32567,8 +32571,9 @@ pub(crate) fn render_chat_prompt_with_tools_generation_prompt<'a>(
     // `tool | tojson` before inference. Strict raise policy: the
     // transcript is client-supplied, so template raise sites are
     // reachable and their message must surface in the 400 body.
+    let template = crate::core::chat_templates::without_generation_marks(template_str);
     let mut env = crate::serve::build_chat_template_env(crate::serve::RaisePolicy::Strict);
-    env.add_template("chat", template_str)
+    env.add_template("chat", &template)
         .context("Failed to parse chat template as Jinja2")?;
     let tmpl = env
         .get_template("chat")

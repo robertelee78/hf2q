@@ -268,18 +268,13 @@ fn inspect(
         dspark::inspect_target(&gguf)?;
     }
     // The check that serve makes before it loads anything.
-    let notices = crate::inference::gguf_contract::check(&gguf)?;
+    let mut notices = crate::inference::gguf_contract::check(&gguf)?;
     crate::inference::gguf_contract::check_tokenizer(&gguf, &args.model, None)?;
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
     let mut context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
-    let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
-        .map_err(anyhow::Error::msg)?;
-    if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-        engine_mode = super::deepseek41_mode(engine_mode);
-    }
     // ADR-062 D1 — report the effective scheduler/slot values and sampling
     // defaults with the origin of each value. `info` has no behavior flags,
     // so this previews the matching bare serve; its CLI `--default-*`
@@ -297,6 +292,24 @@ fn inspect(
         operator_defaults,
     )
     .map_err(anyhow::Error::msg)?;
+    let mut engine_config = super::multi_model::EngineConfig {
+        engine_mode: operator_settings::resolve_scheduler(&args.planning, operator_defaults)
+            .map_err(anyhow::Error::msg)?,
+        max_slots_from_cli: args.planning.max_slots.is_some(),
+        requested_context: requested,
+        kv_cache_budget_bytes: kv_budget.bytes,
+        kv_persist_dir: args.planning.kv_persist_path.clone(),
+        mmproj_path: args.mmproj.clone(),
+        glp_reference: args.glp.clone(),
+        glp_alpha: args.glp_alpha,
+        kv_graft_path: args.kv_graft.clone(),
+        ..Default::default()
+    };
+    if let Some((fitted, line)) = super::fit_slots(&gguf, &engine_config) {
+        engine_config = fitted;
+        notices.push(line);
+    }
+    let mut engine_mode = engine_config.engine_mode;
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
@@ -381,18 +394,7 @@ fn inspect(
             Ok((prepared, glp))
         })
     });
-    let engine_config = super::multi_model::EngineConfig {
-        engine_mode,
-        requested_context: requested,
-        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
-        kv_cache_budget_bytes: kv_budget.bytes,
-        kv_persist_dir: args.planning.kv_persist_path.clone(),
-        mmproj_path: args.mmproj.clone(),
-        glp_reference,
-        glp_alpha: args.glp_alpha,
-        kv_graft_path: args.kv_graft.clone(),
-        ..Default::default()
-    };
+    engine_config.glp_reference = glp_reference;
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;
@@ -544,6 +546,7 @@ fn inspect(
 
     // Flash-1017 has a generation-bound encoder, not a generic mmproj
     // contract. Its family preflight owns the admission verdict.
+    let mut no_projector = None;
     let projector = if architecture == "deepseek41" {
         None
     } else if let Some(path) = args.mmproj.as_deref() {
@@ -558,6 +561,24 @@ fn inspect(
             )?;
         }
         Some(path.to_path_buf())
+    } else if support.is_ok() && vision_contract.is_some() {
+        // As serve does: without --mmproj, one that lies beside the model.
+        let found = super::managed_artifacts::resolve_local_path_projector(&args.model);
+        let usable = found.and_then(|found| {
+            if let Some(path) = found.as_deref() {
+                let guard = crate::core::paired_artifact::PairReadGuard::acquire_read_only(
+                    &args.model,
+                    path,
+                )
+                .map_err(|error| anyhow::anyhow!(error))?;
+                validate_projector(&gguf, path, vision_contract.clone(), &guard)?;
+            }
+            Ok(found)
+        });
+        usable.unwrap_or_else(|error| {
+            no_projector = Some(format!("{error:#}"));
+            None
+        })
     } else {
         None
     };
@@ -565,8 +586,14 @@ fn inspect(
         v41_vision.unwrap_or_else(|| "off; name a projector file with --mmproj to answer image questions".to_owned())
     } else {
         match (vision_contract.is_some(), projector.is_some()) {
+            (true, true) if args.mmproj.is_none() => {
+                "supported; using the projector next to the model".to_owned()
+            }
             (true, true) => "supported; explicit compatible projector supplied".to_owned(),
-            (true, false) => "supported by text model; image input requires --mmproj".to_owned(),
+            (true, false) => format!(
+                "supported by text model; {}",
+                no_projector.as_deref().unwrap_or("image input requires --mmproj")
+            ),
             (false, true) => "projector supplied but text model has no vision contract".to_owned(),
             (false, false) => "not supported by this text model".to_owned(),
         }
