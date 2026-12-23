@@ -147,7 +147,11 @@ impl Target<'_> {
 
     /// What a control vector at `logical` would act on, for the pending row.
     /// The row never counts.
-    pub(in super::super) fn capture_row(&mut self, logical: usize, writer: bool) -> Result<Vec<f32>> {
+    pub(in super::super) fn capture_row(
+        &mut self,
+        logical: usize,
+        writer: bool,
+    ) -> Result<Vec<f32>> {
         let stop = Stop {
             visits: logical + 1,
             writer,

@@ -208,6 +208,9 @@ impl State {
 
     pub(super) fn abort(&mut self, slots: &mut [Slot], position: usize) -> Result<()> {
         install(slots, position, true, &self.staging)?;
+        for slot in slots {
+            slot.clear(position, position + 1)?;
+        }
         self.dirty = false;
         Ok(())
     }
