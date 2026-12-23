@@ -7217,7 +7217,7 @@ impl Gemma4PrefillState {
                     rollback_anchor = Some(Gemma4PromptAnchor {
                         prompt_tokens: self.prompt_tokens[..plan.end].to_vec(),
                         kv,
-                        pictures: self.params.pictures.clone(),
+                        pictures: self.params.pictures.until(plan.end),
                     });
                 }
                 Ok(None) => {}
@@ -14502,7 +14502,7 @@ fn admit_gemma4_slot_routed(
         Some(Gemma4PromptAnchor {
             prompt_tokens: prompt_tokens[..boundary].to_vec(),
             kv,
-            pictures: params.pictures.clone(),
+            pictures: params.pictures.until(boundary),
         })
     } else if (!params.pictures.is_empty() && guard.hybrid.is_some())
         || gemma_full_input::effective(&params).is_some()
@@ -19111,7 +19111,7 @@ fn take_gemma4_request_rollback_anchor(
             Ok(Some(Gemma4PromptAnchor {
                 prompt_tokens: prompt_tokens[..cached_tokens].to_vec(),
                 kv,
-                pictures: pictures.clone(),
+                pictures: pictures.until(cached_tokens),
             }))
         }
         // Quota refusal: keep an older compatible checkpoint if present;

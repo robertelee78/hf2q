@@ -24,6 +24,11 @@ impl PromptPictures {
         self.before(rows) == other.before(rows)
     }
 
+    /// The pictures of a state that ends after `rows` rows.
+    pub fn until(&self, rows: usize) -> Self {
+        Self(self.before(rows).into())
+    }
+
     pub fn before(&self, rows: usize) -> &[(usize, [u8; 32])] {
         &self.0[..self.0.partition_point(|&(start, _)| start < rows)]
     }
