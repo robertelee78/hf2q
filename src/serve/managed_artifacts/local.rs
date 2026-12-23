@@ -9,25 +9,6 @@ pub(super) struct ExactHostedLocal {
     pub(super) retained: crate::core::bounded_file::StableRegularFile,
 }
 
-#[cfg(test)]
-pub(super) fn find_best_matching_loose(
-    artifacts: &[HubGgufArtifact],
-    exact: Option<QuantType>,
-    model_dirs: &[PathBuf],
-    excluded: &[crate::core::bounded_file::StableFileIdentity],
-    warnings: &mut Vec<String>,
-) -> Result<Option<ExactHostedLocal>> {
-    let mut silent = |_| {};
-    find_best_matching_loose_with_progress(
-        artifacts,
-        exact,
-        model_dirs,
-        excluded,
-        warnings,
-        &mut silent,
-    )
-}
-
 pub(super) fn find_best_matching_loose_with_progress(
     artifacts: &[HubGgufArtifact],
     exact: Option<QuantType>,
@@ -390,12 +371,8 @@ pub(super) fn retain_cached_hub_artifact(
     let Some(repository_cache) = revision_dir.and_then(Path::parent).and_then(Path::parent) else {
         return Ok(None);
     };
-    let blob_root = match repository_cache.join("blobs").canonicalize() {
-        Ok(path) => path,
-        Err(_) => return Ok(None),
-    };
     let canonical = match snapshot_path.canonicalize() {
-        Ok(path) if path.starts_with(&blob_root) && path != blob_root => path,
+        Ok(path) if crate::input::hf_download::in_hub_cache(repository_cache, &path) => path,
         _ => return Ok(None),
     };
     let Some(retained) =
@@ -548,35 +525,6 @@ pub(super) fn hash_hosted_local_candidate(
             }
         })?
         .context("local GGUF changed or ceased to be a stable regular file")
-}
-
-#[cfg(test)]
-pub(super) fn select_local(
-    spec: &RepositoryModelSpec,
-    model_dirs: &[PathBuf],
-    cache: &ModelCache,
-    held_quant_lock: Option<QuantType>,
-    available_memory_bytes: u64,
-    pool_budget_bytes: u64,
-    warnings: &mut Vec<String>,
-) -> Result<
-    Option<(
-        Candidate,
-        crate::core::bounded_file::StableRegularFile,
-        Option<CacheLock>,
-    )>,
-> {
-    let mut silent = |_| {};
-    select_local_with_progress(
-        spec,
-        model_dirs,
-        cache,
-        held_quant_lock,
-        available_memory_bytes,
-        pool_budget_bytes,
-        warnings,
-        &mut silent,
-    )
 }
 
 pub(super) fn select_local_with_progress(

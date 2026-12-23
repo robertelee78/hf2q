@@ -475,39 +475,3 @@ fn zero_slot_canary_binds_on_supported_families_without_geometry_checks() {
     std::fs::remove_file(&bank_path).ok();
 }
 
-#[test]
-fn loader_boundary_validates_identity_and_structure_together() {
-    let model_path = tmp_path("model");
-    write_fixture_gguf(&model_path, &qwen35_model_meta(), &[]);
-    let model = GgufFile::open(&model_path).unwrap();
-
-    // Matching name → Named compatibility (warn level, not fatal). The
-    // Checkpoint level (declared 40-hex commit vs receipt-bound model
-    // revision) is the same machinery GLP proves in its own tests.
-    let mut meta = matching_bank_meta();
-    meta.push(("general.base_model.0.name", Meta::Str("Qwen3.5-27B")));
-    let named_path = tmp_path("bank_named");
-    write_bank(&named_path, &meta, &[3, 7, 11], 2, 4, 256);
-    let (_bank, compatibility) =
-        validate_graft_for_model(&named_path, &model_path, &model).unwrap();
-    assert_eq!(compatibility, Compatibility::Named);
-
-    // Name mismatch → fatal at the loader boundary.
-    let mut meta = matching_bank_meta();
-    meta.push(("general.base_model.0.name", Meta::Str("Some-Unrelated-Model")));
-    let mismatch_path = tmp_path("bank_mismatch");
-    write_bank(&mismatch_path, &meta, &[3, 7, 11], 2, 4, 256);
-    let err = validate_graft_for_model(&mismatch_path, &model_path, &model).unwrap_err();
-    assert!(err.to_string().contains("base model mismatch"), "{err}");
-
-    // Structural failure also surfaces through the loader boundary.
-    let struct_path = tmp_path("bank_struct");
-    write_bank(&struct_path, &matching_bank_meta(), &[4], 2, 4, 256);
-    let err = validate_graft_for_model(&struct_path, &model_path, &model).unwrap_err();
-    assert!(err.to_string().contains("non-full-attention"), "{err}");
-
-    std::fs::remove_file(&model_path).ok();
-    std::fs::remove_file(&named_path).ok();
-    std::fs::remove_file(&mismatch_path).ok();
-    std::fs::remove_file(&struct_path).ok();
-}

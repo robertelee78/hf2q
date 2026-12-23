@@ -1254,9 +1254,30 @@ pub async fn activate_model(
                 Ok(materialized) => materialized,
                 Err(response) => return response,
             };
-            let engine_config = match activation_engine_config(&state, &gguf_path) {
+            let mut engine_config = match activation_engine_config(&state, &gguf_path) {
                 Ok(config) => config,
                 Err(response) => return response,
+            };
+            // Refuse a file that cannot load while the running model is still up.
+            let checked = {
+                let pool = Arc::clone(&state.pool);
+                let path = gguf_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let manager = pool.read().map_err(|error| {
+                        HotSwapError::LoaderFailed(anyhow::anyhow!("pool rwlock poisoned: {error}"))
+                    })?;
+                    manager.check_load(&path, &mut engine_config)?;
+                    Ok(engine_config)
+                })
+                .await
+            };
+            let engine_config = match checked {
+                Ok(Ok(config)) => config,
+                Ok(Err(error)) => return map_hotswap_error_to_response(error),
+                Err(error) => {
+                    return ApiError::generation_error(format!("model check failed: {error}"))
+                        .into_response()
+                }
             };
             let confirmation = SwitchConfirmation {
                 candidate_repo: repo.clone(),

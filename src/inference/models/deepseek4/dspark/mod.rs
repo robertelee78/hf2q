@@ -336,6 +336,13 @@ pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage),
     Ok((contract.config, storage))
 }
 
+/// Whether the first sixteen bytes of a GGUF announce as many tensors as a
+/// DSpark drafter has. It costs one small read for every other file.
+pub(crate) fn counts_like_a_drafter(head: &[u8]) -> bool {
+    let tensors = tensor_specs(&DsparkConfig::reference(), DsparkStorage::Bf16).len() as u64;
+    head.len() >= 16 && head[..4] == *b"GGUF" && head[8..16] == tensors.to_le_bytes()
+}
+
 pub(crate) fn open_header(path: &Path, role: ArtifactRole) -> Result<GgufFile, DsparkLoadError> {
     // Preserve native's canonical split-name classification while explicitly
     // refusing every drafter split member before pathless bounded parsing.

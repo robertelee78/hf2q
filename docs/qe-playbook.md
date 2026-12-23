@@ -174,8 +174,8 @@ settings and prompts fixed. The public guide does not require a gated
 checkpoint or saved Hugging Face token.
 
 The upstream repository contains multiple vectors: name the exact file,
-not a bare repository or bare `--glp`. A bind refusal for a different
-checkpoint is expected behavior, not a finding.
+not a bare repository. A refusal for a file made for a different checkpoint is
+expected behavior, not a finding.
 
 Pass: loads or fails with the documented typed error; outputs change when
 steering is on; returning to baseline restores baseline behavior.
@@ -221,13 +221,13 @@ Pass: the reply says red.
 When the owner asks for it, go beyond J6 and J7 and cover every documented
 path: `--gcd` (and the hidden `--uncensor` alias), `--gcd-schema`,
 `--gcd-schema-locked`, `--glp` with a local path, `--glp` with a Hub
-repository or `huggingface.co` file URL, bare `--glp` discovery,
+repository or `huggingface.co` file URL, bare `--glp`,
 `--glp-alpha`, `--gcd --glp` together, `hf2q calibrate` (DeepSeek-V4 only),
 and returning to baseline; through chat, the API, and omp; on Qwen
 3.5/3.6/3.8 and DeepSeek-V4 where the docs claim support.
 
 Expected, not findings: a GLP bind refusal for a mismatched checkpoint, site,
-or width; a bare `--glp` ambiguity rejection; chat GCD/GLP flags having no
+or width; bare `--glp` stopping on a fine-tune or a model without a tested file; chat GCD/GLP flags having no
 effect on a chat attached with `--url`.
 
 ## Record template

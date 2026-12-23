@@ -1,6 +1,6 @@
 //! Immutable generations with one atomic public descriptor commit marker.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -9,20 +9,17 @@ use crate::convert::receipt::{
     CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
 use crate::core::paired_artifact::{PairArtifactError, PairLock};
-use crate::core::split_artifact::filesystem::{Directory, OpenedFile};
+use crate::core::split_artifact::filesystem::{Directory, Identity, OpenedFile};
 use crate::core::split_artifact::{
-    is_split_document_path, logical_key, resolve_split_bundle, validate_name, BundleFileRecord,
-    SplitArtifactError, SplitBundleManifest, SplitBundlePublication, MAX_MANIFEST_BYTES,
-    MAX_PUBLICATION_BYTES, PUBLICATION_KIND, SPLIT_CONVERSION_RECEIPT_FILE, SPLIT_GENERATIONS_DIR,
-    SPLIT_MANIFEST_FILE, SPLIT_TRANSACTIONS_DIR,
+    is_split_document_path, logical_key, validate_generation, validate_name,
+    BundleFileRecord, SplitArtifactError, SplitBundleManifest, SplitBundlePublication,
+    MAX_MANIFEST_BYTES, MAX_PUBLICATION_BYTES, INKLING_TEXT, PUBLICATION_KIND, SPLIT_CONVERSION_RECEIPT_FILE, SPLIT_GENERATIONS_DIR,
+    SPLIT_MANIFEST_FILE,
 };
 
-#[cfg(test)]
-mod identity_tests;
-mod recovery;
-#[cfg(test)]
-mod tests;
-use recovery::{Intent, IntentMember, IntentState};
+/// Private names inside the output's own generation directory.
+const STAGE: &str = ".staging-";
+const DESCRIPTOR: &str = ".descriptor-";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SplitPublicationError {
@@ -34,8 +31,6 @@ pub(crate) enum SplitPublicationError {
     Lock(#[from] PairArtifactError),
     #[error("invalid split publication: {0}")]
     Invalid(String),
-    #[error("split recovery refused: {0}")]
-    RecoveryRefused(String),
     #[error("split output already exists: {0}")]
     Conflict(PathBuf),
     #[error(
@@ -51,29 +46,6 @@ pub(crate) enum SplitPublicationError {
 type Result<T, E = SplitPublicationError> = std::result::Result<T, E>;
 fn invalid(message: impl Into<String>) -> SplitPublicationError {
     SplitPublicationError::Invalid(message.into())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-enum Failpoint {
-    AfterIntent,
-    AfterStage,
-    AfterPayloadSync,
-    AfterGenerationRename,
-    AfterGenerationSync,
-    AfterDescriptorSync,
-    BeforeDescriptorCommit,
-    AfterDescriptorRename,
-    AfterParentSync,
-    #[cfg(test)]
-    InjectConflictBeforeCommit,
-}
-
-fn interrupt(at: Option<Failpoint>, boundary: Failpoint) -> Result<()> {
-    if at == Some(boundary) {
-        return Err(invalid(format!("injected split crash at {boundary:?}")));
-    }
-    Ok(())
 }
 
 pub(crate) struct SealedBundleMember {
@@ -141,64 +113,52 @@ pub(crate) struct GenerationWorkspace {
     transaction_id: String,
     output: PathBuf,
     output_name: String,
-    key: String,
     parent: Directory,
     store: Directory,
     logical: Directory,
-    transactions: Directory,
     stage: Directory,
     final_path: PathBuf,
-    intent: RefCell<IntentState>,
+    /// The output as it was when the conversion started.
+    replaces: Option<Identity>,
+    published: Cell<bool>,
     _lock: PairLock,
+}
+
+/// A conversion that stops early leaves nothing behind. A killed one is
+/// cleared by the next run for the same output.
+impl Drop for GenerationWorkspace {
+    fn drop(&mut self) {
+        if !self.published.get() {
+            if let Err(error) = remove_unfinished(&self.parent, &self.output_name, false) {
+                eprintln!(
+                    "hf2q convert: could not remove the unfinished files in {}: {error}",
+                    self.stage.path.display()
+                );
+            }
+        }
+    }
 }
 
 impl GenerationWorkspace {
     pub(crate) fn create(output: &Path) -> Result<Self> {
-        Self::create_inner(output, None)
-    }
-
-    fn create_inner(output: &Path, failpoint: Option<Failpoint>) -> Result<Self> {
-        let (parent, output_name) = open_output_parent(output)?;
-        let output = parent.path.join(&output_name);
-        let lock = PairLock::exclusive(&output)?;
-        parent.validate_root()?;
-        recovery::recover_locked(&parent, &output_name)?;
+        let (parent, output_name, lock) = lock_output(output)?;
+        remove_unfinished(&parent, &output_name, true)?;
+        let replaces = optional(parent.open_file(&output_name))?.map(|file| file.identity);
         let store = parent.ensure_child(SPLIT_GENERATIONS_DIR)?;
-        let key = logical_key(&output_name)?;
-        let logical = store.ensure_child(&key)?;
-        let transactions = parent.ensure_child(SPLIT_TRANSACTIONS_DIR)?;
+        let logical = store.ensure_child(&logical_key(&output_name)?)?;
         let transaction_id = uuid::Uuid::new_v4().to_string();
-        let mut intent = IntentState::create(
-            &transactions,
-            &key,
-            Intent::new(
-                &output_name,
-                &transaction_id,
-                &parent,
-                &logical,
-                &transactions,
-            ),
-        )?;
-        interrupt(failpoint, Failpoint::AfterIntent)?;
-        let stage = logical.create_child(&intent.value.stage_name())?;
-        stage.sync()?;
-        logical.sync()?;
-        intent.value.stage_identity = Some(stage.identity.clone());
-        intent.save(&transactions, &key)?;
-        interrupt(failpoint, Failpoint::AfterStage)?;
-        let final_path = logical.path.join(&transaction_id);
+        let stage = logical.create_child(&format!("{STAGE}{transaction_id}"))?;
         Ok(Self {
+            output: parent.path.join(&output_name),
+            final_path: logical.path.join(&transaction_id),
             transaction_id,
-            output,
             output_name,
-            key,
             parent,
             store,
             logical,
-            transactions,
             stage,
-            final_path,
-            intent: RefCell::new(intent),
+            replaces,
+            published: Cell::new(false),
             _lock: lock,
         })
     }
@@ -225,36 +185,20 @@ impl GenerationWorkspace {
         self.parent.validate_root()?;
         self.store.validate_child(&self.parent)?;
         self.logical.validate_child(&self.store)?;
-        self.transactions.validate_child(&self.parent)?;
         self.stage.validate_child(&self.logical)?;
-        self.intent.borrow().file.validate_at(&self.transactions)?;
         Ok(())
     }
 
-    /// Register the exact private inode before streaming the first byte.
-    /// A crash during a multi-GB write can then be recovered on restart;
-    /// a substituted pathname or a sealed file edited in place cannot.
-    pub(crate) fn create_stream(&self, name: &str, limit: u64) -> Result<std::fs::File> {
+    pub(crate) fn create_stream(&self, name: &str) -> Result<std::fs::File> {
         use rustix::fs::{openat, Mode, OFlags};
         self.validate_namespace()?;
         validate_name(name)?;
-        let file = std::fs::File::from(openat(
+        Ok(std::fs::File::from(openat(
             &self.stage.file,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
-        ).map_err(|e| crate::core::split_artifact::io(&self.stage.path.join(name), e.into()))?);
-        let metadata = file.metadata()
-            .map_err(|e| crate::core::split_artifact::io(&self.stage.path.join(name), e))?;
-        let identity = crate::core::split_artifact::filesystem::Identity::of(&metadata);
-        let mut intent = self.intent.borrow_mut();
-        intent.value.members.push(IntentMember {
-            name: name.into(),
-            identity,
-            writing_limit: Some(limit),
-        });
-        intent.save(&self.transactions, &self.key)?;
-        Ok(file)
+        ).map_err(|e| crate::core::split_artifact::io(&self.stage.path.join(name), e.into()))?))
     }
 
     pub(crate) fn seal_member(&self, name: &str) -> Result<SealedBundleMember> {
@@ -309,28 +253,6 @@ impl GenerationWorkspace {
             sha256: seal.sha256().to_owned(),
         };
         record.validate()?;
-        let mut intent = self.intent.borrow_mut();
-        if let Some(prior) = intent
-            .value
-            .members
-            .iter_mut()
-            .find(|member| member.name == name)
-        {
-            if !prior.matches(&file.identity) {
-                return Err(invalid("a sealed staged member was replaced"));
-            }
-            if prior.writing_limit.take().is_some() {
-                prior.identity = file.identity.clone();
-                intent.save(&self.transactions, &self.key)?;
-            }
-        } else {
-            intent.value.members.push(IntentMember {
-                name: name.into(),
-                identity: file.identity.clone(),
-                writing_limit: None,
-            });
-            intent.save(&self.transactions, &self.key)?;
-        }
         Ok(SealedBundleMember {
             transaction_id: self.transaction_id.clone(),
             record,
@@ -354,37 +276,17 @@ impl GenerationWorkspace {
         }
         self.stage.create_file(SPLIT_MANIFEST_FILE, &bytes)?;
         let member = self.seal_member(SPLIT_MANIFEST_FILE)?;
-        {
-            let mut intent = self.intent.borrow_mut();
-            intent.value.manifest = Some(member.record.clone());
-            intent.save(&self.transactions, &self.key)?;
-        }
         Ok(PreparedBundleManifest { manifest, member })
     }
 
     pub(crate) fn publish(
         self,
-        manifest: PreparedBundleManifest,
-        members: Vec<SealedBundleMember>,
-        conversion_receipt: Option<SealedBundleMember>,
-        no_clobber: bool,
-    ) -> Result<PublishedSplitBundle> {
-        self.publish_inner(manifest, members, conversion_receipt, no_clobber, None)
-    }
-
-    fn publish_inner(
-        self,
         prepared: PreparedBundleManifest,
         members: Vec<SealedBundleMember>,
         conversion_receipt: Option<SealedBundleMember>,
         no_clobber: bool,
-        failpoint: Option<Failpoint>,
     ) -> Result<PublishedSplitBundle> {
         self.validate_namespace()?;
-        let prior = self.existing_descriptor()?;
-        if no_clobber && prior.is_some() {
-            return Err(SplitPublicationError::Conflict(self.output.clone()));
-        }
         prepared.manifest.validate()?;
         self.validate_member(&prepared.member, &self.stage)?;
         let declared: HashMap<_, _> = prepared
@@ -440,23 +342,6 @@ impl GenerationWorkspace {
             ));
         }
         self.stage.sync()?;
-        interrupt(failpoint, Failpoint::AfterPayloadSync)?;
-        self.validate_namespace()?;
-        // The generation is complete before its first public-store name exists.
-        self.logical.rename(
-            &self.intent.borrow().value.stage_name(),
-            &self.logical,
-            &self.transaction_id,
-            true,
-        )?;
-        interrupt(failpoint, Failpoint::AfterGenerationRename)?;
-        self.logical.sync()?;
-        self.store.sync()?;
-        let installed = self.logical.child(&self.transaction_id)?;
-        if !installed.identity.same_inode(&self.stage.identity) {
-            return Err(invalid("installed generation identity changed"));
-        }
-        interrupt(failpoint, Failpoint::AfterGenerationSync)?;
         let publication = SplitBundlePublication {
             schema_version: 1,
             kind: PUBLICATION_KIND.into(),
@@ -471,64 +356,53 @@ impl GenerationWorkspace {
         if bytes.len() as u64 > MAX_PUBLICATION_BYTES {
             return Err(invalid("descriptor exceeds 64 KiB"));
         }
-        let descriptor_name = self.intent.borrow().value.descriptor_name();
-        let descriptor = self.parent.create_file(&descriptor_name, &bytes)?;
-        {
-            let mut intent = self.intent.borrow_mut();
-            intent.value.descriptor_identity = Some(descriptor.identity.clone());
-            intent.save(&self.transactions, &self.key)?;
-        }
-        self.parent.sync()?;
-        interrupt(failpoint, Failpoint::AfterDescriptorSync)?;
-        // Check every retained seal again immediately before the only public
-        // commit. Directory rename did not change any payload inode.
-        self.parent.validate_root()?;
-        self.store.validate_child(&self.parent)?;
-        self.logical.validate_child(&self.store)?;
-        installed.validate_child(&self.logical)?;
-        self.validate_member(&prepared.member, &installed)?;
-        for member in &members {
-            self.validate_member(member, &installed)?;
-        }
-        if let Some(receipt) = &conversion_receipt {
-            self.validate_member(receipt, &installed)?;
-        }
-        descriptor.validate_at(&self.parent)?;
-        if let Some(prior) = &prior {
-            prior.validate_at(&self.parent)?;
-        }
-        interrupt(failpoint, Failpoint::BeforeDescriptorCommit)?;
-        #[cfg(test)]
-        if failpoint == Some(Failpoint::InjectConflictBeforeCommit) {
-            self.parent
-                .create_file(&self.output_name, b"unrelated-race-winner")?;
-        }
-        // Absent endpoints always use NOREPLACE, even without --no-clobber:
-        // an unrelated arrival is not permission to overwrite it.
-        self.parent.rename(
-            &descriptor_name,
-            &self.parent,
-            &self.output_name,
-            prior.is_none() || no_clobber,
+        self.validate_namespace()?;
+        self.logical.rename(
+            &format!("{STAGE}{}", self.transaction_id),
+            &self.logical,
+            &self.transaction_id,
+            true,
         )?;
-        let committed = || -> Result<()> {
-            interrupt(failpoint, Failpoint::AfterDescriptorRename)?;
-            self.parent.sync()?;
-            self.parent.validate_root()?;
-            Ok(())
-        };
-        if let Err(source) = committed() {
-            return Err(SplitPublicationError::CommittedDurabilityUnknown {
+        let descriptor = format!("{DESCRIPTOR}{}", self.transaction_id);
+        self.logical.create_file(&descriptor, &bytes)?;
+        self.logical.sync()?;
+        // Replace only the output that was there at the start, never a file
+        // that appeared or changed since.
+        if let Some(before) = &self.replaces {
+            let now = self.parent.open_file(&self.output_name).map(|file| file.identity);
+            if !now.is_ok_and(|now| {
+                now.same_inode(before)
+                    && (now.bytes, now.modified) == (before.bytes, before.modified)
+            }) {
+                return Err(invalid(format!(
+                    "{} changed during the conversion and was not replaced",
+                    self.output.display()
+                )));
+            }
+        }
+        // The only commit. Until this rename the set is unfinished.
+        self.logical
+            .rename(
+                &descriptor,
+                &self.parent,
+                &self.output_name,
+                no_clobber || self.replaces.is_none(),
+            )
+            .map_err(|error| match error {
+                SplitArtifactError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    SplitPublicationError::Conflict(self.output.clone())
+                }
+                error => error.into(),
+            })?;
+        self.published.set(true);
+        self.parent
+            .sync()
+            .map_err(|error| SplitPublicationError::CommittedDurabilityUnknown {
                 descriptor: self.output.clone(),
-                source: Box::new(source),
-            });
-        }
-        interrupt(failpoint, Failpoint::AfterParentSync)?;
-        // The installed generation is never removed, including when cleanup
-        // fails. The durable intent permits a later owner to clean forward.
-        if let Err(error) = self.intent.borrow().remove(&self.transactions) {
-            tracing::warn!(%error, output = %self.output.display(), "split committed; intent cleanup remains recoverable");
-        }
+                source: Box::new(error.into()),
+            })?;
         Ok(PublishedSplitBundle {
             descriptor: self.output.clone(),
             manifest: self.final_path.join(SPLIT_MANIFEST_FILE),
@@ -567,27 +441,112 @@ impl GenerationWorkspace {
             .map_err(|e| crate::core::split_artifact::io(&member.file.path, e))?;
         Ok(())
     }
+}
 
-    fn existing_descriptor(&self) -> Result<Option<OpenedFile>> {
-        match self.parent.open_file(&self.output_name) {
-            Ok(file) => {
-                let bytes = file.read_bounded(MAX_PUBLICATION_BYTES)?;
-                let publication: SplitBundlePublication =
-                    serde_json::from_slice(&bytes).map_err(SplitArtifactError::from)?;
-                publication.validate()?;
-                resolve_split_bundle(&self.output)?
-                    .ok_or_else(|| invalid("existing output is not a split publication"))?;
-                file.validate_at(&self.parent)?;
-                Ok(Some(file))
+/// The generation the current output points to, if there is an output.
+fn current_generation(parent: &Directory, output_name: &str) -> Result<Option<String>> {
+    let Some(file) = optional(parent.open_file(output_name))? else {
+        return Ok(None);
+    };
+    let bytes = file.read_bounded(MAX_PUBLICATION_BYTES)?;
+    let publication: SplitBundlePublication =
+        serde_json::from_slice(&bytes).map_err(SplitArtifactError::from)?;
+    publication.validate()?;
+    Ok(Some(publication.generation))
+}
+
+fn optional<T>(found: Result<T, SplitArtifactError>) -> Result<Option<T>> {
+    match found {
+        Ok(value) => Ok(Some(value)),
+        Err(SplitArtifactError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Only these names are ever removed: shards, companions, and the temporary
+/// file (`.tmp` and six letters or digits) a receipt is written through.
+fn written_by_hf2q(name: &str) -> bool {
+    let shard = name
+        .strip_prefix("model-")
+        .and_then(|name| name.strip_suffix(".gguf"))
+        .and_then(|name| name.split_once("-of-"))
+        .and_then(|(n, count)| Some((n.parse::<u32>().ok()?, count.parse::<u32>().ok()?)))
+        .is_some_and(|(n, count)| {
+            (1..=count).contains(&n) && name == format!("model-{n:05}-of-{count:05}.gguf")
+        });
+    let temporary = name.strip_prefix(".tmp").is_some_and(|random| {
+        random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    shard
+        || temporary
+        || matches!(
+            name,
+            super::split_conversion::PROJECTOR
+                | super::split_conversion::STORED_EVIDENCE
+                | super::dspark::DRAFTER
+                | super::dspark::LINEAGE
+                | super::dspark::RAW_RECEIPT
+                | INKLING_TEXT
+                | SPLIT_MANIFEST_FILE
+                | SPLIT_CONVERSION_RECEIPT_FILE
+        )
+}
+
+/// Remove every set of this output that its descriptor does not point to. The
+/// caller holds the output's lock, so no live process is writing one.
+fn remove_unfinished(parent: &Directory, output_name: &str, announce: bool) -> Result<()> {
+    let output = parent.path.join(output_name);
+    let current = current_generation(parent, output_name).map_err(|error| {
+        invalid(format!(
+            "{} exists but is not a readable hf2q output ({error}); nothing was removed or \
+             replaced. Move it away or choose another --output",
+            output.display()
+        ))
+    })?;
+    let Some(store) = optional(parent.child(SPLIT_GENERATIONS_DIR))? else {
+        return Ok(());
+    };
+    let Some(logical) = optional(store.child(&logical_key(output_name)?))? else {
+        return Ok(());
+    };
+    for name in logical.names()? {
+        if let Some(generation) = name.strip_prefix(DESCRIPTOR) {
+            validate_generation(generation)?;
+            logical.unlink_file(&logical.open_file(&name)?)?;
+            continue;
+        }
+        let generation = name.strip_prefix(STAGE).unwrap_or(&name);
+        if validate_generation(generation).is_err() || current.as_deref() == Some(generation) {
+            continue;
+        }
+        let Ok(set) = logical.child(&name) else {
+            continue;
+        };
+        if announce {
+            eprintln!(
+                "hf2q convert: removing files of an earlier run that {} does not use",
+                output.display()
+            );
+        }
+        let mut kept = false;
+        for file in set.names()? {
+            // Links and directories do not open as a file, so they stay too.
+            match set.open_file(&file).ok().filter(|_| written_by_hf2q(&file)) {
+                Some(file) => set.unlink_file(&file)?,
+                None => kept = true,
             }
-            Err(SplitArtifactError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
+        }
+        if kept {
+            eprintln!("hf2q convert: left files hf2q did not write in {}", set.path.display());
+        } else {
+            logical.remove_child(&set)?;
         }
     }
+    Ok(logical.sync()?)
 }
 
 fn open_output_parent(output: &Path) -> Result<(Directory, String)> {
@@ -606,9 +565,14 @@ fn open_output_parent(output: &Path) -> Result<(Directory, String)> {
     Ok((Directory::open_root(parent)?, name.to_owned()))
 }
 
-pub(crate) fn recover_pending(output: &Path) -> Result<()> {
+fn lock_output(output: &Path) -> Result<(Directory, String, PairLock)> {
     let (parent, name) = open_output_parent(output)?;
-    let _lock = PairLock::exclusive(&parent.path.join(&name))?;
+    let lock = PairLock::try_exclusive(&parent.path.join(&name))?;
     parent.validate_root()?;
-    recovery::recover_locked(&parent, &name)
+    Ok((parent, name, lock))
+}
+
+pub(crate) fn recover_pending(output: &Path) -> Result<()> {
+    let (parent, name, _lock) = lock_output(output)?;
+    remove_unfinished(&parent, &name, true)
 }

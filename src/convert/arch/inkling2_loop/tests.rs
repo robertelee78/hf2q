@@ -103,7 +103,7 @@ fn metadata_only_roundtrip_preserves_physical_sharing_and_distinct_drafts() {
     assert!(crate::inference::gguf_contract::validate_hosted(&gguf)
         .unwrap_err()
         .to_string()
-        .contains("hosted serving"));
+        .contains("serving is not admitted"));
     assert!(crate::serve::quant_select::quant_type_from_gguf_path(&path)
         .unwrap_err()
         .to_string()
@@ -210,7 +210,7 @@ fn catalog_dispatch_cannot_authorize_weight_or_runtime_fallbacks() {
     fs::write(&gguf_path, emit(&kv).unwrap()).unwrap();
     let gguf = GgufFile::open(&gguf_path).unwrap();
     assert!(
-        crate::serve::api::engine::LoadedModel::validate_architecture_for_load(&gguf, &gguf_path)
+        crate::inference::gguf_contract::require_model(&gguf)
             .unwrap_err()
             .to_string()
             .contains("serving is not admitted")

@@ -204,7 +204,7 @@ pub(crate) fn convert(
     };
     let data = receipt(&source.catalog, &manifest, &pins, &stream)?;
     workspace
-        .create_stream(RECEIPT, RECEIPT_BOUND)?
+        .create_stream(RECEIPT)?
         .write_all(&data)?;
     let sealed = workspace.seal_member(RECEIPT)?;
     manifest.evidence.push(sealed.record().clone());

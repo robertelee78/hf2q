@@ -268,7 +268,7 @@ impl Stream {
         let mut hash = Sha256::new();
         hash.update(&header);
         drop(header);
-        let file = workspace.create_stream(&member.name, bytes)?;
+        let file = workspace.create_stream(&member.name)?;
         let mut writer = member.writer(file)?;
         for (index, &dest) in member.outputs.iter().enumerate() {
             writer.begin_tensor_payload(index)?;

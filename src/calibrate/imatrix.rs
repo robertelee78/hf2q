@@ -50,7 +50,7 @@ pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
         "cdv3 corpus digest changed"
     );
     let gguf = crate::inference::gguf_storage::open(path)?;
-    let (mut model, _) = Deepseek41LoadedModel::for_calibration(path, gguf)?;
+    let mut model = Deepseek41LoadedModel::for_calibration(path, gguf)?;
     ensure!(
         hex::encode(model.session.text_digest()) == AUDITED_TEXT,
         "C7b requires the audited C9a text shards"

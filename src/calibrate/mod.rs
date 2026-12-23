@@ -237,9 +237,10 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
          (spec: layer 0 cannot be steered); capture at a layer >= 1"
     );
 
-    // Export the actual checkpoint identity, never the model-card ancestor.
-    let checkpoint = CheckpointIdentity::for_model_path(&cfg.model, &gguf)
-        .context("resolve calibration source checkpoint")?;
+    // Name the checkpoint only when the weights show it.
+    let finding = crate::inference::glp::checkpoint::identify(&gguf)?;
+    eprintln!("[calibrate] {}", finding.text);
+    let checkpoint = finding.label();
 
     // Validation passed — load the family adapter (weights).
     let mut adapter = family::load_family(&gguf)?;
@@ -393,11 +394,12 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         &checkpoint,
         hook_point,
         capture_site.as_spec_str(),
-        None,
+        // One direction for the engine's per-stream projection; undeclared
+        // would mean one projection of the streams' mean.
+        (facts.hc.is_some_and(|hc| hc > 1) && hook_point == GlpHookPoint::ResidualStreamPostLayer)
+            .then_some(ExportCoordinates::EachStream),
     )
     .context("write GLP GGUF")?;
-    crate::inference::glp::validate_glp_for_model(&cfg.out, &cfg.model, &gguf)
-        .context("verify exported GLP checkpoint compatibility")?;
     eprintln!("[calibrate] wrote {}", cfg.out.display());
 
     // ---- canary: zero-dose no-op, then live-dose logit shift -------------
@@ -518,6 +520,7 @@ fn unit_direction(delta: &[f64], norm: f64) -> (Vec<f32>, String) {
 enum ExportCoordinates<'a> {
     Flash(&'a crate::inference::glp::envelope::Coordinates, usize),
     Inkling(&'a crate::inference::glp::envelope::Coordinates),
+    EachStream,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -556,7 +559,11 @@ fn write_glp_gguf(
     let provenance_count = provenance.len() + usize::from(!provenance.is_empty());
     let flash = matches!(&coordinates, Some(ExportCoordinates::Flash(..)));
     let visits = matches!(&coordinates, Some(ExportCoordinates::Inkling(_)));
-    w.write_header(1, 12 + provenance_count as u64 + u64::from(flash))?;
+    let each_stream = matches!(&coordinates, Some(ExportCoordinates::EachStream));
+    w.write_header(1, 12 + provenance_count as u64 + u64::from(flash || each_stream))?;
+    if each_stream {
+        w.write_metadata_kv("glp.stream_convention", &MetaValue::String("per_stream".into()))?;
+    }
     if let Some(ExportCoordinates::Flash(coords, _) | ExportCoordinates::Inkling(coords)) = &coordinates {
         w.write_metadata_kv(
             crate::inference::glp::envelope::METADATA_KEY,
@@ -589,7 +596,9 @@ fn write_glp_gguf(
     // transfer instead of guessing. A same-site pair is expressed by
     // capturing at the hook's site (#300).
     w.write_metadata_kv("glp.derived_at", &MetaValue::String(derived_at.into()))?;
-    w.write_metadata_kv("glp.spec_version", &MetaValue::U32(1))?;
+    // `glp.stream_convention` came with version 4.
+    let version = if each_stream { 4 } else { 1 };
+    w.write_metadata_kv("glp.spec_version", &MetaValue::U32(version))?;
     w.write_metadata_kv("glp.alpha_default", &MetaValue::F32(alpha))?;
     w.write_metadata_kv(
         "glp.content_sha256",

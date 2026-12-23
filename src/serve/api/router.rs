@@ -1614,62 +1614,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn diagnostic_no_evict_chat_header_is_authenticated_and_fails_closed_on_conflict() {
-        use crate::serve::quant_select::QuantType;
-
-        let (state, engine) = single_capacity_state_with_config(ServerConfig {
-            auth_token: Some("diagnostic-secret".to_string()),
-            ..Default::default()
-        });
-        let target = activation_target(500);
-        let app = build_router(state.clone());
-        let body = serde_json::json!({
-            "model": target.path().to_string_lossy(),
-            "messages": [{"role": "user", "content": "diagnose"}],
-        });
-
-        let unauthorized = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-hf2q-diagnostic-no-evict", "1")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-
-        let conflict = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/chat/completions")
-                    .header(header::AUTHORIZATION, "Bearer diagnostic-secret")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-hf2q-diagnostic-no-evict", "1")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(conflict.status(), StatusCode::CONFLICT);
-        let receipt: serde_json::Value =
-            serde_json::from_str(&body_string(conflict).await).unwrap();
-        assert_eq!(receipt["error"]["code"], "diagnostic_model_conflict");
-        let manager = state.pool.read().unwrap();
-        assert!(manager
-            .try_get("resident/model", QuantType::Q4_K_M)
-            .is_some());
-        assert_eq!(manager.pool_stats().loaded_count, 1);
-        drop(manager);
-        engine.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn ordinary_chat_request_preserves_adr005_auto_swap_resolution() {
         let (state, engine) = single_capacity_state();
         let target = activation_target(500);

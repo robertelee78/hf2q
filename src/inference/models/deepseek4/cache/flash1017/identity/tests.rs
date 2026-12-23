@@ -21,6 +21,7 @@ fn identity() -> CacheIdentity {
         replay: ReplayPolicy::Exact,
         attention: AttentionPrecision::Bf16,
         flash_attention: false,
+        stored_dense: false,
         output_head: OutputHead::AsLoaded,
         draft: DraftPolicy::Disabled,
     }
@@ -92,6 +93,7 @@ fn effective_modes_and_each_artifact_have_distinct_keys() {
         },
         CacheIdentity {
             flash_attention: true,
+            stored_dense: false,
             ..base
         },
         CacheIdentity {
