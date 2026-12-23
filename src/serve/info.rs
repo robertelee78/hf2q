@@ -167,6 +167,16 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         };
         let kv = operator_settings::resolve_kv_cache_budget(args.planning.kv_cache_budget.as_deref(), defaults)
             .map_err(anyhow::Error::msg)?;
+        let persist = operator_settings::resolve_kv_persist_budget(
+            args.planning.kv_persist_budget.as_deref(),
+            defaults,
+        )
+        .map_err(anyhow::Error::msg)?;
+        operator_settings::validate_kv_persist_plan(
+            args.planning.kv_persist_path.as_deref(),
+            persist,
+        )
+        .map_err(anyhow::Error::msg)?;
         println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
         // As serve does: without --mmproj, one that lies beside the model.
         let (projector, automatic) = match &args.mmproj {
@@ -180,7 +190,15 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
             },
         };
         super::api::inkling::native::info_public(
-            args, &file, projector.as_deref(), automatic, context, requested.is_some(), slots, kv.bytes,
+            args,
+            &file,
+            projector.as_deref(),
+            automatic,
+            context,
+            requested.is_some(),
+            slots,
+            kv.bytes,
+            persist.bytes,
         )
     })())
 }

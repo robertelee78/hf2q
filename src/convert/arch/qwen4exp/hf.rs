@@ -172,14 +172,10 @@ impl Source {
     }
 }
 
-/// The publisher's GPT-2 style export of the same vocabulary. Other engines
-/// read merges and a chat template from the file; hf2q itself needs neither.
-const COMPAT: [&str; 2] = ["tokenizer-compat/merges.txt", "tokenizer-compat/chat_template.jinja"];
-
 pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
     let target = target(p)?;
     let mut files = BTreeMap::new();
-    for &name in p.pick(NATIVE_METADATA, B2_METADATA).iter().chain(p.pick(&COMPAT[..], &[])) {
+    for &name in p.pick(NATIVE_METADATA, B2_METADATA) {
         let member = &target.files[name];
         let bytes = read_bounded_regular_nofollow(&real(root, name), member.size)?
             .with_context(|| format!("missing, oversized or unstable {name}"))?;
@@ -200,9 +196,10 @@ pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
         ("tokenizer.ggml.add_eos_token", M::Bool(false)),
     ];
     if p == Profile::B1 {
-        let merges = text(COMPAT[0])?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        // Other engines read these two from the file; hf2q needs neither.
+        let merges = text("tokenizer-compat/merges.txt")?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
         fields.push(("tokenizer.ggml.merges", M::ArrayString(merges)));
-        fields.push(("tokenizer.chat_template", string(text(COMPAT[1])?)));
+        fields.push(("tokenizer.chat_template", string(text("tokenizer-compat/chat_template.jinja")?)));
     }
     Ok(fields.into_iter().map(|(key, value)| (key.into(), value)).collect())
 }
