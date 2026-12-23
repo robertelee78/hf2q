@@ -148,15 +148,19 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
 }
 
 /// `hf2q info`: the checks and the plan of `serve`, without loading weights.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn info_public(
     args: &cli::InfoArgs,
     file: &GgufFile,
+    projector_path: Option<&Path>,
+    automatic_projector: bool,
     context: usize,
     context_explicit: bool,
     slots: usize,
     kv_ceiling: Option<u64>,
 ) -> Result<()> {
     check_gate()?;
+    validate_speculation_policy()?;
     vocabulary(file, None)?;
     let glp = args
         .glp
@@ -166,7 +170,7 @@ pub(crate) fn info_public(
         })
         .transpose()?;
     let device = MlxDevice::new()?;
-    let projector = projector(args.mmproj.as_deref(), false, context)?;
+    let projector = projector(projector_path, automatic_projector, context)?;
     let preflight = admission::PublicPreflight::new(
         &device,
         file,
@@ -179,7 +183,14 @@ pub(crate) fn info_public(
             kv_ceiling,
         },
     )?;
-    let geometry = Target::plan_public(&device, &args.model, preflight, glp.is_some(), projector.as_ref())?;
+    let geometry = Target::plan_public(
+        &device,
+        &args.model,
+        preflight,
+        glp.is_some(),
+        projector.as_ref(),
+        automatic_projector,
+    )?;
     report_geometry(&geometry, context);
     Ok(())
 }

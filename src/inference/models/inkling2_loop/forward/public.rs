@@ -12,8 +12,10 @@ impl<'a> Target<'a> {
         preflight: admission::PublicPreflight<'_>,
         has_glp: bool,
         projector: Option<&GgufFile>,
+        automatic_projector: bool,
     ) -> Result<admission::PublicGeometry> {
-        Ok(admission::reserve_public(d, path, preflight, "info", has_glp, projector, false)?.1)
+        let plan = admission::reserve_public(d, path, preflight, "info", has_glp, projector, automatic_projector)?;
+        Ok(plan.1)
     }
 
     #[allow(clippy::too_many_arguments)]

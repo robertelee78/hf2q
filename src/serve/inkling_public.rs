@@ -3,6 +3,18 @@
 use super::*;
 use mlx_native::gguf::GgufFile;
 
+/// The options that `info` and `serve` share and Inkling lacks.
+pub(super) fn refuse_options(kv_graft: bool, planning: &cli::ServePlanningArgs) -> Result<()> {
+    for (set, name) in [
+        (kv_graft, "--kv-graft"),
+        (planning.kv_persist_path.is_some(), "--kv-persist"),
+        (planning.slot_spill_budget.is_some(), "--slot-spill-budget"),
+    ] {
+        anyhow::ensure!(!set, "Inkling public serving does not support {name}");
+    }
+    Ok(())
+}
+
 pub(super) fn validate_config(path: Option<&Path>, file: &GgufFile) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
@@ -104,12 +116,6 @@ pub(super) fn serve(
             "--cache-dir (the native worker exposes its loaded model only)",
         ),
         (args.dwq_overlay.is_some(), "--dwq-overlay"),
-        (args.kv_graft.is_some(), "--kv-graft"),
-        (args.planning.kv_persist_path.is_some(), "--kv-persist"),
-        (
-            args.planning.slot_spill_budget.is_some(),
-            "--slot-spill-budget",
-        ),
         (args.lcp_resume_budget.is_some(), "--lcp-resume-budget"),
         (
             args.experimental_qwen4_preflight,
@@ -118,6 +124,7 @@ pub(super) fn serve(
     ] {
         anyhow::ensure!(!set, "Inkling public serving does not support {name}");
     }
+    refuse_options(args.kv_graft.is_some(), &args.planning)?;
     validate_config(args.config.as_deref(), &file)?;
     let context_explicit = requested.is_some();
     let resolved = operator_settings::resolve_context_for_gguf(&file, requested)

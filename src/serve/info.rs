@@ -152,6 +152,7 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         return None;
     }
     Some((|| {
+        super::inkling_public::refuse_options(args.kv_graft.is_some(), &args.planning)?;
         let requested = operator_settings::requested_context(args.planning.ctx, defaults)
             .map_err(anyhow::Error::msg)?;
         let context = operator_settings::resolve_context_for_gguf(&file, requested)
@@ -166,7 +167,20 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         let kv = operator_settings::resolve_kv_cache_budget(args.planning.kv_cache_budget.as_deref(), defaults)
             .map_err(anyhow::Error::msg)?;
         println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
-        super::api::inkling::native::info_public(args, &file, context, requested.is_some(), slots, kv.bytes)
+        // As serve does: without --mmproj, one that lies beside the model.
+        let (projector, automatic) = match &args.mmproj {
+            Some(path) => (Some(path.clone()), false),
+            None => match super::managed_artifacts::resolve_local_path_projector(&args.model) {
+                Ok(found) => (found, true),
+                Err(error) => {
+                    println!("Images: off; {error:#}");
+                    (None, true)
+                }
+            },
+        };
+        super::api::inkling::native::info_public(
+            args, &file, projector.as_deref(), automatic, context, requested.is_some(), slots, kv.bytes,
+        )
     })())
 }
 
