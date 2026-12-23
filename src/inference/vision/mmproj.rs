@@ -321,7 +321,7 @@ impl MmprojConfig {
                 arch
             ));
         }
-        if gguf.metadata_string("clip.projector_type") == Some(super::deepseek41::PROJECTOR) {
+        if super::deepseek41::is_projector(gguf) {
             return super::deepseek41::parse_config(gguf);
         }
         if gguf.tensor_info("v.token_embd.img_start").is_some()

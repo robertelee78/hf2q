@@ -19,6 +19,8 @@ pub use encoder::VisionEncoder;
 pub use pixels::{prepare, PreparedImage};
 
 pub const PROJECTOR: &str = "deepseek41v";
+/// The same projector as another converter labels it.
+const PROJECTOR_ALIAS: &str = "deepseek41";
 pub const TEXT_ARCHITECTURE: &str = "deepseek41";
 pub const ROPE_THETA: f32 = 10000.0;
 pub const MAX_IMAGE_TOKENS: u32 = 1024;
@@ -33,6 +35,11 @@ fn exact_u32(gguf: &GgufFile, key: &str, expected: u32) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file declares this family's projector, under either label.
+pub(crate) fn is_projector(gguf: &GgufFile) -> bool {
+    matches!(gguf.metadata_string("clip.projector_type"), Some(PROJECTOR | PROJECTOR_ALIAS))
+}
+
 /// Parse the pinned family geometry. Dynamic image dimensions are NOT constrained
 /// to image_size: that metadata is the peer's warmup/compatibility size only.
 pub(super) fn parse_config(gguf: &GgufFile) -> Result<MmprojConfig> {
@@ -41,7 +48,7 @@ pub(super) fn parse_config(gguf: &GgufFile) -> Result<MmprojConfig> {
         "deepseek41v: general.architecture must be clip"
     );
     ensure!(
-        gguf.metadata_string("clip.projector_type") == Some(PROJECTOR),
+        is_projector(gguf),
         "deepseek41v: clip.projector_type must be deepseek41v"
     );
     ensure!(
@@ -55,7 +62,6 @@ pub(super) fn parse_config(gguf: &GgufFile) -> Result<MmprojConfig> {
         );
     }
     for (key, value) in [
-        ("clip.vision.image_size", 672),
         ("clip.vision.patch_size", 14),
         ("clip.vision.embedding_length", 1024),
         ("clip.vision.feed_forward_length", 2816),
@@ -178,6 +184,24 @@ pub fn tensor_catalog(dense_type: GgmlType) -> Result<Vec<TensorSpec>> {
     Ok(specs)
 }
 
+/// Storage the encoder can run: matrices as stored or expanded, and vectors
+/// (biases, norm scales, sentinels, the patch stem) in any float type.
+fn runnable(spec: &TensorSpec, stored: GgmlType) -> bool {
+    let float = matches!(stored, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32);
+    float || (stored == GgmlType::Q8_0 && spec.shape.len() == 2)
+}
+
+/// Matrices in a float type and F32 vectors are used straight from the file.
+pub(crate) fn mapped_as_stored(gguf: &GgufFile, name: &str) -> Result<bool> {
+    let info = gguf.tensor_info(name)
+        .ok_or_else(|| anyhow::anyhow!("deepseek41v: missing {name}"))?;
+    Ok(match info.ggml_type {
+        GgmlType::F32 => true,
+        GgmlType::BF16 | GgmlType::F16 => info.shape.len() > 1,
+        _ => false,
+    })
+}
+
 /// Catalog/config proof only; does not claim a graph, preprocessing or serving.
 /// Retaining the parsed file binds the proof to the loader's actual input.
 pub struct ValidatedProjector<'a> {
@@ -193,7 +217,7 @@ impl<'a> ValidatedProjector<'a> {
             .tensor_info("mm.1.weight")
             .ok_or_else(|| anyhow::anyhow!("deepseek41v: missing mm.1.weight"))?
             .ggml_type;
-        let specs = tensor_catalog(dense_type)?;
+        let specs = tensor_catalog(GgmlType::BF16)?;
         ensure!(
             gguf.tensor_count() == specs.len(),
             "deepseek41v: expected exactly {} tensors, got {} (missing or extra-family tensors)",
@@ -205,11 +229,10 @@ impl<'a> ValidatedProjector<'a> {
                 .tensor_info(&spec.name)
                 .ok_or_else(|| anyhow::anyhow!("deepseek41v: missing {}", spec.name))?;
             ensure!(
-                tensor.shape == spec.shape && tensor.ggml_type == spec.dtype,
-                "deepseek41v: {} expected {:?} {:?}, got {:?} {:?}",
+                tensor.shape == spec.shape && runnable(&spec, tensor.ggml_type),
+                "deepseek41v: {} expected {:?} stored as BF16, F16, F32 or (matrices) Q8_0, got {:?} {:?}",
                 spec.name,
                 spec.shape,
-                spec.dtype,
                 tensor.shape,
                 tensor.ggml_type
             );
@@ -252,7 +275,7 @@ impl<'a> ValidatedProjector<'a> {
 
 /// Shared pair-consumer hook. Legacy pairs retain their existing contracts.
 pub fn validate_text_pair(text: &GgufFile, projector: &GgufFile) -> Result<()> {
-    if projector.metadata_string("clip.projector_type") == Some(PROJECTOR) {
+    if is_projector(projector) {
         ValidatedProjector::new(projector)?.validate_text(text)?;
     }
     Ok(())
@@ -261,7 +284,7 @@ pub fn validate_text_pair(text: &GgufFile, projector: &GgufFile) -> Result<()> {
 /// Pre-allocation boundary used by every DeepSeek weight-loading entry point.
 pub(super) fn validate_load(gguf: &GgufFile, config: &MmprojConfig) -> Result<()> {
     if config.projector == ProjectorType::Deepseek41v
-        || gguf.metadata_string("clip.projector_type") == Some(PROJECTOR)
+        || is_projector(gguf)
     {
         let validated = ValidatedProjector::new(gguf)?;
         ensure!(

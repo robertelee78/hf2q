@@ -23,7 +23,7 @@ fn metadata<'a>(
     }
     let tensors = reader.u64()?;
     let count = reader.u64()?;
-    if !(1..=MAX_METADATA).contains(&count) {
+    if count > MAX_METADATA {
         return Err(format!("invalid split GGUF metadata count {count}"));
     }
     let mut keys = HashSet::with_capacity(count as usize);

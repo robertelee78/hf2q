@@ -137,6 +137,9 @@ fn local_binding(root: &Path, profile: &str) -> (PathBuf, Value) {
     panic!("missing declared-local profile binding");
 }
 
+/// The synthetic sets are complete but hold no model, which only the load finds.
+const RUNTIME_REFUSAL: &str = "DeepSeek-V4.1 metadata: ";
+
 #[test]
 fn hidden_fetch_refuses_self_declared_hub_identity_despite_matching_cached_payloads_offline() {
     let root = tempfile::tempdir().unwrap();
@@ -155,7 +158,7 @@ fn local_operand_prepares_complete_unverified_profiles_then_refuses_runtime_and_
     local_document(root.path(), &catalog, "UD-Q4_K_XL");
     let refused = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("not qualified"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(RUNTIME_REFUSAL));
     let (first_directory, first) = local_binding(root.path(), "UD-Q4_K_XL");
     let members = first["source"]["members"].as_array().unwrap();
     assert_eq!(members.len(), 4);
@@ -170,7 +173,7 @@ fn local_operand_prepares_complete_unverified_profiles_then_refuses_runtime_and_
     local_document(root.path(), &catalog, "UD-Q4_K_M");
     let refused = resolve_local(root.path(), "UD-Q4_K_M");
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("not qualified"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(RUNTIME_REFUSAL));
     let (second_directory, second) = local_binding(root.path(), "UD-Q4_K_M");
     assert_eq!(first["identity"], second["identity"]);
     assert_ne!(
@@ -180,7 +183,7 @@ fn local_operand_prepares_complete_unverified_profiles_then_refuses_runtime_and_
     let restarted = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!restarted.status.success());
     assert!(
-        String::from_utf8_lossy(&restarted.stderr).contains("not qualified"),
+        String::from_utf8_lossy(&restarted.stderr).contains(RUNTIME_REFUSAL),
         "{}",
         String::from_utf8_lossy(&restarted.stderr)
     );
@@ -206,7 +209,7 @@ fn official_metadata_first_local_operand_checks_body_members_without_gaining_hub
     local_document(root.path(), &catalog, "UD-Q4_K_XL");
     let refused = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("not qualified"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(RUNTIME_REFUSAL));
     let (directory, binding) = local_binding(root.path(), "UD-Q4_K_XL");
     let members = binding["source"]["members"].as_array().unwrap();
     assert_eq!(members.len(), catalog["members"].as_array().unwrap().len());
@@ -224,7 +227,7 @@ fn official_metadata_first_local_operand_checks_body_members_without_gaining_hub
     fs::write(last_path, bytes).unwrap();
     let rejected = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!rejected.status.success());
-    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("not qualified"));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(RUNTIME_REFUSAL));
     assert_eq!(
         local_binding(root.path(), "UD-Q4_K_XL").1["identity"]["kind"],
         "unverified-local"
@@ -329,13 +332,13 @@ fn local_operand_partial_managed_binding_is_not_replaced_or_retried_as_a_downloa
     local_document(root.path(), &catalog, "UD-Q4_K_XL");
     let prepared_but_refused = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!prepared_but_refused.status.success());
-    assert!(String::from_utf8_lossy(&prepared_but_refused.stderr).contains("not qualified"));
+    assert!(String::from_utf8_lossy(&prepared_but_refused.stderr).contains(RUNTIME_REFUSAL));
     let (directory, complete) = local_binding(root.path(), "UD-Q4_K_XL");
     let binding = directory.join("binding.json");
     fs::write(&binding, b"{\"schema_version\":").unwrap();
     let rejected = resolve_local(root.path(), "UD-Q4_K_XL");
     assert!(!rejected.status.success());
-    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("not qualified"));
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(RUNTIME_REFUSAL));
     assert_eq!(fs::read(binding).unwrap(), b"{\"schema_version\":");
     for member in complete["source"]["members"].as_array().unwrap() {
         assert!(directory

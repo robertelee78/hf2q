@@ -10,6 +10,7 @@ use super::super::{
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
 use crate::inference::{gguf_contract, gguf_storage};
 use anyhow::{ensure, Result};
+use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
 
 const FIRST_READ: u64 = 256 * 1024;
@@ -67,6 +68,12 @@ fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8
 
 /// Read as much of one member as its header needs, and no tensor data.
 fn header(file: &AuthenticatedHubFile<'_>) -> Result<Vec<u8>> {
+    readable_header(file)?
+        .map_err(|error| anyhow::anyhow!("invalid GGUF header in {}: {error}", file.filename))
+}
+
+/// The outer error is a failed read; the inner one is a file that is no GGUF.
+fn readable_header(file: &AuthenticatedHubFile<'_>) -> Result<Result<Vec<u8>, String>> {
     let limit = file.bytes.min(HEADER_LIMIT);
     let mut end = limit.min(FIRST_READ);
     let mut bytes = fetch(file, 0, end)?;
@@ -74,10 +81,10 @@ fn header(file: &AuthenticatedHubFile<'_>) -> Result<Vec<u8>> {
         match split::header_len(&bytes) {
             Ok(length) => {
                 bytes.truncate(length);
-                return Ok(bytes);
+                return Ok(Ok(bytes));
             }
             Err(error) if end == limit || error != super::super::gguf_probe::INCOMPLETE => {
-                anyhow::bail!("invalid GGUF header in {}: {error}", file.filename);
+                return Ok(Err(error));
             }
             Err(_) => {
                 let next = (end * 2).min(limit);
@@ -120,7 +127,7 @@ fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFil
 
 /// Judge the complete set from its headers before any bulk transfer. Only the
 /// contents matter: never the publisher, revision, filename or label.
-pub(super) fn preflight(set: &HubGgufSet) -> Result<Vec<Prefix>> {
+pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     set.validate()?;
     let directory = tempfile::tempdir()?;
     let mut prefixes = Vec::with_capacity(set.members.len());
@@ -130,19 +137,87 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Vec<Prefix>> {
             let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
             if gguf_contract::runtime_contract(architecture).is_none() {
                 // An explicit transfer of something hf2q does not run.
-                return Ok(vec![Prefix::new(&bytes)]);
+                return Ok(Admitted { prefixes: vec![Prefix::new(&bytes)], table: None });
             }
         }
-        let path = directory.path().join(leaf(member));
-        let mut file = std::fs::File::create_new(&path)?;
-        std::io::Write::write_all(&mut file, &bytes)?;
-        file.set_len(member.bytes)?;
-        ensure_sparse_planning_file(&path, bytes.len() as u64, member.bytes)?;
+        sparse(&directory.path().join(leaf(member)), member.bytes, &bytes)?;
         prefixes.push(Prefix::new(&bytes));
     }
-    let merged = gguf_storage::open(&directory.path().join(leaf(&set.members[0])))?;
+    let first = directory.path().join(leaf(&set.members[0]));
+    let (merged, table) = join_hosted_engram(
+        gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
+    )?;
     gguf_contract::validate_hosted(&merged)?;
-    Ok(prefixes)
+    Ok(Admitted { prefixes, table })
+}
+
+/// Give a hosted model that lacks its Engram table the one its repository
+/// publishes as a file of its own, chosen as the loader chooses. Contents
+/// decide; the size only skips files that cannot hold the table's rows.
+pub(in crate::input::hf_download) fn join_hosted_engram(
+    gguf: GgufFile, repository: &str, revision: &str, model: &str,
+) -> Result<(GgufFile, Option<SetMember>)> {
+    if !gguf_storage::lacks_engram(&gguf) {
+        return Ok((gguf_storage::prepare(gguf)?, None));
+    }
+    let directory = tempfile::tempdir()?;
+    let mut damaged = None;
+    for (index, candidate) in super::super::large_files(repository, revision, model)?.into_iter().enumerate() {
+        // Like the loader, pass over a file that cannot be read.
+        let bytes = match readable_header(&AuthenticatedHubFile {
+            repository,
+            revision,
+            filename: &candidate.filename,
+            bytes: candidate.bytes,
+            sha256: &candidate.sha256,
+            kind: "GGUF",
+        }) {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => continue,
+            // A damaged local copy matters only if no other file is the table.
+            Err(error) if matches!(error.downcast_ref(), Some(SetError::Payload(_))) => {
+                damaged.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let path = directory.path().join(format!("{index}.gguf"));
+        sparse(&path, candidate.bytes, &bytes)?;
+        if gguf_storage::holds_only_engram(&path) {
+            let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
+            return Ok((gguf_storage::prepare(gguf)?, Some(candidate)));
+        }
+    }
+    if let Some(error) = damaged {
+        return Err(error);
+    }
+    Ok((gguf_storage::prepare(gguf)?, None))
+}
+
+/// The separate table one hosted file needs, found before any transfer.
+pub(in crate::input::hf_download) fn single_table(
+    file: &AuthenticatedHubFile<'_>,
+) -> Result<Option<SetMember>> {
+    let bytes = header(file)?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("model.gguf");
+    sparse(&path, file.bytes, &bytes)?;
+    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision, file.filename)?.1)
+}
+
+pub(super) struct Admitted {
+    pub(super) prefixes: Vec<Prefix>,
+    /// An Engram table that the repository publishes outside the set.
+    pub(super) table: Option<SetMember>,
+}
+
+/// The real header at the real length, without tensor data.
+fn sparse(path: &std::path::Path, length: u64, bytes: &[u8]) -> Result<()> {
+    let mut file = std::fs::File::create_new(path)?;
+    std::io::Write::write_all(&mut file, bytes)?;
+    file.set_len(length)?;
+    ensure_sparse_planning_file(path, bytes.len() as u64, length)?;
+    Ok(())
 }
 
 fn leaf(member: &SetMember) -> &str {

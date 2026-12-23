@@ -77,7 +77,12 @@ impl VisionEncoder {
             registry.register_source(name, include_str!("encoder/ordered.metal"));
         }
         let load = |name: &str| -> Result<MlxBuffer> {
-            Ok(projector.gguf().load_tensor_mapped(name, ctx.device())?)
+            // Q8_0 matrices and packed vectors run as their exact F32 values.
+            Ok(if super::mapped_as_stored(projector.gguf(), name)? {
+                projector.gguf().load_tensor_mapped(name, ctx.device())?
+            } else {
+                projector.gguf().load_tensor_f32(name, ctx.device())?
+            })
         };
         let linear = |name: &str, input, output, bias: bool| -> Result<Linear> {
             Ok(Linear {

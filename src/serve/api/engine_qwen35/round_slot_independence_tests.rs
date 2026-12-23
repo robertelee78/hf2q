@@ -614,6 +614,7 @@ pub(super) fn load_gate_artifact(env: &str) -> Box<LoadedModel> {
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
     };
     let mut loaded = Box::new(LoadedModel::load(&options).expect("load Qwen artifact"));

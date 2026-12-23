@@ -447,10 +447,6 @@ fn malformed_metadata_rejects_geometry_types_ranges_and_products() {
         ),
         (
             "deepseek41.ple.layer_multipliers",
-            MetaValue::ArrayU32(vec![1; 8]),
-        ),
-        (
-            "deepseek41.ple.layer_multipliers",
             MetaValue::ArrayU64(vec![0; 8]),
         ),
         (
@@ -498,10 +494,6 @@ fn malformed_metadata_rejects_geometry_types_ranges_and_products() {
         (
             "deepseek41.engram.token_map",
             MetaValue::ArrayI32(vec![0, -1]),
-        ),
-        (
-            "deepseek41.engram.token_map",
-            MetaValue::ArrayU32(vec![0, 1]),
         ),
     ];
     for (key, value) in cases {

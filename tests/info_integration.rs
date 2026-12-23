@@ -253,15 +253,12 @@ fn info_reports_all_local_shards_without_activating_experimental_serving() {
     assert!(report.contains("Engram range [") && report.contains("Body range ["), "{report}");
     assert!(report.contains("local identity unverified-local"), "{report}");
     assert!(report.contains("Metal not initialized"), "{report}");
-    assert_missing_ack(&report);
+    assert_synthetic_model_is_refused(&report);
 }
 
-fn assert_missing_ack(report: &str) {
-    assert_eq!(
-        report.trim_end().lines().last(),
-        Some("Serve support: rejected — unqualified deepseek41 serving requires HF2Q_UNSAFE_EXPERIMENTS=1"),
-        "{report}"
-    );
+fn assert_synthetic_model_is_refused(report: &str) {
+    let verdict = report.trim_end().lines().last().unwrap();
+    assert!(verdict.starts_with("Serve support: rejected — DeepSeek-V4.1 metadata: "), "{report}");
 }
 
 #[test]
@@ -273,7 +270,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
     for (option, reason) in [
         (None, "Resource admission: unavailable"),
         (Some("--dspark"), "DSpark"),
-        (Some("--mmproj"), "deepseek41v mmproj"),
+        (Some("--mmproj"), "Serve support: rejected"),
     ] {
         let mut command = Command::cargo_bin("hf2q").unwrap();
         command
@@ -300,7 +297,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
 }
 
 #[test]
-fn deepseek41_rejects_loose_projector_and_invalid_modes_before_activation() {
+fn deepseek41_rejects_a_contradicted_projector_and_invalid_modes_before_activation() {
     let directory = tempfile::tempdir().unwrap();
     let paths = gguf_split::split_set(directory.path(), "storage-only");
     let wrong = directory.path().join("loose.gguf");
@@ -308,8 +305,7 @@ fn deepseek41_rejects_loose_projector_and_invalid_modes_before_activation() {
     std::fs::copy(&wrong, directory.path().join("mmproj.gguf")).unwrap();
     for command in ["info", "serve"] {
         for (mode, reason) in [
-            ("off", "requires HF2Q_DEEPSEEK41_VISION=on"),
-            ("on", "explicit projector differs from the selected immutable split generation"),
+            ("off", "--mmproj contradicts HF2Q_DEEPSEEK41_VISION=off"),
             ("", "HF2Q_DEEPSEEK41_VISION must be on or off"),
             ("true", "HF2Q_DEEPSEEK41_VISION must be on or off"),
         ] {
@@ -455,7 +451,7 @@ fn launcher_rejects_unsafe_or_unavailable_options_before_model_inspection() {
 }
 
 #[test]
-fn serve_refuses_unqualified_deepseek41_width_before_model_load() {
+fn serve_runs_deepseek41_with_four_slots_when_asked_for_more() {
     let directory = tempfile::tempdir().unwrap();
     let paths = gguf_split::split_set(directory.path(), "storage-only");
     Command::cargo_bin("hf2q")
@@ -469,7 +465,7 @@ fn serve_refuses_unqualified_deepseek41_width_before_model_load() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "deepseek41 --scheduler inflight-batched requires --max-slots 1 through 4",
+            "runs up to 4 conversations at once; using 4 slots",
         ));
 }
 
@@ -829,7 +825,7 @@ fn info_reports_pinned_unsloth_shard1_metadata_with_synthetic_body() {
     assert!(report.contains("Architecture: deepseek41 (DeepSeek V4.1 Flash)"), "{report}");
     assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
     assert!(report.contains("Shard 1:") && report.contains("Body range ["), "{report}");
-    assert_missing_ack(&report);
+    assert_synthetic_model_is_refused(&report);
 }
 
 /// Parent stages only the pinned 5.8 MB metadata-only first member. All body
@@ -874,7 +870,7 @@ fn info_inspects_complete_pinned_unsloth_shard1_metadata() {
     let resident: u64 = report.lines().find_map(|line| line.strip_prefix("Resident body bytes: "))
         .unwrap().parse().unwrap();
     assert!(resident > 0 && resident < bytes.len() as u64, "metadata shard is not a resident floor");
-    assert_missing_ack(&report);
+    assert_synthetic_model_is_refused(&report);
 }
 
 #[test]
@@ -891,7 +887,7 @@ fn info_resolves_public_and_portable_split_documents_without_serving_authority()
         assert!(report.contains("Split authority: unverified-local membership; payloads not authenticated"), "{report}");
         assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
         assert!(report.contains("Shard 4:") && report.contains("Metal not initialized"), "{report}");
-        assert_missing_ack(&report);
+        assert_synthetic_model_is_refused(&report);
     }
 }
 
@@ -959,7 +955,7 @@ fn inkling_catalog_needs_both_opt_ins_and_never_admits_a_graph() {
     cli("generate").env("HF2Q_UNSAFE_EXPERIMENTS", "1")
         .arg("--model").arg(&path).args(["--prompt", "test"])
         .assert().failure().stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains("inkling2_loop): generation is not admitted"));
+        .stderr(predicate::str::contains(family));
 
     let source = root.join("Inkling-2-Mini");
     std::fs::create_dir(&source).unwrap();
