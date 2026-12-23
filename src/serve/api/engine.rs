@@ -17569,8 +17569,16 @@ fn recover_qwen35_slot_after_cancellation(
     ))?;
     let (disposition, recovered_tokens, restored_rank, performed_restore_count) = match recovery {
         AnchorRecovery::Preserved { tokens } => ("preserved", tokens, -1i64, 0),
-        AnchorRecovery::Restored { rank, tokens } => ("restored", tokens, rank as i64, 1),
-        AnchorRecovery::Reset => ("reset", 0, -1i64, 0),
+        AnchorRecovery::Restored { rank, tokens } => {
+            // A restore drops every deeper anchor: the restored one is last.
+            retained_tokens.vision_fingerprint =
+                prompt_anchor.committed().last().and_then(|anchor| anchor.vision_fingerprint);
+            ("restored", tokens, rank as i64, 1)
+        }
+        AnchorRecovery::Reset => {
+            retained_tokens.vision_fingerprint = None;
+            ("reset", 0, -1i64, 0)
+        }
     };
     tracing::info!(
         target: "hf2q::serve::api::engine_qwen35::progress",
@@ -20426,6 +20434,9 @@ fn admit_qwen35_slot(
                 }
             }
             let cached_draft_prefix = anchor.draft_prefix;
+            // The rewind ended the live prefix this slot held. A request
+            // cancelled later at the same length must not be taken for it.
+            retained_tokens[slot_idx].clear_all();
             // ADR-059: speculative prefix boundaries carry MTP state that never
             // saw the graft; suppress reuse under a bound graft.
             let spec_candidate = if !graft_bound {

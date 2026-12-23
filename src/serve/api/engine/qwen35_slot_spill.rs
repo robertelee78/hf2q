@@ -98,15 +98,21 @@ pub(super) fn include_carry_owners(
 /// The (retained, anchor) prefixes a conversation's ledger offers a request,
 /// filtered by vision compatibility exactly as slot affinity filters idle
 /// slots: a retained prefix is usable only when it holds the request's
-/// pictures and an anchor of the same conversation is beside it.
+/// pictures, or only text before them, and an anchor of the same
+/// conversation is beside it.
 pub(super) fn qwen35_resume_candidate<'a>(
     retained: &'a Qwen35RetainedPrefix,
     anchor: Option<&'a Qwen35PromptAnchor>,
     request_vision_fingerprint: Option<[u8; 32]>,
     text_anchor_reuse_limit: Option<usize>,
 ) -> (&'a [u32], Option<&'a [u32]>) {
-    let retained_matches =
-        anchor.is_some() && retained.vision_fingerprint == request_vision_fingerprint;
+    let retained_matches = anchor.is_some()
+        && qwen35_anchor_vision_compatible(
+            retained.vision_fingerprint,
+            retained.len(),
+            request_vision_fingerprint,
+            text_anchor_reuse_limit,
+        );
     let anchor_matches = anchor.is_some_and(|anchor| {
         qwen35_anchor_vision_compatible(
             anchor.vision_fingerprint,
@@ -125,6 +131,26 @@ pub(super) fn qwen35_resume_candidate<'a>(
             .filter(|_| anchor_matches)
             .map(|anchor| anchor.prompt_tokens.as_slice()),
     )
+}
+
+/// The part of the prompt that `retained` may hold: all of it, or none when
+/// the same tokens stand for other pictures.
+fn prompt_beside_retained<'a>(
+    retained: &Qwen35RetainedPrefix,
+    prompt_tokens: &'a [u32],
+    request_vision_fingerprint: Option<[u8; 32]>,
+    text_anchor_reuse_limit: Option<usize>,
+) -> &'a [u32] {
+    if qwen35_anchor_vision_compatible(
+        retained.vision_fingerprint,
+        retained.len(),
+        request_vision_fingerprint,
+        text_anchor_reuse_limit,
+    ) {
+        prompt_tokens
+    } else {
+        &[]
+    }
 }
 
 /// The longest-prefix candidate among `(index, retained, anchor)` ledgers,
@@ -396,10 +422,12 @@ pub(super) fn reclaim_qwen35_slot(
         return Err(DFlash2CheckpointIncompatible(
             "eligible continuation has no compatible paired ancestor").into());
     }
+    let live_prompt = prompt_beside_retained(
+        retained, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit);
     let plan = plan_reclaim(
         selected_in_place,
         spill_match,
-        prompt_tokens,
+        live_prompt,
         retained.as_slice(),
         !retained.is_empty() || !anchor.is_empty(),
     );
@@ -415,7 +443,7 @@ pub(super) fn reclaim_qwen35_slot(
     } else { false };
     let Some((mut entry, preference)) = restore else {
         let extends_live = selected_in_place.is_some() && !retained.is_empty()
-            && prompt_tokens.starts_with(retained.as_slice());
+            && live_prompt.starts_with(retained.as_slice());
         return Ok(Qwen35ReclaimResult {
             preference: selected_in_place,
             preserve_committed_parent: anchor.keeps_live_parent() && (copy_refused || extends_live),
@@ -497,13 +525,15 @@ pub(super) fn reclaim_qwen35_slot(
     let preference = Qwen35SlotPreference { slot, ..preference };
     // A restored ledger may itself be an ancestor fork, not a full-live
     // continuation. Retain it before the caller rewinds its live cache.
+    let live_prompt = prompt_beside_retained(
+        retained, prompt_tokens, request_vision_fingerprint, text_anchor_reuse_limit);
     let restored_plan = plan_reclaim::<usize, _>(
-        Some(preference), None, prompt_tokens, retained.as_slice(), true);
+        Some(preference), None, live_prompt, retained.as_slice(), true);
     let copy_refused = if restored_plan.victim == VictimSpill::Copy {
         spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Copy, draft)?
             == Qwen35VictimSpillResult::BudgetRefused
     } else { false };
-    let extends_live = !retained.is_empty() && prompt_tokens.starts_with(retained.as_slice());
+    let extends_live = !retained.is_empty() && live_prompt.starts_with(retained.as_slice());
     Ok(Qwen35ReclaimResult {
         preference: Some(preference),
         preserve_committed_parent: anchor.keeps_live_parent() && (copy_refused || extends_live),
