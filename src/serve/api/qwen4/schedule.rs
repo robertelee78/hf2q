@@ -6,7 +6,7 @@ use super::{
     worker::{Lane, Place},
     GenerationEvent, Job,
 };
-use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS, SMALL};
+use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Acquire};
 use tokio::sync::mpsc;
@@ -32,9 +32,9 @@ struct Schedule<'a, 'd> {
     waiting: Vec<Waiting>,
     /// In order of arrival.
     active: Vec<Active>,
-    /// Large windows so far, and small ones since the last of them.
+    /// Windows without answers so far, and with answers since the last of them.
     windows: usize,
-    small: usize,
+    answered: usize,
 }
 
 impl Schedule<'_, '_> {
@@ -115,11 +115,13 @@ impl Schedule<'_, '_> {
                 ),
             })
             .collect();
-        let mut grants = allot(&demand, first, self.small, lane.table.charge().envelope.tokens)?;
-        if grants.iter().sum::<usize>() <= SMALL {
-            self.small += 1;
+        let mut grants = allot(&demand, first, self.answered, lane.table.charge().envelope.tokens)?;
+        let answers = demand.iter().zip(&grants);
+        if answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0) {
+            self.answered += 1;
         } else {
-            self.small = 0;
+            // Also when a picture has to be encoded first: the answers go on.
+            self.answered = 0;
             self.windows += 1;
         }
 
@@ -288,7 +290,7 @@ pub(super) fn run(
         waiting: Vec::new(),
         active: Vec::new(),
         windows: 0,
-        small: 0,
+        answered: 0,
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();

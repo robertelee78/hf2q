@@ -3,7 +3,7 @@ use super::SMALL;
 use anyhow::{ensure, Result};
 
 /// Prompt rows that are read at once while others are being answered.
-const PIECE: usize = 256;
+const PIECE: usize = 512;
 
 /// Windows for the answers between two such pieces.
 const ANSWERS: usize = 2;
@@ -15,49 +15,57 @@ pub enum Demand {
     Prefill(usize),
 }
 
-/// A row must not depend on what else is running. In a small window it does
-/// not, so answers never share one with a long prompt: they take turns.
+/// In windows of up to `SMALL` rows no row depends on the others, larger ones
+/// round differently. An answer must not depend on what else is running, so
+/// answers never share a window with a long prompt: they take turns.
 ///
-/// `small` counts the small windows since the last large one. In a large one
-/// the prompt of lane `first` comes first and then the others, shortest first:
-/// it is soon out of the way.
+/// `answered` counts the windows with answers since the last one without. The
+/// prompt of lane `first` comes first and then the others, shortest first: it
+/// is soon out of the way.
 pub fn allot(
     demand: &[Demand],
     first: Option<usize>,
-    small: usize,
+    answered: usize,
     capacity: usize,
 ) -> Result<Vec<usize>> {
     let mut rows = vec![0; demand.len()];
-    let mut left = SMALL.min(capacity);
     let mut prompts = Vec::new();
-    for (row, &d) in rows.iter_mut().zip(demand) {
-        if let Demand::Decode(n) = d {
-            ensure!((1..=left).contains(&n), "Qwen4 window cannot progress every slot");
-            left -= n;
-            *row = n;
-        }
-    }
-    let answers = rows.iter().any(|&n| n != 0);
+    let mut answers = Vec::new();
     for (lane, &d) in demand.iter().enumerate() {
-        if let Demand::Prefill(n) = d {
-            ensure!(n != 0, "empty Qwen4 prefill");
-            if n <= left {
-                left -= n;
-                rows[lane] = n;
-            } else {
-                prompts.push((first != Some(lane), n, lane));
-            }
+        match d {
+            Demand::Decode(n) => answers.push((n, lane)),
+            Demand::Prefill(n) => prompts.push((first != Some(lane), n, lane)),
         }
     }
-    if prompts.is_empty() || small < ANSWERS && rows.iter().any(|&n| n != 0) {
+    prompts.sort_unstable();
+    let mut left = SMALL.min(capacity);
+    if !answers.is_empty() && (prompts.is_empty() || answered < ANSWERS) {
+        for (n, lane) in answers {
+            ensure!(n <= left, "Qwen4 window cannot progress every slot");
+            rows[lane] = n;
+            left -= n;
+        }
+    } else if prompts.first().is_some_and(|&(_, n, _)| n > SMALL) {
+        if answers.is_empty() {
+            left = capacity;
+        } else {
+            left = PIECE.min(capacity);
+            prompts.truncate(1);
+        }
+        prompts.retain(|&(_, n, _)| n > SMALL);
+        for (_, n, lane) in prompts {
+            rows[lane] = n.min(left);
+            left -= rows[lane];
+        }
         return Ok(rows);
     }
-    rows.fill(0);
-    let mut left = if answers { PIECE.min(capacity) } else { capacity };
-    prompts.sort_unstable();
+    // Short prompts come along where they fit.
     for (_, n, lane) in prompts {
-        rows[lane] = n.min(left);
-        left -= rows[lane];
+        if n <= left {
+            rows[lane] = n;
+            left -= n;
+        }
     }
+    ensure!(rows.iter().any(|&n| n != 0), "empty Qwen4 window");
     Ok(rows)
 }

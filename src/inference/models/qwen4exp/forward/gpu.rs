@@ -25,7 +25,7 @@ const TENSOR: &str = include_str!("tensor.metal");
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
 /// Up to this many rows experts run per row, not grouped by expert.
-pub const SMALL: usize = 32;
+pub(super) const SMALL: usize = 32;
 
 pub(super) enum Size {
     Threads(usize, usize, usize),
