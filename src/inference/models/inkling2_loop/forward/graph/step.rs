@@ -1,0 +1,196 @@
+//! One step of the writing graph: run a window, then let each of its
+//! conversations advance, or put it back as it was.
+use super::*;
+
+/// Command buffers in the order they were sent. All of them end before the
+/// window does, also after an error: the caches must be quiet for a restore.
+pub(super) struct Pass<'a> {
+    device: &'a MlxDevice,
+    pub(super) encoder: CommandEncoder,
+    sent: Vec<CommandEncoder>,
+}
+
+impl<'a> Pass<'a> {
+    pub(super) fn new(device: &'a MlxDevice) -> Result<Self> {
+        Ok(Self {
+            device,
+            encoder: device.command_encoder()?,
+            sent: Vec::new(),
+        })
+    }
+
+    pub(super) fn send(&mut self) -> Result<()> {
+        let next = self.device.command_encoder()?;
+        let mut command = std::mem::replace(&mut self.encoder, next);
+        command.commit();
+        self.sent.push(command);
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        self.encoder.commit();
+        let mut result = Ok(());
+        for command in std::mem::take(&mut self.sent) {
+            result = result.and(command.wait_until_completed());
+        }
+        result = result.and(self.encoder.wait_until_completed());
+        Ok(result?)
+    }
+}
+
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        for command in &self.sent {
+            let _ = command.wait_until_completed();
+        }
+    }
+}
+
+/// How one conversation left a window.
+pub(crate) enum Outcome {
+    /// The row counts. A prompt row that asks for no scores has none.
+    Done(Option<Row>),
+    /// Cancelled meanwhile: the conversation is as it was before the row.
+    Dropped,
+    /// This conversation cannot write this row; it is as it was before.
+    Failed(anyhow::Error),
+}
+
+fn forward(lanes: &[&mut Target<'_>], stop: Option<Stop>) -> Result<usize> {
+    let bank = Rc::clone(&lanes[0].bank);
+    ensure!(
+        lanes.iter().all(|t| Rc::ptr_eq(&bank, &t.bank)),
+        "Inkling window over two models"
+    );
+    let worker = (lanes[0].ops.device, lanes[0].ops.registry);
+    let mut graph = bank.graph.borrow_mut();
+    mlx_native::metal::objc::rc::autoreleasepool(|| graph.forward(worker, &bank, lanes, stop))
+}
+
+/// Run the pending row of every lane as one window. A cancelled lane drops
+/// only its own row. If a window of several fails, all are restored and each
+/// runs once more alone, so that a fault stays with its conversation.
+pub(crate) fn step(
+    lanes: &mut [&mut Target<'_>],
+    cancelled: &mut dyn FnMut(usize) -> bool,
+) -> Result<Vec<Outcome>> {
+    match forward(lanes, None) {
+        Ok(_) => settle(lanes, cancelled),
+        Err(error) if lanes.len() == 1 => {
+            lanes[0]
+                .cancel_row()
+                .with_context(|| format!("restore after {error:#}"))?;
+            Ok(vec![Outcome::Failed(error)])
+        }
+        Err(error) => {
+            eprintln!(
+                "Inkling: a step for {} conversations failed and is repeated one by one: {error:#}",
+                lanes.len()
+            );
+            for lane in lanes.iter_mut() {
+                lane.state
+                    .abort(&mut lane.slots, lane.cursor)
+                    .with_context(|| format!("restore after {error:#}"))?;
+            }
+            let mut outcomes = Vec::with_capacity(lanes.len());
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                lane.state.begin(&lane.slots, lane.cursor)?;
+                outcomes.append(&mut step(&mut [&mut **lane], &mut |_| cancelled(i))?);
+            }
+            Ok(outcomes)
+        }
+    }
+}
+
+fn settle(
+    lanes: &mut [&mut Target<'_>],
+    cancelled: &mut dyn FnMut(usize) -> bool,
+) -> Result<Vec<Outcome>> {
+    let bank = Rc::clone(&lanes[0].bank);
+    let graph = bank.graph.borrow();
+    // Read all scores first: nothing below can fail for one lane after
+    // another lane has advanced, except the restore of a cancelled one.
+    let mut rows = Vec::with_capacity(lanes.len());
+    for (i, lane) in lanes.iter().enumerate() {
+        let emit = lane.pending.as_ref().is_some_and(|p| p.emit);
+        rows.push(emit.then(|| graph.row(i, lane.valid)).transpose()?);
+    }
+    let drops: Vec<_> = (0..lanes.len()).map(cancelled).collect();
+    let mut outcomes = Vec::with_capacity(lanes.len());
+    for ((lane, row), drop) in lanes.iter_mut().zip(rows).zip(drops) {
+        if drop {
+            outcomes.push(Outcome::Dropped);
+            continue;
+        }
+        let pending = lane.pending.take().context("no pending Inkling row")?;
+        lane.state
+            .publish(&mut lane.slots, &mut lane.cursor, pending.input);
+        outcomes.push(Outcome::Done(row));
+    }
+    for (lane, outcome) in lanes.iter_mut().zip(&outcomes) {
+        if matches!(outcome, Outcome::Dropped) {
+            lane.cancel_row()?;
+        }
+    }
+    Ok(outcomes)
+}
+
+impl Target<'_> {
+    /// The pending row alone.
+    pub(in super::super) fn finish_row(&mut self) -> Result<Option<Row>> {
+        match step(&mut [self], &mut |_| false)?.pop() {
+            Some(Outcome::Done(row)) => Ok(row),
+            Some(Outcome::Failed(error)) => Err(error),
+            _ => unreachable!("one row, not cancelled"),
+        }
+    }
+
+    /// What a control vector at `logical` would act on, for the pending row.
+    /// The row never counts.
+    pub(in super::super) fn capture_row(&mut self, logical: usize, writer: bool) -> Result<Vec<f32>> {
+        let stop = Stop {
+            visits: logical + 1,
+            writer,
+        };
+        let values = forward(&[&mut *self], Some(stop)).and_then(|plane| {
+            let graph = self.bank.graph.borrow();
+            Ok(graph.planes[plane].as_slice::<f32>()?[..WIDTH].to_vec())
+        });
+        self.cancel_row()?;
+        values
+    }
+}
+
+impl Target<'_> {
+    /// Scores of the last row of a prompt tile, from its blocks and its live
+    /// row, in the order in which the head blends them.
+    pub(in super::super) fn scores(&mut self, sources: &[Vec<f32>]) -> Result<Row> {
+        ensure!(
+            (1..=5).contains(&sources.len()),
+            "invalid Inkling depth stack"
+        );
+        let d = self.ops.device;
+        let r = &mut *self.ops.registry.borrow_mut();
+        let mut graph = self.bank.graph.borrow_mut();
+        graph.status.as_mut_slice::<u32>()?[0] = 0;
+        for (plane, source) in graph.planes.iter_mut().zip(sources) {
+            plane.as_mut_slice::<f32>()?[..WIDTH].copy_from_slice(source);
+        }
+        let blocks: Vec<_> = (0..sources.len() - 1).collect();
+        let live = blocks.len();
+        let mut pass = Pass::new(d)?;
+        graph.head(
+            &mut pass.encoder,
+            r,
+            d,
+            &self.bank,
+            1,
+            &blocks,
+            live,
+            self.valid,
+        )?;
+        pass.finish()?;
+        graph.check()?;
+        graph.row(0, self.valid)
+    }
+}

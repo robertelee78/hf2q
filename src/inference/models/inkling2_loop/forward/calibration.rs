@@ -1,6 +1,5 @@
-//! I2 teacher forcing. Only the final FFN needs a read barrier. Earlier
-//! positions run through ordinary prompt tiles; the final row stops before
-//! the next visit can consume or restart the live stream.
+//! I2 teacher forcing. Earlier positions run through ordinary prompt tiles;
+//! the final row stops after the last writer of the visit to capture.
 use super::*;
 use crate::inference::glp::{envelope::Envelope, GlpHookPoint};
 
@@ -27,21 +26,36 @@ impl<'a> Calibration<'a> {
             .0
             .pop()
             .context("missing calibration lane")?;
-        Ok(Self { worker, lane, label })
+        Ok(Self {
+            worker,
+            lane,
+            label,
+        })
     }
 
     pub(crate) fn bind(self, envelope: Envelope) -> Result<Self> {
-        let Self { worker, lane, label } = self;
+        let Self {
+            worker,
+            lane,
+            label,
+        } = self;
         let capacity = lane.capacity;
         let mut bank = Rc::clone(&lane.bank);
         let pool = Rc::clone(&lane.state.pool);
         drop(lane);
-        Rc::get_mut(&mut bank)
-            .context("shared Inkling calibration bank")?
-            .glp = Some(steering::Plan::new(envelope)?);
+        let shared = Rc::get_mut(&mut bank).context("shared Inkling calibration bank")?;
+        let glp = steering::Plan::new(envelope)?;
+        let registry = &mut worker.registry.borrow_mut();
+        let graph = graph::Graph::new(worker.device, registry, 1, &shared.shared, Some(&glp))?;
+        shared.graph = RefCell::new(graph);
+        shared.glp = Some(glp);
         let lane = Target::new(worker, bank, pool, capacity, VOCAB)?;
         lane.observe()?;
-        Ok(Self { worker, lane, label })
+        Ok(Self {
+            worker,
+            lane,
+            label,
+        })
     }
 }
 
@@ -73,35 +87,16 @@ impl Target<'_> {
             "invalid Inkling capture input"
         );
         self.reset()?;
+        let far = Instant::now() + std::time::Duration::from_secs(1 << 32);
         while self.cursor < prefix.len() {
             self.begin_prefill(&prefix[self.cursor..], false)?;
-            if let Some(tile) = self.tile.take() {
-                tile.resume(self, usize::MAX, || true)?;
-            } else {
-                self.run(&mut Trace::default(), usize::MAX, None, Self::head)?;
-            }
+            while self.resume_row(usize::MAX, far)?.result.is_pending() {}
         }
-        // Reserve the head stage even on visit 47, so the journal remains
-        // provisional. A one-stage FFN cut also excludes joined submissions.
         self.begin_row(last, true)?;
-        self.run(&mut Trace::default(), 2 * logical + 1, None, Self::head)?;
-        let mut read = Trace {
-            ffn_writer: writer.then(Vec::new),
-            ..Trace::default()
-        };
-        self.run(&mut read, 1, None, Self::head)?;
-        let pending = self
-            .pending
-            .as_mut()
-            .context("missing Inkling capture row")?;
-        let reached = pending.logical;
-        let values = read
-            .ffn_writer
-            .unwrap_or_else(|| std::mem::take(&mut pending.live));
-        self.cancel_row()?;
+        let values = self.capture_row(logical, writer)?;
         self.reset()?;
         ensure!(
-            reached == logical + 1 && values.len() == WIDTH,
+            values.len() == WIDTH,
             "missing Inkling visit {logical} capture"
         );
         Ok(values)

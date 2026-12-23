@@ -52,10 +52,37 @@ impl Plan {
         }
     }
 
-    // Do not encode a consumer in the same GPU submission as a steered producer.
-    pub(super) fn unmodified_span(&self, logical: usize) -> usize {
-        (self.mask >> logical).trailing_zeros() as usize
+    /// What the writing graph applies after each logical visit.
+    pub(super) fn directions(&self) -> Result<Vec<Option<Direction<'_>>>> {
+        let vector = self.envelope.vector();
+        (0..VisitPlan::reference().0.len())
+            .map(|logical| {
+                if self.mask & (1 << logical) == 0 {
+                    return Ok(None);
+                }
+                let values = self
+                    .envelope
+                    .direction(logical as u32, 0)
+                    .context("missing bound Inkling GLP direction")?;
+                Ok(Some(Direction {
+                    values,
+                    alpha: self.envelope.alpha(),
+                    project: vector.mode == GlpMode::Project,
+                    writer: vector.hook_point == GlpHookPoint::FfnOutPreResidual,
+                }))
+            })
+            .collect()
     }
+}
+
+/// The control vector of one visit.
+pub(super) struct Direction<'a> {
+    pub(super) values: &'a [f32],
+    pub(super) alpha: f32,
+    /// Remove the component along it, or else add it.
+    pub(super) project: bool,
+    /// Steer the experts' contribution before the residual is added.
+    pub(super) writer: bool,
 }
 
 pub(super) struct Site {
@@ -70,12 +97,7 @@ impl Site {
 
     /// The writer kernel has fenced. The raw convolution rings already contain
     /// unmodified values, still provisional under the lane's rollback journal.
-    pub(super) fn apply(
-        &self,
-        result: &mut [f32],
-        residual: &[f32],
-        trace: &mut Trace,
-    ) -> Result<()> {
+    pub(super) fn apply(&self, result: &mut [f32], residual: &[f32]) -> Result<()> {
         let direction = self
             .envelope
             .direction(self.logical, 0)
@@ -84,14 +106,12 @@ impl Site {
             GlpMode::Project => apply_layer_project,
             GlpMode::Add => apply_layer_add,
         };
-        trace.record("glp_before", result);
         for row in result.chunks_mut(WIDTH) {
             apply(row, direction, self.envelope.alpha())?;
         }
         for x in result.iter_mut() {
             *x = bf(*x);
         }
-        trace.record("glp_after", result);
         if self.writer() {
             for (x, &incoming) in result.iter_mut().zip(residual) {
                 *x = bf(incoming + *x);

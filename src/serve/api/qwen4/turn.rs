@@ -82,6 +82,11 @@ impl Turn {
         Ok((id, done))
     }
 
+    /// Tokens that this answer may still have.
+    pub fn left(&self) -> usize {
+        self.decoder.req.sampling.max_tokens.saturating_sub(self.decoder.generated.len())
+    }
+
     pub fn end(self, done: Option<GenerationEvent>) {
         if self.tx.is_closed() {
             if self.decoder.req.stream {

@@ -126,18 +126,6 @@ impl Calibration {
         }
         Ok(())
     }
-    #[cfg(test)]
-    pub(crate) fn freeze(&self, path: &Path) -> Result<String> {
-        self.validate(&self.c2)?;
-        let bytes = serde_json::to_vec(self)?;
-        ensure!(bytes.len() as u64 <= LIMIT, "oversized Inkling imatrix");
-        let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().context("imatrix destination")?)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path)?;
-        Ok(digest(&bytes))
-    }
     pub(super) fn read(path: &Path, sha: &str, c2: &str) -> Result<Self> {
         let bytes = read_bounded_regular_nofollow(path, LIMIT)?
             .context("missing, unstable or oversized Inkling imatrix")?;
