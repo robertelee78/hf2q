@@ -1,5 +1,6 @@
 mod media;
 mod wire;
+pub(in crate::serve) use media::memory as media_memory;
 pub(super) use media::{Admitted, Caller, Media};
 
 use super::{tools::Tools, Vocabulary};

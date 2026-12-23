@@ -290,7 +290,8 @@ fn admit(
         .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
     let media = files.projector().map_or(0, |_| {
         use crate::inference::vision::qwen4::{largest_picture, PATCH_BYTES};
-        (512 << 20) + largest_picture(physical) as u64 * PATCH_BYTES
+        let most = largest_picture(physical);
+        super::api::qwen4::media_memory(most) + most as u64 * PATCH_BYTES
     });
     let mut last = None;
     for (context, slots) in attempts(

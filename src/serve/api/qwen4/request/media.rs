@@ -6,7 +6,7 @@ use crate::{
     core::qwen4_encoding::{Layout, Span},
     inference::{
         models::qwen4exp::cache::Token,
-        vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan},
+        vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan, PATCH_FEATURES, PATCH_PIXELS},
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -14,12 +14,54 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError, Weak},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
+    },
     time::Duration,
 };
 
-/// Decoded pixels one request may hold while it waits for the encoder.
-const HELD: usize = 512 << 20;
+/// Decoded pixels that waiting requests keep, all together. Others are decoded
+/// again when the encoder needs them.
+const KEPT: usize = 512 << 20;
+
+/// Memory for decoded pictures and their features, when a picture has `most`
+/// patches: one image and one video being checked, one source at the encoder,
+/// and the features of a source for each of four slots.
+pub(in crate::serve) fn memory(most: usize) -> u64 {
+    (KEPT + most * (3 * PATCH_PIXELS + 4 * PATCH_FEATURES)) as u64
+}
+
+/// A part of a limit that all requests share, given back when dropped.
+struct Share(&'static AtomicUsize, usize);
+
+impl Share {
+    fn take(of: &'static AtomicUsize, n: usize, limit: usize) -> Option<Self> {
+        of.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(n).filter(|&sum| sum <= limit)
+        })
+        .ok()
+        .map(|_| Self(of, n))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Relaxed);
+    }
+}
+
+/// Wait for a lock, unless the caller gives up.
+fn turn<'a>(lock: &'a Mutex<()>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, ()>> {
+    loop {
+        match lock.try_lock() {
+            Ok(one) => return Ok(one),
+            Err(TryLockError::Poisoned(one)) => return Ok(one.into_inner()),
+            Err(TryLockError::WouldBlock) => ensure!(!stop(), "cancelled"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// The projector's identity and the patches one picture may have.
 pub(crate) type Projection = ([u8; 32], usize);
@@ -61,17 +103,11 @@ impl Plan {
         most: usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<(Self, Prepared)> {
+        // An image need not wait for a video.
+        static ONE: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
+        let _one = turn(&ONE[usize::from(video)], stop)?;
         let bytes = STANDARD.decode(data).context("not valid base64")?;
         if video {
-            static ONE: Mutex<()> = Mutex::new(());
-            let _one = loop {
-                match ONE.try_lock() {
-                    Ok(one) => break one,
-                    Err(TryLockError::Poisoned(one)) => break one.into_inner(),
-                    Err(TryLockError::WouldBlock) => ensure!(!stop(), "cancelled"),
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
             let file = File::new(&bytes)?;
             let plan = file.plan(most)?;
             let pixels = plan.prepare(&file, stop)?;
@@ -100,7 +136,7 @@ pub(crate) struct Source {
 enum Pixels {
     Dropped,
     Decoding,
-    Ready(Arc<Prepared>),
+    Ready(Arc<Prepared>, Arc<Share>),
     Failed,
 }
 
@@ -109,7 +145,6 @@ impl Source {
         part: &Part<'_>,
         (projector, most): Projection,
         caller: &Caller,
-        held: &mut usize,
     ) -> Result<Self> {
         static SEEN: LazyLock<Mutex<HashMap<[u8; 32], Arc<Plan>>>> = LazyLock::new(Mutex::default);
         let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -136,12 +171,11 @@ impl Source {
                 seen.clear();
             }
             seen.insert(id, plan.clone());
-            *held += std::mem::size_of_val(pixels.patches());
-            let pixels = if *held <= HELD {
-                Pixels::Ready(Arc::new(pixels))
-            } else {
-                Pixels::Dropped
-            };
+            static USED: AtomicUsize = AtomicUsize::new(0);
+            let share = Share::take(&USED, std::mem::size_of_val(pixels.patches()), KEPT);
+            let pixels = share.map_or(Pixels::Dropped, |share| {
+                Pixels::Ready(Arc::new(pixels), Arc::new(share))
+            });
             (plan, pixels)
         };
         Ok(Self {
@@ -164,7 +198,7 @@ impl Source {
         let hold = |s: &Self, new| *s.pixels.lock().unwrap_or_else(PoisonError::into_inner) = new;
         let held = self.pixels.lock().unwrap_or_else(PoisonError::into_inner).clone();
         match held {
-            Pixels::Ready(pixels) => return Ok(Some(pixels)),
+            Pixels::Ready(pixels, _) => return Ok(Some(pixels)),
             Pixels::Failed => bail!("a picture cannot be decoded again"),
             Pixels::Decoding => std::thread::sleep(Duration::from_millis(1)),
             Pixels::Dropped => {
@@ -173,10 +207,21 @@ impl Source {
                 std::thread::Builder::new()
                     .name("qwen4-media".into())
                     .spawn(move || {
+                        static USED: AtomicUsize = AtomicUsize::new(0);
                         let alone = || Arc::strong_count(&source) == 1;
+                        // One at a time, until the encoder is done with it.
+                        let share = loop {
+                            if let Some(share) = Share::take(&USED, 1, 1) {
+                                break share;
+                            }
+                            if alone() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
                         let read = Plan::open(&source.data, source.video(), source.most, &alone);
                         hold(&source, match read {
-                            Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels)),
+                            Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels), Arc::new(share)),
                             Err(_) => Pixels::Failed,
                         });
                     })?;
@@ -219,11 +264,10 @@ impl Media {
             return Ok(Self::default());
         }
         let projector = projector.ok_or_else(ApiError::no_mmproj_loaded)?;
-        let mut held = 0;
         let sources = parts
             .iter()
             .map(|part| {
-                Source::new(part, projector, caller, &mut held)
+                Source::new(part, projector, caller)
                     .map(Arc::new)
                     .map_err(|e| invalid(&part.param, format!("{e:#}")))
             })

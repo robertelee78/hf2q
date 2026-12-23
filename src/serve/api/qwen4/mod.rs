@@ -15,6 +15,7 @@ mod vision;
 mod vocabulary;
 mod worker;
 
+pub(in crate::serve) use request::media_memory;
 pub(in crate::serve) use server::{serve, Model};
 pub(in crate::serve) use worker::generate;
 

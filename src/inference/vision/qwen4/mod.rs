@@ -32,6 +32,10 @@ use processor::{PATCH, PATCH_WIDTH};
 /// its state, one as wide as its feed-forward layer.
 pub(crate) const PATCH_BYTES: u64 = 4 * (24 * 1152 + 4304);
 
+/// Memory per patch for its pixels, and for its part of the features.
+pub(crate) const PATCH_PIXELS: usize = 4 * PATCH_WIDTH;
+pub(crate) const PATCH_FEATURES: usize = 2048;
+
 /// The most patches one picture may have on a machine with this much memory.
 /// Larger pictures are scaled down, as those over the model's own limit are.
 pub(crate) fn largest_picture(physical: u64) -> usize {
