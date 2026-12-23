@@ -1001,9 +1001,7 @@ fn the_profile_is_applied_switch_by_switch_to_storage_it_does_not_admit() {
 #[test]
 fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
     // The Qwen3.6 launcher default: Q5_K experts, shared expert and
-    // projections, a Q8_0 head, no hf2q provenance. The batched MoE route
-    // does not admit its shared expert, and verifying 32 rows through the
-    // per-row expert path was measured slower than the prior route.
+    // projections, a Q8_0 head, no hf2q provenance.
     let apex = restored(
         restored(
             TargetFacts {
@@ -1022,6 +1020,12 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
         &["output.weight"],
         GgmlType::Q8_0,
     );
+    let auto = decided(&apex, &[], &Store::cached()).expect("auto");
+    assert!(auto.selected() && auto.routes.is_one(switch("HF2Q_QWEN_MOE_BATCHED")), "{}", auto.reason);
+    // The batched route reads shared gate and up with one type, and verifying
+    // 32 rows through the per-row expert path was measured slower than the
+    // prior route.
+    let split_types = restored(apex, &["ffn_gate_shexp"], GgmlType::Q8_0);
     let overlay = TargetFacts {
         dwq_overlay: true,
         ..qwen36()
@@ -1029,15 +1033,19 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
     let f16_router = restored(qwen36(), &["blk.7.ffn_gate_inp."], GgmlType::F16);
     let cases = [
         (
-            &apex,
-            "blk.0.ffn_gate_shexp.weight is Q5_K, not Q4_K or Q6_K",
+            &split_types,
+            "blk.0 shared gate and up are stored differently",
             true,
         ),
         (&overlay, "DWQ overlay", false),
         (&f16_router, "blk.7.ffn_gate_inp.weight is F16, not F32", false),
     ];
     // Native projections request preparation, but legacy shared experts prevent its closed forward.
-    let routed_q5 = restored(qwen36(), &["_exps", "_shexp"], GgmlType::Q5_K);
+    let routed_q5 = restored(
+        restored(qwen36(), &["_exps", "_shexp"], GgmlType::Q5_K),
+        &["ffn_gate_shexp"],
+        GgmlType::Q8_0,
+    );
     let pool_host = HostFacts {
         physical_bytes: u64::MAX,
         available_bytes: u64::MAX,

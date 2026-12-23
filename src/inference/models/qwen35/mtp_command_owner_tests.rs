@@ -230,7 +230,10 @@ fn mtp_draft_every_original_owner_fails_before_state_observation() {
                         let error = observed_result.expect_err("original owner failure must reach the consumer");
                         let message = format!("{error:#}");
                         assert!(message.contains(&format!("injected failure of {owner}")), "{message}");
-                        let boundary = if matches!(entry, DraftEntry::Logits) {
+                        let boundary = if matches!(entry, DraftEntry::Logits) && owner == "qwen35.embedding.native" {
+                            // Its projection scope checks the gather it inherits.
+                            "MTP inherited original command drain"
+                        } else if matches!(entry, DraftEntry::Logits) {
                             "MTP checked original owners before logits"
                         } else {
                             "MTP checked original owners before argmax read"

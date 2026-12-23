@@ -198,7 +198,7 @@ pub(super) fn load_native_projection(
         info.ggml_type,
         buffer.dtype()
     );
-    let loaded_bytes = buffer.element_count() * stored.size_of();
+    let loaded_bytes = buffer.data_byte_len();
     anyhow::ensure!(
         loaded_bytes == expected,
         "native Qwen projection '{name}' loaded byte length {loaded_bytes} != {expected}"
