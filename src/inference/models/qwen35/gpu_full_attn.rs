@@ -1149,6 +1149,11 @@ pub fn apply_linear_projection_f32_with_ggml_type(
             quantized_matmul_ggml(encoder, registry, device, input, weight, &mut dst, &params)
                 .with_context(|| format!("quantized_matmul_ggml {ggml_type:?}"))?;
         }
+        DType::F16 => {
+            crate::inference::native_codecs::project_f16(
+                encoder, registry, device, input, weight, &dst, seq_len, in_features, out_features,
+            )?;
+        }
         DType::BF16 => {
             let params = DenseMmBf16F32Params {
                 m: seq_len,
@@ -1277,6 +1282,11 @@ pub fn apply_linear_projection_f32_qweight(
                     qweight.info.ggml_dtype
                 )
             })?;
+        }
+        DType::F16 => {
+            crate::inference::native_codecs::project_f16(
+                encoder, registry, device, input, &qweight.buffer, &dst, seq_len, in_features, out_features,
+            )?;
         }
         DType::BF16 => {
             let params = DenseMmBf16F32Params {
@@ -1412,6 +1422,11 @@ pub fn apply_linear_projection_f32_into_with_ggml_type(
             };
             quantized_matmul_ggml(encoder, registry, device, input, weight, dst, &params)
                 .with_context(|| format!("quantized_matmul_ggml {ggml_type:?} (into)"))?;
+        }
+        DType::F16 => {
+            crate::inference::native_codecs::project_f16(
+                encoder, registry, device, input, weight, dst, seq_len, in_features, out_features,
+            )?;
         }
         DType::BF16 => {
             let params = DenseMmBf16F32Params {
@@ -4021,7 +4036,7 @@ impl Qwen35TreeVerifyFullLayerShapeQMoe {
 /// # ggml_type validation invariant (INV-Q-ggml-type-validation)
 ///
 /// At function entry, BEFORE shape.validate(), this function asserts:
-///   `weights.ggml_type_gate_up == GgmlType::Q4_0`
+///   `weights.ggml_type_gate` and `ggml_type_up` == Q4_0
 /// AND
 ///   `weights.ggml_type_down == GgmlType::Q4_0`.
 ///
@@ -4113,25 +4128,26 @@ pub fn qwen35_tree_verify_full_layer_q(
                 )
             })
     };
-    let gate_expected_bytes = encoded_bytes("gate/up", ffn_weights.ggml_type_gate_up, m, h)?;
+    let gate_expected_bytes = encoded_bytes("gate", ffn_weights.ggml_type_gate, m, h)?;
     if ffn_weights.gate_q.element_count() != gate_expected_bytes {
         return Err(anyhow!(
             "qwen35_tree_verify_full_layer_q: gate_q has {} bytes, \
              expected exactly {} for {:?} [{}, {}]",
             ffn_weights.gate_q.element_count(),
             gate_expected_bytes,
-            ffn_weights.ggml_type_gate_up,
+            ffn_weights.ggml_type_gate,
             m,
             h
         ));
     }
-    if ffn_weights.up_q.element_count() != gate_expected_bytes {
+    let up_expected_bytes = encoded_bytes("up", ffn_weights.ggml_type_up, m, h)?;
+    if ffn_weights.up_q.element_count() != up_expected_bytes {
         return Err(anyhow!(
             "qwen35_tree_verify_full_layer_q: up_q has {} bytes, \
              expected exactly {} for {:?} [{}, {}]",
             ffn_weights.up_q.element_count(),
-            gate_expected_bytes,
-            ffn_weights.ggml_type_gate_up,
+            up_expected_bytes,
+            ffn_weights.ggml_type_up,
             m,
             h
         ));
@@ -4219,7 +4235,7 @@ pub fn qwen35_tree_verify_full_layer_q(
         device,
         &post_attn_normed,
         &ffn_weights.gate_q,
-        ffn_weights.ggml_type_gate_up,
+        ffn_weights.ggml_type_gate,
         shape.attn.tree_seq_len,
         shape.attn.hidden_size,
         shape.intermediate_size,
@@ -4232,7 +4248,7 @@ pub fn qwen35_tree_verify_full_layer_q(
         device,
         &post_attn_normed,
         &ffn_weights.up_q,
-        ffn_weights.ggml_type_gate_up,
+        ffn_weights.ggml_type_up,
         shape.attn.tree_seq_len,
         shape.attn.hidden_size,
         shape.intermediate_size,
@@ -4366,7 +4382,7 @@ pub fn qwen35_tree_verify_full_layer_q(
 /// # ggml_type validation invariant (INV-QMoE-ggml-type-validation)
 ///
 /// At function entry, BEFORE shape.validate(), this function asserts:
-///   `weights.ggml_type_gate_up == GgmlType::Q4_0` AND `weights.ggml_type_down == GgmlType::Q4_0`
+///   `weights.ggml_type_gate` and `ggml_type_up` == Q4_0 AND `weights.ggml_type_down == GgmlType::Q4_0`
 ///   (expert weights) AND router/shared_* tensors are BF16 (defense-in-depth).
 /// Future CFAs will relax to Q5_K/Q6_K mixed-quant.
 ///
@@ -4402,12 +4418,13 @@ pub fn qwen35_tree_verify_full_layer_q_moe(
 ) -> Result<MlxBuffer> {
     // ── STEP 0a: ggml_type + BF16 dtype validation (INV-QMoE-ggml-type-validation) ──
     // MUST fire BEFORE shape.validate() — defense-in-depth ordering.
-    if moe_weights.ggml_type_gate_up != GgmlType::Q4_0 {
+    if [moe_weights.ggml_type_gate, moe_weights.ggml_type_up] != [GgmlType::Q4_0; 2] {
         return Err(anyhow!(
             "qwen35_tree_verify_full_layer_q_moe: ggml_type_gate_up must be Q4_0 \
-             (got {:?}). Future CFAs will support Q5_K/Q6_K mixed-quant via \
+             (got {:?}/{:?}). Future CFAs will support Q5_K/Q6_K mixed-quant via \
              per-projection ggml_type threading.",
-            moe_weights.ggml_type_gate_up
+            moe_weights.ggml_type_gate,
+            moe_weights.ggml_type_up
         ));
     }
     if moe_weights.ggml_type_down != GgmlType::Q4_0 {
@@ -13334,7 +13351,8 @@ mod tests {
             gate_q,
             up_q,
             down_q,
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             intermediate_size: intermediate_size as u32,
             hidden_size: hidden_size as u32,
@@ -13600,7 +13618,8 @@ mod tests {
                 gate_q: wrong_gate_buf,
                 up_q: base_ffn_q.up_q.clone(),
                 down_q: base_ffn_q.down_q.clone(),
-                ggml_type_gate_up: GgmlType::Q4_0,
+                ggml_type_gate: GgmlType::Q4_0,
+                ggml_type_up: GgmlType::Q4_0,
                 ggml_type_down: GgmlType::Q4_0,
                 intermediate_size: m as u32,
                 hidden_size: h as u32,
@@ -13647,7 +13666,8 @@ mod tests {
                 gate_q: base_ffn_q.gate_q.clone(),
                 up_q: wrong_up_buf,
                 down_q: base_ffn_q.down_q.clone(),
-                ggml_type_gate_up: GgmlType::Q4_0,
+                ggml_type_gate: GgmlType::Q4_0,
+                ggml_type_up: GgmlType::Q4_0,
                 ggml_type_down: GgmlType::Q4_0,
                 intermediate_size: m as u32,
                 hidden_size: h as u32,
@@ -13694,7 +13714,8 @@ mod tests {
                 gate_q: base_ffn_q.gate_q.clone(),
                 up_q: base_ffn_q.up_q.clone(),
                 down_q: wrong_down_buf,
-                ggml_type_gate_up: GgmlType::Q4_0,
+                ggml_type_gate: GgmlType::Q4_0,
+                ggml_type_up: GgmlType::Q4_0,
                 ggml_type_down: GgmlType::Q4_0,
                 intermediate_size: m as u32,
                 hidden_size: h as u32,
@@ -13802,7 +13823,8 @@ mod tests {
                 gate_q: base_ffn_q.gate_q.clone(),
                 up_q: base_ffn_q.up_q.clone(),
                 down_q: base_ffn_q.down_q.clone(),
-                ggml_type_gate_up: GgmlType::Q5_K,
+                ggml_type_gate: GgmlType::Q5_K,
+                ggml_type_up: GgmlType::Q5_K,
                 ggml_type_down: GgmlType::Q4_0,
                 intermediate_size: m as u32,
                 hidden_size: h as u32,
@@ -13826,7 +13848,7 @@ mod tests {
             .unwrap_err();
             let msg = err.to_string();
             assert!(
-                msg.contains("gate/up") && msg.contains("Q5_K"),
+                msg.contains("gate") && msg.contains("Q5_K"),
                 "(f) mismatched gate/up GGML geometry not caught: {msg}"
             );
             assert!(
@@ -13841,7 +13863,8 @@ mod tests {
                 gate_q: base_ffn_q.gate_q.clone(),
                 up_q: base_ffn_q.up_q.clone(),
                 down_q: base_ffn_q.down_q.clone(),
-                ggml_type_gate_up: GgmlType::Q4_0,
+                ggml_type_gate: GgmlType::Q4_0,
+                ggml_type_up: GgmlType::Q4_0,
                 ggml_type_down: GgmlType::Q4_0,
                 intermediate_size: m as u32,
                 hidden_size: h as u32 + 1, // mismatch
@@ -13941,7 +13964,8 @@ mod tests {
             gate_q: make_u8_buf(&gate_q_bytes, &device),
             up_q: make_u8_buf(&up_q_bytes, &device),
             down_q: make_u8_buf(&down_q_bytes, &device),
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             intermediate_size: m as u32,
             hidden_size: h as u32,
@@ -14108,7 +14132,8 @@ mod tests {
             gate_q: make_u8_buf(&gate_q_bytes, &device),
             up_q: make_u8_buf(&up_q_bytes, &device),
             down_q: make_u8_buf(&down_q_bytes, &device),
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             intermediate_size: m as u32,
             hidden_size: h as u32,
@@ -14346,7 +14371,8 @@ mod tests {
             gate_q: make_u8_buf(&gate_q_bytes, &device),
             up_q: make_u8_buf(&up_q_bytes, &device),
             down_q: make_u8_buf(&down_q_bytes, &device),
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             intermediate_size: m as u32,
             hidden_size: h as u32,
@@ -14537,7 +14563,8 @@ mod tests {
             experts: std::sync::Arc::new(super::super::expert_storage::MoeExpertStorage::from_ggml(
                 make_u8_buf(&gate_q4), make_u8_buf(&up_q4), make_u8_buf(&down_q4),
             )),
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             expert_gate_stride: gate_stride,
             expert_up_stride: gate_stride,
@@ -15066,7 +15093,8 @@ mod tests {
                             expert_gate_q: MlxBuffer,
                             expert_up_q: MlxBuffer,
                             expert_down_q: MlxBuffer,
-                            ggml_type_gate_up: GgmlType,
+                            ggml_type_gate: GgmlType,
+                            ggml_type_up: GgmlType,
                             ggml_type_down: GgmlType,
                             shared_gate_inp: MlxBuffer|
          -> super::super::gpu_ffn::MoeFfnWeightsGpuQ {
@@ -15075,7 +15103,8 @@ mod tests {
                 experts: std::sync::Arc::new(super::super::expert_storage::MoeExpertStorage::from_ggml(
                     expert_gate_q, expert_up_q, expert_down_q,
                 )),
-                ggml_type_gate_up,
+                ggml_type_gate,
+                ggml_type_up,
                 ggml_type_down,
                 expert_gate_stride: base_moe_weights.expert_gate_stride,
                 expert_up_stride: base_moe_weights.expert_up_stride,
@@ -15098,6 +15127,7 @@ mod tests {
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Up).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Down).unwrap().clone(),
                 GgmlType::Q5_K, // bad gate_up type
+                GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 base_moe_weights.shared_gate_inp.clone(),
             );
@@ -15131,6 +15161,7 @@ mod tests {
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Gate).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Up).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Down).unwrap().clone(),
+                GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 GgmlType::Q6_K, // bad down type
                 base_moe_weights.shared_gate_inp.clone(),
@@ -15166,6 +15197,7 @@ mod tests {
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Gate).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Up).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Down).unwrap().clone(),
+                GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 base_moe_weights.shared_gate_inp.clone(),
@@ -15292,6 +15324,7 @@ mod tests {
                 bad_gate_q,
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Up).unwrap().clone(),
                 super::super::gpu_expert_dispatch::raw_expert(&base_moe_weights.experts, super::super::expert_storage::ExpertRole::Down).unwrap().clone(),
+                GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 GgmlType::Q4_0,
                 base_moe_weights.shared_gate_inp.clone(),
@@ -15821,7 +15854,8 @@ mod tests {
         let routed_moe = super::super::gpu_ffn::MoeFfnWeightsGpuQ {
             router: router_bf16,
             experts: std::sync::Arc::clone(&base_moe.experts),
-            ggml_type_gate_up: base_moe.ggml_type_gate_up,
+            ggml_type_gate: base_moe.ggml_type_gate,
+            ggml_type_up: base_moe.ggml_type_up,
             ggml_type_down: base_moe.ggml_type_down,
             expert_gate_stride: base_moe.expert_gate_stride,
             expert_up_stride: base_moe.expert_up_stride,
@@ -15922,7 +15956,8 @@ mod tests {
         let moe_a = super::super::gpu_ffn::MoeFfnWeightsGpuQ {
             router: base_moe.router.clone(),
             experts: std::sync::Arc::clone(&base_moe.experts),
-            ggml_type_gate_up: base_moe.ggml_type_gate_up,
+            ggml_type_gate: base_moe.ggml_type_gate,
+            ggml_type_up: base_moe.ggml_type_up,
             ggml_type_down: base_moe.ggml_type_down,
             expert_gate_stride: base_moe.expert_gate_stride,
             expert_up_stride: base_moe.expert_up_stride,
@@ -15962,7 +15997,8 @@ mod tests {
         let moe_b = super::super::gpu_ffn::MoeFfnWeightsGpuQ {
             router: base_moe.router.clone(),
             experts: std::sync::Arc::clone(&base_moe.experts),
-            ggml_type_gate_up: base_moe.ggml_type_gate_up,
+            ggml_type_gate: base_moe.ggml_type_gate,
+            ggml_type_up: base_moe.ggml_type_up,
             ggml_type_down: base_moe.ggml_type_down,
             expert_gate_stride: base_moe.expert_gate_stride,
             expert_up_stride: base_moe.expert_up_stride,

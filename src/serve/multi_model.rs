@@ -174,12 +174,12 @@ pub struct EngineConfig {
     /// full-context slot cache and fails startup rather than falling back if
     /// that family cannot honor the requested mode.
     pub engine_mode: crate::serve::api::engine::EngineMode,
+    /// The slot count was typed for this run with `--max-slots`. A saved or
+    /// built-in one is a preference, and a model may run fewer.
+    pub max_slots_from_cli: bool,
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
-    /// Nobody chose the slot count in `engine_mode`, so a model that does not
-    /// fit in memory with it may run fewer.
-    pub slots_by_default: bool,
     /// Aggregate physical KV-cache budget for SlotAware full-context slots.
     /// Logical context capacity is independent of this value. `None`/zero
     /// preserves the unbounded legacy behavior.
@@ -214,7 +214,7 @@ impl std::fmt::Debug for EngineConfig {
             // assertions see what mode the engine spawn will request.
             .field("engine_mode", &self.engine_mode)
             .field("requested_context", &self.requested_context)
-            .field("slots_by_default", &self.slots_by_default)
+            .field("max_slots_from_cli", &self.max_slots_from_cli)
             .field("kv_cache_budget_bytes", &self.kv_cache_budget_bytes)
             .field("kv_persist_dir", &self.kv_persist_dir)
             .field("kv_persist_budget_bytes", &self.kv_persist_budget_bytes)
