@@ -409,6 +409,12 @@ impl Qwen35LoadedModel {
         #[cfg(not(test))]
         let gguf = crate::inference::gguf_storage::open(model_path)
             .map_err(|e| anyhow::anyhow!("GGUF open: {e}"))?;
+        // ADR-053: checked against the file just opened, before any weights load.
+        let glp = opts
+            .glp_path
+            .as_deref()
+            .map(|reference| crate::inference::glp::admit(reference, &gguf))
+            .transpose()?;
         let provenance = provenance::detect(&gguf);
         let expected_projector_sha256 = provenance::projector_sha256(&gguf)
             .map_err(|error| anyhow::anyhow!("Qwen projector binding: {error}"))?;
@@ -469,13 +475,11 @@ impl Qwen35LoadedModel {
         // ADR-053: bind a GLP steering vector when the operator supplied one.
         // Fail-closed: any loader/conformance error aborts the serve load
         // rather than silently serving unsteered.
-        if let Some(glp_path) = opts.glp_path.as_ref() {
+        if let Some(glp) = glp {
             let device = mlx_native::MlxDevice::new()
                 .map_err(|e| anyhow::anyhow!("GLP bind device: {e}"))?;
-            crate::inference::glp::validate_glp_for_model(glp_path, model_path, &gguf)
-                .context("GLP checkpoint compatibility")?;
-            let vector = crate::inference::glp::GlpVector::load(glp_path)
-                .with_context(|| format!("GLP load: {}", glp_path.display()))?;
+            let vector = crate::inference::glp::GlpVector::from_bytes(&glp.bytes)
+                .with_context(|| format!("GLP load: {}", glp.source))?;
             let bound = crate::inference::glp::BoundGlp::bind(
                 vector,
                 opts.glp_alpha,
@@ -490,7 +494,7 @@ impl Qwen35LoadedModel {
                 model.cfg.num_hidden_layers,
                 model.cfg.hidden_size,
             )
-            .with_context(|| format!("GLP bind: {}", glp_path.display()))?;
+            .with_context(|| format!("GLP bind: {}", glp.source))?;
             // ADR-053 dual hook sites: both sites in the family set have
             // apply arms in this engine's forward graph (prefill and
             // greedy), hook-dispatched — a `residual_stream_post_layer`
@@ -506,7 +510,7 @@ impl Qwen35LoadedModel {
                 mode = ?bound.mode(),
                 hook = bound.vector.hook_point.as_str(),
                 derived_at = bound.vector.derived_at.as_deref().unwrap_or("<same as hook>"),
-                path = %glp_path.display(),
+                source = %glp.source,
                 "GLP vector bound to Qwen35"
             );
             model.glp = Some(bound);
@@ -527,16 +531,9 @@ impl Qwen35LoadedModel {
                  proves out); refusing to start with both --kv-graft and \
                  --kv-persist"
             );
-            let (bank, compatibility) =
-                crate::inference::graft::validate_graft_for_model(graft_path, model_path, &gguf)
+            let bank =
+                crate::inference::graft::validate_graft_for_model(graft_path, &gguf)
                     .with_context(|| format!("KV graft bind: {}", graft_path.display()))?;
-            if compatibility != crate::inference::glp::Compatibility::Checkpoint {
-                tracing::warn!(
-                    ?compatibility,
-                    "KV graft does not declare a verified checkpoint revision; \
-                     behavior requires validation"
-                );
-            }
             let bound = crate::inference::graft::BoundGraft::bind(bank);
             tracing::info!(
                 layers = bound.bank.layers.len(),

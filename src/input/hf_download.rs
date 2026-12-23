@@ -3129,18 +3129,16 @@ pub(crate) fn hub_model_repo(api: &HubApi, repo_id: &str) -> HubRepo {
 /// Bounded model listing for optional artifacts; it transfers no model files.
 pub(crate) fn search_hub_model_repos(
     api: &HubApi,
-    author: &str,
     search: &str,
     limit: usize,
 ) -> Result<Vec<String>, DownloadError> {
     api.client
         .list_models()
-        .author(author)
         .search(search)
         .limit(limit)
         .send()
         .map(|models| models.into_iter().map(|model| model.id).collect())
-        .map_err(|error| map_hub_repository_error(error, author))
+        .map_err(|error| map_hub_repository_error(error, search))
 }
 
 fn hub_model_cache_folder(repo_id: &str) -> String {

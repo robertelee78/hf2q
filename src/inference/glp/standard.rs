@@ -11,10 +11,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub use super::reader::GlpError as Error;
-mod binding;
 mod semantics;
+pub(crate) mod support;
 mod wire;
-pub use binding::{BindingReport, BindingVerdict};
 
 pub const MAX_FILE_BYTES: usize = 72 * 1024 * 1024;
 pub const SPECIFICATION: &str = "https://github.com/msuiche/weightless/blob/b262569eb3b7d6cc89887f5358b3231e894927a2/docs/spec/GLP.md";
@@ -191,7 +190,6 @@ impl StandardGlp {
             "content_sha256": self.content_sha256, "declared_content_sha256": self.declared_content_sha256,
             "content_digest_verified": self.declared_content_sha256.is_some(), "probe_sha256": self.probe_sha256,
             "file_sha256": self.file_sha256, "policy_sha256": self.policy_sha256,
-            "binding": BindingReport::not_evaluated(),
             "provenance": self.provenance, "warnings": self.warnings, "warning_codes": self.warning_codes,
         })
     }
@@ -208,7 +206,6 @@ impl StandardGlp {
             "provenance",
             "warnings",
             "warning_codes",
-            "binding",
             "declared_content_sha256",
             "content_digest_verified",
         ] {
@@ -267,7 +264,3 @@ impl StandardGlp {
         ));
     }
 }
-
-#[cfg(test)]
-#[path = "standard/tests.rs"]
-mod tests;

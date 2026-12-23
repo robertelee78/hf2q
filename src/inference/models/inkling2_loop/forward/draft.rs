@@ -56,7 +56,7 @@ impl<'a> Bundled<'a> {
             capacity > BLOCK,
             "DSpark requires context plus a complete block"
         );
-        let (targets, _) = Target::place(worker, path, capacity, lanes, admission::Route::Bundled)?;
+        let (targets, _) = Target::place(worker, VerifiedSet::open(path)?, path, capacity, lanes, admission::Route::Bundled)?;
         let lanes = targets
             .into_iter()
             .map(|target| {

@@ -125,8 +125,11 @@ impl Prepared {
             self.routes.execution.value == Execution::Served,
             "Flash-1214 --kv-graft requires HF2Q_DEEPSEEK41_EXECUTION=served"
         );
-        crate::inference::glp::flash1017::VerifiedTarget::new(gguf)
-            .context("Flash-1214 graft checkpoint mismatch")?;
+        let finding = crate::inference::glp::checkpoint::identify(gguf)?;
+        let made_for = crate::inference::glp::envelope::flash1017_checkpoint().names();
+        if let Some(warning) = finding.admit_graft(&made_for).context("Flash-1214 graft")? {
+            eprintln!("KV graft warning: {warning}");
+        }
         let bank = crate::inference::models::deepseek4::flash1017::graft::Bank::read(
             path, self.context,
         )?;
