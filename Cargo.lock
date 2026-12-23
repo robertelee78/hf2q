@@ -345,6 +345,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1277,6 +1292,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1718,6 +1744,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytemuck",
+ "cc",
  "clap",
  "clap_complete",
  "console 0.15.11",
@@ -1732,6 +1759,7 @@ dependencies = [
  "hf-hub",
  "hf-xet",
  "image",
+ "indexmap",
  "indicatif",
  "libc",
  "libm",
@@ -1747,6 +1775,7 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "resvg",
+ "ring",
  "rustix",
  "ruvector-core",
  "safetensors",
@@ -1760,6 +1789,7 @@ dependencies = [
  "sysinfo 0.32.1",
  "tempfile",
  "thiserror 2.0.18",
+ "tiktoken-rs",
  "tokenizers",
  "tokio",
  "toml",
@@ -1773,6 +1803,8 @@ dependencies = [
  "xet-core-structures",
  "xet-data",
  "xet-runtime",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2546,9 +2578,9 @@ dependencies = [
 
 [[package]]
 name = "mlx-native"
-version = "0.29.50"
+version = "0.29.51"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53d148db19d28e4c751284b36f17f881430cae0b82bf602591cff90bafd935b1"
+checksum = "d4282b7e6d83985651c2aaef7273621c06bb94246bad141d43204a0268114c4c"
 dependencies = [
  "block",
  "bytemuck",
@@ -4306,6 +4338,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
 dependencies = [
  "cfg-if 1.0.4",
+]
+
+[[package]]
+name = "tiktoken-rs"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "027853bbf8c7763b77c5c595f1c271c7d536ced7d6f83452911b944621e57fc2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex",
+ "lazy_static",
+ "regex",
+ "rustc-hash",
 ]
 
 [[package]]

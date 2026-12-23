@@ -174,6 +174,7 @@ fn banner_enabled(cli: &Cli, facts: &TerminalFacts) -> bool {
                 | Command::FetchHubGguf(_)
                 | Command::CatalogHubGguf(_)
                 | Command::VerifyLocalGguf(_)
+                | Command::InklingControl(_)
                 | Command::SourceTeacher(_)
                 | Command::SourceTeacherReference(_)
                 | Command::SourceTeacherAcceptanceVerify(_)

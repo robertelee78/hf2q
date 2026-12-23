@@ -65,7 +65,7 @@ static ZT_LOG_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync:
 /// Monotonic sequence number for log lines.
 static ZT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn zt_log_path() -> Option<&'static std::path::PathBuf> {
+pub(crate) fn zt_log_path() -> Option<&'static std::path::PathBuf> {
     ZT_LOG_PATH
         .get_or_init(|| {
             std::env::var("HF2Q_ZT_LOG").ok().and_then(|v| {

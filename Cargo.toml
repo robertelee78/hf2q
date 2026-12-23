@@ -44,6 +44,7 @@ exclude = [
     "!tests/lcp_registry_unit.rs",
     "!tests/fixtures/deepseek_v4_encoding/**",
     "!tests/fixtures/deepseek_v41_encoding/**",
+    "!tests/fixtures/qwen4_encoding/**",
     # Only the small native-consumer inputs are included, not full tokenizers.
     "!tests/fixtures/deepseek41/config.json",
     "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
@@ -69,13 +70,16 @@ exclude = [
     "docs/perf-traces/",
     "docs/phase0-*.json",
     "docs/research/**",
-    # Runtime authority for pinned ADR-066 Hub split-set catalog membership.
+    # Runtime authorities for ADR-066 split sets and ADR-069/070 native sources.
     "!docs/research/adr066-reference-inventory.json",
     # Compile-time authority for the native Flash-1214 importance matrix.
     "!docs/research/ADR-066-c7b-1214-results.json",
     # Gate-time identity of the Flash-1214 reference host and split publication.
     "!docs/research/ADR-066-q1-m5ultra-results.json",
     "!docs/research/ADR-066-c9a-1214-lossless-results.json",
+    "!docs/research/adr069-hub-lock.json",
+    "!docs/research/adr069-qwen4-video-v1.json",
+    "!docs/research/adr070-hub-lock.json",
     "archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.
@@ -177,7 +181,8 @@ console = "0.15"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 # Chat templates consume client JSON object order as part of their wire format.
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 # ADR-045 setup owns a closed, bounded TOML configuration document. Pin the
 # parser/serializer so canonical producer bytes and hostile-input behavior do
 # not drift under an otherwise unrelated dependency update.
@@ -201,7 +206,7 @@ thiserror = "2"
 # direct packed Q5_K/Q6_K embedding gathers and deterministic lowest-index
 # argmax tie handling, native BF16 GGUF/dense/expert execution, and sticky
 # expert-ID validation and optional deduplicated pool checkpoints use the
-# mlx-native 0.29.3 contract (optional measurement observers default off;
+# published mlx-native 0.29.51 contract (optional measurement observers default off;
 # compact expert-matmul tile schedule with schedule reuse, ADR-063 Q4-GEMMA-PREFILL-MOE;
 # tile-fastest mm_id, grouped GeGLU decode and GQA vec-hybrid attention, opt-in SIMD MoE top-k;
 # row-exact few-row mat-vecs, DeepSeek rows kernels, tensor prefill flash attention,
@@ -236,10 +241,15 @@ thiserror = "2"
 # Served Flash-1017 tracks singleton HC dependencies and schedules compact expert tiles on M5 Ultra.
 # Flash-1214 immutable donor rows share the real sparse-attention softmax.
 # Raw-bank GLP fold/writer projection keeps coefficients on the GPU.
-mlx-native = "=0.29.50"
+# Inkling requires ordered controller projections, NVFP4/MXFP8 expert panels,
+# fused NVFP4 SwiGLU packing, single-row FFN commit, prompt attention and mix
+# validation, and lossless BF16 head, Q/gate and output banks.
+mlx-native = "=0.29.51"
 # Reproduce the served Flash-1017 f32 rotary reduction, including expf rounding.
 libm = "=0.2.16"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+# Original Qwen4 byte ranks and segment-local regex, not tokenizer-compat.
+tiktoken-rs = "=0.12.0"
 # Transitive via tokenizers but we consume it directly to construct
 # the WordPiece builder's AHashMap vocab (tokenizers 0.22 requires it).
 ahash = "0.8"
@@ -275,6 +285,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # — PNG + JPEG cover OpenAI's `image_url` data-URI cases and the fixture
 # shapes we use in tests.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Inkling needs strict scan decoding, which image's JPEG wrapper disables.
+zune-core = "=0.5.1"
+zune-jpeg = "=0.5.15"
 base64 = "0.22"
 
 # iter-20+ audit binaries (ADR-007): pattern matching for tok/s parsing
@@ -304,6 +317,7 @@ tempfile = "3"
 # GGUF + records git_head; sha2 + hex were previously dev-deps for ADR-012 P9
 # corpus drift assertions, promoted to runtime deps here.
 sha2 = "0.10"
+ring = "0.17.14"
 hex = "0.4"
 
 # HTTPS transport is shared by vision URL fetches and the diagnostic chat
@@ -362,6 +376,7 @@ futures-util = "0.3"
 resvg = { version = "=0.47.0", default-features = false }
 
 [build-dependencies]
+cc = "1.2.61"
 # Same locked parser/features as the runtime manifest reader; build-time pin identity.
 toml = { version = "=1.1.4", default-features = false, features = ["parse", "display", "serde"] }
 # ADR-051 compiles the exact hf2q.us SVG into deterministic native-protocol

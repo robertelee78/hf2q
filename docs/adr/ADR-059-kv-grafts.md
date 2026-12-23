@@ -24,6 +24,47 @@
   other half of this brief; the record is parked on branch
   `docs/adr-060-decision-head`, not carried on this branch)
 
+## Qwen4 reserved regions (ADR-069 F2)
+
+This is a separate **developer artifact** contract, not v1, a runtime
+admission, or a transfer of the Qwen3.5 result above. The normative
+[position manifest](../../scripts/graft_probe/qwen4_positions.json)
+(`aaa8d26eab4b43ecdcf37fc029c16b46dea625aaa7858d4988a399dafc0c542b`)
+defines `qwen4exp.qsa.reserved.v1` for the specified B1 revision and
+source-preserved C2 text set only. Use the ADR-066 F3s GGUF envelope
+(`graft.spec_version=2`, `splice_regions`, `direct_kv`, family `qwen4exp`
+version 1). Rebind the exact source, oracle, position manifest, numeric
+mode, quantization lane, content and file digests. Reject mismatches.
+
+* Each of layers 3, 7, …, 39 owns exactly its own visit-0 `always_visible`
+  K/V pair at `qwen4exp.qsa`. Store four signed T=H=W positions −4 through
+  −1, two heads of width 256, K after rotation and V unrotated. The wire
+  values are F32 exact widenings of finite BF16. Never rotate K again.
+* Reserve four additional physical rows **per owner** before real row zero.
+  Real rows retain all 1,048,576 positions and original media coordinates.
+  Only real rows participate in causal block selection, pooling, the open
+  tail and the 512-block budget. Union the four bank rows once, **after**
+  selection, in a single attention normalization for valid bound queries.
+  No bank index key or index tail. Never expose it to padding or other slots.
+* The bank consumes no PLE, convolution, GDN, RNG or conversation steps.
+  Disable by removing the region, not by filling it with zeros. Persistence
+  must reverify the external bank and its bindings, not hydrate it as history.
+
+The [artifact receipt](../research/adr069-qsa-graft-receipt.json) separates
+correct answers from instruction transfer. The four-row bank preserved all
+120 short answers, but produced **zero** intended uppercase answers in 100
+comparisons, exactly like disabled. Retain the reserved layout for coherent
+K/V transport; reject this bank for promotion. This null behavioral result
+does not establish that missing index state caused it. Do not synthesize
+index keys or change the sparse policy. An index-bearing design would
+require a new reviewed schema and an independent source for those keys.
+
+As a post-hoc control, giving the donor instruction directly on the same
+100 comparisons produced 54 uppercase answers. All three arms answered
+correctly and terminated on every comparison. The model can follow the
+instruction on this panel, but the bank did not transfer that behavior.
+The control did not change the original paired test or its cutoff.
+
 ## Attribution
 
 - **phantom-kv** (lordx64, `/opt/phantom-kv`): the graft concept — a
