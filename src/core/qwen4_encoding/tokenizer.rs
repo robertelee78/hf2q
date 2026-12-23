@@ -1,4 +1,5 @@
 use crate::core::bounded_file::read_bounded_regular_nofollow;
+use crate::core::tokenizer_adapter::byte_level_byte;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -20,34 +21,25 @@ pub(crate) const END_CALL: u32 = 248059;
 pub(super) const THINK: u32 = 248068;
 pub(crate) const END_THINK: u32 = 248069;
 
-pub(crate) const TOKENIZER_FILES: [(&str, &str); 3] = [
-    ("tiktoken.model", "tokenizer.qwen4.tiktoken_model"),
-    ("tokenizer_config.json", "tokenizer.qwen4.tokenizer_config"),
-    ("generation_config.json", "tokenizer.qwen4.generation_config"),
-];
+/// The pre-tokenizer of the published checkpoint. GGUF files name it `qwen4`
+/// but do not carry it.
+const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-pub(crate) fn verified_gguf_tokenizer(file: &mlx_native::gguf::GgufFile) -> Result<[&str; 3]> {
-    use mlx_native::gguf::MetadataValue as V;
-    ensure!(
-        file.metadata_string("general.architecture") == Some("qwen4exp")
-            && file.metadata_string("tokenizer.ggml.model") == Some("qwen4")
-            && file.metadata_u32("tokenizer.ggml.bos_token_id") == Some(BASE)
-            && file.metadata_u32("tokenizer.ggml.eos_token_id") == Some(EOS[0])
-            && matches!(file.metadata("tokenizer.qwen4.eos_token_ids"), Some(V::Array(ids))
-                if ids.len() == EOS.len() && ids.iter().zip(EOS).all(|(x, y)| matches!(x, V::Int32(n) if *n == y as i32))),
-        "Qwen4 GGUF tokenizer protocol or stop IDs mismatch"
-    );
-    let lock: Value = serde_json::from_str(include_str!("../../../docs/research/adr069-hub-lock.json"))?;
-    let mut result = [""; 3];
-    for (out, (name, key)) in result.iter_mut().zip(TOKENIZER_FILES) {
-        *out = file.metadata_string(key).with_context(|| format!("missing {key}"))?;
-        let member = &lock["target"]["files"][name];
-        ensure!(out.len() as u64 == member["size"]
-            && hex::encode(Sha256::digest(out.as_bytes())) == member["sha256"],
-            "Qwen4 identity mismatch: {name}");
-    }
-    Ok(result)
-}
+/// Tokens the chat protocol and the graph refer to by number.
+const PROTOCOL: [(u32, &str); 12] = [
+    (BASE, "<|endoftext|>"),
+    (IM_START, "<|im_start|>"),
+    (IM_END, "<|im_end|>"),
+    (VISION_START, "<|vision_start|>"),
+    (VISION_END, "<|vision_end|>"),
+    (IMAGE, "<|image_pad|>"),
+    (VIDEO, "<|video_pad|>"),
+    (CALL, "<tool_call>"),
+    (END_CALL, "</tool_call>"),
+    (THINK, "<think>"),
+    (END_THINK, "</think>"),
+    (248067, "</tool_response>"),
+];
 
 /// Only the original pinned ranks and token spellings define the protocol.
 /// Never resolve a template, load Python or use the GPT-2 display alphabet.
@@ -76,9 +68,44 @@ impl Qwen4Tokenizer {
         )
     }
 
+    /// GGUF files keep the ordinary tokens in rank order, spelled in the
+    /// GPT-2 display alphabet, and the protocol tokens after them.
     pub fn from_gguf(file: &mlx_native::gguf::GgufFile) -> Result<Self> {
-        let [model, config, generation] = verified_gguf_tokenizer(file)?;
-        Self::from_parts(model, config.as_bytes(), generation.as_bytes())
+        use mlx_native::gguf::MetadataValue as V;
+        let Some(V::Array(tokens)) = file.metadata("tokenizer.ggml.tokens") else {
+            anyhow::bail!("the file has no tokenizer (tokenizer.ggml.tokens)")
+        };
+        ensure!(
+            tokens.len() == VOCAB as usize,
+            "Qwen4 has {VOCAB} tokens, but this file lists {}",
+            tokens.len()
+        );
+        let token = |id: u32| {
+            tokens[id as usize]
+                .as_str()
+                .with_context(|| format!("token {id} is not a string"))
+        };
+        for (id, text) in PROTOCOL {
+            ensure!(
+                token(id)? == text,
+                "token {id} must be {text} in a Qwen4 tokenizer, but this file has {}",
+                token(id)?
+            );
+        }
+        let ranks = (0..BASE)
+            .map(|id| {
+                let bytes = token(id)?
+                    .chars()
+                    .map(byte_level_byte)
+                    .collect::<Option<Vec<_>>>()
+                    .with_context(|| format!("token {id} is not a byte-level token"))?;
+                Ok((bytes, id))
+            })
+            .collect::<Result<_>>()?;
+        let specials = (BASE..VOCAB)
+            .map(|id| Ok((token(id)?.to_owned(), id)))
+            .collect::<Result<_>>()?;
+        Ok(Self(CoreBPE::new(ranks, specials, SPLIT)?))
     }
 
     fn from_parts(model: &str, config: &[u8], generation: &[u8]) -> Result<Self> {
@@ -125,4 +152,33 @@ impl Qwen4Tokenizer {
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         Ok(self.0.decode_bytes(ids)?)
     }
+}
+
+/// The vocabulary as GGUF files hold it: token spellings and types.
+pub(crate) fn gguf_vocabulary(model: &str, config: &[u8]) -> Result<(Vec<String>, Vec<i32>)> {
+    const NORMAL: i32 = 1;
+    const CONTROL: i32 = 3;
+    const UNUSED: i32 = 5;
+    let config: Value = serde_json::from_slice(config)?;
+    let mut display = ['\0'; 256];
+    for c in '\u{21}'..='\u{143}' {
+        if let Some(byte) = byte_level_byte(c) {
+            display[usize::from(byte)] = c;
+        }
+    }
+    let mut tokens = Vec::with_capacity(VOCAB as usize);
+    let mut types = Vec::with_capacity(VOCAB as usize);
+    for line in model.lines() {
+        let (raw, rank) = line.split_once(' ').context("missing BPE rank")?;
+        ensure!(rank.parse() == Ok(tokens.len()), "noncontiguous Qwen4 BPE ranks");
+        tokens.push(STANDARD.decode(raw)?.iter().map(|&b| display[usize::from(b)]).collect());
+        types.push(NORMAL);
+    }
+    ensure!(tokens.len() == BASE as usize, "wrong Qwen4 vocabulary");
+    for id in BASE..VOCAB {
+        let named = config["added_tokens_decoder"][id.to_string()]["content"].as_str();
+        tokens.push(named.map_or_else(|| format!("[PAD{id}]"), str::to_owned));
+        types.push(if named.is_some() { CONTROL } else { UNUSED });
+    }
+    Ok((tokens, types))
 }

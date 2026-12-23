@@ -1,7 +1,6 @@
 //! A request owns one decoder, output reservation and clock across every
 //! scheduling cut. Never reconstruct grammar, penalties or RNG on resume.
 use super::*;
-use anyhow::Context;
 
 pub(super) struct Turn {
     pub id: String,
@@ -17,6 +16,7 @@ pub(super) struct Turn {
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
+    _admitted: request::Admitted,
 }
 
 impl Job {
@@ -42,51 +42,8 @@ impl Job {
             prefill: Instant::now(),
             decode: None,
             first: None,
+            _admitted: self.admitted,
         })
-    }
-
-    pub(super) fn run(self, graph: &mut impl Graph) -> Result<()> {
-        let mut turn = self.begin()?;
-        if turn.cancelled() {
-            turn.end(None);
-            return Ok(());
-        }
-        let result = (|| {
-            let (cached, mut row) = graph.prefill(&turn.decoder.req, &|| turn.cancelled())?;
-            ensure!(
-                cached < turn.decoder.req.prompt.len(),
-                "invalid cached Qwen4 prefix"
-            );
-            turn.cached = cached;
-            loop {
-                if let Some(done) = turn.consume(row)? {
-                    return Ok::<_, anyhow::Error>(done);
-                }
-                let id = *turn
-                    .decoder
-                    .generated
-                    .last()
-                    .context("missing Qwen4 token")?;
-                row = graph.decode(id, &turn.decoder.req, &|| turn.cancelled())?;
-            }
-        })();
-        let commit = result.is_ok() && !turn.cancelled();
-        graph.finish(commit)?;
-        match result {
-            Ok(event) => {
-                turn.end(commit.then_some(event));
-                Ok(())
-            }
-            Err(error) => {
-                let cancelled = turn.cancelled();
-                turn.end(None);
-                if cancelled {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }
-        }
     }
 }
 

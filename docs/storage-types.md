@@ -8,24 +8,28 @@ A type is listed as not run when one role stored that way makes hf2q refuse the
 file. "Not read" means the GGUF reader does not know the type for any family.
 Integer types hold small lookup tables, never weights, and are left out.
 
+"Runs" says that hf2q computes the file, not that a very small quantization is still
+a good model. Qwen3.6-35B-A3B at IQ1_M loads and answers but is not reliable for coding
+with tools: it often puts quotes inside file paths, and does so in a peer engine too.
+
 ## qwen35
 
 | Tensors | Runs | Read, not run | Fixed by |
 | --- | --- | --- | --- |
-| token embedding | F32, Q8_0, Q6_K, Q5_K, Q4_K, Q2_K | F16, BF16, Q5_0, Q5_1, Q4_0, Q4_1, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| output head | F32, Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q4_0, Q3_K, Q2_K, IQ4_NL, IQ4_XS | F16, BF16, Q5_0, Q4_1, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| attention and state-space matrices | F32, Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q4_0, Q3_K, Q2_K, IQ4_NL, IQ4_XS | F16, BF16, Q5_0, Q4_1, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| feed-forward matrices | F32, F16, Q8_0, Q6_K, Q5_K, Q4_K, Q4_0, Q3_K, Q2_K | BF16, Q5_0, Q5_1, Q4_1, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
+| token embedding | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| output head | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| attention and state-space matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| feed-forward matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
 | norms and other vectors | F32, F16, BF16 | none | - |
 
 ## qwen35moe
 
 | Tensors | Runs | Read, not run | Fixed by |
 | --- | --- | --- | --- |
-| token embedding | F32, Q8_0, Q6_K, Q5_K, Q4_K, Q2_K | F16, BF16, Q5_0, Q5_1, Q4_0, Q4_1, Q3_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| output head | F32, Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q4_0, Q3_K, Q2_K, IQ4_NL, IQ4_XS | F16, BF16, Q5_0, Q4_1, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| attention and state-space matrices | F32, Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q4_0, Q3_K, Q2_K, IQ4_NL, IQ4_XS | F16, BF16, Q5_0, Q4_1, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| expert matrices | Q8_0, Q6_K, Q5_K, Q5_1, Q4_K, Q4_0, Q3_K, Q2_K, IQ4_NL, IQ4_XS | F32, F16, BF16, Q5_0, Q4_1, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
+| token embedding | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| output head | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| attention and state-space matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| expert matrices | Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q1_0, MXFP4 | F32, F16, BF16, Q2_0, NVFP4 | not planned |
 | shared-expert matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | none | - |
 | expert router | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q2_0, Q1_0, MXFP4, NVFP4 | none | - |
 | norms and other vectors | F32, F16, BF16 | none | - |
@@ -34,11 +38,11 @@ Integer types hold small lookup tables, never weights, and are left out.
 
 | Tensors | Runs | Read, not run | Fixed by |
 | --- | --- | --- | --- |
-| token embedding | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| attention and state-space matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| feed-forward matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
-| expert matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q1_0, MXFP4 | Q2_0, NVFP4 | R6 |
-| expert router | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | R6 |
+| token embedding | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| attention and state-space matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| feed-forward matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
+| expert matrices | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S, Q1_0, MXFP4 | Q2_0, NVFP4 | not planned |
+| expert router | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, IQ1_S | Q2_0, Q1_0, MXFP4, NVFP4 | not planned |
 | norms and other vectors | F32, F16, BF16 | none | - |
 
 ## deepseek4

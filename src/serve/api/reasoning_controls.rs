@@ -51,7 +51,7 @@ impl EffortLevel {
     /// variant is selected); `xhigh` and `max` both mean "no ceiling".
     pub(super) fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "none" | "minimal" => Some(Self::Off),
+            "off" | "none" | "minimal" => Some(Self::Off),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
