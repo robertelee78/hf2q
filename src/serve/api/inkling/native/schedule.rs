@@ -76,6 +76,15 @@ impl Delivery {
 }
 
 impl Active<'_> {
+    /// End this request with an error; the other conversations go on.
+    fn fail(&mut self, what: &str, error: &anyhow::Error) {
+        eprintln!("{what}: {error:#}");
+        self.job.delivery.ui_outcome = "failed";
+        let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
+            "{what}: the computation failed and was undone ({error:#}). Please send the request again. If it fails again, the model file or the --glp file may be damaged."
+        )));
+    }
+
     fn sample(
         &mut self,
         execution: &mut Turn<'_, '_>,
@@ -172,6 +181,10 @@ impl Active<'_> {
             },
         };
         let outcome = job.delivery.finish_sample(record, trace, done)?;
+        if finish_reason == "length" {
+            // A cut answer is no boundary to go on from, but its prompt is.
+            execution.keep_prompt()?;
+        }
         self.publish = matches!(outcome, Sample::Finished) && finish_reason != "length";
         Ok(outcome)
     }
@@ -403,9 +416,19 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 }
                 a.pending = true;
             }
-            let slice = execution.target().resume_row(cap, end)?;
-            stages = slice.stages;
-            slice.result
+            match execution.target().resume_row(cap, end) {
+                Ok(slice) => {
+                    stages = slice.stages;
+                    slice.result
+                }
+                Err(error) if execution.target().recovered(&error) => {
+                    a.fail("Inkling could not read this prompt", &error);
+                    a.pending = false;
+                    failed = true;
+                    Poll::Pending
+                }
+                Err(error) => return Err(error),
+            }
         };
         self.complete(
             a,
@@ -450,7 +473,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let mut finished = failed;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
-            if !cancelled {
+            if cancelled {
+                // The whole prompt is read, so the next turn can use it.
+                if row.is_some() && a.decode.is_none() {
+                    execution.retain(&a.job.req.prompt)?;
+                }
+            } else {
                 if prefill {
                     let committed = execution.target().position() - before;
                     self.scheduler
@@ -484,6 +512,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             a.job.delivery.cancel();
             if a.pending {
                 execution.target().cancel_row()?;
+            }
+            if !failed {
+                execution.keep_prompt()?;
             }
             finished = true;
         }

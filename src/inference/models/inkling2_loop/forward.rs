@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 pub mod admission;
 mod cache;
 mod calibration;
-pub use cache::{recovery, Checkpoint};
+pub use cache::recovery;
 pub(crate) use calibration::Calibration;
 
 mod depth;
@@ -320,6 +320,15 @@ impl<'a> Target<'a> {
         self.state.begin(&self.slots, self.cursor)?;
         self.pending = Some(Pending { input, emit, live });
         Ok(())
+    }
+
+    /// Whether a failed row or tile was put back, and only its values were at
+    /// fault. The lane can go on then; an error of the GPU ends the worker.
+    pub(crate) fn recovered(&self, error: &anyhow::Error) -> bool {
+        self.tile.is_none()
+            && self.pending.is_none()
+            && self.state.check(&self.slots, self.cursor).is_ok()
+            && !error.chain().any(|e| e.is::<mlx_native::MlxError>())
     }
 
     pub fn cancel_row(&mut self) -> Result<()> {

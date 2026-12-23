@@ -439,7 +439,10 @@ Acceptance: Every adopted fusion preserves required GLP/capture sites and canoni
 Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
 
 - Prompts: on GPUs with the Metal tensor API, a prompt is read in tiles of up to 1,024 tokens. Attention and the expert projections of a tile use tensor kernels. Admission takes the largest tile that fits (1,024, 512, 256 or 128 rows). Other Macs, and contexts under 64 tokens, keep the 128-row kernels and their speed; M1 to M4 were not measured.
-- Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
+- Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. An infinite value that a norm, a softmax or a sigmoid would hide becomes NaN there, so that it reaches the check. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
+- A prompt tile or a row whose values fail a check ends only its own request, with an error. An error of the GPU while a prompt is read still ends the worker.
+- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of 64 keys, and a weight of zero does not hide a NaN beyond the end of the history.
+- A conversation keeps up to two positions in memory besides the end of its first prompt: they follow its newest turns. After a cancel or a changed last message it goes on from the furthest of them that still matches. A turn that is cancelled, or that ends at its token limit, keeps the prompt it read. With `--kv-persist`, a longer matching copy on disk is used when memory holds less.
 - A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel.
 - The source bundle uses the same graph. It never drafted in serving and still does not; only the weight mapping and the arithmetic of its draft block remain, for D3.
 - Saved conversations of the earlier kernels do not resume: the arithmetic label in their key has changed.
@@ -449,7 +452,8 @@ Speed, one run each, 60 to 200 tokens written, tokens/s per conversation:
 | Case | main before | now | mlx-serve 26.12.2, same GGUF through its llama.cpp |
 |---|---:|---:|---:|
 | First token, 8.5K prompt | 13.3 s | 2.8 s | 11.1 s |
-| First token, 56K prompt | 292 s | 21.5 s | 108.7 s (32K prompt) |
+| First token, 32K prompt | not measured | 11.1 s | 108.7 s |
+| First token, 56K prompt | 292 s | 21.5 s | not measured |
 | Writing, one conversation, 6K prompt | 46.3 | 57.2 | 45.0 |
 | Writing, four conversations, 6K prompts, each | 8.7 | 37.4 | 15.9 |
 

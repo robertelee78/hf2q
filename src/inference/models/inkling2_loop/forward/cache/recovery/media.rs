@@ -173,16 +173,11 @@ impl Recovery {
         images: &[ImageSpan],
     ) -> (usize, bool) {
         let session = self.session_key(t, session, images.len());
-        let (source, lcp, parent) = self.lookup(t, session, ids, |i, stamp| {
+        let (_, _, _, held) = self.lookup(t, session, ids, |i, stamp| {
             images.get(i).is_some_and(|span| stamp.matches(span))
         });
-        let matched = match source {
-            Source::Live | Source::Predecessor => lcp,
-            Source::Ancestor => parent,
-            _ => 0,
-        };
         (
-            matched.min(ids.len().saturating_sub(1)),
+            held.min(ids.len().saturating_sub(1)),
             self.committed.as_ref().is_none_or(|ledger| {
                 !ledger.current(t)
                     && (!Rc::ptr_eq(&ledger.lineage, &t.state.lineage) || ledger.anchor.is_none())
@@ -196,7 +191,7 @@ impl Recovery {
         session: Option<Namespace>,
         ids: &[u32],
         matches: impl Fn(usize, &Stamp) -> bool,
-    ) -> (Source, usize, usize) {
+    ) -> (Source, usize, usize, usize) {
         let old = self
             .committed
             .as_ref()
@@ -231,6 +226,13 @@ impl Recovery {
         } else {
             Source::Cold
         };
-        (source, lcp, parent)
+        // What the lane itself can go on from: the furthest saved position
+        // still inside this prompt, which is never before `parent`.
+        let held = match source {
+            Source::Live | Source::Predecessor => lcp,
+            Source::Ancestor => old.map_or(parent, |l| l.reach(common).max(parent)),
+            _ => 0,
+        };
+        (source, lcp, parent, held)
     }
 }
