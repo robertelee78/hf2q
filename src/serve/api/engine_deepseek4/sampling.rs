@@ -273,11 +273,7 @@ pub(in crate::serve::api) fn generate_once(
         {
             raw.push_str(&fragment);
         }
-        if params
-            .stop_strings
-            .iter()
-            .any(|stop| !stop.is_empty() && raw.contains(stop))
-        {
+        if crate::serve::api::token_text::cut_at_stop(&mut raw, &params.stop_strings) {
             finish_reason = "stop";
             break;
         }

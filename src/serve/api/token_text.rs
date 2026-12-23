@@ -12,6 +12,50 @@ use tokenizers::Tokenizer;
 
 use crate::core::tokenizer_adapter::byte_level_byte;
 
+/// The part of `text` behind `sent` that may be shown now, and whether a stop
+/// string ends the answer. `text` is cut before the earliest stop; an ending
+/// that could still become one is held back until the next call.
+pub(crate) fn visible_until_stop(
+    text: &mut String,
+    sent: &mut usize,
+    stops: &[String],
+) -> (String, bool) {
+    let stops = || stops.iter().filter(|stop| !stop.is_empty());
+    let hit = stops().filter_map(|stop| text[*sent..].find(stop.as_str())).min();
+    if let Some(at) = hit {
+        text.truncate(*sent + at);
+    }
+    let held = if hit.is_some() {
+        0
+    } else {
+        stops()
+            .filter_map(|stop| {
+                (1..stop.len()).rev().find(|&n| {
+                    stop.is_char_boundary(n) && text[*sent..].ends_with(&stop[..n])
+                })
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let end = text.len() - held;
+    let visible = text[*sent..end].to_owned();
+    *sent = end;
+    (visible, hit.is_some())
+}
+
+/// Whether `text` holds a stop string; cuts it right before the earliest one.
+pub(crate) fn cut_at_stop(text: &mut String, stops: &[String]) -> bool {
+    let at = stops
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .filter_map(|stop| text.find(stop.as_str()))
+        .min();
+    if let Some(at) = at {
+        text.truncate(at);
+    }
+    at.is_some()
+}
+
 /// The bytes token `token` contributes to the output stream.
 ///
 /// Equal to `tokenizer.decode(&[token], false)` whenever that rendering is
