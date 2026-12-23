@@ -692,3 +692,8 @@ impl Trace {
         }
     }
 }
+
+/// Whether this file holds an Inkling 2 Mini that the runtime can load.
+pub(crate) fn validate_public(file: &mlx_native::GgufFile) -> anyhow::Result<()> {
+    load::public::validate(file)
+}

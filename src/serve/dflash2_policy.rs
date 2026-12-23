@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use mlx_native::gguf::GgufFile;
 use mlx_native::GgmlType;
 
@@ -189,6 +189,22 @@ pub(crate) struct TargetFacts {
     /// Whether the chunk-scan prefill investigation route is on; the
     /// prepared prefill refuses to run beside it.
     pub(crate) chunk_scan_prefill: bool,
+}
+
+impl TargetFacts {
+    /// Whether the worker of this model would draft with its own MTP layer:
+    /// joint workers of a dense model do, those of an MoE model only below the
+    /// width at which it stops paying.
+    fn native_mtp(&self) -> bool {
+        use crate::serve::api::qwen35_speculation::{default_server_policy, QwenSpeculationPolicy};
+        self.qwen_config.as_ref().is_some_and(|config| {
+            config.mtp_num_hidden_layers > 0
+                && QwenSpeculationPolicy::requested_from_environment().unwrap_or_else(|| {
+                    let slots = config.moe.as_ref().and(self.slots).unwrap_or(1);
+                    default_server_policy(slots as usize, true)
+                }) == QwenSpeculationPolicy::Auto
+        })
+    }
 }
 
 /// The geometry of a Qwen target, from its GGUF header alone.
@@ -493,6 +509,8 @@ pub(crate) struct Selection {
     prior: PriorRoute,
     /// Rows one slot's KV cache can hold ([`TargetFacts::kv_rows`]).
     kv_rows: Option<usize>,
+    /// Without DFlash2, greedy requests use the model's own MTP drafter.
+    pub(crate) native_mtp: bool,
 }
 
 /// The route of a model without a drafter: every switch from the process
@@ -644,9 +662,10 @@ impl Selection {
         let present = capacity(host.available_bytes);
         anyhow::ensure!(
             required <= budget && required <= present,
-            "mandatory canonical expert phase does not fit: required={required} \
-             budget={budget} present={present} resident={} reserve={MEMORY_RESERVE_BYTES}",
-            host.resident_bytes,
+            "the model needs {} to load and this machine has {} for it now; close other programs \
+             or choose a smaller quantization",
+            gib(required),
+            gib(budget.min(present)),
         );
         Ok(())
     }
@@ -670,6 +689,7 @@ impl Selection {
             class: None,
             prior: prior.clone(),
             kv_rows: facts.kv_rows,
+            native_mtp: facts.native_mtp(),
         }
     }
 
@@ -700,6 +720,7 @@ impl Selection {
             class: self.class,
             prior: self.prior.clone(),
             kv_rows: self.kv_rows,
+            native_mtp: self.native_mtp,
         }
     }
 
@@ -1878,6 +1899,7 @@ fn decide_route(
         class: Some(class),
         prior,
         kv_rows: facts.kv_rows,
+        native_mtp: facts.native_mtp(),
     })
 }
 
@@ -1988,17 +2010,64 @@ pub(crate) fn resolve_for_load(
     config: &crate::serve::multi_model::EngineConfig,
     resident_bytes: u64,
 ) -> Result<Selection> {
-    let facts = {
-        let gguf = crate::inference::gguf_storage::open(path)
-            .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?;
-        super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
-        TargetFacts::read(
-            &gguf,
-            config.engine_mode,
-            config.dwq_overlay_path.is_some(),
-            config.requested_context,
-        )?
-    };
+    let gguf = crate::inference::gguf_storage::open(path)?;
+    resolve_with(&gguf, config, resident_bytes, &HubDrafterStore)
+}
+
+/// The decision a load would take now, for `info`: nothing is downloaded.
+pub(crate) fn preview(
+    gguf: &GgufFile,
+    config: &crate::serve::multi_model::EngineConfig,
+) -> Result<Selection> {
+    resolve_with(gguf, config, 0, &LocalDrafterStore)
+}
+
+/// The Hugging Face cache as it is.
+struct LocalDrafterStore;
+
+impl DrafterStore for LocalDrafterStore {
+    fn cached(&self, descriptor: &DFlash2CheckpointDescriptor) -> Option<(PathBuf, PathBuf)> {
+        HubDrafterStore.cached(descriptor)
+    }
+
+    fn download(
+        &self,
+        _descriptor: &DFlash2CheckpointDescriptor,
+    ) -> std::result::Result<(PathBuf, PathBuf), String> {
+        Err("not downloaded yet; serve downloads it".to_owned())
+    }
+
+    fn explicit_usable(
+        &self,
+        config_path: &Path,
+        weights_path: &Path,
+    ) -> std::result::Result<(), String> {
+        HubDrafterStore.explicit_usable(config_path, weights_path)
+    }
+
+    fn bind(
+        &self,
+        descriptor: &DFlash2CheckpointDescriptor,
+        config_path: &Path,
+        target: DFlash2TargetShape<'_>,
+    ) -> std::result::Result<(), String> {
+        HubDrafterStore.bind(descriptor, config_path, target)
+    }
+}
+
+fn resolve_with(
+    gguf: &GgufFile,
+    config: &crate::serve::multi_model::EngineConfig,
+    resident_bytes: u64,
+    store: &dyn DrafterStore,
+) -> Result<Selection> {
+    super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
+    let facts = TargetFacts::read(
+        gguf,
+        config.engine_mode,
+        config.dwq_overlay_path.is_some(),
+        config.requested_context,
+    )?;
     // Asking the host here also seeds the process's host answers before any
     // prefill scope or drafter load reads them.
     let host = host_routes();
@@ -2007,7 +2076,7 @@ pub(crate) fn resolve_for_load(
         &facts,
         memory_host,
         &route_profile::process_value,
-        &HubDrafterStore,
+        store,
         &|name| host_switch_refusal(&host, name),
     )
     .and_then(|selection| unprobed_host(selection, host.as_ref().err().map(String::as_str)))
@@ -2015,7 +2084,6 @@ pub(crate) fn resolve_for_load(
         selection.admit_mandatory_canonical(memory_host)?;
         Ok(selection)
     })
-    .with_context(|| format!("DFlash2 policy for {}", path.display()))
 }
 
 /// What a host that could not be asked about its kernels does to a

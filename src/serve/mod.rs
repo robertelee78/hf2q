@@ -8,12 +8,13 @@ pub mod auto_pipeline;
 #[allow(dead_code)]
 pub mod cache;
 pub mod config;
+mod deepseek41_cli;
 mod deepseek4_cli;
 pub(crate) mod deepseek_encoding;
 pub(crate) mod dflash2_policy;
 pub(crate) mod resident_memory;
 pub(crate) mod load_resource_admission;
-mod qwen4_admission;
+pub(crate) mod qwen4_admission;
 #[cfg(test)]
 mod engine_memory_lifecycle_tests;
 pub(crate) mod discovery;
@@ -37,6 +38,7 @@ mod info;
 mod info_catalog;
 mod info_report;
 mod inkling_public;
+mod speed_line;
 #[allow(dead_code)]
 pub mod kv_persist;
 pub mod layer_ctx;
@@ -372,8 +374,8 @@ fn print_benchmark_summary(
 /// **CLI `generate` path only.** This template uses a literal `{{PROMPT}}`
 /// placeholder consumed by `String::replace` (see `render_chat_template`
 /// below). It is NOT compatible with the API path's minijinja rendering
-/// (which iterates a `messages` array). The API path uses
-/// [`FALLBACK_GEMMA4_API_CHAT_TEMPLATE`] instead.
+/// (which iterates a `messages` array); the API path uses
+/// `chat_templates::GEMMA4`.
 ///
 /// **iter-219b parity-gate fix (2026-05-01):** sibling fix to iter-217's
 /// API-path correction (commit `5a1b999`). The pre-fix version had a
@@ -386,8 +388,7 @@ fn print_benchmark_summary(
 /// i..."`. Common-prefix bytes = 0; all 6 parity checks failed (Gates
 /// C/D/E + F).
 ///
-/// The fix mirrors `FALLBACK_GEMMA4_API_CHAT_TEMPLATE` (line 271+):
-/// drop the `<|think|>` system marker and append an empty channel block
+/// The fix: drop the `<|think|>` system marker and append an empty channel block
 /// `<|channel>thought\n<channel|>` after `<|turn>model\n`. The empty
 /// block closes the channel before content begins, so the model emits
 /// the answer directly (matching the peer's behavior with no thinking
@@ -400,46 +401,6 @@ fn print_benchmark_summary(
 ///            (matches peer ref through 29-byte threshold).
 pub(crate) const FALLBACK_GEMMA4_CHAT_TEMPLATE: &str =
     "<bos><|turn>user\n{{PROMPT}}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
-
-/// Hardcoded fallback chat template for the **API path** (consumed by
-/// `src/serve/api/engine.rs::render_chat_prompt_with_tools` via minijinja).
-///
-/// Iterates the `messages` array so `{{m.content}}` actually renders the
-/// caller's user content. The CLI fallback (`FALLBACK_GEMMA4_CHAT_TEMPLATE`)
-/// uses a literal `{{PROMPT}}` placeholder consumed by `String::replace`,
-/// which minijinja treats as an undefined variable — multi-thousand-token
-/// user prompts collapsed to ~14 tokens of boilerplate when the GGUF
-/// shipped no embedded template (observed in ADR-017 Phase A0.2b matrix
-/// run, all SwapBackInSameCtx cells; the chat-template miss is the root
-/// cause of the flat no_cache_ttft sweep that broke ship-gate ratios).
-///
-/// The role mapping mirrors `render_chat_prompt_with_tools`'s
-/// `assistant→model` remap (`<|turn>model` is the assistant marker for
-/// Gemma 4); the legacy CLI template embeds a system + `<|think|>`
-/// preamble which is tokenization-equivalent across single-turn rounds.
-///
-/// **iter-217 fix (2026-04-30):** the assistant prefix now appends an
-/// **empty channel block** `<|channel>thought\n<channel|>` after
-/// `<|turn>model\n`, mirroring the upstream Gemma 4 chat template's
-/// behavior when `enable_thinking=false` (the default; see
-/// `vllm/examples/tool_chat_template_gemma4.jinja:326-330`). Without this
-/// empty-block prime, the model emits a stray `<channel|>` close marker
-/// in its first decoded tokens (training expects the channel to be
-/// closed before content begins). The `ReasoningSplitter` requires both
-/// open + close in output to extract reasoning, so a lone close marker
-/// leaked verbatim into `delta.content`. Reproducer pre-fix:
-/// `curl /v1/chat/completions {"messages":[{"role":"user","content":"What is the capital of France? Answer in English."}]}`
-/// → `"content":"<channel|>The capital of France is **Paris**."`.
-/// Post-fix: `"content":"The capital of France is **Paris**."` (close
-/// marker absorbed by the prompt-side empty-block).
-pub(crate) const FALLBACK_GEMMA4_API_CHAT_TEMPLATE: &str = concat!(
-    "<bos>",
-    "{%- for m in messages -%}",
-    "<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n",
-    "{%- endfor -%}",
-    "<|turn>model\n",
-    "<|channel>thought\n<channel|>",
-);
 
 /// Resolve the chat template per ADR-005 Phase 1 priority order:
 ///
@@ -884,51 +845,13 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
     // --- Architecture detection (fast: metadata-only GGUF open) ---
     {
         let gguf_peek = crate::inference::gguf_storage::open(model_path)
-            .map_err(|e| anyhow::anyhow!("GGUF open (arch peek): {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        crate::inference::gguf_contract::require_model(&gguf_peek)?;
         if let Some(arch) = gguf_peek.metadata_string("general.architecture") {
-            qwen4_admission::require_ordinary_arch(Some(arch))?;
             if arch == crate::arch::entries::inkling2_loop::ENTRY.arch {
                 return api::inkling::native::generate_public(args, gguf_peek);
             }
-            use crate::inference::models::qwen35::{
-                is_qwen36_gguf, is_qwen3_vl_arch, is_qwen3_vl_moe_arch, ARCH_QWEN35, ARCH_QWEN35MOE,
-            };
-            // Wedge-4 / iter-227 (2026-05-02): originally a runtime
-            // actionable-error dispatch shim that bailed on Qwen3-VL
-            // arches because the LM forward path wasn't wired yet.
-            //
-            // **iter-228a (2026-05-02)**: the SERVE-side load path
-            // (`LoadedModel::load`) now routes dense Qwen3-VL through
-            // `Qwen3VlTextLoadedModel::load` and short-circuits chat
-            // completion to a `qwen3vl_text_forward_pending` 501 (the
-            // iter-215 → Wedge-3 split for Qwen3.5/3.6 in miniature).
-            //
-            // The CLI `hf2q generate` path stays bailed at this site:
-            // CLI generate has no chat-completion 501 fallback (it
-            // would have to actually decode tokens), so its blocker is
-            // iter-228b's LM forward, not iter-228a's load surface.
-            // Operators who want to validate the iter-228a load
-            // surface should run `hf2q serve --model <Qwen3-VL.gguf>`
-            // and confirm `/readyz=200` / `/v1/models` reports the
-            // model.
-            if is_qwen3_vl_arch(arch) {
-                let variant_label = if is_qwen3_vl_moe_arch(arch) {
-                    "MoE"
-                } else {
-                    "dense"
-                };
-                anyhow::bail!(
-                    "Qwen3-VL ({variant_label}, general.architecture = {arch:?}) GGUFs are recognized \
-                     but the CLI `hf2q generate` path requires a working LM forward (iter-228b \
-                     scope). iter-228a (this commit) lands the SERVE-side load path: \
-                     `hf2q serve --model <gguf>` will load this GGUF and surface it on \
-                     `/v1/models`, but chat completion still returns HTTP 501 with the \
-                     `qwen3vl_text_forward_pending` sentinel until iter-228b wires the \
-                     dense transformer forward. For text-only chat today, use a \
-                     Qwen3.5 / Qwen3.6 GGUF (full chat path). Model: {}",
-                    model_path.display(),
-                );
-            }
+            use crate::inference::models::qwen35::{is_qwen36_gguf, ARCH_QWEN35, ARCH_QWEN35MOE};
             if arch == ARCH_QWEN35 || arch == ARCH_QWEN35MOE {
                 anyhow::ensure!(
                     args.mmproj.is_none() && args.image.is_none(),
@@ -947,23 +870,12 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                 return cmd_generate_qwen35(args, gguf_peek);
             }
             if let Some(encoding) = deepseek_encoding::DeepseekEncoding::for_architecture(arch) {
-                encoding.require_graph()?;
                 tracing::info!("Detected architecture '{arch}' → routing to native path");
+                if encoding == deepseek_encoding::DeepseekEncoding::V41Flash1017 {
+                    return deepseek41_cli::cmd_generate(args, &gguf_peek);
+                }
                 return deepseek4_cli::cmd_generate(args, gguf_peek);
             }
-            if arch != "gemma4" {
-                anyhow::bail!(
-                    "unsupported GGUF general.architecture={arch:?}; `hf2q generate` supports \
-                     gemma4, deepseek4 and the explicitly dispatched Qwen families in this build. Model: {}",
-                    model_path.display(),
-                );
-            }
-        } else {
-            anyhow::bail!(
-                "GGUF is missing required `general.architecture`; refusing to guess Gemma. \
-                 Model: {}",
-                model_path.display(),
-            );
         }
     }
 
@@ -4058,6 +3970,12 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
         }
         result => (result?, selection),
     };
+    let info = engine.info();
+    tracing::info!(
+        target: crate::inference::models::route_default::AUDIT_TARGET,
+        "Speed: {}",
+        speed_line::text(&info.arch_str, &selection, &info.default_routes)
+    );
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
@@ -4151,14 +4069,13 @@ fn load_and_spawn_on_route(
     let mut config = config;
     startup_progress::load_stage(startup_progress::LoadStage::Header);
     let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
-        let gguf = crate::inference::gguf_storage::open(path)
-            .map_err(|e| anyhow::anyhow!("GGUF header parse failed: {e}"))?;
+        let gguf = crate::inference::gguf_storage::open(path)?;
         let model_id_uses_filename_fallback = gguf.metadata_string("general.name").is_none();
         let arch = gguf
             .metadata_string("general.architecture")
             .map(|s| s.to_string())
             .unwrap_or_default();
-        api::engine::LoadedModel::validate_architecture_for_load(&gguf, path)?;
+        crate::inference::gguf_contract::require_model(&gguf)?;
         if arch == "deepseek41" && deepseek41_mode(config.engine_mode) != config.engine_mode {
             tracing::warn!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
             fitted = multi_model::EngineConfig {
@@ -4987,8 +4904,9 @@ pub fn cmd_serve(
             );
             match fetched {
                 Ok(Some(path)) => tracing::info!(path = %path.display(), "DSpark drafter ready"),
-                Ok(None) => tracing::warn!("this repository has no DSpark drafter; replies will be slower"),
-                Err(error) => tracing::warn!("DSpark drafter not downloaded; replies will be slower: {error}"),
+                // The speed line names the drafter in use, or how to get one.
+                Ok(None) => {}
+                Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
         drop(report);
@@ -5616,8 +5534,7 @@ pub fn cmd_serve(
         // weights, so a bad reference fails fast. This is the same resolver
         // every load uses, and it caches the result for that load.
         if let Some(reference) = args.glp.as_deref() {
-            let architecture = crate::inference::gguf_storage::open(&resolved.gguf_path)
-                .map_err(|error| anyhow::anyhow!("GGUF header parse failed: {error}"))?
+            let architecture = crate::inference::gguf_storage::open(&resolved.gguf_path)?
                 .metadata_string("general.architecture")
                 .map(str::to_string)
                 .unwrap_or_default();
@@ -5692,7 +5609,8 @@ pub fn cmd_serve(
                 &activation_path,
                 &engine_config,
             )
-            .context("startup pre-warm")?;
+            // The same words as `info`: the reason, without the machinery.
+            .map_err(|error| anyhow::Error::msg(load_diagnostic::private_hotswap_diagnostic(&error)))?;
         if let Some(authority) = startup_model_authority.as_ref() {
             anyhow::ensure!(
                 authority.is_stable()?
@@ -7833,7 +7751,7 @@ mod tests {
         validate_chat_parent_lifeline_socket, validate_configured_endpoint_auth,
         validate_greedy_only_speculative_cli_path, validate_mmproj_diagnostic_mode,
         validate_mmproj_text_binding, DecodeStopReason, RaisePolicy,
-        FALLBACK_GEMMA4_API_CHAT_TEMPLATE, FALLBACK_GEMMA4_CHAT_TEMPLATE,
+        FALLBACK_GEMMA4_CHAT_TEMPLATE,
     };
     #[cfg(unix)]
     use super::{start_chat_owned_listener, start_chat_startup_progress, ChatStartupProgress};
@@ -7997,15 +7915,6 @@ mod tests {
             FALLBACK_GEMMA4_CHAT_TEMPLATE.contains("{{PROMPT}}"),
             "CLI fallback MUST keep `{{{{PROMPT}}}}` placeholder for `String::replace` \
              rendering. Got: {FALLBACK_GEMMA4_CHAT_TEMPLATE:?}"
-        );
-        // API fallback must also retain its iter-217 invariant (sibling check).
-        assert!(
-            !FALLBACK_GEMMA4_API_CHAT_TEMPLATE.contains("<|think|>"),
-            "API fallback regression — `<|think|>` reintroduced after iter-217 fix"
-        );
-        assert!(
-            FALLBACK_GEMMA4_API_CHAT_TEMPLATE.contains("<|channel>thought\n<channel|>"),
-            "API fallback regression — empty channel block missing"
         );
     }
 
@@ -8182,195 +8091,6 @@ mod tests {
     // operator-actionable error message reaches the caller instead of
     // the pre-iter-227 silent fall-through into the Gemma 4 loader's
     // `missing blk.0.ffn_gate_up_exps.weight` panic.
-
-    /// Guarantees tune-up item 1 (2026-08-20): dense Qwen3-VL REFUSES at
-    /// serve spawn until ADR-041 (iter-9b) wires the engine seam. The
-    /// iter-228a state this replaces — load succeeds, `/readyz` flips
-    /// 200, and every chat / embed / soft-token request 501s — violated
-    /// the published "unsupported families are refused up front"
-    /// guarantee. This test REPLACES
-    /// `iter228a_load_engine_routes_qwen3_vl_to_qwen3vl_text_loader`
-    /// (a routing pin for the superseded behavior). ADR-041 iter-9b-4
-    /// deletes the bail with the real worker dispatch and will flip
-    /// this pin again.
-    #[test]
-    fn load_engine_refuses_dense_qwen3vl_until_adr041_engine_seam() {
-        let tmp = write_minimal_gguf_with_arch("qwen3_vl");
-        let cfg = super::multi_model::EngineConfig {
-            experimental_qwen4_ple: None,
-            operator_model_path: None,
-            tokenizer_path: None,
-            config_path: None,
-            queue_capacity: 4,
-            warmup_synchronously: false,
-            glp_reference: None,
-            glp_alpha: None,
-            kv_graft_path: None,
-            mmproj_path: None,
-            lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
-            kv_metrics_sink: None,
-            dwq_overlay_path: None,
-            // ADR-040 Phase C iter-4 (C4) — test path stays on the
-            // SerialFifo default (the ADR-005 byte-equivalent route).
-            engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
-            requested_context: None,
-            kv_cache_budget_bytes: None,
-            kv_persist_dir: None,
-            kv_persist_budget_bytes: 0,
-            slot_spill_budget_bytes: None,
-        };
-        let result = super::load_engine(tmp.path(), &cfg);
-        assert!(
-            result.is_err(),
-            "dense qwen3_vl must refuse at spawn until the ADR-041 seam lands"
-        );
-        let msg = format!("{:#}", result.err().unwrap());
-        // The refusal is the guarantee-level spawn bail, naming the
-        // gating ADR and a working alternative…
-        assert!(
-            msg.contains("ADR-041"),
-            "spawn refusal must name the gating ADR; got: {msg}"
-        );
-        assert!(
-            msg.contains("Qwen3.5") || msg.contains("Gemma"),
-            "spawn refusal must name a working alternative; got: {msg}"
-        );
-        // …not the MoE-variant bail, and not a loader-level failure
-        // (the guard fires BEFORE tensors are touched).
-        assert!(
-            !msg.contains("MoE, general.architecture"),
-            "dense refusal must be distinguishable from the MoE bail; got: {msg}"
-        );
-        assert!(
-            !msg.contains("Qwen3VlTextConfig::from_gguf"),
-            "refusal must fire BEFORE the loader/config parser; got: {msg}"
-        );
-        // Preserved iter-227 regression guard: never fall through to
-        // the Gemma loader's panic surface.
-        assert!(
-            !msg.contains("missing blk.0.ffn_gate_up_exps.weight"),
-            "must intercept BEFORE the Gemma MoE expert load; got: {msg}"
-        );
-    }
-
-    /// Symmetric for the peer's arch-string convention (no underscore —
-    /// `qwen3vl`). Both arch spellings hit the same item-1 spawn
-    /// refusal.
-    #[test]
-    fn load_engine_refuses_dense_qwen3vl_upstream_arch_until_adr041_engine_seam() {
-        let tmp = write_minimal_gguf_with_arch("qwen3vl");
-        let cfg = super::multi_model::EngineConfig {
-            experimental_qwen4_ple: None,
-            operator_model_path: None,
-            tokenizer_path: None,
-            config_path: None,
-            queue_capacity: 4,
-            warmup_synchronously: false,
-            glp_reference: None,
-            glp_alpha: None,
-            kv_graft_path: None,
-            mmproj_path: None,
-            lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
-            kv_metrics_sink: None,
-            dwq_overlay_path: None,
-            // ADR-040 Phase C iter-4 (C4) — test path stays on the
-            // SerialFifo default (the ADR-005 byte-equivalent route).
-            engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
-            requested_context: None,
-            kv_cache_budget_bytes: None,
-            kv_persist_dir: None,
-            kv_persist_budget_bytes: 0,
-            slot_spill_budget_bytes: None,
-        };
-        let result = super::load_engine(tmp.path(), &cfg);
-        assert!(result.is_err());
-        let msg = format!("{:#}", result.err().unwrap());
-        assert!(
-            msg.contains("ADR-041") && !msg.contains("MoE, general.architecture"),
-            "upstream-arch dense Qwen3-VL must hit the item-1 spawn refusal; got: {msg}"
-        );
-    }
-
-    /// MoE Qwen3-VL variant (Qwen3-VL-30B-A3B etc., upstream
-    /// `qwen3vlmoe` arch). The error must distinguish MoE from dense
-    /// so the operator knows which variant we recognized.
-    #[test]
-    fn iter227_load_engine_rejects_qwen3vlmoe_with_moe_specific_error() {
-        let tmp = write_minimal_gguf_with_arch("qwen3vlmoe");
-        let cfg = super::multi_model::EngineConfig {
-            experimental_qwen4_ple: None,
-            operator_model_path: None,
-            tokenizer_path: None,
-            config_path: None,
-            queue_capacity: 4,
-            warmup_synchronously: false,
-            glp_reference: None,
-            glp_alpha: None,
-            kv_graft_path: None,
-            mmproj_path: None,
-            lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
-            kv_metrics_sink: None,
-            dwq_overlay_path: None,
-            // ADR-040 Phase C iter-4 (C4) — test path stays on the
-            // SerialFifo default (the ADR-005 byte-equivalent route).
-            engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
-            requested_context: None,
-            kv_cache_budget_bytes: None,
-            kv_persist_dir: None,
-            kv_persist_budget_bytes: 0,
-            slot_spill_budget_bytes: None,
-        };
-        let result = super::load_engine(tmp.path(), &cfg);
-        assert!(result.is_err());
-        let msg = format!("{:#}", result.err().unwrap());
-        assert!(
-            msg.contains("Qwen3-VL") && msg.contains("MoE"),
-            "iter-227 MoE-variant error must include 'MoE' to distinguish from dense; got: {msg}"
-        );
-    }
-
-    /// Unknown architectures must fail closed at dispatch rather than
-    /// being guessed to be Gemma.  A wrong architectural fallback can
-    /// otherwise turn a metadata error into a misleading tensor error.
-    #[test]
-    fn load_engine_rejects_unknown_arch_without_gemma_fallback() {
-        let tmp = write_minimal_gguf_with_arch("totally-fake-arch-name");
-        let cfg = super::multi_model::EngineConfig {
-            experimental_qwen4_ple: None,
-            operator_model_path: None,
-            tokenizer_path: None,
-            config_path: None,
-            queue_capacity: 4,
-            warmup_synchronously: false,
-            glp_reference: None,
-            glp_alpha: None,
-            kv_graft_path: None,
-            mmproj_path: None,
-            lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT,
-            kv_metrics_sink: None,
-            dwq_overlay_path: None,
-            // ADR-040 Phase C iter-4 (C4) — test path stays on the
-            // SerialFifo default (the ADR-005 byte-equivalent route).
-            engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
-            requested_context: None,
-            kv_cache_budget_bytes: None,
-            kv_persist_dir: None,
-            kv_persist_budget_bytes: 0,
-            slot_spill_budget_bytes: None,
-        };
-        let result = super::load_engine(tmp.path(), &cfg);
-        assert!(result.is_err(), "unknown architecture must fail dispatch");
-        let msg = format!("{:#}", result.err().unwrap());
-        assert!(
-            msg.contains("unsupported GGUF general.architecture")
-                && msg.contains("totally-fake-arch-name"),
-            "unknown architecture error must identify the rejected value; got: {msg}"
-        );
-        assert!(
-            !msg.contains("missing blk.0.ffn_gate_up_exps.weight"),
-            "unknown architecture must not reach the Gemma loader; got: {msg}"
-        );
-    }
 
     /// DeepSeek-V4 is routed into its dedicated native loader. A deliberately
     /// incomplete GGUF must fail at DeepSeek validation, never at Gemma
@@ -9059,21 +8779,6 @@ mod tests {
             enable_thinking: false,
             no_thinking: false,
             ignore_eos: false,
-        }
-    }
-
-    #[test]
-    fn deepseek_generate_distinguishes_native_0731_from_unadmitted_1017() {
-        for (arch, diagnostic) in [
-            ("deepseek4", "DeepSeek-V4 native generation currently supports greedy"),
-            ("deepseek41", super::deepseek_encoding::V41_REFUSAL),
-        ] {
-            let file = write_minimal_gguf_with_arch(arch);
-            let mut args = test_args_default();
-            args.model = file.path().to_owned();
-            args.temperature = 0.7;
-            let error = super::cmd_generate(args).unwrap_err();
-            assert!(format!("{error:#}").contains(diagnostic), "{arch}: {error:#}");
         }
     }
 

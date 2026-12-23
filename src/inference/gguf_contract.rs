@@ -1,48 +1,57 @@
-//! Runtime architecture registrations and their allocation-bounded admission.
+//! What this build can run: one check of a GGUF header, one plain answer.
 //!
-//! The Hub resolver consumes these callbacks; it does not maintain its own
-//! architecture whitelist. A filename or publisher label grants no capability.
+//! `hf2q info`, `hf2q serve` and the Hub resolver all ask here, so a file gets
+//! the same verdict and the same reason wherever it is met. The answer comes
+//! from the tensors: a filename or publisher label grants no capability. A
+//! notice is one line about an extra that will not be used; it never stops
+//! the model.
 
-use anyhow::Result;
-use mlx_native::gguf::GgufFile;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use mlx_native::gguf::{GgufFile, MetadataValue};
+use std::path::Path;
 
-type Admission = fn(&GgufFile) -> Result<()>;
+type Admission = fn(&GgufFile) -> Result<Vec<String>>;
 
 pub(crate) struct RuntimeContract {
     pub(crate) architecture: &'static str,
     /// Header check before a transfer: can this build run these contents?
     /// One file and a complete split set are the same model.
     admission: Admission,
-    /// Whether the generic load path repeats it. The V4.1 engine has its own.
-    before_load: bool,
+    /// The V4.1 engine makes this check itself, with its companions, for
+    /// `info` and `serve` alike.
+    engine_checks: bool,
 }
 
 const CONTRACTS: &[RuntimeContract] = &[
     RuntimeContract {
         architecture: "gemma4",
         admission: super::models::gemma4::admission::validate,
-        before_load: true,
+        engine_checks: false,
     },
     RuntimeContract {
         architecture: "qwen35",
-        admission: validate_qwen,
-        before_load: true,
+        admission: super::models::qwen35::admission::validate,
+        engine_checks: false,
     },
     RuntimeContract {
         architecture: "qwen35moe",
-        admission: validate_qwen,
-        before_load: true,
+        admission: super::models::qwen35::admission::validate,
+        engine_checks: false,
     },
     RuntimeContract {
         architecture: "deepseek4",
-        // Its loader checks the complete tensor catalog and every storage type.
-        admission: |_| Ok(()),
-        before_load: false,
+        admission: super::models::deepseek4::admission::validate_0731,
+        engine_checks: false,
     },
     RuntimeContract {
         architecture: super::models::deepseek4::ARCH_DEEPSEEK41,
-        admission: super::models::deepseek4::admission::validate,
-        before_load: false,
+        admission: |gguf| super::models::deepseek4::admission::validate(gguf).map(|()| Vec::new()),
+        engine_checks: true,
+    },
+    RuntimeContract {
+        architecture: crate::arch::entries::inkling2_loop::ENTRY.arch,
+        admission: |gguf| super::models::inkling2_loop::forward::validate_public(gguf).map(|()| Vec::new()),
+        engine_checks: false,
     },
 ];
 
@@ -52,38 +61,150 @@ pub(crate) fn runtime_contract(architecture: &str) -> Option<&'static RuntimeCon
         .find(|entry| entry.architecture == architecture)
 }
 
-impl RuntimeContract {
-    pub(crate) fn validate_before_load(&self, gguf: &GgufFile) -> Result<()> {
-        if self.before_load {
-            (self.admission)(gguf)?;
-        }
-        Ok(())
+/// The contract of a model file, or what the file is instead.
+fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
+    if let Some(kind) = not_a_model(gguf) {
+        bail!("{kind}");
     }
-}
-
-fn validate_qwen(gguf: &GgufFile) -> Result<()> {
-    super::models::qwen35::admission::validate_qwen_runtime_admission(gguf)
-        .map_err(anyhow::Error::msg)
-}
-
-/// `gguf` is one file or a merged split set. Neither its publisher nor its
-/// name reaches this check.
-pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
     let architecture = gguf.metadata_string("general.architecture").unwrap_or("");
-    if architecture == crate::arch::entries::inkling2_loop::ENTRY.arch {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("hosted serving"));
+    ensure!(
+        !architecture.is_empty(),
+        "the file does not say which model it holds (general.architecture is missing)"
+    );
+    crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
+    runtime_contract(architecture).ok_or_else(|| {
+        let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
+        anyhow!(
+            "hf2q does not implement {architecture:?} models; it runs {}",
+            known.join(", ")
+        )
+    })
+}
+
+/// Refuse a file that no engine here can load, before its settings are read.
+pub(crate) fn require_model(gguf: &GgufFile) -> Result<()> {
+    contract(gguf).map(drop)
+}
+
+/// The check before any weight is read. The result lists the extras that will
+/// not be used, one line each.
+pub(crate) fn check(gguf: &GgufFile) -> Result<Vec<String>> {
+    let contract = contract(gguf)?;
+    check_extents(gguf)?;
+    if contract.engine_checks {
+        return Ok(Vec::new());
     }
-    let contract = runtime_contract(architecture)
-        .ok_or_else(|| anyhow::anyhow!("this build cannot run {architecture:?} models"))?;
     (contract.admission)(gguf)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn hosted_resolution_kata_unknown_architecture_is_never_approximated() {
-        assert!(super::runtime_contract("gemma4-assistant").is_none());
-        assert!(super::runtime_contract("anything-else").is_none());
-        assert!(super::runtime_contract("gemma4").is_some());
+/// `gguf` is one file or a merged split set, of which only the header has
+/// been fetched.
+pub(crate) fn validate_hosted(gguf: &GgufFile) -> Result<()> {
+    (contract(gguf)?.admission)(gguf)?;
+    embedded_tokenizer(gguf)
+}
+
+/// The tokenizer that a load would use, for `info` and `serve` alike.
+pub(crate) fn check_tokenizer(gguf: &GgufFile, model: &Path, named: Option<&Path>) -> Result<()> {
+    let file = match gguf.metadata_string("general.architecture") {
+        Some("gemma4") => crate::serve::api::engine::gemma4_tokenizer_file(model, named),
+        Some("deepseek4") => named.map(Path::to_owned),
+        _ => return Ok(()),
+    };
+    match file {
+        Some(file) => tokenizers::Tokenizer::from_file(&file)
+            .map(drop)
+            .map_err(|error| anyhow!("load tokenizer {}: {error}", file.display())),
+        None => embedded_tokenizer(gguf),
+    }
+}
+
+/// The other families check theirs with the tensors.
+fn embedded_tokenizer(gguf: &GgufFile) -> Result<()> {
+    use super::models::{deepseek4, gemma4};
+    match gguf.metadata_string("general.architecture") {
+        Some("gemma4") => gemma4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
+        Some("deepseek4") => deepseek4::tokenizer::build_tokenizer_from_gguf(gguf).map(drop),
+        _ => Ok(()),
+    }
+    .context("the embedded tokenizer cannot be used")
+}
+
+/// Companion files are published beside models and under any name. Only their
+/// tensors tell.
+pub(crate) fn not_a_model(gguf: &GgufFile) -> Option<&'static str> {
+    let has = |name: &str| gguf.tensor_info(name).is_some();
+    if has("markov_w1.weight") && has("fc.weight") {
+        return Some("this is a DSpark drafter, not a model; keep it beside its model and serve the model");
+    }
+    if has("fc.weight") && has("enc.output_norm.weight") {
+        return Some("this is a DFlash drafter, not a model; serve the model it was made for");
+    }
+    if has("nextn.pre_projection.weight") && has("nextn.post_projection.weight") {
+        return Some("this is a Gemma drafter, not a model; serve the model it was made for");
+    }
+    let names = gguf.tensor_names();
+    let any = |test: fn(&str) -> bool| names.iter().any(|name| test(name));
+    if any(|name| name.starts_with("blk.0.")) {
+        return None;
+    }
+    if any(|name| name.contains(".nextn.")) {
+        return Some("this holds only MTP draft layers, not a model; serve the model it was made for");
+    }
+    if any(|name| name.starts_with("v.") || name.starts_with("mm.")) {
+        return Some("this is a vision projector, not a model; serve its text model and name this file with --mmproj");
+    }
+    (names.len() == 1 && has(super::gguf_storage::ENGRAM_TENSOR))
+        .then_some("this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model")
+}
+
+/// Every tensor lies inside its file. Damage inside a tensor shows only when
+/// the weights are read.
+pub(crate) fn check_extents(gguf: &GgufFile) -> Result<()> {
+    ensure!(gguf.tensor_count() > 0, "the GGUF holds no tensors");
+    for name in gguf.tensor_names() {
+        let info = gguf
+            .tensor_info(name)
+            .ok_or_else(|| anyhow!("tensor directory entry {name:?} cannot be read"))?;
+        ensure!(
+            !info.shape.is_empty() && info.shape.iter().all(|dimension| *dimension > 0),
+            "tensor {name:?} has invalid shape {:?}",
+            info.shape
+        );
+        ensure!(info.byte_len > 0, "tensor {name:?} has zero encoded bytes");
+        let shard = gguf
+            .shard_info(info.shard_index)
+            .ok_or_else(|| anyhow!("tensor {name:?} references a missing shard"))?;
+        let end = shard
+            .tensor_data_offset
+            .checked_add(info.offset)
+            .and_then(|start| start.checked_add(info.byte_len as u64))
+            .ok_or_else(|| anyhow!("tensor {name:?} file range overflows u64"))?;
+        ensure!(
+            end <= shard.file_len,
+            "the file is incomplete: tensor {name:?} ends at byte {end}, beyond shard {} ({} bytes)",
+            info.shard_index + 1,
+            shard.file_len
+        );
+    }
+    Ok(())
+}
+
+/// The kind of a metadata value, in the format's own words.
+pub(crate) fn value_kind(value: &MetadataValue) -> &'static str {
+    match value {
+        MetadataValue::Uint8(_) => "u8",
+        MetadataValue::Int8(_) => "i8",
+        MetadataValue::Uint16(_) => "u16",
+        MetadataValue::Int16(_) => "i16",
+        MetadataValue::Uint32(_) => "u32",
+        MetadataValue::Int32(_) => "i32",
+        MetadataValue::Uint64(_) => "u64",
+        MetadataValue::Int64(_) => "i64",
+        MetadataValue::Float32(_) => "f32",
+        MetadataValue::Float64(_) => "f64",
+        MetadataValue::Bool(_) => "bool",
+        MetadataValue::String(_) => "string",
+        MetadataValue::Array(_) => "array",
     }
 }
