@@ -403,6 +403,7 @@ fn fit_any(
     // Whoever limits the KV cache wants a short context whatever else runs.
     let enough = config.kv_cache_budget_bytes.filter(|n| *n != 0).map_or(ENOUGH, |_| LEAST);
     let mut shortest = if files.projector().is_some() && !images_asked_for { enough } else { LEAST };
+    let mut asked = None;
     loop {
         let mut draft = files.drop_draft();
         let mut tight = None;
@@ -437,9 +438,11 @@ fn fit_any(
             || refused.decision.bytes.peak <= refused.decision.limits.effective_peak_limit
             || refused.over_kv_budget()
         {
-            return Err(refused.into());
+            // With --mmproj, name what the images need too.
+            return Err(asked.unwrap_or(refused).into());
         }
         let reason = refused.without_images();
+        asked = Some(refused).filter(|_| images_asked_for);
         notes.retain(|note| !note.starts_with("Images and video:"));
         notes.insert(0, format!("{IMAGES_OFF}{reason}"));
         files = files.with_projector(None);

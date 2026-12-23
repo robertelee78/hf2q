@@ -303,7 +303,8 @@ images, says how much memory they need, and refuses requests that hold one; with
 `--mmproj` it does not start without them. The model's draft
 (MTP) block makes answers faster when it is in the model or in a file next to
 it; without one, or when a separate one would leave less than 64K tokens of
-context, hf2q says so at startup and runs plainly. Qwen4 runs alone:
+context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
+both stay down to 8K. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
