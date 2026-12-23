@@ -1235,11 +1235,12 @@ release:
   startup line says so and names the GLP file.
 - *Differ:* the weights are changed, as in an abliterated model, or belong to
   another release.
-- *Cannot tell:* a few weights are off, as in a light fine-tune, or over half
-  of the sampled matrices are stored as IQ1, IQ2 or IQ3.
+- *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
+  `--glp` still uses the tested file, and the startup line says that the model
+  could not be confirmed as the original release.
 
-For the last two, and for models without a tested file, bare `--glp` stops with
-one line and you name a file instead. The check does not see experts, norms or
+When the weights differ, or hf2q has no tested file for the model, bare `--glp`
+stops with one line and you name a file instead. The check does not see experts, norms or
 embeddings. Tested file today: Flash-1214.
 
 A file you name is your choice. If it does not say which model it is for, you

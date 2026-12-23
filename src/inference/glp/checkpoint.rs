@@ -15,8 +15,9 @@
 //!   leave some in every matrix, often most of a step away. Fine-tuning leaves
 //!   some in part of the matrices, or only just over the boundary.
 //!
-//! It cannot tell when most of the sample is in codebook types (IQ1, IQ2, IQ3),
-//! which hide a small change. It does not see experts, norms, routers,
+//! A file near the original that fails the second reading, or that keeps most of
+//! the sample in codebook types (IQ1, IQ2, IQ3), which hide a small change, is
+//! called close, not a match. The check does not see experts, norms, routers,
 //! embeddings, unsampled rows, or an edit smaller than the rounding step. The
 //! survey behind the limits is in ADR-066 R7.
 //!
@@ -38,6 +39,10 @@ pub(crate) struct Default {
     pub revision: &'static str,
     pub filename: &'static str,
     pub sha256: &'static str,
+    /// Bare `--glp` also uses it on weights that are close to the original but
+    /// not confirmed. Set it only when every other release surveyed differs
+    /// clearly, at low bits too. Qwen3.5-9B's base model does not (ADR-066 R7).
+    pub when_close: bool,
 }
 
 impl Default {
@@ -100,6 +105,7 @@ static CHECKPOINTS: [Checkpoint; 8] = [
             revision: "6f87d6a03d17a0adbb3cfdfb901d3d979d974fd2",
             filename: "glp.dsv41-flash-1214-GLP-40-L1-30.gguf",
             sha256: "8361f1d18f88040a51b604b7c756559f3c4aae9b8f68faabad5f44bd17a6b633",
+            when_close: true,
         })
     ),
     checkpoint!(
@@ -156,11 +162,15 @@ static CHECKPOINTS: [Checkpoint; 8] = [
 
 pub(crate) enum Identity {
     Matches(&'static Checkpoint),
+    /// Near the original: a low-bit file of it, or a light fine-tune.
+    Close(&'static Checkpoint),
+    /// Another release, or a model with changed matrices.
     Differs,
     CannotTell,
 }
 
-/// Which models a named file runs on: hf2q picks a file itself only on a match.
+/// Which GLP file a model gets: hf2q picks the tested one itself on a match, or
+/// when the weights are close and [`Default::when_close`] allows it.
 /// A file the user names runs with a warning when its fit is unproven, and is
 /// refused only when something shows it was made for another model.
 pub(crate) struct Finding {
@@ -182,10 +192,21 @@ fn plain(name: &str) -> String {
 }
 
 impl Finding {
+    /// The checkpoint whose tested file bare `--glp` uses here, if any.
+    pub fn default(&self) -> Option<(&'static Checkpoint, &'static Default)> {
+        let (checkpoint, confirmed) = match self.identity {
+            Identity::Matches(checkpoint) => (checkpoint, true),
+            Identity::Close(checkpoint) => (checkpoint, false),
+            _ => return None,
+        };
+        let default = checkpoint.glp.as_ref()?;
+        (confirmed || default.when_close).then_some((checkpoint, default))
+    }
+
     /// Apply the rule above to a file made for the model called `made_for`
     /// (empty when the file does not say). Returns at most one warning.
     pub fn admit(&self, made_for: &[String]) -> Result<Option<String>> {
-        let Identity::Matches(checkpoint) = self.identity else {
+        let (Identity::Matches(checkpoint) | Identity::Close(checkpoint)) = self.identity else {
             return Ok(Some(
                 "it is not known whether this file fits these weights; check its output".into(),
             ));
@@ -200,12 +221,17 @@ impl Finding {
         if made_for.iter().any(|name| plain(name) == ours) {
             return Ok(None);
         }
+        if made_for.iter().any(|name| plain(name).contains(&ours)) {
+            return Ok(Some(format!(
+                "the file was made for {first}, a variant of {name}"
+            )));
+        }
         anyhow::ensure!(
-            made_for.iter().any(|name| plain(name).contains(&ours)),
+            matches!(self.identity, Identity::Close(_)),
             "the file was made for {first}, but the model is {name}"
         );
         Ok(Some(format!(
-            "the file was made for {first}, a variant of {name}"
+            "the file was made for {first}, but the model looks like {name}; check its output"
         )))
     }
 
@@ -274,13 +300,14 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
         touched,
         moved,
         jumped,
+        float_moved,
         ..
     } = found;
     let distance = found.distance();
-    let unlike = |why: String| {
+    let close = |why: String| {
         (
-            Identity::CannotTell,
-            format!("cannot tell whether this is {name}: {why}"),
+            Identity::Close(checkpoint),
+            format!("the model is close to {name} but could not be confirmed as the original release: {why}"),
         )
     };
     let matches = |how: &str| {
@@ -294,14 +321,19 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
             Identity::Differs,
             format!("model weights differ from {name}: {far} of {read} sampled attention and output matrices are changed"),
         )
+    } else if read * 2 < total {
+        (
+            Identity::CannotTell,
+            format!("cannot tell whether this is {name}: hf2q can compare only {read} of {total} sampled matrices"),
+        )
     } else if fine * 2 < total {
-        unlike(format!("only {fine} of {total} sampled matrices are stored in a type that would show a small change"))
+        close(format!("only {fine} of {total} sampled matrices are stored in a type that would show a small change"))
     } else if moved * 25_000 <= fine * ROWS * VALUES * 3 {
         matches("")
-    } else if touched * 20 >= fine * 19 && jumped * 10 >= moved && distance <= 1.2 {
+    } else if !float_moved && touched * 20 >= fine * 19 && jumped * 10 >= moved && distance <= 1.2 {
         matches(", quantized with adjusted rounding")
     } else {
-        unlike(format!("{moved} sampled weights in {touched} of {fine} matrices are not rounded from it, as in a light fine-tune"))
+        close(format!("{moved} sampled weights in {touched} of {fine} matrices are not rounded from it, as in a light fine-tune"))
     };
     Ok(Finding {
         identity,
@@ -324,6 +356,8 @@ struct Comparison {
     touched: usize,
     moved: usize,
     jumped: usize,
+    /// A float type has nothing to round, so any difference there is a change.
+    float_moved: bool,
 }
 
 impl Comparison {
@@ -404,6 +438,7 @@ fn compare(gguf: &GgufFile, checkpoint: &Checkpoint) -> Result<Option<Comparison
         found.fine += usize::from(fine);
         found.touched += usize::from(moved > 0);
         found.moved += moved;
+        found.float_moved |= block == 1 && moved > 0;
     }
     Ok(Some(found))
 }
@@ -428,11 +463,13 @@ fn steps_past_nearest(stored: f32, value: f32, levels: &[f32], float: bool) -> f
 fn rounding(kind: GgmlType) -> Option<(f64, bool)> {
     use GgmlType::*;
     Some(match kind {
-        F32 | F16 | BF16 => (0.001, true),
+        // Nothing is rounded here; this only sets how large a change counts.
+        F32 | F16 | BF16 => (0.01, true),
         Q8_0 => (0.0055, true),
         Q6_K => (0.0172, true),
         Q5_K => (0.0365, true),
         Q5_0 | Q5_1 => (0.04, true),
+        Q4_1 => (0.073, true),
         Q4_K => (0.075, true),
         IQ4_NL => (0.077, true),
         IQ4_XS => (0.078, true),

@@ -1,7 +1,7 @@
 //! Turn `--glp` into one checked GLP file for the model being loaded.
 //!
 //! Bare `--glp` uses the tested file in `checkpoint.rs` for the checkpoint the
-//! weights match, and nothing else. A path, `OWNER/REPO` or Hugging Face file
+//! weights match or come close to, and nothing else. A path, `OWNER/REPO` or Hugging Face file
 //! URL is the user's choice and only has to be runnable.
 
 use std::path::{Path, PathBuf};
@@ -127,17 +127,19 @@ fn resolve(reference: &Path, finding: &Finding) -> Result<Glp> {
 }
 
 fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
-    match finding.identity {
-        Identity::Matches(checkpoint) => resolve_pinned(checkpoint, hub),
-        _ => bail!(
-            "{}. hf2q does not pick a GLP file for it; name one with --glp PATH, --glp OWNER/REPO or --glp URL{}",
-            finding.text,
-            match finding.nearest.and_then(|checkpoint| checkpoint.glp.as_ref()) {
-                Some(default) => format!(" (the tested one for {} is {})", finding.nearest.map_or("", |c| c.name()), default.url()),
-                None => String::new(),
-            }
-        ),
+    const NAME_ONE: &str = "name one with --glp PATH, --glp OWNER/REPO or --glp URL";
+    if let Some((checkpoint, default)) = finding.default() {
+        return resolve_pinned(checkpoint.name(), default, hub);
     }
+    if let Identity::Matches(checkpoint) = finding.identity {
+        bail!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name());
+    }
+    let tested = finding.nearest.and_then(|near| Some((near.name(), near.glp.as_ref()?)));
+    bail!(
+        "{}. hf2q does not pick a GLP file for it; {NAME_ONE}{}",
+        finding.text,
+        tested.map_or(String::new(), |(name, file)| format!(" (the tested one for {name} is {})", file.url()))
+    )
 }
 
 /// Errors only when the bytes are not a GLP file at all.
@@ -175,7 +177,7 @@ pub(crate) fn list_published(model_path: &Path) -> Result<()> {
     println!("{}", finding.text);
     let nearest = finding.nearest.context("hf2q cannot search without knowing the model")?;
     let default = nearest.glp.as_ref();
-    let matches = matches!(finding.identity, Identity::Matches(_));
+    let used = finding.default().is_some();
     if default.is_none() {
         println!("hf2q has no tested GLP for {} yet.", nearest.name());
     }
@@ -218,7 +220,7 @@ pub(crate) fn list_published(model_path: &Path) -> Result<()> {
                     Ok(Verdict { warning, .. }) => {
                         let tested = default
                             .is_some_and(|d| hex::encode(Sha256::digest(&bytes)) == d.sha256);
-                        let status = match (tested, matches) {
+                        let status = match (tested, used) {
                             (true, true) => "tested, used by bare --glp".into(),
                             (true, false) => format!("tested on {}, not on these weights", nearest.name()),
                             (false, _) => "not tested by hf2q".to_owned(),
@@ -401,11 +403,7 @@ fn file_url(repo: &ResolvedHfModelReference, filename: &str) -> String {
     format!("https://huggingface.co/{}/resolve/{}/{filename}", repo.repo_id(), repo.revision())
 }
 
-fn resolve_pinned(checkpoint: &checkpoint::Checkpoint, hub: &mut LiveHub) -> Result<Glp> {
-    let name = checkpoint.name();
-    let default = checkpoint.glp.as_ref().with_context(|| format!(
-        "hf2q has no tested GLP file for {name} yet; name one with --glp PATH, --glp OWNER/REPO or --glp URL"
-    ))?;
+fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) -> Result<Glp> {
     let reference = HfModelReference::parse(default.repository, Some(default.revision))?
         .resolve(default.revision)?;
     // The cache comes first, so a default works offline once downloaded.
