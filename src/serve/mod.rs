@@ -4136,6 +4136,16 @@ fn load_and_spawn_on_route(
             arch = %arch,
             "Validated GGUF header"
         );
+        if arch == "gemma4" && matches!(config.engine_mode, api::engine::EngineMode::SlotAware { .. }) {
+            let env = &crate::debug::INVESTIGATION_ENV;
+            let setting = [
+                (env.use_dense, "HF2Q_USE_DENSE=1"),
+                (env.tq_codebook_bits == 0, "HF2Q_TQ_CODEBOOK_BITS=4"),
+            ];
+            if let Some((_, setting)) = setting.iter().find(|(set, _)| *set) {
+                anyhow::bail!("serve cannot run Gemma 4 with {setting}, a development setting; unset it");
+            }
+        }
         // The engines that steer check the file against the model they open; the
         // others would ignore it.
         if config.glp_reference.is_some() {
