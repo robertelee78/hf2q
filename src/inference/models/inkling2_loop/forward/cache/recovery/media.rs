@@ -1,0 +1,246 @@
+//! PATCH is an address, not an input token. Keep one compact binding per
+//! image, never a second owner of the projected rows in the recovery ledger.
+use super::*;
+use crate::core::inkling_encoding::END;
+
+#[derive(Eq, PartialEq)]
+pub(super) struct Stamp {
+    pub(super) start: usize,
+    end: usize,
+    binding: Hash,
+    // Chain immediately before END. All resumable boundaries are outside
+    // the soft span, so replaying its individual row hashes is unnecessary.
+    after: Hash,
+}
+
+impl ProjectedSpan {
+    fn binding(&self) -> Hash {
+        Sha256::new()
+            .chain_update(b"inkling2_loop/projected-span/v1\0")
+            .chain_update(self.start.to_le_bytes())
+            .chain_update(self.rows.len().to_le_bytes())
+            .chain_update(self.digest)
+            .chain_update(&self.identity)
+            .finalize()
+            .into()
+    }
+}
+
+impl Stamp {
+    pub(super) fn matches(&self, span: &ProjectedSpan) -> bool {
+        self.start == span.start && self.binding == span.binding()
+    }
+}
+
+/// Validate the whole request before displacing a lane. Independently derive
+/// the exact chain that Target must publish, including on a live/disk hit.
+pub(super) fn prepare(
+    origin: Hash,
+    identity: &str,
+    ids: &[u32],
+    spans: &[ProjectedSpan],
+    retain: bool,
+) -> Result<(Hash, Vec<Stamp>)> {
+    ensure!(spans.len() <= ids.len() / 3, "too many Inkling images");
+    let mut media = Vec::new();
+    if retain {
+        media.try_reserve_exact(spans.len())?;
+    }
+    let mut key = origin;
+    let mut from = 0;
+    for span in spans {
+        let start = span.start;
+        let end = start
+            .checked_add(span.rows.len() / WIDTH)
+            .context("Inkling image span overflow")?;
+        ensure!(span.identity == identity, "wrong Inkling image identity");
+        ensure!(
+            from < start
+                && start < end
+                && end < ids.len()
+                && span.rows.len() % WIDTH == 0
+                && ids[start - 1] == IMAGE
+                && ids[start..end].iter().all(|&id| id == PATCH)
+                && ids[end] == END,
+            "unbound Inkling image span"
+        );
+        text(&ids[from..start - 1])?;
+        key = ids[from..start].iter().copied().fold(key, extend);
+        for row in span.rows.chunks_exact(WIDTH) {
+            ensure!(
+                row.iter()
+                    .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0),
+                "invalid Inkling projected BF16 row"
+            );
+            key = extend_image(key, Sha256::digest(bytemuck::cast_slice(row)).into());
+        }
+        if retain {
+            media.push(Stamp {
+                start,
+                end,
+                binding: span.binding(),
+                after: key,
+            });
+        }
+        from = end;
+    }
+    text(&ids[from..])?;
+    Ok((ids[from..].iter().copied().fold(key, extend), media))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Prefix<'a> {
+    pub(super) ids: &'a [u32],
+    pub(super) media: &'a [Stamp],
+}
+
+impl<'a> Prefix<'a> {
+    /// A file's proposed length cannot authorize a partial soft image.
+    pub(super) fn through(self, position: usize) -> Option<Self> {
+        let ids = self.ids.get(..position)?;
+        let count = self.media.partition_point(|s| s.start < position);
+        let media = &self.media[..count];
+        if media.last().is_some_and(|s| s.end >= position) {
+            return None;
+        }
+        Some(Self { ids, media })
+    }
+
+    pub(super) fn common(self, ids: &[u32], matches: impl Fn(usize, &Stamp) -> bool) -> usize {
+        let common = self.ids.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        for (i, stamp) in self.media.iter().enumerate() {
+            if stamp.start >= common {
+                break;
+            }
+            if !matches(i, stamp) {
+                return stamp.start;
+            }
+        }
+        common
+    }
+
+    /// Every nonempty complete boundary ends in a text row, even when the
+    /// last token is the image's END. The journal needs its predecessor too.
+    pub(super) fn keys(self, origin: Hash) -> (Hash, Hash) {
+        let (from, key) = self.media.last().map_or((0, origin), |s| (s.end, s.after));
+        let last = self.ids.len() - 1;
+        let before = self.ids[from..last].iter().copied().fold(key, extend);
+        (before, extend(before, self.ids[last]))
+    }
+
+    pub(super) fn binding(self) -> Option<Hash> {
+        if self.media.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        for stamp in self.media {
+            hash.update(stamp.binding);
+        }
+        Some(hash.finalize().into())
+    }
+}
+
+impl Ledger {
+    pub(super) fn input(&self) -> Prefix<'_> {
+        Prefix {
+            ids: &self.ids,
+            media: &self.media,
+        }
+    }
+
+    pub(super) fn current(&self, t: &Target<'_>) -> bool {
+        Rc::ptr_eq(&self.lineage, &t.state.lineage)
+            && self.ids.len() == t.cursor
+            && self.live == t.prefix_key()
+    }
+
+    pub(super) fn parent(&self) -> usize {
+        self.anchor.as_ref().map_or(0, Anchor::position)
+    }
+}
+
+impl Recovery {
+    pub(super) fn session_key(
+        &self,
+        t: &Target<'_>,
+        session: Option<&str>,
+        images: usize,
+    ) -> Option<Hash> {
+        let name = session?;
+        let free = self.payload_quota(t, images);
+        let anchor = self.committed.as_ref().and_then(|l| l.anchor.as_ref());
+        (free > 0 && free >= anchor.map_or(0, Anchor::bytes))
+            .then(|| Sha256::digest(name.as_bytes()).into())
+    }
+
+    /// Ranking needs only the verified span bindings. Hash projected rows
+    /// once on the selected lane, not once per idle slot.
+    pub(crate) fn rank_media(
+        &self,
+        t: &Target<'_>,
+        session: Option<&str>,
+        ids: &[u32],
+        images: &[ProjectedSpan],
+    ) -> (usize, bool) {
+        let session = self.session_key(t, session, images.len());
+        let (source, lcp, parent) = self.lookup(t, session, ids, |i, stamp| {
+            images.get(i).is_some_and(|span| stamp.matches(span))
+        });
+        let matched = match source {
+            Source::Live | Source::Predecessor => lcp,
+            Source::Ancestor => parent,
+            _ => 0,
+        };
+        (
+            matched.min(ids.len().saturating_sub(1)),
+            self.committed.is_none(),
+        )
+    }
+
+    pub(super) fn lookup(
+        &self,
+        t: &Target<'_>,
+        session: Option<Hash>,
+        ids: &[u32],
+        matches: impl Fn(usize, &Stamp) -> bool,
+    ) -> (Source, usize, usize) {
+        let old = self
+            .committed
+            .as_ref()
+            .filter(|l| Some(l.session) == session && Rc::ptr_eq(&l.lineage, &t.state.lineage));
+        let common = old.map_or(0, |l| l.input().common(ids, matches));
+        let mut parent = old.map_or(0, Ledger::parent);
+        // A displaced IMAGE marker is a text row. Its journal can return
+        // to the preceding text without importing any soft rows.
+        if parent == common + 1 && common < ids.len() && old.is_some_and(|l| l.ids[common] == IMAGE)
+        {
+            parent = common;
+        }
+        let live = old.filter(|l| l.current(t));
+        let lcp = live.map_or(0, |_| common);
+        let source = if live.is_some() && lcp == t.position() {
+            Source::Live
+        } else if live.is_some()
+            && lcp > 0
+            && lcp + 1 == t.position()
+            && lcp < ids.len()
+            && t.state.previous.is_some()
+        {
+            Source::Predecessor
+        } else if parent > 0
+            && common >= parent
+            && (ids.len() > parent
+                || old
+                    .and_then(|l| l.anchor.as_ref())
+                    .is_some_and(|a| !a.pre_marker))
+        {
+            Source::Ancestor
+        } else {
+            Source::Cold
+        };
+        (source, lcp, parent)
+    }
+}
+
+#[cfg(test)]
+mod tests;

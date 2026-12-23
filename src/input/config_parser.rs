@@ -15,6 +15,8 @@ use tracing::warn;
 
 use crate::ir::{ModelMetadata, RopeParameters};
 
+pub(crate) mod qwen4;
+
 /// Errors from config parsing.
 #[derive(Error, Debug)]
 pub enum ConfigParseError {

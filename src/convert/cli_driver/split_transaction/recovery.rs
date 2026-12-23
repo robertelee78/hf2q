@@ -19,6 +19,20 @@ fn invalid(reason: impl Into<String>) -> SplitPublicationError {
 pub(super) struct IntentMember {
     pub name: String,
     pub identity: Identity,
+    /// Only the original, still-growing stage inode may be recovered
+    /// before sealing. A sealed member always requires exact identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_limit: Option<u64>,
+}
+
+impl IntentMember {
+    pub(super) fn matches(&self, current: &Identity) -> bool {
+        match self.writing_limit {
+            Some(limit) => self.identity.bytes == 0 && current.bytes <= limit
+                && self.identity.same_inode(current) && current.links == 1,
+            None => self.identity == *current,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -266,7 +280,7 @@ pub(super) fn recover_locked(parent: &Directory, output_name: &str) -> Result<()
             let inventory: HashMap<_, _> = intent
                 .members
                 .iter()
-                .map(|m| (m.name.as_str(), &m.identity))
+                .map(|m| (m.name.as_str(), m))
                 .collect();
             if names.len() > intent.members.len() {
                 return Err(invalid("unrecorded pre-seal files in recovery stage; preserve files and intent for operator resolution"));
@@ -275,7 +289,7 @@ pub(super) fn recover_locked(parent: &Directory, output_name: &str) -> Result<()
                 let expected = inventory.get(name.as_str())
                     .ok_or_else(|| invalid("unknown recovery member; preserve files and intent for operator resolution"))?;
                 let file = directory.open_file(&name)?;
-                if &file.identity != *expected {
+                if !expected.matches(&file.identity) {
                     return Err(invalid("recovery member identity changed; preserve files and intent for operator resolution"));
                 }
                 removal.push(file);

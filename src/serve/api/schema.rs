@@ -79,6 +79,28 @@ impl ApiError {
         )
     }
 
+    /// Parameter-attributed client errors. Keep these separate from legacy
+    /// internal capability gaps (501) and unclassified invalid requests.
+    pub(super) fn invalid_value(param: &str, message: impl Into<String>) -> Self {
+        Self::bare(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("invalid_value"),
+            Some(param.into()),
+        )
+    }
+
+    pub(super) fn unsupported_input(param: &str, message: impl Into<String>) -> Self {
+        Self::bare(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            Some("capability_unsupported"),
+            Some(param.into()),
+        )
+    }
+
     /// Model not found error (HTTP 404).
     pub fn model_not_found(model_name: &str) -> Self {
         Self::bare(

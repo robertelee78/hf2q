@@ -21,6 +21,7 @@ pub mod deepseek41;
 pub mod gemma4;
 pub mod gemma4_mmproj;
 pub mod gemma4_vision_mmproj;
+pub(crate) mod inkling2_loop;
 pub mod llama3;
 pub mod minimax_m2;
 pub mod nomic_bert;
@@ -28,6 +29,7 @@ pub mod qwen35_dense;
 pub mod qwen35moe;
 pub mod qwen35moe_full;
 pub mod qwen3vl_text;
+pub(crate) mod qwen4exp;
 
 /// Per-arch "source-tensor drop list" lookup.
 ///

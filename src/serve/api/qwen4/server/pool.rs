@@ -1,0 +1,207 @@
+//! One BF16 resident, never an alias for a quant supported by the ordinary
+//! engine. Serialize only admission, queue handoff and eviction, not decode.
+use super::{Model, Service};
+use crate::serve::{
+    api::{
+        control::{ModelActivationAction, ModelActivationRequest},
+        qwen4::{worker, Job},
+    },
+    multi_model::{EngineConfig, LoadedHandle, LoadedPool},
+    qwen4_admission,
+};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    sync::{atomic::Ordering::Acquire, mpsc::sync_channel},
+    thread::{self, JoinHandle},
+};
+use tokio::sync::mpsc;
+
+struct Owner {
+    model: String,
+    generation: u64,
+    queue: mpsc::Sender<Job>,
+    thread: JoinHandle<Result<()>>,
+}
+
+fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
+    thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("Qwen4 worker panicked"))?
+}
+
+pub(super) struct Pool {
+    entries: LoadedPool,
+    owner: Option<Owner>,
+    config: EngineConfig,
+    generation: u64,
+}
+
+impl Pool {
+    pub(super) fn new(budget: u64, config: EngineConfig) -> Self {
+        Self {
+            entries: LoadedPool::with_capacity_and_budget(1, budget),
+            owner: None,
+            config,
+            generation: 0,
+        }
+    }
+
+    pub(super) fn ready(&self, model: &str) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|w| w.model == model && !w.queue.is_closed())
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.owner.as_ref().is_some_and(|w| w.queue.is_closed())
+    }
+
+    pub(super) fn status(&self) -> Value {
+        let residents: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "pool_key":entry.repo_id, "quant":entry.quant,
+                    "bytes_resident":entry.bytes_resident, "generation":self.generation,
+                    "ready":self.ready(&entry.repo_id),
+                })
+            })
+            .collect();
+        json!({
+            "schema":"hf2q.qwen4exp.pool.v1", "revision":self.entries.revision(),
+            "budget_bytes":self.entries.memory_budget_bytes(),
+            "committed_bytes":self.entries.total_resident_bytes(), "residents":residents,
+        })
+    }
+
+    pub(super) fn stop(&mut self) -> Result<()> {
+        if let Some(owner) = self.owner.take() {
+            drop(owner.queue);
+            let result = join(owner.thread);
+            self.entries.remove(&owner.model);
+            result?;
+            crate::serve::resident_memory::await_kernel_reclaim()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn evict(&mut self, model: &Model, revision: u64) -> Result<()> {
+        ensure!(
+            revision == self.entries.revision(),
+            "stale Qwen4 pool revision"
+        );
+        let owner = self.owner.as_ref().context("no resident Qwen4 worker")?;
+        ensure!(owner.model == model.id, "Qwen4 victim mismatch");
+        ensure!(owner.queue.strong_count() == 1, "Qwen4 queue in use");
+        self.stop()
+    }
+
+    pub(super) fn control(
+        &mut self,
+        service: &Service,
+        model: &Model,
+        request: ModelActivationRequest,
+    ) -> Result<Value> {
+        if let Some(id) = request.candidate_id {
+            ensure!(id == model.candidate(), "stale Qwen4 candidate");
+        }
+        if let Some(revision) = request.expected_revision {
+            ensure!(
+                revision == self.entries.revision(),
+                "stale Qwen4 pool revision"
+            );
+        }
+        if request.action == ModelActivationAction::Switch {
+            let [victim] = request.victims.as_slice() else {
+                anyhow::bail!("Qwen4 switch requires one exact victim");
+            };
+            let owner = self.owner.as_ref().context("missing Qwen4 victim")?;
+            let entry = self.entries.get(&owner.model).context("missing resident")?;
+            ensure!(
+                request.expected_revision.is_some()
+                    && owner.queue.strong_count() == 1
+                    && owner.generation == victim.generation
+                    && entry.repo_id == victim.pool_key
+                    && entry.quant == victim.quant
+                    && entry.bytes_resident == victim.bytes_resident,
+                "stale or busy Qwen4 victim"
+            );
+            // Verify the proposed bytes before any destructive action. The
+            // incoming worker re-samples live limits after the join.
+            model.verify()?;
+            self.stop()?;
+        } else {
+            ensure!(request.victims.is_empty(), "unexpected Qwen4 victims");
+        }
+        if request.action != ModelActivationAction::Probe {
+            self.load(service, model)?;
+        }
+        Ok(json!({"candidate":model.json(self.ready(&model.id)),"pool":self.status()}))
+    }
+
+    pub(super) fn load(&mut self, service: &Service, model: &Model) -> Result<mpsc::Sender<Job>> {
+        ensure!(!service.shutdown.load(Acquire), "Qwen4 shutting down");
+        if let Some(owner) = self.owner.as_ref() {
+            ensure!(
+                owner.model == model.id,
+                "Qwen4 pool occupied; switch or evict explicitly"
+            );
+            ensure!(
+                !owner.queue.is_closed(),
+                "Qwen4 worker failed; evict before reload"
+            );
+            self.entries.touch(&owner.model);
+            return Ok(owner.queue.clone());
+        }
+        let config = self.config.clone();
+        let budget = self.entries.memory_budget_bytes();
+        let expected = model.identity;
+        let path = model.path.clone();
+        let shutdown = service.shutdown.clone();
+        let (queue, jobs) = mpsc::channel(config.queue_capacity);
+        let (send, recv) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("qwen4exp".into())
+            .spawn(move || {
+                let runtime = qwen4_admission::activate(&path, &config, expected, budget)?;
+                worker::run(runtime, jobs, send, shutdown)
+            })?;
+        let Ok(peak) = recv.recv() else {
+            join(thread)?;
+            anyhow::bail!("Qwen4 worker closed during load");
+        };
+        let publish = (|| -> Result<()> {
+            ensure!(
+                !service.shutdown.load(Acquire),
+                "cancelled Qwen4 activation"
+            );
+            ensure!(self.entries.is_empty(), "unexpected Qwen4 resident");
+            self.entries
+                .insert(LoadedHandle::new(&model.id, "BF16", peak))?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            drop(queue);
+            join(thread)?;
+            return Err(error);
+        }
+        self.generation += 1;
+        self.owner = Some(Owner {
+            model: model.id.clone(),
+            generation: self.generation,
+            queue: queue.clone(),
+            thread,
+        });
+        Ok(queue)
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            tracing::error!(%error, "Qwen4 teardown failed");
+        }
+    }
+}

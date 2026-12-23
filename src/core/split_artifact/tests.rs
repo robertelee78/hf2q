@@ -85,6 +85,43 @@ fn portable_identity_binds_all_ordinals_sizes_and_hashes_not_prefixes() {
     assert_ne!(text_set_identity(&shards).unwrap(), identity);
     assert_ne!(text_set_identity(&shards[..2]).unwrap(), identity);
 }
+#[test]
+fn unsplit_inkling_requires_both_native_companions_and_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut manifest = fixture(temp.path(), &uuid::Uuid::new_v4().to_string(), 1);
+    assert!(manifest.validate().is_err());
+    manifest.text.architecture = "inkling2_loop".into();
+    manifest.text.embedding_length = 2304;
+    manifest.text.shards[0].name = INKLING_TEXT.into();
+    manifest.profile = INKLING_PROFILE.into();
+    for (role, name, arch) in [
+        (SplitCompanionRole::VisionProjector, "mmproj.gguf", "inkling2_vision"),
+        (SplitCompanionRole::DsparkDrafter, "dspark.gguf", "inkling2_mtp"),
+    ] {
+        assert!(manifest.validate().is_err());
+        manifest.companions.push(SplitCompanionRecord {
+            role,
+            architecture: arch.into(),
+            embedding_length: 2304,
+            file: record(name.into(), name.as_bytes()),
+            target_identity_sha256: manifest.text.identity_sha256.clone(),
+        });
+    }
+    assert!(manifest.validate().is_err());
+    manifest.evidence.push(record(INKLING_RECEIPT.into(), b"receipt"));
+    manifest.validate().unwrap();
+    for i in 0..2 {
+        let mut wrong = manifest.clone();
+        wrong.companions[i].architecture = ["clip", "dflash"][i].into();
+        assert!(wrong.validate().is_err());
+        let mut missing = manifest.clone();
+        missing.companions.remove(i);
+        assert!(missing.validate().is_err());
+    }
+    manifest.profile = "bf16".into();
+    assert!(manifest.validate().is_err());
+}
+
 
 #[test]
 fn canonical_names_roles_geometry_and_set_target_are_closed() {
