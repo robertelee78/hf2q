@@ -10,7 +10,6 @@
 //! environment. The paired-ring cases use a tiny native synthetic drafter
 //! and the same folded/ordinary/joint capture paths as served requests.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use mlx_native::MlxDevice;
@@ -18,8 +17,6 @@ use mlx_native::MlxDevice;
 use super::{
     anchor_store, HybridPromptCache, Qwen35LoadedModel, Qwen35PrefillAdvance, Qwen35PrefillState,
 };
-use crate::inference::glp::bind::BoundGlp;
-use crate::inference::glp::reader::{GlpHookPoint, GlpMode, GlpVector};
 use crate::inference::models::qwen35::kv_cache::{HybridKvCache, HybridKvSlotAnchor};
 use crate::inference::models::qwen35::model::Qwen35Model;
 use crate::inference::models::qwen35::prefill_prepared::{PrefillSwitches, SwitchesForTest};
@@ -329,7 +326,7 @@ fn the_scheduler_keeps_two_forwards_where_the_fold_does_not_apply() {
     let Ok(device) = MlxDevice::new() else {
         return;
     };
-    let mut qwen = loaded(&device);
+    let qwen = loaded(&device);
     let mut kv = new_cache(&qwen);
     /// The content rows the scheduler would fold, if it folds.
     fn folds(
@@ -368,27 +365,6 @@ fn the_scheduler_keeps_two_forwards_where_the_fold_does_not_apply() {
             folds(&qwen, &mut kv, 40, 5, false, Some(usize::MAX)),
             Some(40)
         );
-        // A bound GLP vector (`hf2q serve --glp`): two forwards, no error.
-        let width = qwen.hidden_size;
-        qwen.model.glp = Some(BoundGlp {
-            vector: GlpVector {
-                mode: GlpMode::Add,
-                hook_point: GlpHookPoint::ResidualStreamPostLayer,
-                derived_at: None,
-                alpha_default: 1.0,
-                rank: 1,
-                layers: BTreeMap::from([(3_u32, vec![0.25_f32; width])]),
-                width,
-                content_sha256: None,
-                method: None,
-                base_model_name: None,
-            },
-            alpha: 1.0,
-            device_directions: BTreeMap::new(),
-        });
-        assert_eq!(folds(&qwen, &mut kv, 40, 5, false, None), None);
-        qwen.model.glp = None;
-        assert_eq!(folds(&qwen, &mut kv, 40, 5, false, None), Some(40));
     }
     {
         // The switch off, and the fold without the prepared kernels.

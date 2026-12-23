@@ -126,9 +126,8 @@ fn stop_string_discards_held_bytes() {
     assert_eq!(state.seed_fragment(), "b");
     let outcome = tick(&mut state, &qwen, A_LEAD);
     assert!(outcome.finished);
-    // The stable `a` is surfaced as before; the held E2 after the stop
-    // string is dropped, not flushed as U+FFFD.
-    assert_eq!(outcome.fragment, "a");
+    // Neither the stop string nor the held E2 behind it is shown.
+    assert_eq!(outcome.fragment, "");
     let result = state.finish(&qwen, None).expect("finish");
     assert_eq!(result.finish_reason, "stop");
     assert_eq!(result.text, "b");

@@ -175,8 +175,13 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         ..Default::default()
     };
     let companions::Found { files, mut notes } = open(&args.model, None)?;
+    // The others are about pictures, which this command does not take.
+    notes.retain(|note| note.starts_with("Drafting: off"));
     let fixed = Fixed { context: true, slots: true };
     let (files, decision, reservation) = fit(files, &args.model, &config, fixed, &mut notes)?;
+    for note in notes {
+        eprintln!("{note}");
+    }
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],

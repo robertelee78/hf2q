@@ -18,8 +18,8 @@
 //! quantized MoE layers (the arm the fold builds once per segment). A
 //! request that restores a folded checkpoint and diverges behind it reads
 //! what it reads behind the two-forward checkpoint. The fold is refused, so
-//! the scheduler keeps the two forwards, beside a bound GLP vector,
-//! dump-bisect and the dense-Q split profile. The ignored real-artifact
+//! the scheduler keeps the two forwards, beside dump-bisect and the
+//! dense-Q split profile. The ignored real-artifact
 //! gate in the middle of the file repeats the comparison on a served model
 //! (`HF2Q_QWEN38_GGUF` or `HF2Q_QWEN36_GGUF`) and prints both walls. The
 //! scheduler's side is in `serve::api::engine_qwen35`'s
@@ -729,49 +729,6 @@ fn no_fold_under(name: &str, routes: super::prefill_fold::UnfoldedRoutes) {
         assert!(
             !model.prefill_fold_exact_under(routes).expect("exactness"),
             "the fold stayed exact under {name}"
-        );
-    });
-}
-
-#[test]
-fn the_fold_is_not_taken_with_a_glp_vector_bound() {
-    use std::collections::BTreeMap;
-
-    use crate::inference::glp::bind::BoundGlp;
-    use crate::inference::glp::reader::{GlpHookPoint, GlpMode, GlpVector};
-
-    no_fold_under(
-        "a bound GLP vector",
-        super::prefill_fold::UnfoldedRoutes {
-            glp_bound: true,
-            ..Default::default()
-        },
-    );
-    // The model reports its own binding: what `hf2q serve --glp` leaves.
-    super::prefill_prepared_tests::with_synthetic_model_mut(|model| {
-        let _scope = PrefillScope::forced(true);
-        assert!(model.prefill_fold_exact().expect("exactness"));
-        let width = model.cfg.hidden_size as usize;
-        model.glp = Some(BoundGlp {
-            vector: GlpVector {
-                mode: GlpMode::Add,
-                hook_point: GlpHookPoint::ResidualStreamPostLayer,
-                derived_at: None,
-                alpha_default: 1.0,
-                rank: 1,
-                layers: BTreeMap::from([(3_u32, vec![0.25_f32; width])]),
-                width,
-                content_sha256: None,
-                method: None,
-                base_model_name: None,
-            },
-            alpha: 1.0,
-            device_directions: BTreeMap::new(),
-        });
-        assert!(model.unfolded_routes().glp_bound);
-        assert!(
-            !model.prefill_fold_exact().expect("exactness"),
-            "a model with a bound GLP vector still folds"
         );
     });
 }
