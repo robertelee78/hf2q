@@ -408,6 +408,20 @@ impl ApiError {
         )
     }
 
+    /// The same for a server that knows why it takes no images.
+    pub fn images_off(reason: Option<&str>) -> Self {
+        let Some(reason) = reason else {
+            return Self::no_mmproj_loaded();
+        };
+        Self::bare(
+            StatusCode::BAD_REQUEST,
+            format!("This server runs without images and video: {reason}. Send a text-only request."),
+            "invalid_request_error",
+            Some("no_mmproj_loaded"),
+            Some("messages".into()),
+        )
+    }
+
     /// Grammar-rejection (HTTP 400) — a malformed JSON schema or GBNF grammar
     /// was supplied in `response_format` or `tools` (Decision #6).
     pub fn grammar_error(detail: impl Into<String>) -> Self {

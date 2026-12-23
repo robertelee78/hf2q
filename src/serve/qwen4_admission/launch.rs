@@ -87,7 +87,7 @@ pub(in crate::serve) fn serve(
     let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
     check_glp(&files, &mut config)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
-    let (files, decision, reservation) = fit(files, path, &config, fixed, &mut notes)?;
+    let (files, decision, reservation) = fit(files, path, &config, fixed, args.mmproj.is_some(), &mut notes)?;
     drop(reservation);
     if args.experimental_qwen4_preflight {
         println!(
@@ -100,6 +100,9 @@ pub(in crate::serve) fn serve(
         );
         return Ok(());
     }
+    let images_off = notes.iter().find_map(|note| note.strip_prefix(IMAGES_OFF))
+        // The general answer already says how to give one.
+        .filter(|reason| !reason.starts_with("no projector")).map(str::to_owned);
     if !args.quiet {
         eprintln!("{}\n{}", describe(&files), decision.summary());
         for note in notes {
@@ -112,6 +115,7 @@ pub(in crate::serve) fn serve(
         id: id(path)?,
         path: path.to_owned(),
         quant: quant(&files),
+        images_off,
         files,
         context: decision.context_per_slot,
         peak: decision.bytes.peak,
@@ -162,8 +166,9 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         ..Default::default()
     };
     let companions::Found { files, mut notes } = open(&args.model, None)?;
+    let files = files.with_projector(None);
     let fixed = Fixed { context: true, slots: true };
-    let (files, decision, reservation) = fit(files, &args.model, &config, fixed, &mut notes)?;
+    let (files, decision, reservation) = fit(files, &args.model, &config, fixed, false, &mut notes)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],

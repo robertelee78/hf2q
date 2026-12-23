@@ -297,7 +297,10 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
+snapshot, turns images and video on; `--mmproj` chooses one. When memory is
+short, hf2q first shortens the context to 64K tokens and then starts without
+images, says how much memory they need, and refuses requests that hold one; with
+`--mmproj` it does not start without them. The model's draft
 (MTP) block makes answers faster when it is in the model or in a file next to
 it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
