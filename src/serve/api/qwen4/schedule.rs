@@ -185,7 +185,7 @@ impl Schedule<'_, '_> {
                         (place.cursor + grants[i] == decoder.req.prompt.len()).then_some(0)
                     }
                 },
-                draft: if reading || std::env::var_os("Q4NODRAFT").is_some() { // DBG
+                draft: if reading {
                     0
                 } else {
                     place.depth.min(left.saturating_sub(2))

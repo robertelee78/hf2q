@@ -162,8 +162,7 @@ impl Descriptor {
         let mut max_buffer_bytes = 0;
         let mut worker_stack_and_guard_bytes = 0;
         let mut cached_file_pages_bytes = 0;
-        // F_NOCACHE is applied to the dedicated, retained table member. Charge
-        // one unaligned I/O window per concurrent read, beyond its destination.
+        // Charge one unaligned I/O window per concurrent read, beyond its destination.
         let mut lanes = 1;
         let window = match placement {
             Placement::Cpu => {
@@ -196,9 +195,8 @@ impl Descriptor {
                 lanes = self.read_lanes(budget.page);
                 // Preserve the submitting thread allowance alongside the workers.
                 worker_stack_and_guard_bytes = (lanes + 1) * (pages(STACK) + budget.page);
-                // F_NOCACHE cannot evict pages warmed by verification. Budget
-                // every possible page touched by one repeated window, even
-                // when process disk counters suggest a partial cache miss.
+                // Rows come from the mapped file, whose pages the system can
+                // take back. Budget every page that one window can touch.
                 let offset = self.table.offset(0) as usize % budget.page;
                 let per_row = if offset % stored == 0 && budget.page % stored == 0 {
                     budget.page

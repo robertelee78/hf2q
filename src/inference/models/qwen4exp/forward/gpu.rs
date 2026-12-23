@@ -42,7 +42,7 @@ impl<'d> Gpu<'d> {
         let mut registry = KernelRegistry::new();
         registry.register_source("q4_attend_tensor", TENSOR);
         let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
-        let tensor = std::env::var_os("Q4NOTENSOR").is_none() /* DBG */ && tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
         Self {
             device,
             registry,
@@ -100,19 +100,6 @@ impl Pass<'_, '_> {
         let mut command = std::mem::replace(&mut self.encoder, next);
         command.commit();
         self.sent.push(command);
-        Ok(())
-    }
-
-    // DBG
-    pub fn stage(&mut self, label: &'static str) -> Result<()> {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var("Q4PROF").is_ok_and(|v| v == "2"));
-        if *ON {
-            let next = self.gpu.device.command_encoder()?;
-            let mut command = std::mem::replace(&mut self.encoder, next);
-            command.commit_labeled(label);
-            self.sent.push(command);
-        }
         Ok(())
     }
 
