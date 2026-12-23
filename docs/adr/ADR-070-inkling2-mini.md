@@ -86,7 +86,7 @@ Requirement: Read and write the established `inkling2_loop` tensor names. hf2q's
 
 Acceptance:
 
-- Unsloth UD-Q4_K_XL (17.6 GB) and ggml-org NVFP4 (17.6 GB) each complete a real multi-turn omp coding task with tools and prefix reuse.
+- Unsloth UD-Q4_K_XL (17.6 GB, the file at the repository's root, not those under `Mainline_Support` or `Old_Support`) and ggml-org NVFP4 (17.6 GB) each complete a real multi-turn omp coding task with tools. Cache reuse is recorded here and proven in A2.
 - Three separate checks. (1) hf2q's own preserved-value control still equals the official source values exactly. (2) Each public file is decoded independently, with its own scales, rounding and storage types, and hf2q's reader gives the same values. (3) With those decoded values, hf2q's layer outputs match the independent reference graph within B3's limits. Quality against the control is then measured end to end. An exact match between a public BF16 file and the source is claimed only for tensors whose source values BF16 can hold.
 - A file hf2q converts passes the same load path and answers correctly in a peer revision first shown to run the public files; that revision is recorded before the work starts.
 - The files tested are recorded by revision and SHA-256, starting with `unsloth/Inkling-2-Mini-GGUF@8078d149286eec7193795413b9e0643da6d11fa1` and `ggml-org/Inkling-2-Mini-GGUF@0bdc580634ceac4c4d921f452777bf44228de9af`.
@@ -108,14 +108,14 @@ Delivery boundary: Merged to main for v0.1.40.
 
 Outcome: A follow-up turn in omp starts quickly on Inkling, because the unchanged part of the conversation is not read again.
 
-Requirement: Find out why a real omp session reports no reuse. On 2026-12-22 the pinned omp 19.4.10 task ran on the G3 code, before and after the A1 port, and every follow-up reported `cached_tokens` 0 while the prompt grew from 4,815 to 6,905 tokens over unchanged leading messages. The same task on Flash-1214, Qwen 3.6, Qwen 3.8 and Gemma 4 reuses the prefix on every turn. First settle whether the state is not reused or only not reported, then correct that cause. G3's accepted tests stay, but they did not cover this client.
+Requirement: Find out why a real omp session reports no reuse. On 2026-12-22 the pinned omp 19.4.10 task ran on the G3 code and on a trial build of ADR-069 A1's port, and every follow-up reported `cached_tokens` 0 while the prompt grew from 4,815 to 6,905 tokens over unchanged leading messages. The same task on Flash-1214, Qwen 3.6, Qwen 3.8 and Gemma 4 reuses the prefix on every turn. First settle whether the state is not reused or only not reported, then correct that cause. G3's accepted tests stay, but they did not cover this client.
 
 Acceptance:
 
 - In the same omp task, every follow-up reports reuse of its unchanged prefix, and the server's own counters show that only the new tokens were read.
 - First-token time on follow-ups falls accordingly and is reported beside the run without reuse.
 - The generated text and tool calls equal a cold run at matching partitions.
-- It holds with one and four agents, after a restart, and with `--glp`, without mixing steered and unsteered state.
+- It holds with one and four agents and after a restart, and with `--glp` for one agent, without mixing steered and unsteered state. I5 repeats it with `--glp` and four agents.
 
 Validation: The real omp task on one hf2q-converted file and one public file from A1.
 
@@ -325,7 +325,7 @@ Validation: Actual quantizer/converter and owned graph consume the produced arti
 
 Ownership: hf2q quantization/calibration owner.
 
-Predecessors: C2, G1.
+Predecessors: A1, C2, G1; cross-ADR predecessor ADR-069 A1. Calibration research may start after the port; final conversions use A1's file layout.
 
 Priority: Medium.
 
@@ -435,7 +435,7 @@ Validation: Direct primitive microbenchmarks explain actual target consumer trac
 
 Ownership: hf2q performance owner with mlx-native kernel owner.
 
-Predecessors: G1, G2, G4, G5, B3.
+Predecessors: G1, G2, G4, G5, B3; cross-ADR predecessor ADR-069 A1.
 
 Priority: High.
 
@@ -547,7 +547,7 @@ Validation: Real unary/SSE visual/OCR/spatial task consumers, cached text→imag
 
 Ownership: hf2q image/serving owner.
 
-Predecessors: V1, G3, G4, S2.
+Predecessors: V1, G3, G4, S2; cross-ADR predecessor ADR-069 A1.
 
 Priority: High.
 
@@ -601,7 +601,7 @@ Outcome: Every applicable speculation mode preserves target semantics and state.
 
 Requirement: The earlier hold until target-only speed reached 1,000/75 tok/s ended with the v0.1.40 plan; this work proceeds once its predecessors are done. Integrate D1/D2b with common joint target verification, acceptance/rejection, canonical mismatch/bonus, sampling/grammar overlap, stop/length and atomic per-lane target/draft commit/restore.
 
-Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output preserves target law with owned target/draft RNG. All48 KV/conv entries, captures, full/ring draft contexts, GLP/graft state and grammar share one committed prefix. Rejection, stop inside block, cancellation, failure and cached-prefix reassignment preserve decoder continuity and never publish speculative-only tokens. Optional draft failure has visible qualified fallback; explicit selection cannot be ignored.
+Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output preserves target law with owned target/draft RNG. All48 KV/conv entries, captures, full/ring draft contexts, GLP state and grammar share one committed prefix (graft state follows in v0.1.41). Rejection, stop inside block, cancellation, failure and cached-prefix reassignment preserve decoder continuity and never publish speculative-only tokens. Optional draft failure has visible qualified fallback; explicit selection cannot be ignored.
 
 Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
 
@@ -719,13 +719,13 @@ Outcome: `--glp` steers Inkling identically on every route users reach, at full 
 
 Requirement: Extend I1 from serial and prefill routes to joint decode, draft verification, mixed steps, images and cached restore. This is the non-graft part formerly inside I4, and it is v0.1.40 work.
 
-Acceptance: Site captures agree across serial, prefill, mixed, joint, verification and image routes. With drafting on, committed tokens equal the same steered target with drafting off, with structured output on and off. Cached turns reuse steered state only under the same policy. The fast routes stay on with `--glp`, or the missing one is named with its cost.
+Acceptance: Site captures agree across serial, prefill, mixed, joint, verification and image routes. With drafting on, committed tokens equal the same steered target with drafting off, with structured output on and off. Cached turns, with one and four agents, reuse steered state and only under the same policy. The fast routes stay on with `--glp`, and the cost of each is reported; a missing one stays an open blocker for Q2.
 
 Validation: Real `serve --glp` with one and four agents, tools, an image turn and a restart, compared with drafting off.
 
 Ownership: hf2q GLP/Inkling graph owner.
 
-Predecessors: A1, I1, G5, D3, V2.
+Predecessors: A1, A2, I1, G5, D3, V2.
 
 Priority: High.
 
@@ -777,7 +777,7 @@ Delivery boundary: Reviewed exact-candidate Apple quality/performance verdict an
 
 Outcome: Supported users receive the fastest correct qualified profile automatically and truthful product documentation.
 
-Requirement: Defaults, automatic selection and flag removal are implemented before ADR-066 R13 and judged here on its candidate; approval merges that exact runtime state. Promote only Q1/Q2-qualified routes by exact family/geometry/effective tokenizer/storage/host/memory/context/slot/intervention capability, preserve overrides/kill switches, qualify advertised1M context on its host envelope, and update operation/gate matrices. Q3 works on the signed candidate and rehearses install, update and rollback; it does not publish.
+Requirement: Defaults, automatic selection and flag removal are implemented by ADR-066 R13 and judged here on its candidate. This story approves or rejects; ADR-066 R11 merges the candidate once, after both families are approved. Promote only Q1/Q2-qualified routes by exact family/geometry/effective tokenizer/storage/host/memory/context/slot/intervention capability, preserve overrides/kill switches, qualify advertised1M context on its host envelope, and update operation/gate matrices. Q3 works on the signed candidate and rehearses install, update and rollback; it does not publish.
 
 Acceptance: No enabling environment flags for eligible acceleration; no unstable online performance auto-tuning. Separate single/four-agent,cold/cached,image,quant and intervention profiles where evidence requires; partial/withheld defaults expose precise reasons. Optional acceleration withdrawal never discards independently qualified target routes, while explicit incompatible commitments fail. 1M quality/coherence/admission/memory and suffix/cancel/restore evidence passes on at least one declared supported envelope; release docs name per-slot/concurrency limits rather than imply four1M slots everywhere. Signed packed binary resolves published native checksum; expanded exact-architecture structured/agentic gates protect all existing families. Installation, update and rollback of the candidate preserve models and settings. Checks of the public GitHub, crates.io and website files belong to ADR-066 R11 and Q4.
 
@@ -789,7 +789,7 @@ Predecessors: Q1, Q2, N4.
 
 Priority: High.
 
-Delivery boundary: The pre-publication verdict, documentation and the signed candidate's exact runtime state merged to main, which applies the defaults and removes the flag there. ADR-066 R11 publishes v0.1.40 and Q4 checks the published files.
+Delivery boundary: The pre-publication verdict and documentation merged to main. ADR-066 R11 merges the runtime, publishes v0.1.40 and Q4 checks the published files.
 
 ### Q4. Verify published Inkling 2 Mini support
 

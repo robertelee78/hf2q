@@ -189,7 +189,7 @@ Acceptance:
 - No third-party prequant download, implicit imatrix or unchanged-body “lossless” claim satisfies conversion. Profile/model/cache identities stay distinct.
 Validation: Actual conversion outputs and teacher-forced/coding/media consumer comparisons with independent source-value and quality verdicts; held profiles remain experimental.
 Repository ownership: hf2q.
-Predecessors: C2, G2, B3.
+Predecessors: A1, A2, C2, G2, B3. Calibration research may start after A1; final conversions use A2's file layout.
 Priority: High.
 Delivery boundary: Profile implementation and exact-artifact qualification receipts merged to main.
 
@@ -299,7 +299,7 @@ Acceptance:
 - Semantic TTFT, cached-token/slack, peak ownership and cancellation/recovery pass; edited media/settings invalidate only incompatible state and never alias another conversation.
 Validation: Ordinary unary/SSE cold/cached consumers and exact long-context receipts with requested/admitted limits; model weights and large caches remain uncommitted.
 Repository ownership: hf2q.
-Predecessors: G3, L2, E3.
+Predecessors: A1, G3, L2, E3.
 Priority: High.
 Delivery boundary: Long-context and lifecycle qualification receipts merged to main.
 
@@ -381,7 +381,7 @@ Acceptance:
 - Client-visible history/usage excludes internal placeholders or cache artifacts; missing projectors and unsupported input forms produce explicit errors.
 Validation: Real OpenAI media unary/SSE and resumed coding-tool conversations versus pinned processor/reference, with cold/cached and four-client isolation controls.
 Repository ownership: hf2q.
-Predecessors: V0, V1, G3, E1, E2, E3.
+Predecessors: A1, V0, V1, G3, E1, E2, E3.
 Priority: High.
 Delivery boundary: Multimodal serving and source-bound quality/cache receipts merged.
 
@@ -510,8 +510,8 @@ Delivery boundary: Native graft execution and independent recovery/quality recei
 
 ### F4. Qualify the complete modifier/speculation matrix
 
-Outcome: GLP, GCD and KV-grafting remain functional together with every applicable qualified decoder.
-Requirement: Exercise modifiers individually and together with native MTP, each compatible external/proposal route and non-speculative controls; verify against the **modified** target policy, not unsteered/ungrafted logits.
+Outcome: GLP and GCD remain functional together with every applicable qualified decoder. KV-graft combinations are v0.1.41 work (F3).
+Requirement: Exercise modifiers individually and together with native MTP, each compatible external/proposal route and non-speculative controls; verify against the **modified** target policy, not unsteered logits.
 For v0.1.40 this covers GLP and GCD on every route, with the fast routes kept on under `--glp`; graft combinations follow F3.
 Acceptance:
 - Same-policy greedy decisions and constrained sampled law, exact reject/commit, zero/live/disable controls, media/tool-result continuations, four-agent isolation and cached/disk recovery hold.
@@ -555,7 +555,7 @@ Delivery boundary: Verdict on the candidate's automatic policy and exact-artifac
 ### Q3. Add protected family and feature release gates
 
 Outcome: Future releases cannot silently drop Qwen4 or regress existing families' key capabilities.
-Requirement: Give the final verdict on the ADR-066 R13 candidate. Its flag removal and gates were implemented before the freeze; approval merges that exact runtime state. Extend the production/r2c/agentic/cache/speculation/GLP/graft matrices with exact Qwen4 artifacts and qualified modes; preserve every previously supported family's gates and model identities. Integrate canonical launcher/preflight and supervisor cleanup.
+Requirement: Give the final verdict on the ADR-066 R13 candidate. Its flag removal and gates were implemented by R13 before the freeze. This story approves or rejects; ADR-066 R11 merges the candidate once, after both families are approved. The production, r2c, agentic, cache, speculation, GLP and GCD matrices cover Qwen4 (grafts are v0.1.41). Prepare and merge the user documentation from qualification evidence before publication; preserve every previously supported family's gates and model identities. Integrate canonical launcher/preflight and supervisor cleanup.
 Acceptance:
 - Exact packed clean-registry candidate passes required static/hosted/native/real-artifact gates with no wrong-family substitution, ignored hardware evidence or weakened thresholds.
 - Modifier combinations, cached draft continuity and four-agent physical execution are proven at their real consumer boundary; unfinished/new profiles remain gated rather than globally opened.
@@ -563,14 +563,14 @@ Validation: Protected release qualification of the exact candidate and artifact 
 Repository ownership: hf2q/integration owner.
 Predecessors: Q2.
 Priority: High.
-Delivery boundary: Release gates, the pre-publication verdict on the signed candidate and that candidate's exact runtime state merged, which removes the flag on main. ADR-066 R11 waits for it.
+Delivery boundary: The pre-publication verdict on the signed candidate and the documentation merged. ADR-066 R11 waits for it and merges the runtime.
 
 ### Q4. Document and publish qualified Qwen4 support
 
 Outcome: Users receive the qualified complete feature surface with honest hardware/profile limits.
-Requirement: Update README, architecture/onboarding, ADR-017/062 family status/controls, ADR-053/054/059/067 feature tables and shipping contract only from qualification evidence; follow ADR-061 packaging/install/update/release procedures.
+Requirement: Check the documentation that Q3 prepared (README, architecture/onboarding, ADR-017/062 family status/controls, ADR-053/054/059/067 feature tables and shipping contract) against the published binary; follow ADR-061 packaging/install/update/release procedures.
 Acceptance:
-- Published documentation distinguishes source-preserving and reduced profiles, media/context/slot limits, each draft/GLP/graft compatibility and known quality effects; no unsupported dense/Flash-Next models or unpublished native pins are advertised.
+- Published documentation distinguishes source-preserving and reduced profiles, media/context/slot limits, each draft/GLP/GCD compatibility and known quality effects, and says that KV grafts come later; no unsupported dense/Flash-Next models or unpublished native pins are advertised.
 - ADR-066 R11 publishes; this story then installs the published v0.1.40 and repeats Qwen4's ordinary-use run.
 - The published non-draft release contains the independently accepted implementation with website/install/update proof. Reviewed ADRs or a merged converter are not shipped model support.
 Validation: Reader walkthrough of actual supported commands plus exact published binary install/update and representative ordinary-serving consumers under ADR-061; retain explicitly skipped hardware evidence as unqualified, never accepted.
