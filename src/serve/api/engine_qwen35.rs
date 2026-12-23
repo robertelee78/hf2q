@@ -5997,6 +5997,8 @@ pub(crate) struct Qwen35DecodeState {
     /// all proposers so no new proposal can overtake an already verified SSE
     /// token.
     pending_speculation_output: VecDeque<u32>,
+    /// Log-prob records of the queued DFlash2 output, in its order.
+    pending_logprobs: VecDeque<TokenLogprobRecord>,
     terminal_after_pending: bool,
     /// MTP is admitted only after this generation has an ordinary target
     /// timing baseline and remains enabled only while equivalent output cost
@@ -6412,6 +6414,8 @@ struct Qwen35SpecSemanticState {
     tool_splitter: Option<ToolCallSplitter>,
     text_decoder: super::token_text::TokenTextDecoder,
     thinking_budget: Option<Qwen35ThinkingBudgetState>,
+    /// One record per observed token of a request that asked for log-probs.
+    logprobs: Vec<TokenLogprobRecord>,
 }
 
 impl Qwen35SpecSemanticState {
@@ -6425,6 +6429,7 @@ impl Qwen35SpecSemanticState {
             tool_splitter: state.tool_splitter.clone(),
             text_decoder: state.text_decoder.clone(),
             thinking_budget: state.thinking_budget.clone(),
+            logprobs: Vec::new(),
         }
     }
 
@@ -6455,9 +6460,17 @@ impl Qwen35SpecSemanticState {
             .as_mut()
             .and_then(Qwen35ThinkingBudgetState::next_forced_token)
             .map(|(token, _)| token);
-        let token = match (forced, source) {
-            (Some(forced), _) => forced,
-            (None, Qwen35DecisionSource::Argmax(token)) => token,
+        let (token, logprob) = match (forced, source) {
+            // Not sampled: the record the ordinary path gives it.
+            (Some(forced), _) => (
+                forced,
+                params.logprobs.then(|| TokenLogprobRecord {
+                    token_id: forced,
+                    logprob: 0.0,
+                    top: Vec::new(),
+                }),
+            ),
+            (None, Qwen35DecisionSource::Argmax(token)) => (token, None),
             (None, Qwen35DecisionSource::Logits(logits)) => {
                 sample_logits_qwen35_constrained(
                     logits,
@@ -6465,9 +6478,8 @@ impl Qwen35SpecSemanticState {
                     &self.sampling_history,
                     self.grammar_runtime.as_ref(),
                     &qwen.eos_token_ids,
-                    false,
+                    params.logprobs,
                 )?
-                .0
             }
         };
         #[cfg(test)]
@@ -6494,6 +6506,7 @@ impl Qwen35SpecSemanticState {
             return Ok(Qwen35CanonicalDecision { token, terminal });
         }
 
+        self.logprobs.extend(logprob);
         self.generated_tokens.push(token);
         qwen35_observe_sampling_history(&mut self.sampling_history, token);
         let fragment = self.text_decoder.push(&qwen.tokenizer, token);
@@ -6812,6 +6825,7 @@ impl Qwen35DecodeState {
             history_lookup,
             shadow_draft,
             pending_speculation_output: VecDeque::new(),
+            pending_logprobs: VecDeque::new(),
             terminal_after_pending: false,
             mtp_cost: cost_model.map_or_else(SpeculationCostController::new, |model| {
                 SpeculationCostController::modelled(model.mtp_round)
@@ -7123,11 +7137,6 @@ impl Qwen35DecodeState {
         if let Some(reason) = request_dflash2_exclusion(true,
             !self.params.pictures.is_empty(), self.decode_position_base != self.prompt_len) {
             return Err(reason);
-        }
-        // A verified window keeps no record per token, so a request that asked
-        // for log-probs would get only the first token's.
-        if self.want_logprobs {
-            return Err(DFlash2Refusal::UnsupportedSemantics);
         }
         if let Qwen35DraftPrefix::TargetOnly(reason) = self.draft_prefix {
             return Err(reason);
@@ -8035,6 +8044,11 @@ impl Qwen35DecodeState {
             });
         }
         self.generated_tokens.push(token);
+        if let (Some(values), Some(record)) =
+            (self.logprobs_vec.as_mut(), self.pending_logprobs.pop_front())
+        {
+            values.push(record);
+        }
         qwen35_observe_sampling_history(&mut self.sampling_history, token);
         self.next_token = token;
         let fragment = self.text_decoder.push(&qwen.tokenizer, token);
