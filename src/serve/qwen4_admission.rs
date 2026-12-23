@@ -191,6 +191,10 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl Refused {
+    fn over_kv_budget(&self) -> bool {
+        self.decision.limits.kv_ceiling.is_some_and(|cap| self.decision.bytes.all_slots_committed > cap)
+    }
+
     fn without_images(&self) -> String {
         let (limits, peak) = (&self.decision.limits, self.decision.bytes.peak);
         let limit = limits.effective_peak_limit;
@@ -203,7 +207,7 @@ impl Refused {
         } else {
             "more than the memory budget for models"
         };
-        format!("the projector does not fit in memory beside this model; images need {more:.1} GiB {what}")
+        format!("the projector does not fit in memory beside this model; images need {more:.1} GiB {what}, with a context of {} tokens", self.decision.context_per_slot)
     }
 }
 
@@ -406,7 +410,7 @@ fn fit_any(
             let shared = Arc::new(files.with_draft(file)?);
             match admit(&shared, path, config, fixed, None, enough) {
                 Ok((decision, reservation)) => return Ok((shared, decision, reservation)),
-                Err(error) => tight = Some(error.downcast::<Refused>()?.decision.context_per_slot),
+                Err(error) => tight = Some(error.downcast::<Refused>()?),
             }
             files = own(shared)?;
             draft = files.drop_draft();
@@ -417,7 +421,9 @@ fn fit_any(
                 if let Some(tight) = tight {
                     notes.retain(|note| !note.starts_with("Drafting:"));
                     notes.push(format!(
-                        "Drafting: off; the draft (MTP) block does not fit in memory with {tight} tokens of context; without it the context is {} tokens",
+                        "Drafting: off; the draft (MTP) block does not fit in {} with {} tokens of context; without it the context is {} tokens",
+                        if tight.over_kv_budget() { "the KV cache budget" } else { "memory" },
+                        tight.decision.context_per_slot,
                         decision.context_per_slot
                     ));
                 }
@@ -427,10 +433,9 @@ fn fit_any(
         };
         files = own(shared)?;
         // Only a lack of memory can be helped by leaving the images out.
-        let limits = &refused.decision.limits;
         if files.projector().is_none()
-            || refused.decision.bytes.peak <= limits.effective_peak_limit
-            || limits.kv_ceiling.is_some_and(|cap| refused.decision.bytes.all_slots_committed > cap)
+            || refused.decision.bytes.peak <= refused.decision.limits.effective_peak_limit
+            || refused.over_kv_budget()
         {
             return Err(refused.into());
         }
