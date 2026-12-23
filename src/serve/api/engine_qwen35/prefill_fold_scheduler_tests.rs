@@ -554,7 +554,7 @@ fn a_live_append_discards_its_target_child_without_copying_or_replacing_the_draf
     let mut store = anchor_store::Qwen35AnchorStore::new(1).unwrap();
     let id = store.stage(1, anchor_store::Qwen35Anchor {
         id: 0, request: 1, prompt_tokens: parent.prompt_tokens, kv: parent.kv,
-        prefill_logits: parent.prefill_logits, vision_fingerprint: None,
+        prefill_logits: parent.prefill_logits, pictures: Default::default(),
         spec: parent.spec, draft: parent.draft, discard_only: false,
         draft_prefix: parent.draft_prefix,
     }).unwrap();
@@ -565,7 +565,7 @@ fn a_live_append_discards_its_target_child_without_copying_or_replacing_the_draf
     assert!(qwen.dflash2.as_mut().unwrap().align_lane_prefix(SLOT.0 as usize, &next));
     store.stage(2, anchor_store::Qwen35Anchor {
         id: 0, request: 2, prompt_tokens: child.prompt_tokens, kv: child.kv,
-        prefill_logits: child.prefill_logits, vision_fingerprint: None,
+        prefill_logits: child.prefill_logits, pictures: Default::default(),
         spec: child.spec, draft: child.draft, discard_only: true,
         draft_prefix: child.draft_prefix,
     }).unwrap();
@@ -687,7 +687,7 @@ fn sampled_logprob_requests_keep_paired_native_cached_continuation_and_canonical
         let mut store = anchor_store::Qwen35AnchorStore::new(1).unwrap();
         let id = store.stage(1, anchor_store::Qwen35Anchor {
             id: 0, request: 1, prompt_tokens: checkpoint.prompt_tokens, kv: checkpoint.kv,
-            prefill_logits: checkpoint.prefill_logits, vision_fingerprint: None,
+            prefill_logits: checkpoint.prefill_logits, pictures: Default::default(),
             spec: checkpoint.spec, draft: checkpoint.draft, discard_only: false,
             draft_prefix: checkpoint.draft_prefix,
         }).unwrap();

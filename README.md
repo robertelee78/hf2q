@@ -342,35 +342,28 @@ For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop
 with the local HF directory to check the main, vision and bundled draft
 headers together. `info` also accepts its metadata-only catalog GGUF.
 
-To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
+Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
 ```bash
 export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant inkling2-source-preserved -o inkling.hf2q.json
-hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
-```
-
-`--dry-run` reports the plan without writing or verifying payloads. Conversion
-checks the official weights, uses at most 4 MiB of tensor staging in addition
-to the catalog, tokenizer and I/O buffers, and publishes all three files together.
-Repeat the same command to verify and reuse a matching bundle; it never overwrites
-a stale one. `info` checks local member and tensor digests, not the HF source.
-The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
-This is not a generic peer export or an inference qualification.
-
-For an ordinary Inkling GGUF, use the experimental public-file path instead:
-
-```bash
-export HF2Q_UNSAFE_EXPERIMENTS=1
-hf2q convert "$SOURCE" --experimental-family inkling2_loop \
-  --quant NVFP4 --text-only -o inkling.gguf
+hf2q convert thinkingmachines/Inkling-2-Mini --quant q4_k_m -o inkling.gguf
 hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
 MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
-`--quant Q8_0` is also supported. Conversion is native Rust; the resulting
-GGUF is separate from the source-preserved bundle. Serving also accepts
+A local copy of the source works too: `hf2q convert "$SOURCE" --quant q4_k_m -o inkling.gguf`.
+The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
+and those of layers 20-23 in 8 bits.
+
+| `--quant` | Experts, layers 0-19 | Experts, layers 20-23 | Other large matrices |
+|---|---|---|---|
+| `q8_0` | Q8_0 | Q8_0 | Q8_0 |
+| `nvfp4` | kept as they are | Q8_0 | Q8_0 |
+| `q4_k_m` | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
+
+`hf2q convert` says which tensors it kept. The vision projector goes to
+`NAME-mmproj.gguf` beside the model, with every source value kept, and is found
+there automatically; `--text-only` leaves it out. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.
@@ -728,8 +721,8 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
 # full forward; changing execution can change outputs and invalidates prefixes.
-# Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
-# per chat request). Requires mmproj.gguf in this exact split generation.
+# Add VISION_MODE=on for OpenAI image_url parts (PNG or JPEG). Requires
+# mmproj.gguf in this exact split generation.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \

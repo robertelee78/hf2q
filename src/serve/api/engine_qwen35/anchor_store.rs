@@ -10,6 +10,7 @@ use crate::inference::models::qwen35::kv_cache::{
     HybridKvSlotAnchor, HybridKvSlotSpillRestoreReceipt,
 };
 use crate::inference::spec_decode::dflash2::runtime::{DFlash2LaneCheckpoint, DFlash2Runtime};
+use crate::inference::vision::PromptPictures;
 use std::sync::Arc;
 
 pub(in crate::serve::api) type DraftRestore<'a> =
@@ -42,7 +43,7 @@ pub(in crate::serve::api) struct Qwen35Anchor {
     pub prompt_tokens: Vec<u32>,
     pub kv: HybridKvSlotAnchor,
     pub prefill_logits: Vec<f32>,
-    pub vision_fingerprint: Option<[u8; 32]>,
+    pub pictures: PromptPictures,
     pub spec: Option<Qwen35SpecPrefixBoundary>,
     pub draft: Option<Arc<DFlash2LaneCheckpoint>>,
     /// Pending target capture retained only for lifecycle accounting. It can
@@ -528,15 +529,14 @@ impl Qwen35AnchorStore {
     pub fn deepest_prefix_of(
         &self,
         prompt: &[u32],
-        vision_fingerprint: Option<[u8; 32]>,
-        text_anchor_reuse_limit: Option<usize>,
+        pictures: &PromptPictures,
     ) -> Option<&Qwen35Anchor> {
-        self.deepest_prefix_for_route(prompt, vision_fingerprint, text_anchor_reuse_limit, false)
+        self.deepest_prefix_for_route(prompt, pictures, false)
     }
 
     pub fn deepest_prefix_for_route(
-        &self, prompt: &[u32], vision_fingerprint: Option<[u8; 32]>,
-        text_anchor_reuse_limit: Option<usize>, require_paired: bool,
+        &self, prompt: &[u32], pictures: &PromptPictures,
+        require_paired: bool,
     ) -> Option<&Qwen35Anchor> {
         if self.poisoned {
             return None;
@@ -544,11 +544,10 @@ impl Qwen35AnchorStore {
         self.committed
             .iter()
             .filter(|anchor| {
-                super::super::engine::qwen35_anchor_vision_compatible(
-                    anchor.vision_fingerprint,
+                super::super::engine::qwen35_state_fits(
+                    &anchor.pictures,
                     anchor.prompt_tokens.len(),
-                    vision_fingerprint,
-                    text_anchor_reuse_limit,
+                    pictures,
                 ) && !anchor.prompt_tokens.is_empty()
                     && (!require_paired || anchor.draft_prefix.maintained())
                     && prompt.starts_with(&anchor.prompt_tokens)
@@ -1075,7 +1074,7 @@ mod tests {
             prompt_tokens: (0..depth).map(|i| seed + i as u32).collect(),
             kv: HybridKvSlotAnchor::test_stub(depth),
             prefill_logits: vec![seed as f32],
-            vision_fingerprint: None,
+            pictures: Default::default(),
             spec: None,
             draft: None,
             discard_only: false,
@@ -1137,7 +1136,7 @@ mod tests {
         for (request, depth) in [(1, 2), (2, 4), (3, 6)] {
             store.stage(request, anchor(depth, request, 7)).unwrap();
             assert!(store
-                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], None, None)
+                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], &Default::default())
                 .is_none_or(|a| a.prompt_tokens.len() < depth));
             store.commit(request, true).unwrap();
         }
@@ -1178,7 +1177,7 @@ mod tests {
             assert!(store.pending.is_none());
             assert_eq!(store.committed().len(), 1);
             assert!(store.anchor(prediction_id).is_none());
-            let parent = store.deepest_prefix_of(&next_turn, None, None)
+            let parent = store.deepest_prefix_of(&next_turn, &Default::default())
                 .expect("an auxiliary prediction must not evict the conversation checkpoint");
             assert_eq!(parent.id, parent_id);
             assert_eq!(parent.prompt_tokens, conversation);
@@ -1234,7 +1233,7 @@ mod tests {
         store.stage(3, anchor(10, 3, 7)).unwrap();
         assert!(store.discard_pending(3));
         assert_eq!(
-            store.deepest_prefix_of(&[7, 8, 9, 10, 99], None, None)
+            store.deepest_prefix_of(&[7, 8, 9, 10, 99], &Default::default())
                 .expect("cancelling the returning main must preserve its restored parent").id,
             parent_id,
         );
@@ -1247,8 +1246,8 @@ mod tests {
         store.commit(1, false).unwrap();
         let replacement = store.stage(2, anchor(8, 2, 99)).unwrap();
         assert!(store.commit(2, false).unwrap());
-        assert!(store.deepest_prefix_of(&[7, 8, 9, 10, 99], None, None).is_none());
-        assert_eq!(store.deepest_prefix_of(&[99, 100, 101, 102, 103, 104, 105, 106], None, None).unwrap().id, replacement);
+        assert!(store.deepest_prefix_of(&[7, 8, 9, 10, 99], &Default::default()).is_none());
+        assert_eq!(store.deepest_prefix_of(&[99, 100, 101, 102, 103, 104, 105, 106], &Default::default()).unwrap().id, replacement);
     }
 
     #[test]
@@ -1262,7 +1261,7 @@ mod tests {
         assert_eq!(store.committed().len(), 2);
         assert_eq!(
             store
-                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], None, None)
+                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], &Default::default())
                 .unwrap()
                 .prompt_tokens
                 .len(),

@@ -116,12 +116,6 @@ impl SharedHead {
             && super::gpu_ffn::prepared_mm_runs()
     }
 
-    /// Whether the planes have been prepared.
-    #[cfg(test)]
-    pub(crate) fn is_prepared(&self) -> bool {
-        self.prepared.get().is_some()
-    }
-
     /// The planes of `weight`, preparing them on first use. Fails if the
     /// model's head was replaced after they were prepared.
     pub(crate) fn get_or_prepare(

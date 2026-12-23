@@ -1,7 +1,7 @@
 use super::plan::{Entry, Source, Transform};
 use super::*;
 use crate::convert::arch::inkling2_loop::catalog::Dtype;
-use crate::quantize::ggml_quants::q8_0;
+use crate::quantize::ggml_quants::{q4_k, q8_0};
 use mlx_native::gguf::inkling::ExpertCodec;
 use std::os::unix::fs::FileExt;
 
@@ -80,13 +80,30 @@ fn emit_values(
     width: usize,
     values: &[f32],
 ) -> Result<()> {
-    if kind == GgmlType::Q8_0 {
-        writer.write_tensor_payload_chunk(index, &q8_0::quantize(values, width, None)?)?;
-    } else {
+    match kind {
         // Typed host F32 is little endian on all supported Apple Silicon targets.
-        writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?;
+        GgmlType::F32 => {
+            writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?
+        }
+        // Only for BF16 sources, whose values come back exactly.
+        GgmlType::BF16 => {
+            let bytes = values
+                .iter()
+                .flat_map(|&value| half::bf16::from_f32(value).to_le_bytes())
+                .collect::<Vec<_>>();
+            writer.write_tensor_payload_chunk(index, &bytes)?
+        }
+        _ => writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?,
     }
     Ok(())
+}
+
+fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
+    Ok(match kind {
+        GgmlType::Q4_K => q4_k::quantize(values, width, None),
+        GgmlType::Q8_0 => q8_0::quantize(values, width, None)?,
+        _ => anyhow::bail!("Inkling conversion does not write {kind:?} matrices"),
+    })
 }
 
 pub(super) fn stream(
@@ -154,6 +171,19 @@ fn dense(
 ) -> Result<()> {
     let width = entry.dims[0] as usize;
     let rows = entry.dims[1..].iter().product::<u64>() as usize;
+    if let Transform::Patches = transform {
+        let mut values = vec![0.; width * rows];
+        let mut raw = vec![0; if dtype == Dtype::BF16 { values.len() * 2 } else { 0 }];
+        reader.values(name, dtype, 0, &mut raw, &mut values)?;
+        let pixels = width * entry.dims[1] as usize;
+        let mut output = vec![0.; values.len()];
+        for (planes, patch) in output.chunks_exact_mut(3 * pixels).zip(values.chunks_exact(3 * pixels)) {
+            for (at, value) in planes.iter_mut().enumerate() {
+                *value = patch[3 * (at % pixels) + at / pixels];
+            }
+        }
+        return emit_values(writer, index, entry.kind, width, &output);
+    }
     if let Transform::Transpose {
         rows: source_rows,
         cols,
@@ -222,7 +252,8 @@ fn expert(
     let mut codes = vec![0; BATCH * step * code_bytes];
     let mut scales = vec![0; BATCH * step * scale_bytes];
     let mut packed = vec![0; BATCH * step * source_stride];
-    let mut values = if entry.kind == GgmlType::Q8_0 {
+    let reencode = entry.kind != GgmlType::NVFP4;
+    let mut values = if reencode {
         vec![0.; BATCH * step * width]
     } else {
         Vec::new()
@@ -258,13 +289,13 @@ fn expert(
                     &scales[row * scale_bytes..][..scale_bytes],
                     wire,
                 )?;
-                if entry.kind == GgmlType::Q8_0 {
+                if reencode {
                     codec.decode_row(wire, &mut values[target * width..][..width])?;
                 }
             }
             let quantized;
-            let output = if entry.kind == GgmlType::Q8_0 {
-                quantized = q8_0::quantize(&values[..physical_rows * width], width, None)?;
+            let output = if reencode {
+                quantized = quantize(entry.kind, &values[..physical_rows * width], width)?;
                 quantized.as_slice()
             } else {
                 &packed[..physical_rows * source_stride]
