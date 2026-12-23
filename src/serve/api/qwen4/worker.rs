@@ -43,8 +43,10 @@ pub(super) struct Place {
     /// Its rows in the next window.
     pub tokens: Vec<Token>,
     pub features: Features,
-    /// What the draft block expects after the last sampled token.
+    /// What may come after the last sampled token.
     pub proposals: Vec<u32>,
+    /// They are from earlier in the conversation, not from the draft block.
+    pub copied: bool,
     /// How far it looks ahead.
     pub depth: usize,
 }
@@ -81,10 +83,12 @@ impl<'d> Lane<'d> {
     /// and a single row. A kernel that does not build stops the start, and the
     /// first request does not wait for the compiler.
     fn warm(&mut self, context: usize, stop: &AtomicBool) -> Result<()> {
-        let long = 2100.min(self.table.charge().envelope.tokens).min(context / 2);
+        let ahead = PROPOSALS.min(context.saturating_sub(2));
+        let most = self.table.charge().envelope.tokens.min(context - ahead - 1);
+        let long = most.min(2100);
         let mut cache = self.conversations.blank(self.device, long + 32)?;
         let mut start = 0;
-        for (rows, proposed) in [(long, 0), (1 + PROPOSALS, PROPOSALS), (1, 0)] {
+        for (rows, proposed) in [(long, 0), (1 + ahead, ahead), (1, 0)] {
             let tokens: Vec<_> = (start as u32..(start + rows) as u32)
                 .map(|at| Token {
                     id: 0,
@@ -105,7 +109,7 @@ impl<'d> Lane<'d> {
             };
             let kept = self
                 .graph
-                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some(1)))?;
+                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some((1, Vec::new()))))?;
             start += kept[0].rows;
         }
         Ok(())
@@ -121,6 +125,7 @@ impl<'d> Lane<'d> {
             tokens: Vec::new(),
             features: Features::default(),
             proposals: Vec::new(),
+            copied: false,
             depth: 3,
         }))
     }
@@ -136,6 +141,7 @@ pub(super) fn run(
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
+    lane.conversations.save(true);
     runtime.reservation.teardown_marker().begin();
     // Reverse declaration order drops lane and device before the reservation.
     result
