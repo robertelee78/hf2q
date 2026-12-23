@@ -251,13 +251,14 @@ impl Profile<'_> {
             .kv_limit
             .unwrap_or(0)
             .saturating_sub(all_slots_committed);
-        // Not measured high-water marks. One shared graph workspace, a bounded
-        // media tile, target + draft F32 logits and one host sampling copy,
+        // Not measured high-water marks. One shared graph workspace,
+        // target + draft F32 logits and one host sampling copy,
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            // One decoded image and the features of one image per slot.
+            media_workspace: if self.weights.projector == 0 { 0 } else { 1 << 30 },
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             slot_spill: self.spill,

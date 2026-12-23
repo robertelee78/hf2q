@@ -49,6 +49,11 @@ impl<'a> Vision<'a> {
     ) -> Result<()> {
         features.image.clear();
         features.video.clear();
+        // Prompt rows only move forward. Keep no image that is behind them.
+        features.sources.retain(|&source, _| {
+            let mut spans = media.spans.iter().filter(|s| s.source == source);
+            spans.any(|s| s.pads.end > window.start)
+        });
         for span in &media.spans {
             let pads = span.pads.start.max(window.start)..span.pads.end.min(window.end);
             if pads.is_empty() {
@@ -61,10 +66,12 @@ impl<'a> Vision<'a> {
                     self.tower = Some(Tower::load(projector, Arithmetic::Bf16)?);
                 }
                 let tower = self.tower.as_mut().context("no Qwen4 image encoder")?;
-                features.sources.insert(span.source, tower.forward(&source.pixels)?);
+                features
+                    .sources
+                    .insert(span.source, source.with_pixels(|p| tower.forward(p))?);
             }
             let encoded = &features.sources[&span.source];
-            let width = encoded.len() / source.pixels.tokens();
+            let width = encoded.len() / source.tokens();
             let first = span.rows.start + pads.start - span.pads.start;
             let rows = encoded
                 .get(first * width..(first + pads.len()) * width)

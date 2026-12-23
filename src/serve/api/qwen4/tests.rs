@@ -462,13 +462,9 @@ async fn ordinary_http_rejects_bad_controls_and_cancels_queued_stream() -> Resul
         .timeout(std::time::Duration::from_secs(5))
         .build()?;
     for fields in [
-        json!({"reasoning_effort":"medium"}),
         json!({"reasoning_effort":42}),
         json!({"reasoning_effort":"off","reasoning":{"enabled":true}}),
-        json!({"hf2q_enable_thinking":true,"chat_template_kwargs":{"enable_thinking":false}}),
-        json!({"enable_thinking":false,"reasoning_effort":"xhigh"}),
         json!({"reasoning":{"effort":"low"},"reasoning_effort":"high"}),
-        json!({"preserve_thinking":true,"chat_template_kwargs":{"preserve_thinking":false}}),
         json!({"grammar":"root ::= <[248320]>"}),
         json!({"json_schema":{"type":"object"},"stop":"x"}),
         json!({"tools":definitions(),"tool_choice":{"type":"function","function":{"name":"missing"}}}),

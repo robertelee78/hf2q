@@ -9,6 +9,7 @@ use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
 use crate::serve::api::{
     gcd_policy,
     grammar::{request as constraints, GrammarRuntime},
+    reasoning_controls::{reasoning_controls_from_request, EffortLevel},
     schema::{ApiError, ChatCompletionRequest, OverflowPolicy, ToolChoiceValue},
     state::ServerConfig,
 };
@@ -44,63 +45,47 @@ struct Controls {
 }
 
 impl Controls {
-    fn effort(&mut self, raw: &Value, key: &str) -> Result<(), ApiError> {
-        let value = match raw.as_str() {
-            Some("off") => Effort::Off,
-            Some("low") => Effort::Low,
-            Some("high") => Effort::High,
-            Some("xhigh") => Effort::Xhigh,
-            _ => return Err(invalid(key, "Qwen4 effort must be off, low, high or xhigh")),
-        };
-        merge(&mut self.effort, Some(value), key)
+    /// The fields every family understands, with their usual meaning.
+    fn parse(req: &ChatCompletionRequest) -> Result<Self, ApiError> {
+        let shared = reasoning_controls_from_request(req, None)
+            .map_err(|e| invalid(e.param, e.message))?;
+        Ok(Self {
+            effort: shared.effort.map(Effort::from),
+            enabled: shared.enabled,
+            preserve: None,
+            budget: shared.budget,
+        })
     }
 
-    fn parse(req: &ChatCompletionRequest) -> Result<Self, ApiError> {
-        let mut c = Self {
-            enabled: req.hf2q_enable_thinking,
-            budget: req.thinking_token_budget,
-            ..Self::default()
-        };
-        if let Some(value) = req.reasoning_effort.as_ref() {
-            c.effort(value, "reasoning_effort")?;
-        }
-        if let Some(nested) = req.reasoning.as_ref() {
-            if let Some(value) = nested.effort.as_ref() {
-                c.effort(value, "reasoning.effort")?;
-            }
-            merge(&mut c.enabled, nested.enabled, "reasoning.enabled")?;
-            merge(&mut c.budget, nested.max_tokens, "reasoning.max_tokens")?;
-        }
-        for (key, value, template) in req.extra.iter().map(|(k, v)| (k, v, false)).chain(
-            req.chat_template_kwargs
-                .iter()
-                .flatten()
-                .map(|(k, v)| (k, v, true)),
-        ) {
-            match key.as_str() {
-                "reasoning_effort" => c.effort(value, key)?,
-                "enable_thinking" | "preserve_thinking" => {
-                    let dst = if key == "enable_thinking" {
-                        &mut c.enabled
-                    } else {
-                        &mut c.preserve
-                    };
-                    merge(
-                        dst,
-                        Some(
-                            value
-                                .as_bool()
-                                .ok_or_else(|| invalid(key, "expected boolean"))?,
-                        ),
-                        key,
-                    )?;
+    /// Template settings count only where no request field has spoken: agents
+    /// send them for every engine at once. Unknown ones are for other engines.
+    fn template(&mut self, req: &ChatCompletionRequest) {
+        for (key, value) in req
+            .extra
+            .iter()
+            .chain(req.chat_template_kwargs.iter().flatten())
+        {
+            let decided = self.enabled.is_some() || self.effort.is_some();
+            match (key.as_str(), value.as_bool()) {
+                ("enable_thinking" | "thinking", Some(on)) if !decided => self.enabled = Some(on),
+                ("preserve_thinking", Some(on)) => self.preserve = Some(on),
+                ("reasoning_effort", None) if !decided => {
+                    self.effort = value.as_str().and_then(EffortLevel::parse).map(Effort::from);
                 }
-                "n" if !template && value.as_u64() == Some(1) => (),
-                "user" if !template && value.is_string() => (),
-                _ => return Err(invalid(key, "unsupported Qwen4 request field")),
+                _ => (),
             }
         }
-        Ok(c)
+    }
+}
+
+impl From<EffortLevel> for Effort {
+    fn from(level: EffortLevel) -> Self {
+        match level {
+            EffortLevel::Off => Self::Off,
+            EffortLevel::Low => Self::Low,
+            EffortLevel::Medium | EffortLevel::High | EffortLevel::Numeric(_) => Self::High,
+            EffortLevel::Max => Self::Xhigh,
+        }
     }
 }
 
@@ -249,6 +234,9 @@ fn prepare_inner(
             "Qwen4 requires reject on overflow",
         ));
     }
+    if req.extra.get("n").is_some_and(|n| n.as_u64() != Some(1)) {
+        return Err(invalid("n", "Qwen4 returns one choice per request"));
+    }
     let mut controls = Controls::parse(&req)?;
     gcd_policy::apply_gcd_policy(config, &mut req)?;
     // A trusted injected grammar starts at token zero. A contrary explicit
@@ -258,6 +246,7 @@ fn prepare_inner(
         req.hf2q_enable_thinking,
         "hf2q_enable_thinking",
     )?;
+    controls.template(&req);
     let choice = constraints::validate_tool_request(&req).map_err(grammar_error)?;
     let compiled =
         constraints::compile_bound_output(&req, &choice, vocab).map_err(grammar_error)?;
