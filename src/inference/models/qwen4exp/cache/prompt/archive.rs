@@ -6,7 +6,7 @@ mod store;
 use super::{whole, Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{Plan, Token};
 use anyhow::{ensure, Context, Result};
-use image::{Part, PAGE};
+use image::{Part, CUTS, PAGE};
 use sha2::{Digest, Sha256};
 use std::{cell::RefCell, io::Write, path::Path, rc::Rc};
 use store::{Hash, Index, Store};
@@ -163,10 +163,44 @@ impl Journal {
         self.ahead = bytes;
     }
 
-    /// Make room for a prompt of `rows` rows before it is read.
-    pub(crate) fn reserve(&mut self, plan: &Plan, rows: usize) -> Result<()> {
+    /// Take back the place on disk that this conversation had before it left
+    /// its slot: the one whose last prompt is among the `cached` rows of `want`.
+    fn reclaim(&mut self, plan: &Plan, want: &[u8], cached: usize) -> Result<()> {
+        let known = |n: usize, id: Hash| {
+            let end = n * Token::BYTES;
+            (1..=cached).contains(&n) && <Hash>::from(Sha256::digest(&want[..end])) == id
+        };
+        let mut best: Option<(usize, usize, Vec<Hash>)> = None;
+        for root in self.store.roots()? {
+            let Index { cuts, ids, .. } = root.index;
+            if root.index.plan != plan.fingerprint() {
+                continue;
+            }
+            // The end first: it is the longest.
+            let rows = [0, CUTS - 1].into_iter().find(|&i| known(cuts[i], ids[i]));
+            let rows = rows.map(|i| cuts[i]);
+            if rows > best.as_ref().map(|&(n, ..)| n) && self.store.is_free(root.slot) {
+                best = rows.map(|n| (n, root.slot, root.index.pages));
+            }
+        }
+        if let Some((rows, slot, mut pages)) = best {
+            if self.store.try_hold(slot) {
+                pages.truncate(rows / PAGE);
+                self.slot = Some(slot);
+                *self.pages.borrow_mut() = pages;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make room for the prompt `want` before the rows after `cached` are read.
+    pub(crate) fn reserve(&mut self, plan: &Plan, want: &[u8], cached: usize) -> Result<()> {
         self.promise(0);
         image::check_plan(plan)?;
+        if self.slot.is_none() {
+            self.reclaim(plan, want, cached)?;
+        }
+        let rows = want.len() / Token::BYTES;
         let extra = (rows / PAGE).saturating_sub(self.pages.borrow().len());
         if extra > 0 {
             let bytes = (extra * Part::page(0).bytes(plan)) as u64;

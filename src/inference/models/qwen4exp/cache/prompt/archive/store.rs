@@ -262,6 +262,10 @@ impl Store {
             .context("all Qwen4 archive roots occupied")
     }
 
+    pub fn is_free(&self, slot: usize) -> bool {
+        !self.held.get()[slot]
+    }
+
     pub fn try_hold(&self, slot: usize) -> bool {
         let mut held = self.held.get();
         if held[slot] {
