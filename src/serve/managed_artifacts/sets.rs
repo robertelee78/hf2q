@@ -343,6 +343,13 @@ fn ensure_store_parent(root: Arc<Directory>, repository: &str) -> Result<Arc<sto
     store::Repository::ensure(root, repository)
 }
 
+/// The Hub revision that the managed set in this folder came from.
+pub(crate) fn bound_revision(folder: &Path) -> Option<String> {
+    let bytes = read_bounded_regular_nofollow(&folder.join(BINDING), MAX_BINDING).ok()??;
+    let binding: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(binding["revision"].as_str()?.to_owned())
+}
+
 fn storage_key(binding: &Binding) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(

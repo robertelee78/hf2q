@@ -139,23 +139,23 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     }
     let first = directory.path().join(leaf(&set.members[0]));
     let (merged, table) = join_hosted_engram(
-        gguf_storage::open(&first)?, &set.repository, &set.revision,
+        gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
     )?;
     gguf_contract::validate_hosted(&merged)?;
     Ok(Admitted { prefixes, table })
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
-/// publishes as a file of its own: the largest, as the loader does. Contents
+/// publishes as a file of its own, chosen as the loader chooses. Contents
 /// decide; the size only skips files that cannot hold the table's rows.
 pub(in crate::input::hf_download) fn join_hosted_engram(
-    gguf: GgufFile, repository: &str, revision: &str,
+    gguf: GgufFile, repository: &str, revision: &str, model: &str,
 ) -> Result<(GgufFile, Option<SetMember>)> {
     if !gguf_storage::lacks_engram(&gguf) {
         return Ok((gguf_storage::prepare(gguf)?, None));
     }
     let directory = tempfile::tempdir()?;
-    for (index, candidate) in super::super::lone_large_files(repository, revision)?.into_iter().enumerate() {
+    for (index, candidate) in super::super::lone_large_files(repository, revision, model)?.into_iter().enumerate() {
         let bytes = header(&AuthenticatedHubFile {
             repository,
             revision,
@@ -182,7 +182,7 @@ pub(in crate::input::hf_download) fn single_table(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("model.gguf");
     sparse(&path, file.bytes, &bytes)?;
-    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision)?.1)
+    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision, file.filename)?.1)
 }
 
 pub(super) struct Admitted {

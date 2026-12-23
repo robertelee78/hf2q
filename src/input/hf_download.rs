@@ -1088,7 +1088,8 @@ pub fn validate_hub_gguf_header_compatibility(
             Ok(header) => {
                 validate_probed_gguf_header(&header, artifact)?;
                 validate_runtime_hosted_file(
-                    &prefix, artifact.bytes, Some((&artifact.repository, &artifact.revision)),
+                    &prefix, artifact.bytes,
+                    Some((&artifact.repository, &artifact.revision, &artifact.filename)),
                 )?;
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
@@ -1469,6 +1470,11 @@ fn validate_probed_gguf_header(
 }
 
 #[cfg(test)]
+pub(crate) fn gguf_header_len(bytes: &[u8]) -> Result<usize, String> {
+    gguf_probe::split::header_len(bytes)
+}
+
+#[cfg(test)]
 fn validate_runtime_hosted_prefix(
     prefix: &[u8],
     logical_bytes: u64,
@@ -1476,11 +1482,12 @@ fn validate_runtime_hosted_prefix(
     validate_runtime_hosted_file(prefix, logical_bytes, None)
 }
 
-/// `source` is the repository and revision that may publish a separate table.
+/// `source` is the repository, revision and name of the file; the repository
+/// may publish a separate table.
 fn validate_runtime_hosted_file(
     prefix: &[u8],
     logical_bytes: u64,
-    source: Option<(&str, &str)>,
+    source: Option<(&str, &str, &str)>,
 ) -> Result<(), DownloadError> {
     use std::io::Write;
     let mut file = tempfile::tempfile().map_err(download_failed)?;
@@ -1493,8 +1500,8 @@ fn validate_runtime_hosted_file(
     let gguf = mlx_native::gguf::GgufFile::from_file(file)
         .map_err(|error| unreadable(error.to_string()))?;
     let gguf = match source {
-        Some((repository, revision)) => {
-            gguf_set::admission::join_hosted_engram(gguf, repository, revision)
+        Some((repository, revision, model)) => {
+            gguf_set::admission::join_hosted_engram(gguf, repository, revision, model)
                 .map_err(|error| unreadable(format!("{error:#}")))?.0
         }
         None => crate::inference::gguf_storage::prepare(gguf)
@@ -2720,23 +2727,26 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
-/// Whole files of a repository large enough to be an Engram table, largest
-/// first: 768 million rows of 256 values take over 20 GB at one bit each.
-fn lone_large_files(repository: &str, revision: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
+/// Whole files of a repository large enough to be an Engram table, in the order
+/// that the loader prefers them for `model`: 768 million rows of 256 values take over 20 GB at one bit each.
+fn lone_large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
     let repo = hub_model_repo(&api, resolved.repo_id());
     let mut files = Vec::new();
     for filename in inventory.iter().filter(|name| {
-        name.to_ascii_lowercase().ends_with(".gguf") && gguf_set::split_name(name).is_none()
+        name.to_ascii_lowercase().ends_with(".gguf")
+            && gguf_set::split_name(name).is_none_or(|(_, _, count)| count == 1)
     }) {
         let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
         if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {
             files.push(gguf_set::SetMember { filename: filename.clone(), bytes: record.bytes, sha256 });
         }
     }
-    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.filename.cmp(&b.filename)));
+    files.sort_by_cached_key(|file| {
+        crate::inference::gguf_storage::table_order(model, &file.filename, file.bytes)
+    });
     Ok(files)
 }
 

@@ -50,72 +50,132 @@ fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
 }
 
 /// Some publishers ship one Engram table for several quantizations, as a file
-/// of its own beside them. Nothing in a table names its checkpoint, so only
-/// its place can: the nearest folder that has one. One Hub revision may offer
-/// several precisions of its table, and the largest is the one a download
-/// chooses. Elsewhere two tables may belong to different models.
+/// of its own. Nothing in a table names its checkpoint, so only its place can.
+/// One Hub revision may offer several, and `table_order` chooses, as it did
+/// for the download. Elsewhere two tables may belong to different models.
 fn detached_engram(model: &Path) -> Result<Option<PathBuf>> {
-    for folder in companion_folders(model) {
-        let mut tables: Vec<(u64, PathBuf)> = std::fs::read_dir(&folder).into_iter().flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")))
-            .filter(|path| holds_only_engram(path))
-            .filter_map(|path| Some((path.metadata().ok()?.len(), path)))
-            .collect();
-        tables.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut seen = std::collections::HashSet::new();
-        tables.retain(|(_, path)| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())));
-        anyhow::ensure!(
-            tables.len() < 2 || is_revision(&folder),
-            "several Engram tables lie beside this model; keep only its own in {}: {}",
-            folder.display(),
-            tables.iter().map(|(_, path)| path.file_name().unwrap_or_default().to_string_lossy())
-                .collect::<Vec<_>>().join(", ")
-        );
-        if let Some((_, table)) = tables.into_iter().next() {
-            return Ok(Some(table));
+    let model = std::path::absolute(model)?;
+    let real = model.canonicalize().ok();
+    for link in [Some(model.clone()), real.clone()].into_iter().flatten() {
+        if let Some(root) = revision_root(&link) {
+            if let Some(table) = revision_table(root, &link) {
+                return Ok(Some(table));
+            }
+            continue;
+        }
+        for folder in link.ancestors().skip(1).take(2) {
+            let tables = distinct(files(folder).into_iter().filter(|path| holds_only_engram(path)));
+            if let Some(table) = only(tables, "lie beside this model; keep only its own")? {
+                return Ok(Some(table));
+            }
         }
     }
-    Ok(None)
+    let tables = distinct(revision_links(&model).into_iter()
+        .filter_map(|link| revision_table(revision_root(&link)?, &link)));
+    only(tables, "come from different revisions that hold this model; open it by its path in one of them")
 }
 
-fn is_revision(folder: &Path) -> bool {
-    folder.ancestors().any(|part| part.file_name().is_some_and(|name| name == "snapshots"))
+fn only(mut tables: Vec<PathBuf>, problem: &str) -> Result<Option<PathBuf>> {
+    anyhow::ensure!(
+        tables.len() < 2,
+        "several Engram tables {problem}: {}",
+        tables.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
+    );
+    Ok(tables.pop())
+}
+
+/// One path for each file, whatever the number of links to it.
+fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths.filter(|path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone()))).collect()
+}
+
+/// Which table of one repository revision a model uses, best first: one in its
+/// own folder, then in the folder above, then elsewhere, and the largest of
+/// those. Both names are relative to the revision.
+pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
+    let folder = |name: &str| name.rsplit_once('/').map(|(folder, _)| folder.to_owned());
+    let (own, place) = (folder(model), folder(table));
+    let distance = if place == own {
+        0
+    } else if own.as_deref().is_some_and(|own| folder(own) == place) {
+        1
+    } else {
+        2
+    };
+    (distance, std::cmp::Reverse(bytes), table.to_owned())
+}
+
+fn revision_table(root: &Path, model: &Path) -> Option<PathBuf> {
+    let name = |path: &Path| Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned());
+    let model = name(model)?;
+    files_below(root).into_iter()
+        .filter(|path| holds_only_engram(path))
+        .filter_map(|path| Some((table_order(&model, &name(&path)?, path.metadata().ok()?.len()), path)))
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, path)| path)
+}
+
+/// The Hub cache keeps each revision's files under `snapshots/REVISION`.
+fn revision_root(path: &Path) -> Option<&Path> {
+    path.ancestors().skip(1).find(|folder| {
+        folder.parent().and_then(Path::file_name).is_some_and(|name| name == "snapshots")
+    })
+}
+
+fn files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(folder).into_iter().flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")))
+        .collect();
+    files.sort();
+    files
+}
+
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = files(folder);
+    // A revision holds real folders, and links only to files.
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            found.extend(files_below(&entry.path()));
+        }
+    }
+    found
+}
+
+/// Where the Hub cache links this very file. A managed set says which revision
+/// it came from; otherwise every revision that holds the file counts.
+fn revision_links(model: &Path) -> Vec<PathBuf> {
+    let Ok(real) = model.canonicalize() else { return Vec::new() };
+    // A cached file is REPOSITORY/blobs/DIGEST.
+    let Some(repository) = real.ancestors().nth(2) else { return Vec::new() };
+    let mut revisions: Vec<_> = std::fs::read_dir(repository.join("snapshots")).into_iter().flatten()
+        .filter_map(|revision| Some(revision.ok()?.path()))
+        .collect();
+    revisions.sort();
+    let mut links: Vec<_> = revisions.iter()
+        .filter_map(|root| files_below(root).into_iter()
+            .find(|path| path.canonicalize().is_ok_and(|path| path == real)))
+        .collect();
+    let chosen = model.parent().and_then(crate::serve::managed_artifacts::sets::bound_revision);
+    if let Some(chosen) = chosen {
+        let of_chosen = |link: &PathBuf| revision_root(link).is_some_and(|root| root.ends_with(&chosen));
+        if links.iter().any(of_chosen) {
+            links.retain(of_chosen);
+        }
+    }
+    links
 }
 
 /// Where files published beside a model are found, nearest first.
 pub(crate) fn companion_folders(model: &Path) -> Vec<PathBuf> {
-    let mut folders = Vec::new();
-    let real = model.canonicalize().ok();
+    let model = std::path::absolute(model).unwrap_or_else(|_| model.to_owned());
     // Managed sets and Hub snapshots hold links. Look beside the link first.
-    for model in [Some(model.to_owned()), real.clone()].into_iter().flatten() {
-        let Some(folder) = model.parent() else { continue };
-        let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
-        // Quantizations often have a folder each and share the files above.
-        for base in [Some(folder), folder.parent()].into_iter().flatten() {
-            folders.push(base.to_owned());
-            // The Hub cache keeps each revision's files under `snapshots`. Only
-            // a revision that holds this very file is beside it.
-            let mut revisions: Vec<_> = std::fs::read_dir(base.join("snapshots")).into_iter().flatten()
-                .filter_map(|revision| Some(revision.ok()?.path()))
-                .filter(|revision| real.as_deref().is_some_and(|real| holds_file(revision, real)))
-                .collect();
-            revisions.sort();
-            folders.extend(revisions);
-        }
-    }
-    folders
-}
-
-/// Whether a revision links `real`, directly or in a quantization's folder.
-fn holds_file(revision: &Path, real: &Path) -> bool {
-    let entries = |folder: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(folder).into_iter().flatten()
-            .filter_map(|entry| Some(entry.ok()?.path())).collect()
-    };
-    entries(revision).into_iter()
-        .flat_map(|path| if path.is_dir() { entries(&path) } else { vec![path] })
-        .any(|path| path.canonicalize().is_ok_and(|path| path == real))
+    // Quantizations often have a folder each and share the files above.
+    [Some(model.clone()), model.canonicalize().ok()].into_iter().flatten()
+        .chain(revision_links(&model))
+        .flat_map(|path| path.ancestors().skip(1).take(2).map(Path::to_owned).collect::<Vec<_>>())
+        .collect()
 }
 
 pub(crate) fn lacks_engram(gguf: &GgufFile) -> bool {
