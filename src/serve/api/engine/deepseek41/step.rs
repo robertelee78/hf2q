@@ -106,6 +106,7 @@ impl Worker {
             }
             rows -= 1;
         }
+        let start = std::time::Instant::now();
         if let Some(draft) = &self.draft {
             let seeds = blocks.map(|block| block.seed());
             if seeds.iter().any(Option::is_some) {
@@ -132,6 +133,7 @@ impl Worker {
                 rows -= block.inputs().len() - 1;
             }
         }
+        let draft_time = start.elapsed();
         let chosen = || {
             self.slots
                 .iter()
@@ -195,6 +197,7 @@ impl Worker {
             indices[count] = idx;
             count += 1;
         }
+        let start = std::time::Instant::now();
         let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
             if let Some((idx, chunk, suffix)) = solo {
                 return self.cohort.encode_solo(idx, chunk, suffix, self.draft.as_ref());
@@ -228,6 +231,12 @@ impl Worker {
                 }
             })
         })?;
+        let verify_time = start.elapsed();
+        for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
+            if let Some(slot) = slot {
+                slot.spec.add_time(draft_time, verify_time);
+            }
+        }
         tracing::debug!(operation, lanes = count, rows = ?sizes, "Flash-1017 transaction");
         Ok(Step {
             sizes,

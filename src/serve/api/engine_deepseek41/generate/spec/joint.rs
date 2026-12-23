@@ -2,6 +2,7 @@
 //! prefill times must never influence the width of another client's verifier.
 use super::super::super::policy::Policy;
 use super::*;
+use std::time::Duration;
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::Cohort;
 
 #[derive(Default, Clone, Copy)]
@@ -24,9 +25,17 @@ impl Block {
 #[derive(Default)]
 pub(in crate::serve::api) struct JointSpec {
     policy: Policy,
+    rounds: Rounds,
 }
 
 impl JointSpec {
+    /// Wall time of the shared steps this request decoded in. For the log
+    /// only: it must never influence a length choice.
+    pub(in crate::serve::api) fn add_time(&mut self, draft: Duration, verify: Duration) {
+        self.rounds.draft += draft;
+        self.rounds.verify += verify;
+    }
+
     pub(in crate::serve::api) fn prepare(
         &mut self,
         cohort: &mut Cohort,
@@ -117,6 +126,7 @@ impl JointSpec {
         })?;
         check_client(events)?;
         if block.predicted {
+            self.rounds.record(block.depth, verified.accepted);
             if adaptive {
                 self.policy
                     .observe(block.depth, verified.accepted, verified.consumed);
@@ -139,6 +149,11 @@ impl JointSpec {
             copied = decode.activity.copied,
             copy_hits = decode.activity.copy_hits,
             plain = decode.activity.plain,
+            lengths = ?self.rounds.lengths,
+            proposed_at = ?self.rounds.proposed_at,
+            accepted_at = ?self.rounds.accepted_at,
+            draft_us = self.rounds.draft.as_micros() as u64,
+            verify_us = self.rounds.verify.as_micros() as u64,
             "Flash-1017 joint DSpark target-draw matching"
         );
     }
