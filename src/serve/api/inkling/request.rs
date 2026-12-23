@@ -302,7 +302,15 @@ pub(super) fn prepare(
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
-    prepare_named(body, context, defaults, vocab, config, super::known_model)
+    prepare_named(
+        body,
+        context,
+        defaults,
+        vocab,
+        config,
+        true,
+        super::known_model,
+    )
 }
 
 pub(super) fn prepare_named(
@@ -311,6 +319,7 @@ pub(super) fn prepare_named(
     defaults: &Defaults,
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
+    projector: bool,
     accepts: impl FnOnce(&str) -> bool,
 ) -> Result<Request, ApiError> {
     let (mut req, mut controls, mut chat) = options(body)?;
@@ -346,7 +355,7 @@ pub(super) fn prepare_named(
     let constraints = Constraints::compile(&req, vocab)?;
     chat.prepare_completion(controls.level(), !constraints.tools.is_empty())
         .map_err(|e| invalid("messages", e))?;
-    let media = media::inspect(&chat)?;
+    let media = media::inspect(&chat, projector)?;
     let prompt = vocab
         .tokenizer
         .render(&chat, &media.sizes)

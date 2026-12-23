@@ -52,10 +52,15 @@ impl Pictures {
             return Ok(Step::Wait);
         }
         mlx_native::metal::objc::rc::autoreleasepool(|| match self.work.take() {
-            None => {
-                self.work = Some((handle, Work::Decode(picture.decode()?)));
-                Ok(Step::Wait)
-            }
+            None => match picture.decode() {
+                Ok(pixels) => {
+                    self.work = Some((handle, Work::Decode(pixels)));
+                    Ok(Step::Wait)
+                }
+                Err(error) => Ok(Step::Failed(format!(
+                    "the picture could not be decoded: {error}"
+                ))),
+            },
             Some((_, Work::Decode(pixels))) => match pixels.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.work = Some((handle, Work::Decode(pixels)));

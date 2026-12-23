@@ -146,6 +146,7 @@ fn decode(bytes: &[u8]) -> Result<Pixels, String> {
             .set_max_height(side)
             .jpeg_set_out_colorspace(ColorSpace::RGB);
         let (width, height) = decoder.dimensions();
+        drop(decoder); // it holds a copy of the file
         let pixels = JpegDecoder::new_with_options(ZCursor::new(bytes), options)
             .decode()
             .map_err(|e| broken(&e))?;
@@ -233,8 +234,11 @@ fn source(url: &str) -> Result<(ImageSize, Source), ApiError> {
     Ok((size, Source { bytes, pixels }))
 }
 
-pub(super) fn inspect(chat: &Chat) -> Result<Inspected, ApiError> {
+pub(super) fn inspect(chat: &Chat, projector: bool) -> Result<Inspected, ApiError> {
     let urls = chat.image_urls().ok_or_else(|| unsupported("messages"))?;
+    if !projector && !urls.is_empty() {
+        return Err(ApiError::no_mmproj_loaded());
+    }
     let (sizes, sources) = urls
         .into_iter()
         .map(source)

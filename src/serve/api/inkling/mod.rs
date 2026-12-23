@@ -443,6 +443,7 @@ async fn chat(
             &source.defaults,
             &source.vocab,
             &source.app.config,
+            source.model.image,
             |name| source.model.accepts(name),
         )
         .map(|req| (req, permit))
@@ -452,9 +453,6 @@ async fn chat(
     .inspect_err(|_| {
         metrics.requests_rejected_total.fetch_add(1, Relaxed);
     })?;
-    if !e.model.image && !req.images.is_empty() {
-        return Err(ApiError::no_mmproj_loaded());
-    }
     let generation = uuid::Uuid::new_v4();
     let id = format!("chatcmpl-{}", generation.simple());
     let created = SystemTime::now()
