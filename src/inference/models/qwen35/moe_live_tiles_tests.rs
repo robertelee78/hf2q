@@ -857,7 +857,8 @@ fn canonical_matvec_matches_raw_through_cache_rebuild_and_masking() {
         );
         let loaded = MoeFfnWeightsQ {
             experts: canonical.experts,
-            ggml_type_gate_up: canonical.ggml_type_gate_up,
+            ggml_type_gate: canonical.ggml_type_gate,
+            ggml_type_up: canonical.ggml_type_up,
             ggml_type_down: canonical.ggml_type_down,
             router: Vec::new(), shared_gate_logit: Vec::new(),
             shared_gate: Vec::new(), shared_up: Vec::new(), shared_down: Vec::new(),
