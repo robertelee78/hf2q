@@ -240,7 +240,9 @@ impl Prepared {
             }
         }
         let (shape, mut plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
-        if let Some(projector) = found.filter(|_| refused.is_none()) {
+        if found.is_some() && refused.is_some() {
+            self.images_off = Some("the model itself does not fit in memory".to_owned());
+        } else if let Some(projector) = found {
             let bytes = projector.resident_bytes
                 + vision_admission::scratch_bytes(shape.slots, plan.envelope.prefill_rows);
             self.vision = Some(projector);
