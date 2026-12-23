@@ -221,7 +221,8 @@ impl Deepseek4Weights {
                 .transpose()
                 .and_then(|wide| match wide {
                     Some(mut wide) if source_quantized(&spec.name, info.ggml_type) => {
-                        Ok(restore(wide.as_mut_slice()?).then_some(wide))
+                        let restored = restore(wide.as_mut_slice()?);
+                        Ok((restored || always_expanded(&spec)).then_some(wide))
                     }
                     wide => Ok(wide),
                 })
@@ -493,9 +494,10 @@ fn served_type(spec: &super::weights::TensorSpec) -> Option<GgmlType> {
 
 /// Whether V4.1 loading rewrites this matrix from any storage it can decode, so
 /// that no kernel ever reads the stored type. A fine-tuned projection may keep
-/// its own.
+/// its own, except the grouped one, which only has BF16 kernels.
 pub(super) fn always_expanded(spec: &super::weights::TensorSpec) -> bool {
-    served_type(spec).is_some() && !from_mxfp8(&spec.name)
+    served_type(spec).is_some()
+        && (!from_mxfp8(&spec.name) || spec.name.ends_with(".attn_output_a.weight"))
 }
 
 /// Matrices the checkpoint publishes as MXFP8. The remaining dense ones are BF16.
