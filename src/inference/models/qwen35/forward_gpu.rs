@@ -798,8 +798,8 @@ fn prepared_execution_scratch_bytes(
             }
         };
         if let FfnWeightsGpu::DenseQ(ffn) = ffn {
-            include(&ffn.gate_q, ffn.ggml_type_gate_up, ffn.intermediate_size, ffn.hidden_size)?;
-            include(&ffn.up_q, ffn.ggml_type_gate_up, ffn.intermediate_size, ffn.hidden_size)?;
+            include(&ffn.gate_q, ffn.ggml_type_gate, ffn.intermediate_size, ffn.hidden_size)?;
+            include(&ffn.up_q, ffn.ggml_type_up, ffn.intermediate_size, ffn.hidden_size)?;
             include(&ffn.down_q, ffn.ggml_type_down, ffn.hidden_size, ffn.intermediate_size)?;
         }
     }
@@ -834,7 +834,8 @@ fn observe_dense_ffn_cache(
         &executed.down_q,
     )?;
     anyhow::ensure!(
-        loaded.ggml_type_gate_up == executed.ggml_type_gate_up
+        loaded.ggml_type_gate == executed.ggml_type_gate
+            && loaded.ggml_type_up == executed.ggml_type_up
             && loaded.ggml_type_down == executed.ggml_type_down
             && loaded.hidden_size == executed.hidden_size
             && loaded.intermediate_size == executed.intermediate_size,
@@ -1057,8 +1058,8 @@ fn default_chain_n(cfg: &Qwen35Config, layer_weights_gpu: &[LayerWeightsGpu]) ->
             LayerWeightsGpu::FullAttn { ffn, .. } | LayerWeightsGpu::LinearAttn { ffn, .. } => ffn,
         };
         match ffn {
-            FfnWeightsGpu::DenseQ(w) => Some((FfnQuantArm::DenseQ, Some(w.ggml_type_gate_up))),
-            FfnWeightsGpu::MoeQ(w) => Some((FfnQuantArm::MoeQ, Some(w.ggml_type_gate_up))),
+            FfnWeightsGpu::DenseQ(w) => Some((FfnQuantArm::DenseQ, Some(w.ggml_type_gate))),
+            FfnWeightsGpu::MoeQ(w) => Some((FfnQuantArm::MoeQ, Some(w.ggml_type_gate))),
             _ => None,
         }
     });
@@ -1089,53 +1090,6 @@ struct OutputHeadGpu {
 // GPU embedding + output-head helpers
 // ================================================================
 
-/// Gather token embeddings into a caller-owned F32 GPU buffer.
-///
-/// GGUF-backed production models dispatch directly against their exact native
-/// embedding table. Synthetic/lazy F32 models retain the CPU gather used by
-/// their fixtures. No quantized table is expanded or re-encoded here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeEmbeddingRoute {
-    Q2K,
-    Q4K,
-    Q5K,
-    Q6K,
-    Q8_0,
-    F32,
-}
-
-impl NativeEmbeddingRoute {
-    fn for_type(kind: GgmlType) -> Result<Self> {
-        match kind {
-            GgmlType::Q2_K => Ok(Self::Q2K),
-            GgmlType::Q4_K => Ok(Self::Q4K),
-            GgmlType::Q5_K => Ok(Self::Q5K),
-            GgmlType::Q6_K => Ok(Self::Q6K),
-            GgmlType::Q8_0 => Ok(Self::Q8_0),
-            GgmlType::F32 => Ok(Self::F32),
-            other => Err(anyhow!(
-                "native token_embd.weight uses unsupported direct-gather type {other:?}; \
-                 inference refuses to dequantize and substitute another format"
-            )),
-        }
-    }
-
-    const fn capability_route(self) -> Option<mlx_native::GgmlKernelRoute> {
-        match self {
-            Self::Q2K => Some(mlx_native::GgmlKernelRoute::EmbeddingQ2K),
-            Self::Q4K => Some(mlx_native::GgmlKernelRoute::EmbeddingQ4K),
-            Self::Q5K => Some(mlx_native::GgmlKernelRoute::EmbeddingQ5K),
-            Self::Q6K => Some(mlx_native::GgmlKernelRoute::EmbeddingQ6K),
-            Self::Q8_0 => Some(mlx_native::GgmlKernelRoute::EmbeddingQ8_0),
-            Self::F32 => None,
-        }
-    }
-}
-
-pub(crate) fn qwen35_native_embedding_type_supported(kind: GgmlType) -> bool {
-    NativeEmbeddingRoute::for_type(kind).is_ok()
-}
-
 /// Descriptor-only direct-gather admission shared by hosted preflight and
 /// the runtime buffer boundary.
 pub(crate) fn validate_native_embedding_descriptor(
@@ -1145,37 +1099,6 @@ pub(crate) fn validate_native_embedding_descriptor(
     cols: usize,
     byte_len: usize,
 ) -> Result<()> {
-    let route = NativeEmbeddingRoute::for_type(kind).map_err(|_| {
-        anyhow!(
-            "native {name} uses unsupported direct-gather type {kind:?}; inference refuses to dequantize and substitute another format"
-        )
-    })?;
-    let expected_bytes = match route {
-        NativeEmbeddingRoute::F32 => rows
-            .checked_mul(cols)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<f32>()))
-            .with_context(|| format!("native F32 {name} byte length overflow"))?,
-        _ => usize::try_from(
-            mlx_native::ggml_matrix_bytes(
-                kind,
-                u32::try_from(rows)
-                    .with_context(|| format!("native {name} row count exceeds packed geometry"))?,
-                u32::try_from(cols).with_context(|| {
-                    format!("native {name} column count exceeds packed geometry")
-                })?,
-            )
-            .with_context(|| format!("derive native {name} packed byte extent"))?,
-        )
-        .with_context(|| format!("native {name} packed byte extent exceeds usize"))?,
-    };
-    ensure!(
-        byte_len == expected_bytes,
-        "native {name} type {:?} shape [{rows}, {cols}] requires exactly {expected_bytes} logical bytes, got {byte_len}",
-        kind,
-    );
-    let Some(expected_capability_route) = route.capability_route() else {
-        return Ok(());
-    };
     let capability = mlx_native::ggml_capability(mlx_native::GgmlCapabilityRequest {
         schema_version: mlx_native::GGML_CAPABILITY_SCHEMA_VERSION,
         invocation: mlx_native::GgmlInvocation::EmbeddingGather {
@@ -1198,17 +1121,14 @@ pub(crate) fn validate_native_embedding_descriptor(
         capability.diagnostic
     );
     ensure!(
-        capability.route == Some(expected_capability_route),
-        "native {name} capability route mismatch for {:?}: expected {:?}, got {:?}",
-        kind,
-        expected_capability_route,
-        capability.route
+        byte_len as u64 == capability.minimum_weight_buffer_bytes,
+        "native {name} type {kind:?} shape [{rows}, {cols}] requires exactly {} logical bytes, got {byte_len}",
+        capability.minimum_weight_buffer_bytes
     );
     Ok(())
 }
 
 pub(super) fn ensure_native_embedding_admitted(native: &MlxQWeight) -> Result<()> {
-    let route = NativeEmbeddingRoute::for_type(native.info.ggml_dtype)?;
     ensure!(
         native.affine.is_none(),
         "native token_embd.weight carries affine metadata instead of exact GGUF blocks"
@@ -1220,10 +1140,11 @@ pub(super) fn ensure_native_embedding_admitted(native: &MlxQWeight) -> Result<()
         native.info.cols,
         native.buffer.data_byte_len(),
     )?;
-    let expected_dtype = if route == NativeEmbeddingRoute::F32 {
-        DType::F32
-    } else {
-        DType::U8
+    let expected_dtype = match native.info.ggml_dtype {
+        GgmlType::F32 => DType::F32,
+        GgmlType::F16 => DType::F16,
+        GgmlType::BF16 => DType::BF16,
+        _ => DType::U8,
     };
     ensure!(
         native.buffer.dtype() == expected_dtype,
@@ -1235,6 +1156,11 @@ pub(super) fn ensure_native_embedding_admitted(native: &MlxQWeight) -> Result<()
     Ok(())
 }
 
+/// Gather token embeddings into a caller-owned F32 GPU buffer.
+///
+/// GGUF-backed production models dispatch directly against their exact native
+/// embedding table. Synthetic/lazy F32 models retain the CPU gather used by
+/// their fixtures. No quantized table is expanded or re-encoded here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn embed_tokens_gpu_into(
     tokens: &[u32],
@@ -1281,104 +1207,18 @@ pub(super) fn embed_tokens_gpu_into(
         let mut enc = device
             .command_encoder().map(crate::inference::native_observation::encoder)
             .context("native token embedding encoder")?;
-        match NativeEmbeddingRoute::for_type(native.info.ggml_dtype)? {
-            NativeEmbeddingRoute::Q2K => {
-                mlx_native::ops::embedding_q2_k::register(registry);
-                mlx_native::embedding_gather_q2_k(
-                    &mut enc,
-                    registry,
-                    device,
-                    &native.buffer,
-                    &ids,
-                    output,
-                    &mlx_native::EmbeddingQ2KParams {
-                        vocab_size: native.info.rows,
-                        embed_dim: hidden,
-                        n_tokens: tokens.len(),
-                    },
-                )
-                .context("native Q2_K embedding gather")?;
-            }
-            NativeEmbeddingRoute::Q4K => {
-                mlx_native::ops::embedding_q4_k::register(registry);
-                mlx_native::embedding_gather_q4_k(
-                    &mut enc,
-                    registry,
-                    device,
-                    &native.buffer,
-                    &ids,
-                    output,
-                    &mlx_native::EmbeddingQ4KParams {
-                        vocab_size: native.info.rows,
-                        embed_dim: hidden,
-                        n_tokens: tokens.len(),
-                    },
-                )
-                .context("native Q4_K embedding gather")?;
-            }
-            NativeEmbeddingRoute::Q5K => {
-                mlx_native::ops::embedding_kquant::register(registry);
-                mlx_native::embedding_gather_q5_k(
-                    &mut enc,
-                    registry,
-                    device,
-                    &native.buffer,
-                    &ids,
-                    output,
-                    &mlx_native::EmbeddingQ5KParams {
-                        vocab_size: native.info.rows,
-                        embed_dim: hidden,
-                        n_tokens: tokens.len(),
-                    },
-                )
-                .context("native Q5_K embedding gather")?;
-            }
-            NativeEmbeddingRoute::Q6K => {
-                mlx_native::ops::embedding_kquant::register(registry);
-                mlx_native::embedding_gather_q6_k(
-                    &mut enc,
-                    registry,
-                    device,
-                    &native.buffer,
-                    &ids,
-                    output,
-                    &mlx_native::EmbeddingQ6KParams {
-                        vocab_size: native.info.rows,
-                        embed_dim: hidden,
-                        n_tokens: tokens.len(),
-                    },
-                )
-                .context("native Q6_K embedding gather")?;
-            }
-            NativeEmbeddingRoute::Q8_0 => {
-                mlx_native::ops::embedding_q8_0::register(registry);
-                mlx_native::embedding_gather_q8_0(
-                    &mut enc,
-                    registry,
-                    device,
-                    &native.buffer,
-                    &ids,
-                    output,
-                    &mlx_native::EmbeddingQ8_0Params {
-                        vocab_size: native.info.rows,
-                        embed_dim: hidden,
-                        n_tokens: tokens.len(),
-                    },
-                )
-                .context("native Q8_0 embedding gather")?;
-            }
-            NativeEmbeddingRoute::F32 => {
-                #[cfg(test)]
-                anyhow::ensure!(q1_snapshots.is_none(),"CPU-upload embedding snapshot unsupported; no extra encoder");
-                let table = native
-                    .buffer
-                    .as_slice::<f32>()
-                    .map_err(|e| anyhow!("map native F32 token embedding: {e}"))?;
-                let rows = embed_tokens(tokens, table, native.info.rows as u32, hidden_size);
-                return upload_f32_into(&rows, output)
-                    .context("upload selected native F32 embedding rows");
-            }
-        }
+        crate::inference::native_codecs::gather_embedding(
+            &mut enc,
+            registry,
+            device,
+            native.info.ggml_dtype,
+            &native.buffer,
+            [native.info.rows, hidden],
+            &ids,
+            output,
+            tokens.len(),
+            mlx_native::ops::ActivationPrecision::F32,
+        )?;
         super::carry_memory::keep_operand(&ids);
         #[cfg(test)]
         if let Some(snapshots)=q1_snapshots {
@@ -1449,98 +1289,22 @@ pub(super) fn embed_token_ids_gpu_into(
         native.affine.is_none() && native.info.cols == hidden,
         "GPU-produced embedding requires an exact native table with {hidden} columns"
     );
-    let route = NativeEmbeddingRoute::for_type(native.info.ggml_dtype)?;
-    ensure!(
-        route != NativeEmbeddingRoute::F32,
-        "GPU-produced token IDs require a quantized native Qwen embedding table"
-    );
     let mut enc = device
         .command_encoder()
         .map(crate::inference::native_observation::encoder)
         .context("GPU-produced Qwen token embedding encoder")?;
-    match route {
-        NativeEmbeddingRoute::Q2K => {
-            mlx_native::ops::embedding_q2_k::register(registry);
-            mlx_native::embedding_gather_q2_k(
-                &mut enc,
-                registry,
-                device,
-                &native.buffer,
-                token_ids,
-                output,
-                &mlx_native::EmbeddingQ2KParams {
-                    vocab_size: native.info.rows,
-                    embed_dim: hidden,
-                    n_tokens: tokens,
-                },
-            )?;
-        }
-        NativeEmbeddingRoute::Q4K => {
-            mlx_native::ops::embedding_q4_k::register(registry);
-            mlx_native::embedding_gather_q4_k(
-                &mut enc,
-                registry,
-                device,
-                &native.buffer,
-                token_ids,
-                output,
-                &mlx_native::EmbeddingQ4KParams {
-                    vocab_size: native.info.rows,
-                    embed_dim: hidden,
-                    n_tokens: tokens,
-                },
-            )?;
-        }
-        NativeEmbeddingRoute::Q5K => {
-            mlx_native::ops::embedding_kquant::register(registry);
-            mlx_native::embedding_gather_q5_k(
-                &mut enc,
-                registry,
-                device,
-                &native.buffer,
-                token_ids,
-                output,
-                &mlx_native::EmbeddingQ5KParams {
-                    vocab_size: native.info.rows,
-                    embed_dim: hidden,
-                    n_tokens: tokens,
-                },
-            )?;
-        }
-        NativeEmbeddingRoute::Q6K => {
-            mlx_native::ops::embedding_kquant::register(registry);
-            mlx_native::embedding_gather_q6_k(
-                &mut enc,
-                registry,
-                device,
-                &native.buffer,
-                token_ids,
-                output,
-                &mlx_native::EmbeddingQ6KParams {
-                    vocab_size: native.info.rows,
-                    embed_dim: hidden,
-                    n_tokens: tokens,
-                },
-            )?;
-        }
-        NativeEmbeddingRoute::Q8_0 => {
-            mlx_native::ops::embedding_q8_0::register(registry);
-            mlx_native::embedding_gather_q8_0(
-                &mut enc,
-                registry,
-                device,
-                &native.buffer,
-                token_ids,
-                output,
-                &mlx_native::EmbeddingQ8_0Params {
-                    vocab_size: native.info.rows,
-                    embed_dim: hidden,
-                    n_tokens: tokens,
-                },
-            )?;
-        }
-        NativeEmbeddingRoute::F32 => unreachable!("rejected above"),
-    }
+    crate::inference::native_codecs::gather_embedding(
+        &mut enc,
+        registry,
+        device,
+        native.info.ggml_dtype,
+        &native.buffer,
+        [native.info.rows, hidden],
+        token_ids,
+        output,
+        tokens,
+        mlx_native::ops::ActivationPrecision::F32,
+    )?;
     enc.commit_labeled("qwen35.embedding.gpu_token_ids");
     super::encoder_stage::retain_submitted(enc, "qwen35.embedding.gpu_token_ids");
     Ok(())
@@ -10277,46 +10041,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn qwen38_native_embedding_route_table_is_the_dispatch_and_admission_authority() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        for (kind, route, capability_route) in [
-            (
-                GgmlType::Q2_K,
-                NativeEmbeddingRoute::Q2K,
-                Some(mlx_native::GgmlKernelRoute::EmbeddingQ2K),
-            ),
-            (
-                GgmlType::Q4_K,
-                NativeEmbeddingRoute::Q4K,
-                Some(mlx_native::GgmlKernelRoute::EmbeddingQ4K),
-            ),
-            (
-                GgmlType::Q5_K,
-                NativeEmbeddingRoute::Q5K,
-                Some(mlx_native::GgmlKernelRoute::EmbeddingQ5K),
-            ),
-            (
-                GgmlType::Q6_K,
-                NativeEmbeddingRoute::Q6K,
-                Some(mlx_native::GgmlKernelRoute::EmbeddingQ6K),
-            ),
-            (
-                GgmlType::Q8_0,
-                NativeEmbeddingRoute::Q8_0,
-                Some(mlx_native::GgmlKernelRoute::EmbeddingQ8_0),
-            ),
-            (GgmlType::F32, NativeEmbeddingRoute::F32, None),
-        ] {
-            assert_eq!(NativeEmbeddingRoute::for_type(kind).unwrap(), route);
-            assert_eq!(route.capability_route(), capability_route);
-        }
-
-        let error = NativeEmbeddingRoute::for_type(GgmlType::F16)
-            .expect_err("F16 has no direct embedding route");
-        assert!(error.to_string().contains("refuses to dequantize"));
     }
 
     #[test]

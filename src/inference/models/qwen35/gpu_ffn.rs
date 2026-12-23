@@ -85,8 +85,9 @@ use crate::inference::spec_decode::dflash2::route_profile;
 use super::execution_dispatch::{
     dense_gate_up_fusion_enabled, dense_q_arena_reset_enabled, dispatch_fused_gate_up_silu_iq4_nl,
     dispatch_fused_gate_up_silu_q4_k, dispatch_fused_gate_up_silu_q6_k,
-    dispatch_fused_gate_up_silu_q8_0, quantized_matmul_ggml,
+    dispatch_fused_gate_up_silu_q8_0,
 };
+use super::gpu_full_attn::apply_linear_projection_f32_into_with_ggml_type;
 
 
 #[cfg(test)]
@@ -156,6 +157,7 @@ fn moe_prefill_shares_expert_schedule(
         && !matches!(weights.experts.role(ExpertRole::Gate), ExpertRoleRef::Affine(_))
         && !matches!(weights.experts.role(ExpertRole::Up), ExpertRoleRef::Affine(_))
         && weights.expert_gate_stride == weights.expert_up_stride
+        && weights.ggml_type_gate == weights.ggml_type_up
         && std::env::var_os("HF2Q_MM_ID_ROUTING_THRESHOLD").is_none()
         && !crate::quantize::imatrix::is_active();
     #[cfg(test)]
@@ -232,8 +234,10 @@ pub struct DenseFfnWeightsGpuQ {
     pub up_q: MlxBuffer,
     /// Down projection raw GGML blocks: `[hidden_size, intermediate_size]`.
     pub down_q: MlxBuffer,
-    /// GGML quantization type for gate/up projections.
-    pub ggml_type_gate_up: GgmlType,
+    /// GGML quantization type for the gate projection.
+    pub ggml_type_gate: GgmlType,
+    /// GGML quantization type for the up projection (may differ from gate).
+    pub ggml_type_up: GgmlType,
     /// GGML quantization type for down projection (may differ in mixed-quant GGUFs).
     pub ggml_type_down: GgmlType,
     /// Dense FFN intermediate size (output dim of gate/up, input dim of down).
@@ -256,7 +260,8 @@ impl DenseFfnWeightsGpuQ {
             gate_q: w.gate_q.clone(),
             up_q: w.up_q.clone(),
             down_q: w.down_q.clone(),
-            ggml_type_gate_up: w.ggml_type_gate_up,
+            ggml_type_gate: w.ggml_type_gate,
+            ggml_type_up: w.ggml_type_up,
             ggml_type_down: w.ggml_type_down,
             intermediate_size: w.intermediate_size,
             hidden_size: w.hidden_size,
@@ -359,7 +364,8 @@ fn prepared_dense_ffn_planes<'a>(
     registry: &mut KernelRegistry,
     device: &MlxDevice,
     weights: &'a DenseFfnWeightsGpuQ,
-    gate_up_params: &GgmlQuantizedMatmulParams,
+    gate_params: &GgmlQuantizedMatmulParams,
+    up_params: &GgmlQuantizedMatmulParams,
     down_params: &GgmlQuantizedMatmulParams,
 ) -> Result<[&'a mlx_native::ops::repacked_gguf_mm::PreparedGgufWeightPlanes; 3]> {
     use super::prepared_projection::{ensure_planes, PlanesSource};
@@ -371,12 +377,12 @@ fn prepared_dense_ffn_planes<'a>(
             PlanesSource {
                 planes: &cells.gate,
                 weight: &weights.gate_q,
-                params: *gate_up_params,
+                params: *gate_params,
             },
             PlanesSource {
                 planes: &cells.up,
                 weight: &weights.up_q,
-                params: *gate_up_params,
+                params: *up_params,
             },
             PlanesSource {
                 planes: &cells.down,
@@ -459,8 +465,10 @@ pub struct MoeFfnWeightsGpuQ {
     pub router: MlxBuffer,
     /// The model's single routed-expert owner, shared without repacking.
     pub experts: Arc<MoeExpertStorage>,
-    /// GGML quantization type for gate/up expert weight buffers.
-    pub ggml_type_gate_up: GgmlType,
+    /// GGML quantization type for the gate expert weight buffer.
+    pub ggml_type_gate: GgmlType,
+    /// GGML quantization type for the up projection (may differ from gate).
+    pub ggml_type_up: GgmlType,
     /// GGML quantization type for down expert weight buffers (may differ).
     pub ggml_type_down: GgmlType,
     /// Byte stride between consecutive expert slices in each stacked buffer.
@@ -511,16 +519,21 @@ impl MoeFfnWeightsGpuQ {
         hidden_size: u32,
         device: &MlxDevice,
     ) -> Result<Self> {
-        let ggml_type_gate_up = w.ggml_type_gate_up;
         let ggml_type_down = w.ggml_type_down;
         // Gate/up: [num_experts, moe_intermediate_size, hidden_size]
         // Each expert slice: moe_intermediate_size rows × hidden_size cols.
         let gate_stride = ggml_type_stride(
-            ggml_type_gate_up,
+            w.ggml_type_gate,
             moe_intermediate_size as usize,
             hidden_size as usize,
         )
-        .context("gate/up stride")?;
+        .context("gate stride")?;
+        let up_stride = ggml_type_stride(
+            w.ggml_type_up,
+            moe_intermediate_size as usize,
+            hidden_size as usize,
+        )
+        .context("up stride")?;
 
         // Down: [num_experts, hidden_size, moe_intermediate_size]
         // Each expert slice: hidden_size rows × moe_intermediate_size cols.
@@ -568,10 +581,11 @@ impl MoeFfnWeightsGpuQ {
         Ok(Self {
             router,
             experts: Arc::clone(&w.experts),
-            ggml_type_gate_up,
+            ggml_type_gate: w.ggml_type_gate,
+            ggml_type_up: w.ggml_type_up,
             ggml_type_down,
             expert_gate_stride: gate_stride,
-            expert_up_stride: gate_stride, // gate and up have the same dimensions
+            expert_up_stride: up_stride,
             expert_down_stride: down_stride,
             num_experts,
             shared_gate_inp,
@@ -1438,15 +1452,16 @@ pub(super) fn build_dense_ffn_layer_gpu_q_prepared_m32(
     x: &MlxBuffer,
     weights: &DenseFfnWeightsGpuQ,
     add_residual: Option<&MlxBuffer>,
-    gate_up_params: &GgmlQuantizedMatmulParams,
+    gate_params: &GgmlQuantizedMatmulParams,
+    up_params: &GgmlQuantizedMatmulParams,
     down_params: &GgmlQuantizedMatmulParams,
 ) -> Result<MlxBuffer> {
-    let seq_len = gate_up_params.m;
+    let seq_len = gate_params.m;
     let h = weights.hidden_size;
     let m = weights.intermediate_size;
     let n_out = (seq_len * h) as usize;
     let [gate, up, down] =
-        prepared_dense_ffn_planes(registry, device, weights, gate_up_params, down_params)?;
+        prepared_dense_ffn_planes(registry, device, weights, gate_params, up_params, down_params)?;
     enc.memory_barrier();
 
     let x_bf16 = super::decode_pool::pooled_alloc_buffer(
@@ -1526,7 +1541,7 @@ pub(super) fn build_dense_ffn_layer_gpu_q_prepared_m32(
         &x_bf16,
         gate,
         &gate_f32,
-        gate_up_params,
+        gate_params,
         mlx_native::ops::repacked_gguf_mm::RepackedGgufMmExecution::Auto,
     )
     .context("dense_q prepared gate projection")?;
@@ -1537,7 +1552,7 @@ pub(super) fn build_dense_ffn_layer_gpu_q_prepared_m32(
         &x_bf16,
         up,
         &up_f32,
-        gate_up_params,
+        up_params,
         mlx_native::ops::repacked_gguf_mm::RepackedGgufMmExecution::Auto,
     )
     .context("dense_q prepared up projection")?;
@@ -1604,6 +1619,21 @@ pub(super) fn build_dense_ffn_layer_gpu_q_prepared_m32(
     }
 }
 
+/// One dense SwiGLU product: raw GGML blocks or F16, BF16 or F32 weights.
+fn dense_product(
+    enc: &mut mlx_native::CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    dst: &mut MlxBuffer,
+    params: &GgmlQuantizedMatmulParams,
+) -> Result<()> {
+    apply_linear_projection_f32_into_with_ggml_type(
+        enc, registry, device, input, weight, params.ggml_type, dst, params.m, params.k, params.n,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_dense_ffn_layer_gpu_q_into_pooled(
     enc: &mut mlx_native::CommandEncoder,
@@ -1619,11 +1649,15 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
     let seq_len = (x.element_count() / h as usize) as u32;
     let n_h = (seq_len * m) as u32;
     let n_out = (seq_len * h) as usize;
-    let gate_up_params = GgmlQuantizedMatmulParams {
+    let gate_params = GgmlQuantizedMatmulParams {
         m: seq_len,
         n: m,
         k: h,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
+    };
+    let up_params = GgmlQuantizedMatmulParams {
+        ggml_type: weights.ggml_type_up,
+        ..gate_params
     };
     let down_params = GgmlQuantizedMatmulParams {
         m: seq_len,
@@ -1632,7 +1666,8 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
         ggml_type: weights.ggml_type_down,
     };
     if repacked_dense_m32_enabled()
-        && repacked_dense_m32_in_joint_scope(&gate_up_params)
+        && repacked_dense_m32_in_joint_scope(&gate_params)
+        && repacked_dense_m32_in_joint_scope(&up_params)
         && repacked_dense_m32_in_joint_scope(&down_params)
     {
         return build_dense_ffn_layer_gpu_q_prepared_m32(
@@ -1642,7 +1677,8 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
             x,
             weights,
             add_residual,
-            &gate_up_params,
+            &gate_params,
+            &up_params,
             &down_params,
         );
     }
@@ -1750,24 +1786,14 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
     // 3/3 PASS at m∈{1,2,4} — byte-identical to unfused at 1e-5 F32 tolerance.
     // Bench validation pending availability of a Q4_K_M dense Qwen GGUF;
     // wire-in is correctness-preserving regardless.
-    let fused_q8_0 = matches!(
-        weights.ggml_type_gate_up,
-        mlx_native::ops::quantized_matmul_ggml::GgmlType::Q8_0
-    );
-    let fused_q4_k = matches!(
-        weights.ggml_type_gate_up,
-        mlx_native::ops::quantized_matmul_ggml::GgmlType::Q4_K
-    );
-    let fused_iq4_nl = matches!(
-        weights.ggml_type_gate_up,
-        mlx_native::ops::quantized_matmul_ggml::GgmlType::IQ4_NL
-    );
-    let fused_q6_k = matches!(
-        weights.ggml_type_gate_up,
-        mlx_native::ops::quantized_matmul_ggml::GgmlType::Q6_K
-    );
+    // The fused kernels read gate and up with one block layout.
+    let fused_kind = weights.ggml_type_gate;
+    let fused_q4_k = fused_kind == GgmlType::Q4_K;
+    let fused_iq4_nl = fused_kind == GgmlType::IQ4_NL;
+    let fused_q6_k = fused_kind == GgmlType::Q6_K;
     let fused_eligible = gate_up == DenseGateUpDispatch::PreferFused
-        && (fused_q8_0 || fused_q4_k || fused_iq4_nl || fused_q6_k)
+        && (fused_kind == GgmlType::Q8_0 || fused_q4_k || fused_iq4_nl || fused_q6_k)
+        && weights.ggml_type_up == fused_kind
         && dense_gate_up_fusion_enabled();
     if fused_eligible {
         let _w5b = super::wave5b8_profile::Section::start(
@@ -1844,24 +1870,24 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
             let _w5b = super::wave5b8_profile::Section::start(
                 super::wave5b8_profile::SectionKind::FfnPhaseAProj,
             );
-            quantized_matmul_ggml(
+            dense_product(
                 enc,
                 registry,
                 device,
                 x,
                 &weights.gate_q,
                 &mut gate_buf,
-                &gate_up_params,
+                &gate_params,
             )
             .context("dense_q gate proj")?;
-            quantized_matmul_ggml(
+            dense_product(
                 enc,
                 registry,
                 device,
                 x,
                 &weights.up_q,
                 &mut up_buf,
-                &gate_up_params,
+                &up_params,
             )
             .context("dense_q up proj")?;
         }
@@ -1906,7 +1932,7 @@ fn build_dense_ffn_layer_gpu_q_into_pooled(
         let _w5b = super::wave5b8_profile::Section::start(
             super::wave5b8_profile::SectionKind::FfnPhaseEDown,
         );
-        quantized_matmul_ggml(
+        dense_product(
             enc,
             registry,
             device,
@@ -2048,11 +2074,15 @@ pub fn build_dense_ffn_layer_gpu_q_into_with_arena(
     let _ = n_out; // n_out is now derived from out_slot; preserved for
                    // stat-noisy logging in case future probes want it.
 
-    let gate_up_params = GgmlQuantizedMatmulParams {
+    let gate_params = GgmlQuantizedMatmulParams {
         m: seq_len,
         n: m,
         k: h,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
+    };
+    let up_params = GgmlQuantizedMatmulParams {
+        ggml_type: weights.ggml_type_up,
+        ..gate_params
     };
     let down_params = GgmlQuantizedMatmulParams {
         m: seq_len,
@@ -2076,14 +2106,21 @@ pub fn build_dense_ffn_layer_gpu_q_into_with_arena(
                 super::prepared_projection::bf16_input(enc, registry, device, x, seq_len, h)?;
             // The prepared projections read the BF16 copy this cast writes.
             enc.memory_barrier();
-            for (weight, planes, output, label) in [
+            for (weight, kind, planes, output, label) in [
                 (
                     &weights.gate_q,
+                    weights.ggml_type_gate,
                     &weights.repacked_m32.gate,
                     &arena.gate_buf,
                     "gate",
                 ),
-                (&weights.up_q, &weights.repacked_m32.up, &arena.up_buf, "up"),
+                (
+                    &weights.up_q,
+                    weights.ggml_type_up,
+                    &weights.repacked_m32.up,
+                    &arena.up_buf,
+                    "up",
+                ),
             ] {
                 super::prepared_projection::project_into(
                     enc,
@@ -2091,7 +2128,7 @@ pub fn build_dense_ffn_layer_gpu_q_into_with_arena(
                     device,
                     &x_bf16,
                     weight,
-                    weights.ggml_type_gate_up,
+                    kind,
                     planes,
                     output,
                     seq_len,
@@ -2101,24 +2138,24 @@ pub fn build_dense_ffn_layer_gpu_q_into_with_arena(
                 .with_context(|| format!("dense_q prepared {label} proj (arena)"))?;
             }
         } else {
-            quantized_matmul_ggml(
+            dense_product(
                 enc,
                 registry,
                 device,
                 x,
                 &weights.gate_q,
                 &mut arena.gate_buf,
-                &gate_up_params,
+                &gate_params,
             )
             .context("dense_q gate proj (arena)")?;
-            quantized_matmul_ggml(
+            dense_product(
                 enc,
                 registry,
                 device,
                 x,
                 &weights.up_q,
                 &mut arena.up_buf,
-                &gate_up_params,
+                &up_params,
             )
             .context("dense_q up proj (arena)")?;
         }
@@ -2200,7 +2237,7 @@ pub fn build_dense_ffn_layer_gpu_q_into_with_arena(
             )
             .context("dense_q prepared down proj (arena)")?;
         } else {
-            quantized_matmul_ggml(
+            dense_product(
                 enc,
                 registry,
                 device,
@@ -2251,8 +2288,8 @@ pub(crate) fn dense_prefill_products_prepared(weights: &DenseFfnWeightsGpuQ, row
     let h = weights.hidden_size;
     let m = weights.intermediate_size;
     [
-        (&weights.gate_q, weights.ggml_type_gate_up, h, m),
-        (&weights.up_q, weights.ggml_type_gate_up, h, m),
+        (&weights.gate_q, weights.ggml_type_gate, h, m),
+        (&weights.up_q, weights.ggml_type_up, h, m),
         (&weights.down_q, weights.ggml_type_down, m, h),
     ]
     .into_iter()
@@ -2311,11 +2348,15 @@ fn build_dense_ffn_layer_gpu_q_into_device(
         .as_mut_slice::<u32>()
         .map_err(|e| anyhow!("{e}"))?[0] = n_h;
 
-    let gate_up_params = GgmlQuantizedMatmulParams {
+    let gate_params = GgmlQuantizedMatmulParams {
         m: seq_len,
         n: m,
         k: h,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
+    };
+    let up_params = GgmlQuantizedMatmulParams {
+        ggml_type: weights.ggml_type_up,
+        ..gate_params
     };
     let down_params = GgmlQuantizedMatmulParams {
         m: seq_len,
@@ -2324,24 +2365,24 @@ fn build_dense_ffn_layer_gpu_q_into_device(
         ggml_type: weights.ggml_type_down,
     };
 
-    quantized_matmul_ggml(
+    dense_product(
         enc,
         registry,
         device,
         x,
         &weights.gate_q,
         &mut gate_buf,
-        &gate_up_params,
+        &gate_params,
     )
     .context("dense_q gate proj")?;
-    quantized_matmul_ggml(
+    dense_product(
         enc,
         registry,
         device,
         x,
         &weights.up_q,
         &mut up_buf,
-        &gate_up_params,
+        &up_params,
     )
     .context("dense_q up proj")?;
     enc.memory_barrier();
@@ -2359,7 +2400,7 @@ fn build_dense_ffn_layer_gpu_q_into_device(
     .context("dense_q silu_mul")?;
     enc.memory_barrier();
 
-    quantized_matmul_ggml(
+    dense_product(
         enc,
         registry,
         device,
@@ -2446,11 +2487,15 @@ pub fn build_dense_ffn_layer_gpu_q_split_profile(
         .as_mut_slice::<u32>()
         .map_err(|e| anyhow!("{e}"))?[0] = n_h;
 
-    let gate_up_params = GgmlQuantizedMatmulParams {
+    let gate_params = GgmlQuantizedMatmulParams {
         m: seq_len,
         n: m,
         k: h,
-        ggml_type: weights.ggml_type_gate_up,
+        ggml_type: weights.ggml_type_gate,
+    };
+    let up_params = GgmlQuantizedMatmulParams {
+        ggml_type: weights.ggml_type_up,
+        ..gate_params
     };
     let down_params = GgmlQuantizedMatmulParams {
         m: seq_len,
@@ -2459,24 +2504,24 @@ pub fn build_dense_ffn_layer_gpu_q_split_profile(
         ggml_type: weights.ggml_type_down,
     };
 
-    quantized_matmul_ggml(
+    dense_product(
         &mut first_enc,
         registry,
         device,
         x,
         &weights.gate_q,
         &mut gate_buf,
-        &gate_up_params,
+        &gate_params,
     )
     .context("dense_q split gate proj")?;
-    quantized_matmul_ggml(
+    dense_product(
         &mut first_enc,
         registry,
         device,
         x,
         &weights.up_q,
         &mut up_buf,
-        &gate_up_params,
+        &up_params,
     )
     .context("dense_q split up proj")?;
     let label = format!("{label_prefix}.gate_up");
@@ -2502,7 +2547,7 @@ pub fn build_dense_ffn_layer_gpu_q_split_profile(
         .context("commit dense_q split silu")?;
 
     let mut down_enc = device.command_encoder().map(crate::inference::native_observation::encoder).context("enc dense_q split down")?;
-    quantized_matmul_ggml(
+    dense_product(
         &mut down_enc,
         registry,
         device,
@@ -3364,10 +3409,11 @@ fn build_moe_ffn_layer_gpu_q_domain_into(
             k: h32,
             n_experts: ne32,
             expert_stride: weights.expert_gate_stride,
-            ggml_type: weights.ggml_type_gate_up,
+            ggml_type: weights.ggml_type_gate,
         };
         let up_params = GgmlQuantizedMatmulIdParams {
             expert_stride: weights.expert_up_stride,
+            ggml_type: weights.ggml_type_up,
             ..gate_params
         };
 
@@ -3381,7 +3427,7 @@ fn build_moe_ffn_layer_gpu_q_domain_into(
         // eliminated). Phase D silu_mul is skipped when active.
         //
         // Eligibility:
-        //   - ggml_type_gate_up == Q6_K (only variant shipped at iter 6)
+        //   - gate and up both Q6_K (only variant shipped at iter 6)
         //   - seq_len >= 32 (mm_id tile threshold; mv_id below this and fused
         //     kernel is mm_id-only)
         //   - no affine override (affine MoE bypasses pooled mm_id entirely)
@@ -3391,9 +3437,10 @@ fn build_moe_ffn_layer_gpu_q_domain_into(
         // (3/3 PASS at <2e-2 tolerance — see test for tolerance breakdown).
         let fused_moe_mm_id_eligible = seq_len >= 32
             && matches!(
-                weights.ggml_type_gate_up,
+                weights.ggml_type_gate,
                 mlx_native::ops::quantized_matmul_ggml::GgmlType::Q6_K
             )
+            && weights.ggml_type_up == weights.ggml_type_gate
             && !matches!(weights.experts.role(ExpertRole::Gate), ExpertRoleRef::Affine(_))
             && !matches!(weights.experts.role(ExpertRole::Up), ExpertRoleRef::Affine(_))
             && (shape.num_experts_per_tok == 1 || shape.num_experts_per_tok == 8);
@@ -3836,10 +3883,11 @@ pub fn build_moe_ffn_layer_gpu_q_into_with_arena(
             k: h32,
             n_experts: ne32,
             expert_stride: weights.expert_gate_stride,
-            ggml_type: weights.ggml_type_gate_up,
+            ggml_type: weights.ggml_type_gate,
         };
         let up_params = GgmlQuantizedMatmulIdParams {
             expert_stride: weights.expert_up_stride,
+            ggml_type: weights.ggml_type_up,
             ..gate_params
         };
         // ADR-033 §Pi Task #20 iter 6 — fused MoE gate+up+silu_mul mm_id
@@ -3847,9 +3895,10 @@ pub fn build_moe_ffn_layer_gpu_q_into_with_arena(
         // above for full rationale.
         let fused_moe_mm_id_eligible_pf = seq_len >= 32
             && matches!(
-                weights.ggml_type_gate_up,
+                weights.ggml_type_gate,
                 mlx_native::ops::quantized_matmul_ggml::GgmlType::Q6_K
             )
+            && weights.ggml_type_up == weights.ggml_type_gate
             && !matches!(weights.experts.role(ExpertRole::Gate), ExpertRoleRef::Affine(_))
             && !matches!(weights.experts.role(ExpertRole::Up), ExpertRoleRef::Affine(_))
             && (shape.num_experts_per_tok == 1 || shape.num_experts_per_tok == 8);
@@ -4609,7 +4658,8 @@ mod tests {
             gate_q: make_buf(&gate_q4),
             up_q: make_buf(&up_q4),
             down_q: make_buf(&down_q4),
-            ggml_type_gate_up: ggml_type,
+            ggml_type_gate: ggml_type,
+            ggml_type_up: ggml_type,
             ggml_type_down: ggml_type,
             intermediate_size,
             hidden_size,
@@ -4738,7 +4788,8 @@ mod tests {
             gate_q: make_q_buf(&gate_q4),
             up_q: make_q_buf(&up_q4),
             down_q: make_q_buf(&down_q4),
-            ggml_type_gate_up: GgmlType::Q4_0,
+            ggml_type_gate: GgmlType::Q4_0,
+            ggml_type_up: GgmlType::Q4_0,
             ggml_type_down: GgmlType::Q4_0,
             intermediate_size,
             hidden_size,
@@ -4997,7 +5048,8 @@ mod tests {
         let weights_q = MoeFfnWeightsGpuQ {
             router: upload_f32(&router_f32, &device).expect("router"),
             experts: Arc::new(MoeExpertStorage::from_ggml(expert_gate_buf, expert_up_buf, expert_down_buf)),
-            ggml_type_gate_up: ggml_type,
+            ggml_type_gate: ggml_type,
+            ggml_type_up: ggml_type,
             ggml_type_down: ggml_type,
             expert_gate_stride: gate_stride,
             expert_up_stride: gate_stride,
@@ -5201,7 +5253,8 @@ mod tests {
             let weights = MoeFfnWeightsGpuQ {
                 router: upload_bf16_from_f32(&router, &device).expect("router"),
                 experts: Arc::new(MoeExpertStorage::from_ggml(gate_q.clone(), up_q.clone(), quantized_expert_stack(&device, down_type, &down, m))),
-                ggml_type_gate_up: GgmlType::Q4_K,
+                ggml_type_gate: GgmlType::Q4_K,
+                ggml_type_up: GgmlType::Q4_K,
                 ggml_type_down: down_type,
                 expert_gate_stride: gate_up_stride,
                 expert_up_stride: gate_up_stride,
@@ -5326,7 +5379,8 @@ mod tests {
                         gate_q.clone(), up_q.clone(),
                         quantized_expert_stack(&device, down_type, &down, m),
                     )),
-                    ggml_type_gate_up: GgmlType::Q4_K, ggml_type_down: down_type,
+                    ggml_type_gate: GgmlType::Q4_K,
+                    ggml_type_up: GgmlType::Q4_K, ggml_type_down: down_type,
                     expert_gate_stride: (m * h / 256 * GgmlType::Q4_K.block_bytes() as usize) as u64,
                     expert_up_stride: (m * h / 256 * GgmlType::Q4_K.block_bytes() as usize) as u64,
                     expert_down_stride: (h * m / 256 * down_type.block_bytes() as usize) as u64,
@@ -5446,7 +5500,8 @@ mod tests {
         let weights = MoeFfnWeightsGpuQ {
             router: stub(4),
             experts: Arc::new(MoeExpertStorage::from_ggml(stub(4), stub(4), stub(4))),
-            ggml_type_gate_up: GgmlType::Q4_K,
+            ggml_type_gate: GgmlType::Q4_K,
+            ggml_type_up: GgmlType::Q4_K,
             ggml_type_down: GgmlType::Q6_K,
             expert_gate_stride: 144,
             expert_up_stride: 144,
@@ -5573,7 +5628,8 @@ mod tests {
             router: upload_bf16_from_f32(&mk_rand(&mut seed, ne * h, 0.05), &device)
                 .expect("router"),
             experts: Arc::new(MoeExpertStorage::from_ggml(expert_gate_q, expert_up_q, expert_down_q)),
-            ggml_type_gate_up: GgmlType::Q4_K,
+            ggml_type_gate: GgmlType::Q4_K,
+            ggml_type_up: GgmlType::Q4_K,
             ggml_type_down: GgmlType::Q6_K,
             expert_gate_stride: gate_up_stride,
             expert_up_stride: gate_up_stride,

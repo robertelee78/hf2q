@@ -10,6 +10,7 @@
 
 pub mod models;
 pub(crate) mod device_settle;
+pub(crate) mod native_codecs;
 pub(crate) mod native_observation;
 pub(crate) mod route_host;
 pub mod spec_decode;

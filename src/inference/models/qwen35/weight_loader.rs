@@ -64,9 +64,10 @@ pub struct MoeFfnWeightsQ {
     pub router: Vec<f32>,
     /// Exactly one raw/affine or completed-prepared routed triplet.
     pub experts: Arc<MoeExpertStorage>,
-    /// GGML quantization type for the gate and up expert buffers (must match).
-    /// In the apex GGUF these are Q5_K.
-    pub ggml_type_gate_up: GgmlType,
+    /// GGML quantization type for the gate expert buffer.
+    pub ggml_type_gate: GgmlType,
+    /// GGML quantization type for the up projection (may differ from gate).
+    pub ggml_type_up: GgmlType,
     /// GGML quantization type for the down expert buffer (may differ from gate/up).
     /// In the apex GGUF this is Q6_K.
     pub ggml_type_down: GgmlType,
@@ -121,8 +122,10 @@ pub struct DenseFfnWeightsQ {
     pub up_q: MlxBuffer,
     /// Down projection raw GGML blocks: `[hidden_size, intermediate_size]`.
     pub down_q: MlxBuffer,
-    /// GGML quantization type for gate/up (must be same — they share k=hidden_size).
-    pub ggml_type_gate_up: GgmlType,
+    /// GGML quantization type for the gate projection.
+    pub ggml_type_gate: GgmlType,
+    /// GGML quantization type for the up projection (may differ from gate).
+    pub ggml_type_up: GgmlType,
     /// GGML quantization type for down (may differ from gate/up in mixed-quant GGUFs).
     pub ggml_type_down: GgmlType,
     /// Dense FFN intermediate dimension (number of rows in gate/up weight).
@@ -183,31 +186,19 @@ pub(super) fn load_native_projection(
         .ok_or_else(|| anyhow!("native Qwen projection '{name}' not found"))?;
     let expected = validate_native_projection_info(name, info, rows, cols)?;
     let buffer = load_tensor_with_residency(gguf, name, device)?;
-    let loaded_bytes = match info.ggml_type {
-        GgmlType::F32 => {
-            anyhow::ensure!(
-                buffer.dtype() == MlxDType::F32,
-                "native Qwen projection '{name}' F32 tensor loaded as {:?}",
-                buffer.dtype()
-            );
-            buffer
-                .as_slice::<f32>()
-                .map_err(|e| anyhow!("map native Qwen projection '{name}': {e}"))?
-                .len()
-                * std::mem::size_of::<f32>()
-        }
-        _ => {
-            anyhow::ensure!(
-                buffer.dtype() == MlxDType::U8,
-                "native Qwen projection '{name}' quantized tensor loaded as {:?}",
-                buffer.dtype()
-            );
-            buffer
-                .as_slice::<u8>()
-                .map_err(|e| anyhow!("map native Qwen projection '{name}': {e}"))?
-                .len()
-        }
+    let stored = match info.ggml_type {
+        GgmlType::F32 => MlxDType::F32,
+        GgmlType::F16 => MlxDType::F16,
+        GgmlType::BF16 => MlxDType::BF16,
+        _ => MlxDType::U8,
     };
+    anyhow::ensure!(
+        buffer.dtype() == stored,
+        "native Qwen projection '{name}' {:?} tensor loaded as {:?}",
+        info.ggml_type,
+        buffer.dtype()
+    );
+    let loaded_bytes = buffer.element_count() * stored.size_of();
     anyhow::ensure!(
         loaded_bytes == expected,
         "native Qwen projection '{name}' loaded byte length {loaded_bytes} != {expected}"
@@ -254,20 +245,7 @@ pub(crate) fn validate_native_projection_info(
 }
 
 pub(crate) fn qwen35_native_projection_type_supported(t: GgmlType) -> bool {
-    matches!(
-        t,
-        GgmlType::F32
-            | GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::Q4_0
-            | GgmlType::Q5_1
-            | GgmlType::Q8_0
-            | GgmlType::Q4_K
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-            | GgmlType::IQ4_NL
-            | GgmlType::IQ4_XS
-    )
+    crate::inference::native_codecs::stored_projection_runs(t)
 }
 
 /// Load one full-attention block with the conversion-emitted quantized
@@ -951,7 +929,8 @@ fn load_lazy_moe_ffn_quantized(
             load_lazy_expert_q8_0(lookup, &format!("{p}.ffn_up_exps.weight"), device)?,
             load_lazy_expert_q8_0(lookup, &format!("{p}.ffn_down_exps.weight"), device)?,
         )),
-        ggml_type_gate_up: GgmlType::Q8_0,
+        ggml_type_gate: GgmlType::Q8_0,
+        ggml_type_up: GgmlType::Q8_0,
         ggml_type_down: GgmlType::Q8_0,
         shared_gate_logit: load_lazy_f32(lookup, &format!("{p}.ffn_gate_inp_shexp.weight"))?,
         shared_gate: load_lazy_f32(lookup, &format!("{p}.ffn_gate_shexp.weight"))?,
@@ -1356,58 +1335,28 @@ pub fn load_moe_ffn_quantized(
         load_tensor_with_residency(gguf, &format!("{p}.ffn_down_exps.weight"), device)
             .with_context(|| format!("layer {layer_idx} ffn_down_exps (quantized)"))?;
 
-    // Gate and up may have a different quant type than down (e.g. Q5_K vs Q6_K
-    // in the apex GGUF).  Read each separately.
-    let gate_info = gguf
-        .tensor_info(&format!("{p}.ffn_gate_exps.weight"))
-        .ok_or_else(|| anyhow!("layer {layer_idx}: ffn_gate_exps not found in GGUF"))?;
-    let ggml_type_gate_up = gate_info.ggml_type;
-
-    // ADR-034 post-codex audit (2026-05-21): the kernel dispatch path uses
-    // `ggml_type_gate_up` (derived from `ffn_gate_exps`) to interpret the
-    // bytes of BOTH gate and up expert buffers. A malformed GGUF where
-    // `ffn_up_exps` has a different ggml_type would be silently dequantized
-    // with the wrong block geometry. Refuse to load such inputs.
-    let up_info = gguf
-        .tensor_info(&format!("{p}.ffn_up_exps.weight"))
-        .ok_or_else(|| anyhow!("layer {layer_idx}: ffn_up_exps not found in GGUF"))?;
-    anyhow::ensure!(
-        up_info.ggml_type == ggml_type_gate_up,
-        "layer {layer_idx}: ffn_up_exps quant type {:?} differs from ffn_gate_exps {:?}; \
-         malformed GGUF — both must share the same ggml_type for routed-matmul dispatch",
-        up_info.ggml_type,
-        ggml_type_gate_up,
-    );
-
-    let down_info = gguf
-        .tensor_info(&format!("{p}.ffn_down_exps.weight"))
-        .ok_or_else(|| anyhow!("layer {layer_idx}: ffn_down_exps not found in GGUF"))?;
-    let ggml_type_down = down_info.ggml_type;
-
-    let supported = qwen35_moe_expert_type_supported;
-
-    // Validate that the types are supported by quantized_matmul_id_ggml.
-    // The locked mlx-native 0.11.2 route covers Q2_K/Q3_K in decode,
-    // prefill, tensor, and routed expert kernels.
-    if !supported(ggml_type_gate_up) {
-        return Err(anyhow!(
-            "layer {layer_idx}: gate/up expert weights have unsupported quant type {:?} \
-             (expected Q2_K, Q3_K, Q4_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, or IQ4_XS)",
-            ggml_type_gate_up
-        ));
-    }
-    if !supported(ggml_type_down) {
-        return Err(anyhow!(
-            "layer {layer_idx}: down expert weights have unsupported quant type {:?} \
-             (expected Q2_K, Q3_K, Q4_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, or IQ4_XS)",
-            ggml_type_down
-        ));
-    }
+    // Publishers may store gate, up and down in different types.
+    let expert_type = |role: &str| -> Result<GgmlType> {
+        let name = format!("{p}.ffn_{role}_exps.weight");
+        let kind = gguf
+            .tensor_info(&name)
+            .ok_or_else(|| anyhow!("'{name}' not found in GGUF"))?
+            .ggml_type;
+        anyhow::ensure!(
+            qwen35_moe_expert_type_supported(kind),
+            "'{name}' is stored as {kind:?}, which has no routed expert kernel"
+        );
+        Ok(kind)
+    };
+    let ggml_type_gate = expert_type("gate")?;
+    let ggml_type_up = expert_type("up")?;
+    let ggml_type_down = expert_type("down")?;
 
     Ok(MoeFfnWeightsQ {
         router,
         experts: Arc::new(MoeExpertStorage::from_ggml(expert_gate_q, expert_up_q, expert_down_q)),
-        ggml_type_gate_up,
+        ggml_type_gate,
+        ggml_type_up,
         ggml_type_down,
         shared_gate_logit,
         shared_gate,
@@ -1504,23 +1453,7 @@ fn load_moe_native_dense(
 }
 
 pub(crate) fn qwen35_moe_expert_type_supported(t: GgmlType) -> bool {
-    matches!(
-        t,
-        GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::Q4_0
-            | GgmlType::Q5_1
-            | GgmlType::Q8_0
-            | GgmlType::Q4_K
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-            | GgmlType::IQ4_NL
-            // ADR-033 §Pi Task #18 2026-05-22 — IQ4_XS mv_id ported
-            // at mlx-native@ff13e58. Required for apex-quality /
-            // apex-i-quality MoE GGUFs (mudler's canonical mid-layer
-            // expert quant).
-            | GgmlType::IQ4_XS
-    )
+    crate::inference::native_codecs::experts_run(t)
 }
 
 /// Load a dense FFN layer's weights.
@@ -1538,25 +1471,10 @@ pub fn load_dense_ffn(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DenseFfnStorage {
+    /// All three projections are F32.
     Float,
+    /// Each projection runs in its own stored type.
     Quantized,
-}
-
-pub(crate) fn qwen35_dense_ffn_type_supported(t: GgmlType) -> bool {
-    matches!(t, GgmlType::F16 | GgmlType::F32) || qwen35_dense_ffn_quant_type_supported(t)
-}
-
-fn qwen35_dense_ffn_quant_type_supported(t: GgmlType) -> bool {
-    matches!(
-        t,
-        GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::Q4_0
-            | GgmlType::Q8_0
-            | GgmlType::Q4_K
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-    )
 }
 
 pub(super) fn dense_ffn_storage(
@@ -1565,25 +1483,16 @@ pub(super) fn dense_ffn_storage(
     up: GgmlType,
     down: GgmlType,
 ) -> Result<DenseFfnStorage> {
-    let is_float = |t: GgmlType| matches!(t, GgmlType::F16 | GgmlType::F32);
-    let is_supported_quant = qwen35_dense_ffn_quant_type_supported;
-
-    if is_float(gate) && is_float(up) && is_float(down) {
+    if [gate, up, down] == [GgmlType::F32; 3] {
         return Ok(DenseFfnStorage::Float);
     }
-    if is_supported_quant(gate) && is_supported_quant(up) && is_supported_quant(down) {
+    for (role, ggml_type) in [("gate", gate), ("up", up), ("down", down)] {
         anyhow::ensure!(
-            gate == up,
-            "layer {layer_idx}: dense gate/up quant types differ ({gate:?} vs {up:?}); \
-             both buffers share one dispatch type"
+            qwen35_native_projection_type_supported(ggml_type),
+            "layer {layer_idx}: ffn_{role}.weight is stored as {ggml_type:?}, which hf2q cannot run"
         );
-        return Ok(DenseFfnStorage::Quantized);
     }
-
-    Err(anyhow!(
-        "layer {layer_idx}: unsupported or mixed dense FFN storage: \
-         gate={gate:?}, up={up:?}, down={down:?}; refusing a silent F32 expansion"
-    ))
+    Ok(DenseFfnStorage::Quantized)
 }
 
 /// Shared admission boundary for bounded hosted preflight and the runtime
@@ -1635,12 +1544,12 @@ pub fn load_dense_ffn_quantized(
 ) -> Result<DenseFfnWeightsQ> {
     let p = format!("blk.{}", layer_idx);
 
-    // Classify metadata before loading any buffers. Gate and up share one
-    // dispatch type, while down may intentionally use a different quant type.
-    let (ggml_type_gate_up, ggml_type_up, ggml_type_down) =
+    // Classify metadata before loading any buffers. Publishers may store each
+    // projection in its own type.
+    let (ggml_type_gate, ggml_type_up, ggml_type_down) =
         dense_ffn_tensor_types(gguf, layer_idx)?;
     anyhow::ensure!(
-        dense_ffn_storage(layer_idx, ggml_type_gate_up, ggml_type_up, ggml_type_down)?
+        dense_ffn_storage(layer_idx, ggml_type_gate, ggml_type_up, ggml_type_down)?
             == DenseFfnStorage::Quantized,
         "layer {layer_idx}: dense FFN is not quantized"
     );
@@ -1665,7 +1574,8 @@ pub fn load_dense_ffn_quantized(
         gate_q,
         up_q,
         down_q,
-        ggml_type_gate_up,
+        ggml_type_gate,
+        ggml_type_up,
         ggml_type_down,
         intermediate_size,
         hidden_size,
@@ -1772,25 +1682,14 @@ mod tests {
     }
 
     #[test]
-    fn dense_float_fixtures_use_explicit_float_storage() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        assert_eq!(
-            dense_ffn_storage(0, GgmlType::F32, GgmlType::F16, GgmlType::F32)
-                .expect("float fixtures remain supported"),
-            DenseFfnStorage::Float
-        );
-    }
-
-    #[test]
-    fn dense_storage_rejects_silent_float_expansion_and_gate_up_mismatch() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mixed = dense_ffn_storage(7, GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::F16)
-            .expect_err("mixed quantized/float storage must fail loud");
-        assert!(format!("{mixed:#}").contains("refusing a silent F32 expansion"));
-
-        let mismatched = dense_ffn_storage(8, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K)
-            .expect_err("gate/up share one dispatch type and must match");
-        assert!(format!("{mismatched:#}").contains("gate/up quant types differ"));
+    fn dense_projections_keep_their_own_storage() {
+        use GgmlType::{Q4_0, Q4_K, Q5_K, F16, F32, MXFP4};
+        assert_eq!(dense_ffn_storage(0, F32, F32, F32).unwrap(), DenseFfnStorage::Float);
+        for [gate, up, down] in [[F32, F16, F32], [Q4_K, Q5_K, F16], [Q4_0, Q4_0, Q4_K]] {
+            assert_eq!(dense_ffn_storage(7, gate, up, down).unwrap(), DenseFfnStorage::Quantized);
+        }
+        let refused = dense_ffn_storage(8, Q4_K, Q4_K, MXFP4).expect_err("no dense kernel");
+        assert!(format!("{refused:#}").contains("layer 8: ffn_down.weight is stored as MXFP4"));
     }
 
     fn f32_bytes(values: impl Iterator<Item = f32>) -> Vec<u8> {
@@ -2018,7 +1917,7 @@ mod tests {
             Qwen35FfnWeights::MoeQ(moe) => moe,
             other => panic!("expected MoeQ, got {}", other.variant()),
         };
-        assert_eq!(moe.ggml_type_gate_up, GgmlType::Q8_0);
+        assert_eq!(moe.ggml_type_gate, GgmlType::Q8_0);
         assert_eq!(moe.ggml_type_down, GgmlType::Q8_0);
         let super::super::expert_storage::ExpertRoleRef::Ggml(gate) =
             moe.experts.role(super::super::expert_storage::ExpertRole::Gate) else {
@@ -2158,9 +2057,9 @@ mod tests {
                 use super::super::expert_storage::{ExpertRole, ExpertRoleRef};
                 for (role, rows, columns, ty) in [
                     (ExpertRole::Gate, moe_cfg.moe_intermediate_size, cfg.hidden_size,
-                        m.ggml_type_gate_up),
+                        m.ggml_type_gate),
                     (ExpertRole::Up, moe_cfg.moe_intermediate_size, cfg.hidden_size,
-                        m.ggml_type_gate_up),
+                        m.ggml_type_up),
                     (ExpertRole::Down, cfg.hidden_size, moe_cfg.moe_intermediate_size,
                         m.ggml_type_down),
                 ] {

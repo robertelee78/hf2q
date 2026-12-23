@@ -25,7 +25,7 @@ enum DraftEntry {
 fn draft_owner_inventory(entry: DraftEntry, variant: usize, native_gather: bool) -> Vec<&'static str> {
     let profiled = crate::inference::stage_profile::enabled();
     let mut owners = Vec::new();
-    if native_gather && !matches!(entry, DraftEntry::Logits) {
+    if native_gather {
         owners.push("qwen35.embedding.native");
     }
     if matches!(entry, DraftEntry::Batch) {
@@ -76,7 +76,8 @@ fn install_draft_ffn(mtp: &mut MtpWeights, variant: usize, device: &MlxDevice) {
             mtp.ffn = MtpFfnWeightsGpu::DenseQ {
                 weights: DenseFfnWeightsGpuQ::from_quantized(&DenseFfnWeightsQ {
                     gate_q: quantized(1), up_q: quantized(1), down_q: quantized(1),
-                    ggml_type_gate_up: GgmlType::Q8_0, ggml_type_down: GgmlType::Q8_0,
+                    ggml_type_gate: GgmlType::Q8_0,
+                    ggml_type_up: GgmlType::Q8_0, ggml_type_down: GgmlType::Q8_0,
                     intermediate_size: 32, hidden_size: 32,
                 }),
             };
@@ -91,7 +92,8 @@ fn install_draft_ffn(mtp: &mut MtpWeights, variant: usize, device: &MlxDevice) {
                 experts: Arc::new(MoeExpertStorage::from_ggml(
                     quantized(4), quantized(4), quantized(4),
                 )),
-                ggml_type_gate_up: GgmlType::Q8_0, ggml_type_down: GgmlType::Q8_0,
+                ggml_type_gate: GgmlType::Q8_0,
+                ggml_type_up: GgmlType::Q8_0, ggml_type_down: GgmlType::Q8_0,
                 shared_gate_logit: vec![0.0; 32],
                 shared_gate: vec![0.0; 32 * 32], shared_up: vec![0.0; 32 * 32],
                 shared_down: vec![0.0; 32 * 32], native_dense: None,

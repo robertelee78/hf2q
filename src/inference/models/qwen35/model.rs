@@ -1210,7 +1210,8 @@ fn overwrite_dense_ffn_q4_0_linear(
     };
     // Native ggml type gate: trainer validated against Q4_0 only.
     let native_t = match role {
-        DenseFfnRole::Gate | DenseFfnRole::Up => dq.ggml_type_gate_up,
+        DenseFfnRole::Gate => dq.ggml_type_gate,
+        DenseFfnRole::Up => dq.ggml_type_up,
         DenseFfnRole::Down => dq.ggml_type_down,
     };
     if native_t != GgmlType::Q4_0 {
@@ -1495,15 +1496,15 @@ mod tests {
             .unwrap_or_else(|error| panic!("{kind:?} must be admitted: {error:#}"));
         }
         let mut weight = native_test_qweight(&device, 256, 256);
-        weight.info.ggml_dtype = mlx_native::GgmlType::F16;
+        weight.info.ggml_dtype = mlx_native::GgmlType::MXFP4;
         let error =
             crate::inference::models::qwen35::forward_gpu::ensure_native_embedding_admitted(
                 &weight,
             )
-            .expect_err("F16 has no native embedding route");
+            .expect_err("MXFP4 has no native embedding route");
         assert!(error
             .to_string()
-            .contains("unsupported direct-gather type F16"));
+            .contains("unsupported direct-gather type MXFP4"));
     }
 
     fn zero_layer_native_gguf(output_rows: Option<usize>) -> tempfile::NamedTempFile {

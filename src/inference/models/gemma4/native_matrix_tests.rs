@@ -146,11 +146,11 @@ fn native_matrix_embedding_dispatches_every_admitted_codec() {
 
 #[test]
 fn unsupported_and_malformed_embeddings_fail_before_loading() {
-    let unsupported = info(GgmlType::Q3_K, 4, 256, 440);
+    let unsupported = info(GgmlType::MXFP4, 4, 256, 544);
     assert!(admit_embedding("token_embd.weight", &unsupported, 4, 256)
         .unwrap_err()
         .to_string()
-        .contains("rejects stored Q3_K"));
+        .contains("rejects stored MXFP4"));
 
     let mut malformed = info(GgmlType::Q6_K, 4, 256, 1);
     assert!(admit_embedding("token_embd.weight", &malformed, 4, 256)

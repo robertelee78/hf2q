@@ -39,7 +39,6 @@ use super::kv_cache::DrafterKvCache;
 use super::tensors::Eagle3DrafterTensors;
 use crate::serve::forward_mlx_shared::MlxQWeight;
 use anyhow::{anyhow, ensure, Result};
-use mlx_native::ops::quantized_matmul_ggml::GgmlType;
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 enum DrafterEmbedding<'a> {
@@ -408,117 +407,18 @@ impl<'a> GpuDrafter<'a> {
                     .device
                     .command_encoder()
                     .map_err(|e| anyhow!("GpuDrafter::lookup_embedding_gpu: encoder: {e}"))?;
-                match weight.info.ggml_dtype {
-                    GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
-                        mlx_native::embedding_gather_dense(
-                            &mut enc,
-                            self.registry,
-                            self.device,
-                            &weight.buffer,
-                            &ids,
-                            &output,
-                            &mlx_native::EmbeddingDenseParams {
-                                vocab_size: weight.info.rows,
-                                embed_dim: weight.info.cols,
-                                n_tokens: 1,
-                            },
-                        )?
-                    }
-                    GgmlType::Q4_0 => mlx_native::ops::embedding_q4_0::embedding_gather_q4_0(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::ops::embedding_q4_0::EmbeddingQ4_0Params {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q5_0 => mlx_native::embedding_gather_q5_0(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ5_0Params {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q2_K => mlx_native::embedding_gather_q2_k(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ2KParams {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q4_K => mlx_native::embedding_gather_q4_k(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ4KParams {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q5_K => mlx_native::embedding_gather_q5_k(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ5KParams {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q6_K => mlx_native::embedding_gather_q6_k(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ6KParams {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    GgmlType::Q8_0 => mlx_native::embedding_gather_q8_0(
-                        &mut enc,
-                        self.registry,
-                        self.device,
-                        &weight.buffer,
-                        &ids,
-                        &output,
-                        &mlx_native::EmbeddingQ8_0Params {
-                            vocab_size: weight.info.rows,
-                            embed_dim: weight.info.cols,
-                            n_tokens: 1,
-                        },
-                    )?,
-                    other => anyhow::bail!(
-                        "GpuDrafter::lookup_embedding_gpu: unadmitted native type {other:?}"
-                    ),
-                }
+                crate::inference::native_codecs::gather_embedding(
+                    &mut enc,
+                    self.registry,
+                    self.device,
+                    weight.info.ggml_dtype,
+                    &weight.buffer,
+                    [weight.info.rows, weight.info.cols],
+                    &ids,
+                    &output,
+                    1,
+                    mlx_native::ops::ActivationPrecision::F32,
+                )?;
                 enc.commit_and_wait_labeled("eagle3.embedding.native")
                     .map_err(|e| anyhow!("GpuDrafter::lookup_embedding_gpu: completion: {e}"))?;
             }

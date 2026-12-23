@@ -1,8 +1,8 @@
 //! Stored-format embedding gather for Gemma input activations.
 
 use crate::serve::forward_mlx_shared::MlxQWeight;
-use anyhow::{bail, Result};
-use mlx_native::{GgmlType, MlxBuffer, MlxDevice};
+use anyhow::Result;
+use mlx_native::{MlxBuffer, MlxDevice};
 
 /// Gather stored embedding rows and apply Gemma's sqrt(hidden) scale.
 #[allow(clippy::too_many_arguments)]
@@ -15,121 +15,18 @@ pub fn encode_embedding_rows(
     output: &MlxBuffer,
     n_tokens: usize,
 ) -> Result<()> {
-    let params = (weight.info.rows, weight.info.cols, n_tokens);
-    match weight.info.ggml_dtype {
-        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => {
-            mlx_native::ops::embedding_dense::embedding_gather_dense(
-                session.encoder_mut(),
-                registry,
-                device,
-                &weight.buffer,
-                token_ids,
-                output,
-                &mlx_native::ops::embedding_dense::EmbeddingDenseParams {
-                    vocab_size: params.0,
-                    embed_dim: params.1,
-                    n_tokens: params.2,
-                },
-            )?
-        }
-        GgmlType::Q4_0 => session.embedding_gather_q4_0(
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::ops::embedding_q4_0::EmbeddingQ4_0Params {
-                vocab_size: params.0,
-                embed_dim: params.1,
-                n_tokens: params.2,
-            },
-        )?,
-        GgmlType::Q5_0 => session.embedding_gather_q5_0(
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::EmbeddingQ5_0Params {
-                vocab_size: params.0,
-                embed_dim: params.1,
-                n_tokens: params.2,
-            },
-        )?,
-        GgmlType::Q2_K => {
-            mlx_native::ops::embedding_q2_k::register(registry);
-            session.embedding_gather_q2_k(
-                registry,
-                device,
-                &weight.buffer,
-                token_ids,
-                output,
-                &mlx_native::ops::embedding_q2_k::EmbeddingQ2KParams {
-                    vocab_size: params.0,
-                    embed_dim: params.1,
-                    n_tokens: params.2,
-                },
-            )?
-        }
-        GgmlType::Q4_K => session.embedding_gather_q4_k(
-            registry,
-            device,
-            &weight.buffer,
-            token_ids,
-            output,
-            &mlx_native::ops::embedding_q4_k::EmbeddingQ4KParams {
-                vocab_size: params.0,
-                embed_dim: params.1,
-                n_tokens: params.2,
-            },
-        )?,
-        GgmlType::Q5_K => {
-            mlx_native::ops::embedding_kquant::register(registry);
-            session.embedding_gather_q5_k(
-                registry,
-                device,
-                &weight.buffer,
-                token_ids,
-                output,
-                &mlx_native::ops::embedding_kquant::EmbeddingQ5KParams {
-                    vocab_size: params.0,
-                    embed_dim: params.1,
-                    n_tokens: params.2,
-                },
-            )?
-        }
-        GgmlType::Q6_K => {
-            mlx_native::ops::embedding_kquant::register(registry);
-            session.embedding_gather_q6_k(
-                registry,
-                device,
-                &weight.buffer,
-                token_ids,
-                output,
-                &mlx_native::ops::embedding_kquant::EmbeddingQ6KParams {
-                    vocab_size: params.0,
-                    embed_dim: params.1,
-                    n_tokens: params.2,
-                },
-            )?
-        }
-        GgmlType::Q8_0 => {
-            mlx_native::ops::embedding_q8_0::register(registry);
-            session.embedding_gather_q8_0(
-                registry,
-                device,
-                &weight.buffer,
-                token_ids,
-                output,
-                &mlx_native::ops::embedding_q8_0::EmbeddingQ8_0Params {
-                    vocab_size: params.0,
-                    embed_dim: params.1,
-                    n_tokens: params.2,
-                },
-            )?
-        }
-        other => bail!("Gemma embedding dispatch reached unadmitted type {other:?}"),
-    }
+    crate::inference::native_codecs::gather_embedding(
+        session.encoder_mut(),
+        registry,
+        device,
+        weight.info.ggml_dtype,
+        &weight.buffer,
+        [weight.info.rows, weight.info.cols],
+        token_ids,
+        output,
+        n_tokens,
+        mlx_native::ops::ActivationPrecision::F32,
+    )?;
     session.track_dispatch(&[&weight.buffer, token_ids], &[output]);
     Ok(())
 }

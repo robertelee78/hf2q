@@ -903,9 +903,9 @@ fn moe_batched_refusal(facts: &TargetFacts) -> Option<String> {
             }
             for leaf in ["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"] {
                 let tensor = tensor(leaf)?;
-                if !k_quant(tensor.ggml_type) {
+                if !crate::inference::native_codecs::projection_runs(tensor.ggml_type) {
                     return Err(format!(
-                        "{} is {:?}, not Q4_K or Q6_K",
+                        "{} is {:?}, which has no batched kernel",
                         tensor.name, tensor.ggml_type
                     ));
                 }
@@ -974,6 +974,18 @@ pub(crate) fn switch_refusal(facts: &TargetFacts, row: &SwitchRow) -> Option<Str
         // that keeps the per-row route fails a staged load.
         "HF2Q_QWEN_MOE_STAGED_M8" => {
             return moe_batched_refusal(facts).or_else(|| moe_staged_refusal(facts))
+        }
+        // Live tiles read every shared expert through its prepared planes.
+        "HF2Q_QWEN_MOE_LIVE_TILES" => {
+            let shared = facts.tensors.iter().find(|tensor| {
+                plane_set_of(&tensor.name) == Some(PlaneSet::MoeShared) && !k_quant(tensor.ggml_type)
+            });
+            if let Some(tensor) = shared {
+                return Some(format!(
+                    "{} is {:?}, not Q4_K or Q6_K",
+                    tensor.name, tensor.ggml_type
+                ));
+            }
         }
         "HF2Q_QWEN_PREFILL_PREPARED" if facts.chunk_scan_prefill => {
             return Some("the chunk-scan prefill investigation route is on".to_owned())

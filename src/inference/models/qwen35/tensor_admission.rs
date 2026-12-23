@@ -5,18 +5,14 @@ pub(crate) fn tensor_incompatibility(
     name: &str,
     ggml_type: mlx_native::ops::quantized_matmul_ggml::GgmlType,
 ) -> Option<String> {
-    use crate::inference::models::qwen35::forward_gpu::qwen35_native_embedding_type_supported;
     use crate::inference::models::qwen35::weight_loader::{
-        qwen35_dense_ffn_type_supported, qwen35_moe_expert_type_supported,
-        qwen35_native_projection_type_supported,
+        qwen35_moe_expert_type_supported, qwen35_native_projection_type_supported,
     };
     use crate::inference::models::qwen3vl_text::weights::qwen3vl_projection_type_supported;
 
     if matches!(arch, "qwen35" | "qwen35moe") {
         let supported = if name == "token_embd.weight" {
-            qwen35_native_embedding_type_supported(ggml_type)
-        } else if qwen35_dense_ffn_name(name) {
-            qwen35_dense_ffn_type_supported(ggml_type)
+            crate::inference::native_codecs::embedding_runs(ggml_type)
         } else if qwen35_moe_expert_name(name) {
             qwen35_moe_expert_type_supported(ggml_type)
         } else if qwen35_native_projection_name(name) {
@@ -52,13 +48,10 @@ fn qwen35_native_projection_name(name: &str) -> bool {
             ".ssm_alpha.weight",
             ".ssm_beta.weight",
             ".ssm_out.weight",
+            ".ffn_gate.weight",
+            ".ffn_up.weight",
+            ".ffn_down.weight",
         ]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-}
-
-fn qwen35_dense_ffn_name(name: &str) -> bool {
-    [".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
 }
@@ -94,17 +87,12 @@ mod tests {
 
     #[test]
     fn storage_admission_uses_the_loader_for_each_tensor_role() {
-        assert!(tensor_incompatibility("qwen35", "token_embd.weight", GgmlType::Q3_K).is_some());
-        assert!(
-            tensor_incompatibility("qwen35", "blk.0.ffn_gate.weight", GgmlType::Q5_1).is_some()
-        );
-        assert!(
-            tensor_incompatibility("qwen35moe", "blk.0.ffn_gate_exps.weight", GgmlType::Q3_K)
-                .is_none()
-        );
-        assert!(tensor_incompatibility("qwen35", "blk.0.attn_q.weight", GgmlType::F16).is_some());
-        assert!(
-            tensor_incompatibility("qwen35", "blk.0.attn_q.weight", GgmlType::IQ4_XS).is_none()
-        );
+        let refused = |name, ggml_type| tensor_incompatibility("qwen35moe", name, ggml_type).is_some();
+        assert!(!refused("token_embd.weight", GgmlType::Q3_K));
+        assert!(!refused("blk.0.ffn_gate.weight", GgmlType::Q5_1));
+        assert!(!refused("blk.0.attn_q.weight", GgmlType::F16));
+        assert!(!refused("blk.0.ffn_gate_exps.weight", GgmlType::IQ1_S));
+        assert!(refused("blk.0.ffn_gate_exps.weight", GgmlType::F16));
+        assert!(refused("blk.0.attn_q.weight", GgmlType::MXFP4));
     }
 }

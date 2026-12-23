@@ -996,7 +996,7 @@ pub fn infer_quant_label(gguf: &mlx_native::gguf::GgufFile) -> Option<String> {
     use mlx_native::GgmlType;
     use std::collections::HashMap;
 
-    let mut histogram: HashMap<&'static str, usize> = HashMap::new();
+    let mut histogram: HashMap<String, usize> = HashMap::new();
     for name in gguf.tensor_names() {
         let Some(info) = gguf.tensor_info(name) else {
             continue;
@@ -1007,31 +1007,13 @@ pub fn infer_quant_label(gguf: &mlx_native::gguf::GgufFile) -> Option<String> {
         ) {
             continue;
         }
-        let label = match info.ggml_type {
-            GgmlType::F32 => "F32",
-            GgmlType::F16 => "F16",
-            GgmlType::BF16 => "BF16",
-            GgmlType::Q4_0 => "Q4_0",
-            GgmlType::Q5_0 => "Q5_0",
-            GgmlType::Q8_0 => "Q8_0",
-            GgmlType::Q2_K => "Q2_K",
-            GgmlType::Q3_K => "Q3_K",
-            GgmlType::Q4_K => "Q4_K",
-            GgmlType::Q5_K => "Q5_K",
-            GgmlType::Q6_K => "Q6_K",
-            GgmlType::I16 => "I16",
-            GgmlType::I32 => "I32",
-            GgmlType::Q5_1 => "Q5_1",
-            GgmlType::IQ4_NL => "IQ4_NL",
-            GgmlType::IQ4_XS => "IQ4_XS",
-            _ => "UNKNOWN",
-        };
+        let label = format!("{:?}", info.ggml_type);
         *histogram.entry(label).or_insert(0) += 1;
     }
     histogram
         .into_iter()
         .max_by_key(|(_, n)| *n)
-        .map(|(k, _)| k.to_string())
+        .map(|(k, _)| k)
 }
 
 /// Parameter-weighted bits-per-weight, averaged across all non-fp
