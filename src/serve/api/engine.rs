@@ -20104,6 +20104,9 @@ fn admit_qwen35_slot(
         guard.model.dflash2.is_some(), vision.is_some() || params.vision_fingerprint.is_some(), graft_bound)
         .or_else(|| (!dflash2_configured).then_some(
             super::engine_qwen35::decode_route_evidence::DFlash2Refusal::NoJointConfiguration));
+    if matches!(request_exclusion, Some(super::engine_qwen35::decode_route_evidence::DFlash2Refusal::Vision)) {
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting is off for this conversation: it contains a picture");
+    }
     let require_paired = request_exclusion.is_none();
     let text_anchor_reuse_limit = vision
         .as_ref()
