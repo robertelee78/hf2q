@@ -273,7 +273,8 @@ impl Conversations {
 
     /// Save the answers that the disk was not ready for. False if some remain.
     pub(super) fn save(&mut self, wait: bool) -> bool {
-        self.slots.iter_mut().filter(|s| s.unsaved).for_each(|s| s.save(wait));
+        let ready = |s: &&mut Slot| s.unsaved && (wait || !s.busy);
+        self.slots.iter_mut().filter(ready).for_each(|s| s.save(wait));
         !self.slots.iter().any(|s| s.unsaved)
     }
 
@@ -365,8 +366,11 @@ impl Conversations {
                     || full && slot.rows() - best.rows <= SMALL)
         });
         let dest = stays.unwrap_or(oldest);
-        if stays.is_none() && self.slots[dest].unsaved {
-            self.slots[dest].save(true);
+        // An answer that this one does not go on from must be on its way to disk.
+        let slot = &mut self.slots[dest];
+        let parts = slot.marks.last().is_some_and(|m| best.rows < m.rows());
+        if slot.unsaved && (stays.is_none() || parts) {
+            slot.save(true);
         }
         let source = match (stays, copied, own) {
             (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
@@ -404,7 +408,6 @@ impl Conversations {
         }
         slot.turn = req.user;
         slot.busy = true;
-        slot.unsaved = false;
         slot.used = self.clock;
         Ok(Some((dest, cached)))
     }

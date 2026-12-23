@@ -246,7 +246,7 @@ impl Schedule<'_, '_> {
                 place.depth = kept.rows.min(PROPOSALS);
             }
             // A copy may be as long as a draft, and longer once one held.
-            let held = place.copied && kept.rows == grants[i];
+            let held = place.copied && grants[i] > 1 && kept.rows == grants[i];
             let most = if held { PROPOSALS } else { far };
             (place.proposals, place.copied) = (kept.proposals, kept.copied);
             // More than the answer may have would not fit into the context.

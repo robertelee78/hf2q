@@ -75,15 +75,6 @@ impl Archive {
         })
     }
 
-    /// Wait until the writer has nothing left to do.
-    pub(crate) fn flush(&self) {
-        let (done, idle) = channel::<()>();
-        if let Some(tasks) = &self.writer.tasks {
-            let _ = tasks.send(Box::new(move || drop(done)));
-        }
-        let _ = idle.recv();
-    }
-
     pub(crate) fn journal(&self) -> Journal {
         let pages = self.store.pages();
         let failed = Arc::<AtomicBool>::default();
@@ -340,7 +331,10 @@ impl Journal {
     ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
-        self.archive.flush();
+        // After this the writer has nothing left to do.
+        let (done, idle) = channel::<()>();
+        self.send(Box::new(move || drop(done)));
+        let _ = idle.recv();
         let store = &self.archive.store;
         let mut roots = store.roots()?;
         let best = roots
@@ -414,10 +408,14 @@ impl Journal {
     }
 
     /// Go on from the pages that are on disk, once the writer has told. False
-    /// before that.
-    fn sync(&mut self) -> bool {
+    /// before that, unless this may `wait`.
+    fn sync(&mut self, wait: bool) -> bool {
         let Some(saved) = &self.saved else { return true };
-        match saved.try_recv() {
+        let told = match wait {
+            true => saved.recv().map_err(|_| TryRecvError::Disconnected),
+            false => saved.try_recv(),
+        };
+        match told {
             Ok(pages) => self.sent = pages,
             Err(TryRecvError::Empty) => return false,
             // The writer has given up on this conversation.
@@ -430,7 +428,7 @@ impl Journal {
     /// Hand over the pages a prompt has filled so far, as many as the disk
     /// keeps up with. A long prompt is so on disk when its turn ends.
     pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
-        if !self.sync() {
+        if !self.sync(false) {
             return Ok(());
         }
         let full = self.limit.min(cache.progress.target.physical / PAGE);
@@ -467,11 +465,8 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
-        while !self.sync() {
-            if !wait {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if !self.sync(wait) {
+            return Ok(false);
         }
         if self.failed.load(Relaxed) {
             return Ok(true);
