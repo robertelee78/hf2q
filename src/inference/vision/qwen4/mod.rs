@@ -13,15 +13,16 @@ use anyhow::{ensure, Result};
 use half::bf16;
 use mlx_native::gguf::GgufFile;
 use mlx_native::ops::dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params};
+use mlx_native::ops::elementwise::elementwise_add;
 use mlx_native::ops::gelu::dispatch_gelu;
 use mlx_native::ops::rope_multi::{dispatch_rope_multi_cached, RopeMultiMode, RopeMultiParams};
 use mlx_native::{CommandEncoder, DType, GraphExecutor, KernelRegistry, MlxBuffer, MlxDevice};
 
 use super::vit_gpu::{
-    register_vit_custom_shaders, vit_attention_gpu, vit_gelu_erf_f32_gpu, vit_residual_add_gpu,
+    register_vit_custom_shaders, vit_attention_flash_d72_gpu, vit_gelu_erf_f32_gpu,
 };
 use crate::inference::models::bert::bert_gpu::{
-    bert_bias_add_gpu, bert_layer_norm_gpu, register_bert_custom_shaders,
+    bert_bias_add_into, bert_layer_norm_into, register_bert_custom_shaders,
 };
 use crate::models::vit::qwen4::{Dimensions, Projector};
 pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan};
@@ -51,28 +52,54 @@ pub(crate) struct Tower {
     merger: [Pair; 2],
 }
 
+/// Results in the order a layer asks for them. Every layer asks for the same
+/// ones, so they are allocated once; a new buffer costs more than most layers.
+#[derive(Default)]
+struct Scratch {
+    buffers: Vec<MlxBuffer>,
+    next: usize,
+}
+
+impl Scratch {
+    fn take(&mut self, device: &MlxDevice, dtype: DType, shape: Vec<usize>) -> Result<MlxBuffer> {
+        let bytes = shape.iter().product::<usize>() * dtype.size_of();
+        let fits = |b: &MlxBuffer| b.dtype() == dtype && b.data_byte_len() == bytes;
+        if !self.buffers.get(self.next).is_some_and(fits) {
+            self.buffers.truncate(self.next);
+            self.buffers
+                .push(device.alloc_buffer(bytes, dtype, shape.clone())?);
+        }
+        self.next += 1;
+        Ok(self.buffers[self.next - 1].with_shape(shape)?)
+    }
+}
+
 /// Records operations; each result is ready for the next one.
 struct Pass<'a> {
     encoder: &'a mut CommandEncoder,
     registry: &'a mut KernelRegistry,
     device: &'a MlxDevice,
+    scratch: &'a mut Scratch,
 }
 
 impl Pass<'_> {
+    fn out(&mut self, rows: usize, width: usize) -> Result<MlxBuffer> {
+        self.scratch
+            .take(self.device, DType::F32, vec![rows, width])
+    }
+
     fn linear(&mut self, x: &MlxBuffer, [weight, bias]: &Pair) -> Result<MlxBuffer> {
         let n = bias.element_count();
         let k = weight.element_count() / n;
         let m = x.element_count() / k;
-        let out = self
-            .device
-            .alloc_buffer(m * n * 4, DType::F32, vec![m, n])?;
+        let product = self.out(m, n)?;
         dense_matmul_f32_f32_tensor(
             self.encoder,
             self.registry,
             self.device,
             weight,
             x,
-            &out,
+            &product,
             &DenseMmF32F32Params {
                 m: m as u32,
                 n: n as u32,
@@ -82,14 +109,16 @@ impl Pass<'_> {
             },
         )?;
         self.encoder.memory_barrier();
-        let out = bert_bias_add_gpu(
+        let out = self.out(m, n)?;
+        bert_bias_add_into(
             self.encoder,
             self.registry,
             self.device,
-            &out,
+            &product,
             bias,
             m as u32,
             n as u32,
+            &out,
         )?;
         self.encoder.memory_barrier();
         Ok(out)
@@ -97,7 +126,9 @@ impl Pass<'_> {
 
     fn norm(&mut self, x: &MlxBuffer, [scale, bias]: &Pair) -> Result<MlxBuffer> {
         let width = scale.element_count();
-        let out = bert_layer_norm_gpu(
+        let rows = x.element_count() / width;
+        let out = self.out(rows, width)?;
+        bert_layer_norm_into(
             self.encoder,
             self.registry,
             self.device,
@@ -105,16 +136,27 @@ impl Pass<'_> {
             scale,
             bias,
             1e-6,
-            (x.element_count() / width) as u32,
+            rows as u32,
             width as u32,
+            &out,
         )?;
         self.encoder.memory_barrier();
         Ok(out)
     }
 
     fn add(&mut self, x: &MlxBuffer, y: &MlxBuffer) -> Result<MlxBuffer> {
-        let count = x.element_count() as u32;
-        let out = vit_residual_add_gpu(self.encoder, self.registry, self.device, x, y, count)?;
+        let [rows, width] = [y.shape()[0], y.shape()[1]];
+        let out = self.out(rows, width)?;
+        elementwise_add(
+            self.encoder,
+            self.registry,
+            self.device.metal_device(),
+            x,
+            y,
+            &out,
+            rows * width,
+            DType::F32,
+        )?;
         self.encoder.memory_barrier();
         Ok(out)
     }
@@ -122,9 +164,7 @@ impl Pass<'_> {
     fn rotate(&mut self, x: &MlxBuffer, places: &MlxBuffer, heads: u32) -> Result<MlxBuffer> {
         let rows = (places.element_count() / 4) as u32;
         let head = x.element_count() as u32 / rows / heads;
-        let out = self
-            .device
-            .alloc_buffer(x.byte_len(), DType::F32, x.shape().to_vec())?;
+        let out = self.out(x.shape()[0], x.shape()[1])?;
         let params = RopeMultiParams {
             head_dim: head,
             rope_dim: head,
@@ -162,27 +202,25 @@ impl Pass<'_> {
         let key = self.rotate(&key, places, heads)?;
         let value = self.linear(&x, value)?;
         let rows = (places.element_count() / 4) as u32;
-        let head = value.element_count() as u32 / rows / heads;
-        let x = vit_attention_gpu(
+        let (scratch, device) = (&mut *self.scratch, self.device);
+        let x = vit_attention_flash_d72_gpu(
             self.encoder,
             self.registry,
-            self.device,
+            device,
             &query,
             &key,
             &value,
             rows,
             heads,
-            head,
-            (head as f32).sqrt().recip(),
+            72_f32.sqrt().recip(),
+            &mut |dtype, shape| scratch.take(device, dtype, shape),
         )?;
         self.encoder.memory_barrier();
         let x = self.linear(&x, &block.proj)?;
         let state = self.add(state, &x)?;
         let x = self.norm(&state, &block.norm2)?;
         let x = self.linear(&x, &block.up)?;
-        let out = self
-            .device
-            .alloc_buffer(x.byte_len(), DType::F32, x.shape().to_vec())?;
+        let out = self.out(x.shape()[0], x.shape()[1])?;
         dispatch_gelu(
             self.encoder,
             self.registry,
@@ -289,25 +327,27 @@ impl Tower {
             slots[frame + i] = x as i32;
         }
         let mut features = Vec::with_capacity(grid.rows()? / 4 * d.projected);
+        let (mut ends, mut layer) = (Scratch::default(), Scratch::default());
         for patches in input.patches().chunks_exact(frame * PATCH_WIDTH) {
             let mut pixels =
                 device.alloc_buffer(patches.len() * 4, DType::F32, vec![frame, PATCH_WIDTH])?;
             pixels.as_mut_slice::<f32>()?.copy_from_slice(patches);
-            // One command buffer per layer frees its scratch memory.
             macro_rules! run {
-                ($pass:ident => $body:expr) => {{
+                ($scratch:ident, $pass:ident => $body:expr) => {{
                     let mut session = self.executor.begin()?;
+                    $scratch.next = 0;
                     let mut $pass = Pass {
                         encoder: session.encoder_mut(),
                         registry: &mut self.registry,
                         device,
+                        scratch: &mut $scratch,
                     };
                     let out = $body?;
                     session.finish()?;
                     out
                 }};
             }
-            let mut state = run!(pass => pass.linear(&pixels, &self.stem));
+            let mut state = run!(ends, pass => pass.linear(&pixels, &self.stem));
             add_positions(
                 grid,
                 d.hidden,
@@ -315,11 +355,13 @@ impl Tower {
                 &self.positions,
                 state.as_mut_slice()?,
             );
+            // A layer has finished with its input before it writes its last
+            // buffer, which is the input of the next layer.
             for block in &self.blocks {
-                state = run!(pass => pass.block(block, &state, &places, heads));
+                state = run!(layer, pass => pass.block(block, &state, &places, heads));
             }
             // The patches of one text row are already neighbours.
-            let rows = run!(pass => (|| -> Result<MlxBuffer> {
+            let rows = run!(ends, pass => (|| -> Result<MlxBuffer> {
                 let x = pass.norm(&state, &self.post)?;
                 let x = pass.linear(&x, &self.merger[0])?;
                 let x = vit_gelu_erf_f32_gpu(pass.encoder, pass.registry, device, &x)?;
