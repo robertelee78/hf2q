@@ -171,13 +171,12 @@ impl Schedule<'_, '_> {
         let mut order = Vec::with_capacity(grants.len());
         let mut lanes = Vec::with_capacity(grants.len());
         let mut turns = Vec::with_capacity(grants.len());
+        let mut refused = None;
         for (i, Active { turn, place }) in self.active.iter_mut().enumerate() {
             if grants[i] == 0 {
                 continue;
             }
-            let decoder = &turn.decoder;
-            let left = decoder.req.sampling.max_tokens.saturating_sub(decoder.generated.len());
-            lanes.push(forward::Lane {
+            let next = forward::Lane {
                 slot: caches[place.slot].take().context("Qwen4 slot not active")?,
                 tokens: &place.tokens,
                 media: match demand[i] {
@@ -188,17 +187,29 @@ impl Schedule<'_, '_> {
                 proposed: match demand[i] {
                     Demand::Decode(_) => Some(grants[i] - 1),
                     Demand::Prefill(_) => {
-                        (place.cursor + grants[i] == decoder.req.prompt.len()).then_some(0)
+                        (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
                 draft: if reading {
                     0
                 } else {
-                    place.depth.min(far).min(left.saturating_sub(2))
+                    place.depth.min(far).min(turn.left().saturating_sub(2))
                 },
-            });
+            };
+            // Only this request ends; the others run in the next window.
+            if let Err(error) = lane.graph.validate(&next) {
+                refused = Some((i, error));
+                break;
+            }
+            lanes.push(next);
             order.push(i);
             turns.push((turn, None));
+        }
+        if let Some((i, error)) = refused {
+            tracing::error!("Qwen4 request failed: {error:#}");
+            drop((lanes, turns, caches));
+            self.finish(i, None);
+            return Ok(());
         }
         let kept = lane
             .graph
@@ -222,13 +233,15 @@ impl Schedule<'_, '_> {
         drop(lanes);
         let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
-            let Active { place, .. } = &mut self.active[i];
+            let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
             if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
             }
             place.proposals = kept.proposals;
+            // More than the answer may have would not fit into the context.
+            place.proposals.truncate(turn.left().saturating_sub(1));
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {
