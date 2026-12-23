@@ -496,7 +496,12 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 let (quant, output) = qwen4_options(&args, None)?;
                 let claimed = match (&args.source_ref, &args.source_repo, &args.source_revision) {
                     (Some(reference), ..) => Some(reference.clone()),
-                    (None, Some(repo), Some(revision)) => Some(format!("{repo}@{revision}")),
+                    (None, Some(repo), Some(revision)) => {
+                        let exact = crate::input::hf_reference::HfModelReference::parse(repo, Some(revision))
+                            .and_then(|reference| reference.resolve(revision))
+                            .map_err(|error| AppError::Input(error.into()))?;
+                        Some(format!("{}@{}", exact.repo_id(), exact.revision()))
+                    }
                     (None, Some(_), None) => return Err(AppError::Input(anyhow::anyhow!(
                         "convert: --source-repo requires an exact immutable --source-revision"
                     ))),
@@ -556,6 +561,8 @@ fn convert_qwen4_download(
     if output.symlink_metadata().is_ok() {
         return Err(AppError::Input(anyhow::anyhow!("output already exists: {}", output.display())));
     }
+    // Clear an earlier unfinished run first, so its space counts as free.
+    convert::recover_conversion_publication(output).map_err(|error| AppError::Conversion(error.into()))?;
     let plan = prepared.source_plan();
     let failed = |error: crate::input::hf_download::DownloadError| AppError::Conversion(error.into());
     crate::input::hf_download::check_native_source_conversion_plan(plan, output, bytes).map_err(failed)?;
@@ -1010,7 +1017,7 @@ fn cmd_convert(
     let input = classify_convert_input(args.hf_dir.clone(), args.repo.clone(), args.revision.as_deref())
         .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
     let source_ref = args.source_ref.clone();
-    require_local_source_ref_positional(source_ref.as_deref(), &input)?;
+    require_local_source_ref_positional(source_ref.as_deref().or(source_repo.as_deref()), &input)?;
     let operand_quant = match &input {
         ConvertInput::Local(_) => None,
         ConvertInput::Remote { operand_quant, .. } => operand_quant.as_deref(),
@@ -1433,7 +1440,7 @@ fn require_local_source_ref_positional(
     if let Some(ref_spec) = source_ref {
         if !matches!(input, ConvertInput::Local(_)) {
             return Err(AppError::Input(anyhow::anyhow!(
-                "convert: --source-ref {ref_spec} requires a local source directory positional; \
+                "convert: --source-ref or --source-repo {ref_spec} requires a local source directory positional; \
                  a remote positional or --repo reference resolves and verifies its own Hub identity"
             )));
         }
