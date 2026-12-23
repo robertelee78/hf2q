@@ -222,8 +222,11 @@ impl Schedule<'_, '_> {
         drop(lanes);
         let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
-            let Active { place, .. } = &mut self.active[i];
+            let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
+            if matches!(demand[i], Demand::Decode(_)) && grants[i] > 1 {
+                turn.checked(place.copied, grants[i] - 1, kept.rows - 1);
+            }
             if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);

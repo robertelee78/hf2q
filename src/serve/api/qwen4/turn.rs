@@ -3,6 +3,23 @@
 use super::{echo::Echo, *};
 use crate::inference::models::qwen4exp::forward::PROPOSALS;
 
+/// Windows with proposals of one kind, and what became of them.
+#[derive(Default)]
+struct Tally {
+    windows: usize,
+    proposed: usize,
+    accepted: usize,
+    none: usize,
+    all: usize,
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { windows, proposed, accepted, none, all } = self;
+        write!(f, "{accepted} of {proposed} accepted in {windows} windows ({none} none, {all} all)")
+    }
+}
+
 pub(super) struct Turn {
     pub id: String,
     pub cached: usize,
@@ -18,6 +35,8 @@ pub(super) struct Turn {
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
+    drafted: Tally,
+    copied: Tally,
     _admitted: request::Admitted,
 }
 
@@ -45,6 +64,8 @@ impl Job {
             prefill: Instant::now(),
             decode: None,
             first: None,
+            drafted: Tally::default(),
+            copied: Tally::default(),
             _admitted: self.admitted,
         })
     }
@@ -92,7 +113,26 @@ impl Turn {
         self.echo.next(PROPOSALS.min(left.saturating_sub(1)))
     }
 
+    /// One window of the answer has checked `proposed` tokens.
+    pub fn checked(&mut self, copied: bool, proposed: usize, accepted: usize) {
+        let tally = if copied { &mut self.copied } else { &mut self.drafted };
+        tally.windows += 1;
+        tally.proposed += proposed;
+        tally.accepted += accepted;
+        tally.none += usize::from(accepted == 0);
+        tally.all += usize::from(accepted == proposed);
+    }
+
     pub fn end(self, done: Option<GenerationEvent>) {
+        if let Some(decode) = self.decode {
+            tracing::info!(
+                "Qwen4 answer: {} tokens in {:.2} s; drafted: {}; copied: {}",
+                self.decoder.generated.len(),
+                decode.elapsed().as_secs_f64(),
+                self.drafted,
+                self.copied,
+            );
+        }
         if self.tx.is_closed() {
             if self.decoder.req.stream {
                 self.metrics.sse_cancellations.fetch_add(1, Relaxed);
