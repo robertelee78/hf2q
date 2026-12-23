@@ -373,11 +373,17 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
             text.get(key).unwrap_or(&Value::Null)
         );
     }
-    let path = [MAIN.name, "model.safetensors"]
+    let mut found = [MAIN.name, "model.safetensors"]
         .map(|name| root.join(name))
         .into_iter()
-        .find(|path| path.is_file())
-        .with_context(|| format!("no {} or model.safetensors in {}", MAIN.name, root.display()))?;
+        .filter(|path| path.is_file());
+    let path = found.next().with_context(|| format!("no {} or model.safetensors in {}", MAIN.name, root.display()))?;
+    ensure!(
+        found.next().is_none(),
+        "{} holds both {} and model.safetensors; keep the one to convert",
+        root.display(),
+        MAIN.name
+    );
     let path = real(&path);
     let length = std::fs::metadata(&path)?.len();
     let file = StableRegularFile::open_exact(&path, length)?
@@ -402,6 +408,15 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
         && catalog.iter().any(|(name, spec)| {
             spec.component == Component::Vision && header.contains_key(name.as_str())
         });
+    if vision {
+        for (key, value) in expected["vision_config"].as_object().into_iter().flatten() {
+            let got = config["vision_config"].get(key).unwrap_or(&Value::Null);
+            ensure!(
+                got == value,
+                "unsupported vision_config.{key}: expected {value}, got {got}; --text-only converts the text model alone"
+            );
+        }
+    }
     for (name, spec) in &catalog {
         if spec.component != Component::Text && !(vision && spec.component == Component::Vision) {
             continue;

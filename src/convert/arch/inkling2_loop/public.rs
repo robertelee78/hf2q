@@ -241,20 +241,13 @@ pub(crate) fn convert_public(
         source.file.is_stable()?,
         "Inkling source changed while streaming"
     );
-    let mut published = Vec::new();
     for (file, path) in staged {
-        if let Err(error) = file.persist_noclobber(path) {
-            for path in published {
-                std::fs::remove_file(path)?;
-            }
-            return Err(error.error).with_context(|| format!("publishing {}", path.display()));
-        }
-        published.push(path);
-    }
-    File::open(parent)?.sync_all()?;
-    for path in published {
+        file.persist_noclobber(path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("publishing {}", path.display()))?;
         eprintln!("published {}", path.display());
     }
+    File::open(parent)?.sync_all()?;
     Ok(bytes)
 }
 

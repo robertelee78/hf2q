@@ -540,8 +540,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 }
                 let output = match family {
                     OwnConverter::Qwen4 => output.to_owned(),
+                    // The full path has a name even for `.`.
                     OwnConverter::Inkling => local_conversion_output(
-                        source, Some(output), quant, ConversionOutputKind::Single, None,
+                        &source.canonicalize().map_err(|error| AppError::Input(error.into()))?, Some(output), quant, ConversionOutputKind::Single, None,
                     ).map_err(AppError::Input)?,
                 };
                 return family.convert(source, quant, &output, args.text_only, args.dry_run)
