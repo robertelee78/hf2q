@@ -1,4 +1,4 @@
-//! Experimental loopback-only graph consumer. The owner binds before loading and
+//! Loopback-only graph consumer. The owner binds before loading and
 //! runs all Metal operations on this thread. A HUP drains the current queue,
 //! drops the bank and re-enters exactly the initial activation path.
 use super::*;

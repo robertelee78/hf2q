@@ -374,7 +374,7 @@ pub(crate) fn convert(
     }
     ensure!(
         family == ENTRY.arch && quant == INKLING_PROFILE,
-        "experimental Inkling requires --quant {INKLING_PROFILE}"
+        "Inkling requires --quant {INKLING_PROFILE}"
     );
     ensure!(
         !text_only,

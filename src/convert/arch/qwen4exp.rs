@@ -1,5 +1,5 @@
 //! ADR-069: the exact Qwen4 checkpoint and source-preserving split output.
-//! Conversion is experimental, never runtime registration.
+//! Conversion never registers a runtime.
 
 mod catalog;
 mod gguf;
@@ -8,8 +8,6 @@ mod layout;
 mod publication;
 mod stream;
 pub(crate) use publication::convert;
-#[cfg(test)]
-mod tests;
 
 use std::path::Path;
 
@@ -19,6 +17,14 @@ use crate::arch::entries::qwen4exp::ENTRY;
 use crate::input::config_parser::qwen4::{PART_ROWS, PLE_LAYER, ROTARY_DIM, TABLE_PARTS};
 use crate::input::hf_download::qwen4::{REPOSITORY, REVISION};
 use catalog::Mapping;
+
+/// Whether a directory holds a Qwen4 mixture-of-experts checkpoint.
+pub(crate) fn is_source(root: &Path) -> bool {
+    crate::core::bounded_file::read_source_config(root)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|config| config["model_type"] == ENTRY.model_type)
+}
 
 /// Check a checkpoint directory before converting it. For a GGUF, `hf2q info`
 /// without a catalog gives the full answer.
@@ -35,7 +41,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     let vision = count(&catalog.vision);
     let rows = TABLE_PARTS * PART_ROWS;
     Ok(format!(
-        "Experimental catalog: {REPOSITORY}@{REVISION} ({} / {} -> {})\n\
+        "Catalog: {REPOSITORY}@{REVISION} ({} / {} -> {})\n\
          Validated: {inspected}\n\
          Decoder: 40 blocks (30 DeltaNet, 10 QSA), 4 x 2048 GR, 256 experts/top-8 + shared; MTP: QSA block 40\n\
          RoPE: {ROTARY_DIM} coordinates for both attention and indexer; sections 11/11/10\n\

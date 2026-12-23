@@ -163,7 +163,7 @@ pub enum Command {
 
     /// Derive a GLP direction on-device, export a GGUF and check zero and
     /// live doses. Flash-1214 uses served prompt contrast; qwen35, qwen35moe
-    /// and deepseek4 use forced prefixes. Experimental Inkling uses logical
+    /// and deepseek4 use forced prefixes. Inkling uses logical
     /// visits and explicit --source. Logit movement is not proof of
     /// improved behavior.
     Calibrate(CalibrateArgs),
@@ -527,7 +527,8 @@ pub struct ConvertCliArgs {
 
     /// Convert a pinned local checkpoint or a verified Inkling bundle.
     /// Qwen4 (qwen4exp or qwen4exp-b2)
-    /// requires --quant bf16 and includes vision unless --text-only. Inkling
+    /// takes --quant bf16 (every source value), q8_0 or q4_k_m and includes
+    /// vision unless --text-only; a plain `hf2q convert DIR` does the same. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
     /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
     /// ordinary GGUF. Only a verified .hf2q.json can be the input to
@@ -605,7 +606,7 @@ pub struct ConvertCliArgs {
     ///     `apex-compact`, `apex-i-compact`, `apex-mini`.
     ///   - DeepSeek-V4 agent profile: `deepseek4-agentic-q2` (Q2_K
     ///     expert gate/up, Q3_K expert down, Q8_0 context path).
-    ///   - Experimental Inkling bundle only: `inkling2-source-preserved`.
+    ///   - Inkling bundle only: `inkling2-source-preserved`.
     ///
     /// Reserved / out-of-scope names (per ADR §P7 AC#1 + Decision §6).
     /// Each surfaces a typed `QuantSelectorError` variant with an
@@ -1384,7 +1385,7 @@ pub struct ChatArgs {
 /// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, an Inkling
     /// descriptor, or a deepseek41 Flash-1214 lossless split document
     /// (served execution, speculation and vision off).
     /// Gemma4 serves GLP but cannot calibrate.

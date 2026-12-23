@@ -229,7 +229,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     let main = text + vision;
     let global = visits.0.iter().filter(|v| v.global).count();
     Ok(format!(
-        "Family: Inkling 2 Mini (inkling2_loop), experimental metadata only\n\
+        "Family: Inkling 2 Mini (inkling2_loop), metadata only\n\
          Reference: {REPO}@{REVISION}\n\
          Validation: {evidence}\n\
          Main: {main} ({text} text, {vision} vision); separate MTP: {mtp} BF16 (DSpark/Markov)\n\

@@ -41,7 +41,7 @@ fn qwen4_conversion_requires_explicit_local_source_and_precision() {
         cmd
     };
     command().args(["--quant", "f16"])
-        .assert().code(3).stderr(contains("requires --quant bf16"));
+        .assert().code(3).stderr(contains("Qwen4 converts to --quant bf16"));
     for args in [vec![], vec!["--quant", "bf16", "--mmproj"],
         vec!["--quant", "bf16", "--imatrix", "x"],
         vec!["--quant", "bf16", "--experimental-catalog", "qwen4exp"]]

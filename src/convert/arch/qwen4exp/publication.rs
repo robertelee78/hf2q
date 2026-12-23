@@ -16,7 +16,7 @@ use crate::core::split_artifact::{
 };
 use crate::input::hf_download::check_conversion_output_preflight;
 
-use super::catalog::{Catalog, Mapping, Profile};
+use super::catalog::{Catalog, Mapping, Profile, Quant};
 use super::layout::{Layout, PROJECTOR};
 use super::stream::{StoredTensor, Stream, CHUNK};
 use super::{hf, ENTRY, REPOSITORY, REVISION};
@@ -30,7 +30,7 @@ struct Receipt<'a> {
     schema: &'static str,
     source: &'static str,
     source_files: &'a [BundleFileRecord],
-    profile: &'static str,
+    profile: &'a str,
     generation: &'a str,
     text_set_sha256: &'a str,
     projector: Option<&'a BundleFileRecord>,
@@ -69,7 +69,7 @@ fn receipt(
         schema: "hf2q.qwen4.source-to-stored.v2",
         source: catalog.profile.pick(REVISION, "adr069-b2"),
         source_files: pins,
-        profile: catalog.profile.name(),
+        profile: &manifest.profile,
         generation: &manifest.generation,
         text_set_sha256: &manifest.text.identity_sha256,
         projector,
@@ -85,6 +85,7 @@ fn receipt(
     Ok(data)
 }
 
+/// Returns the size of the GGUF files it plans or writes.
 pub(crate) fn convert(
     family: &str,
     root: &Path,
@@ -92,16 +93,16 @@ pub(crate) fn convert(
     output: &Path,
     text_only: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<u64> {
     let profile = match family {
         "qwen4exp" => Profile::B1,
         "qwen4exp-b2" => Profile::B2,
         _ => anyhow::bail!("unknown experimental family {family}"),
     };
-    ensure!(quant == "bf16", "experimental Qwen4 requires --quant bf16");
+    let quant = Quant::parse(quant)?;
     ensure!(
         root.is_dir(),
-        "experimental Qwen4 requires a local HF checkpoint"
+        "Qwen4 conversion requires a local HF checkpoint"
     );
     ensure!(
         is_split_document_path(output)
@@ -116,6 +117,8 @@ pub(crate) fn convert(
         );
     }
     let mut source = hf::load(root, profile)?;
+    source.catalog.quantize(quant);
+    let name = format!("{}-{}", profile.name(), quant.name());
     let tokenizer = hf::tokenizer(root, profile)?;
     let pins = hf::pins(profile)?;
     // Recover an interrupted private stream before measuring available
@@ -134,6 +137,7 @@ pub(crate) fn convert(
         .unwrap_or("00000000-0000-0000-0000-000000000000");
     let mut layout = Layout::new(
         &source.catalog,
+        quant,
         generation,
         PRODUCER,
         tokenizer,
@@ -145,8 +149,8 @@ pub(crate) fn convert(
     }
     let Some(workspace) = workspace else {
         eprintln!("hf2q convert dry-run: profile={} text-members={} paired-projector={} GGUF bytes={bytes} payload-chunk-bound={CHUNK}",
-            profile.name(), layout.text.len(), !text_only);
-        return Ok(());
+            name, layout.text.len(), !text_only);
+        return Ok(bytes);
     };
     check_conversion_output_preflight(REPOSITORY, output, bytes + RECEIPT_BOUND + (1 << 20))?;
     hf::verify_shards(&mut source.shards, &pins)?;
@@ -184,7 +188,7 @@ pub(crate) fn convert(
         schema_version: 1,
         kind: MANIFEST_KIND.into(),
         generation: workspace.transaction_id().into(),
-        profile: profile.name().into(),
+        profile: name.clone(),
         text: SplitTextSetRecord {
             architecture: ENTRY.arch.into(),
             embedding_length,
@@ -217,8 +221,8 @@ pub(crate) fn convert(
         eprintln!("hf2q convert: {}: {} source values too small for the shared layout were rounded", tensor.name(), tensor.rounded);
     }
     eprintln!("hf2q convert: profile={} GGUF bytes={bytes} payload-chunk-bound={CHUNK} text-set-sha256={} descriptor={} manifest={}",
-        profile.name(), published.text_set_identity(), published.descriptor_path().display(), published.manifest_path().display());
-    Ok(())
+        name, published.text_set_identity(), published.descriptor_path().display(), published.manifest_path().display());
+    Ok(bytes)
 }
 
 fn verify_catalog(members: &[super::layout::Member<'_>], file: &GgufFile) -> Result<()> {
