@@ -2744,7 +2744,7 @@ mod tests {
             loader.0.lock().unwrap().as_ref(),
             Some(&(activation, Some(logical.path().to_path_buf())))
         );
-        assert_eq!(loaded.gguf_path, logical.path());
+        assert_eq!(loaded.gguf_path, logical.path().canonicalize().unwrap());
         assert_eq!(loaded.bytes_resident, 1_000);
 
         let display_engine = crate::serve::api::engine::make_synthetic_engine_for_test(
