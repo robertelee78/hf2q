@@ -328,7 +328,6 @@ fn served_singleton_recovers_after_reader_failure() -> Result<()> {
         8192,
         2048,
         Execution::Served,
-        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;
@@ -421,7 +420,6 @@ fn served_prompt_drains_layer_zero_on_read_error() -> Result<()> {
         8192,
         8192,
         Execution::Served,
-        Some(bundle.manifest().text.identity_sha256.as_str()),
         Default::default(),
         None,
     )?;
