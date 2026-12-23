@@ -32663,8 +32663,9 @@ pub(crate) fn render_chat_prompt_with_tools_generation_prompt<'a>(
     // `tool | tojson` before inference. Strict raise policy: the
     // transcript is client-supplied, so template raise sites are
     // reachable and their message must surface in the 400 body.
+    let template = crate::serve::without_generation_marks(template_str);
     let mut env = crate::serve::build_chat_template_env(crate::serve::RaisePolicy::Strict);
-    env.add_template("chat", template_str)
+    env.add_template("chat", &template)
         .context("Failed to parse chat template as Jinja2")?;
     let tmpl = env
         .get_template("chat")

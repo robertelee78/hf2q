@@ -717,6 +717,18 @@ fn serialize_chat_template_json(value: &minijinja::Value) -> String {
     String::from_utf8(bytes).unwrap_or_else(|_| "null".to_string())
 }
 
+/// `{% generation %}` blocks only mark assistant text for training masks. They
+/// print their contents, as `{% if true %}` does.
+pub(crate) fn without_generation_marks(template: &str) -> std::borrow::Cow<'_, str> {
+    static MARK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\{%([-+]?)\s*(end)?generation\s*([-+]?)%\}").expect("valid pattern")
+    });
+    MARK.replace_all(template, |mark: &regex::Captures| {
+        let block = if mark.get(2).is_some() { "endif" } else { "if true" };
+        format!("{{%{} {block} {}%}}", &mark[1], &mark[3])
+    })
+}
+
 /// Shared Jinja environment for chat-template rendering (ADR-005
 /// iter-229 Decision 1). BOTH renderers — the one-shot
 /// `render_jinja_template_with_specials` below and the API path's
@@ -770,9 +782,10 @@ fn render_jinja_template_with_specials(
     bos_token: &str,
     eos_token: &str,
 ) -> Result<String> {
+    let template = without_generation_marks(template_str);
     let mut env = build_chat_template_env(RaisePolicy::Lenient);
 
-    env.add_template("chat", template_str)
+    env.add_template("chat", &template)
         .context("Failed to parse chat template as Jinja2")?;
     let tmpl = env
         .get_template("chat")
