@@ -1280,6 +1280,9 @@ fn choose_a_label(catalog: &HubGgufCatalog) -> String {
         .into_iter()
         .map(|(bytes, label, _)| format!("{label} ({} GB)", bytes.div_ceil(1_000_000_000)))
         .collect::<Vec<_>>();
+    if labels.is_empty() {
+        return "It offers no complete model: files of a split set are missing".to_owned();
+    }
     format!("Name one as {}:LABEL, with LABEL one of {}", catalog.repository, labels.join(", "))
 }
 

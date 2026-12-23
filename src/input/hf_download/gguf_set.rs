@@ -462,6 +462,7 @@ pub(crate) fn labels(catalog: &HubGgufCatalog) -> Result<Vec<(u64, String, Strin
             label.clone_from(filename);
         }
     }
+    labels.retain(|(_, label, filename)| finds(label, filename));
     labels.sort();
     Ok(labels)
 }
