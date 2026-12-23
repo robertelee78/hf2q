@@ -74,7 +74,11 @@ impl Run<'_, '_, '_> {
         let (state, coefficients) = (&self.s.b[plane], &self.s.b["steer"]);
         let probes = bank.probes.as_ref().unwrap_or(&bank.directions);
         let params = [rows, 2048, streams, glp.rank, usize::from(glp.bound.relu)];
-        self.pass.barrier();
+        // `settle` ends with a barrier and whoever reads the result starts
+        // with one.
+        if plane == "branch" {
+            self.pass.barrier();
+        }
         self.pass.run(
             "glp_projection_coeff_f32",
             params,
@@ -98,8 +102,6 @@ impl Run<'_, '_, '_> {
                 (4, coefficients, 0),
             ],
             Size::Groups(2048 / 256, rows, 256),
-        )?;
-        self.pass.barrier();
-        Ok(())
+        )
     }
 }

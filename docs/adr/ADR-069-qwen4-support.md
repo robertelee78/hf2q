@@ -504,6 +504,7 @@ Amendment (2026-12-23): `serve --glp FILE` steers Qwen4; `calibrate` and `chat` 
 - **Our interpretation, not the format's rule:** `hc_fold_pre_engram` pairs the streams with the attention output of the same layer. The format does not speak of recurrent layers. hf2q steers the output of a DeltaNet layer in the same place, since it is written to the streams there.
 - A saved conversation carries the digest of the file, the hook, the mode and the dose, and is reused only under the same ones. Loading, reloading and switching check the file again.
 - Measured on an M5 Ultra with the ggml-org Q4_K_M file and made-up directions, greedy, up to 150 tokens for each of five requests (two short, one of 7,249 tokens, a picture, a follow-up). At dose 1 the direction is gone at layers 1 to 39. Dose 0 gives the text of no GLP. Drafting on gives the text of drafting off for both residual forms, the fold, the expert output, `add` and rank 2 with relu. After a restart 7,398 of 7,418 tokens came from disk and the text was the same; another dose, another file and no GLP reused none.
+- Decode cost with drafting off and one agent, median of 8: nothing measurable for a file that steers one layer; 7% for the expert output, 11% for the residual mean and 15% for the fold when all 39 layers are steered. The step that measures the direction costs most of it.
 - These directions mean nothing, so this says nothing about steering quality. No published Qwen4 GLP file was tested.
 
 ### F2. Freeze and produce a QSA-aware graft contract
