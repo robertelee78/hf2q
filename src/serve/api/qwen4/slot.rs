@@ -130,13 +130,19 @@ impl Slot {
 
     /// To its end, or to a row that has a mark.
     fn rewind(&mut self, rows: usize) -> Result<()> {
+        // What it leaves behind is worth keeping, on disk as in memory.
+        let parts = self.rows() - rows > SMALL;
         if rows < self.rows() {
             let mark = self.marks.iter().find(|m| m.rows() == rows).cloned();
             self.cache()?.rewind(&mark.context("missing Qwen4 mark")?)?;
         }
         self.marks.retain(|m| m.rows() <= rows);
         if let Some(journal) = &mut self.journal {
-            journal.retain(rows);
+            if parts {
+                journal.fork(rows);
+            } else {
+                journal.retain(rows);
+            }
         }
         Ok(())
     }
@@ -186,7 +192,8 @@ fn make_room(stash: &mut Vec<Stash>, budget: usize) {
 
 /// Where the beginning of a prompt comes from, when not from its own slot.
 enum Source {
-    Disk,
+    /// With the rows that memory had.
+    Disk(usize),
     Slot(usize),
     Stash(Stash),
 }
@@ -275,16 +282,14 @@ impl Conversations {
                 (best, copied) = (m, Some(i));
             }
         }
-        // Reading from disk pays off only for a much longer beginning, or when
-        // memory holds next to nothing.
-        let mut saved = false;
-        let least = best.rows + if best.rows < SMALL { 0 } else { SMALL };
-        if limit > least {
+        let mut saved = None;
+        if limit > best.rows {
             if let Some(journal) = &self.slots[0].journal {
-                match journal.longest(&self.plan, self.context, want, least) {
+                match journal.longest(&self.plan, self.context, want, best.rows) {
                     Ok(Some(rows)) => {
+                        saved = Some(best.rows);
                         best.rows = rows;
-                        (own, copied, saved) = (None, None, true);
+                        (own, copied) = (None, None);
                     }
                     Ok(None) => (),
                     Err(error) => tracing::warn!(%error, "saved Qwen4 conversations unreadable"),
@@ -317,8 +322,7 @@ impl Conversations {
         let source = match (stays, copied, own) {
             (None, Some(i), _) => Some(Source::Stash(self.stash.remove(i))),
             (None, None, Some(i)) => Some(Source::Slot(i)),
-            _ if saved => Some(Source::Disk),
-            _ => None,
+            _ => saved.map(Source::Disk),
         };
         let cached = match self.fill(device, dest, source, best.rows, want) {
             Ok(rows) => rows,
@@ -395,10 +399,10 @@ impl Conversations {
         };
         match source {
             None => (),
-            Some(Source::Disk) => {
+            Some(Source::Disk(least)) => {
                 let slot = &mut self.slots[dest];
                 let saved = match (&mut slot.journal, &mut slot.cache) {
-                    (Some(journal), Some(cache)) => journal.restore(cache, want),
+                    (Some(journal), Some(cache)) => journal.restore(cache, want, least),
                     _ => Ok(None),
                 };
                 match saved {
