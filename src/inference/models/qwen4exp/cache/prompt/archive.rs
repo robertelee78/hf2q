@@ -14,8 +14,8 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{channel, Sender},
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        mpsc::{channel, Receiver, Sender, TryRecvError},
+        Arc, Mutex, MutexGuard, PoisonError,
     },
     thread::JoinHandle,
     time::Duration,
@@ -116,7 +116,7 @@ pub(crate) struct Journal {
     /// Pages handed to the writer.
     sent: usize,
     /// Where the writer tells how many pages are on disk before this request.
-    saved: Option<Arc<OnceLock<usize>>>,
+    saved: Option<Receiver<usize>>,
     /// Pages that `reserve` asked room for.
     limit: usize,
 }
@@ -386,13 +386,13 @@ impl Journal {
         self.limit = want.len() / Token::BYTES / PAGE;
         let (full, page) = (self.limit, Part::page(plan, 1).bytes(plan));
         let (plan, known) = (plan.fingerprint(), want[..cached * Token::BYTES].to_vec());
-        let saved = Arc::<OnceLock<usize>>::default();
-        self.saved = Some(saved.clone());
+        let (tell, saved) = channel();
+        self.saved = Some(saved);
         self.send(self.attempt(move |lineage| {
             if lineage.slot.is_none() {
                 lineage.reclaim(plan, &known)?;
             }
-            let _ = saved.set(lock(&lineage.pages).len());
+            let _ = tell.send(lock(&lineage.pages).len());
             lineage.reserve(full, page, 0)
         }));
         Ok(())
@@ -411,12 +411,11 @@ impl Journal {
     /// before that.
     fn sync(&mut self) -> bool {
         let Some(saved) = &self.saved else { return true };
-        // Alone, the writer has given up and will not tell.
-        let told = Arc::strong_count(saved) == 1;
-        match saved.get() {
-            Some(&pages) => self.sent = pages,
-            None if told => (),
-            None => return false,
+        match saved.try_recv() {
+            Ok(pages) => self.sent = pages,
+            Err(TryRecvError::Empty) => return false,
+            // The writer has given up on this conversation.
+            Err(TryRecvError::Disconnected) => (),
         }
         self.saved = None;
         true
@@ -456,8 +455,10 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
-        while !self.sync() {
-            std::thread::sleep(Duration::from_millis(1));
+        if !self.sync() {
+            // Waiting would hold up the other requests.
+            tracing::info!("the disk is behind: this Qwen4 answer is saved with the next one");
+            return Ok(());
         }
         if self.failed.load(Relaxed) {
             return Ok(());
