@@ -190,7 +190,7 @@ def placement(row, identity):
     mode = BUNDLE if row['profile'] == 'inkling2-source-preserved' else OVERLAY
     require(row['control'] == CONTROL and admission['identity'] == identity and admission['arithmetic'] == mode
             and sample['registry'] == before['registry'] == row['registry']
-            and not admission['qualified'] and not plan['bundled'] and plan['slots'] == 1,
+            and not admission['qualified'] and not plan.get('bundled') and plan['slots'] == 1,
             'unmatched placement')
     require(sample['swap_used'] <= before['swap_used'] and observation['swap_growth'] == 0,
             'swap increased')

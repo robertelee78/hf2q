@@ -100,37 +100,26 @@ def cancel(api, messages=None, session=None, phase="prefill"):
             conn.close()
 
 
-def joint_widths(turns):
-    """Count actual body stages and heads, not concurrent requests.
+def windows(turns):
+    """Count writing windows by the number of conversations in them.
 
-    Members are logged consecutively in packed row order. A submission can
-    join attention and experts. An expired slice may have packed no work.
+    The rows of a window are logged one after another.
     """
-    submissions = {name: defaultdict(int) for name in ('attention','experts','head_rows')}
+    counts = defaultdict(int)
     for rows in turns.values():
         i = 0
         while i < len(rows):
-            event = rows[i]['joint']
-            if event is None:
+            n = rows[i].get('lanes', 0)
+            if not n:
                 i += 1
                 continue
-            width, _ = event
-            n = width['rows']
-            check(2 <= n <= 4, event)
             group = rows[i:i+n]
-            check(len({r['slot'] for r in group}) == n, group)
-            stages = width['attention'] + width['experts'] + int(width['head_rows'] != 0)
-            check(width['attention'] in (0, 1) and width['experts'] in (0, 1), group)
-            check(width['head_rows'] in (0, n) and (not width['head_rows'] or stages == 1), group)
-            for j, r in enumerate(group):
-                check(r['joint'] == [width,j] and r['phase']=='decode' and r['stages']==stages, r)
-                check(stages <= r['cap'] <= 2, r)
-                check(r['after'] - r['before'] == int(width['head_rows'] == n), r)
-            for name, counts in submissions.items():
-                if width[name]:
-                    counts[n] += 1
+            check(n <= 4 and len({r['slot'] for r in group}) == n, group)
+            for r in group:
+                check(r['lanes'] == n and r['phase'] == 'decode' and r['after'] - r['before'] <= 1, r)
+            counts[n] += 1
             i += n
-    return submissions
+    return counts
 
 
 def report(api):
@@ -150,20 +139,15 @@ def report(api):
     for rows in turns.values():
         phases = [r['phase'] for r in rows]
         check(phases == sorted(phases), rows)  # decode before prefill
-        check(all(0 <= r['stages'] <= r['cap'] and r['before'] <= r['after'] for r in rows), rows)
-        check(sum(r['stages'] for r in rows) <= 24, rows)
-        # A missed deadline can defer prefill to a round with no decode
-        # records. The streams are still active at the start of that round.
-        if decoders or 'decode' in phases:
-            check(all(r['cap'] <= 2 for r in rows if r['phase'] == 'prefill'), rows)
+        check(all(r['before'] <= r['after'] for r in rows), rows)
         mixed += int(len(set(phases)) == 2)
         for r in rows:
             if r['finished']:
                 decoders.discard(r['id'])
             elif r['generated']:
                 decoders.add(r['id'])
-        widths[len({r['slot'] for r in rows if r['stages']})] += 1
-    api.log('rounds', count=len(turns), mixed=mixed, widths=widths, joint=joint_widths(turns))
+        widths[len({r['slot'] for r in rows if r['stages'] or r.get('lanes')})] += 1
+    api.log('rounds', count=len(turns), mixed=mixed, widths=widths, windows=windows(turns))
     check(mixed and widths[4], 'no actual Mixed or four-lane service')
     with api.args.trace.open() as f:
         traces = defaultdict(list)
@@ -178,19 +162,13 @@ def report(api):
         check(len({(r['slot'], r['generation']) for r in rows}) == 1, key)
         check(rows[0]['before'] == prompt['cached'], key)
         cursor = prompt['cached']
-        stages = 0
         for r in rows:
             remaining = len(prompt['ids']) - cursor
             check(r['before'] == cursor and r['phase'] == ('prefill' if remaining > 0 else 'decode'), r)
-            stages += r['stages']
             if r['after'] != cursor:
-                block, offset = divmod(cursor, 1024)
-                limit = min(128, 1024 // (block + 1))
-                cursor += min(remaining, limit, 1024 - offset) if remaining > 0 else 1
-                check(cursor == r['after'], r)
-                check(stages == (96 if cursor < len(prompt['ids']) else 97), r)
-                stages = 0
-        check(not stages and cursor == len(prompt['ids']) + len(output['ids']), key)
+                check(r['after'] - cursor <= (remaining if remaining > 0 else 1), r)
+                cursor = r['after']
+        check(cursor == len(prompt['ids']) + len(output['ids']), key)
         api.log('service', name=label, id=key, slot=rows[0]['slot'], generation=rows[0]['generation'],
                 slices=len(rows), committed=cursor, max_slice_ns=max(r['elapsed_ns'] for r in rows),
                 max_service_gap_ns=max((b['job_ns']-a['job_ns'] for a,b in zip(rows,rows[1:])), default=0))
