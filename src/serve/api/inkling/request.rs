@@ -1,6 +1,6 @@
 mod media;
 
-pub(crate) use media::Media;
+pub(crate) use media::{EncodedMedia, Media};
 
 use super::{constraints::Constraints, Vocabulary};
 use crate::core::inkling_encoding::{parse_effort, Chat, Fields, TOKENS};
@@ -234,7 +234,7 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiEr
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
-    pub images: Vec<Media>,
+    pub images: Vec<EncodedMedia>,
     pub prior_calls: usize,
     pub model: String,
     pub stream: bool,
@@ -302,8 +302,19 @@ pub(super) fn prepare(
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
+    prepare_named(body, context, defaults, vocab, config, super::known_model)
+}
+
+pub(super) fn prepare_named(
+    body: &[u8],
+    context: usize,
+    defaults: &Defaults,
+    vocab: &Vocabulary,
+    config: &crate::serve::api::state::ServerConfig,
+    accepts: impl FnOnce(&str) -> bool,
+) -> Result<Request, ApiError> {
     let (mut req, mut controls, mut chat) = options(body)?;
-    if !super::known_model(&req.model) {
+    if !accepts(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
     }
     for (key, value) in &req.extra {
@@ -370,7 +381,7 @@ pub(super) fn prepare(
         prior_calls: prompt
             .next_call_index()
             .map_err(|e| invalid("messages", e))?,
-        images: media.decode(prompt.images)?,
+        images: media.bind(prompt.images),
         prompt: prompt.ids,
         model: req.model,
         stream: req.stream.unwrap_or(false),

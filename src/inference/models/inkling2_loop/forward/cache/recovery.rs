@@ -57,6 +57,21 @@ fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
     let visits = VisitPlan::reference()
         .0
         .map(|v| [v.physical, v.pass, v.cache_slot, u32::from(v.global)]);
+    if let Some(tokenizer) = &t.bank.tokenizer_identity {
+        return Ok(serde_json::to_vec(&serde_json::json!({
+            "schema":"hf2q.inkling2_loop.recovery.v1", "model":t.identity(),
+            "arithmetic":"inkling2-public-gguf-v1", "origin":hex::encode(t.state.origin),
+            "tokenizer":tokenizer, "renderer":"inkling2-native-s1-v1",
+            "capacity":t.capacity, "visits":visits.as_slice(),
+            "kv":"bf16-le/physical/8x128/global-full/local-1024",
+            "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
+            "head":"stored-ggml/f32-softcap30/200058",
+            "decoder":"serial-target", "draft":null,
+            "glp_bytes":glp.map(|g| hex::encode(g.cache_identity())),
+            "glp_sites":glp.map(|g| g.vector().hook_point.as_str()),
+            "glp_dose":glp.map(|g| g.alpha()),
+        }))?);
+    }
     Ok(serde_json::to_vec(&serde_json::json!({
         "schema":"hf2q.inkling2_loop.recovery.v1", "model":t.identity(),
         "source":REPO, "revision":REVISION, "value_mode":INKLING_PROFILE,

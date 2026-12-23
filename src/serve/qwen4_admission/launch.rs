@@ -92,7 +92,7 @@ pub(in crate::serve) fn serve(
             "Qwen4 requires verified paired artifacts; omit --mmproj, --embedding-model and --no-integrity"
         );
         ensure!(
-            matches!(args.overflow_policy, cli::OverflowPolicyArg::Reject),
+            matches!(args.overflow_policy, Some(cli::OverflowPolicyArg::Reject)),
             "Qwen4 only supports --overflow-policy reject"
         );
         ensure!(
@@ -263,7 +263,7 @@ mod tests {
         };
         assert!(matches!(
             args.overflow_policy,
-            cli::OverflowPolicyArg::Reject
+            Some(cli::OverflowPolicyArg::Reject)
         ));
         let models = catalog(&args, None, &EngineConfig::default())?;
         assert_eq!(

@@ -174,6 +174,23 @@ impl Slot {
         let k = xs.get(1).unwrap_or(q);
         let v = xs.get(2).unwrap_or(q);
         let row = &self.row;
+        if !w.matrices.is_empty() {
+            for (name, input, output) in [
+                ("attn_q.weight", q, &row.q),
+                ("attn_gate.weight", q, &row.gate),
+                ("attn_rel.weight", q, &row.rel),
+                ("attn_k.weight", k, &row.raw[0]),
+                ("attn_v.weight", v, &row.raw[1]),
+                ("attn_sink.weight", q, &row.sink),
+            ] {
+                w.project_input(e, r, d, name, input, output, &row.gated)?;
+            }
+            if let Some([dk, dv]) = &row.dynamic {
+                w.project_input(e, r, d, "attn_k_sconv.weight_proj", k, dk, &row.gated)?;
+                w.project_input(e, r, d, "attn_v_sconv.weight_proj", v, dv, &row.gated)?;
+            }
+            return Ok(());
+        }
         let [query, gate] = w.attention_inputs()?;
         let rel = (q, w.get("attn_rel.weight")?, &row.rel);
         let mut group = [rel; 6];
