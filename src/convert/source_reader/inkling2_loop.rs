@@ -47,8 +47,13 @@ pub(crate) const MTP: Member = Member {
     lfs_sha: "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
 };
 
+/// Downloads in the Hugging Face cache are links to the files.
+pub(crate) fn real(path: &Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
 fn read_json(root: &Path, name: &str, limit: u64) -> Result<(Value, String)> {
-    let bytes = read_bounded_regular_nofollow(&root.join(name), limit)?
+    let bytes = read_bounded_regular_nofollow(&real(&root.join(name)), limit)?
         .with_context(|| format!("missing, unstable or oversized {name}"))?;
     let value = serde_json::from_slice(&bytes).with_context(|| format!("parse {name}"))?;
     Ok((value, hex::encode(Sha256::digest(&bytes))))
@@ -338,10 +343,17 @@ fn inventory(root: &Path) -> Result<Catalog> {
     Ok(catalog)
 }
 
+/// JSON may spell the same number as 4 or 4.0.
+fn same(a: &Value, b: &Value) -> bool {
+    a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a == b)
+}
+
 /// Read the implemented text geometry without the preserved-control's source
 /// digests or optional vision/MTP files. Offsets always address this retained
-/// file; publishing code checks its stability after streaming.
-pub(crate) fn open_text_checkpoint(root: &Path) -> Result<(Catalog, Shard)> {
+/// file; publishing code checks its stability after streaming. The flag says
+/// whether the file also holds the vision tensors; it is false when they were
+/// not asked for.
+pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog, Shard, bool)> {
     let (config, _) = read_json(root, "config.json", 64 * 1024)?;
     let expected = serde_json::from_str::<Value>(&schema::configuration().to_string())?;
     ensure!(
@@ -356,13 +368,28 @@ pub(crate) fn open_text_checkpoint(root: &Path) -> Result<(Catalog, Shard)> {
         .as_object()
         .context("missing implemented Inkling geometry")?
     {
+        // The tensors themselves say how they are stored.
+        if key == "torch_dtype" {
+            continue;
+        }
         ensure!(
-            text.get(key) == Some(value),
+            text.get(key).is_some_and(|got| same(got, value)),
             "unsupported text_config.{key}: expected {value}, got {}",
             text.get(key).unwrap_or(&Value::Null)
         );
     }
-    let path = root.join(MAIN.name);
+    let mut found = [MAIN.name, "model.safetensors"]
+        .map(|name| root.join(name))
+        .into_iter()
+        .filter(|path| path.is_file());
+    let path = found.next().with_context(|| format!("no {} or model.safetensors in {}", MAIN.name, root.display()))?;
+    ensure!(
+        found.next().is_none(),
+        "{} holds both {} and model.safetensors; keep the one to convert",
+        root.display(),
+        MAIN.name
+    );
+    let path = real(&path);
     let length = std::fs::metadata(&path)?.len();
     let file = StableRegularFile::open_exact(&path, length)?
         .context("missing or unstable Inkling text checkpoint")?;
@@ -382,13 +409,26 @@ pub(crate) fn open_text_checkpoint(root: &Path) -> Result<(Catalog, Shard)> {
     let start = 8 + header_length;
     let mut offsets = BTreeMap::new();
     let mut extents = Vec::new();
+    let vision = vision
+        && catalog.iter().any(|(name, spec)| {
+            spec.component == Component::Vision && header.contains_key(name.as_str())
+        });
+    if vision {
+        for (key, value) in expected["vision_config"].as_object().into_iter().flatten() {
+            let got = config["vision_config"].get(key).unwrap_or(&Value::Null);
+            ensure!(
+                same(got, value),
+                "unsupported vision_config.{key}: expected {value}, got {got}; --text-only converts the text model alone"
+            );
+        }
+    }
     for (name, spec) in &catalog {
-        if spec.component != Component::Text {
+        if spec.component != Component::Text && !(vision && spec.component == Component::Vision) {
             continue;
         }
         let raw = header
             .get(name.as_str())
-            .with_context(|| format!("missing text tensor {name}"))?;
+            .with_context(|| format!("missing tensor {name}"))?;
         let stored: Descriptor<'_> = serde_json::from_str(raw.get())
             .with_context(|| format!("invalid descriptor {name}"))?;
         ensure!(
@@ -410,7 +450,7 @@ pub(crate) fn open_text_checkpoint(root: &Path) -> Result<(Catalog, Shard)> {
         end = hi;
     }
     ensure!(file.is_stable()?, "Inkling text checkpoint changed while reading");
-    Ok((catalog, Shard { file, offsets }))
+    Ok((catalog, Shard { file, offsets }, vision))
 }
 
 pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
