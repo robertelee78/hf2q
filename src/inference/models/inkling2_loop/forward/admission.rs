@@ -124,6 +124,8 @@ pub(crate) struct Report {
     pub(crate) before: Sample,
     limits: Limits,
     pub(crate) plan: Plan,
+    #[serde(skip)]
+    swap_warned: Cell<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,10 +158,14 @@ impl Report {
             "Inkling observed growth {growth} exceeded commitment {}: {observed:?}",
             self.plan.charge
         );
-        ensure!(
-            observed.swap_growth == 0,
-            "Inkling swap growth: {observed:?}"
-        );
+        // Swap belongs to the whole host, not this model. Another process
+        // must not turn a successful placement or request into a refusal.
+        if observed.swap_growth != 0 && !self.swap_warned.replace(true) {
+            tracing::warn!(
+                swap_growth_bytes = observed.swap_growth,
+                "Inkling system swap grew; continuing within the admitted memory budget"
+            );
+        }
         Ok(observed)
     }
 }
@@ -348,6 +354,7 @@ fn acquire(
             identity: identity.to_owned(),
             arithmetic: experts::CONTROL,
             qualified: false,
+            swap_warned: Cell::new(false),
             before,
             limits,
             plan,

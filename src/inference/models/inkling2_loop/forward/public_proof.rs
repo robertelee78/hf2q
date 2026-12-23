@@ -32,7 +32,8 @@ impl Capture {
     }
 
     fn begin(&mut self, token: u32, phase: &str) {
-        self.positions.push(json!({"position":self.positions.len(), "token_id":token,
+        self.positions
+            .push(json!({"position":self.positions.len(), "token_id":token,
             "phase":phase, "visits":[]}));
     }
 
@@ -49,9 +50,11 @@ impl Capture {
             .as_array_mut()
             .context("missing production capture position")?;
         ensure!(visits.len() == logical, "out-of-order production visit");
-        visits.push(json!({"logical":logical, "physical":visit.physical, "pass":visit.pass,
+        visits.push(
+            json!({"logical":logical, "physical":visit.physical, "pass":visit.pass,
             "cache_slot":visit.cache_slot, "global":visit.global,
-            "blocks":blocks.len(), "bank":bank.map_or(0, <[_]>::len)}));
+            "blocks":blocks.len(), "bank":bank.map_or(0, <[_]>::len)}),
+        );
         let prefix = format!("position{position}/visit{logical:02}");
         self.add(format!("{prefix}/live"), live)?;
         self.add(format!("{prefix}/blocks"), &vecs(blocks))?;
@@ -72,7 +75,11 @@ impl Capture {
     }
 
     pub(super) fn device(&mut self, position: usize, visit: DeviceVisit) -> Result<()> {
-        let blocks = visit.blocks.iter().map(floats).collect::<Result<Vec<_>>>()?;
+        let blocks = visit
+            .blocks
+            .iter()
+            .map(floats)
+            .collect::<Result<Vec<_>>>()?;
         let bank = visit
             .bank
             .as_ref()
@@ -144,7 +151,10 @@ fn path(name: &str) -> Result<PathBuf> {
     let path: PathBuf = std::env::var_os(name)
         .with_context(|| format!("missing {name}"))?
         .into();
-    ensure!(path.is_absolute(), "{name} must be an explicit absolute path");
+    ensure!(
+        path.is_absolute(),
+        "{name} must be an explicit absolute path"
+    );
     Ok(path)
 }
 
@@ -177,6 +187,15 @@ fn real_public_question() -> Result<()> {
     let _guard = crate::inference::hf2q_gpu_test_lock();
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
+    let mut warning_log = tempfile::tempfile()?;
+    let _warnings = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(warning_log.try_clone()?))
+            .finish(),
+    );
     let (mut targets, tower) = Target::load_public_serving(
         &worker,
         &model,
@@ -193,10 +212,26 @@ fn real_public_question() -> Result<()> {
     )?;
     ensure!(tower.is_none(), "unexpected text-only projector");
     let mut target = targets.pop().context("missing production target")?;
+    // Replay the observed 256 KiB system-counter anomaly on the real loaded
+    // model, without inducing host pressure or changing its memory allocation.
+    let mut swap_sample = admission::Sample::read(&device)?;
+    let actual_swap_used = swap_sample.swap_used;
+    swap_sample.swap_used = actual_swap_used
+        .checked_add(262_144)
+        .context("swap counter overflow")?;
+    let reservation = target
+        .admission()
+        .context("missing real-model reservation")?;
+    let swap_observation = serde_json::to_value(reservation.observe(swap_sample)?)?;
+    reservation.observe(swap_sample)?;
     target.public_capture = Some(Capture::default());
     let mut next = None;
     for &token in &prompt.ids {
-        target.public_capture.as_mut().unwrap().begin(token, "prompt");
+        target
+            .public_capture
+            .as_mut()
+            .unwrap()
+            .begin(token, "prompt");
         next = Some(target.token(token)?.greedy() as u32);
     }
     let mut next = next.context("empty native question prompt")?;
@@ -219,7 +254,11 @@ fn real_public_question() -> Result<()> {
             stopped = true;
             break;
         }
-        target.public_capture.as_mut().unwrap().begin(next, "generated");
+        target
+            .public_capture
+            .as_mut()
+            .unwrap()
+            .begin(next, "generated");
         next = target.token(next)?.greedy() as u32;
     }
     let capture = target
@@ -232,11 +271,25 @@ fn real_public_question() -> Result<()> {
         .iter()
         .map(|row| row["token_id"].clone())
         .collect();
+    std::io::Seek::rewind(&mut warning_log)?;
+    let mut warning_text = String::new();
+    std::io::Read::read_to_string(&mut warning_log, &mut warning_text)?;
+    ensure!(
+        warning_text
+            .lines()
+            .filter(|line| line.contains("Inkling system swap grew"))
+            .count()
+            == 1,
+        "expected one swap warning across repeated observations: {warning_text:?}"
+    );
     let report = json!({
         "schema":"inkling-public-production-capture-v1", "qualified":false,
         "route":"Target::load_public_serving; Target::token; disabled Trace; default serial native graph",
         "rounding":"production BF16 attention/depth learned RMS/writers; public F32 expert arithmetic without activation quantization",
         "capture_semantics":"post-restart incoming live/blocks/consumed bank; settled post-FFN output; flattened F32 tensors; empty blocks/bank have length zero",
+        "swap_warning_regression":{"fault_injected_counter_bytes":262144,
+            "actual_swap_used_before_replay":actual_swap_used, "replayed_observation":swap_observation,
+            "warning_log":warning_text, "note":"counter replay only, not a real host-pressure or B3 qualification claim"},
         "history":"empty model state at position0; replay each logical visit over input_token_ids in order; EOS is generated but not forwarded",
         "prompt_text":QUESTION, "native_prompt":String::from_utf8(tokenizer.decode_bytes(&prompt.ids)?)?,
         "prompt_token_ids":prompt.ids, "input_token_ids":input_ids,

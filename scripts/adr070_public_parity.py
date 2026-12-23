@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from adr070_oracle.common import bf, cap, rms
-from adr070_oracle.target import PLAN, depth, message_gate, relative_bias, route, tau
+from adr070_oracle.target import PLAN, convolve, depth, message_gate, relative_bias, route, tau
 
 ROOT = Path(__file__).resolve().parent
 MODE = 'inkling-public-decoded-t-eager-float-experts-v1'
@@ -297,7 +297,12 @@ class LayerWeights:
         name = self.prefix + {'k': 'attn_k_conv.weight', 'v': 'attn_v_conv.weight',
                               'attn': 'attn_post_conv.weight', 'mlp': 'ffn_post_conv.weight'}[channel]
         if name not in self.cache:
-            self.cache[name] = torch.from_numpy(self.public.decode(name).reshape(-1, 4).T.copy())
+            values = self.public.decode(name).reshape(-1, 4).T
+            # Public static K/V taps are oldest-first; T's dynamic convolution
+            # indexes the static and dynamic coefficients together by lag.
+            if self.physical in (5, 11, 17, 23) and channel in ('k', 'v'):
+                values = values[::-1]
+            self.cache[name] = torch.from_numpy(values.copy())
         return self.cache[name]
 
 
@@ -311,17 +316,8 @@ class VisitCache:
 
 def convolution(history, x, taps, dynamic=None):
     # Writers consume/store BF16 projections even when public MoE returns F32.
-    x = bf(x)
-    history.append(x)
-    window = torch.stack(tuple(history))
-    count = len(history)
-    # Both public static tap layouts are oldest->current. Dynamic projection is
-    # indexed by lag, current first. Do not reverse static taps with dynamic taps.
-    value = (window * taps[-count:]).sum(0)
-    if dynamic is not None:
-        terms = window.flip(0).reshape(count, KV, DIM) * dynamic[:, :count].T[..., None]
-        value = value + terms.sum(0).flatten()
-    return bf((value + x) / (3 if dynamic is not None else math.sqrt(5)))
+    # Reuse T's coefficient-add -> product -> reduction rounding order.
+    return convolve(history, bf(x), taps, dynamic)
 
 
 def clipped(x, threshold):

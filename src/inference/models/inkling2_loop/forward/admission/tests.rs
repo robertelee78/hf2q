@@ -275,12 +275,6 @@ fn simultaneous_readings_overlap_but_growth_and_swap_are_not_credited() -> Resul
         .is_err());
     assert!(report
         .observe(Sample {
-            swap_used: 1,
-            ..both
-        })
-        .is_err());
-    assert!(report
-        .observe(Sample {
             registry: 8,
             ..both
         })
