@@ -220,7 +220,6 @@ impl Worker {
                     self.vocab,
                     blocks[idx],
                     logits,
-                    self.adaptive,
                 );
                 let keep = result.as_ref().ok().map(|(n, _)| *n);
                 staged[idx] = Some(result);

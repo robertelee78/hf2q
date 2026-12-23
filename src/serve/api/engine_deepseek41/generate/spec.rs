@@ -261,7 +261,7 @@ pub(super) fn run(
             if adaptive {
                 let confidence = confidence.as_logical_slice::<f32>()?;
                 ensure!(confidence.len() == k, "DSpark confidence block changed");
-                depth = policy.choose(&confidence[..depth]);
+                depth = super::super::policy::choose(&confidence[..depth]);
             }
             for (dst, &id) in inputs[1..][..depth].iter_mut().zip(&ids[1..]) {
                 *dst = id.try_into()?;
@@ -293,13 +293,7 @@ pub(super) fn run(
                 plain.sample(start_verify.elapsed());
             }
             if predicted {
-                policy.record(
-                    plain,
-                    depth,
-                    verified.accepted,
-                    verified.consumed,
-                    start_round.elapsed(),
-                );
+                policy.record(plain, verified.consumed, start_round.elapsed());
             }
         }
         if predicted {

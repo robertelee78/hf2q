@@ -1,6 +1,6 @@
 //! Request-local DSpark state for a cooperative worker. Neighbours and their
 //! prefill times must never influence the width of another client's verifier.
-use super::super::super::policy::Policy;
+use super::super::super::policy;
 use super::*;
 use std::time::Duration;
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::Cohort;
@@ -24,7 +24,6 @@ impl Block {
 
 #[derive(Default)]
 pub(in crate::serve::api) struct JointSpec {
-    policy: Policy,
     rounds: Rounds,
 }
 
@@ -86,7 +85,7 @@ impl JointSpec {
         if adaptive {
             let confidence = confidence.as_logical_slice::<f32>()?;
             ensure!(confidence.len() == k, "DSpark confidence block changed");
-            block.depth = self.policy.choose(&confidence[..block.depth]);
+            block.depth = policy::choose(&confidence[..block.depth]);
         }
         for (dst, &id) in block.ids[1..][..block.depth].iter_mut().zip(&ids[1..]) {
             *dst = id.try_into()?;
@@ -104,7 +103,6 @@ impl JointSpec {
         vocab: usize,
         block: Block,
         mut logits: MlxBuffer,
-        adaptive: bool,
     ) -> Result<(usize, Option<u32>)> {
         let inputs = block.inputs();
         ensure!(
@@ -127,10 +125,6 @@ impl JointSpec {
         check_client(events)?;
         if block.predicted {
             self.rounds.record(block.depth, verified.accepted);
-            if adaptive {
-                self.policy
-                    .observe(block.depth, verified.accepted, verified.consumed);
-            }
         }
         decode
             .activity

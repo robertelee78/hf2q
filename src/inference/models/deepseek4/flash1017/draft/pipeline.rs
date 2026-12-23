@@ -130,7 +130,7 @@ impl Draft {
         for (slot, output) in outputs.into_iter().enumerate() {
             if let Some((invalid, block)) = output {
                 validate_result(&self.weights, &invalid, Some(&block))?;
-                predictions[slot] = Some((block.ids, block.confidence));
+                predictions[slot] = Some(block.forecast()?);
             }
         }
         if let Some((token, _)) = preview {

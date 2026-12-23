@@ -3522,6 +3522,14 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded on the issue.
 
+**Measured, 2026-12-22 (open).** M5 Ultra, Unsloth UD-Q4_K_XL and its BF16 drafter, four slots, other builds using the CPU.
+
+- Recording: 24 prompts, 11,906 tokens, temperature 1.0. Choosing length from the drafter's confidence and each guess's lead over its runner-up, with 0.75 of the shared noise and measured round costs, gains 6.4% on thinking and prose on the 12 decision prompts (95% lower bound 5.0%), code +0.7%: full go. No kernel changed. About 40 rule variants were compared on those same prompts, so the live pairs, not this figure, are the evidence.
+- Replay reproduced every live round. Speed was within 1% for the current rule and within 5% for three guesses. Width one missed on one prompt in one of two runs (10%) and width five on one or two prompts in both (up to 15%); their round times rose during those requests. The 5% condition is not met for width five.
+- Six alternating one-agent pairs: median +6.0% on thinking and prose (range 1.5% to 9.2%), code +0.1%. Text was identical with the old rule, the new rule and drafting off. At temperature zero, one pair: thinking +9%, prose +7%, code +4%, same text.
+- Four agents, four pairs: total median +3.0% (range 0.4% to 11.5%), but code requests ran a median 4.4% slower. Not settled.
+- Not run: the real omp task.
+
 ### R2. Keep several long prompts responsive
 
 Outcome: Several agents that start together, or a short request that arrives during a long prompt, get their first token sooner.

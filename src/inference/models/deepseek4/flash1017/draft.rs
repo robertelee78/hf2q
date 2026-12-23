@@ -231,6 +231,8 @@ pub struct DraftBlock {
     pub ids: MlxBuffer,
     pub logits: MlxBuffer,
     pub confidence: MlxBuffer,
+    /// Best score in each part of the vocabulary, when the logits stay raw.
+    pub(super) candidates: Option<MlxBuffer>,
 }
 
 pub struct Draft {
@@ -462,7 +464,7 @@ impl Draft {
         self.proposal(model, slot, first, HeadOutput::Owned, None, false, |block| block)
     }
 
-    /// The serving policy reads IDs and confidence only. Discard the full
+    /// The serving policy reads IDs and acceptance odds only. Discard the full
     /// Markov logits after validation, before recycling the proposal arena.
     /// On a served slot this also stages the anchor for the ensuing verify.
     pub(crate) fn predict(
@@ -471,9 +473,15 @@ impl Draft {
         first: u32,
         dice: Option<crate::core::token_noise::Dice>,
     ) -> Result<(MlxBuffer, MlxBuffer)> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch, dice, true, |block| {
-            (block.ids, block.confidence)
-        })
+        self.proposal(
+            model,
+            0,
+            first,
+            HeadOutput::ProposalScratch,
+            dice,
+            true,
+            DraftBlock::forecast,
+        )?
     }
 
     /// A joint verify gathers all seeds together, after all proposals finish.
@@ -491,8 +499,8 @@ impl Draft {
             HeadOutput::ProposalScratch,
             dice,
             false,
-            |block| (block.ids, block.confidence),
-        )
+            DraftBlock::forecast,
+        )?
     }
 
     fn proposal_start(&self, cache: &Cache, first: u32) -> Result<usize> {
