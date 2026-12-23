@@ -1470,11 +1470,6 @@ fn validate_probed_gguf_header(
 }
 
 #[cfg(test)]
-pub(crate) fn gguf_header_len(bytes: &[u8]) -> Result<usize, String> {
-    gguf_probe::split::header_len(bytes)
-}
-
-#[cfg(test)]
 fn validate_runtime_hosted_prefix(
     prefix: &[u8],
     logical_bytes: u64,
