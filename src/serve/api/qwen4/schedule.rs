@@ -305,7 +305,6 @@ pub(super) fn run(
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();
-    schedule.lane.conversations.save(true);
     let waiting = schedule.waiting.into_iter().map(|w| w.turn);
     for turn in waiting.chain(schedule.active.into_iter().map(|a| a.turn)) {
         turn.end(None);

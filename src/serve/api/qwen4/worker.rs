@@ -17,10 +17,10 @@ use std::{
     io::Write,
     sync::{
         atomic::{AtomicBool, Ordering::Acquire},
-        mpsc::SyncSender,
+        mpsc::{channel, RecvTimeoutError, SyncSender},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, Semaphore};
 
@@ -140,6 +140,19 @@ pub(super) fn run(
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
+    let (saved, slow) = channel::<()>();
+    if shutdown.load(Acquire) {
+        std::thread::spawn(move || {
+            if slow.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+                eprintln!("saving the last conversation, press Ctrl-C again to quit without it");
+            }
+        });
+    }
+    lane.conversations.save(true);
+    if let Some(archive) = &runtime.archive {
+        archive.flush();
+    }
+    drop(saved);
     runtime.reservation.teardown_marker().begin();
     // Reverse declaration order drops lane and device before the reservation.
     result

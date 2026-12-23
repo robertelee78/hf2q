@@ -75,6 +75,15 @@ impl Archive {
         })
     }
 
+    /// Wait until the writer has nothing left to do.
+    pub(crate) fn flush(&self) {
+        let (done, idle) = channel::<()>();
+        if let Some(tasks) = &self.writer.tasks {
+            let _ = tasks.send(Box::new(move || drop(done)));
+        }
+        let _ = idle.recv();
+    }
+
     pub(crate) fn journal(&self) -> Journal {
         let pages = self.store.pages();
         let failed = Arc::<AtomicBool>::default();
@@ -331,10 +340,7 @@ impl Journal {
     ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
-        // After this the writer has nothing left to do.
-        let (done, idle) = channel::<()>();
-        self.send(Box::new(move || drop(done)));
-        let _ = idle.recv();
+        self.archive.flush();
         let store = &self.archive.store;
         let mut roots = store.roots()?;
         let best = roots

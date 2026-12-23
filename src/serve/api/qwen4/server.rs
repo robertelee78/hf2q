@@ -308,6 +308,12 @@ pub(in crate::serve) fn serve(
                 crate::serve::shutdown_signal().await;
                 signal.shutdown.store(true, Release);
                 signal.state.mark_not_ready();
+                tokio::spawn(async {
+                    crate::serve::shutdown_signal().await;
+                    // The one who asks twice does not want to wait for anything.
+                    // SAFETY: ends the process; saved conversations survive a kill.
+                    unsafe { libc::_exit(130) }
+                });
             })
             .await;
         service.shutdown.store(true, Release);
