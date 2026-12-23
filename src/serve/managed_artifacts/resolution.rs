@@ -385,9 +385,25 @@ fn resolve_repository_core_with_sources(
         repository: spec.repository.clone(),
     });
     let reference = HfModelReference::parse(&spec.repository, None)?;
-    let mut catalog = match resolve_catalog(reference) {
-        Ok(catalog) => catalog,
-        Err(error) => {
+    let mut offline = None;
+    let resolved = resolve_catalog(reference);
+    let cached = match &resolved {
+        Err(DownloadError::DownloadFailed { .. }) if initial_local.is_none() => {
+            cached_gguf_catalog(&spec.repository)
+        }
+        _ => None,
+    };
+    let mut catalog = match (resolved, cached) {
+        (Ok(catalog), _) => catalog,
+        (Err(error), Some(cached)) => {
+            eprintln!(
+                "Hugging Face could not be reached; using revision {} of {} from the cache",
+                cached.revision, cached.repository
+            );
+            offline = Some(error);
+            cached
+        }
+        (Err(error), _) => {
             let Some((mut candidate, authority)) = initial_local else {
                 // Without a connection, the set that was served last time.
                 if spec.requested_selector().is_none() {
@@ -698,6 +714,25 @@ fn resolve_repository_core_with_sources(
     if let Some(set) = selected.as_ref().and_then(|artifact| set_named(&artifact.filename)) {
         return prepare_set(set, explicit_output, cache.root(), progress);
     }
+    let offline = match offline {
+        Some(error) if loose.is_none() && selected.is_none() && !all_too_large => {
+            if spec.requested_selector().is_none() {
+                if let Some(set) = sets::newest(&spec.repository, cache.root())? {
+                    return Ok(ResolvedRepositoryArtifact::Set(sets::relocate(set, explicit_output)?));
+                }
+            }
+            return Err(error).with_context(|| {
+                let labels = gguf_set::labels(&catalog).unwrap_or_default();
+                let labels = labels.into_iter().map(|(_, label, _)| label).collect::<Vec<_>>();
+                format!(
+                    "the cache holds no complete file of {} for this name (it has: {}), and Hugging Face could not be asked{}",
+                    catalog.repository, labels.join(", "),
+                    warnings.iter().map(|why| format!("\n{why}")).collect::<String>()
+                )
+            });
+        }
+        offline => offline.is_some(),
+    };
     if spec.is_hosted_only() && loose.is_none() && selected.is_none() {
         let available = catalog
             .artifacts
@@ -717,7 +752,7 @@ fn resolve_repository_core_with_sources(
         let prepared = match prepare_native_planning_source(source_reference.clone()) {
             Ok(prepared) => prepared,
             // Nothing to convert: only the files on offer can be meant.
-            Err(_) if only_gguf(source_reference, &catalog) => {
+            Err(_) if offline || only_gguf(source_reference, &catalog) => {
                 let repository = &catalog.repository;
                 let labels = choose_a_label(&catalog);
                 if all_too_large {

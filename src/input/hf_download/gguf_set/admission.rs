@@ -50,7 +50,7 @@ impl Prefix {
     }
 }
 
-fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8>> {
+pub(in crate::input::hf_download) fn fetch(file: &AuthenticatedHubFile<'_>, start: u64, end: u64) -> Result<Vec<u8>> {
     if let Some(path) = cached_pinned_file(file.repository, file.revision, file.filename) {
         let retained = StableRegularFile::open_operator_path_exact(&path, file.bytes)?
             .ok_or_else(|| SetError::Payload(file.filename.to_owned()))?;
