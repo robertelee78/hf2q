@@ -25,7 +25,7 @@ use crate::inference::models::bert::bert_gpu::{
     bert_bias_add_into, bert_layer_norm_into, register_bert_custom_shaders,
 };
 use crate::models::vit::qwen4::{Dimensions, Projector};
-pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan};
+pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan, VIDEO_PATCHES};
 use processor::{PATCH, PATCH_WIDTH};
 
 /// Memory the encoder uses per patch of a picture: about 24 results as wide as

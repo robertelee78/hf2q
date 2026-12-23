@@ -6,7 +6,7 @@ use crate::{
     core::qwen4_encoding::{Layout, Span},
     inference::{
         models::qwen4exp::cache::Token,
-        vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan, PATCH_FEATURES, PATCH_PIXELS},
+        vision::qwen4::{video::File, Grid, ImagePlan, Prepared, VideoPlan, PATCH_FEATURES, PATCH_PIXELS, VIDEO_PATCHES},
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -21,33 +21,32 @@ use std::{
     time::Duration,
 };
 
-/// Decoded pixels that waiting requests keep, all together. Others are decoded
-/// again when the encoder needs them.
+/// Decoded pixels that all requests together keep after the first check. What
+/// does not fit is decoded again when a slot needs it.
 const KEPT: usize = 512 << 20;
+static USED: AtomicUsize = AtomicUsize::new(0);
 
-/// Memory for decoded pictures and their features, when a picture has `most`
-/// patches: one image and one video being checked, one source at the encoder,
-/// and the features of a source for each of four slots.
-pub(in crate::serve) fn memory(most: usize) -> u64 {
-    (KEPT + most * (3 * PATCH_PIXELS + 4 * PATCH_FEATURES)) as u64
+/// Memory for pictures when an image has `most` patches at most. One image and
+/// one video are decoded at a time. A slot has the pixels of one source, and
+/// the features of the one it reads and of the next.
+pub(in crate::serve) fn memory(most: usize, slots: usize) -> u64 {
+    let source = most.max(VIDEO_PATCHES);
+    (KEPT + source * ((slots + 2) * PATCH_PIXELS + 2 * slots * PATCH_FEATURES)) as u64
 }
 
-/// A part of a limit that all requests share, given back when dropped.
-struct Share(&'static AtomicUsize, usize);
+/// Bytes of `KEPT`, given back when dropped.
+struct Share(usize);
 
 impl Share {
-    fn take(of: &'static AtomicUsize, n: usize, limit: usize) -> Option<Self> {
-        of.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(n).filter(|&sum| sum <= limit)
-        })
-        .ok()
-        .map(|_| Self(of, n))
+    fn take(bytes: usize) -> Option<Self> {
+        let fits = |used: usize| Some(used + bytes).filter(|&sum| sum <= KEPT);
+        USED.fetch_update(Relaxed, Relaxed, fits).ok().map(|_| Self(bytes))
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Relaxed);
+        USED.fetch_sub(self.0, Relaxed);
     }
 }
 
@@ -136,7 +135,7 @@ pub(crate) struct Source {
 enum Pixels {
     Dropped,
     Decoding,
-    Ready(Arc<Prepared>, Arc<Share>),
+    Ready(Arc<Prepared>, Option<Arc<Share>>),
     Failed,
 }
 
@@ -171,10 +170,9 @@ impl Source {
                 seen.clear();
             }
             seen.insert(id, plan.clone());
-            static USED: AtomicUsize = AtomicUsize::new(0);
-            let share = Share::take(&USED, std::mem::size_of_val(pixels.patches()), KEPT);
+            let share = Share::take(std::mem::size_of_val(pixels.patches()));
             let pixels = share.map_or(Pixels::Dropped, |share| {
-                Pixels::Ready(Arc::new(pixels), Arc::new(share))
+                Pixels::Ready(Arc::new(pixels), Some(Arc::new(share)))
             });
             (plan, pixels)
         };
@@ -207,21 +205,10 @@ impl Source {
                 std::thread::Builder::new()
                     .name("qwen4-media".into())
                     .spawn(move || {
-                        static USED: AtomicUsize = AtomicUsize::new(0);
                         let alone = || Arc::strong_count(&source) == 1;
-                        // One at a time, until the encoder is done with it.
-                        let share = loop {
-                            if let Some(share) = Share::take(&USED, 1, 1) {
-                                break share;
-                            }
-                            if alone() {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        };
                         let read = Plan::open(&source.data, source.video(), source.most, &alone);
                         hold(&source, match read {
-                            Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels), Arc::new(share)),
+                            Ok((_, pixels)) => Pixels::Ready(Arc::new(pixels), None),
                             Err(_) => Pixels::Failed,
                         });
                     })?;
