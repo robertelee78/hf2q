@@ -6,7 +6,7 @@ use crate::{
     core::inkling_encoding::{Chat, InklingTokenizer, ASSISTANT, END, ORDINARY, TEXT, THINK},
     inference::{
         glp::{
-            discovery::{inkling_checkpoint, load_inkling_glp},
+            discovery::read_inkling_glp,
             envelope::Coordinates,
         },
         models::inkling2_loop::forward::{Calibration, Target, Worker},
@@ -215,7 +215,7 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
         "Inkling register contrast has zero or non-finite norm"
     );
     let (direction, content) = unit_direction(&delta, norm);
-    let checkpoint = inkling_checkpoint();
+    let checkpoint = control.label.clone();
     let path = staged.path().to_path_buf();
     write_glp_gguf(
         &path,
@@ -244,12 +244,12 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
     let result = (|| -> Result<f32> {
         let base_key = control.lane.prefix_key();
         let (base, base_us) = probe(&mut control.lane, &probe_ids)?;
-        let mut zero = control.bind(load_inkling_glp(&path, Some(0.))?)?;
+        let mut zero = control.bind(read_inkling_glp(&std::fs::read(&path)?, Some(0.))?)?;
         let zero_key = zero.lane.prefix_key();
         let (off, zero_us) = probe(&mut zero.lane, &probe_ids)?;
         verify_zero(&base, &off, canary)?;
         drop(off);
-        let bound = load_inkling_glp(&path, None)?;
+        let bound = read_inkling_glp(&std::fs::read(&path)?, None)?;
         ensure!(
             bound.direction(logical as u32, 0) == Some(direction.as_slice())
                 && bound.alpha() == cfg.alpha

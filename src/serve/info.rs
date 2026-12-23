@@ -302,6 +302,7 @@ fn inspect(
         }
     }
 
+    let mut glp_reference = args.glp.clone();
     let mut v41 = (architecture == "deepseek41").then(|| {
         super::api::engine_deepseek41::preflight(
             &gguf,
@@ -319,12 +320,9 @@ fn inspect(
                 .glp
                 .as_deref()
                 .map(|reference| {
-                    let path = crate::inference::glp::resolve_glp_for_load(
-                        reference, &args.model, &architecture,
-                    )?;
-                    crate::inference::glp::flash1017::read_policy(
-                        &path, args.glp_alpha, &gguf,
-                    )
+                    let glp = crate::inference::glp::admit(reference, &gguf)?;
+                    glp_reference = Some(glp.exact(reference));
+                    crate::inference::glp::flash1017::read_policy(&glp.bytes, args.glp_alpha)
                 })
                 .transpose()
                 .map_err(|error| {
@@ -342,7 +340,7 @@ fn inspect(
         kv_cache_budget_bytes: kv_budget.bytes,
         kv_persist_dir: args.planning.kv_persist_path.clone(),
         mmproj_path: args.mmproj.clone(),
-        glp_reference: args.glp.clone(),
+        glp_reference,
         glp_alpha: args.glp_alpha,
         kv_graft_path: args.kv_graft.clone(),
         ..Default::default()

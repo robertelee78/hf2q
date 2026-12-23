@@ -39,25 +39,45 @@ fn member(file: &File, header_bytes: u64) -> Result<[u8; 32]> {
     Ok(hash.finalize().into())
 }
 
+/// The open files of the set, kept to see whether loading read what
+/// [`identity`] named.
+pub(super) struct Members(Vec<(File, u64)>);
+
+impl Members {
+    pub(super) fn new(gguf: &GgufFile) -> Result<Self> {
+        let files = (0..gguf.shard_count()).map(|index| {
+            let info = gguf
+                .shard_info(index)
+                .context("missing Flash-1017 member")?;
+            Ok((gguf.try_clone_shard_file(index)?, info.tensor_data_offset))
+        });
+        Ok(Self(files.collect::<Result<_>>()?))
+    }
+
+    /// The set and each of its files.
+    fn digests(&self) -> Result<([u8; 32], Vec<[u8; 32]>)> {
+        let files: Vec<_> =
+            self.0.iter().map(|(file, header)| member(file, *header)).collect::<Result<_>>()?;
+        Ok((Sha256::digest(files.concat()).into(), files))
+    }
+
+    pub(super) fn ensure_unchanged(&self, identity: &CacheIdentity) -> Result<()> {
+        ensure!(
+            self.digests()?.0 == identity.model_sha256,
+            "the model file changed while it was loading"
+        );
+        Ok(())
+    }
+}
+
 /// Names saved conversations after the retained shards, including the one that
 /// holds the Engram table.
 pub(super) fn identity(gguf: &GgufFile, execution: Execution) -> Result<CacheIdentity> {
     let table = gguf
         .tensor_info(ENGRAM_TABLE_NAME)
         .context("missing Flash-1017 Engram table")?;
-    let mut engram_sha256 = [0; 32];
-    let mut set = Sha256::new();
-    for index in 0..gguf.shard_count() {
-        let info = gguf
-            .shard_info(index)
-            .context("missing Flash-1017 member")?;
-        let digest = member(&gguf.try_clone_shard_file(index)?, info.tensor_data_offset)?;
-        set.update(digest);
-        if index == table.shard_index {
-            engram_sha256 = digest;
-        }
-    }
-    let model_sha256 = set.finalize().into();
+    let (model_sha256, files) = Members::new(gguf)?.digests()?;
+    let engram_sha256 = files[table.shard_index];
     let (replay, attention, flash_attention, output_head) = match execution {
         Execution::Diagnostic { flash } => (
             ReplayPolicy::Exact,

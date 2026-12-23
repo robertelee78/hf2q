@@ -362,6 +362,7 @@ impl PrefixSession {
         modifiers: Modifiers,
         draft: Option<(&GgufFile, &str)>,
     ) -> Result<(Self, Option<Draft>)> {
+        let members = disk::Members::new(&gguf)?;
         let mut identity = disk::identity(&gguf, execution)?;
         identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());
         identity.stored_dense = modifiers.stored_dense;
@@ -381,6 +382,7 @@ impl PrefixSession {
         } else {
             (Flash1017::load(gguf, ctx, identity, context, max_rows, modifiers)?, None)
         };
+        members.ensure_unchanged(&identity)?;
         Ok((
             Self {
                 model,

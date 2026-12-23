@@ -41,22 +41,6 @@ use crate::serve::{
     load_resource_admission::{self, ServingAdmission},
 };
 
-/// The same retained-generation selection serves descriptors, manifests and
-/// canonical first shards. Static GLP admission never maps weight tensors.
-pub(crate) fn glp_target(
-    path: &Path,
-) -> Result<crate::inference::glp::flash1017::VerifiedTarget> {
-    let gguf = gguf_storage::open(path).context("open Flash-1214 GLP target headers")?;
-    let cfg = Deepseek4Config::from_gguf(&gguf)?;
-    ensure!(
-        gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41)
-            && cfg.num_hidden_layers == 40 && cfg.hidden_size == 5120
-            && cfg.hyper_connection_count == 4,
-        "GLP auto selection requires the full Flash-1214 checkpoint geometry"
-    );
-    crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
-}
-
 /// Whether this host would draft, and none lies beside the model yet.
 pub(crate) fn wants_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
     std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").is_none_or(|v| v != "off")
@@ -163,8 +147,8 @@ pub(crate) fn resident_weight_bytes(
         &gguf, path, Some(context.effective_tokens), config.mmproj_path.as_deref(), g6::Gpu::expected(),
     )?.with_graft(config.kv_graft_path.as_deref(), &gguf)?;
     let glp = config.glp_reference.as_deref().map(|reference| {
-        let path = crate::inference::glp::resolve_glp_for_load(reference, path, ARCH_DEEPSEEK41)?;
-        crate::inference::glp::flash1017::read_policy(&path, config.glp_alpha, &gguf)
+        let glp = crate::inference::glp::check(reference, &gguf)?;
+        crate::inference::glp::flash1017::read_policy(&glp.bytes, config.glp_alpha)
     }).transpose()?;
     let host = load_resource_admission::EmptyHost::new(&gguf, config)?;
     let fit = prepared.fit(&gguf, glp.as_ref(), &Request::serving(config), |plan| host.admit(plan))?;
@@ -209,9 +193,12 @@ impl Deepseek41LoadedModel {
             &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), gpu,
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
-            .map(|path| crate::inference::glp::flash1017::read_policy(path, opts.glp_alpha, &gguf))
-            .transpose()
-            .map_err(crate::inference::glp::GlpLoadError::Unusable)?;
+            .map(|reference| -> Result<_> {
+                let glp = crate::inference::glp::admit(reference, &gguf)?;
+                crate::inference::glp::flash1017::read_policy(&glp.bytes, opts.glp_alpha)
+                    .map_err(|error| crate::inference::glp::GlpLoadError::Unusable(error).into())
+            })
+            .transpose()?;
         let mut loaded = Self::load_prepared(
             &opts.model_path,
             gguf,
@@ -231,16 +218,13 @@ impl Deepseek41LoadedModel {
     pub(crate) fn for_calibration(
         path: &Path,
         gguf: GgufFile,
-    ) -> Result<(Self, crate::inference::glp::flash1017::VerifiedTarget)> {
+    ) -> Result<Self> {
         let started = Instant::now();
         let prepared = artifact::inspect(&gguf, path, Some(4096), None, Default::default())?;
         ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
             "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
-        let target =
-            crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)?;
         let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
-        let model = Self::load_prepared(path, gguf, prepared, None, 1, None, ctx, started)?;
-        Ok((model, target))
+        Self::load_prepared(path, gguf, prepared, None, 1, None, ctx, started)
     }
 
     #[allow(clippy::too_many_arguments)]

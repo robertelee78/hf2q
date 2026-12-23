@@ -83,7 +83,7 @@ pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
     );
     let gguf = crate::inference::gguf_storage::open(path)?;
     ensure!(content(&gguf)? == AUDITED_TEXT, "C7b requires the audited C9a text shards");
-    let (mut model, _) = Deepseek41LoadedModel::for_calibration(path, gguf)?;
+    let mut model = Deepseek41LoadedModel::for_calibration(path, gguf)?;
     let encoding = model
         .tokenizer
         .encode(corpus.text.as_str(), false)
