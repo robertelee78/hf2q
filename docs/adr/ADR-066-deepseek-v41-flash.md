@@ -1483,6 +1483,35 @@ Priority: High.
 
 Delivery boundary: Reviewed implementation and evidence merged to main for v0.1.40.
 
+**Result, 2026-12-23: not reproduced; nothing was changed.** The stall did not
+appear on mlx-native 0.29.51 in one run near 1M tokens. It was intermittent
+before (three slow seconds in 300), so one run does not prove that it is gone.
+Its cause on published versions is still not proven, and no candidate was tried
+on 0.29.51.
+
+- The run: M5 Ultra 512 GB, UD-Q4_K_XL, four 1M slots, drafting and
+  `--kv-persist` on, a temporary build that logs command times. 1,040,014
+  tokens cold, then a follow-up with 1,040,613 cached; first text after 323.5
+  and 1.43 s. Over 4,799 commands the longest driver scheduling was 13.3 ms.
+  Once the previous command had finished, the next submitted one started on the
+  GPU within 6.4 ms. Wired memory stayed between 327 and 337 GiB. Model file,
+  prompt and scheduler differ from the earlier runs, so the times are not a
+  comparison with them.
+- Two attempts from before 0.29.47 gave no served improvement and stay
+  rejected. With the [background residency refresh delayed](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7889181415),
+  37 of 63 spans had a gap over 1 s, against 3 of 64 without. With
+  [five buffers kept registered](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893217409)
+  there were 10 stalls over 1 s against 1, in one run each.
+- In the measured runs before 0.29.47, long driver scheduling
+  [came together with drops of the host's wired memory](https://github.com/robertelee78/hf2q/issues/603#issuecomment-7893612242)
+  of about 124 to 200 GiB. The remaining stall on 0.29.47 also came with such a
+  drop, but driver scheduling was not measured there. The residency request that
+  0.29.47 added stays in place.
+- Separate from this stall: hf2q's commands left the GPU without work for about
+  36 s of the run, in 245 gaps over 50 ms. Nearly all of that time was before
+  hf2q submitted its next command. One `--kv-persist` save explains 1.3 s of it;
+  the rest is not traced.
+
 ### G6s. Extend long-context robustness evidence
 
 Outcome: Unfinished G6 robustness questions have explicit, independently

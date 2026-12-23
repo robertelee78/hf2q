@@ -833,6 +833,7 @@ fn tokenize_rendered_prompt_peer_style(
 /// dedicated Qwen3.5 forward path (`cmd_generate_qwen35`) before attempting
 /// the Gemma4 path, so the two model families share the same CLI surface.
 pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
+    args.model = crate::inference::gguf_storage::operand(&args.model);
     qwen4_admission::select(&args.model, &mut args.experimental_qwen4_ple);
     if args.experimental_qwen4_ple.is_some() {
         return qwen4_admission::generate(args);
@@ -4609,6 +4610,7 @@ pub fn cmd_serve(
     if repository_spec.is_none() && args.output.is_some() {
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
+    args.model = args.model.map(|path| crate::inference::gguf_storage::operand(&path));
     if let Some(model) = args.model.as_deref() {
         qwen4_admission::select(model, &mut args.planning.experimental_qwen4_ple);
     }
