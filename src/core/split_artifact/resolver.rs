@@ -53,6 +53,17 @@ impl ResolvedSplitBundle {
     pub(crate) fn generation_dir(&self) -> &Path {
         &self.generation_dir
     }
+
+    /// Bind a payload verifier to the same descriptor-relative snapshot as
+    /// discovery. Do not resolve a mutable descriptor a second time.
+    pub(crate) fn member(&self, name: &str) -> Result<&OpenedFile, SplitArtifactError> {
+        let member = self._files.iter()
+            .find(|file| file.path.parent() == Some(self.generation_dir.as_path())
+                && file.path.file_name().and_then(|s| s.to_str()) == Some(name))
+            .ok_or_else(|| invalid(format!("missing retained split member {name}")))?;
+        member.validate_at(self._directories.last().expect("generation directory"))?;
+        Ok(member)
+    }
 }
 
 pub(crate) fn resolve_split_bundle(
