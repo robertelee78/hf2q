@@ -345,6 +345,7 @@ impl Worker {
             if lane.as_ref().is_some_and(|s| s.reply.client_closed()) {
                 let slot = lane.take().unwrap();
                 self.cohort.release_encode_scratch();
+                self.cohort.touch(slot.handle.slot_id.0 as usize);
                 self.scheduler.release(slot.handle);
                 slot.decode.ui.finish("cancelled");
                 slot.reply.record_client_cancellation();
@@ -457,6 +458,7 @@ impl Worker {
                     },
                 )
             });
+            self.cohort.touch(idx);
             self.scheduler.release(slot.handle);
             if result.is_ok() && self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
                 save_prompt(&self.supervisor, || self.cohort.save_prompt(idx))
