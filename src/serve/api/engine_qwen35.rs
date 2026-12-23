@@ -6892,6 +6892,7 @@ impl Qwen35DecodeState {
         self.prompt_tokens
             .iter()
             .chain(self.generated_tokens.iter())
+            .chain(self.pending_speculation_output.iter())
             .copied()
             .take(valid_tokens)
             .collect()
@@ -8067,6 +8068,19 @@ impl Qwen35DecodeState {
         }
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.observe_generated(&self.generated_tokens, tool_opened);
+        }
+        // The rest of the verified window is behind the stop and not emitted;
+        // `retained_prefix` still counts it, because the cache holds it.
+        if qwen35_hit_stop_string(&self.decoded_text, &self.stop_strings) {
+            qwen35_strip_trailing_stop(&mut self.decoded_text, &self.stop_strings);
+            self.text_decoder.discard();
+            self.shadow_flush_censored();
+            self.finish_reason = "stop";
+            return Ok(Qwen35TickOutcome {
+                fragment,
+                is_reasoning: false,
+                finished: true,
+            });
         }
         self.step = self.step.saturating_add(1);
         let terminal = self.terminal_after_pending && self.pending_speculation_output.is_empty();
