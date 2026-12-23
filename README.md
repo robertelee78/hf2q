@@ -738,6 +738,9 @@ release-validated launcher default. The DeepSeek launcher uses an explicit
 it. A direct `hf2q serve` uses the selected config cap or, when absent, the
 model's GGUF maximum for DeepSeek, Gemma, and Qwen alike.
 `--kv-cache-budget <SIZE>` independently caps aggregate physical KV high-water.
+`HF2Q_POOL_BUDGET_BYTES` limits the weights of all loaded models, in bytes. It
+leaves out the KV cache, prompt scratch and a 2 GiB runtime reserve, so hf2q
+uses more memory than this number.
 `--kv-persist-budget <SIZE>` caps the separate on-disk persistent-KV store
 selected by `--kv-persist PATH`; it is also available as
 `[serve] kv_persist_budget` and through `hf2q setup`.

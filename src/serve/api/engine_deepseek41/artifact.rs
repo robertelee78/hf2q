@@ -216,7 +216,7 @@ impl Prepared {
                     shape.slots, plan.planned_kv_bytes, shape.context
                 )),
                 (_, Some(budget)) => Some(anyhow::anyhow!(
-                    "the model needs {:.1} GB of memory and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
+                    "the model needs {:.1} GB for its weights and HF2Q_POOL_BUDGET_BYTES allows {:.1} GB; raise it, or choose a smaller quantization",
                     weights as f64 / 1e9, budget as f64 / 1e9
                 )),
                 _ => admit(&plan).err(),
