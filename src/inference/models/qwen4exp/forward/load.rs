@@ -208,7 +208,12 @@ fn measure(files: &Files) -> Result<(usize, usize)> {
     let mut sizes = vec![VOCAB * embedding.row_bytes];
     for part in layout::body(files)? {
         sizes.extend(part.matrices.iter().map(|m| bytes(run_type(m), m.rows, m.width)));
+        let mut last = "";
         for b in part.experts.iter().flatten() {
+            // Gate and up can be rows of one tensor.
+            if std::mem::replace(&mut last, &b.name) == b.name && runs(b) {
+                continue;
+            }
             sizes.push(if runs(b) {
                 EXPERTS * b.stride * b.stored.row_bytes
             } else {

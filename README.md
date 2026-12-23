@@ -106,14 +106,14 @@ For a source-development checkout:
 ```bash
 git clone git@github.com:robertelee78/hf2q.git
 cd hf2q
-GIT_COMMIT_SHA="$(git rev-parse HEAD)" cargo build --release --locked
+cargo build --release --locked
 ./target/release/hf2q --help
 ./target/release/hf2q setup
 ```
 
-The explicit commit identity is required for immutable remote-conversion
-receipts when building from a checkout. Published packages and the standalone
-release embed their own source identity.
+The build records the commit it was made from, because conversion receipts name
+it: the checked-out commit, or the one a published package or release carries.
+For a source tree without git, set `GIT_COMMIT_SHA` to the full commit id.
 
 The source tree now contains the reviewed standalone installer, updater,
 rollback, data-preserving uninstaller, and protected signed-byte release rail.
@@ -372,7 +372,21 @@ Reserved names surface as typed errors with actionable hints:
 `--quant apex` (unqualified) → suggests `apex-balanced` etc.;
 `--quant tq1_0`/`tq2_0` → "recognized ftype but out of v1 scope".
 
-Experimental DeepSeek-V4.1 conversion requires `HF2Q_UNSAFE_EXPERIMENTS=1`.
+DeepSeek-V4.1 conversion accepts any complete source with the Flash-1214
+architecture: official, re-uploaded, re-sharded or fine-tuned. It checks the
+configuration, the tokenizer and every tensor's name, shape and type, and names
+what is wrong. Only the `mtp.*` tensors are optional: without usable ones the
+result has no DSpark drafter, replies are slower, and one line says so. File
+hashes only decide whether the source is called official and whether the native
+imatrix may be used.
+
+| Profiles | Source experts |
+|---|---|
+| `deepseek41-mxfp4-lossless`, `deepseek41-mxfp4`, `deepseek41-iq3`, `deepseek41-iq2`, `mxfp4_moe`, `mxfp4_moe-engram-*` | Packed MXFP4 only |
+| Standard types such as `q4_k_m` | Packed MXFP4, BF16, F16 or F32; experimental, not yet proven on a complete model |
+
+Every V4.1 profile except `deepseek41-mxfp4-lossless` requires
+`HF2Q_UNSAFE_EXPERIMENTS=1`.
 `--quant mxfp4_moe-engram-{q8_0,q6_k,q5_k,mxfp8}` explicitly selects
 Engram storage while preserving original MXFP4 routed experts; bare
 `mxfp4_moe` keeps Q8_0 Engram. These are not whole-model lossless profiles.
@@ -390,9 +404,8 @@ misreads it. Do not load these artifacts with the upstream peer.
 
 Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
 `--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
-with the pinned 1214 source weights. The [Unsloth calibration](docs/research/adr066-reference-inventory.json)
-is for interim local comparisons only: its text GGUF sets
-`hf2q.quantization.interim = true` and its receipt sets `imatrix.interim = true`.
+with the official 1214 weights; it is refused for any other weights. No other imatrix is
+accepted for V4.1, including Unsloth's, whose layout does not fit this model.
 Both profiles use Q8_0 for other matrices and F32 for controls.
 Conversion alone does not qualify a profile for serving.
 

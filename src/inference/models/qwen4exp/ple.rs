@@ -22,6 +22,13 @@ const HEADS: usize = 16;
 const EOS: u32 = 248044;
 const TAIL: usize = 9;
 
+/// The metadata that decides which rows of the table a token reads.
+pub(crate) const CONTROLS: [&str; 3] = [
+    "qwen4exp.ple.layer_multipliers",
+    "qwen4exp.ple.head_vocab_sizes",
+    "qwen4exp.ple.head_offsets",
+];
+
 struct Hash {
     multipliers: [u64; 3],
     sizes: [u64; HEADS],
@@ -37,9 +44,9 @@ fn controls<const N: usize>(gguf: &GgufFile, key: &str) -> Result<[u64; N]> {
 impl Hash {
     fn read(gguf: &GgufFile) -> Result<Self> {
         Ok(Self {
-            multipliers: controls(gguf, "qwen4exp.ple.layer_multipliers")?,
-            sizes: controls(gguf, "qwen4exp.ple.head_vocab_sizes")?,
-            offsets: controls(gguf, "qwen4exp.ple.head_offsets")?,
+            multipliers: controls(gguf, CONTROLS[0])?,
+            sizes: controls(gguf, CONTROLS[1])?,
+            offsets: controls(gguf, CONTROLS[2])?,
         })
     }
 

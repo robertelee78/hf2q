@@ -281,6 +281,14 @@ impl Deepseek41LoadedModel {
         if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
+        if gguf.metadata_string("tokenizer.chat_template")
+            .is_some_and(|own| own != DeepseekEncoding::V41Flash1017.template())
+        {
+            tracing::info!(
+                target: crate::inference::models::route_default::AUDIT_TARGET,
+                "this file's own chat template differs from the official one; hf2q uses its native V4.1 encoding"
+            );
+        }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(
             kv.resident_bytes_per_slot == prepared.cache_bytes,

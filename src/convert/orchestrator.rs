@@ -714,7 +714,8 @@ impl ConvertOrchestrator {
                     GgmlType::F16
                 }
             } else if (self.arch == ArchName::Deepseek41
-                && (e.source_dtype == SourceDtype::F32 || e.name.ends_with(".engram_gate.weight")))
+                && ((e.source_dtype == SourceDtype::F32 && !e.name.ends_with("_exps.weight"))
+                    || e.name.ends_with(".engram_gate.weight")))
                 || is_f32_keep_tensor(&e.name, e.shape.len()) {
                 // F32-keep gate — emit the F32 row-major payload as-is.
                 // See `is_f32_keep_tensor` doc for the rule list.

@@ -125,9 +125,13 @@ impl Drop for Journal {
     }
 }
 
+/// Rows read from disk in the time it takes to compute one, at least.
+const READ_SPEED: usize = 64;
+
 impl Index {
-    /// The longest saved cut over `least` that `want` continues, leaving a row
-    /// to sample from.
+    /// The longest saved cut that `want` continues, leaving a row to sample
+    /// from. All of the conversation is read from disk to use it, so what it
+    /// adds to the `least` rows at hand must be worth that.
     fn matching(&self, plan: &Plan, capacity: usize, want: &[u8], least: usize) -> Option<usize> {
         if self.cuts[0] <= least || self.plan != plan.fingerprint() || self.cuts[0] > capacity {
             return None;
@@ -138,6 +142,7 @@ impl Index {
             .filter(|&(n, id)| {
                 let end = n * Token::BYTES;
                 n > least
+                    && (n - least) * READ_SPEED > self.cuts[0]
                     && end < want.len()
                     && whole(want, n)
                     && <[u8; 32]>::from(Sha256::digest(&want[..end])) == id
@@ -254,7 +259,7 @@ impl Journal {
         self.send(self.task(move |lineage| lock(&lineage.pages).truncate(n / PAGE)));
     }
 
-    /// Rows of `want` that a saved conversation holds, if more than `least`.
+    /// Rows of `want` to take from a saved conversation when `least` are at hand.
     pub(crate) fn longest(
         &self,
         plan: &Plan,
@@ -267,14 +272,25 @@ impl Journal {
         Ok(roots.iter().filter_map(rows).max())
     }
 
-    /// Fill an empty cache with the saved conversation that shares the most
-    /// rows with `want`.
+    /// This conversation parts from the saved one, which stays as it is. They
+    /// share the pages of the first `n` rows.
+    pub(crate) fn fork(&mut self, n: usize) {
+        self.send(self.task(|lineage| {
+            if let Some(slot) = lineage.slot.take() {
+                lineage.store.release(slot);
+            }
+        }));
+        self.retain(n);
+    }
+
+    /// Fill an empty cache with the saved conversation that `longest` found.
     pub(crate) fn restore(
         &mut self,
         cache: &mut Cache,
         device: &MlxDevice,
         context: usize,
         want: &[u8],
+        least: usize,
     ) -> Result<Option<Vec<Mark>>> {
         self.reset();
         image::check_plan(&cache.plan)?;
@@ -288,7 +304,7 @@ impl Journal {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                let rows = r.index.matching(&cache.plan, context, want, 0)?;
+                let rows = r.index.matching(&cache.plan, context, want, least)?;
                 Some(((rows, r.modified), i))
             })
             .max();
