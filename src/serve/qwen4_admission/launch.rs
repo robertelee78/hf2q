@@ -95,7 +95,7 @@ pub(in crate::serve) fn serve(
             "{}",
             serde_json::json!({
                 "schema":"hf2q.qwen4exp.launch.v2", "model":id(path)?,
-                "identity":hex::encode(files.identity()), "admission":decision,
+                "identity":hex::encode(files.identity()), "admission":decision, "notes":notes,
                 "address":listener.local_addr()?.to_string(),
             })
         );

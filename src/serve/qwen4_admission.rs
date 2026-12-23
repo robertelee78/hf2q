@@ -28,10 +28,10 @@ use std::{path::Path, sync::Arc};
 fn reserve(physical: u64) -> u64 {
     (physical / 8).min(16 << 30)
 }
-/// The least context hf2q chooses, and the least it keeps for images: below
-/// that a coding agent has no room, and leaving images out saves more.
+/// The least context hf2q chooses, and the least that images and a draft may
+/// leave: a coding agent needs the room more than either.
 const LEAST: usize = 8192;
-const LEAST_WITH_IMAGES: usize = 65_536;
+const ENOUGH: usize = 65_536;
 /// Start of the line that tells why there are no images.
 const IMAGES_OFF: &str = "Images and video: off; ";
 const WITHHELD: &str =
@@ -396,39 +396,51 @@ fn fit_any(
     notes: &mut Vec<String>,
 ) -> Result<(Arc<Files>, Decision, Reservation)> {
     let own = |files: Arc<Files>| Arc::into_inner(files).context("Qwen4 files are in use");
-    // Whoever limits the KV cache wants a short context, with or without images.
-    let mut shortest = match config.kv_cache_budget_bytes {
-        None | Some(0) if files.projector().is_some() && !images_asked_for => LEAST_WITH_IMAGES,
-        _ => LEAST,
-    };
+    // Whoever limits the KV cache wants a short context whatever else runs.
+    let enough = config.kv_cache_budget_bytes.filter(|n| *n != 0).map_or(ENOUGH, |_| LEAST);
+    let mut shortest = if files.projector().is_some() && !images_asked_for { enough } else { LEAST };
     loop {
+        let mut draft = files.drop_draft();
+        let mut tight = None;
+        if let Some(file) = draft.take() {
+            let shared = Arc::new(files.with_draft(file)?);
+            match admit(&shared, path, config, fixed, None, enough) {
+                Ok((decision, reservation)) => return Ok((shared, decision, reservation)),
+                Err(error) => tight = Some(error.downcast::<Refused>()?.decision.context_per_slot),
+            }
+            files = own(shared)?;
+            draft = files.drop_draft();
+        }
         let shared = Arc::new(files);
-        let mut error = match admit(&shared, path, config, fixed, None, shortest) {
-            Ok((decision, reservation)) => return Ok((shared, decision, reservation)),
-            Err(error) => error,
+        let refused = match admit(&shared, path, config, fixed, None, shortest) {
+            Ok((decision, reservation)) => {
+                if let Some(tight) = tight {
+                    notes.retain(|note| !note.starts_with("Drafting:"));
+                    notes.push(format!(
+                        "Drafting: off; the draft (MTP) block does not fit in memory beside {tight} tokens of context; the context is {} tokens",
+                        decision.context_per_slot
+                    ));
+                }
+                return Ok((shared, decision, reservation));
+            }
+            Err(error) => error.downcast::<Refused>()?,
         };
         files = own(shared)?;
-        if let Some(draft) = files.drop_draft() {
-            let shared = Arc::new(files);
-            match admit(&shared, path, config, fixed, None, shortest) {
-                Ok((decision, reservation)) => {
-                    notes.retain(|note| !note.starts_with("Drafting:"));
-                    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
-                    return Ok((shared, decision, reservation));
-                }
-                Err(refused) => error = refused,
-            }
-            files = own(shared)?.with_draft(draft)?;
-        }
-        let refused = error.downcast::<Refused>()?;
         // Only a lack of memory can be helped by leaving the images out.
-        if files.projector().is_none() || refused.decision.bytes.peak <= refused.decision.limits.effective_peak_limit {
+        let limits = &refused.decision.limits;
+        if files.projector().is_none()
+            || refused.decision.bytes.peak <= limits.effective_peak_limit
+            || limits.kv_ceiling.is_some_and(|cap| refused.decision.bytes.all_slots_committed > cap)
+        {
             return Err(refused.into());
         }
         let reason = refused.without_images();
         notes.retain(|note| !note.starts_with("Images and video:"));
         notes.insert(0, format!("{IMAGES_OFF}{reason}"));
         files = files.with_projector(None);
+        if let Some(draft) = draft {
+            files = files.with_draft(draft)?;
+        }
         shortest = LEAST;
     }
 }
