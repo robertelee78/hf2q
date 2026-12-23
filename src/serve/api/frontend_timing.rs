@@ -46,7 +46,7 @@ pub(super) enum Span {
     StableTokenize,
     /// Stable-prefix token match and Gemma full-input checkpoint tag.
     PrefixMatch,
-    /// Minimal-transcript render probing for an open reasoning block.
+    /// Check of the prompt's end for an open reasoning block.
     ProbeRender,
     /// Thinking-budget resolution, including marker tokenization.
     Budget,

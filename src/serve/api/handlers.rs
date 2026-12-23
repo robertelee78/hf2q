@@ -2275,40 +2275,20 @@ where
     } else {
         None
     };
-    // ADR-005 iter-230 B: does the rendered prompt end inside an OPEN
-    // reasoning block (template-seeded `<think>\n`)? The generation-
-    // prompt tail is template-controlled and messages-independent
-    // (`add_generation_prompt` block renders after the message loop),
-    // so a minimal-transcript probe render yields the same tail as the
-    // real prompt without re-rendering the full transcript. Render
-    // failure → false (pre-iter-230 behavior).
+    // Does the prompt end inside an open reasoning block? Read it from the end
+    // of the prompt itself: a template may open one only after some messages
+    // (Gemma 4 does after a tool result, not after a user message).
     let reasoning_forced_open = match engine.registration() {
         Some(reg) => {
-            let probe_msgs = [super::schema::ChatMessage {
-                role: "user".to_string(),
-                content: Some(super::schema::MessageContent::Text("x".to_string())),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            }];
-            // Same tools + kwargs as the real render so the probe sees
-            // identical template branches. Probe failure PROPAGATES as a
-            // 400 (gate-3 r2: a silent `false` fallback could coexist
-            // with a successful real render and silently reintroduce the
-            // reasoning leak -- no-fallback rule). The real render
-            // already succeeded on a superset transcript, so a probe
-            // failure indicates template pathology the operator must see.
             let span = frontend_timing.start();
-            let rendered = render_chat_prompt_or_400(
-                engine.chat_encoding(),
-                &probe_msgs,
-                req_tools,
-                enable_thinking,
-                template_kwargs,
-            )?;
+            let tail = &prompt_tokens[prompt_tokens.len().saturating_sub(16)..];
+            let tail = engine.tokenizer().decode(tail, false).map_err(|error| {
+                tracing::warn!(%error, "prompt tail could not be decoded");
+                ApiError::internal_error().into_response()
+            })?;
+            let open = super::registry::prompt_seeds_reasoning_open(&tail, reg);
             frontend_timing.record(FrontendSpan::ProbeRender, span);
-            super::registry::prompt_seeds_reasoning_open(&rendered, reg)
+            open
         }
         None => false,
     };
@@ -13318,111 +13298,6 @@ mod iter229_ac5_http_tests {
                 && body_str.contains("bos_token"),
             "got: {body_str}"
         );
-    }
-}
-
-/// ADR-005 iter-230 B: the handler computes `reasoning_forced_open` from
-/// a minimal-transcript probe render (the generation-prompt tail is
-/// template-controlled and messages-independent), so pin that the probe
-/// render agrees with the real render's tail for the vendor qwen
-/// template in both thinking modes.
-#[cfg(test)]
-mod iter230_b_probe_tests {
-    use super::super::registry;
-    use super::super::schema::{ChatMessage, MessageContent};
-
-    fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.into(),
-            content: Some(MessageContent::Text(content.into())),
-            reasoning_content: None,
-            tool_calls: None,
-            tool_call_id: None,
-            name: None,
-        }
-    }
-
-    #[test]
-    fn probe_render_tail_matches_real_render_tail() {
-        // Both served templates, both thinking modes, with tools in
-        // scope (gate-3: probe must see the same template branches as
-        // the real render): the last 64 BYTES of the rendered prompts
-        // must be identical -- the generation-prompt tail is template-
-        // controlled and messages-independent. Detector agreement
-        // follows from tail equality; the expected qwen seed values are
-        // additionally pinned.
-        let qwen_reg = registry::find_for("qwen3.6-anything").expect("qwen registration");
-        let tools = vec![super::super::schema::Tool {
-            tool_type: "function".into(),
-            function: super::super::schema::ToolFunction {
-                name: "read_file".into(),
-                description: Some("Read a file".into()),
-                parameters: Some(serde_json::json!(
-                    {"type": "object", "properties": {"path": {"type": "string"}}}
-                )),
-            },
-        }];
-        let probe = [msg("user", "x")];
-        let real = [
-            msg("system", "You are an agent."),
-            msg("user", "Fix the bug in foo.rs"),
-            msg("assistant", "Done."),
-            msg("user", "Now add a test"),
-        ];
-        let gemma_tmpl = include_str!("test_fixtures/gemma4-apex-embedded-chat-template.jinja");
-        for (tmpl, tmpl_name) in [
-            (crate::core::chat_templates::QWEN3_CHATML, "qwen3-chatml"),
-            (gemma_tmpl, "gemma4-apex-embedded"),
-        ] {
-            for enable_thinking in [true, false] {
-                let p = super::engine::render_chat_prompt_with_tools(
-                    tmpl,
-                    &probe,
-                    Some(&tools),
-                    enable_thinking,
-                    None,
-                )
-                .unwrap();
-                let r = super::engine::render_chat_prompt_with_tools(
-                    tmpl,
-                    &real,
-                    Some(&tools),
-                    enable_thinking,
-                    None,
-                )
-                .unwrap();
-                // Longest common byte-suffix of the two renders: must
-                // cover the whole template-controlled generation-prompt
-                // tail (>= 16 bytes for both served templates; message
-                // text differs before that).
-                let (pb, rb) = (p.as_bytes(), r.as_bytes());
-                let lcs = pb
-                    .iter()
-                    .rev()
-                    .zip(rb.iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                assert!(
-                    lcs >= 16,
-                    "{tmpl_name} enable_thinking={enable_thinking}: probe \
-                     and real renders share only a {lcs}-byte suffix -- \
-                     the generation-prompt tail is not message-independent"
-                );
-                assert_eq!(
-                    registry::prompt_seeds_reasoning_open(&p, &qwen_reg),
-                    registry::prompt_seeds_reasoning_open(&r, &qwen_reg),
-                    "{tmpl_name} enable_thinking={enable_thinking}: \
-                     detector must agree between probe and real renders"
-                );
-                if tmpl_name == "qwen3-chatml" {
-                    assert_eq!(
-                        registry::prompt_seeds_reasoning_open(&r, &qwen_reg),
-                        enable_thinking,
-                        "qwen seed must be exactly enable_thinking"
-                    );
-                }
-            }
-        }
     }
 }
 
