@@ -46,7 +46,7 @@ fn trained_graft_prompt_recovery_and_restart() -> Result<()> {
             2048,
             Execution::Served,
             Some(text.as_str()),
-            Modifiers { glp: None, graft },
+            Modifiers { graft, ..Default::default() },
             None,
         )?;
         Ok(session)

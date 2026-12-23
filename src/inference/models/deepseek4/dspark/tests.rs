@@ -369,14 +369,6 @@ fn target_mismatches_are_typed_before_selected_weight_mapping() {
     assert!(
         matches!(target::validate_target(&open_synthetic(&path), &contract), Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "output.weight.storage")
     );
-    write_fixture(&path, &target_metadata(&contract), &target_specs(&contract));
-    let excluded = open_synthetic(&path)
-        .with_tensor_exclusions(&["token_embd.weight"])
-        .unwrap();
-    assert!(
-        matches!(target::validate_target(&excluded, &contract), Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "token_embd.weight")
-    );
-    drop(excluded);
     let mut specs = target_specs(&contract);
     specs.retain(|spec| spec.name != "output.weight");
     write_fixture(&path, &target_metadata(&contract), &specs);

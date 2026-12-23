@@ -120,8 +120,9 @@ pub(crate) enum ScratchBasis {
     Measured0731 { receipt: &'static str },
     Missing0731Measurement,
     Unbound0731Profile { reason: &'static str },
-    Flash1214FourSlot { reference: &'static str, dspark: bool },
-    Flash1214GlpFourSlot { reference: &'static str, dspark: bool },
+    /// The served graph's own allocations, sized for these rows, context and
+    /// slots. `wide` provisions 8192-row prompts for a lone conversation.
+    Flash1214Served { wide: bool },
     ProvisionalV41SyntheticCachePlan,
 }
 
@@ -131,14 +132,9 @@ impl fmt::Display for ScratchBasis {
             Self::Measured0731 { receipt } => write!(f, "0731 source-closed bound with measured reference; receipt={receipt}"),
             Self::Missing0731Measurement => f.write_str("unavailable: exact source/artifact/envelope-bound 0731 pool measurement required; RSS is not scratch"),
             Self::Unbound0731Profile { reason } => write!(f, "unavailable: {reason}; existing 0731 admission is not a measured fit claim"),
-            Self::Flash1214FourSlot { reference, dspark } => {
-                let mode = if *dspark { " DSpark" } else { "" };
-                let extra = if *dspark { ", draft extra; 8192 solo text Encode or terminal Replay / 2048 joint" } else { "" };
-                write!(f, "G6 Flash-1214 M5 Ultra four-slot{mode} policy; measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, cut and active vision extra{extra}")
-            }
-            Self::Flash1214GlpFourSlot { reference, dspark } => {
-                let extra = if *dspark { "; DSpark additional/derived model, KV, taps and recovery commitments; 8192 solo text Encode or terminal Replay / 2048 joint, not a measured combined graph" } else { "" };
-                write!(f, "F7 Flash-1214 M5 Ultra four-slot L40 GLP policy; target-only measured reference={reference}; 24 GiB load + two 24 GiB transactions + KV-sized margin, GLP banks/coefficients and cut extra{extra}")
+            Self::Flash1214Served { wide } => {
+                let rows = if *wide { "8192 rows for one prompt, 2048 joint" } else { "one joint row budget" };
+                write!(f, "Flash-1214 served graph: layer and index buffers, slot arenas, recovery cuts and enabled extras; {rows}")
             }
             Self::ProvisionalV41SyntheticCachePlan => f.write_str("PROVISIONAL V4.1 materialized synthetic/cache-plan bound; not measured; replace at M2/G6"),
         }
@@ -468,7 +464,7 @@ impl ResourcePlan {
     }
 }
 
-fn is_v41_elementwise(name: &str) -> bool {
+pub(crate) fn is_v41_elementwise(name: &str) -> bool {
     name.ends_with("_norm.weight")
         || name.ends_with(".k_norm.weight")
         || name.ends_with("_sinks.weight")
@@ -511,6 +507,15 @@ impl CapacitySnapshot {
             other_promises_bytes: 0,
             preserved_own_extra_bytes: 0,
         })
+    }
+
+    /// The device as if this process held nothing on it: what is loaded now can
+    /// be evicted.
+    pub fn when_empty(mut self) -> Self {
+        if let Some(metal) = &mut self.metal {
+            metal.current_allocated_bytes = 0;
+        }
+        self
     }
 
     /// The capacity without a Metal device, for a process that may not see one.
