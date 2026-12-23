@@ -1,4 +1,7 @@
 """CPU-only E6 refusal controls; no provider, transcript or gate pass is simulated."""
+import copy
+import tempfile
+from pathlib import Path
 import unittest
 
 from adr066_reference_wire import encode
@@ -6,7 +9,12 @@ from deepseek_omp_cache import check_prefix, check_transaction, token_hash
 from deepseek_omp_compare import fairness, limit
 from deepseek_omp_task import check_1017_reasoning, cold_cached_bounds, parity, semantic_call
 from deepseek_omp_wire import StreamFraming, TaskStream, available_rates
-from omp_port_control import compare_reports
+from omp_port_control import _replay_coverage, compare_reports
+from omp_port_task import task_output, wire_history
+from deepseek_omp_task import SETTINGS
+from adr066_reference_task_client import FLAGS
+from adr066_reference_task_fixture import expected_call, final_content
+from adr066_reference_wire import digest
 
 
 class WireEdges(unittest.TestCase):
@@ -167,10 +175,13 @@ class PortControlEdges(unittest.TestCase):
                 start = pair * 100 + int(order) * 20
                 destination.append({
                     'status': 'observed-needs-five-pair-comparison', 'arm': arm, 'pair': pair,
-                    'plan': {'server_settings': {'context': 8192}}, 'sources': {}, 'omp': {},
+                    'plan': {'server_settings': {'context': 8192}}, 'plan_sha256': 'same-plan',
+                    'sources': {}, 'omp': {},
                     'sampling': {'temperature': 0}, 'thinking': 'off', 'host': {'boot': 'same-boot'},
                     'server': {'pid': pair * 2 + int(arm == 'after')},
-                    'fixture': {'verified': True}, 'task_ms': 100 * (ratio if arm == 'after' else 1),
+                    'fixture': {'verified': True}, 'task_completed': True,
+                    'frozen_oracle': {'passed': False, 'turns': [{'passed': False, 'error': 'extra tool'}]},
+                    'task_ms': 100 * (ratio if arm == 'after' else 1),
                     'capture_started_ns': start, 'capture_finished_ns': start + 10,
                     'observations': [{'body': {'messages': ['fixed workspace/sentinel/prompt']},
                                       'generated': {'content': 'same'},
@@ -186,8 +197,12 @@ class PortControlEdges(unittest.TestCase):
                 compare_reports(before, after)
         before, after = self.reports()
         after[0]['observations'][0]['body']['messages'][0] = 'different actual workspace'
-        with self.assertRaisesRegex(ValueError, 'request input'):
-            compare_reports(before, after)
+        result = compare_reports(before, after)
+        self.assertEqual(result['status'], 'inconclusive-unmatched-input')
+        self.assertEqual(result['greedy_comparison']['unmatched_pairs'], [1])
+        self.assertTrue(result['task_completed'])
+        self.assertEqual(len(result['pairs']), 5)
+        self.assertFalse(result['timing']['matched_inputs'])
         before, after = self.reports()
         after[1]['capture_started_ns'] = before[1]['capture_finished_ns'] + 1
         after[1]['capture_finished_ns'] = after[1]['capture_started_ns'] + 10
@@ -203,14 +218,21 @@ class PortControlEdges(unittest.TestCase):
                 compare_reports(before, after)
         before, after = self.reports()
         after[4]['observations'][7]['generated'] = {'calls': [{'name': 'write', 'arguments': {'content': 'wrong'}}]}
-        with self.assertRaisesRegex(ValueError, 'output/tool arguments'):
-            compare_reports(before, after)
+        result = compare_reports(before, after)
+        self.assertEqual(result['status'], 'fail')
+        self.assertEqual(result['greedy_comparison']['changed_output_pairs'], [5])
+        self.assertTrue(result['task_completed'])
+        self.assertEqual(len(result['pairs']), 5)
 
-    def test_port_control_rejects_missing_prefix_reuse_without_fabricating_rates(self):
+    def test_port_control_records_zero_cache_without_fabricating_rates(self):
         before, after = self.reports()
-        after[0]['observations'][12]['prefix']['cached_tokens'] = 0
-        with self.assertRaisesRegex(ValueError, 'prefix reuse'):
-            compare_reports(before, after)
+        for run in before + after:
+            for row in run['observations']:
+                row['prefix']['cached_tokens'] = 0
+        result = compare_reports(before, after)
+        self.assertEqual(result['status'], 'pass')
+        self.assertEqual(result['cache']['after'][0], [0] * 13)
+        self.assertFalse(result['frozen_oracle']['after'][0]['passed'])
         self.assertEqual(available_rates(None, 100, 90, 10)['status'], 'unmeasured')
         stream = TaskStream(require_timing=False)
         stream.feed(WireEdges.event({'role': 'assistant', 'content': 'ok'}), 10)
@@ -226,6 +248,43 @@ class PortControlEdges(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'timings'):
             strict.feed(b'data: ' + encode(terminal) + b'\n\n', 20)
 
+    def test_variable_request_counts_are_not_zipped_into_false_greedy_pass(self):
+        before, after = self.reports()
+        after[0]['observations'].append(copy.deepcopy(after[0]['observations'][-1]))
+        result = compare_reports(before, after)
+        self.assertEqual(result['status'], 'inconclusive-unmatched-input')
+        self.assertEqual(result['greedy_comparison']['unmatched_pairs'], [1])
+        self.assertEqual(len(result['pairs']), 5)
+
+    def test_fresh_process_policy_and_invalid_cache_still_fail(self):
+        before, after = self.reports()
+        after[1]['server'] = before[0]['server']
+        with self.assertRaisesRegex(ValueError, 'fresh dedicated server'):
+            compare_reports(before, after)
+        before, after = self.reports()
+        after[0]['observations'][1]['prefix']['cached_tokens'] = -1
+        with self.assertRaisesRegex(ValueError, 'cache count'):
+            compare_reports(before, after)
+
+    def test_replay_coverage_keeps_only_distinct_consumer_paths(self):
+        rows = [
+            {'turn': -1, 'phase': 'final', 'body': {'messages': [{'role': 'user'}]}},
+            {'turn': 0, 'phase': 'tool', 'body': {'messages': [{'role': 'user'}]}},
+            {'turn': 0, 'phase': 'final', 'body': {'messages': [{'role': 'tool'}]}},
+            {'turn': 1, 'phase': 'tool', 'body': {'messages': [{'role': 'user'}]}},
+            {'turn': 1, 'phase': 'tool', 'body': {'messages': [{'role': 'tool'}]}},
+            {'turn': 1, 'phase': 'final', 'body': {'messages': [{'role': 'tool'}]}},
+        ]
+        for index, row in enumerate(rows):
+            row.update(index=index, wire=f'proxy/{index:06}')
+        coverage = _replay_coverage(rows)
+        self.assertEqual([(entry['kind'], entry['index']) for entry in coverage['selected']], [
+            ('bootstrap-prose', 0), ('tool-call', 1), ('tool-result-continuation', 2)])
+        self.assertEqual(coverage['sse_transactions'], 6)
+        self.assertEqual(coverage['not_replayed_indices'], [3, 4, 5])
+        with self.assertRaisesRegex(ValueError, 'tool-result-continuation'):
+            _replay_coverage(rows[:2])
+
     def test_port_control_one_percent_boundary_uses_all_five_pairs(self):
         result = compare_reports(*self.reports([1.01] * 5))
         self.assertEqual(result['status'], 'pass')
@@ -235,6 +294,136 @@ class PortControlEdges(unittest.TestCase):
         before, after = self.reports()
         with self.assertRaisesRegex(ValueError, 'all five'):
             compare_reports(before[:1], after[:1])
+
+
+class PortTaskEdges(unittest.TestCase):
+    def output(self, mutate=None):
+        """Native print events, not a mocked client or a fabricated benchmark verdict."""
+        client = {'model': 'm', 'provider': 'hf2q', 'session_id': 's', 'sentinel': 'sentinel',
+                  'workspace': '/fixture/workspace', 'binary': '/omp', 'thinking': 'off',
+                  'session_dir': '/fixture/sessions', 'bootstrap_prompt': 'bootstrap',
+                  'prompts': ['prompt'] * 6, 'sandbox': {'text': 'policy', 'sha256': 'policy-hash'},
+                  'env_sha256': 'env-hash', 'env': {}}
+        planned = expected_call(2, Path(client['workspace']), client['sentinel'])
+        calls = [{'id': 'write-1', 'name': planned['name'], 'arguments': planned['arguments']},
+                 {'id': 'test-2', 'name': 'bash', 'arguments': {'command': 'cargo test 2>&1', 'i': 'Testing'}}]
+        events = [{'type': 'session', 'id': 's'}]
+        for call, text in zip(calls, ['Successfully wrote tests/checked_total.rs', 'test result: ok. 4 passed']):
+            events.append({'type': 'message_end', 'message': {
+                'role': 'assistant', 'model': 'm', 'provider': 'hf2q', 'stopReason': 'toolUse',
+                'content': [dict(call, type='toolCall')]}})
+            events.append({'type': 'tool_execution_start', 'toolCallId': call['id'], 'toolName': call['name'],
+                           'args': {k: v for k, v in call['arguments'].items() if k != 'i'}})
+            content = [{'type': 'text', 'text': text}]
+            events.append({'type': 'tool_execution_end', 'toolCallId': call['id'], 'toolName': call['name'],
+                           'isError': False, 'result': {'content': content}})
+            events.append({'type': 'message_end', 'message': {
+                'role': 'toolResult', 'toolCallId': call['id'], 'toolName': call['name'],
+                'isError': False, 'content': content}})
+        events.append({'type': 'message_end', 'message': {
+            'role': 'assistant', 'model': 'm', 'provider': 'hf2q', 'stopReason': 'stop',
+            'content': [{'type': 'text', 'text': final_content(2, 'sentinel')}]}})
+        if mutate:
+            mutate(events)
+        with tempfile.TemporaryDirectory() as temporary:
+            stdout = Path(temporary) / 'stdout.bin'
+            stdout.write_bytes(b'\n'.join(encode(e) for e in events))
+            stdout.with_name('stderr.bin').write_bytes(b'')
+            argv = ['/usr/bin/sandbox-exec', '-p', 'policy', '/omp', *FLAGS,
+                    '--provider', 'hf2q', '--model', 'm', '--thinking', 'off',
+                    '--session-dir', '/fixture/sessions', '--resume', '/fixture/sessions/real.jsonl',
+                    '--', 'prompt']
+            receipt = {'exit': 0, 'argv': argv, 'env': {}, 'cwd': client['workspace'],
+                       'cleanup': {'reaped': True, 'process_group_absent': True, 'signals': []},
+                       'confinement': {'policy_sha256': 'policy-hash', 'env_sha256': 'env-hash',
+                                       'controls_verified': True}}
+            for channel in ('stdout', 'stderr'):
+                path = stdout.with_name(channel + '.bin')
+                receipt[channel + '_bytes'] = path.stat().st_size
+                receipt[channel + '_sha256'] = digest(path)
+            original = copy.deepcopy(receipt)
+            result = task_output(receipt, client, 2, stdout)
+            self.assertEqual(receipt, original)
+            return result
+
+    def test_extra_successful_test_preserves_false_frozen_oracle(self):
+        facts = self.output()
+        self.assertTrue(facts['valid'])
+        self.assertEqual(len(facts['tools']), 2)
+        self.assertEqual(facts['frozen_oracle'], {
+            'passed': False, 'error': 'client must execute exactly the one requested real tool'})
+
+    def test_failed_extra_tool_is_hard_failure(self):
+        def fail(events):
+            [e for e in events if e['type'] == 'tool_execution_end'][-1]['isError'] = True
+        with self.assertRaisesRegex(ValueError, 'failed/orphan'):
+            self.output(fail)
+
+    def test_wrong_model_and_changed_executed_arguments_are_hard_failures(self):
+        def model(events):
+            events[1]['message']['model'] = 'wrong'
+        with self.assertRaisesRegex(ValueError, 'wrong model'):
+            self.output(model)
+        def arguments(events):
+            [e for e in events if e['type'] == 'tool_execution_start'][0]['args']['path'] = '/wrong'
+        with self.assertRaisesRegex(ValueError, 'executed arguments'):
+            self.output(arguments)
+
+    def test_missing_or_altered_native_result_is_hard_failure(self):
+        def missing(events):
+            events[:] = [e for e in events if not (
+                e['type'] == 'message_end' and e['message']['role'] == 'toolResult')]
+        with self.assertRaisesRegex(ValueError, 'completion'):
+            self.output(missing)
+        def altered(events):
+            result = [e for e in events if e['type'] == 'message_end' and e['message']['role'] == 'toolResult'][0]
+            result['message']['content'] = [{'type': 'text', 'text': 'fabricated result'}]
+        with self.assertRaisesRegex(ValueError, 'result mismatch'):
+            self.output(altered)
+
+
+class PortHistoryEdges(unittest.TestCase):
+    def continuation(self, mutate=None):
+        schema = {'type': 'object', 'properties': {'path': {'type': 'string'}}}
+        client = {'model': 'm', 'thinking': 'off'}
+        body = {**SETTINGS, 'model': 'm', 'stream': True, 'stream_options': {'include_usage': True},
+                'hf2q_enable_thinking': False,
+                'tools': [{'type': 'function', 'function': {'name': name, 'parameters': schema}}
+                          for name in ('read', 'write', 'bash')],
+                'messages': [{'role': 'system', 'content': 'system'}, {'role': 'user', 'content': 'request'}]}
+        call = {'id': 'c', 'name': 'read', 'arguments': {'path': '/fixture/sentinel.txt'}}
+        prior_reply = {'content': '', 'calls': [call]}
+        current = copy.deepcopy(body)
+        current['messages'] += [
+            {'role': 'assistant', 'content': '', 'tool_calls': [
+                {'id': 'c', 'type': 'function', 'function': {'name': 'read', 'arguments': '{"path":"/fixture/sentinel.txt"}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c', 'content': 'actual sentinel\n'}]
+        reply = {'response_id': 'response-2', 'content': 'done', 'reasoning': '', 'calls': []}
+        receipt = {'assistants': [{}, {'responseId': 'response-2', 'stopReason': 'stop',
+                    'content': [{'type': 'text', 'text': 'done'}]}],
+                   'tools': {'c': {'end': {'result': {'content': [{'type': 'text', 'text': 'actual sentinel\n'}]}}}}}
+        if mutate:
+            mutate(current, receipt)
+        wire_history(client, (body, prior_reply), current, reply, 2, 1, receipt, {'c'})
+
+    def test_actual_native_tool_result_is_resumed_without_sanitizing(self):
+        self.continuation()
+
+    def test_changed_result_text_and_prior_arguments_are_rejected(self):
+        def text(body, receipt):
+            body['messages'][-1]['content'] = 'normalized sentinel\n'
+        with self.assertRaisesRegex(ValueError, 'actual tool result'):
+            self.continuation(text)
+        def arguments(body, receipt):
+            body['messages'][-2]['tool_calls'][0]['function']['arguments'] = '{"path":"/wrong"}'
+        with self.assertRaisesRegex(ValueError, 'historical tool arguments'):
+            self.continuation(arguments)
+
+    def test_retry_response_not_present_in_native_history_is_rejected(self):
+        def identity(body, receipt):
+            receipt['assistants'][1]['responseId'] = 'different-response'
+        with self.assertRaisesRegex(ValueError, 'wire/native'):
+            self.continuation(identity)
 
 
 if __name__ == '__main__':

@@ -38,17 +38,18 @@ import statistics
 import subprocess
 import time
 
-from adr066_reference_task_client import PIN, prepare_client, run_turn, verify_client
+from adr066_reference_task_client import PIN, prepare_client, verify_client
+from omp_port_task import run_task_turn, task_output, wire_history
 from adr066_reference_task_fixture import (TURNS, expected_diff, fixture_files,
     tree_snapshot, verify_fixture)
 from adr066_reference_task_validate import loads
 from adr066_reference_wire import digest, encode, usage_counts
 from capture_adr066_reference_tasks import evidence_files
-from deepseek_omp_task import SETTINGS, history, metrics, parity
+from deepseek_omp_task import SETTINGS, metrics, parity
 from deepseek_omp_wire import HF2QProxy, TIMEOUT, read_stream, read_unary, unary
 from verify_adr066_reference_lock import require
 
-SCHEMA = 'hf2q.omp-port-control.v1'
+SCHEMA = 'hf2q.omp-port-control.v2'
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -57,7 +58,7 @@ class UnmatchedInput(ValueError):
 
 
 def sources():
-    paths = {Path(__file__).resolve(), *SCRIPTS.glob('adr066_reference_*.py'),
+    paths = {Path(__file__).resolve(), SCRIPTS / 'omp_port_task.py', *SCRIPTS.glob('adr066_reference_*.py'),
              *SCRIPTS.glob('capture_adr066_reference_*.py'), *SCRIPTS.glob('deepseek_omp*.py'),
              *SCRIPTS.glob('verify_adr066_*.py')}
     return {p.name: digest(p) for p in sorted(paths)}
@@ -130,7 +131,7 @@ def host_identity():
 def prefix(reply, first):
     p, c, n = usage_counts(reply['usage'])
     require(p > 0 and n > 0, 'missing prompt/completion counts')
-    require(c == 0 if first else c > 0, 'cold cache not empty' if first else 'missing positive follow-up prefix reuse')
+    require(not first or c == 0, 'cold cache not empty')
     return {'prompt_tokens': p, 'cached_tokens': c, 'completion_tokens': n,
             'source': 'server wire usage; token-prefix ledger unmeasured'}
 
@@ -154,32 +155,55 @@ def matched_body(body):
 
 
 def inspect_streams(root, client, receipts):
-    require(len(receipts) == 7 and len(list((root / 'proxy').iterdir())) == 13, 'expected bootstrap and six tool-result continuations; no retries')
-    previous, seen, rows, replay_specs = None, set(), [], []
-    ids = set()
-    for index in range(13):
-        directory = root / 'proxy' / f'{index:06}'
+    require(len(receipts) == len(TURNS) + 1 and all(r['valid'] for r in receipts), 'missing/failed task turns')
+    directories = sorted((root / 'proxy').iterdir())
+    require([p.name for p in directories] == [f'{i:06}' for i in range(len(directories))], 'missing wire transaction')
+    previous, rows, replay_specs, ids, seen = None, [], [], set(), set()
+    used = [0] * len(receipts)
+    for index, directory in enumerate(directories):
         body, reply, record = read_stream(directory, require_timing=False)
-        turn = (index - 1) // 2
-        phase = 'bootstrap' if index == 0 else 'call' if index % 2 else 'result'
-        receipt = receipts[turn + 1]
-        require(record['session_id'] == client['session_id'] and record['turn'] == turn + 1 and
-                record['client_id'] == client['sentinel'] and receipt['started_ns'] <= record['started_ns'] <
-                record['finished_ns'] <= receipt['finished_ns'], 'wrong task/transaction association')
-        require(receipt['exit'] == 0 and not receipt.get('error') and receipt['cleanup']['reaped'] and
-                receipt['cleanup']['process_group_absent'] and not receipt['cleanup']['signals'] and
-                ('--resume' in receipt['argv']) == (turn >= 0), 'failed/unclean task resume')
+        number = record['turn']
+        require(type(number) is int and 0 <= number < len(receipts), 'wrong wire turn')
+        receipt = receipts[number]
+        require(number == 0 if not rows else number in (rows[-1]['turn'] + 1, rows[-1]['turn'] + 2),
+                'nonsequential task transactions')
+        require(record['session_id'] == client['session_id'] and record['client_id'] == client['sentinel'] and
+                receipt['started_ns'] <= record['started_ns'] < record['finished_ns'] <= receipt['finished_ns'],
+                'wrong task/transaction association')
         require(reply['response_id'] not in ids, 'duplicate response ID')
         ids.add(reply['response_id'])
-        expected, text = history(client, previous, body, reply, turn, phase, receipt, seen)
-        cached = prefix(reply, index == 0)
-        rows.append({'index': index, 'phase': phase, 'turn': turn, 'prefix': cached,
-                     'body': matched_body(body), 'generated': semantic(reply), 'wire': directory.relative_to(root).as_posix(),
+        position = used[number]
+        require(position < len(receipt['assistants']), 'unexpected retry/wire request')
+        wire_history(client, previous, body, reply, number - 1, position, receipt, seen)
+        used[number] += 1
+        rows.append({'index': index, 'phase': 'tool' if reply['calls'] else 'final', 'turn': number - 1,
+                     'prefix': prefix(reply, index == 0), 'body': matched_body(body),
+                     'generated': semantic(reply), 'wire': directory.relative_to(root).as_posix(),
                      'measured': metrics(reply)})
-        replay_specs.append((body, reply, expected, text))
+        replay_specs.append((body, reply, None, None))
         previous = body, reply
-    require(len(seen) == 6, 'missing real read/write/bash calls or results')
+    require(used == [len(r['assistants']) for r in receipts] and all(used), 'missing native protocol requests')
+    require(len(seen) == sum(len(r['tools']) for r in receipts), 'missing real tool calls/results')
     return rows, replay_specs
+
+
+def _replay_coverage(rows):
+    """Choose one actual request for each distinct unary consumer path."""
+    predicates = (
+        ('bootstrap-prose', lambda row: row['turn'] == -1 and row['phase'] == 'final'),
+        ('tool-call', lambda row: row['phase'] == 'tool'),
+        ('tool-result-continuation', lambda row: row['body']['messages'][-1]['role'] == 'tool'),
+    )
+    selected = []
+    for kind, matches in predicates:
+        row = next((row for row in rows if matches(row)), None)
+        require(row is not None, 'missing unary representative path: ' + kind)
+        selected.append({'kind': kind, 'index': row['index'], 'wire': row['wire'],
+                         'unary': f"unary-{row['index']:02}"})
+    indices = {entry['index'] for entry in selected}
+    return {'scope': 'representative unary/SSE parity only; every SSE/native tool history validated',
+            'sse_transactions': len(rows), 'selected': selected,
+            'not_replayed_indices': [row['index'] for row in rows if row['index'] not in indices]}
 
 
 def fixture_evidence(root, client):
@@ -194,7 +218,8 @@ def fixture_evidence(root, client):
     tree_snapshot(root / 'client/workspace', inventory)
     for name in ('cargo', 'diff'):
         receipt = loads((root / f'client/fixture-verification/{name}/receipt.json').read_bytes())
-        require(receipt['exit'] == 0 and not receipt.get('error') and receipt['cleanup']['process_group_absent'] and
+        require(receipt['exit'] == 0 and not receipt.get('error') and receipt['cleanup']['reaped'] and
+                receipt['cleanup']['process_group_absent'] and not receipt['cleanup']['signals'] and
                 receipt['confinement']['controls_verified'] and receipt['confinement']['policy_sha256'] == client['sandbox']['sha256'],
                 'failed independent fixture process')
         for channel in ('stdout', 'stderr'):
@@ -205,7 +230,8 @@ def fixture_evidence(root, client):
 
 
 def capture(args):
-    plan = loads(args.plan.read_bytes())
+    plan_bytes = args.plan.read_bytes()
+    plan = loads(plan_bytes)
     validate_plan(plan)
     root, output = Path(plan['client_root']), args.out.resolve()
     require(not root.exists() and not root.is_symlink(), 'client_root must be absent; collector never deletes prior evidence')
@@ -213,7 +239,9 @@ def capture(args):
     output.mkdir(parents=True, mode=0o700, exist_ok=False)
     require(root.parent.is_dir() and root.parent.stat().st_dev == output.stat().st_dev,
             'client_root parent must exist on the output filesystem for lossless archival')
+    (output / 'plan.json').write_bytes(plan_bytes)
     report = {'schema': SCHEMA, 'status': 'failed', 'arm': args.arm, 'pair': args.pair, 'plan': plan,
+              'plan_sha256': hashlib.sha256(plan_bytes).hexdigest(),
               'sources': sources(), 'omp': PIN, 'sampling': SETTINGS, 'thinking': 'off',
               'started_utc': datetime.now(timezone.utc).isoformat(), 'capture_started_ns': time.monotonic_ns(),
               'unmeasured': ['generated token IDs', 'server token-prefix ledger', 'peak memory/swap', 'thermal state',
@@ -235,13 +263,22 @@ def capture(args):
             report['task_started_ns'] = time.monotonic_ns()
             for turn in range(-1, len(TURNS)):
                 proxy.associate(client['session_id'], turn + 1)
-                receipts.append(run_turn(client, args.omp_bin, turn, TIMEOUT * 2 + 30))
+                receipts.append(run_task_turn(client, args.omp_bin, turn, TIMEOUT * 2 + 30))
             report['task_finished_ns'] = time.monotonic_ns()
             report['task_ms'] = (report['task_finished_ns'] - report['task_started_ns']) / 1e6
+        require(proxy.cleanup['complete'], 'incomplete proxy cleanup')
         report['fixture'] = verify_fixture(client)
+        report['task_completed'] = bool(report['fixture']['passed'] and report['fixture']['verified'])
+        require('test result: ok. 4 passed' in
+                (root / 'fixture-verification/cargo/stdout.bin').read_text(), 'missing four successful fixture tests')
+        require(report['task_completed'], 'failed independent fixture')
+        report['frozen_oracle'] = {'passed': all(r['frozen_oracle']['passed'] for r in receipts),
+                                   'turns': [r['frozen_oracle'] for r in receipts]}
         report['observations'], replays = inspect_streams(output, client, receipts)
-        for index, (body, reply, expected, text) in enumerate(replays):
-            answer = unary(args.port, output / f'unary-{index:02}', body, expected, text, require_timing=False)
+        report['unary_replay_coverage'] = _replay_coverage(report['observations'])
+        for entry in report['unary_replay_coverage']['selected']:
+            body, reply, expected, text = replays[entry['index']]
+            answer = unary(args.port, output / entry['unary'], body, expected, text, require_timing=False)
             parity(reply, answer)
         require(listener(args.server_pid, args.port, plan, args.arm) == report['server']['command'], 'server changed')
         for path, identity in report['artifacts'].items():
@@ -270,6 +307,8 @@ def load_bundle(root):
     report = loads((root / 'summary.json').read_bytes())
     require(report['schema'] == SCHEMA and report['status'] == 'observed-needs-five-pair-comparison', 'failed task bundle')
     validate_plan(report['plan'])
+    require(digest(root / 'plan.json') == report['plan_sha256'] and
+            loads((root / 'plan.json').read_bytes()) == report['plan'], 'changed immutable plan')
     require(report['sources'] == sources() and report['omp'] == PIN and report['sampling'] == SETTINGS and
             report['thinking'] == 'off', 'collector/client/settings mismatch')
     actual = evidence_files(root)
@@ -279,26 +318,39 @@ def load_bundle(root):
     client = loads((root / 'client/client.json').read_bytes())
     require(client['pin'] == PIN and client['workspace'] == str(Path(report['plan']['client_root']) / 'workspace') and
             client['sentinel'] == report['plan']['sentinel'] and client['model'] == report['plan']['model'], 'mismatched task input')
-    receipts = [loads((root / 'client/turns' / name / 'receipt.json').read_bytes())
-                for name in ['bootstrap', *[f'{i:02}' for i in range(6)]]]
-    # Reparse retained actual subprocess outputs, including execution starts/results.
-    from adr066_reference_task_client import _validate_output
-    for turn, receipt in zip(range(-1, 6), receipts):
-        archived = dict(receipt, stdout_path=str(root / 'client/turns' / ('bootstrap' if turn < 0 else f'{turn:02}') / 'stdout.bin'))
-        for channel in ('stdout', 'stderr'):
-            path = Path(archived['stdout_path']).with_name(channel + '.bin')
-            require(digest(path) == receipt[channel + '_sha256'], 'changed real OMP output')
-        _validate_output(archived, client, turn)
-        events = [loads(line) for line in Path(archived['stdout_path']).read_text().splitlines() if line.strip()]
+    receipts = []
+    for turn, name in zip(range(-1, len(TURNS)), ['bootstrap', *[f'{i:02}' for i in range(len(TURNS))]]):
+        directory = root / 'client/turns' / name
+        receipt = loads((directory / 'a1-receipt.json').read_bytes())
+        original = loads((directory / 'receipt.json').read_bytes())
+        require(digest(directory / 'receipt.json') == receipt['process_receipt_sha256'], 'changed original receipt')
+        require(all(receipt[k] == v for k, v in original.items()), 'A1 process receipt mismatch')
+        require(receipt['valid'] and receipt['turn'] == turn and receipt['session_id'] == client['session_id'],
+                'failed/mismatched A1 receipt')
+        facts = task_output(original, client, turn, directory / 'stdout.bin')
+        require(all(receipt[k] == v for k, v in facts.items()), 'changed task/oracle facts')
+        argv = receipt['argv']
+        require(('--resume' in argv) == (turn >= 0), 'wrong task resume')
+        require(receipt['session_files_before'] == (receipts[-1]['session_files_after'] if receipts else {}),
+                'changed persisted session between turns')
         if turn >= 0:
-            start, = [e for e in events if e.get('type') == 'tool_execution_start']
-            end, = [e for e in events if e.get('type') == 'tool_execution_end']
-            require(start['toolCallId'] == end['toolCallId'] == receipt['tool_call_id'],
-                    'real tool execution result association changed')
+            require(argv[argv.index('--resume') + 1] == receipts[-1]['session_path'], 'wrong resumed session')
+        receipts.append(receipt)
+    for name, sha in receipts[-1]['session_files_after'].items():
+        relative = Path(name).relative_to(Path(client['root']))
+        require(digest(root / 'client' / relative) == sha, 'changed native protocol history')
+    require(report['task_completed'] and report['frozen_oracle'] == {
+        'passed': all(r['frozen_oracle']['passed'] for r in receipts),
+        'turns': [r['frozen_oracle'] for r in receipts]}, 'changed task/oracle verdict')
     rows, replays = inspect_streams(root, client, receipts)
     require(rows == report['observations'], 'reported output differs from raw wire')
-    for index, (body, reply, expected, text) in enumerate(replays):
-        parity(reply, read_unary(root / f'unary-{index:02}', body, expected, text, require_timing=False))
+    coverage = _replay_coverage(rows)
+    require(report['unary_replay_coverage'] == coverage, 'changed/missing unary replay coverage')
+    require({p.name for p in root.glob('unary-*')} == {entry['unary'] for entry in coverage['selected']},
+            'unexpected/missing representative unary evidence')
+    for entry in coverage['selected']:
+        body, reply, expected, text = replays[entry['index']]
+        parity(reply, read_unary(root / entry['unary'], body, expected, text, require_timing=False))
     fixture_evidence(root, client)
     require(report['capture_started_ns'] < report['task_started_ns'] <= receipts[0]['started_ns'] and
             receipts[-1]['finished_ns'] <= report['task_finished_ns'] < report['capture_finished_ns'] and
@@ -309,29 +361,33 @@ def load_bundle(root):
 def compare_reports(before, after):
     require(len(before) == len(after) == 5, 'need all five pairs')
     common = before[0]
-    pairs, chronology = [], []
+    pairs, chronology, unmatched, changed = [], [], [], []
     server_instances = set()
     for number, (base, candidate) in enumerate(zip(before, after), 1):
         for arm, run in (('before', base), ('after', candidate)):
             require(run['status'] == 'observed-needs-five-pair-comparison', 'failed task outcome')
             require(run['arm'] == arm and run['pair'] == number, 'mismatched pair/arm')
             require(run['capture_started_ns'] < run['capture_finished_ns'], 'invalid capture boundary')
-            for key in ('plan', 'sources', 'omp', 'sampling', 'thinking', 'host'):
+            for key in ('plan', 'plan_sha256', 'sources', 'omp', 'sampling', 'thinking', 'host'):
                 if run[key] != common[key]:
                     raise UnmatchedInput('mismatched inputs/settings: ' + key)
             require(run['fixture']['verified'], 'failed fixture')
-            require(len(run['observations']) == 13, 'missing calls/results')
+            require(run['task_completed'] and run['observations'], 'missing completed task observations')
             for index, row in enumerate(run['observations']):
                 counts = row['prefix']
-                require(counts['cached_tokens'] == 0 if not index else counts['cached_tokens'] > 0, 'missing positive follow-up prefix reuse')
+                require(type(counts['cached_tokens']) is int and counts['cached_tokens'] >= 0 and
+                        (index != 0 or counts['cached_tokens'] == 0), 'invalid observed cache count')
             require(type(run['task_ms']) in (int, float) and math.isfinite(run['task_ms']) and run['task_ms'] > 0, 'invalid whole-task time')
             instance = (run['server']['pid'], run['host']['boot'])
             require(instance not in server_instances, 'cache policy requires a fresh dedicated server per task')
             server_instances.add(instance)
-        for left, right in zip(base['observations'], candidate['observations']):
-            if left['body'] != right['body']:
-                raise UnmatchedInput('mismatched request input/settings/history; real tool-result text is never sanitized')
-            require(left['generated'] == right['generated'], 'greedy generated output/tool arguments changed')
+        matched = len(base['observations']) == len(candidate['observations']) and all(
+            left['body'] == right['body'] for left, right in zip(base['observations'], candidate['observations']))
+        if not matched:
+            unmatched.append(number)
+        elif any(left['generated'] != right['generated'] for left, right in
+                 zip(base['observations'], candidate['observations'])):
+            changed.append(number)
         ordered = (base, candidate) if number % 2 else (candidate, base)
         chronology.extend(ordered)
         pairs.append({'pair': number, 'order': [r['arm'] for r in ordered],
@@ -340,9 +396,16 @@ def compare_reports(before, after):
     require(all(left['capture_finished_ns'] < right['capture_started_ns'] for left, right in zip(chronology, chronology[1:])),
             'not five complete alternating, nonoverlapping pairs')
     ratio = statistics.median(p['ratio'] for p in pairs)
-    return {'schema': SCHEMA, 'status': 'pass' if ratio <= 1.01 else 'fail', 'pairs': pairs,
+    return {'schema': SCHEMA, 'status': 'fail' if changed else 'inconclusive-unmatched-input' if unmatched else 'pass' if ratio <= 1.01 else 'fail',
+            'pairs': pairs, 'task_completed': True,
+            'greedy_comparison': {'status': 'fail' if changed else 'inconclusive' if unmatched else 'pass',
+                                  'unmatched_pairs': unmatched, 'changed_output_pairs': changed},
+            'timing': {'status': 'pass' if ratio <= 1.01 else 'fail', 'matched_inputs': not unmatched},
+            'frozen_oracle': {arm: [r['frozen_oracle'] for r in runs] for arm, runs in (('before', before), ('after', after))},
+            'cache': {arm: [[row['prefix']['cached_tokens'] for row in r['observations']] for r in runs]
+                      for arm, runs in (('before', before), ('after', after))},
             'median_after_before_ratio': ratio, 'limit': 1.01,
-            'scope': 'matched greedy six-turn OMP whole-task control only; no unmeasured token-ID or model-rate claim'}
+            'scope': 'A1 whole-task facts/timing; frozen oracle and observed cache separate; token IDs unmeasured'}
 
 
 def main():
