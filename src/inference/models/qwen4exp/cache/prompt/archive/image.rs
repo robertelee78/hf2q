@@ -1,7 +1,7 @@
 //! The disk image partitions the existing G1 planes at complete QSA groups.
 //! Full pages never contain a provisional pool or a recurrent state. The
 //! remainder and both undo journals belong to a single turn publication.
-use super::{Cache, Prompt};
+use super::{Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{
     transaction::validate, Component, Cursor, Fingerprint, Plan, Plane, Progress, Stream, Token,
 };
@@ -63,7 +63,7 @@ impl Part {
         plan.planes().iter().map(|&p| self.range(p).len()).sum()
     }
 
-    pub(super) fn emit(self, cache: &Cache, dst: &mut impl Write) -> Result<()> {
+    pub(super) fn emit(self, cache: &Cache, dst: &mut dyn Write) -> Result<()> {
         for (i, &p) in cache.plan.planes().iter().enumerate() {
             let range = self.range(p);
             if !range.is_empty() {
@@ -95,8 +95,7 @@ pub(super) fn check_plan(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-// Prefix hashes only select a candidate. The owner still walks every ID
-// before giving the request credit, after authenticating the entire image.
+// Digests of whole token rows: IDs, positions and media.
 pub(super) fn prefixes(ledger: &[u8], cuts: [usize; CUTS]) -> Result<[Fingerprint; CUTS]> {
     let mut result = [[0; 32]; CUTS];
     let mut order = [0, 1, 2];
@@ -105,13 +104,7 @@ pub(super) fn prefixes(ledger: &[u8], cuts: [usize; CUTS]) -> Result<[Fingerprin
     let mut pos = 0;
     for i in order {
         let end = cuts[i] * Token::BYTES;
-        for row in ledger
-            .get(pos..end)
-            .context("short Qwen4 archive ledger")?
-            .chunks_exact(Token::BYTES)
-        {
-            h.update(&row[..4]);
-        }
+        h.update(ledger.get(pos..end).context("short Qwen4 archive ledger")?);
         pos = end;
         result[i] = h.clone().finalize().into();
     }
@@ -126,36 +119,28 @@ pub(super) fn undo_bytes(plan: &Plan, n: usize) -> usize {
     plan.planes().iter().map(|p| p.undo(shape(n)).len()).sum()
 }
 
-pub(super) fn read_mark(
-    src: &mut impl Read,
-    plan: &Plan,
-    mark: &mut Prompt,
-    n: usize,
-) -> Result<()> {
-    mark.saved = None;
-    mark.bytes.clear();
+pub(super) fn read_mark(src: &mut impl Read, plan: &Plan, n: usize) -> Result<Vec<u8>> {
     let len = undo_bytes(plan, n);
-    mark.bytes.try_reserve_exact(len)?;
-    mark.bytes.resize(len, 0);
-    src.read_exact(&mut mark.bytes)?;
-    let mut bytes = &mark.bytes[..];
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)?;
+    data.resize(len, 0);
+    src.read_exact(&mut data)?;
+    let mut bytes = &data[..];
     for &p in plan.planes() {
         let (slice, rest) = bytes.split_at(p.undo(shape(n)).len());
         validate(p, shape(n), slice)?;
         bytes = rest;
     }
-    Ok(())
+    Ok(data)
 }
 
-/// Authentication and the last fallible ledger walk precede publication.
-/// A restored mark is an ancestor, not a snapshot of the new live revision.
+/// The last fallible ledger walk precedes publication.
 pub(super) fn publish(
     cache: &mut Cache,
-    marks: [&mut Prompt; 2],
+    undo: [Vec<u8>; CUTS - 1],
     cuts: [usize; CUTS],
     ids: [Fingerprint; CUTS],
-    spans: &[crate::core::qwen4_encoding::Span],
-) -> Result<()> {
+) -> Result<Vec<Mark>> {
     let mut cursors = [Progress::default(); CUTS];
     let mut current = Progress::default();
     let index = cache.index(Component::Positions(Stream::Target))?;
@@ -164,10 +149,7 @@ pub(super) fn publish(
     for (i, row) in ledger.chunks_exact(Token::BYTES).enumerate() {
         let token = Token::parse(row)?;
         ensure!(
-            token.valid
-                && token.segment == 0
-                && token.absolute as usize == i
-                && token.rope == crate::core::qwen4_encoding::Span::rope(spans, i),
+            token.valid && token.segment == 0 && token.absolute as usize == i,
             "incompatible Qwen4 position"
         );
         current.target.push(token, false)?;
@@ -177,14 +159,17 @@ pub(super) fn publish(
             }
         }
     }
-    let previous = cache.ticket.revision;
     cache.destinations()?.rebranch(current);
-    for (mark, cursor) in marks.into_iter().zip(&cursors[1..]) {
-        if cursor.target.physical != 0 {
-            let mut ticket = cache.ticket;
-            ticket.revision = previous;
-            mark.saved = Some((ticket, *cursor));
-        }
-    }
-    Ok(())
+    let mut marks: Vec<_> = undo
+        .into_iter()
+        .zip(&cursors[1..])
+        .filter(|(_, cursor)| cursor.target.physical != 0)
+        .map(|(bytes, &progress)| Mark {
+            progress,
+            bytes: bytes.into(),
+            turn: true,
+        })
+        .collect();
+    marks.sort_by_key(Mark::rows);
+    Ok(marks)
 }

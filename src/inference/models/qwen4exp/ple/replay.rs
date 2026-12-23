@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env(name: &str) -> Result<PathBuf> {
     Ok(std::env::var_os(name)
@@ -71,6 +71,7 @@ fn tokens(data: &SafeTensors<'_>, key: &str) -> Result<Vec<Token>> {
                 absolute: i as u32,
                 rope,
                 valid: true,
+                media: 0,
                 segment: 0,
             })
         })
@@ -132,7 +133,7 @@ impl Oracle {
         let row = (source.width * 2) as u64;
         let mut pages = std::collections::BTreeSet::new();
         for id in &self.hashes {
-            let start = source.start + id * row;
+            let start = source.table.offset(0) + id * row;
             pages.insert(start / page as u64);
             pages.insert((start + row - 1) / page as u64);
         }
@@ -227,7 +228,7 @@ fn isolated<T>(device: &MlxDevice, run: impl FnOnce() -> Result<T>) -> Result<T>
 }
 
 fn compare_placements(
-    set: &VerifiedSet,
+    set: &Files,
     source: &Descriptor,
     data: &SafeTensors<'_>,
     device: &MlxDevice,
@@ -488,7 +489,7 @@ fn exercise(width: usize) -> Result<()> {
     let cap: usize = std::env::var("HF2Q_QWEN4_PLE_BUDGET_BYTES")?.parse()?;
     let reserve: usize = std::env::var("HF2Q_QWEN4_PLE_RESERVE_BYTES")?.parse()?;
     let start = observe(&device)?;
-    let set = VerifiedSet::open(&env("HF2Q_QWEN4_MANIFEST")?)?;
+    let set = Files::open(&env("HF2Q_QWEN4_MANIFEST")?)?;
     let source = Descriptor::from_set(&set)?;
     ensure!(source.width == width, "wrong verified PLE profile");
     let after = observe(&device)?;

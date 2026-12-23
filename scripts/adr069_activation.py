@@ -232,10 +232,6 @@ def run_owned(args, env, options=()):
             prose_policy(api)
         elif args.mode in ("schema", "locked"):
             schema_policy(api)
-        elif args.mode == "schedule":
-            subprocess.run([sys.executable, "-B", ROOT / "scripts/adr069_schedule.py",
-                            "--schedule", args.schedule, "--model", args.model,
-                            "--port", str(args.port), "--timeout", str(args.timeout)], check=True)
         elif args.mode == "delimiter":
             protocol.paired_stop(api)
         else:
@@ -245,8 +241,7 @@ def run_owned(args, env, options=()):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["static", "hub", "generate", "http", "coding",
-                                         "unconstrained", "delimiter", "schedule", "prose", "schema", "locked"])
-    parser.add_argument("--schedule", type=Path, help="new worker trace path for schedule mode only")
+                                         "unconstrained", "delimiter", "prose", "schema", "locked"])
     parser.add_argument("--descriptor", required=True, type=Path)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/hf2q")
     parser.add_argument("--port", type=int, default=18469)
@@ -262,12 +257,7 @@ def main():
     args.line_contract = args.mode == "coding"
     env = dict(os.environ, MODEL=str(args.descriptor.absolute()), HF2Q_BIN=str(args.binary.absolute()),
                HOST="127.0.0.1", PORT=str(args.port), CTX=str(args.ctx), HF_HUB_OFFLINE="1", QWEN4_PLE="ssd-prefetch")
-    check((args.mode == "schedule") == (args.schedule is not None), "schedule requires --schedule")
-    if args.schedule is not None:
-        check(args.schedule.parent.is_dir() and not args.schedule.exists(), "need a fresh worker trace")
-        env.update(MAX_SLOTS="4", SCHEDULER="inflight-batched", HF2Q_QWEN4_SCHEDULE=str(args.schedule.absolute()))
-    else:
-        env.update(MAX_SLOTS="1", SCHEDULER="fifo-serial")
+    env.update(MAX_SLOTS="1", SCHEDULER="fifo-serial")
     emit("start", mode=args.mode, model=args.model, ctx=args.ctx, binary_sha256=sha(args.binary),
          descriptor_sha256=sha(args.descriptor), launcher_sha256=sha(LAUNCH), proof_sha256=sha(Path(__file__)))
     if args.mode in ("static", "hub", "generate"):
