@@ -57,9 +57,11 @@ impl Prompt {
             reading: None,
         }
     }
-    /// Sliced work owns this prompt until its last span ends.
-    pub(crate) fn sliced(&self) -> bool {
-        self.parked() || self.reading.is_some()
+    pub(crate) fn read_ahead(&self) -> bool {
+        self.reading.is_some()
+    }
+    pub(crate) fn drop_read(&mut self) {
+        self.reading = None;
     }
     /// The GPU has nothing to do for this prompt yet.
     pub(crate) fn reading(&self) -> bool {

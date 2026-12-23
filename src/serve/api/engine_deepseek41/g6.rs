@@ -91,9 +91,14 @@ pub(super) fn plan(
             EngramReaderConfig::FLASH1017_WORKERS,
             EngramReaderConfig::default().io_policy,
         )?)?;
-        // The shared reader, plus the span in use, the one read ahead of it
-        // and one for a short prompt that passes.
-        plan.engram_staging_bytes = 4 * staging;
+        // Sliced prefill needs a drafter. It adds the span in use, the one
+        // read ahead of it and one for a short prompt that passes.
+        let sliced = matches!(
+            basis,
+            ScratchBasis::Flash1214FourSlot { dspark: true, .. }
+                | ScratchBasis::Flash1214GlpFourSlot { dspark: true, .. }
+        );
+        plan.engram_staging_bytes = if sliced { 4 * staging } else { staging };
     }
     // Preserve the full allowances, not just the measured peaks (ADR-066 G6).
     // The KV margin is not a KV copy. Charge the draft separately afterwards.

@@ -10,7 +10,32 @@ pub(super) struct Step {
     pub(super) staged: [Option<Result<(usize, Option<u32>)>>; 4],
 }
 
+impl Step {
+    fn idle(index: usize) -> Self {
+        Self {
+            sizes: [0; 4],
+            indices: [index, 0, 0, 0],
+            logits: Vec::new(),
+            staged: [const { None }; 4],
+        }
+    }
+}
+
 impl Worker {
+    /// End one request whose prompt cannot continue. Its slot stays poisoned
+    /// until the next admission resets it; no other slot was touched.
+    fn fail_prompt(&mut self, idx: usize, error: anyhow::Error) {
+        let Some(slot) = self.slots[idx].take() else {
+            return;
+        };
+        tracing::error!(slot = idx, %error, "Flash-1017 prompt failed");
+        self.cohort.release_encode_scratch();
+        self.scheduler.release(slot.handle);
+        let result = Err(error);
+        slot.decode.ui.finish_result(&result, false);
+        slot_fire_done(slot.reply, result, false);
+    }
+
     /// Skip an opening that another conversation finished reading while this
     /// prompt waited for its turn.
     fn catch_up(&mut self, idx: usize) -> Result<()> {
@@ -51,12 +76,7 @@ impl Worker {
             if slot.prompt.reading() {
                 // Only storage is busy. Look for new requests meanwhile.
                 std::thread::sleep(Duration::from_millis(1));
-                return Ok(Step {
-                    sizes: [0; 4],
-                    indices: [index, 0, 0, 0],
-                    logits: Vec::new(),
-                    staged: [const { None }; 4],
-                });
+                return Ok(Step::idle(index));
             }
             let group = self
                 .cohort
@@ -65,16 +85,16 @@ impl Worker {
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
             // prompt that arrives. One agent's own short turns stay whole.
-            let divide = if live > 0 { MIN_SLICE } else { 4096 };
-            if slot.prompt.sliced() || span.as_ref().is_some_and(|s| s.len() >= divide)
+            let divide = if live > 0 || slot.prompt.read_ahead() {
+                MIN_SLICE
+            } else {
+                4096
+            };
+            if slot.prompt.parked() || span.as_ref().is_some_and(|s| s.len() >= divide)
             {
-                let span = span.context("lost interrupted prompt span")?;
                 let mut sizes = [0; 4];
-                sizes[index] = span.len();
-                let draft = self
-                    .draft
-                    .as_ref()
-                    .context("missing interrupted DSpark draft")?;
+                sizes[index] = span.as_ref().map_or(0, |s| s.len());
+                let draft = self.draft.as_ref();
                 let _trace = crate::serve::phase_trace::enabled().then(|| {
                     self.scheduler.trace_transaction(
                         "deepseek41",
@@ -83,9 +103,19 @@ impl Worker {
                     )
                 });
                 let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
+                    let span = span.context("lost interrupted prompt span")?;
+                    let draft = draft.context("missing interrupted DSpark draft")?;
                     self.cohort
                         .prefill_slice(index, &slot.pending, &mut slot.prompt, span, draft)
-                })?;
+                });
+                let logits = match logits {
+                    Ok(logits) => logits,
+                    Err(error) if is_worker_fatal(&self.supervisor, &error) => return Err(error),
+                    Err(error) => {
+                        self.fail_prompt(index, error);
+                        return Ok(Step::idle(index));
+                    }
+                };
                 // Record every drained transaction, but count a prompt span
                 // only once, when its cache append is actually committed.
                 let span_rows = sizes[index];
@@ -124,6 +154,8 @@ impl Worker {
             }
             let Some(slot) = slot else { continue };
             let Some(token) = slot.token else {
+                // Joint work moves the cursor by its own widths.
+                slot.prompt.drop_read();
                 prompts += 1;
                 continue;
             };

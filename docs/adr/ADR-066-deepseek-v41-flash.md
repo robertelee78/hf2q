@@ -3531,7 +3531,7 @@ Requirement: Reuse a shared opening while other prompts are still waiting, so th
 Implementation (2026-12-22):
 
 - A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission.
-- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. Admission charges four such stagings. A cancelled read stops and frees its staging before another starts.
+- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. With a drafter, admission charges four such stagings. A cancelled read stops and frees its staging before another starts.
 - Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
 - One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
 - Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) keep reading waiting prompts together.
