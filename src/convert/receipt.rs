@@ -320,8 +320,9 @@ const LOCAL_METADATA_INPUTS: &[&str] = &[
     "vocab.json", "modules.json", "README.md", "added_tokens.json",
 ];
 
-/// Open each component relative to the retained root, never following links.
-/// The retained walked namespace also detects replacement during hashing.
+/// Open each component relative to the retained root. Only the file itself may
+/// be a link, as every file in a Hugging Face snapshot is; the retained link
+/// and target identities detect replacement during hashing.
 fn open_local_input(
     root_file: &fs::File,
     root: &Path,
@@ -340,6 +341,12 @@ fn open_local_input(
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ).map_err(std::io::Error::from)?);
+    }
+    let path = root.join(relative);
+    if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+        let size = fs::metadata(&path)?.len();
+        return StableRegularFile::open_operator_path_exact(&path, size)?
+            .ok_or_else(|| local_source_error("input is not a stable regular file"));
     }
     let file = fs::File::from(openat(
         &directory, components.last().unwrap().as_os_str(),
@@ -433,7 +440,7 @@ fn snapshot_local_directory(
     for relative in &paths {
         let path = relative.to_str().ok_or_else(|| local_source_error("non-UTF-8 input path"))?;
         let mut input = open_local_input(&root_file, &root, relative)?;
-        let size = fs::symlink_metadata(root.join(relative))?.len();
+        let size = fs::metadata(root.join(relative))?.len();
         let sha256 = input.sha256()?.ok_or_else(|| local_source_error("input changed while hashing"))?;
         files.push(SourceFileReceipt { path: path.to_owned(), size, sha256, hf_lfs_sha256: None });
         opened.push(input);
@@ -1275,7 +1282,7 @@ mod local_source_tests {
         }
         fs::write(&index, br#"{"weight_map":{"weight":"linked.safetensors"}}"#).unwrap();
         symlink(directory.path().join("part.safetensors"), directory.path().join("linked.safetensors")).unwrap();
-        assert!(SourceReceipt::from_local_directory(directory.path()).is_err());
+        SourceReceipt::from_local_directory(directory.path()).unwrap();
         fs::create_dir(directory.path().join("real")).unwrap();
         fs::write(directory.path().join("real/part.safetensors"), b"nested").unwrap();
         symlink(directory.path().join("real"), directory.path().join("linked-directory")).unwrap();

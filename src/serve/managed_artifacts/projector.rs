@@ -133,14 +133,10 @@ pub(super) fn retain_cached_projector_at(
         .parent()
         .and_then(Path::parent)
         .context("cached projector snapshot has no repository cache root")?;
-    let blob_root = repository_cache
-        .join("blobs")
-        .canonicalize()
-        .context("cached projector repository has no canonical blob root")?;
     let canonical = snapshot_path
         .canonicalize()
         .context("resolve exact cached projector blob")?;
-    if !canonical.starts_with(&blob_root) || canonical == blob_root {
+    if !crate::input::hf_download::in_hub_cache(repository_cache, &canonical) {
         bail!(
             "cached projector snapshot escapes its repository blob store: {}",
             snapshot_path.display()

@@ -473,10 +473,18 @@ fn print_hub_snapshot_inventory_from_authority(
                     else {
                         continue;
                     };
-                    let Some(blob_file) = open_relative_regular(&blob_root.file, &blob_relative)?
-                    else {
-                        continue;
-                    };
+                    let shared;
+                    let (blob_root, blob_relative, blob_file) =
+                        match open_relative_regular(&blob_root.file, &blob_relative)? {
+                            Some(file) => (blob_root, blob_relative, file),
+                            None => match open_shared_blob(blob_root, &blob_relative)? {
+                                Some((root, relative, file)) => {
+                                    shared = root;
+                                    (&shared, relative, file)
+                                }
+                                None => continue,
+                            },
+                        };
                     let followed = match rustix::fs::openat(
                         &directory_fd,
                         &name,
@@ -623,6 +631,32 @@ fn resolve_hub_blob_target(
         return None;
     }
     Some(components.into_iter().skip(1).collect())
+}
+
+/// Newer `hf` versions link a repository's blob to one folder shared by the
+/// whole cache: `../../blobs/<two digits>/<hash>`.
+fn open_shared_blob(
+    repository_blobs: &HubBlobAuthority,
+    relative: &Path,
+) -> Result<Option<(HubBlobAuthority, PathBuf, fs::File)>> {
+    let Ok(target) = rustix::fs::readlinkat(&repository_blobs.file, relative, Vec::new()) else {
+        return Ok(None);
+    };
+    let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
+    let (Ok(relative), Some(hub)) = (
+        target.strip_prefix("../../blobs"),
+        repository_blobs.path.ancestors().nth(2),
+    ) else {
+        return Ok(None);
+    };
+    let Some(file) = open_directory_at(&fs::File::open(hub)?, "blobs")? else {
+        return Ok(None);
+    };
+    let Some(blob) = open_relative_regular(&file, relative)? else {
+        return Ok(None);
+    };
+    let root = HubBlobAuthority { path: hub.join("blobs"), file };
+    Ok(Some((root, relative.to_path_buf(), blob)))
 }
 
 fn open_relative_regular(root: &fs::File, relative: &Path) -> Result<Option<fs::File>> {

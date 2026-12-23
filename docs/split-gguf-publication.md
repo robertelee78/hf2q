@@ -30,9 +30,9 @@ To upload or relocate the complete set, copy the selected generation's contents 
 
 ## Commit and recovery
 
-Conversion writes a private staging generation and records a durable recovery intent. Actual completed member seals and the manifest are checked before a no-replace generation install. One atomic descriptor rename is the only public commit; it occurs after all payloads, companions and receipts are durable. `--no-clobber` preserves an existing endpoint, including a racing unrelated arrival.
+Conversion writes into a private `.staging-<uuid>` directory of its own output. When every payload, companion and receipt is written, synced and checked, it renames that directory to its final name and then renames the descriptor into place. That last rename is the only commit, so an interrupted run never exposes a partial model. With `--no-clobber` it refuses to replace an existing file.
 
-Interrupted pre-commit writes cannot expose a partial model. Recovery reclaims only recorded, identity-bound unpublished state; unknown or replaced files are preserved and recovery refuses. A failure after descriptor rename but before directory sync reports committed durability as unknown: it must not roll back or delete the potentially committed generation. Completed older generations remain available to snapshot readers; conversion does not garbage-collect them.
+A set that the output's descriptor does not point to is unfinished or replaced. A failed run removes its own files. After a kill or a power loss, run the same command again: it removes such sets of this output, says so in one line, and starts over. It removes only files with names hf2q writes; anything else stays, and one line says where. The set the descriptor points to is never removed. If the output exists but cannot be read as an hf2q descriptor, nothing is removed and the command stops. If another process is converting to the same output, the command stops and says so.
 
 Discovery explicitly excludes `.hf2q-split-generations/` and `.hf2q-split-transactions/` before recursion. A public descriptor or portable manifest is one artifact, not one entry per shard/projector/receipt.
 
