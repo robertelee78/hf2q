@@ -85,10 +85,6 @@ impl StoredMatrix {
     pub fn buffer(&self) -> &MlxBuffer {
         &self.buffer
     }
-    pub fn storage_type(&self) -> GgmlType {
-        self.kind
-    }
-
     /// Encode F32 rows times the actual stored weight transpose. No shadow bank.
     pub fn dispatch(
         &self,

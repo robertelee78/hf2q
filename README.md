@@ -361,9 +361,16 @@ MODEL=inkling.gguf PORT=8080 CTX=8192 scripts/serve_inkling_opencode.sh
 `--quant Q8_0` is also supported. Conversion is native Rust; the resulting
 GGUF is separate from the source-preserved bundle. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
-publisher. Missing projector or drafter files do not block text generation.
-The launcher defaults to one serial slot; larger contexts must fit the live
-memory budget. System-wide swap growth produces at most one warning per
+publisher. A compatible projector beside the model is discovered automatically;
+an unusable automatic projector leaves text serving available with one line.
+An explicitly requested unusable projector fails with the reason. Public
+drafters are not loaded while public speculation is unavailable.
+
+Without context settings, ordinary `serve --model FILE` starts with at most
+8192 tokens per slot and selects a geometry that fits live host/Metal memory,
+reporting its choice. Explicit context and slot settings are never silently
+reduced; up to eight slots are supported when they fit. The launcher defaults
+to one serial slot. System-wide swap growth produces at most one warning per
 loaded cohort, not a request refusal.
 
 This path remains experimental, not release-qualified. No-header coding-client
@@ -384,7 +391,8 @@ or active-slot memory.
 
 The precedence is CLI, `[serve]` in `$HOME/.hf2q/config.toml`, then the model or
 built-in default. When both `--ctx` and `[serve] ctx` are absent, hf2q uses the
-maximum declared by that model's GGUF. A requested context above the declared
+maximum declared by that model's GGUF, except the experimental Inkling
+memory-selected default described above. A requested context above the declared
 maximum fails before tensor loading; it is never silently clamped. Setup leaves
 `ctx` absent unless the operator intentionally edits in a global cap.
 

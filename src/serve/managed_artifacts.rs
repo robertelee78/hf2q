@@ -734,6 +734,7 @@ pub(crate) fn text_requires_projector(path: &Path) -> Result<bool> {
 pub(crate) fn text_gguf_requires_projector(gguf: &mlx_native::gguf::GgufFile) -> bool {
     let arch = gguf.metadata_string("general.architecture").unwrap_or("");
     if arch == "gemma4"
+        || arch == "inkling2_loop"
         || arch.contains("qwen3vl")
         || gguf
             .metadata_string("hf2q.vision.projector_profile")

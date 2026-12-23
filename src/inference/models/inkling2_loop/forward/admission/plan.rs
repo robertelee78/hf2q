@@ -30,7 +30,7 @@ fn round(bytes: u64, page: u64) -> Result<u64> {
 
 // The artifact is authenticated before planning. The loader materializes
 // dense and packed roots directly, not a mapping and not decoded experts.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Bank {
     pub(super) weights: u64,
     pub(super) head: u64,
@@ -103,7 +103,7 @@ impl Bank {
         Ok(bank)
     }
 
-    fn public(file: &GgufFile, page: u64, buffer_limit: u64) -> Result<Self> {
+    pub(super) fn public(file: &GgufFile, page: u64, buffer_limit: u64) -> Result<Self> {
         use crate::convert::arch::inkling2_loop::{
             catalog::{catalog, Component, Storage},
             public_tensor_name,
@@ -138,20 +138,7 @@ impl Bank {
                 || internal.ends_with(".outer_scale_denominator")
                 || matches!(internal, "loop_queries" | "loop_kv_queries")
                 || suffix.starts_with("ffn_gate_inp.")
-                || matches!(
-                    suffix,
-                    "token_embd.weight"
-                        | "output.weight"
-                        | "attn_q.weight"
-                        | "attn_k.weight"
-                        | "attn_v.weight"
-                        | "attn_gate.weight"
-                        | "attn_output.weight"
-                        | "attn_rel.weight"
-                        | "attn_sink.weight"
-                        | "attn_k_sconv.weight_proj"
-                        | "attn_v_sconv.weight_proj"
-                )
+                || super::super::load::public::projection(suffix)
             {
                 continue;
             }
@@ -470,35 +457,43 @@ impl Plan {
         buffer_limit: u64,
         queue: usize,
         projector: Option<&GgufFile>,
-        drafter: Option<&GgufFile>,
+    ) -> Result<Self> {
+        ensure!(page.is_power_of_two(), "invalid Inkling page size");
+        Self::public_from_bank(
+            Bank::public(file, page, buffer_limit)?,
+            capacity,
+            slots,
+            page,
+            queue,
+            projector,
+        )
+    }
+
+    pub(super) fn public_from_bank(
+        bank: Bank,
+        capacity: usize,
+        slots: usize,
+        page: u64,
+        queue: usize,
+        projector: Option<&GgufFile>,
     ) -> Result<Self> {
         use crate::inference::models::inkling2_loop::{vision, MAX_IMAGE_TOKENS};
 
-        ensure!(page.is_power_of_two(), "invalid Inkling page size");
-        let bank = Bank::public(file, page, buffer_limit)?;
         let mut plan = Self::build_mode(bank, capacity, slots, page, true)?;
         if let Some(file) = projector {
             let tokens = capacity.min(MAX_IMAGE_TOKENS);
-            plan.add_public_companion(
-                file,
-                vision::Tower::public_resources(file, tokens)?,
-                false,
-            )?;
+            plan.add_public_projector(file, vision::Tower::public_resources(file, tokens)?)?;
             let media = media_bytes(queue, slots, tokens, page)?;
             plan.owners.media = media;
             plan.charge = sum(&[plan.charge, media])?;
         }
-        if let Some(file) = drafter {
-            plan.add_public_companion(file, super::super::draft::Public::resources(file)?, true)?;
-        }
         Ok(plan)
     }
 
-    fn add_public_companion(
+    fn add_public_projector(
         &mut self,
         file: &GgufFile,
         resources: crate::inference::models::inkling2_loop::vision::storage::PublicResources,
-        draft: bool,
     ) -> Result<()> {
         // Companion resources include logical mapped matrices and decoded
         // constants. Each matrix is currently mapped separately: allow both a
@@ -506,12 +501,7 @@ impl Plan {
         let padding = times(u64::try_from(file.tensor_count())?, times(2, self.page)?)?;
         let resident = sum(&[u64::try_from(resources.resident_bytes)?, padding])?;
         let scratch = round(u64::try_from(resources.scratch_bytes)?, self.page)?;
-        if draft {
-            // A retained public adapter does not enable C2 speculation.
-            self.owners.draft = sum(&[self.owners.draft, resident])?;
-        } else {
-            self.owners.projector = sum(&[self.owners.projector, resident])?;
-        }
+        self.owners.projector = sum(&[self.owners.projector, resident])?;
         self.owners.scratch = sum(&[self.owners.scratch, scratch])?;
         self.charge = sum(&[self.charge, resident, scratch])?;
         let largest = round(
@@ -577,7 +567,7 @@ impl Plan {
         public: bool,
     ) -> Result<Self> {
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
-        ensure!((1..=4).contains(&slots), "invalid Inkling slot count");
+        ensure!((1..=8).contains(&slots), "invalid Inkling slot count");
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
         let lane = Lane::new(capacity as u32, page, public)?;
         let count = slots as u64;

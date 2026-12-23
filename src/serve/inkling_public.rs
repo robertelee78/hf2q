@@ -101,6 +101,7 @@ pub(super) fn serve(
     launch_alias: Option<&str>,
     model_authority: Option<&crate::core::bounded_file::StableRegularFile>,
     projector_authority: Option<&crate::core::bounded_file::StableRegularFile>,
+    automatic_projector: bool,
     inherited_listener: Option<std::net::TcpListener>,
     mut lifeline: Option<ChatParentLifeline>,
     mut progress: Option<ChatStartupProgress>,
@@ -159,9 +160,14 @@ pub(super) fn serve(
         anyhow::ensure!(!set, "Inkling public serving does not support {name}");
     }
     validate_config(args.config.as_deref(), &file)?;
-    let context = operator_settings::resolve_context_for_gguf(&file, requested)
-        .map_err(anyhow::Error::msg)?
-        .effective_tokens as usize;
+    let context_explicit = requested.is_some();
+    let resolved = operator_settings::resolve_context_for_gguf(&file, requested)
+        .map_err(anyhow::Error::msg)?;
+    let context = if context_explicit {
+        resolved.effective_tokens as usize
+    } else {
+        (resolved.declared_tokens as usize).min(8192)
+    };
     anyhow::ensure!(
         matches!(args.overflow_policy, None | Some(cli::OverflowPolicyArg::Reject)),
         "Inkling public serving supports only --overflow-policy reject; native histories cannot be truncated or summarized"
@@ -185,12 +191,14 @@ pub(super) fn serve(
         state,
         file,
         context,
+        context_explicit,
         kv_ceiling,
         launch_alias,
         projector.as_deref(),
+        automatic_projector,
         &rt,
         listener,
-        |listener, model, slots| {
+        |listener, model, slots, context| {
             validate_authorities()?;
             drop(progress.take());
             if let Some(lifeline) = lifeline.as_mut() {

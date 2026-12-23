@@ -18,19 +18,17 @@ impl<'a> Target<'a> {
         lanes: usize,
         queue: usize,
         glp: Option<crate::inference::glp::envelope::Envelope>,
-        projector: Option<&Path>,
-        drafter: Option<&Path>,
+        projector: Option<&GgufFile>,
+        automatic_projector: bool,
         kv_ceiling: Option<u64>,
         weight_identity: &str,
         tokenizer_identity: &str,
     ) -> Result<(Vec<Self>, Option<Tower>)> {
         load::public::validate(file)?;
         ensure!((1..=1 << 20).contains(&capacity), "invalid target context");
-        ensure!((1..=4).contains(&lanes), "invalid Inkling slot count");
+        ensure!((1..=8).contains(&lanes), "invalid Inkling slot count");
         ensure!(queue > 0, "Inkling queue capacity must be positive");
         let d = worker.device;
-        let projector_file = projector.map(GgufFile::open).transpose()?;
-        let drafter_file = drafter.map(GgufFile::open).transpose()?;
         let glp = glp.map(steering::Plan::new).transpose()?;
         let lease = admission::reserve_public(
             d,
@@ -41,18 +39,24 @@ impl<'a> Target<'a> {
             lanes,
             queue,
             glp.is_some(),
-            projector_file.as_ref(),
-            drafter_file.as_ref(),
+            projector,
             kv_ceiling,
         )?;
         let queue = admission::Queue::new(d, Some(&lease));
         let pool = cache::Pool::new(Some(lease), lanes);
         let (targets, tower) = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<_> {
             let (shared, layers, mut rounded) = load::public::place(d, file)?;
-            let tower = projector_file
-                .as_ref()
+            let tower = match projector
                 .map(|file| Tower::from_public(file, weight_identity))
-                .transpose()?;
+                .transpose()
+            {
+                Ok(tower) => tower,
+                Err(error) if automatic_projector => {
+                    eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(tower) = &tower {
                 ensure!(
                     tower.device().registry_id() == d.registry_id(),
@@ -60,20 +64,12 @@ impl<'a> Target<'a> {
                 );
                 rounded += tower.rounded_tensors();
             }
-            let public_draft = drafter_file
-                .as_ref()
-                .map(|file| draft::Public::load(d, file, weight_identity, tokenizer_identity))
-                .transpose()?;
-            if let Some(draft) = &public_draft {
-                rounded += draft.rounded_tensors();
-            }
             if rounded != 0 {
                 eprintln!("Inkling: rounded {rounded} small state/controller tensors to BF16.");
             }
             let bank = Rc::new(Bank {
                 identity: weight_identity.to_owned(),
                 tokenizer_identity: Some(tokenizer_identity.to_owned()),
-                _public_draft: public_draft,
                 glp,
                 shared,
                 layers,

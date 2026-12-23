@@ -31,7 +31,7 @@ impl Matrix {
         (self.rows, self.columns)
     }
 
-    fn load(file: &GgufFile, mapped: &GgufMappedTensorSet<'_>, name: &str) -> Result<Self> {
+    fn geometry(file: &GgufFile, name: &str) -> Result<(GgmlType, usize, usize, usize)> {
         let info = file
             .tensor_info(name)
             .with_context(|| format!("missing {name}"))?;
@@ -66,6 +66,12 @@ impl Matrix {
                 capability.diagnostic
             );
         }
+        Ok((kind, rows, columns, row_bytes))
+    }
+
+    fn load(file: &GgufFile, mapped: &GgufMappedTensorSet<'_>, name: &str) -> Result<Self> {
+        let (kind, rows, columns, row_bytes) = Self::geometry(file, name)?;
+        let info = file.tensor_info(name).context("missing public matrix")?;
         let blocks = mapped.load_tensor(name)?;
         let blocks = if blocks.dtype() == DType::U8 {
             blocks
@@ -183,7 +189,7 @@ impl Matrix {
     }
 }
 
-fn projection(name: &str) -> bool {
+pub(in super::super) fn projection(name: &str) -> bool {
     matches!(
         name,
         "token_embd.weight"
@@ -198,6 +204,45 @@ fn projection(name: &str) -> bool {
             | "attn_k_sconv.weight_proj"
             | "attn_v_sconv.weight_proj"
     )
+}
+
+/// Match the host reader's block/outer-factor contract without decoding any
+/// payload. Value finiteness is still checked when these small tensors load.
+fn decoded_geometry(file: &GgufFile, name: &str) -> Result<()> {
+    let info = file
+        .tensor_info(name)
+        .with_context(|| format!("missing {name}"))?;
+    let elements = info.shape.iter().try_fold(1_usize, |n, &dimension| {
+        n.checked_mul(dimension).context("public tensor element overflow")
+    })?;
+    let block = info.ggml_type.block_values() as usize;
+    ensure!(
+        elements > 0
+            && elements % block == 0
+            && (elements / block).checked_mul(info.ggml_type.block_bytes() as usize)
+                == Some(info.byte_len),
+        "{name}: damaged tensor extent"
+    );
+    if info.ggml_type == GgmlType::NVFP4 {
+        let count = match info.shape.as_slice() {
+            [_, _] => 1,
+            &[experts, _, _] => experts,
+            _ => anyhow::bail!("{name}: NVFP4 host decoding requires a matrix or expert bank"),
+        };
+        let base = name
+            .strip_suffix(".weight")
+            .with_context(|| format!("{name}: NVFP4 weight suffix is missing"))?;
+        let scale = format!("{base}.scale");
+        if let Some(info) = file.tensor_info(&scale) {
+            ensure!(
+                info.ggml_type == GgmlType::F32
+                    && info.shape == [count]
+                    && count.checked_mul(4) == Some(info.byte_len),
+                "{scale}: NVFP4 outer factors require F32 [{count}]"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
@@ -272,6 +317,70 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
     {
         ensure!(values.len() == 24 && values.iter().enumerate().all(|(p, v)| matches!(v, MetadataValue::Bool(local) if *local == !crate::arch::entries::inkling2_loop::GLOBAL.contains(&(p as u32)))), "unsupported local/global attention schedule");
     }
+    // Validate every required name, layout and readable role before identity()
+    // streams the full weight bank. This pass reads only the parsed directory.
+    for spec in catalog()
+        .values()
+        .filter(|t| t.component == Component::Text && matches!(t.storage, Storage::Dense))
+    {
+        let internal = spec.destination.as_str();
+        if internal.ends_with(".amax")
+            || internal.ends_with(".outer_scale_denominator")
+            || matches!(internal, "loop_queries" | "loop_kv_queries")
+        {
+            continue;
+        }
+        let suffix = if let Some(rest) = internal.strip_prefix("blk.") {
+            rest.split_once('.').context("invalid implemented tensor name")?.1
+        } else {
+            internal
+        };
+        if suffix.starts_with("ffn_gate_inp.") {
+            continue;
+        }
+        let name = public_tensor_name(internal);
+        let info = file
+            .tensor_info(&name)
+            .with_context(|| format!("incomplete Inkling file: missing {name}"))?;
+        let mut expected: Vec<_> = spec.shape.iter().map(|&v| v as usize).collect();
+        match public_tensor_layout(internal) {
+            PublicTensorLayout::LocalTaps => {
+                expected.remove(1);
+            }
+            PublicTensorLayout::GlobalTaps | PublicTensorLayout::RelativeBiasTranspose => {
+                expected.reverse()
+            }
+            PublicTensorLayout::Identity
+                if suffix == "attn_depth_query"
+                    && expected.len() == 1
+                    && info.shape == [1, expected[0]] =>
+            {
+                expected.insert(0, 1)
+            }
+            _ => (),
+        }
+        ensure!(
+            info.shape == expected,
+            "{name}: unsupported tensor geometry {:?}, expected {expected:?}",
+            info.shape
+        );
+        if projection(suffix) {
+            Matrix::geometry(file, &name)?;
+        } else {
+            decoded_geometry(file, &name)?;
+        }
+    }
+    for physical in 0..24 {
+        experts::public::Layer::validate_directory(file, physical)?;
+        if (6..18).contains(&physical) {
+            let name = format!("blk.{physical}.loop_msg_query.weight");
+            let info = file
+                .tensor_info(&name)
+                .with_context(|| format!("incomplete file: missing {name}"))?;
+            ensure!(info.shape == [4, WIDTH], "{name}: unsupported message query shape");
+            decoded_geometry(file, &name)?;
+        }
+    }
     Ok(())
 }
 
@@ -322,32 +431,7 @@ pub(in super::super) fn place(
             continue;
         }
         let name = public_tensor_name(internal);
-        let info = file
-            .tensor_info(&name)
-            .with_context(|| format!("incomplete Inkling file: missing {name}"))?;
-        let mut expected: Vec<_> = spec.shape.iter().map(|&v| v as usize).collect();
         let layout = public_tensor_layout(internal);
-        match layout {
-            PublicTensorLayout::LocalTaps => {
-                expected.remove(1);
-            }
-            PublicTensorLayout::GlobalTaps | PublicTensorLayout::RelativeBiasTranspose => {
-                expected.reverse()
-            }
-            PublicTensorLayout::Identity
-                if suffix == "attn_depth_query"
-                    && expected.len() == 1
-                    && info.shape == [1, expected[0]] =>
-            {
-                expected.insert(0, 1)
-            }
-            _ => (),
-        }
-        ensure!(
-            info.shape == expected,
-            "{name}: unsupported tensor geometry {:?}, expected {expected:?}",
-            info.shape
-        );
         if projection(suffix) {
             weights
                 .matrices

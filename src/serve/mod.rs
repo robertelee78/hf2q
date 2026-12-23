@@ -4899,6 +4899,7 @@ pub fn cmd_serve(
     .with_serve_steering(&args));
 
     let mut automatic_mmproj = false;
+    let mut automatic_mmproj_unavailable = false;
     let human_startup_progress = !args.quiet && matches!(log_format, cli::LogFormat::Text);
     let startup_terminal = human_startup_progress
         .then(|| std::sync::Arc::new(DirectTerminal::new()));
@@ -5045,6 +5046,7 @@ pub fn cmd_serve(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    automatic_mmproj_unavailable = true;
                     tracing::warn!(%error, "automatic local-path mmproj resolution failed");
                     emit_startup_event(
                         chat_startup_progress.as_mut(),
@@ -5125,6 +5127,7 @@ pub fn cmd_serve(
                     .map(|spec| spec.repository.as_str()),
                 startup_model_authority.as_ref(),
                 startup_mmproj_authority.as_ref(),
+                automatic_mmproj || automatic_mmproj_unavailable,
                 chat_owned_listener,
                 chat_parent_lifeline,
                 chat_startup_progress,

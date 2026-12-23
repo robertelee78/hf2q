@@ -1,10 +1,7 @@
 //! Public GGUF adapters. No source descriptor, profile, server subprocess or
 //! HTTP round trip participates in ordinary serving or one-shot generation.
 use super::*;
-use crate::{
-    cli,
-    inference::models::inkling2_loop::{forward::draft, vision::Tower},
-};
+use crate::{cli, inference::models::inkling2_loop::vision::Tower};
 use mlx_native::gguf::GgufFile;
 use std::{io::Write, path::Path};
 
@@ -58,16 +55,29 @@ fn model(file: &GgufFile, path: &Path, image: bool) -> RuntimeModel {
     }
 }
 
-fn report_companions(projector: Option<&Path>, drafter: Option<&Path>) {
-    if projector.is_none() || drafter.is_none() {
-        eprintln!("Inkling companions: projector={}, drafter={} (text decoding does not require companions)",
-            if projector.is_some() { "available" } else { "unavailable" },
-            if drafter.is_some() { "available, not engaged" } else { "unavailable" });
-    } else {
-        eprintln!(
-            "Inkling projector and drafter available; speculative engagement is not enabled"
-        );
+fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Option<GgufFile>> {
+    let Some(path) = path else { return Ok(None) };
+    let load = || -> Result<GgufFile> {
+        let file = GgufFile::open(path)?;
+        Tower::public_resources(
+            &file,
+            context.min(crate::inference::models::inkling2_loop::MAX_IMAGE_TOKENS),
+        )?;
+        Ok(file)
+    };
+    match load() {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if automatic => {
+            eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
+}
+
+fn report_companions(image: bool) {
+    eprintln!("Inkling companions: projector={}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)",
+        if image { "available" } else { "unavailable" });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,12 +86,14 @@ pub(crate) fn serve_public(
     mut app: AppState,
     file: GgufFile,
     context: usize,
+    context_explicit: bool,
     kv_ceiling: Option<u64>,
     launch_alias: Option<&str>,
-    projector: Option<&Path>,
+    projector_path: Option<&Path>,
+    automatic_projector: bool,
     rt: &Runtime,
     listener: tokio::net::TcpListener,
-    ready: impl FnOnce(&tokio::net::TcpListener, &str, u32) -> Result<()>,
+    ready: impl FnOnce(&tokio::net::TcpListener, &str, u32, usize) -> Result<()>,
 ) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
@@ -91,8 +103,8 @@ pub(crate) fn serve_public(
         super::super::super::engine::EngineMode::SlotAware { max_slots } => max_slots as usize,
     };
     ensure!(
-        (1..=4).contains(&slots),
-        "Inkling supports --max-slots 1..4"
+        (1..=8).contains(&slots),
+        "Inkling supports --max-slots 1..8"
     );
     ensure!(
         app.config.queue_capacity > 0,
@@ -104,6 +116,57 @@ pub(crate) fn serve_public(
     config.port = address.port();
     let auth_token = app.config.auth_token.clone();
     let vocab = vocabulary(&file, args.tokenizer.as_deref())?;
+    let device = MlxDevice::new()?;
+    let mut projector_file = projector(projector_path, automatic_projector, context)?;
+    let mut companion_warning = automatic_projector && projector_file.is_none();
+    let maximum = file
+        .metadata_u32("inkling2_loop.context_length")
+        .context("missing Inkling context length")? as usize;
+    let slots_explicit = !matches!(
+        app.config.max_slots_origin,
+        crate::serve::operator_settings::SettingOrigin::BuiltIn
+    );
+    let select = |projector| {
+        admission::select_public_geometry(
+            &device,
+            path,
+            &file,
+            maximum,
+            context,
+            context_explicit,
+            slots,
+            slots_explicit,
+            app.config.queue_capacity,
+            args.glp.is_some(),
+            projector,
+            kv_ceiling,
+        )
+    };
+    let geometry = match select(projector_file.as_ref()) {
+        Ok(geometry) => geometry,
+        Err(error) if automatic_projector && projector_file.is_some() => {
+            let geometry = select(None)?;
+            eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+            projector_file = None;
+            companion_warning = true;
+            geometry
+        }
+        Err(error) => return Err(error),
+    };
+    let context = geometry.capacity;
+    let slots = geometry.slots;
+    if !context_explicit || !slots_explicit {
+        eprintln!("Inkling selected context={context}, slots={slots} from live memory; explicit settings are unchanged.");
+    }
+    let config = Arc::make_mut(&mut app.config);
+    if matches!(
+        config.engine_mode,
+        super::super::super::engine::EngineMode::SlotAware { .. }
+    ) {
+        config.engine_mode = super::super::super::engine::EngineMode::SlotAware {
+            max_slots: slots.try_into().context("Inkling slot count overflow")?,
+        };
+    }
     let weight_identity = Target::public_weight_identity(&file)?;
     let glp = args
         .glp
@@ -119,8 +182,6 @@ pub(crate) fn serve_public(
         })
         .transpose()?;
     let report = glp.as_ref().map(GlpReport::from);
-    let drafter = draft::Public::discover(path, &file)?;
-    let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
     let (targets, tower) = Target::load_public_serving(
         &worker,
@@ -130,13 +191,15 @@ pub(crate) fn serve_public(
         slots,
         app.config.queue_capacity,
         glp,
-        projector,
-        drafter.as_deref(),
+        projector_file.as_ref(),
+        automatic_projector,
         kv_ceiling,
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_companions(args.mmproj.as_deref(), drafter.as_deref());
+    if !companion_warning && !(automatic_projector && projector_file.is_some() && tower.is_none()) {
+        report_companions(tower.is_some());
+    }
     let mut model = model(&file, path, tower.is_some());
     if let Some(alias) = launch_alias {
         if !model.accepts(alias) {
@@ -171,7 +234,7 @@ pub(crate) fn serve_public(
             signal(SignalKind::interrupt())?,
         ))
     })?;
-    ready(&listener, &id, slots as u32)?;
+    ready(&listener, &id, slots as u32, context)?;
     let server = rt.spawn(async move {
         let stop_on_signal = stop.clone();
         let result = axum::serve(listener, router)
@@ -281,9 +344,20 @@ fn consume(mut rx: mpsc::Receiver<GenerationEvent>, display: bool) -> Result<Mea
     anyhow::bail!("Inkling worker closed without completing generation")
 }
 
-pub(crate) fn generate_public(args: cli::GenerateArgs, file: GgufFile) -> Result<()> {
+pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Result<()> {
     check_gate()?;
     validate_speculation_policy()?;
+    let automatic_projector = args.mmproj.is_none();
+    let mut companion_warning = false;
+    if automatic_projector {
+        match crate::serve::managed_artifacts::resolve_local_path_projector(&args.model) {
+            Ok(path) => args.mmproj = path,
+            Err(error) => {
+                eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
+                companion_warning = true;
+            }
+        }
+    }
     for (set, name) in [
         (
             args.ignore_eos,
@@ -373,8 +447,15 @@ pub(crate) fn generate_public(args: cli::GenerateArgs, file: GgufFile) -> Result
     } else {
         1
     };
-    let weight_identity = Target::public_weight_identity(&file)?;
-    let drafter = draft::Public::discover(&args.model, &file)?;
+    let projector_file = projector(args.mmproj.as_deref(), automatic_projector, context)?;
+    companion_warning |= args.mmproj.is_some() && projector_file.is_none();
+    ensure!(
+        args.image.is_none() || projector_file.is_some(),
+        "image request requires a usable Inkling projector"
+    );
+    // This worker has no session recovery or persistent checkpoints. A local
+    // nonce isolates its transient state without reading every weight to hash it.
+    let weight_identity = format!("one-shot:{}", uuid::Uuid::new_v4());
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
     let (targets, tower): (_, Option<Tower>) = Target::load_public_serving(
@@ -385,13 +466,19 @@ pub(crate) fn generate_public(args: cli::GenerateArgs, file: GgufFile) -> Result
         1,
         runs,
         None,
-        args.mmproj.as_deref(),
-        drafter.as_deref(),
+        projector_file.as_ref().filter(|_| args.image.is_some()),
+        automatic_projector,
         None,
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_companions(args.mmproj.as_deref(), drafter.as_deref());
+    if !companion_warning && !(automatic_projector && args.image.is_some() && tower.is_none()) {
+        report_companions(tower.is_some());
+    }
+    ensure!(
+        args.image.is_none() || tower.is_some(),
+        "image request requires a usable Inkling projector"
+    );
     let (send, mut jobs) = mpsc::channel(runs);
     let mut receivers = Vec::with_capacity(runs);
     let outstanding = Arc::new(AtomicUsize::new(0));

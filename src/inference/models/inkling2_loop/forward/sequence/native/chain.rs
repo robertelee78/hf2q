@@ -251,8 +251,6 @@ struct Window {
     rows: Rows,
     taps: Vec<MlxBuffer>,
     paused: Option<(state::Batch, MlxBuffer, Option<Vec<MlxBuffer>>)>,
-    #[cfg(test)]
-    captures: Option<Vec<public_proof::DeviceVisit>>,
 }
 
 // A prepared command belongs to one pending row. It has not been submitted
@@ -387,8 +385,6 @@ fn encode(
     let plan = VisitPlan::reference().0;
     let mut prefix = Prefix::default();
     let mut paused = None;
-    #[cfg(test)]
-    let mut captures = t.public_capture.as_ref().map(|_| Vec::new());
     let mut messages = Vec::new().into_iter();
     for pool in pools.iter_mut() {
         pool.reset()?;
@@ -414,16 +410,6 @@ fn encode(
             if v.physical == 6 && v.pass > 1 {
                 prev = Some(restart(&mut blocks, &mut live)?);
             }
-            #[cfg(test)]
-            let captured = captures.as_ref().map(|_| {
-                public_proof::DeviceVisit::input(
-                    logical,
-                    v,
-                    &live,
-                    &blocks,
-                    if v.pass > 1 { prev.as_deref() } else { None },
-                )
-            });
             // A restart freezes the two sources for the entire pass. Only
             // prepare this window's mixes; a deadline can still discard any
             // unused scratch without writing a future visit's KV or history.
@@ -588,11 +574,6 @@ fn encode(
                 &residual,
                 &live,
             )?;
-            #[cfg(test)]
-            if let Some(mut captured) = captured {
-                captured.output = Some(live.clone());
-                captures.as_mut().unwrap().push(captured);
-            }
             Ok(())
         })()
         .with_context(|| {
@@ -619,8 +600,6 @@ fn encode(
         rows: Rows { live, blocks, prev },
         taps,
         paused,
-        #[cfg(test)]
-        captures,
     })
 }
 
@@ -692,8 +671,6 @@ pub(in super::super::super) fn run(
         paused,
         taps,
         rows: Rows { live, blocks, prev },
-        #[cfg(test)]
-        captures,
         ..
     } = window;
     let mut trace = Trace::default();
@@ -727,12 +704,6 @@ pub(in super::super::super) fn run(
             Ok(())
         })()
         .with_context(|| format!("visit {i} physical {} slot {}", v.physical, v.cache_slot))?;
-    }
-    #[cfg(test)]
-    if let (Some(capture), Some(visits)) = (&mut t.public_capture, captures) {
-        for visit in visits {
-            capture.device(t.cursor, visit)?;
-        }
     }
     if paused.is_none() {
         p.live = floats(&live)?;

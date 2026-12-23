@@ -31,8 +31,6 @@ pub use packed::ProfileTarget;
 mod profile_proof;
 #[cfg(test)]
 mod proof;
-#[cfg(test)]
-mod public_proof;
 mod sequence;
 mod steering;
 mod tile;
@@ -62,7 +60,6 @@ impl<'a> Worker<'a> {
 struct Bank<'a> {
     identity: String,
     tokenizer_identity: Option<String>,
-    _public_draft: Option<draft::Public>,
     glp: Option<steering::Plan>,
     shared: Weights,
     layers: Vec<Weights>,
@@ -85,8 +82,6 @@ pub struct Target<'a> {
     state: cache::State,
     pending: Option<Pending>,
     tile: Option<Box<tile::Tile>>,
-    #[cfg(test)]
-    public_capture: Option<public_proof::Capture>,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -249,7 +244,6 @@ impl<'a> Target<'a> {
             let bank = Rc::new(Bank {
                 identity: set.identity,
                 tokenizer_identity: None,
-                _public_draft: None,
                 glp,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 shared,
@@ -298,8 +292,6 @@ impl<'a> Target<'a> {
             ops: Ops::new(worker, width)?,
             pending: None,
             tile: None,
-            #[cfg(test)]
-            public_capture: None,
             cursor: 0,
             capacity,
             valid,
@@ -511,17 +503,6 @@ impl<'a> Target<'a> {
                     "visit owner or cursor mismatch"
                 );
                 p.enter(v)?;
-                #[cfg(test)]
-                if let Some(capture) = &mut self.public_capture {
-                    capture.input(
-                        self.cursor,
-                        logical,
-                        v,
-                        &p.live,
-                        &p.blocks,
-                        if v.pass > 1 { p.bank.as_deref() } else { None },
-                    )?;
-                }
                 let depth = self
                     .bank
                     .depth
@@ -537,17 +518,6 @@ impl<'a> Target<'a> {
                 stages += 1;
             } else {
                 p.enter(v)?;
-                #[cfg(test)]
-                if let Some(capture) = &mut self.public_capture {
-                    capture.input(
-                        self.cursor,
-                        logical,
-                        v,
-                        &p.live,
-                        &p.blocks,
-                        if v.pass > 1 { p.bank.as_deref() } else { None },
-                    )?;
-                }
                 if trace.enabled() {
                     trace.path = format!(
                         "target{}/visit{logical:02}.p{}.pass{}.slot{}",
@@ -569,10 +539,6 @@ impl<'a> Target<'a> {
                 .with_context(|| format!("position {} visit {logical} {v:?}", self.cursor))?;
                 p.ffn = Some(attention);
                 continue;
-            }
-            #[cfg(test)]
-            if let Some(capture) = &mut self.public_capture {
-                capture.output(self.cursor, logical, &p.live)?;
             }
             p.logical += 1;
             if p.logical == plan.len() && !p.emit {
@@ -603,10 +569,6 @@ impl<'a> Target<'a> {
     fn head(&mut self, captures: [Vec<f32>; 4], trace: &mut Trace) -> Result<Row> {
         let logits = self.project_head(&captures[3])?;
         let row = Row { logits, captures };
-        #[cfg(test)]
-        if let Some(capture) = &mut self.public_capture {
-            capture.row(self.cursor, &row)?;
-        }
         if trace.enabled() {
             trace.path = format!("target{}", self.cursor);
             trace.record("captures", &vecs(&row.captures));

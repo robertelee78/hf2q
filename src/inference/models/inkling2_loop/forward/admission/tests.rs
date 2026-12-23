@@ -20,9 +20,9 @@ fn idle() -> Sample {
     Sample {
         registry: 7,
         page: PAGE,
-        physical: PHYSICAL,
-        available: PHYSICAL,
-        recommended: WORKING_SET,
+        physical: 128 << 30,
+        available: 128 << 30,
+        recommended: 112 << 30,
         buffer_limit: 32 << 30,
         allocated: 0,
         process_footprint: 0,
@@ -65,7 +65,7 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
 fn image_placement_needs_room_for_each_decoder_and_the_shared_tower() -> Result<()> {
     let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
     let mut host = idle();
-    host.available = RESERVE + plan.charge;
+    host.available = host.physical.div_ceil(8) + plan.charge;
     let limits = Limits::new(host, 0);
     limits.check(host, &plan)?;
     let text = plan.owners.commitment()?;
@@ -83,7 +83,7 @@ fn serving_must_reserve_glp_before_placing_the_bank() -> Result<()> {
     let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
     plan.add_vision(8)?;
     let mut host = idle();
-    host.available = RESERVE + plan.charge;
+    host.available = host.physical.div_ceil(8) + plan.charge;
     let limits = Limits::new(host, 0);
     limits.check(host, &plan)?;
     plan.add_glp()?;
@@ -93,16 +93,22 @@ fn serving_must_reserve_glp_before_placing_the_bank() -> Result<()> {
 }
 
 #[test]
-fn b3_single_and_multi_lane_envelopes_charge_shared_bank_once() -> Result<()> {
-    let limits = Limits::new(idle(), 0);
+fn single_and_multi_lane_plans_charge_shared_bank_once() -> Result<()> {
+    let roomy = Sample {
+        physical: 512 << 30,
+        available: 512 << 30,
+        recommended: 448 << 30,
+        ..idle()
+    };
+    let limits = Limits::new(roomy, 0);
     let wide = Plan::build(bank(false), 1 << 20, 1, PAGE)?;
-    limits.check(idle(), &wide)?;
+    limits.check(roomy, &wide)?;
     assert_eq!(wide.largest_buffer, 1 << 31);
     assert_eq!(wide.owners.target_kv, (32 << 30) + (160 << 20));
     let one = Plan::build(bank(false), 131_072, 1, PAGE)?;
-    for slots in 2..=4 {
+    for slots in 2..=8 {
         let multi = Plan::build(bank(false), 131_072, slots, PAGE)?;
-        limits.check(idle(), &multi)?;
+        limits.check(roomy, &multi)?;
         assert_eq!(multi.owners.weights, one.owners.weights);
         assert_eq!(multi.owners.target_kv, one.owners.target_kv * slots as u64);
         assert_eq!(multi.owners.pending, one.owners.pending * slots as u64);
@@ -112,11 +118,11 @@ fn b3_single_and_multi_lane_envelopes_charge_shared_bank_once() -> Result<()> {
         );
         assert_eq!(multi.owners.scratch, one.owners.scratch * slots as u64);
         let beyond = Plan::build(bank(false), 131_073, slots, PAGE)?;
-        assert!(limits.check(idle(), &beyond).is_err());
+        limits.check(roomy, &beyond)?;
     }
-    let impossible = Plan::build(bank(false), 1 << 20, 4, PAGE)?;
-    assert!(impossible.owners.target_kv > PHYSICAL);
-    assert!(limits.check(idle(), &impossible).is_err());
+    let large = Plan::build(bank(false), 1 << 20, 4, PAGE)?;
+    assert!(Limits::new(idle(), 0).check(idle(), &large).is_err());
+    limits.check(roomy, &large)?;
     Ok(())
 }
 
@@ -157,7 +163,7 @@ fn overflow_is_not_a_saturated_commitment() {
         (1_048_577, 1, PAGE),
         (usize::MAX, 1, PAGE),
         (1, 0, PAGE),
-        (1, 5, PAGE),
+        (1, 9, PAGE),
         (1, usize::MAX, PAGE),
         (1, 1, 0),
         (1, 1, 4095),
@@ -178,9 +184,10 @@ fn exact_fit_and_each_one_byte_shortfall_are_transactional() -> Result<()> {
     let ledger = Ledger::new();
     let plan = || Plan::build(bank(false), 8194, 4, PAGE);
     let bytes = plan()?.charge;
+    let physical = (bytes * 8).div_ceil(7);
     let exact = Sample {
-        physical: bytes + RESERVE,
-        available: bytes + RESERVE,
+        physical,
+        available: physical,
         recommended: bytes,
         buffer_limit: HEAD,
         ..idle()
@@ -243,7 +250,7 @@ fn competing_load_forces_live_resample_and_never_leaks() -> Result<()> {
             Ok(idle())
         } else {
             Ok(Sample {
-                available: RESERVE,
+                available: idle().physical.div_ceil(8),
                 ..idle()
             })
         }
@@ -304,9 +311,6 @@ fn verified_memory_matrix() -> Result<()> {
             for bundled in [false, true] {
                 let plan = Plan::for_set(&set, capacity, slots, before.page, bundled)?;
                 let refusal = limits.check(before, &plan).err().map(|e| e.to_string());
-                if slots == 4 && capacity == 1_048_576 {
-                    assert!(refusal.is_some());
-                }
                 assert_eq!(plan.bundled, bundled);
                 assert_eq!(plan.owners.commitment()?.total(), plan.charge);
                 matrix.push(json!({"plan":plan, "resource_refusal":refusal}));
@@ -316,7 +320,15 @@ fn verified_memory_matrix() -> Result<()> {
     let lease = reserve(&device, &path, &set, 2048, 1, &Route::Serial)?;
     let reserved = ledger.total();
     assert_eq!(reserved, lease.report.plan.charge);
-    let rejected = reserve(&device, &path, &set, 1_048_576, 4, &Route::Serial).unwrap_err();
+    let larger = reserve(&device, &path, &set, 1_048_576, 4, &Route::Serial);
+    let larger_result = match larger {
+        Ok(lease) => {
+            assert_eq!(ledger.total(), reserved + lease.report.plan.charge);
+            drop(lease);
+            "admitted".to_owned()
+        }
+        Err(error) => error.to_string(),
+    };
     assert_eq!(ledger.total(), reserved);
     let receipt = serde_json::to_value(&lease.report)?;
     drop(lease);
@@ -328,7 +340,7 @@ fn verified_memory_matrix() -> Result<()> {
             "schema":"hf2q.inkling2_loop.memory_matrix.v1", "qualified":false,
             "scope":"authenticated C2 resource planning only; no graph placement or execution",
             "before":before, "limits":limits, "dry_runs":matrix, "reservation":receipt,
-            "refused_four_million":rejected.to_string(), "after_drop":after,
+            "four_million_result":larger_result, "after_drop":after,
             "ledger_reserved":reserved, "ledger_after_drop":ledger.total(),
         }),
     )?;

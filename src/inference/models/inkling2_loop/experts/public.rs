@@ -19,7 +19,9 @@ use mlx_native::ops::quantized_matmul_id_ggml::{
     quantized_matmul_id_ggml_pooled_with_policy, quantized_matmul_id_nvfp4_pooled,
     GgmlQuantizedMatmulIdParams, IdMmScratch,
 };
-use mlx_native::{metal, CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
+use mlx_native::{
+    metal, CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice,
+};
 
 const SHADER: &str = include_str!("public.metal");
 
@@ -98,16 +100,14 @@ struct Bank {
 }
 
 impl Bank {
-    fn load(
-        d: &MlxDevice,
+    fn directory(
         file: &GgufFile,
-        mapped: &GgufMappedTensorSet<'_>,
         name: &str,
         n: usize,
         k: usize,
         joined: bool,
         routing: GgmlRoutingPolicy,
-    ) -> Result<(Self, usize)> {
+    ) -> Result<u64> {
         let info = file
             .tensor_info(name)
             .with_context(|| format!("missing public expert {name}"))?;
@@ -120,6 +120,65 @@ impl Bank {
             info.byte_len as u64 == E as u64 * stride,
             "invalid expert extent for {name}"
         );
+        let rows = if joined { n / 2 } else { n };
+        if let Some(dtype) = scalar(info.ggml_type) {
+            let cap =
+                dense_matmul_id_capability(dtype, &scalar_params(1, rows, k, S as u32, stride))?;
+            ensure!(
+                cap.required_weight_bytes <= info.byte_len,
+                "short scalar expert {name}"
+            );
+        } else if info.ggml_type == GgmlType::NVFP4 {
+            let required =
+                ggml_expert_bytes(info.ggml_type, E as u32, rows as u32, k as u32, stride)?;
+            ensure!(
+                required <= info.byte_len as u64,
+                "short NVFP4 expert {name}"
+            );
+            let scale = format!(
+                "{}.scale",
+                name.strip_suffix(".weight")
+                    .context("expert weight suffix")?
+            );
+            if let Some(info) = file.tensor_info(&scale) {
+                ensure!(
+                    info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
+                    "{scale}: public NVFP4 scale requires F32 [128]"
+                );
+            }
+        } else {
+            let cap = ggml_capability(request(
+                info.ggml_type,
+                1,
+                rows,
+                k,
+                S as u32,
+                stride,
+                routing,
+            ));
+            ensure!(
+                cap.executable,
+                "unsupported public expert {name}: {}",
+                cap.diagnostic
+            );
+        }
+        Ok(stride)
+    }
+
+    fn load(
+        d: &MlxDevice,
+        file: &GgufFile,
+        mapped: &GgufMappedTensorSet<'_>,
+        name: &str,
+        n: usize,
+        k: usize,
+        joined: bool,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<(Self, usize)> {
+        let stride = Self::directory(file, name, n, k, joined, routing)?;
+        let info = file
+            .tensor_info(name)
+            .context("validated public expert disappeared")?;
         let mut owned_bytes = 0;
         let bank = Self {
             weights: mapped.load_tensor(name)?,
@@ -156,7 +215,8 @@ impl Bank {
 
     fn half(&self, offset_rows: usize) -> Result<Self> {
         let offset = offset_rows as u64 * row_bytes(self.kind, self.k)?;
-        let elements = (self.weights.data_byte_len() - offset as usize) / self.weights.dtype().size_of();
+        let elements =
+            (self.weights.data_byte_len() - offset as usize) / self.weights.dtype().size_of();
         Ok(Self {
             weights: self.weights.slice_view(offset, elements),
             outer: self.outer.clone(),
@@ -296,6 +356,66 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Complete expert directory preflight; never reads tensor payloads or scales.
+    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<()> {
+        ensure!(physical < 24, "invalid public expert physical layer");
+        let routing = mlx_native::ggml_routing_policy_from_environment();
+        let name = |suffix| format!("blk.{physical}.{suffix}");
+        let joined = name("ffn_gate_up_exps.weight");
+        if file.tensor_info(&joined).is_some() {
+            Bank::directory(file, &joined, 2 * H, K, true, routing)?;
+        } else {
+            Bank::directory(file, &name("ffn_gate_exps.weight"), H, K, false, routing)?;
+            Bank::directory(file, &name("ffn_up_exps.weight"), H, K, false, routing)?;
+        }
+        Bank::directory(file, &name("ffn_down_exps.weight"), K, H, false, routing)?;
+        Self::router_directory(file, physical, routing)?;
+        Ok(())
+    }
+
+    fn router_directory(
+        file: &GgufFile,
+        physical: usize,
+        routing: GgmlRoutingPolicy,
+    ) -> Result<GgmlType> {
+        let router_name = format!("blk.{physical}.ffn_gate_inp.weight");
+        let info = file
+            .tensor_info(&router_name)
+            .context("missing public router")?;
+        ensure!(
+            info.shape == [E, K]
+                && info.byte_len as u64 == E as u64 * row_bytes(info.ggml_type, K)?,
+            "public router requires complete [128,2304] storage"
+        );
+        if scalar(info.ggml_type).is_none() {
+            let cap = ggml_capability(GgmlCapabilityRequest {
+                schema_version: GGML_CAPABILITY_SCHEMA_VERSION,
+                invocation: GgmlInvocation::DenseAuto {
+                    m: 1,
+                    n: E as u32,
+                    k: K as u32,
+                },
+                ggml_type: info.ggml_type,
+                workload: GgmlWorkloadClass::DecodeSingle,
+                routing,
+            });
+            ensure!(
+                cap.executable,
+                "unsupported public router storage: {}",
+                cap.diagnostic
+            );
+        }
+        let bias_name = format!("blk.{physical}.exp_probs_b.bias");
+        let bias = file
+            .tensor_info(&bias_name)
+            .context("missing public router correction")?;
+        ensure!(
+            bias.shape == [E] && bias.ggml_type == GgmlType::F32 && bias.byte_len == E * 4,
+            "public router correction requires F32 [128]"
+        );
+        Ok(info.ggml_type)
+    }
+
     pub fn load(
         d: &MlxDevice,
         file: &GgufFile,
@@ -344,39 +464,8 @@ impl Layer {
             routing,
         )?;
         let router_name = name("ffn_gate_inp.weight");
-        let router_info = file
-            .tensor_info(&router_name)
-            .context("missing public router")?;
-        ensure!(
-            router_info.shape == [E, K],
-            "public router requires [128,2304]"
-        );
-        if scalar(router_info.ggml_type).is_none() {
-            let cap = ggml_capability(GgmlCapabilityRequest {
-                schema_version: GGML_CAPABILITY_SCHEMA_VERSION,
-                invocation: GgmlInvocation::DenseAuto {
-                    m: 1,
-                    n: E as u32,
-                    k: K as u32,
-                },
-                ggml_type: router_info.ggml_type,
-                workload: GgmlWorkloadClass::DecodeSingle,
-                routing,
-            });
-            ensure!(
-                cap.executable,
-                "unsupported public router storage: {}",
-                cap.diagnostic
-            );
-        }
         let bias_name = name("exp_probs_b.bias");
-        let bias_info = file
-            .tensor_info(&bias_name)
-            .context("missing public router correction")?;
-        ensure!(
-            bias_info.shape == [E] && bias_info.ggml_type == GgmlType::F32,
-            "public router correction requires F32 [128]"
-        );
+        let router_type = Self::router_directory(file, physical, routing)?;
         let router = mapped.load_tensor(&router_name)?;
         let bias = mapped.load_tensor(&bias_name)?;
         let mapped_bytes = bytes + down_bytes + router.data_byte_len() + bias.data_byte_len();
@@ -385,7 +474,7 @@ impl Layer {
             up,
             down,
             router,
-            router_type: router_info.ggml_type,
+            router_type,
             bias,
             routing,
             mapped_bytes,
@@ -456,7 +545,11 @@ fn schedule_bytes(rows: usize) -> Result<usize> {
             ggml_matrix_bytes(GgmlType::Q8_0, K as u32, H as u32)?,
             routing,
         ));
-        ensure!(cap.executable, "cannot size public expert routing scratch: {}", cap.diagnostic);
+        ensure!(
+            cap.executable,
+            "cannot size public expert routing scratch: {}",
+            cap.diagnostic
+        );
         let GgmlScratchRequirement::ExpertMm {
             htpe_bytes,
             hids_bytes,

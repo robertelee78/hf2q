@@ -14,8 +14,8 @@ scheduler=${SCHEDULER:-fifo-serial}
 [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'PORT must be 1..65535'
 [[ $ctx =~ ^[1-9][0-9]{0,6}$ ]] && (( ctx <= 1048576 )) || fail 'CTX must be 1..1048576'
 case "$scheduler:$slots" in
-    fifo-serial:1|inflight-batched:[1-4]) ;;
-    *) fail 'use fifo-serial with one slot or inflight-batched with 1..4 slots' ;;
+    fifo-serial:1|inflight-batched:[1-8]) ;;
+    *) fail 'use fifo-serial with one slot or inflight-batched with 1..8 slots' ;;
 esac
 [[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 'MODEL must be a readable GGUF file'
 [[ -f $bin && -x $bin ]] || fail "no executable HF2Q_BIN at $bin"
