@@ -222,6 +222,7 @@ pub enum ConvertError {
         kind_label: &'static str,
         present_count: usize,
         n_experts_config: usize,
+        first_missing: usize,
     },
     /// Two HF tensors mapped to the same `(layer, kind, expert_index)`
     /// triple. Per [[feedback-no-loop-suppression-2026-05-17]]: this is
@@ -317,10 +318,12 @@ impl std::fmt::Display for ConvertError {
                 kind_label,
                 present_count,
                 n_experts_config,
+                first_missing,
             } => write!(
                 f,
                 "convert: expert group `{gguf_name}` (layer={layer}, kind={kind_label}) \
-                 only saw {present_count}/{n_experts_config} experts"
+                 only saw {present_count}/{n_experts_config} experts; \
+                 the first one missing is expert {first_missing}"
             ),
             ConvertError::DuplicateExpertIndex {
                 gguf_name,
@@ -540,17 +543,19 @@ pub(crate) fn plan_text_output_bytes(
 /// before the family-correct converter ever ran.
 pub(crate) fn plan_projector_output_bytes(
     hf_dir: &Path,
+    selector: &QuantSelector,
     reference: crate::input::hf_reference::ResolvedHfModelReference,
     source_sha256: String,
     pair_generation: Option<&str>,
 ) -> Result<u64, ConvertError> {
     let remote_source = RemoteConversionSource::from_planning_identity(reference, source_sha256)?;
-    plan_projector_output_bytes_for_source(hf_dir, Some(remote_source), pair_generation)
+    plan_projector_output_bytes_for_source(hf_dir, selector, Some(remote_source), pair_generation)
 }
 
 /// Family-dispatched projector size plan for an already-identified source.
 pub(super) fn plan_projector_output_bytes_for_source(
     hf_dir: &Path,
+    selector: &QuantSelector,
     remote_source: Option<RemoteConversionSource>,
     pair_generation: Option<&str>,
 ) -> Result<u64, ConvertError> {
@@ -560,10 +565,7 @@ pub(super) fn plan_projector_output_bytes_for_source(
     })?;
     match paired::projector_emitter(detect_arch(&config)?)? {
         paired::ProjectorEmitter::Deepseek41Mapper => {
-            let source = HfModelSource::open_projector(
-                hf_dir,
-                &QuantSelector::Deepseek41(super::quant_selector::Deepseek41Profile::Lossless),
-            )?;
+            let source = HfModelSource::open_projector(hf_dir, selector)?;
             deepseek41_projector::ProjectorPlan::new(&source)?.planned_output_bytes(
                 remote_source.as_ref().map(RemoteConversionSource::source_sha256),
                 pair_generation,
@@ -672,7 +674,6 @@ fn run_convert_internal_with_imatrix_loader(
     }
     let conversion_source = match args.remote_source.as_ref() {
         Some(remote) => Some(SourceReceipt::from_remote(remote)),
-        None if args.imatrix.is_some() => Some(SourceReceipt::from_local_directory(&args.hf_dir)?),
         None => None,
     };
     if matches!(args.mode, ConvertMode::ProjectorOnly) {
@@ -712,7 +713,7 @@ fn run_convert_internal_with_imatrix_loader(
         tracing::warn!(
             target: "convert",
             excluded = excluded_dspark_count,
-            "DeepSeek MTP tensors excluded from base tensor namespace; V4.1 emits its separate owned drafter companion"
+            "the draft layers (mtp.*) are not part of the text model"
         );
     }
 
@@ -726,21 +727,11 @@ fn run_convert_internal_with_imatrix_loader(
         });
     }
     let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch, locked_loader)?;
-    // Native calibration is checkpoint-specific even when planning. A 1017
-    // checkpoint has the same expert shapes, so geometry alone cannot admit it.
-    let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
-    let conversion_source = if detected_arch == ArchName::Deepseek41
-        && (native
-            || (!args.dry_run && config["text_config"]["num_hidden_layers"].as_u64() == Some(40)))
-    {
-        let source = match conversion_source {
-            Some(source) => source,
-            None => SourceReceipt::from_local_directory(&args.hf_dir)?,
-        };
-        source.verify_flash1214().map_err(|err| {
-            ConvertError::Source(SourceError::InvalidDeepseek41(err.to_string()))
-        })?;
-        Some(source)
+    let conversion_source = if detected_arch == ArchName::Deepseek41 {
+        let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
+        deepseek41::admit_source(&args, &src, conversion_source, native, emit_dry_run_summary)?
+    } else if conversion_source.is_none() && args.imatrix.is_some() {
+        Some(SourceReceipt::from_local_directory(&args.hf_dir)?)
     } else {
         conversion_source
     };
@@ -3088,6 +3079,19 @@ fn build_convert_plan<'a>(
                         expert_index,
                     });
                 }
+                if meta.shape != group.per_expert_py_shape
+                    || (arch == ArchName::Deepseek41 && meta.source_dtype != group.source_dtype)
+                {
+                    return Err(ConvertError::Source(SourceError::Safetensors(format!(
+                        "expert `{}` is {:?} {:?}, but `{}` is {:?} {:?}",
+                        meta.name,
+                        meta.source_dtype,
+                        meta.shape,
+                        group.members.first().map_or("", |member| member.hf_name.as_str()),
+                        group.source_dtype,
+                        group.per_expert_py_shape,
+                    ))));
+                }
                 group.members.push(MoePlanMember {
                     hf_name: meta.name.clone(),
                     expert_index,
@@ -3135,37 +3139,23 @@ fn build_convert_plan<'a>(
             per_expert_py_shape,
             source_dtype,
         } = group;
-        if expected_n_experts == 0 {
-            return Err(ConvertError::IncompleteExpertGroup {
-                gguf_name,
-                layer,
-                kind_label: expert_kind_label(kind),
-                present_count: members.len(),
-                n_experts_config: 0,
-            });
-        }
-        if members.len() != expected_n_experts {
+        members.sort_by_key(|m| m.expert_index);
+        // Expert indices must be exactly [0, n_experts).
+        let contiguous = members.iter().enumerate()
+            .take_while(|(i, m)| m.expert_index == *i)
+            .count();
+        if expected_n_experts == 0
+            || members.len() != expected_n_experts
+            || contiguous != expected_n_experts
+        {
             return Err(ConvertError::IncompleteExpertGroup {
                 gguf_name,
                 layer,
                 kind_label: expert_kind_label(kind),
                 present_count: members.len(),
                 n_experts_config: expected_n_experts,
+                first_missing: contiguous,
             });
-        }
-        members.sort_by_key(|m| m.expert_index);
-
-        // Sanity: expert indices are contiguous [0, n_experts).
-        for (i, m) in members.iter().enumerate() {
-            if m.expert_index != i {
-                return Err(ConvertError::IncompleteExpertGroup {
-                    gguf_name,
-                    layer,
-                    kind_label: expert_kind_label(kind),
-                    present_count: members.len(),
-                    n_experts_config: expected_n_experts,
-                });
-            }
         }
 
         // Per qwen35moe.rs module-level docs (§"MoE expert FUSION"):
