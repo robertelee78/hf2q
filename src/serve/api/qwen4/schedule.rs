@@ -32,8 +32,9 @@ struct Schedule<'a, 'd> {
     waiting: Vec<Waiting>,
     /// In order of arrival.
     active: Vec<Active>,
-    /// Prompt windows read so far.
+    /// Windows without answers so far, and with answers since the last of them.
     windows: usize,
+    answered: usize,
 }
 
 impl Schedule<'_, '_> {
@@ -94,10 +95,9 @@ impl Schedule<'_, '_> {
     /// The prompt that is read before all others in this window, if it is not
     /// the shortest. A small question need not wait for a long one, but the
     /// long one must get on too.
-    fn reader(&mut self) -> Option<usize> {
+    fn reader(&self) -> Option<usize> {
         let first = self.active.iter().position(|a| a.left() > 0)?;
-        self.windows += 1;
-        (self.windows % 4 == 0).then_some(first)
+        (self.windows % 4 == 3).then_some(first)
     }
 
     /// One window with rows of every request that can go on. An error here
@@ -115,9 +115,15 @@ impl Schedule<'_, '_> {
                 ),
             })
             .collect();
-        let mut grants = allot(&demand, first, lane.table.charge().envelope.tokens)?;
-        // Proposals would be dropped while a prompt still has to be read.
-        let reading = self.active.iter().zip(&grants).any(|(a, &n)| a.left() > n);
+        let mut grants = allot(&demand, first, self.answered, lane.table.charge().envelope.tokens)?;
+        let answers = demand.iter().zip(&grants);
+        if answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0) {
+            self.answered += 1;
+        } else {
+            // Also when a picture has to be encoded first: the answers go on.
+            self.answered = 0;
+            self.windows += 1;
+        }
 
         for i in 0..self.active.len() {
             let Active { turn, place } = &mut self.active[i];
@@ -190,11 +196,7 @@ impl Schedule<'_, '_> {
                         (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
-                draft: if reading {
-                    0
-                } else {
-                    place.depth.min(far).min(turn.left().saturating_sub(2))
-                },
+                draft: place.depth.min(far).min(turn.left().saturating_sub(2)),
             };
             // Only this request ends; the others run in the next window.
             if let Err(error) = lane.graph.validate(&next) {
@@ -288,6 +290,7 @@ pub(super) fn run(
         waiting: Vec::new(),
         active: Vec::new(),
         windows: 0,
+        answered: 0,
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();

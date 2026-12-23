@@ -72,15 +72,13 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Forward routes that have no folded form: with any of them a prompt
-/// prefill keeps its two forwards. GLP steering writes the residual stream
-/// between layers, the dump-bisect instrument downloads per-layer tensors,
-/// and the dense-Q split profile commits each FFN stage on its own; none of
-/// the three is split at the prompt boundary. And a forward that does not
+/// prefill keeps its two forwards. The dump-bisect instrument downloads
+/// per-layer tensors and the dense-Q split profile commits each FFN stage on
+/// its own; neither is split at the prompt boundary. And a forward that does not
 /// recycle its pooled scratch at a layer's host wait may not pool a folded
 /// or joint forward's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UnfoldedRoutes {
-    pub(crate) glp_bound: bool,
     pub(crate) dump_bisect: bool,
     pub(crate) dense_q_split_profile: bool,
     /// `HF2Q_MM_ID_ROUTING_THRESHOLD` is set (any value, as for the shared
@@ -106,8 +104,7 @@ pub(crate) fn moe_route_override() -> bool {
 
 impl UnfoldedRoutes {
     pub(crate) fn any(self) -> bool {
-        self.glp_bound
-            || self.dump_bisect
+        self.dump_bisect
             || self.dense_q_split_profile
             || self.scratch_reset_off
     }
