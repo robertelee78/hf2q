@@ -9,6 +9,7 @@ use mlx_native::{
         dense_matvec_f32_rows::dispatch_dense_matvec_f32_rows,
         dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params},
         dense_mm_f32_f32::{dense_matmul_f32_f32_tensor, DenseMmF32F32Params},
+        glp_projection::GLP_PROJECTION_SHADER_SOURCE,
         quantized_matmul_ggml::{
             quantized_matmul_ggml, quantized_matmul_ggml_column_invariant_mma,
             GgmlQuantizedMatmulParams,
@@ -122,10 +123,10 @@ impl Pass<'_, '_> {
         self.encoder.memory_barrier();
     }
 
-    pub fn run(
+    pub fn run<const N: usize>(
         &mut self,
         name: &'static str,
-        params: [usize; 4],
+        params: [usize; N],
         buffers: &[(u64, &B, usize)],
         size: Size,
     ) -> Result<()> {
@@ -133,10 +134,11 @@ impl Pass<'_, '_> {
             device, registry, ..
         } = &mut *self.gpu;
         if !registry.is_cached(name) {
-            registry.register_source(name, SOURCE);
+            let glp = name.starts_with("glp_");
+            registry.register_source(name, if glp { GLP_PROJECTION_SHADER_SOURCE } else { SOURCE });
         }
         let params = params.map(|p| p as u32);
-        let mut args = vec![(0, KernelArg::Bytes(bytemuck::cast_slice(&params)))];
+        let mut args = vec![(0, KernelArg::Bytes(bytemuck::cast_slice(params.as_slice())))];
         args.extend(buffers.iter().map(|&(i, b, at)| {
             (i, KernelArg::BufferWithOffset(b, b.byte_offset() + (at * b.dtype().size_of()) as u64))
         }));

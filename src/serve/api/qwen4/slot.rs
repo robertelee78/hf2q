@@ -5,8 +5,9 @@
 //! and media give equal state, so no client id is needed and any conversation
 //! may start from another one's prefix.
 use crate::inference::models::qwen4exp::cache::{
-    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Token,
+    ledger, whole, Archive, Backend, Cache, Identity, Journal, Mark, Plan, Precision, Stash, Steering, Token,
 };
+use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::inference::models::qwen4exp::files;
 use crate::serve::qwen4_admission::{Runtime, MARKS};
 use anyhow::{Context, Result};
@@ -30,6 +31,20 @@ pub(super) struct Slot {
     turn: bool,
     busy: bool,
     used: u64,
+}
+
+/// Rows computed under one steering are never read under another.
+fn steering(glp: &AdmittedStandard) -> Vec<Steering> {
+    let file = glp.standard();
+    glp.layers()
+        .map(|layer| Steering {
+            layer,
+            site: file.hook as u32,
+            mode: file.mode as u32,
+            dose_bits: glp.alpha().to_bits(),
+            vector: glp.cache_identity(),
+        })
+        .collect()
 }
 
 /// Rows to allocate for a conversation of `rows` rows.
@@ -238,7 +253,7 @@ impl Conversations {
                 sampling: Sha256::digest(b"qwen4exp.e2.fresh-decoder").into(),
                 native_mtp: model.draft,
                 external_draft: None,
-                steering: Vec::new(),
+                steering: runtime.glp.as_ref().map_or_else(Vec::new, steering),
                 graft: None,
                 extensions: Vec::new(),
                 packed: false,

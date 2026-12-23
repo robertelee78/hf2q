@@ -6,11 +6,10 @@ const PAGE: u64 = 16 << 10;
 const HEAD: u64 = 201_024 * 2304 * 2;
 
 // Synthetic pressure fixture; no claim about C2 file sizes or host readiness.
-fn bank(bundled: bool) -> Bank {
+fn bank() -> Bank {
     Bank {
         weights: 17 << 30,
         head: HEAD,
-        draft: if bundled { 640 << 20 } else { 0 },
         page_cache: 20 << 30,
         staging: 512 << 10,
         largest: HEAD,
@@ -38,7 +37,7 @@ fn take(ledger: &Arc<Ledger>, plan: Plan, sample: Sample) -> Result<Lease> {
 #[test]
 fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()> {
     for capacity in [1, 1024, 1025, 8192, 8194] {
-        let plan = Plan::build(bank(false), capacity, 1, PAGE)?;
+        let plan = Plan::build(bank(), capacity, 1, PAGE)?;
         let global = 16 * (2048 * capacity as u64).next_multiple_of(PAGE);
         let local = 40 * 4096 * 1024;
         let conv = 48 * (2 * PAGE + 2 * 2 * PAGE);
@@ -47,24 +46,18 @@ fn every_root_rounded_even_for_short_global_prefix_and_local_wrap() -> Result<()
         assert_eq!(o.conv, conv);
         assert_eq!(o.checkpoints, global + local + conv + PAGE);
         let journal = (48_u64 * (4 * 1024 + 2 * 2304) * 2).next_multiple_of(PAGE);
-        assert_eq!(o.pending, 9 * journal + (48 * 13 + 8 * 2) * PAGE);
+        assert_eq!(o.pending, 2 * journal);
     }
-    let short = Plan::build(bank(false), 1024, 1, PAGE)?;
-    let split = Plan::build(bank(false), 1025, 1, PAGE)?;
-    assert_eq!(split.owners.scratch - short.owners.scratch, 9 * 2 * PAGE);
-    let tiled = Plan::build(bank(false), 8192, 1, PAGE)?;
+    let short = Plan::build(bank(), 1024, 1, PAGE)?;
+    let tiled = Plan::build(bank(), 8192, 1, PAGE)?;
     let prompt = (128_u64 * 8 * 24 * 130 * 4).next_multiple_of(PAGE);
-    let decoder = (8_u64 * 24 * 130 * 4).next_multiple_of(PAGE);
-    assert_eq!(
-        tiled.owners.scratch - short.owners.scratch,
-        9 * decoder + prompt
-    );
+    assert_eq!(tiled.owners.scratch - short.owners.scratch, prompt);
     Ok(())
 }
 
 #[test]
 fn image_placement_needs_room_for_encoded_queue_and_shared_decoder_and_tower() -> Result<()> {
-    let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
+    let mut plan = Plan::build(bank(), 8192, 4, PAGE)?;
     let mut host = idle();
     host.available = host.physical.div_ceil(8) + plan.charge;
     let limits = Limits::new(host, 0);
@@ -81,7 +74,7 @@ fn image_placement_needs_room_for_encoded_queue_and_shared_decoder_and_tower() -
 
 #[test]
 fn serving_must_reserve_glp_before_placing_the_bank() -> Result<()> {
-    let mut plan = Plan::build(bank(false), 8192, 4, PAGE)?;
+    let mut plan = Plan::build(bank(), 8192, 4, PAGE)?;
     plan.add_vision(8)?;
     let mut host = idle();
     host.available = host.physical.div_ceil(8) + plan.charge;
@@ -102,13 +95,13 @@ fn single_and_multi_lane_plans_charge_shared_bank_once() -> Result<()> {
         ..idle()
     };
     let limits = Limits::new(roomy, 0);
-    let wide = Plan::build(bank(false), 1 << 20, 1, PAGE)?;
+    let wide = Plan::build(bank(), 1 << 20, 1, PAGE)?;
     limits.check(roomy, &wide)?;
     assert_eq!(wide.largest_buffer, 1 << 31);
     assert_eq!(wide.owners.target_kv, (32 << 30) + (160 << 20));
-    let one = Plan::build(bank(false), 131_072, 1, PAGE)?;
+    let one = Plan::build(bank(), 131_072, 1, PAGE)?;
     for slots in 2..=8 {
-        let multi = Plan::build(bank(false), 131_072, slots, PAGE)?;
+        let multi = Plan::build(bank(), 131_072, slots, PAGE)?;
         limits.check(roomy, &multi)?;
         assert_eq!(multi.owners.weights, one.owners.weights);
         assert_eq!(multi.owners.target_kv, one.owners.target_kv * slots as u64);
@@ -117,43 +110,12 @@ fn single_and_multi_lane_plans_charge_shared_bank_once() -> Result<()> {
             multi.owners.checkpoints,
             one.owners.checkpoints * slots as u64
         );
-        assert_eq!(multi.owners.scratch, one.owners.scratch * slots as u64);
-        let beyond = Plan::build(bank(false), 131_073, slots, PAGE)?;
+        let beyond = Plan::build(bank(), 131_073, slots, PAGE)?;
         limits.check(roomy, &beyond)?;
     }
-    let large = Plan::build(bank(false), 1 << 20, 4, PAGE)?;
+    let large = Plan::build(bank(), 1 << 20, 4, PAGE)?;
     assert!(Limits::new(idle(), 0).check(idle(), &large).is_err());
     limits.check(roomy, &large)?;
-    Ok(())
-}
-
-#[test]
-fn global_draft_history_and_its_checkpoint_grow_beyond_the_local_window() -> Result<()> {
-    let target = Plan::build(bank(false), 131_072, 4, PAGE)?;
-    let draft = Plan::build(bank(true), 131_072, 4, PAGE)?;
-    let longer = Plan::build(bank(true), 131_080, 4, PAGE)?;
-    Limits::new(idle(), 0).check(idle(), &draft)?;
-    assert_eq!(draft.owners.draft_kv, 4 * 4096 * (131_072 + 2048));
-    assert_eq!(longer.owners.draft_kv - draft.owners.draft_kv, 4 * 4096 * 8);
-    assert_eq!(
-        longer.owners.checkpoints - draft.owners.checkpoints,
-        4 * (32768 + 4096) * 8
-    );
-    assert!(draft.owners.checkpoints > target.owners.checkpoints + draft.owners.draft_kv);
-    assert!(draft.owners.pending > target.owners.pending);
-    assert!(draft.charge > target.charge + draft.owners.draft + 2 * draft.owners.draft_kv);
-    let ledger = Ledger::new();
-    let charge = draft.charge;
-    let limit = Sample {
-        recommended: charge - 1,
-        ..idle()
-    };
-    assert!(take(&ledger, Plan::build(bank(true), 131_072, 4, PAGE)?, limit).is_err());
-    assert_eq!(ledger.total(), 0);
-    let lease = take(&ledger, draft, idle())?;
-    assert_eq!(ledger.total(), charge);
-    drop(lease);
-    assert_eq!(ledger.total(), 0);
     Ok(())
 }
 
@@ -170,12 +132,12 @@ fn overflow_is_not_a_saturated_commitment() {
         (1, 1, 4095),
         (1, 1, 1 << 63),
     ] {
-        assert!(Plan::build(bank(false), capacity, slots, page).is_err());
+        assert!(Plan::build(bank(), capacity, slots, page).is_err());
     }
-    let mut huge = bank(false);
+    let mut huge = bank();
     huge.weights = u64::MAX - HEAD;
     assert!(Plan::build(huge, 1, 1, PAGE).is_err());
-    let mut overflow = bank(false);
+    let mut overflow = bank();
     overflow.page_cache = u64::MAX;
     assert!(Plan::build(overflow, 1, 1, PAGE).is_err());
 }
@@ -183,7 +145,7 @@ fn overflow_is_not_a_saturated_commitment() {
 #[test]
 fn exact_fit_and_each_one_byte_shortfall_are_transactional() -> Result<()> {
     let ledger = Ledger::new();
-    let plan = || Plan::build(bank(false), 8194, 4, PAGE);
+    let plan = || Plan::build(bank(), 8194, 4, PAGE);
     let bytes = plan()?.charge;
     let physical = (bytes * 8).div_ceil(7);
     let exact = Sample {
@@ -235,7 +197,7 @@ fn exact_fit_and_each_one_byte_shortfall_are_transactional() -> Result<()> {
 #[test]
 fn competing_load_forces_live_resample_and_never_leaks() -> Result<()> {
     let ledger = Ledger::new();
-    let plan = Plan::build(bank(false), 2048, 1, PAGE)?;
+    let plan = Plan::build(bank(), 2048, 1, PAGE)?;
     let mut peer = None;
     let mut calls = 0;
     let result = acquire(&ledger, Path::new("target"), "test", plan, || {
@@ -267,7 +229,7 @@ fn competing_load_forces_live_resample_and_never_leaks() -> Result<()> {
 #[test]
 fn simultaneous_readings_overlap_but_growth_and_swap_are_not_credited() -> Result<()> {
     let ledger = Ledger::new();
-    let lease = take(&ledger, Plan::build(bank(false), 2048, 1, PAGE)?, idle())?;
+    let lease = take(&ledger, Plan::build(bank(), 2048, 1, PAGE)?, idle())?;
     let report = &lease.report;
     let both = Sample {
         allocated: report.plan.charge,
@@ -309,13 +271,10 @@ fn verified_memory_matrix() -> Result<()> {
         (4, &[2048, 8192, 131_072, 1_048_576][..]),
     ] {
         for &capacity in contexts {
-            for bundled in [false, true] {
-                let plan = Plan::for_set(&set, capacity, slots, before.page, bundled)?;
-                let refusal = limits.check(before, &plan).err().map(|e| e.to_string());
-                assert_eq!(plan.bundled, bundled);
-                assert_eq!(plan.owners.commitment()?.total(), plan.charge);
-                matrix.push(json!({"plan":plan, "resource_refusal":refusal}));
-            }
+            let plan = Plan::for_set(&set, capacity, slots, before.page)?;
+            let refusal = limits.check(before, &plan).err().map(|e| e.to_string());
+            assert_eq!(plan.owners.commitment()?.total(), plan.charge);
+            matrix.push(json!({"plan":plan, "resource_refusal":refusal}));
         }
     }
     let lease = reserve(&device, &path, &set, 2048, 1, &Route::Serial)?;
@@ -354,7 +313,7 @@ fn unsettled_queue_strands_the_whole_charge() -> Result<()> {
     use crate::inference::device_settle::{fault, take_thread_unsettled};
     let d = MlxDevice::new()?;
     let ledger = Ledger::new();
-    let lease = take(&ledger, Plan::build(bank(false), 1024, 1, PAGE)?, idle())?;
+    let lease = take(&ledger, Plan::build(bank(), 1024, 1, PAGE)?, idle())?;
     let charge = lease.report.plan.charge;
     let queue = Queue::new(&d, Some(&lease));
     drop(lease);
@@ -376,7 +335,7 @@ fn failed_worker_never_submits_a_teardown_fence() -> Result<()> {
     let d = MlxDevice::new()?;
     for failed in [false, true] {
         let ledger = Ledger::new();
-        let lease = take(&ledger, Plan::build(bank(false), 1024, 1, PAGE)?, idle())?;
+        let lease = take(&ledger, Plan::build(bank(), 1024, 1, PAGE)?, idle())?;
         let charge = lease.report.plan.charge;
         let queue = Queue::new(&d, Some(&lease));
         let result = queue.supervise(|| {
