@@ -79,16 +79,12 @@ impl Routes {
         self.speculation.source == RouteSource::Default && self.speculation.value
     }
 
-    pub fn exclusion(
-        self,
-        graft: bool,
-        persistent: bool,
-    ) -> Option<&'static str> {
+    pub fn exclusion(self, graft: bool) -> Option<&'static str> {
         if !self.automatic_draft() {
             return None;
         }
-        if graft || persistent {
-            return Some("modifiers-or-persistence-not-qualified");
+        if graft {
+            return Some("graft-not-qualified");
         }
         if !g6::retained() {
             return Some("needs-retained-references");
