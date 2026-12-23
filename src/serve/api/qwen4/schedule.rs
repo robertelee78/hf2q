@@ -162,6 +162,12 @@ impl Schedule<'_, '_> {
         }
 
         let mut caches = lane.conversations.caches();
+        // Rows of one request take time from the others, so several look less
+        // far ahead: three tokens for two of them, one for four.
+        let far = match grants.iter().filter(|&&n| n > 0).count() {
+            1 => PROPOSALS,
+            n => 5 - n,
+        };
         let mut order = Vec::with_capacity(grants.len());
         let mut lanes = Vec::with_capacity(grants.len());
         let mut turns = Vec::with_capacity(grants.len());
@@ -188,7 +194,7 @@ impl Schedule<'_, '_> {
                 draft: if reading {
                     0
                 } else {
-                    place.depth.min(left.saturating_sub(2))
+                    place.depth.min(far).min(left.saturating_sub(2))
                 },
             });
             order.push(i);
