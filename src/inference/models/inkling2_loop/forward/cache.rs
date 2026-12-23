@@ -20,7 +20,7 @@ fn extend(prefix: [u8; 32], token: u32) -> [u8; 32] {
 fn extend_image(prefix: [u8; 32], digest: [u8; 32]) -> [u8; 32] {
     Sha256::new()
         .chain_update(prefix)
-        .chain_update(b"image-row/v1\0")
+        .chain_update(b"image-row/v2\0")
         .chain_update(digest)
         .finalize()
         .into()

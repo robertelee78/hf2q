@@ -49,7 +49,7 @@ pub mod mmproj_weights;
 pub mod pipeline;
 pub mod preprocess;
 pub mod qwen4;
-mod resize_bicubic;
+pub(crate) mod resize_bicubic;
 pub mod vit;
 pub mod vit_dump;
 pub mod vit_gpu;

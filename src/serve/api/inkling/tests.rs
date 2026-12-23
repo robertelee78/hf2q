@@ -42,7 +42,7 @@ fn reject_dangling_results_and_unsupported_media_even_alongside_text() {
         json!({"role":"user", "content":[{"type":"text","text":"look"},{"type":"video_url"}]}),
     ] {
         let chat: Chat = serde_json::from_str(&json!({"messages":[message]}).to_string()).unwrap();
-        assert!(chat.image_urls(8).unwrap().is_none());
+        assert!(chat.image_urls().is_none());
     }
 }
 

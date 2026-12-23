@@ -147,9 +147,9 @@ impl Tower {
         Ok(resources)
     }
 
-    /// Standard separate mmproj artifact. Identity is supplied by the already
-    /// admitted text owner; no filename, source hash, receipt or C2 bundle gate.
-    pub fn from_public(file: &GgufFile, target_identity: &str) -> Result<Self> {
+    /// Standard separate mmproj artifact. `identity` is that of its
+    /// weights; no filename, source hash, receipt or C2 bundle gate.
+    pub fn from_public(file: &GgufFile, identity: &str) -> Result<Self> {
         Self::public_resources(file, 0)?;
         let ctx = Compute::new()?;
         let mut rounded = 0;
@@ -195,7 +195,7 @@ impl Tower {
             });
         }
         let mut result = Self {
-            identity: target_identity.into(),
+            identity: identity.into(),
             rounded_tensors: 0,
             dims: OFFICIAL,
             patch,

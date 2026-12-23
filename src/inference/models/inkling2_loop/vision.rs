@@ -20,7 +20,7 @@ use mlx_native::{GgufFile, MlxBuffer, MlxDevice};
 use crate::convert::arch::inkling2_loop::VerifiedSet;
 use crate::core::split_artifact::resolve_split_bundle;
 use attention::{attend, Rotary};
-pub(crate) use image::{largest_buffer, serving_bytes};
+pub(crate) use image::{largest_buffer, on_checkerboard, serving_bytes};
 pub use image::{Batch, Image};
 use math::{bf, gelu, vector, Compute, Linear, Norm, Trace};
 
@@ -182,9 +182,19 @@ pub struct Tower {
 }
 
 impl Tower {
-    /// Exact C2 text-set identity to require at the splice boundary.
-    pub fn identity(&self) -> &str {
-        &self.identity
+    /// Change it with any kernel or rounding of the tower: rows with equal keys
+    /// are taken as equal without comparing them.
+    const ARITHMETIC: &'static str = "inkling2-tower-v1";
+
+    /// Names the rows this tower makes of a picture with these pixels.
+    pub(crate) fn key(&self, pixels: [u8; 32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(Self::ARITHMETIC)
+            .chain_update(&self.identity)
+            .chain_update(pixels)
+            .finalize()
+            .into()
     }
 
     /// Aggregate with the target and drafter into one startup precision report.
