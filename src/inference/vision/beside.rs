@@ -28,22 +28,23 @@ pub(crate) fn directories(model: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Most neighbours are text models with large vocabularies. Their first bytes
-/// already name another architecture, so skip reading the rest.
-fn may_be_projector(path: &Path) -> bool {
-    let mut head = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head));
-    read.is_ok() && head_of_projector(&head)
+/// Whether the first bytes of a GGUF name the architecture of projectors.
+/// Most neighbours are text models with large vocabularies, and their first
+/// bytes already name another one. `None` when they name nothing.
+pub(crate) fn declared(head: &[u8]) -> Option<bool> {
+    let key = b"general.architecture\x08\0\0\0";
+    if !head.starts_with(b"GGUF") {
+        return Some(false);
+    }
+    let at = head.windows(key.len()).position(|bytes| bytes == key)?;
+    let value = head.get(at + key.len()..)?;
+    Some(value.starts_with(b"\x04\0\0\0\0\0\0\0clip"))
 }
 
-pub(crate) fn head_of_projector(head: &[u8]) -> bool {
-    let key = b"general.architecture\x08\0\0\0";
-    let value = head
-        .windows(key.len())
-        .position(|bytes| bytes == key)
-        .and_then(|at| head.get(at + key.len()..));
-    head.starts_with(b"GGUF")
-        && value.is_none_or(|value| value.starts_with(b"\x04\0\0\0\0\0\0\0clip"))
+fn declared_in(path: &Path) -> Option<bool> {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(4096).read_to_end(&mut head));
+    read.map_or(Some(false), |_| declared(&head))
 }
 
 fn width(gguf: &GgufFile, tensor: &str) -> Option<usize> {
@@ -80,7 +81,7 @@ pub(crate) fn files(dir: &Path, model: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) && p.is_file())
-        .filter(|p| p != model && may_be_projector(p))
+        .filter(|p| p != model && declared_in(p) != Some(false))
         .collect();
     paths.sort();
     paths
@@ -90,6 +91,10 @@ pub(crate) fn files(dir: &Path, model: &Path) -> Vec<PathBuf> {
 /// named, because another one may be chosen in its place.
 pub(crate) fn open(path: &Path) -> Option<GgufFile> {
     let skipped = |reason: &str| {
+        // A shard or a table of a text model is no loss.
+        if declared_in(path) != Some(true) {
+            return;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         tracing::warn!("skipped {name}: {reason}");
     };

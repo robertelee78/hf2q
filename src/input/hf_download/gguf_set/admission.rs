@@ -135,7 +135,7 @@ pub(in crate::input::hf_download) fn projector_header(
     path: &std::path::Path,
 ) -> Result<bool> {
     let mut bytes = fetch(file, 0, FIRST_READ.min(file.bytes))?;
-    if !beside::head_of_projector(&bytes) {
+    if beside::declared(&bytes) == Some(false) {
         return Ok(false);
     }
     match split::header_len(&bytes) {
