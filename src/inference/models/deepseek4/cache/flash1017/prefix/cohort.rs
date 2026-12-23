@@ -3,7 +3,9 @@
 
 use std::ops::Range;
 
-use crate::inference::models::deepseek4::flash1017::{Draft, Flight, ImageSpan, SpanRead};
+use crate::inference::models::deepseek4::flash1017::{
+    Draft, Flight, ImageSpan, SpanRead, MIN_SLICE,
+};
 
 use anyhow::{ensure, Context, Result};
 
@@ -430,8 +432,8 @@ impl Cohort {
         let remaining = pending.remaining_after(span.len());
         // The same width that the worker will offer from the next cursor.
         let ahead = match self.model.encode_group(self.max_rows, remaining) {
-            Some(rows) => span.end..span.end + rows,
-            None => 0..0,
+            Some(rows) if rows >= MIN_SLICE => span.end..span.end + rows,
+            _ => 0..0,
         };
         let logits = self.model.prefill_slice(
             slot,

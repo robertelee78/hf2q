@@ -7,6 +7,9 @@ use super::super::super::{
 };
 use super::*;
 
+/// Narrower spans take the ordinary path, which reads its own rows.
+pub(crate) const MIN_SLICE: usize = 512;
+
 pub(crate) struct Flight {
     revision: u64,
     slot: usize,
@@ -92,7 +95,7 @@ impl Flash1017 {
         }
         let mut next = self.selection(ahead.len())?;
         ensure!(
-            self.can_interleave() && (512..=8192).contains(&rows),
+            self.can_interleave() && (MIN_SLICE..=8192).contains(&rows),
             "not a wide served prefill"
         );
         draft.check_target(self)?;

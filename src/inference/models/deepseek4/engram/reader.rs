@@ -557,7 +557,6 @@ impl EngramReader {
                 }
             }
         }
-        self.cancellation.cancelled.store(false, Ordering::Release);
         #[cfg(test)]
         self.cancellation
             .completed_reads
@@ -635,6 +634,9 @@ impl EngramReader {
             }
         }
         self.pending = false;
+        // Every worker has seen it. Clearing it here, not when a job starts,
+        // keeps a cancellation that arrives while the job is being prepared.
+        self.cancellation.cancelled.store(false, Ordering::Release);
         if cancel || failure.is_some() || cancelled {
             self.shutdown_lanes();
         }

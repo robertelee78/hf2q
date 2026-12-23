@@ -5,7 +5,7 @@ use super::*;
 mod step;
 #[path = "deepseek41/choice.rs"]
 mod choice;
-use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan};
+use crate::inference::models::deepseek4::flash1017::{Draft, ImageSpan, MIN_SLICE};
 use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};

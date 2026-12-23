@@ -65,7 +65,7 @@ impl Worker {
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
             // prompt that arrives. One agent's own short turns stay whole.
-            let divide = if live > 0 { 512 } else { 4096 };
+            let divide = if live > 0 { MIN_SLICE } else { 4096 };
             if slot.prompt.sliced() || span.as_ref().is_some_and(|s| s.len() >= divide)
             {
                 let span = span.context("lost interrupted prompt span")?;

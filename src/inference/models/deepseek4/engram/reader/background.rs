@@ -29,9 +29,6 @@ impl EngramReader {
         let token = Arc::clone(&cancellation);
         let thread = thread::Builder::new().spawn(move || {
             let mut reader = Self::allocate(file, decoder, source, config)?;
-            if token.is_cancelled() {
-                return Err(EngramReadError::Cancelled);
-            }
             reader.cancellation = token;
             reader.gather(&rows)?;
             Ok(reader)
@@ -59,10 +56,12 @@ impl BackgroundRead {
 }
 
 impl Drop for BackgroundRead {
-    /// An abandoned read stops at its next row and frees its own staging.
+    /// An abandoned read stops at its next row. Its staging must be free
+    /// before another read may take its place in the admitted allowance.
     fn drop(&mut self) {
-        if self.thread.is_some() {
+        if let Some(thread) = self.thread.take() {
             self.cancellation.cancel();
+            let _ = thread.join();
         }
     }
 }

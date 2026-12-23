@@ -2,19 +2,20 @@
 """Send bursts of long prompts to a running hf2q server; print first-token times.
 
   hf2q serve ... &
-  scripts/flash1214_burst.py --seed 1 one shared distinct mixed
+  scripts/flash1214_burst.py --seed 1 mixed
 
 one       one prompt (18K opening + 2K ending)
 shared    four agents, the same opening, different endings, within 1 s
 distinct  four agents, nothing in common, within 1 s
-mixed     a 60K prompt alone, then another that a short prompt interrupts;
-          --running N agents write throughout, --shorts N short prompts follow
-          one another, --short-tokens N sets their size
+alone     a 60K prompt while --running N agents write
+mixed     the same 60K prompt, interrupted by --shorts N short prompts, one
+          after another, of --short-tokens N each
 
 The same seed always gives the same prompts. For a before/after comparison,
 restart the server between runs and use the same seed: `text` is a digest of
 each greedy reply and must not change. On a server that is still up, use a new
-seed, or the prompts will already be cached.
+seed, or the prompts will already be cached. `alone` and `mixed` read the
+same prompt, so each needs its own fresh server.
 """
 import argparse
 import hashlib
@@ -118,17 +119,27 @@ def agent(args, name, opening, ending):
                 words(f"{args.seed}-{ending}", 2000) + "\n\nWhich word above is the most common?")
 
 
-def reading(args, name, runners, shorts):
-    """Read one 60K prompt; return it, the shorts and the runners' worst gap."""
-    long = Call(args, name, "Answer briefly.",
-                words(f"{args.seed}-{name}", 60000) + "\n\nWhich word above is the most common?")
+def worst_gap(runner, start, end):
+    """The longest silence that overlaps the interval, even if it is all of it."""
+    while runner.is_alive() and runner.times[-1] <= end:
+        time.sleep(0.01)
+    times = list(runner.times)
+    if runner.error or times[-1] <= end:
+        raise SystemExit(f"{runner.label} stopped before the long prompt was read: {runner.error}")
+    return max(b - a for a, b in zip(times, times[1:]) if b > start and a < end)
+
+
+def reading(args, runners, shorts):
+    """Read one 60K prompt; print it, the shorts and the runners' worst gap."""
+    long = Call(args, "long", "Answer briefly.",
+                words(f"{args.seed}-long", 60000) + "\n\nWhich word above is the most common?")
     long.start()
     done = []
     if shorts:
         time.sleep(3)
     for i in range(shorts):
         short = Call(args, f"short {i + 1}", "Answer briefly.",
-                     words(f"{args.seed}-{name}-short-{i}", args.short_tokens)
+                     words(f"{args.seed}-long-short-{i}", args.short_tokens)
                      + "\n\nName one word from above.", reply=16)
         short.start()
         short.join()
@@ -136,20 +147,15 @@ def reading(args, name, runners, shorts):
     long.join()
     for call in [long, *done]:
         call.report()
-    end = long.times[0]
-    gap = 0.0
-    for runner in runners:
-        if runner.error or not runner.is_alive():
-            raise SystemExit(f"{runner.label} stopped before the long prompt was read: {runner.error}")
-        seen = [t for t in list(runner.times) if long.sent <= t <= end]
-        gap = max([gap] + [b - a for a, b in zip(seen, seen[1:])])
+    if (long.usage.get("prompt_tokens_details") or {}).get("cached_tokens"):
+        raise SystemExit("the long prompt was already cached: restart the server")
     if runners:
+        gap = max(worst_gap(runner, long.sent, long.times[0]) for runner in runners)
         print(f"  worst gap in a running agent {gap * 1000:.0f} ms")
-    return long
 
 
-def mixed(args):
-    print(f"60K prompt, {args.running} running agents, {args.shorts} short prompts")
+def long_prompt(args, shorts):
+    print(f"60K prompt, {args.running} running agents, {shorts} short prompts")
     runners = [
         Call(args, f"runner {i + 1}", "You are a novelist.",
              f"Write chapter {i + 1} of a very long novel. Do not stop early.", reply=12000)
@@ -159,9 +165,7 @@ def mixed(args):
         runner.start()
     for runner in runners:
         runner.first.wait()
-    alone = reading(args, "long alone", runners, 0)
-    passed = reading(args, "long", runners, args.shorts)
-    print(f"  long prompt first token {100 * (passed.ttft() / alone.ttft() - 1):+.1f}% against alone")
+    reading(args, runners, shorts)
     # Leaving ends the runners: they are daemon threads, so the server sees
     # their connections close.
 
@@ -169,7 +173,7 @@ def mixed(args):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("scenario", nargs="+", choices=["one", "shared", "distinct", "mixed"])
+    parser.add_argument("scenario", nargs="+", choices=["one", "shared", "distinct", "alone", "mixed"])
     parser.add_argument("--url", default="http://127.0.0.1:8081")
     parser.add_argument("--model", help="default: the first model the server lists")
     parser.add_argument("--seed", default="1")
@@ -192,7 +196,7 @@ def main():
             burst(args, "four 20K prompts, distinct openings",
                   [agent(args, f"agent {i}", f"own-{i}", f"own-end-{i}") for i in range(1, 5)])
         else:
-            mixed(args)
+            long_prompt(args, args.shorts if scenario == "mixed" else 0)
 
 
 if __name__ == "__main__":
