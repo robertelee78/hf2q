@@ -5453,7 +5453,7 @@ impl Engine {
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.inner.tokenizer
     }
-    pub(in crate::serve) fn tokenize_v41(
+    pub(super) fn tokenize_v41(
         &self,
         prompt: &crate::core::deepseek_v41_encoding::EncodedPrompt,
     ) -> Result<Vec<u32>> {

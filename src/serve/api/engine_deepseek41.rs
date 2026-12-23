@@ -56,11 +56,11 @@ pub(crate) fn glp_target(
     crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
 }
 
-/// Whether this host would draft, and has no drafter for the model yet.
+/// Whether this host would draft, and none lies beside the model yet.
 pub(crate) fn wants_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
     std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").is_none_or(|v| v != "off")
         && g6::host_matches()
-        && artifact::find_drafter(gguf, first_shard).is_none()
+        && artifact::drafter_beside(gguf, first_shard).is_none()
 }
 
 /// Check the reservation before HTTP stream gates and again at worker

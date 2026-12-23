@@ -2,7 +2,7 @@
 //! A descriptor, portable manifest or canonical first shard must select the
 //! same complete C5 generation. A local declaration is not authentication.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::{
@@ -492,13 +492,49 @@ fn selected_bundle(gguf: &GgufFile, path: &Path, cfg: &Deepseek4Config) -> Resul
     Ok(bundle)
 }
 
-/// A drafter published separately, next to the model or in a `dspark` folder.
-/// Its tensors say what it is; the name only orders several of them.
+/// A drafter published separately: beside the model, else one that this
+/// machine already holds. Its tensors say what it is; the name only orders
+/// several of them.
 pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Companion> {
+    if let Some((path, draft)) = drafter_beside(text, first_shard) {
+        tracing::info!(path = %path.display(), "using the DSpark drafter beside the model");
+        return Some(draft);
+    }
+    // Any drafter of this checkpoint fits, whoever published it.
+    let folders = |parent: PathBuf| {
+        std::fs::read_dir(parent).into_iter().flatten().filter_map(|entry| Some(entry.ok()?.path()))
+    };
+    let mut cached: Vec<_> = folders(crate::input::hf_download::hf_hub_cache_dir())
+        .flat_map(|repository| folders(repository.join("snapshots")))
+        .flat_map(|snapshot| [snapshot.join("dspark"), snapshot])
+        .collect();
+    cached.sort();
+    let (path, draft) = first_drafter(text, cached, |_, _| ())?;
+    tracing::info!(
+        target: crate::inference::models::route_default::AUDIT_TARGET,
+        "no usable drafter lies beside the model; using {} from this machine",
+        path.display()
+    );
+    Some(draft)
+}
+
+/// Next to the model or in a `dspark` folder.
+pub(super) fn drafter_beside(text: &GgufFile, first_shard: &Path) -> Option<(PathBuf, Companion)> {
     let folders: Vec<_> = crate::inference::gguf_storage::companion_folders(first_shard)
         .into_iter()
         .flat_map(|folder| [folder.join("dspark"), folder].into_iter().rev())
         .collect();
+    first_drafter(text, folders, |path, error| {
+        tracing::warn!("skipping drafter {}: {error:#}", path.display());
+    })
+}
+
+/// The first usable drafter in `folders`, in their order.
+fn first_drafter(
+    text: &GgufFile,
+    folders: Vec<PathBuf>,
+    skipped: impl Fn(&Path, anyhow::Error),
+) -> Option<(PathBuf, Companion)> {
     let mut found: Vec<_> = folders
         .iter()
         .filter_map(|folder| std::fs::read_dir(folder).ok())
@@ -518,12 +554,9 @@ pub(super) fn find_drafter(text: &GgufFile, first_shard: &Path) -> Option<Compan
     });
     found.dedup();
     found.into_iter().find_map(|path| match open_drafter(text, &path) {
-        Ok(draft) => {
-            tracing::info!(path = %path.display(), "using the DSpark drafter beside the model");
-            Some(draft)
-        }
+        Ok(draft) => Some((path, draft)),
         Err(error) => {
-            tracing::warn!("skipping drafter {}: {error:#}", path.display());
+            skipped(&path, error);
             None
         }
     })

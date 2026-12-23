@@ -864,7 +864,7 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
             if let Some(encoding) = deepseek_encoding::DeepseekEncoding::for_architecture(arch) {
                 tracing::info!("Detected architecture '{arch}' → routing to native path");
                 if encoding == deepseek_encoding::DeepseekEncoding::V41Flash1017 {
-                    return deepseek41_cli::cmd_generate(args);
+                    return deepseek41_cli::cmd_generate(args, &gguf_peek);
                 }
                 return deepseek4_cli::cmd_generate(args, gguf_peek);
             }
@@ -4863,8 +4863,9 @@ pub fn cmd_serve(
             );
             match fetched {
                 Ok(Some(path)) => tracing::info!(path = %path.display(), "DSpark drafter ready"),
-                Ok(None) => tracing::warn!("this repository has no DSpark drafter; replies will be slower"),
-                Err(error) => tracing::warn!("DSpark drafter not downloaded; replies will be slower: {error}"),
+                // The speed line names the drafter in use, or how to get one.
+                Ok(None) => {}
+                Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
         drop(report);

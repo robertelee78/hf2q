@@ -45,7 +45,10 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",
         "diagnostic-target" => "HF2Q_DEEPSEEK41_EXECUTION is diagnostic",
         "requires-1214-c9a-ultra-512g" => "this machine is not one the fast route is ready for",
-        "no-drafter" => "no DSpark drafter lies beside the model",
+        "no-drafter" => {
+            "this machine has no usable DSpark drafter for it; to get one: hf download \
+             unsloth/DeepSeek-V4.1-Flash-1214-GGUF dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+        },
         "drafter-unusable" => "its DSpark drafter cannot be used",
         "modifiers-or-persistence-not-qualified" => "--kv-graft and --kv-persist run without it",
         "needs-one-to-four-slots-and-retained-references" => "it needs a larger --ctx",

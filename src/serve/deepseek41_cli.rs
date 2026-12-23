@@ -4,12 +4,15 @@ use std::io::Write;
 
 use anyhow::{bail, ensure, Context, Result};
 
+use mlx_native::gguf::GgufFile;
+
 use super::api::engine::{Engine, EngineMode, SamplingParams};
 use super::api::schema::{ChatMessage, MessageContent};
 use super::api::sse::{DeltaKind, GenerationEvent};
 use crate::cli;
+use crate::core::deepseek_v41_encoding::V41PromptTokenizer;
 
-pub(super) fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
+pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: &GgufFile) -> Result<()> {
     ensure!(
         args.mmproj.is_none() && args.image.is_none(),
         "`hf2q generate` is text only for DeepSeek V4.1; use `hf2q serve` for images"
@@ -31,12 +34,20 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
     };
     let thinking = !args.no_thinking;
     let prompt = super::deepseek_encoding::encode_v41(&[message], None, thinking, None)?;
+    let (tokenizer, _) = crate::inference::models::deepseek4::admission::tokenizer(gguf)?;
+    let tokens = V41PromptTokenizer::for_embedded(tokenizer)?.encode(&prompt)?;
+    // Room for this one conversation leaves the most memory for the drafter.
+    let context = u32::try_from(tokens.len() + args.max_tokens)
+        .context("the prompt and --max-tokens are too long")?
+        .max(gguf.metadata_u32("deepseek41.attention.sliding_window").unwrap_or(0));
 
     let engine = super::load_engine(
         &args.model,
         &super::multi_model::EngineConfig {
             tokenizer_path: args.tokenizer.clone(),
             config_path: args.config.clone(),
+            requested_context: super::operator_settings::requested_context(Some(context), None)
+                .map_err(anyhow::Error::msg)?,
             queue_capacity: 1,
             engine_mode: EngineMode::SlotAware { max_slots: 1 },
             ..Default::default()
@@ -58,7 +69,6 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
         v41_options: Some(super::deepseek_encoding::v41_options(thinking, None)?),
         ..Default::default()
     };
-    let tokens = engine.tokenize_v41(&prompt)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
