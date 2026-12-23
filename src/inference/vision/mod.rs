@@ -55,7 +55,8 @@ pub mod vit_dump;
 pub mod vit_gpu;
 pub mod vit_gpu_qwen3vl;
 
-const MAX_ENCODED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// The largest accepted picture without compression, 8 bits and transparency.
+const MAX_ENCODED_IMAGE_BYTES: usize = (4 * preprocess::MAX_DECODED_IMAGE_PIXELS + (1 << 20)) as usize;
 
 #[allow(unused_imports)]
 pub use preprocess::{preprocess_rgb_chw, PreprocessConfig, GEMMA4_VISION_CONFIG};
@@ -119,7 +120,7 @@ pub enum ImageInput {
     },
     /// Local filesystem path.
     FilePath(PathBuf),
-    /// HTTP(S) URL — fetched at load time with a 10 s timeout + 20 MB cap.
+    /// HTTP(S) URL — fetched at load time with a 10 s timeout and the same size cap.
     HttpUrl(String),
 }
 
@@ -214,10 +215,9 @@ pub fn load_image_bytes(input: &ImageInput) -> Result<Vec<u8>> {
     }
 }
 
-/// Read a file with a 20 MB size cap — defensive cap that exceeds the
-/// biggest reasonable VLM input (a 4K JPEG is ~6 MB).
+/// Read a file of at most `MAX_ENCODED_IMAGE_BYTES`.
 fn read_file_bounded(p: &Path) -> Result<Vec<u8>> {
-    const MAX: u64 = 20 * 1024 * 1024;
+    const MAX: u64 = MAX_ENCODED_IMAGE_BYTES as u64;
     let meta = std::fs::metadata(p).map_err(|e| anyhow!("stat {}: {e}", p.display()))?;
     if meta.len() > MAX {
         return Err(anyhow!(
@@ -232,14 +232,14 @@ fn read_file_bounded(p: &Path) -> Result<Vec<u8>> {
 
 /// Fetch an HTTPS image URL via reqwest blocking, enforcing:
 ///   - 10-second total timeout (connect + transfer).
-///   - 20 MB response-body cap checked against Content-Length before download,
+///   - the same size cap as every other picture, checked against Content-Length before download,
 ///     then enforced again on the byte stream to guard against missing headers.
 ///
 /// The call runs inside `tokio::task::block_in_place` when a tokio runtime
 /// is active, so the axum executor thread yields to the blocking pool for the
 /// duration of the network I/O instead of stalling it.
 fn fetch_https_image(url: &str) -> Result<Vec<u8>> {
-    const MAX_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
+    const MAX_BYTES: u64 = MAX_ENCODED_IMAGE_BYTES as u64;
 
     let fetch = || -> Result<Vec<u8>> {
         let client = reqwest::blocking::Client::builder()
@@ -470,10 +470,10 @@ mod tests {
     // that:
     //   1. Sends HTTP/1.1 200 OK with NO Content-Length header.
     //   2. Streams small chunks in a loop so the body length would eventually
-    //      exceed 20 MB — but the client cuts the connection after MAX_BYTES+1
+    //      exceed the cap — but the client cuts the connection after MAX_BYTES+1
     //      bytes, so the server never sends the full amount.
     //
-    // Discipline note: we do NOT allocate >20 MB in this test.  The server
+    // Discipline note: we do NOT allocate the whole body in this test.  The server
     // sends data in 64 KB chunks and tracks how many bytes the client accepts.
     // Once the client closes the connection (having read MAX_BYTES+1 bytes and
     // returned an error), the server's write fails and the thread exits.
@@ -488,7 +488,7 @@ mod tests {
         };
         use std::thread;
 
-        const MAX_BYTES: u64 = 20 * 1024 * 1024; // must match fetch_https_image
+        const MAX_BYTES: u64 = MAX_ENCODED_IMAGE_BYTES as u64;
 
         // Bind to an ephemeral port on loopback.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
