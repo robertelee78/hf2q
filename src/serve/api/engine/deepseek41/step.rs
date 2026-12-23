@@ -59,35 +59,40 @@ impl Worker {
         Ok(())
     }
 
-    /// Compute the images of a prompt's next rows just before it reads them.
-    fn encode_images(&mut self, idx: usize) -> Result<()> {
+    /// Compute the images of a prompt's next rows just before it reads them,
+    /// but at most `most` more. Whether the prompt can be read now.
+    fn encode_images(&mut self, idx: usize, most: &mut usize) -> Result<bool> {
         let reach = self.cohort.max_rows();
         let Some(slot) = self.slots[idx].as_mut().filter(|s| s.token.is_none()) else {
-            return Ok(());
+            return Ok(true);
         };
         let Some(images) = &mut slot.images else {
-            return Ok(());
+            return Ok(true);
         };
         let start = slot.pending.cursor();
         images.release(start);
-        images.encode(self.vision.as_mut(), &self.supervisor, start..start + reach, &mut slot.encoded)
+        images.encode(self.vision.as_mut(), &self.supervisor, start..start + reach, most, &mut slot.encoded)
     }
 
     pub(super) fn submit_step(&mut self) -> Result<Step> {
         let turn = self.next_turn();
         let mut included = [false; 4];
+        // An image takes seconds. While an agent writes, each step computes
+        // one, and a prompt that needs more sits the step out.
+        let writing = turn == choice::Turn::Joint && self.slots.iter().flatten().any(|s| s.token.is_some());
+        let mut images = if writing { 1 } else { usize::MAX };
         for i in 0..self.slots.len() {
             included[i] = self.slots[i]
                 .as_ref()
                 .is_some_and(|s| turn.includes(i, s.token.is_some()));
             if included[i] {
                 self.catch_up(i)?;
-                match self.encode_images(i) {
+                match self.encode_images(i, &mut images) {
                     Err(error) if !is_worker_fatal(&self.supervisor, &error) => {
                         self.fail_prompt(i, error);
                         return Ok(Step::idle(i));
                     }
-                    result => result?,
+                    ready => included[i] = ready?,
                 }
             }
         }
