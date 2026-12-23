@@ -3,21 +3,17 @@
 
 mod admission;
 mod history;
-#[cfg(test)]
-mod replay;
 mod storage;
-#[cfg(test)]
-pub(crate) mod tests;
 
 use super::cache::{Cache, Component, Cursor, Ticket, Token};
-use super::files::{integers, uncached, Files, Stored};
+use super::files::{integers, Files, Stored};
 use anyhow::{ensure, Context, Result};
 use mlx_native::{GgufFile, MlxDevice};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub(crate) use admission::Capacity;
-pub use admission::{Budget, Charge, Comparison, Envelope, Measurement, Placement};
+pub use admission::{Budget, Charge, Envelope, Placement};
 pub use history::Pending;
 pub use storage::Timing;
 
@@ -123,7 +119,7 @@ impl Descriptor {
             rows >= active,
             "{TABLE} has {rows} rows, but its vocabulary needs {active}"
         );
-        let width = set.geometry().pick(128, 1);
+        let width = 128;
         Ok(Self {
             table: gguf.stored(TABLE, rows, width)?,
             rows,
@@ -199,9 +195,6 @@ pub struct Batch<'a> {
     ticket: Ticket,
     cancel: &'a AtomicBool,
     timing: Timing,
-    // SSD reads are joined before this borrow escapes. Share the admitted
-    // workers with the row-local CPU router, not a second set of stacks.
-    pub(super) workers: Option<&'a rayon::ThreadPool>,
 }
 
 impl Reader<'_> {
@@ -281,7 +274,6 @@ impl Reader<'_> {
                 cancel: stop,
                 // Wall and transfer figures belong to the entire gather.
                 timing,
-                workers: None,
             });
             offset = end;
         }
@@ -314,10 +306,6 @@ impl Reader<'_> {
             ticket: cache.ticket(),
             cancel,
             timing,
-            workers: match &self.storage {
-                storage::Storage::SsdPrefetch(pool) => Some(pool),
-                _ => None,
-            },
         })
     }
 }

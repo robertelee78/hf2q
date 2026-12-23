@@ -258,8 +258,14 @@ fn wrapped(
     assert_eq!(e.row("wrapped-rewind", retry.target, &row)?, crossed);
     e.log(json!({"stage":"compact_rewind","receipt":retry.receipt()}))?;
     drop(retry);
-    cases::empty_frame(e, &mut owner, lane, &ids[..PRIME + 1])?;
+    let durable_end = PRIME + 1;
+    cases::empty_frame(e, &mut owner, lane, &ids[..durable_end])?;
     drop(owner);
+    // Independently compute the newer prompt the successful turn persisted.
+    // Leave `cold`'s later writes intact so restoration must replace them.
+    lane.reset()?;
+    let row = chunks(&ids[..durable_end], |part| lane.prefill(part))?;
+    let durable = e.row("cold-durable-prompt", lane, &row)?;
     // Fresh archive and owner, a *different* physical slot containing later
     // writes. A successful restore must replace every local/conv wrap cell.
     let mut restored = Recovery::new(cold)?;
@@ -270,9 +276,9 @@ fn wrapped(
     e.log(json!({"stage":"restore","receipt":turn.receipt(),"elapsed_ns":resume_ns}))?;
     assert_eq!(
         (turn.receipt().source, turn.cached()),
-        (Source::Disk, PRIME)
+        (Source::Disk, durable_end)
     );
-    assert_eq!(state(turn.target, |_| {})?, cold_prime.state);
+    assert_eq!(state(turn.target, |_| {})?, durable.state);
     let begin = Instant::now();
     let mut row = chunks(&ids[turn.cached()..], |part| turn.prefill(part))?;
     let suffix_ns = begin.elapsed().as_nanos();

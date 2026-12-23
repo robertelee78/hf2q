@@ -8,7 +8,7 @@ use super::super::{
     gguf_probe::split, AuthenticatedHubFile, DownloadError,
 };
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
-use crate::inference::{gguf_contract, gguf_storage};
+use crate::inference::{gguf_contract, gguf_storage, vision::beside};
 use anyhow::{ensure, Result};
 use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
@@ -126,6 +126,25 @@ pub(in crate::input::hf_download) fn is_dspark(file: &AuthenticatedHubFile<'_>) 
     sparse(&path, file.bytes, &header(file)?)?;
     let gguf = dspark::open_header(&path, dspark::ArtifactRole::Drafter)?;
     Ok(dspark::inspect_drafter(&gguf).is_ok())
+}
+
+/// Write the header of a file that can be a projector to `path`, for a look
+/// at its tensors. Other files cost one read.
+pub(in crate::input::hf_download) fn projector_header(
+    file: &AuthenticatedHubFile<'_>,
+    path: &std::path::Path,
+) -> Result<bool> {
+    let mut bytes = fetch(file, 0, FIRST_READ.min(file.bytes))?;
+    if beside::declared(&bytes) == Some(false) {
+        return Ok(false);
+    }
+    match split::header_len(&bytes) {
+        Ok(length) => bytes.truncate(length),
+        Err(_) => bytes = header(file)?,
+    }
+    std::fs::create_dir_all(path.parent().expect("a path in a directory"))?;
+    sparse(path, file.bytes, &bytes)?;
+    Ok(true)
 }
 
 /// What this file is instead of a language model, from its tensors.

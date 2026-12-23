@@ -9437,6 +9437,12 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
 /// `state.kv_spiller` is `None`. The endpoint stays useful for
 /// graceful-engine-shutdown semantics even without kv-persist.
 pub async fn shutdown(State(state): State<AppState>) -> Response {
+    shutdown_response(&state, state.kv_spiller.is_some())
+}
+
+/// Native family owners report their own persistence capability while sharing
+/// the same signal, metrics and response lifecycle as the ordinary engine.
+pub(super) fn shutdown_response(state: &AppState, kv_persist_enabled: bool) -> Response {
     state
         .metrics
         .requests_total
@@ -9447,7 +9453,6 @@ pub async fn shutdown(State(state): State<AppState>) -> Response {
         .as_ref()
         .map(|sp| sp.pending_writer_queue_depth())
         .unwrap_or(0);
-    let kv_persist_enabled = state.kv_spiller.is_some();
     let pid = std::process::id();
 
     tracing::info!(

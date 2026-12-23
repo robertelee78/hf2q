@@ -2,6 +2,7 @@
 //! block. They are recognized by their contents, never by name or publisher,
 //! and a missing or unusable one never blocks the model.
 use crate::inference::models::qwen4exp::files::Files;
+use crate::inference::vision::beside;
 use crate::models::vit::qwen4::Projector;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -12,20 +13,10 @@ pub(crate) struct Found {
     pub notes: Vec<String>,
 }
 
-/// The model's directory, and in a Hub cache also the directories up to the
-/// root of the repository snapshot. Publishers put drafts in `MTP/`.
-fn directories(model: &Path) -> Vec<PathBuf> {
-    let above: Vec<&Path> = model.ancestors().skip(1).take(4).collect();
-    let snapshot = above.iter().position(|dir| {
-        dir.parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "snapshots")
-    });
-    above
-        .into_iter()
-        .take(snapshot.unwrap_or(0) + 1)
-        .flat_map(|dir| [dir.to_owned(), dir.join("MTP")])
-        .collect()
+/// Publishers put drafts next to the model or in `MTP/`.
+fn draft_directories(model: &Path) -> Vec<PathBuf> {
+    let dirs = beside::directories(model).into_iter();
+    dirs.flat_map(|dir| [dir.clone(), dir.join("MTP")]).collect()
 }
 
 /// `model` for `model-00001-of-00003`, and any other name unchanged.
@@ -53,63 +44,6 @@ fn neighbours(dir: &Path, model: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Whether two files hold one projector, up to the rounding of their types.
-/// The merger and a few layers of the encoder tell fine-tunes apart.
-fn copies(a: &Projector, b: &Projector) -> Result<bool> {
-    use mlx_native::GgmlType::{BF16, F16, F32};
-    for name in [
-        "mm.0.bias",
-        "mm.2.bias",
-        "mm.0.weight",
-        "mm.2.weight",
-        "v.patch_embd.weight",
-        "v.blk.0.attn_qkv.weight",
-        "v.blk.26.ffn_down.weight",
-    ] {
-        let (a, b) = (a.file(), b.file());
-        let float = [a, b].iter().all(|file| {
-            file.tensor_info(name)
-                .is_some_and(|t| matches!(t.ggml_type, F32 | F16 | BF16))
-        });
-        // BF16 keeps eight bits; Q8_0 has 127 steps for each 32 values.
-        let rounding = if float { 1.0 / 256.0 } else { 1.0 / 100.0 };
-        let (a, b) = (a.read_tensor_f32_host(name)?, b.read_tensor_f32_host(name)?);
-        let near = |(a, b): (&[f32], &[f32])| {
-            let largest = a.iter().fold(0f32, |m, x| m.max(x.abs()));
-            a.iter().zip(b).all(|(a, b)| (a - b).abs() <= largest * rounding)
-        };
-        if a.len() != b.len() || !a.chunks(32).zip(b.chunks(32)).all(near) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Several files can hold the same projector in different precisions. Files
-/// with different weights belong to different models, and guessing between
-/// those would give wrong answers about images.
-fn projector(model: &Path) -> Result<Option<Projector>> {
-    for dir in directories(model) {
-        let mut found = Vec::new();
-        for path in neighbours(&dir, model) {
-            if let Ok(projector) = Projector::open(&path) {
-                found.push((std::fs::metadata(&path)?.len(), projector));
-            }
-        }
-        found.sort_by_key(|(bytes, _)| *bytes);
-        if let Some((_, best)) = found.pop() {
-            for (_, other) in &found {
-                anyhow::ensure!(
-                    copies(&best, other)?,
-                    "different projectors are next to the model; choose one with --mmproj"
-                );
-            }
-            return Ok(Some(best));
-        }
-    }
-    Ok(None)
-}
-
 pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
     let bundle = crate::core::split_artifact::resolve_split_bundle(path)?;
     // Without a directory in its name the model is in the current one.
@@ -117,29 +51,35 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
     let path = path.as_path();
     let mmproj = mmproj.or_else(|| bundle.as_ref().and_then(|b| b.projector_path()));
     let files = Files::open(path)?;
-    let mut notes = Vec::new();
-    let projector = match mmproj {
-        Some(mmproj) => Some(
-            Projector::open(mmproj)
-                .with_context(|| format!("cannot use the projector {}", mmproj.display()))?,
-        ),
-        None => projector(path).unwrap_or_else(|error| {
-            notes.push(format!("Images and video: off; {error:#}"));
-            None
-        }),
+    let open = |mmproj: &Path| {
+        Projector::open(mmproj)
+            .with_context(|| format!("cannot use the projector {}", mmproj.display()))
     };
-    if projector.is_some() {
-        notes.push("Images and video: on".into());
-    } else if notes.is_empty() {
-        notes.push("Images and video: off; no projector (mmproj) file next to the model".into());
-    }
-    let draft = files.draft().is_some()
-        || directories(path)
+    let found = match mmproj {
+        Some(mmproj) => Ok(Some((mmproj.to_owned(), open(mmproj)?))),
+        None => beside::choose(path, files.text())
+            .and_then(|found| found.map(|path| Ok((path.clone(), open(&path)?))).transpose()),
+    };
+    let (projector, note) = match found {
+        Ok(Some((path, projector))) => (Some(projector), format!("on; {}", path.display())),
+        Ok(None) => (None, "off; no projector (mmproj) file next to the model".into()),
+        Err(error) => (None, format!("off; {error:#}")),
+    };
+    let mut notes = vec![format!("Images and video: {note}")];
+    // The block's own checks decide; a draft of other weights only guesses
+    // badly, since the model itself picks every token.
+    let mut files = files;
+    if files.draft().is_none() {
+        let found = draft_directories(path)
             .iter()
             .flat_map(|dir| neighbours(dir, path))
-            .any(|path| files.open_draft(&path).is_ok());
-    notes.push(if draft {
-        "Drafting: off; hf2q does not use Qwen4's draft (MTP) block yet".into()
+            .find_map(|path| files.open_draft(&path).ok());
+        if let Some(draft) = found {
+            files = files.with_draft(draft)?;
+        }
+    }
+    notes.push(if files.draft().is_some() {
+        "Drafting: on, with the model's draft (MTP) block".into()
     } else {
         "Drafting: off; no draft (MTP) block in the model or next to it".into()
     });
