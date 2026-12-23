@@ -903,8 +903,13 @@ fn resolve_native_source_plan_in(
         None,
         |records| stage_native_source_metadata(&repo, &resolved, records),
     )?;
+    let config = inspect_repository_config(&api, &repo, &resolved, &inventory)?;
+    // Inkling's drafter lies beside the weights without an entry in the index.
+    let drafter = ["mtp.safetensors"]
+        .into_iter()
+        .filter(|name| crate::arch::entries::inkling2_loop::identifies(&config) && inventory.contains(*name));
     let weight_records =
-        resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir)?.ok_or_else(
+        resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir, drafter)?.ok_or_else(
             || DownloadError::InvalidRepositoryInventory {
                 reason: "repository has no supported model.safetensors source inventory".into(),
             },
@@ -915,7 +920,6 @@ fn resolve_native_source_plan_in(
             .map(|(_, record, cached)| (record.bytes, *cached)),
         "native source weights",
     )?;
-    let config = inspect_repository_config(&api, &repo, &resolved, &inventory)?;
     let requires_projector = config_requires_projector(&config);
     let output_upper_bound_bytes = native_output_upper_bound_bytes(total_weight_bytes, &config);
     Ok(NativeSourcePlan {
@@ -1038,6 +1042,7 @@ fn resolve_source_weight_records(
     resolved: &ResolvedHfModelReference,
     inventory: &BTreeSet<String>,
     cache_dir: &Path,
+    extra: impl Iterator<Item = &'static str>,
 ) -> Result<Option<Vec<(String, ShardIntegrity, bool)>>, DownloadError> {
     const INDEX: &str = "model.safetensors.index.json";
     const SINGLE: &str = "model.safetensors";
@@ -1062,7 +1067,8 @@ fn resolve_source_weight_records(
     }
 
     let mut records = Vec::new();
-    for filename in required {
+    let extra = extra.map(str::to_owned).filter(|name| !required.contains(name)).collect::<Vec<_>>();
+    for filename in required.into_iter().chain(extra) {
         if !inventory.contains(&filename) {
             return Err(DownloadError::InvalidRepositoryInventory {
                 reason: format!(

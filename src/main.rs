@@ -631,6 +631,12 @@ fn convert_own_download(
             .map_err(AppError::Input)
     };
     let bytes = convert(prepared.path(), true)?;
+    let missing = plan.uncached_source_bytes().map_err(|error| AppError::Conversion(error.into()))?;
+    if missing == 0 {
+        eprintln!("hf2q convert: every source file is already downloaded");
+    } else {
+        eprintln!("hf2q convert: {:.1} GB of the source to download", missing as f64 / 1e9);
+    }
     if args.dry_run {
         return Ok(());
     }

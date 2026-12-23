@@ -363,21 +363,7 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
                 .is_some_and(|names| names.iter().any(|name| name == ENTRY.hf_architecture)),
         "unsupported Inkling source architecture"
     );
-    let text = &config["text_config"];
-    for (key, value) in expected["text_config"]
-        .as_object()
-        .context("missing implemented Inkling geometry")?
-    {
-        // The tensors themselves say how they are stored.
-        if key == "torch_dtype" {
-            continue;
-        }
-        ensure!(
-            text.get(key).is_some_and(|got| same(got, value)),
-            "unsupported text_config.{key}: expected {value}, got {}",
-            text.get(key).unwrap_or(&Value::Null)
-        );
-    }
+    require(&config, &expected, "text_config")?;
     let mut found = [MAIN.name, "model.safetensors"]
         .map(|name| root.join(name))
         .into_iter()
@@ -389,10 +375,57 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
         root.display(),
         MAIN.name
     );
-    let path = real(&path);
+    let catalog = catalog();
+    let mut with_vision = false;
+    let shard = open_tensors(&path, &catalog, |header| {
+        with_vision = vision
+            && catalog.iter().any(|(name, spec)| {
+                spec.component == Component::Vision && header(name)
+            });
+        if with_vision {
+            require(&config, &expected, "vision_config")
+                .context("--text-only converts the text model alone")?;
+        }
+        Ok(if with_vision { &[Component::Text, Component::Vision] } else { &[Component::Text] })
+    })?;
+    Ok((catalog, shard, with_vision))
+}
+
+/// The drafter that comes with the model, if there is one.
+pub(crate) fn open_drafter(root: &Path, catalog: &Catalog) -> Result<Option<Shard>> {
+    let path = root.join(MTP.name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let (config, _) = read_json(root, "config.json", 64 * 1024)?;
+    let expected = serde_json::from_str::<Value>(&schema::configuration().to_string())?;
+    require(&config, &expected, "mtp_config")?;
+    open_tensors(&path, catalog, |_| Ok(&[Component::Mtp])).map(Some)
+}
+
+fn require(config: &Value, expected: &Value, section: &str) -> Result<()> {
+    for (key, value) in expected[section].as_object().into_iter().flatten() {
+        // The tensors themselves say how they are stored.
+        if key == "torch_dtype" {
+            continue;
+        }
+        let got = config[section].get(key).unwrap_or(&Value::Null);
+        ensure!(same(got, value), "unsupported {section}.{key}: expected {value}, got {got}");
+    }
+    Ok(())
+}
+
+/// Find the tensors of some components in one safetensors file. `select` gets
+/// a test for tensor names and says which components to read.
+fn open_tensors(
+    path: &Path,
+    catalog: &Catalog,
+    select: impl FnOnce(&dyn Fn(&str) -> bool) -> Result<&'static [Component]>,
+) -> Result<Shard> {
+    let path = real(path);
     let length = std::fs::metadata(&path)?.len();
     let file = StableRegularFile::open_exact(&path, length)?
-        .context("missing or unstable Inkling text checkpoint")?;
+        .with_context(|| format!("missing or unstable {}", path.display()))?;
     let mut reader = file.try_clone()?;
     let mut prefix = [0; 8];
     reader.read_exact(&mut prefix)?;
@@ -403,27 +436,13 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
     );
     let mut bytes = vec![0; header_length as usize];
     reader.read_exact(&mut bytes)?;
-    let header: BTreeMap<&str, &serde_json::value::RawValue> =
-        serde_json::from_slice(&bytes)?;
-    let catalog = catalog();
+    let header: BTreeMap<&str, &serde_json::value::RawValue> = serde_json::from_slice(&bytes)?;
+    let components = select(&|name| header.contains_key(name))?;
     let start = 8 + header_length;
     let mut offsets = BTreeMap::new();
     let mut extents = Vec::new();
-    let vision = vision
-        && catalog.iter().any(|(name, spec)| {
-            spec.component == Component::Vision && header.contains_key(name.as_str())
-        });
-    if vision {
-        for (key, value) in expected["vision_config"].as_object().into_iter().flatten() {
-            let got = config["vision_config"].get(key).unwrap_or(&Value::Null);
-            ensure!(
-                same(got, value),
-                "unsupported vision_config.{key}: expected {value}, got {got}; --text-only converts the text model alone"
-            );
-        }
-    }
-    for (name, spec) in &catalog {
-        if spec.component != Component::Text && !(vision && spec.component == Component::Vision) {
+    for (name, spec) in catalog {
+        if !components.contains(&spec.component) {
             continue;
         }
         let raw = header
@@ -449,8 +468,8 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
         ensure!(lo >= end, "{name}: overlapping source tensors");
         end = hi;
     }
-    ensure!(file.is_stable()?, "Inkling text checkpoint changed while reading");
-    Ok((catalog, Shard { file, offsets }, vision))
+    ensure!(file.is_stable()?, "{} changed while reading", path.display());
+    Ok(Shard { file, offsets })
 }
 
 pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
