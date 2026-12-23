@@ -356,11 +356,11 @@ impl Recovery {
             return Ok(None);
         };
         match archive.save(t, &self.identity, session, input, snapshot) {
-            Err(err) if err.is::<std::io::Error>() || err.is::<rustix::io::Errno>() => {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
                 tracing::warn!(%err, "Inkling archive unavailable; retaining in memory only");
                 Ok(None)
             }
-            result => result,
         }
     }
 

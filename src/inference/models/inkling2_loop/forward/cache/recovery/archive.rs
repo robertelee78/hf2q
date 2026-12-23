@@ -158,29 +158,48 @@ impl Directory {
         same_prefix: impl Fn(&File) -> bool,
         emit: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Option<Publication>> {
-        let entries = self.entries()?;
-        let Some(peak) = entries
-            .iter()
-            .try_fold(bytes, |n, e| n.checked_add(e.bytes))
-        else {
-            return Ok(None);
-        };
-        if peak > self.budget {
+        if bytes > self.budget {
             return Ok(None);
         }
+        let mut entries = self.entries()?;
         // Replaying the same prompt after reload must not evict an ancestor
         // to create a duplicate. This hint selects the file to REPLACE only;
         // it never permits reuse without writing or authenticating the body.
-        let destination = entries
+        let replacement = entries
             .iter()
             .find(|e| e.bytes == bytes && same_prefix(&e.file))
-            .map(|e| e.name)
+            .map(|e| e.name);
+        // The old same-prefix image remains committed until rename. Both it
+        // and the pending image count at write peak; keep the old one if that
+        // protected replacement cannot fit even after every other eviction.
+        if replacement.is_some() && u128::from(bytes) * 2 > u128::from(self.budget) {
+            return Ok(None);
+        }
+        let mut peak = entries
+            .iter()
+            .fold(u128::from(bytes), |n, e| n + u128::from(e.bytes));
+        entries.sort_unstable_by_key(|e| e.modified);
+        let mut evicted = false;
+        while peak > u128::from(self.budget) {
+            let index = entries
+                .iter()
+                .position(|e| Some(e.name) != replacement)
+                .context("missing eligible Inkling spill eviction")?;
+            let entry = entries.remove(index);
+            unlinkat(&self.root, entry.name, AtFlags::empty())?;
+            peak -= u128::from(entry.bytes);
+            evicted = true;
+        }
+        if evicted {
+            self.root.sync_all()?;
+        }
+        let destination = replacement
             .or_else(|| {
                 FILES
                     .into_iter()
                     .find(|&name| entries.iter().all(|e| e.name != name))
             })
-            .or_else(|| entries.iter().min_by_key(|e| e.modified).map(|e| e.name))
+            .or_else(|| entries.first().map(|e| e.name))
             .context("missing Inkling spill destination")?;
         drop(entries);
         self.clear_pending()?;
