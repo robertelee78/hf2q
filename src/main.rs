@@ -378,6 +378,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
         Command::GgufPatch(args) => cmd_gguf_patch(args),
         Command::GlpInspect(args) => glp_inspect::run(args).map_err(AppError::Input),
         Command::Info(args) => {
+            args.validate_experimental_modifiers().map_err(AppError::Input)?;
             if let Some(arch) = &args.experimental_catalog {
                 return cmd_catalog(arch, &args.model, args.mmproj.as_deref());
             }

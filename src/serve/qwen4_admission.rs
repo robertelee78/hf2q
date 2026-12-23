@@ -34,13 +34,6 @@ const WITHHELD: &str =
 // Ordinary server templates have no PLE selection. A split document must
 // not turn into a hit under an unrelated quant key or reach auto-conversion.
 pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
-    if let Some(raw) = path.to_str() {
-        let repo = raw.split(':').next().unwrap_or(raw);
-        ensure!(
-            repo != crate::input::hf_download::qwen4::REPOSITORY,
-            "{WITHHELD}"
-        );
-    }
     if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
         require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
     }
@@ -54,6 +47,9 @@ pub(super) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
         arch != Some(crate::arch::entries::qwen4exp::ENTRY.arch),
         "{WITHHELD}"
     );
+    if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+    }
     Ok(())
 }
 
@@ -61,11 +57,7 @@ pub(super) fn ordinary_body_bytes(path: &Path) -> Result<u64> {
     use crate::inference::gguf_storage;
     let header = gguf_storage::open(path)
         .with_context(|| format!("open GGUF storage for {}", path.display()))?;
-    let architecture = header.metadata_string("general.architecture");
-    require_ordinary_arch(architecture)?;
-    if architecture == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
-    }
+    require_ordinary_arch(header.metadata_string("general.architecture"))?;
     gguf_storage::body_bytes(&header)
 }
 
@@ -392,6 +384,7 @@ fn resolve(
 
 pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> Result<()> {
     let result = (|| {
+        args.validate_experimental_modifiers()?;
         ensure!(
             args.mmproj.is_none(),
             "Qwen4 C2 owns its paired projector; omit --mmproj"

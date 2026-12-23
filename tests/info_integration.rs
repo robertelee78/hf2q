@@ -168,6 +168,35 @@ fn info_modifiers_require_an_explicit_file_and_a_deepseek41_target() {
 }
 
 #[test]
+fn experimental_info_rejects_each_explicit_modifier_before_artifact_access() {
+    for route in [
+        ["--experimental-qwen4-ple", "cpu"],
+        ["--experimental-catalog", "qwen4exp"],
+        ["--experimental-catalog", "inkling2_loop"],
+    ] {
+        for (flag, modifiers) in [
+            ("--glp", vec!["--glp", "/missing/modifier.gguf"]),
+            ("--glp-alpha", vec!["--glp", "/missing/modifier.gguf", "--glp-alpha", "0"]),
+            ("--kv-graft", vec!["--kv-graft", "/missing/graft.gguf"]),
+            ("--dspark", vec!["--dspark", "/missing/drafter.gguf"]),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            Command::cargo_bin("hf2q").unwrap()
+                .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
+                .arg("--state-root").arg(state.path())
+                .args(["info", "--model", "/missing/model.hf2q.json"])
+                .args(route)
+                .args(modifiers)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(format!(
+                    "experimental inspection does not support {flag}"
+                )));
+        }
+    }
+}
+
+#[test]
 fn generate_kv_bits_is_a_typed_setting_not_an_environment_warning() {
     Command::cargo_bin("hf2q")
         .unwrap()

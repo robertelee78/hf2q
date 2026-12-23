@@ -1035,6 +1035,26 @@ pub struct InfoArgs {
     pub planning: ServePlanningArgs,
 }
 
+impl InfoArgs {
+    pub(crate) fn validate_experimental_modifiers(&self) -> anyhow::Result<()> {
+        if self.experimental_catalog.is_none() && self.planning.experimental_qwen4_ple.is_none() {
+            return Ok(());
+        }
+        for (requested, flag) in [
+            (self.glp_alpha.is_some(), "--glp-alpha"),
+            (self.glp.is_some(), "--glp"),
+            (self.kv_graft.is_some(), "--kv-graft"),
+            (self.dspark.is_some(), "--dspark"),
+        ] {
+            anyhow::ensure!(
+                !requested,
+                "experimental inspection does not support {flag}"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(clap::Args, Debug)]
 pub struct CompletionsArgs {
     /// Shell to generate completions for

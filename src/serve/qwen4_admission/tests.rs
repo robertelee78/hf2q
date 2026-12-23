@@ -383,6 +383,94 @@ fn local_only_and_conflicting_routes_refuse_before_artifact_or_device_access() -
     Ok(())
 }
 
+#[test]
+fn ordinary_local_name_collision_uses_metadata() -> Result<()> {
+    const CHILD: &str = "HF2Q_ADMISSION_NAME_COLLISION_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let path = Path::new("Qwen/Qwen4-35B-A3B");
+        require_ordinary_document(path)?;
+        assert!(ordinary_body_bytes(path)? > 0);
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("Qwen"))?;
+    let path = root.path().join("Qwen/Qwen4-35B-A3B");
+    let mut writer = crate::backends::gguf::writer::GgufWriter::new(
+        std::fs::File::create(path)?,
+    );
+    writer.write_header(1, 1)?;
+    writer.write_metadata_kv(
+        "general.architecture",
+        &crate::backends::gguf::types::MetaValue::String("qwen3vlmoe".into()),
+    )?;
+    let tensor = writer.reserve_tensor_info(
+        "body.weight", &[8], crate::quantize::ggml_quants::GgmlType::F32,
+    )?;
+    writer.pad_to_alignment()?;
+    writer.stream_tensor_payload(tensor, &[0; 32])?;
+    writer.finalize()?;
+    drop(writer);
+    // Isolate the relative-path collision without changing the test process's cwd.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "serve::qwen4_admission::tests::ordinary_local_name_collision_uses_metadata"])
+        .env(CHILD, "1")
+        .current_dir(root.path())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn ordinary_document_and_native_header_refuse_experimental_architecture() -> Result<()> {
+    use crate::core::split_artifact::*;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("ordinary.gguf");
+    let mut writer = crate::backends::gguf::writer::GgufWriter::new(
+        std::fs::File::create(&path)?,
+    );
+    writer.write_header(0, 1)?;
+    writer.write_metadata_kv(
+        "general.architecture",
+        &crate::backends::gguf::types::MetaValue::String(
+            crate::arch::entries::qwen4exp::ENTRY.arch.into(),
+        ),
+    )?;
+    writer.pad_to_alignment()?;
+    writer.finalize()?;
+    drop(writer);
+    assert!(ordinary_body_bytes(&path).unwrap_err().to_string().contains(WITHHELD));
+    let mut shards = Vec::new();
+    for ordinal in 1..=2 {
+        let name = format!("ordinary-{ordinal:05}-of-00002.gguf");
+        let member = root.path().join(&name);
+        std::fs::copy(&path, &member)?;
+        shards.push(BundleFileRecord {
+            name,
+            bytes: std::fs::metadata(&member)?.len(),
+            sha256: crate::core::sha256::compute_file_sha256(&member)?,
+        });
+    }
+    let manifest = SplitBundleManifest {
+        schema_version: 1,
+        kind: MANIFEST_KIND.into(),
+        generation: uuid::Uuid::new_v4().to_string(),
+        profile: "bf16".into(),
+        text: SplitTextSetRecord {
+            architecture: crate::arch::entries::qwen4exp::ENTRY.arch.into(),
+            embedding_length: 1,
+            identity_sha256: text_set_identity(&shards)?,
+            shards,
+        },
+        companions: Vec::new(),
+        evidence: Vec::new(),
+    };
+    let document = root.path().join(SPLIT_MANIFEST_FILE);
+    std::fs::write(&document, serde_json::to_vec(&manifest)?)?;
+    let error = require_ordinary_document(&document).unwrap_err();
+    assert!(error.to_string().contains(WITHHELD), "{error:#}");
+    Ok(())
+}
+
 fn swap(path: &Path, config: &EngineConfig, budget: u64, non_evicting: bool) -> Result<Report> {
     let mut pool = HotSwapManager::new(
         LoadedPool::with_capacity_and_budget(1, budget),

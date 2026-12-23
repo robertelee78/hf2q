@@ -287,6 +287,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("--kv-graft"));
-        assert!(require_ordinary_document(Path::new("Qwen/Qwen4-35B-A3B:BF16")).is_err());
+        assert!(require_ordinary_document(Path::new("Qwen/Qwen4-35B-A3B:BF16")).is_ok());
     }
 }

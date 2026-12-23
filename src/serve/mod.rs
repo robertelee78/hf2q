@@ -947,9 +947,6 @@ pub fn cmd_generate(args: cli::GenerateArgs) -> Result<()> {
                 tracing::info!("Detected architecture '{arch}' → routing to native path");
                 return deepseek4_cli::cmd_generate(args, gguf_peek);
             }
-            if arch == crate::arch::entries::inkling2_loop::ENTRY.arch {
-                anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("generation"));
-            }
             if arch != "gemma4" {
                 anyhow::bail!(
                     "unsupported GGUF general.architecture={arch:?}; `hf2q generate` supports \
@@ -4643,15 +4640,11 @@ pub fn cmd_serve(
         anyhow::bail!("serve --output requires a repository MODEL operand");
     }
     if args.planning.experimental_qwen4_ple.is_none() {
-        if repository_spec.as_ref().is_some_and(|repo| {
-            repo.repository == crate::input::hf_download::qwen4::REPOSITORY
-        }) {
-            anyhow::bail!("Qwen4 requires --experimental-qwen4-ple and HF2Q_UNSAFE_EXPERIMENTS=1");
-        }
         // Ordinary serving pins the selected generation once. Experimental
         // Qwen4 admission needs the descriptor itself, never its first shard.
         if let Some(path) = args.model.as_deref() {
             if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
+                qwen4_admission::require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
                 args.model = Some(bundle.first_shard_path().to_owned());
             }
         }
