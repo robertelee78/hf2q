@@ -248,7 +248,6 @@ fn inspect(
         engine_mode: operator_settings::resolve_scheduler(&args.planning, operator_defaults)
             .map_err(anyhow::Error::msg)?,
         max_slots_from_cli: args.planning.max_slots.is_some(),
-        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         requested_context: requested,
         kv_cache_budget_bytes: kv_budget.bytes,
         kv_persist_dir: args.planning.kv_persist_path.clone(),

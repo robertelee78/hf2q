@@ -436,7 +436,7 @@ fn serve_runs_deepseek41_with_four_slots_when_asked_for_more() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "runs up to 4 conversations at once; using 4 slots",
+            "runs at most 4 conversations at once, not 5",
         ));
 }
 

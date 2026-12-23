@@ -90,7 +90,7 @@ impl Request {
     pub fn serving(config: &crate::serve::multi_model::EngineConfig) -> Self {
         Self {
             slots: crate::serve::deepseek41_slots(config.engine_mode),
-            slots_set: !config.slots_by_default,
+            slots_set: config.max_slots_from_cli,
             context_set: config.requested_context.is_some(),
             persistent: config.kv_persist_dir.is_some(),
             kv_budget: config.kv_cache_budget_bytes,

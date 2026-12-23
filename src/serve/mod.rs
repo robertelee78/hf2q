@@ -4012,7 +4012,7 @@ pub(crate) fn fit_slots(
     }
     let fitted = multi_model::EngineConfig { engine_mode, ..config.clone() };
     let line = if gguf.metadata_string("general.architecture") == Some("deepseek41") {
-        "DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.".to_owned()
+        format!("DeepSeek V4.1 runs at most 4 conversations at once, not {max_slots}")
     } else if !config.max_slots_from_cli && dflash2_policy::would_draft(gguf, &fitted) {
         format!("4 slots, because drafting supports up to 4; use --max-slots {max_slots} for {max_slots} without drafting")
     } else {
@@ -4828,7 +4828,6 @@ pub fn cmd_serve(
         engine_mode,
         max_slots_from_cli: args.planning.max_slots.is_some(),
         requested_context,
-        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         kv_cache_budget_bytes,
         kv_persist_dir: kv_persist_dir.clone(),
         kv_persist_budget_bytes,
@@ -7999,7 +7998,6 @@ mod tests {
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8051,7 +8049,6 @@ mod tests {
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8097,7 +8094,6 @@ mod tests {
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             max_slots_from_cli: false,
             requested_context: None,
-            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8175,7 +8171,6 @@ mod tests {
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
                 max_slots_from_cli: false,
                 requested_context: None,
-                slots_by_default: false,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,
                 kv_persist_budget_bytes: 0,
