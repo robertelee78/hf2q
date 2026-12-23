@@ -132,10 +132,6 @@ pub(crate) fn convert_public(
     text_only: bool,
     dry_run: bool,
 ) -> Result<()> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Inkling conversion requires HF2Q_UNSAFE_EXPERIMENTS=1"
-    );
     let mixed = match quant {
         "NVFP4" => true,
         "Q8_0" => false,

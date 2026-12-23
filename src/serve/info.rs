@@ -76,7 +76,7 @@ pub fn cmd_info(
     let requested_model = args.model.clone();
     if let Some(result) = inspect_inkling(&args, operator_defaults) {
         match &result {
-            Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+            Ok(()) => println!("Serve support: ready"),
             Err(error) if report_rejection => print_early_rejection(&requested_model, &format!("{error:#}")),
             Err(_) => {}
         }

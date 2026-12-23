@@ -31,7 +31,7 @@ const HF2Q_ACTIVATION_SCHEMA: &str = "hf2q.model-activation.v2";
 
 fn reject_inkling_pool_activation(architecture: Option<&str>) -> Result<(), &'static str> {
     if architecture == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        return Err("Inkling uses its native single-model worker; start `hf2q serve MODEL` with HF2Q_UNSAFE_EXPERIMENTS=1 instead of pool activation");
+        return Err("Inkling uses its native single-model worker; start `hf2q serve MODEL` instead of pool activation");
     }
     Ok(())
 }

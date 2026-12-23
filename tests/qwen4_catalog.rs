@@ -5,7 +5,7 @@ use assert_cmd::Command;
 use predicates::str::contains;
 
 #[test]
-fn catalog_requires_acknowledgement_and_never_uses_legacy_resolution() {
+fn catalog_never_uses_legacy_resolution() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config.json");
     let output = root.path().join("must-not-exist.gguf");
@@ -20,21 +20,18 @@ fn catalog_requires_acknowledgement_and_never_uses_legacy_resolution() {
             cmd.arg(root.path()).args(["--experimental-catalog", "qwen4exp"]);
             cmd
         };
-        command().env_remove("HF2Q_UNSAFE_EXPERIMENTS").assert().code(3)
-            .stderr(contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
-        command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").assert().code(3)
+        command().assert().code(3)
             .stderr(contains("expected Qwen4MoeForConditionalGeneration / qwen4_moe"));
     }
-    // No flag, even with acknowledgement: never enter Qwen35 conversion.
+    // No flag: never enter Qwen35 conversion.
     Command::cargo_bin("hf2q").unwrap()
-        .env("HF2Q_UNSAFE_EXPERIMENTS", "1")
         .arg("convert").arg(root.path()).args(["--quant", "bf16", "-o"]).arg(&output)
         .assert().code(3).stderr(contains("qwen4_moe is catalog-only"));
     assert!(!output.exists());
 }
 
 #[test]
-fn qwen4_conversion_requires_explicit_local_source_precision_and_acknowledgement() {
+fn qwen4_conversion_requires_explicit_local_source_and_precision() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("result.hf2q.json");
     let command = || {
@@ -43,15 +40,13 @@ fn qwen4_conversion_requires_explicit_local_source_precision_and_acknowledgement
             .arg(&output);
         cmd
     };
-    command().env_remove("HF2Q_UNSAFE_EXPERIMENTS").args(["--quant", "bf16"])
-        .assert().code(3).stderr(contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
-    command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").args(["--quant", "f16"])
+    command().args(["--quant", "f16"])
         .assert().code(3).stderr(contains("requires --quant bf16"));
     for args in [vec![], vec!["--quant", "bf16", "--mmproj"],
         vec!["--quant", "bf16", "--imatrix", "x"],
         vec!["--quant", "bf16", "--experimental-catalog", "qwen4exp"]]
     {
-        command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").args(args).assert().code(2);
+        command().args(args).assert().code(2);
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

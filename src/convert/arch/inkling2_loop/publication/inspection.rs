@@ -15,10 +15,6 @@ pub(crate) struct VerifiedSet {
 
 impl VerifiedSet {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        ensure!(
-            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-            "experimental Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"
-        );
         let bundle = existing(path)?;
         let ([projector, draft, text], _, _) = verify(&bundle, true)?;
         let set = Self {

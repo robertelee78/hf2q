@@ -5,17 +5,8 @@ use crate::{
 };
 use std::net::TcpListener;
 
-/// Also asked before a download.
-pub(crate) fn check_gate() -> Result<()> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Qwen4 is experimental in this release; set HF2Q_UNSAFE_EXPERIMENTS=1 to use it"
-    );
-    Ok(())
-}
-
-fn acknowledge() -> Result<()> {
-    check_gate()?;
+/// Settings of the older Qwen drafters, which Qwen4 does not have.
+fn refuse_old_drafter_settings() -> Result<()> {
     for name in [
         "HF2Q_QWEN_SPECULATION",
         "HF2Q_QWEN_SPECULATION_ROUTE",
@@ -51,7 +42,7 @@ pub(in crate::serve) fn serve(
     server: ServerConfig,
     defaults: Option<&ServeDefaultsV2>,
 ) -> Result<()> {
-    acknowledge()?;
+    refuse_old_drafter_settings()?;
     ensure!(
         args.chat_owned_listener_fd.is_none(),
         "`hf2q chat` cannot run Qwen4 yet; use `hf2q serve` with any OpenAI-compatible client"
@@ -120,7 +111,7 @@ pub(in crate::serve) fn serve(
 }
 
 pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
-    acknowledge()?;
+    refuse_old_drafter_settings()?;
     ensure!(
         args.tokenizer.is_none() && args.config.is_none()
             && args.chat_template.is_none() && args.chat_template_file.is_none(),

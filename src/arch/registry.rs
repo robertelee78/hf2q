@@ -167,10 +167,6 @@ impl ArchRegistry {
         path: &Path,
         projector: Option<&Path>,
     ) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-            "--experimental-catalog requires HF2Q_UNSAFE_EXPERIMENTS=1"
-        );
         let entry = self
             .catalog(arch)
             .ok_or_else(|| anyhow::anyhow!("unknown experimental catalog {arch:?}"))?;

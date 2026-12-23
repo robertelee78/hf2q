@@ -129,8 +129,7 @@ pub enum Command {
 
     /// Inspect an upstream GLP v1–v4 file without loading a model or enabling steering.
     GlpInspect(GlpInspectArgs),
-    /// Experimental loopback-only Inkling text control. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1. Not a qualified serving profile.
+    /// Loopback-only Inkling text control for development.
     #[command(name = "inkling-control", hide = true)]
     InklingControl(InklingControlArgs),
 
@@ -513,7 +512,7 @@ pub struct ConvertCliArgs {
     pub hf_dir: Option<PathBuf>,
 
     /// Check a local HF directory against an exact experimental catalog.
-    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Headers only; writes no files.
+    /// Headers only; writes no files.
     #[arg(
         long,
         value_name = "GGUF_ARCH",
@@ -527,7 +526,7 @@ pub struct ConvertCliArgs {
     pub experimental_catalog: Option<String>,
 
     /// Convert a pinned local checkpoint or a verified Inkling bundle.
-    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Qwen4 (qwen4exp or qwen4exp-b2)
+    /// Qwen4 (qwen4exp or qwen4exp-b2)
     /// requires --quant bf16 and includes vision unless --text-only. Inkling
     /// (inkling2_loop) takes --quant inkling2-source-preserved from the HF
     /// directory, including vision and MTP, or --quant q8_0 or nvfp4 for an
@@ -990,7 +989,7 @@ pub struct InfoArgs {
 
     /// Validate a local HF directory, GGUF or .hf2q.json bundle against an
     /// exact experimental catalog instead of previewing serving. Bundle
-    /// verification reads payloads. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
+    /// verification reads payloads.
     #[arg(
         long,
         value_name = "GGUF_ARCH",
@@ -1393,8 +1392,7 @@ pub struct CalibrateArgs {
     pub model: PathBuf,
 
     /// Inkling only: pinned source directory for the tokenizer. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1, explicit --layer (logical visit 0..47)
-    /// and --capture-site. Exports a casual-minus-formal additive direction
+    /// explicit --layer (logical visit 0..47) and --capture-site. Exports a casual-minus-formal additive direction
     /// at the same site; prefix overrides are not supported.
     #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
     pub source: Option<PathBuf>,

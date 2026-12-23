@@ -138,7 +138,6 @@ fn retain(
 }
 
 pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
-    crate::serve::api::inkling::check_gate()?;
     let coordinates = Coordinates::inkling_visits();
     let logical = cfg
         .layer

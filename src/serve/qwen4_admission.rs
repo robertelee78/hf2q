@@ -6,7 +6,6 @@ mod plan;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
-pub(crate) use launch::check_gate;
 pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;
@@ -65,9 +64,6 @@ pub(crate) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
         arch != Some(QWEN4),
         "{WITHHELD}"
     );
-    if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        super::api::inkling::check_gate()?;
-    }
     Ok(())
 }
 
@@ -464,7 +460,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         Ok(())
     })();
     match &result {
-        Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+        Ok(()) => println!("Serve support: ready"),
         Err(error) => println!("Serve support: rejected — {error:#}"),
     }
     result

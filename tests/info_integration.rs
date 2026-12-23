@@ -758,14 +758,12 @@ fn inkling_bundle_rejects_ambiguous_or_incomplete_conversion_before_publication(
         cmd
     };
     let profile = "inkling2-source-preserved";
-    convert(profile).assert().failure().stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
     for wrong in ["bf16", "q8_0", "nvfp4"] {
-        convert(wrong).env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-            .assert().failure().stderr(predicate::str::contains("requires --quant inkling2-source-preserved"));
+        convert(wrong).assert().failure().stderr(predicate::str::contains("requires --quant inkling2-source-preserved"));
     }
-    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--text-only")
+    convert(profile).arg("--text-only")
         .assert().failure().stderr(predicate::str::contains("requires both vision and MTP"));
-    convert(profile).env("HF2Q_UNSAFE_EXPERIMENTS", "1").arg("--mmproj")
+    convert(profile).arg("--mmproj")
         .assert().failure().stderr(predicate::str::contains("cannot be used with"));
     assert!(!output.exists());
     assert!(!root.path().join(".hf2q-split-generations").exists());
@@ -777,8 +775,7 @@ fn inkling_overlay_refuses_implicit_calibration_or_destination_substitution() {
     let output = root.path().join("candidate.c3.gguf");
     let convert = |quant: &str, dest: &std::path::Path| {
         let mut cmd = Command::cargo_bin("hf2q").unwrap();
-        cmd.env("HF2Q_UNSAFE_EXPERIMENTS", "1")
-            .env_remove("HF2Q_INKLING_IMATRIX")
+        cmd.env_remove("HF2Q_INKLING_IMATRIX")
             .env_remove("HF2Q_INKLING_IMATRIX_SHA256")
             .arg("convert")
             .arg(root.path().join("control.hf2q.json"))
@@ -792,8 +789,6 @@ fn inkling_overlay_refuses_implicit_calibration_or_destination_substitution() {
             .assert().code(3).stderr(predicate::str::contains("missing preselection freeze"));
     }
     convert("q4_k_s", &output).assert().code(3).stderr(predicate::str::contains("unknown Inkling C3 profile"));
-    convert("q8_0", &output).env_remove("HF2Q_UNSAFE_EXPERIMENTS")
-        .assert().code(3).stderr(predicate::str::contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
     for suffix in ["invalid.gguf", "source.hf2q.json"] {
         convert("q6_k", &root.path().join(suffix))
             .env("HF2Q_INKLING_IMATRIX", root.path().join("imatrix.json"))

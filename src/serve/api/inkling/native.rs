@@ -126,7 +126,6 @@ fn serve_once(
     trace: &mut Option<File>,
     schedule: &mut Option<File>,
 ) -> Result<bool> {
-    check_gate()?;
     let (port, context, slots) = (args.port, args.context as usize, usize::from(args.slots));
     let defaults: Defaults = match &args.profile {
         Some(file) => serde_json::from_reader(File::open(file)?)?,
@@ -152,7 +151,6 @@ fn serve_once(
     app.engine_config_template.glp_alpha = args.glp_alpha;
     let archive = archive(args)?;
     let load = || -> Result<_> {
-        check_gate()?;
         let policy = app.engine_config_for_path(&args.model)?;
         let mut report = None;
         let (targets, tower) = Target::load_serving(
@@ -304,7 +302,6 @@ pub(super) async fn supervise<J>(
 }
 
 pub(crate) fn run(args: &InklingControlArgs) -> Result<()> {
-    check_gate()?;
     let mut digest = Sha256::new();
     std::io::copy(&mut File::open(env::current_exe()?)?, &mut digest)?;
     let binary = hex::encode(digest.finalize());

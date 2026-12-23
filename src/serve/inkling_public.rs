@@ -79,7 +79,6 @@ pub(super) fn serve(
     mut log_capture: Option<operator_ui::StartupLogGuard>,
     log_format: cli::LogFormat,
 ) -> Result<()> {
-    api::inkling::check_gate()?;
     let validate_authorities = || -> Result<()> {
         for (path, authority, role) in [
             (args.model.as_deref(), model_authority, "model"),

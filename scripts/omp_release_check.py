@@ -64,7 +64,7 @@ class Server:
         script = Path(__file__).with_name(f'serve_{family}_opencode.sh')
         argv = ['bash', str(script), '--state-root', str(work / 'state'),
                 '--kv-persist', str(work / 'conversations')]
-        env = {**os.environ, 'MODEL': str(model), 'PORT': str(PORT), 'HF2Q_UNSAFE_EXPERIMENTS': '1'}
+        env = {**os.environ, 'MODEL': str(model), 'PORT': str(PORT)}
         (work / 'state').mkdir(exist_ok=True)
         self.log = log
         with log.open('xb') as stream:

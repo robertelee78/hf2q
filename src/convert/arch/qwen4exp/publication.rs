@@ -93,10 +93,6 @@ pub(crate) fn convert(
     text_only: bool,
     dry_run: bool,
 ) -> Result<()> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "--experimental-family requires HF2Q_UNSAFE_EXPERIMENTS=1"
-    );
     let profile = match family {
         "qwen4exp" => Profile::B1,
         "qwen4exp-b2" => Profile::B2,

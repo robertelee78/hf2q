@@ -286,11 +286,11 @@ rejection reason. It names the projector next to the model that
 does not load the model's tensor payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
-**Qwen4-35B-A3B** is experimental. Use any GGUF of the model, from any
-publisher, single or split, and set one variable:
+For **Qwen4-35B-A3B**, use any GGUF of the model, from any publisher, single or
+split:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 ```
 
 `info`, `serve` and `generate` recognize the model from the file. hf2q picks
@@ -314,8 +314,8 @@ that no longer fit in the running slots stay in memory within
 `--kv-persist-budget SIZE` limits the disk space. The directory holds your
 conversations unencrypted.
 
-For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
-`HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
+For a header check of `Qwen/Qwen4-35B-A3B`, use
+`hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
 on that directory. For a GGUF, use plain `hf2q info`.
 These commands check structure only: no download,
@@ -327,7 +327,6 @@ headers together. `info` also accepts its metadata-only catalog GGUF.
 To preserve the full pinned Inkling checkpoint, including vision and bundled MTP:
 
 ```bash
-export HF2Q_UNSAFE_EXPERIMENTS=1
 hf2q convert "$SOURCE" --experimental-family inkling2_loop \
   --quant inkling2-source-preserved -o inkling.hf2q.json
 hf2q info --model inkling.hf2q.json --experimental-catalog inkling2_loop
@@ -341,10 +340,9 @@ a stale one. `info` checks local member and tensor digests, not the HF source.
 The native NVFP4 and blocked MXFP8 encodings require an Inkling-aware reader.
 This is not a generic peer export or an inference qualification.
 
-For an ordinary Inkling GGUF, use the experimental public-file path instead:
+For an ordinary Inkling GGUF, use the public-file path instead:
 
 ```bash
-export HF2Q_UNSAFE_EXPERIMENTS=1
 hf2q convert "$SOURCE" --experimental-family inkling2_loop \
   --quant NVFP4 --text-only -o inkling.gguf
 hf2q generate --model inkling.gguf --prompt "What is 2+2?" --no-thinking
@@ -380,13 +378,9 @@ a zero or omitted budget retains the ordinary unbounded-budget meaning.
 Cache writes are best effort: a crash can cost the last turn's reuse and
 require that turn to be read again; conversation history is not lost.
 
-This path remains experimental, not release-qualified. Public-file intermediate
-numerical differences remain under qualification even where decoded rows and
-final predictions agree.
-
 `--ctx` is a logical token cap for **each** conversation slot. It is never
 divided by `--max-slots`. `--max-slots` defaults to 4 under `inflight-batched`
-and accepts 1-8 on supported generic serving families; experimental families
+and accepts 1-8 on supported generic serving families; some families
 have narrower slot limits. `--kv-cache-budget` is different: it is one shared
 physical-residency ceiling used for admission as active slots retain KV state.
 Thus `--ctx 262144 --max-slots 4` advertises 262,144 tokens to every slot, while
@@ -397,7 +391,7 @@ or active-slot memory.
 
 The precedence is CLI, `[serve]` in `$HOME/.hf2q/config.toml`, then the model or
 built-in default. When both `--ctx` and `[serve] ctx` are absent, hf2q uses the
-maximum declared by that model's GGUF, except the experimental Inkling
+maximum declared by that model's GGUF, except the Inkling
 memory-selected default described above. A requested context above the declared
 maximum fails before tensor loading; it is never silently clamped. Setup leaves
 `ctx` absent unless the operator intentionally edits in a global cap.
@@ -1411,11 +1405,11 @@ forced-prefix arms or refusal register. The report binds the selected pairs,
 site, normalizations and logit checks. A passing canary shows participation,
 not a quality improvement. No vector is enabled automatically.
 
-For **experimental Inkling 2 Mini**, use a verified split descriptor and the
+For **Inkling 2 Mini**, use a verified split descriptor and the
 pinned tokenizer directory instead of a single GGUF:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
+hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
   --layer 18 --capture-site residual --pairs 64 --out register.glp.gguf
 ```
 

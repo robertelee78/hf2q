@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Experimental ordinary Inkling GGUF; optional vision and drafter stay separate.
+# Ordinary Inkling GGUF; optional vision and drafter stay separate.
 # Rust binds the listener before placing weights and retains it through startup.
 set -euo pipefail
 
 fail() { printf 'Inkling: %s\n' "$*" >&2; exit 2; }
-[[ ${HF2Q_UNSAFE_EXPERIMENTS:-} == 1 ]] || fail 'requires HF2Q_UNSAFE_EXPERIMENTS=1'
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 bin=${HF2Q_BIN:-$root/target/release/hf2q}
 port=${PORT:-8081}

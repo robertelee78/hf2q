@@ -200,7 +200,6 @@ pub(crate) fn info_public(
     kv_ceiling: Option<u64>,
     persist_budget: Option<u64>,
 ) -> Result<()> {
-    check_gate()?;
     validate_speculation_policy()?;
     let _ = persistence(args.planning.kv_persist_path.as_deref(), persist_budget, false);
     vocabulary(file, None)?;
@@ -255,7 +254,6 @@ pub(crate) fn serve_public(
     listener: tokio::net::TcpListener,
     ready: impl FnOnce(&tokio::net::TcpListener, &str, u32, usize) -> Result<()>,
 ) -> Result<()> {
-    check_gate()?;
     validate_speculation_policy()?;
     let archive = persistence(
         app.engine_config_template.kv_persist_dir.as_deref(),
@@ -487,7 +485,6 @@ fn consume(mut rx: mpsc::Receiver<GenerationEvent>, display: bool) -> Result<Mea
 }
 
 pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Result<()> {
-    check_gate()?;
     validate_speculation_policy()?;
     let automatic_projector = args.mmproj.is_none();
     let mut companion_warning = false;

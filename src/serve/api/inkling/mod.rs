@@ -205,14 +205,6 @@ struct Job {
     projected: Vec<ProjectedSpan>,
 }
 
-pub(crate) fn check_gate() -> Result<()> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"
-    );
-    Ok(())
-}
-
 /// A fresh queue, immutable profile, tokenizer and generation ID per load.
 /// The native owner must close and drain this queue before dropping its target.
 fn activate(
@@ -227,7 +219,6 @@ fn activate(
     binary_sha256: String,
     model: RuntimeModel,
 ) -> Result<(Router, mpsc::Receiver<Job>)> {
-    check_gate()?;
     defaults.repetition_penalty = app
         .config
         .default_repetition_penalty
@@ -358,7 +349,7 @@ fn model_info(e: &Endpoint, name: &str, loaded: bool) -> Value {
     json!({"id":name,"object":"model","created":0,"owned_by":e.model.owned_by,
            "arch":ENTRY.arch,"loaded":loaded,"context_length":e.context,"candidate_id":e.gate.identity,
            "input_modalities":if e.model.image {json!(["text","image"])} else {json!(["text"])},
-           "output_modalities":["text"],"experimental":true})
+           "output_modalities":["text"]})
 }
 
 async fn models(State(e): State<Arc<Endpoint>>) -> Json<Value> {
