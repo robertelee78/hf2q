@@ -513,7 +513,7 @@ impl CapacitySnapshot {
         })
     }
 
-    /// Static info never initializes Metal merely to fabricate a capacity report.
+    /// The capacity without a Metal device, for a process that may not see one.
     pub fn for_info() -> Self {
         Self {
             metal: None,
