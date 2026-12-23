@@ -267,6 +267,11 @@ impl BoundGlp {
         self.vector.mode
     }
 
+    /// Whether the vector edits the FFN output instead of the finished layer.
+    pub fn steers_ffn_output(&self) -> bool {
+        self.vector.hook_point == GlpHookPoint::FfnOutPreResidual
+    }
+
     pub fn direction_for(&self, layer: u32) -> Option<&MlxBuffer> {
         self.device_directions.get(&layer)
     }

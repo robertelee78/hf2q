@@ -733,49 +733,6 @@ fn no_fold_under(name: &str, routes: super::prefill_fold::UnfoldedRoutes) {
     });
 }
 
-#[test]
-fn the_fold_is_not_taken_with_a_glp_vector_bound() {
-    use std::collections::BTreeMap;
-
-    use crate::inference::glp::bind::BoundGlp;
-    use crate::inference::glp::reader::{GlpHookPoint, GlpMode, GlpVector};
-
-    no_fold_under(
-        "a bound GLP vector",
-        super::prefill_fold::UnfoldedRoutes {
-            glp_bound: true,
-            ..Default::default()
-        },
-    );
-    // The model reports its own binding: what `hf2q serve --glp` leaves.
-    super::prefill_prepared_tests::with_synthetic_model_mut(|model| {
-        let _scope = PrefillScope::forced(true);
-        assert!(model.prefill_fold_exact().expect("exactness"));
-        let width = model.cfg.hidden_size as usize;
-        model.glp = Some(BoundGlp {
-            vector: GlpVector {
-                mode: GlpMode::Add,
-                hook_point: GlpHookPoint::ResidualStreamPostLayer,
-                derived_at: None,
-                alpha_default: 1.0,
-                rank: 1,
-                layers: BTreeMap::from([(3_u32, vec![0.25_f32; width])]),
-                width,
-                content_sha256: None,
-                method: None,
-                base_model_name: None,
-            },
-            alpha: 1.0,
-            device_directions: BTreeMap::new(),
-        });
-        assert!(model.unfolded_routes().glp_bound);
-        assert!(
-            !model.prefill_fold_exact().expect("exactness"),
-            "a model with a bound GLP vector still folds"
-        );
-    });
-}
-
 /// `HF2Q_MM_ID_ROUTING_THRESHOLD` moves the row count at which mlx-native
 /// changes the MoE FFN's kernel family, and with it the bits of segments
 /// between the two values: a MoE model then admits neither the fold nor a

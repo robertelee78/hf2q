@@ -27,7 +27,7 @@ pub mod standard;
 
 pub use apply::{apply_layer_add, apply_layer_project};
 pub use apply_gpu::{
-    apply_layer_gpu, apply_layer_gpu_in_session, apply_layer_gpu_mhc, apply_layer_gpu_mhc_in_session,
+    apply_layer_gpu, apply_layer_gpu_in_session, apply_layer_gpu_mhc, apply_layer_gpu_mhc_in_session, encode_layer_gpu,
 };
 pub use bind::{BoundGlp, GlpResidualSite};
 pub use compatibility::{CheckpointIdentity, Compatibility};
