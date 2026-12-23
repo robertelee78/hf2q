@@ -24,6 +24,7 @@ use crate::inference::models::qwen35::kv_cache::{
     HybridKvCache, HybridKvCacheSnapshot, HybridKvSlotAnchor, LaAnchorImage, LaRestoreRoute,
 };
 use crate::inference::models::qwen35::model::Qwen35Model;
+use crate::inference::vision::PromptPictures;
 use crate::inference::models::qwen35::prefill_prepared::PrefillScope;
 use crate::inference::spec_decode::cost_controller::SpeculationCostController;
 use crate::inference::spec_decode::dflash2::{
@@ -1676,7 +1677,7 @@ pub struct HybridPromptCacheKey {
     pub max_tokens: usize,
     pub stop_strings: Vec<String>,
     pub tool_argument_wire_kinds: Option<Arc<super::registry::ToolArgumentWireKinds>>,
-    pub vision_fingerprint: Option<[u8; 32]>,
+    pub pictures: PromptPictures,
     pub thinking_token_budget: Option<usize>,
     pub reasoning_end_tokens: Option<Arc<Vec<u32>>>,
     pub reasoning_close_tokens: Option<Arc<Vec<u32>>>,
@@ -1688,7 +1689,7 @@ impl HybridPromptCacheKey {
             max_tokens: params.max_tokens,
             stop_strings: params.stop_strings.clone(),
             tool_argument_wire_kinds: params.tool_argument_wire_kinds.clone(),
-            vision_fingerprint: params.vision_fingerprint,
+            pictures: params.pictures.clone(),
             thinking_token_budget: params.thinking_token_budget,
             reasoning_end_tokens: params.reasoning_end_tokens.clone(),
             reasoning_close_tokens: params.reasoning_close_tokens.clone(),
@@ -4671,7 +4672,7 @@ pub(crate) struct Qwen35StablePromptCheckpoint {
     pub prompt_tokens: Vec<u32>,
     pub kv: HybridKvSlotAnchor,
     pub prefill_logits: Vec<f32>,
-    pub vision_fingerprint: Option<[u8; 32]>,
+    pub pictures: PromptPictures,
     pub spec: Option<Qwen35SpecPrefixBoundary>,
     pub draft: Option<Arc<DFlash2LaneCheckpoint>>,
     pub discard_only: bool,
@@ -4708,22 +4709,6 @@ impl Qwen35VisionPrefillData {
             deepstack,
             positions_flat,
         }
-    }
-
-    pub(crate) fn text_anchor_reuse_limit(&self, prompt_len: usize) -> Option<usize> {
-        let soft_ranges: Vec<_> = self
-            .soft_tokens
-            .iter()
-            .map(|soft| soft.range.clone())
-            .collect();
-        super::engine::qwen35_text_anchor_reuse_limit(
-            prompt_len,
-            &soft_ranges,
-            self.deepstack
-                .as_ref()
-                .map(|data| data.image_token_positions.as_slice()),
-            self.positions_flat.as_deref(),
-        )
     }
 
     pub(crate) fn validate(&self, prompt_len: usize, hidden_size: usize) -> Result<()> {
@@ -4976,8 +4961,8 @@ impl Qwen35PrefillState {
         &self.prompt_tokens
     }
 
-    pub(crate) fn vision_fingerprint(&self) -> Option<[u8; 32]> {
-        self.params.vision_fingerprint
+    pub(crate) fn pictures(&self) -> &PromptPictures {
+        &self.params.pictures
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5064,7 +5049,7 @@ impl Qwen35PrefillState {
         if let Some(vision) = vision.as_ref() {
             vision.validate(prompt_len, hidden_size)?;
             anyhow::ensure!(
-                params.vision_fingerprint.is_some(),
+                !params.pictures.is_empty(),
                 "Qwen35 SlotAware multimodal prefill requires an exact vision fingerprint"
             );
         }
@@ -5754,7 +5739,7 @@ impl Qwen35PrefillState {
                         prompt_tokens: self.prompt_tokens[..boundary_end].to_vec(),
                         kv,
                         prefill_logits: boundary_logits,
-                        vision_fingerprint: self.params.vision_fingerprint,
+                        pictures: self.params.pictures.clone(),
                         spec,
                         discard_only: self.preserve_committed_parent,
                         draft,
@@ -5829,7 +5814,7 @@ impl Qwen35PrefillState {
                         // remain intact under the append-only contract.
                         kv,
                         prefill_logits: logits.to_vec(),
-                        vision_fingerprint: self.params.vision_fingerprint,
+                        pictures: self.params.pictures.clone(),
                         spec,
                         draft,
                         discard_only: self.preserve_committed_parent,
@@ -6789,9 +6774,9 @@ impl Qwen35DecodeState {
         let mut route_evidence = DecodeRouteEvidence::new(qwen.dflash2.is_some());
         route_evidence.record_seed_tokens(1);
         let ordinary_exclusion = request_dflash2_exclusion(qwen.dflash2.is_some(),
-            params.vision_fingerprint.is_some(), decode_position_base != prompt_len);
+            !params.pictures.is_empty(), decode_position_base != prompt_len);
         let draft_prefix = if qwen.dflash2.is_some()
-            && params.vision_fingerprint.is_none() && decode_position_base == prompt_len {
+            && params.pictures.is_empty() && decode_position_base == prompt_len {
             Qwen35DraftPrefix::Maintained
         } else {
             Qwen35DraftPrefix::TargetOnly(ordinary_exclusion
@@ -7136,7 +7121,7 @@ impl Qwen35DecodeState {
         &self, kv: &HybridKvCache,
     ) -> std::result::Result<(), DFlash2Refusal> {
         if let Some(reason) = request_dflash2_exclusion(true,
-            self.params.vision_fingerprint.is_some(), self.decode_position_base != self.prompt_len) {
+            !self.params.pictures.is_empty(), self.decode_position_base != self.prompt_len) {
             return Err(reason);
         }
         if let Qwen35DraftPrefix::TargetOnly(reason) = self.draft_prefix {
@@ -9273,7 +9258,7 @@ pub(super) fn generate_qwen35_once_with_soft_tokens_and_deepstack(
     // ADR-027 iter-6b.3: cold-start hydrate (wedge-4d deepstack path).
     qwen.hydrate_lcp_registry_from_disk(&kv_cache, &device);
 
-    let prompt_cache_hit = params.vision_fingerprint.is_some()
+    let prompt_cache_hit = !params.pictures.is_empty()
         && qwen.prompt_cache.try_match(prompt_tokens, params).is_some();
     if cache_reused && !prompt_cache_hit {
         kv_cache.reset();
@@ -9350,7 +9335,7 @@ pub(super) fn generate_qwen35_once_with_soft_tokens_and_deepstack(
             }
             token
         };
-        if is_greedy && params.vision_fingerprint.is_some() {
+        if is_greedy && !params.pictures.is_empty() {
             match kv_cache.snapshot_prefix(&device, prompt_len) {
                 Ok(snapshot) => {
                     qwen.prompt_cache
@@ -9761,7 +9746,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
     // preparation layer supplied an exact image-embedding fingerprint. The
     // prompt-cache key includes that digest, so equal placeholder tokens with
     // different pixels miss. Other extension callers remain fail-closed.
-    let prompt_cache_eligible = !has_extension || params.vision_fingerprint.is_some();
+    let prompt_cache_eligible = !has_extension || !params.pictures.is_empty();
     let prompt_cache_hit =
         prompt_cache_eligible && qwen.prompt_cache.try_match(prompt_tokens, params).is_some();
 
@@ -12949,16 +12934,16 @@ mod tests {
         let prompt = vec![10u32, 20, 30, 40];
         let snapshot = initialized_prompt_cache_snapshot(&cfg, &device, prompt.len());
         let mut cached_params = greedy_params();
-        cached_params.vision_fingerprint = Some([0x11; 32]);
+        cached_params.pictures = PromptPictures::new([(0, [0x11; 32])]);
         let mut cache = HybridPromptCache::new();
         cache.update(prompt.clone(), snapshot, 99, &cached_params);
 
         assert_eq!(cache.try_match(&prompt, &cached_params), Some(prompt.len()));
         let mut other_image = cached_params.clone();
-        other_image.vision_fingerprint = Some([0x22; 32]);
+        other_image.pictures = PromptPictures::new([(0, [0x22; 32])]);
         assert!(cache.try_match(&prompt, &other_image).is_none());
         let mut text_only = cached_params;
-        text_only.vision_fingerprint = None;
+        text_only.pictures = Default::default();
         assert!(cache.try_match(&prompt, &text_only).is_none());
     }
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
+    calibrate::{span, CalibrateConfig},
     core::qwen4_encoding::Qwen4Tokenizer,
+    inference::glp::GlpHookPoint,
     serve::api::{qwen4, AppState, ServerConfig},
 };
 use std::net::TcpListener;
@@ -181,4 +183,44 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         tokenizer,
         &serde_json::to_vec(&body)?,
     )
+}
+
+/// `hf2q calibrate`: one direction per layer at the residual hook.
+pub(crate) fn calibrate(cfg: &CalibrateConfig) -> Result<()> {
+    acknowledge()?;
+    let hook = GlpHookPoint::ResidualStreamPostLayer;
+    ensure!(
+        cfg.hook_point.is_none_or(|h| h == hook)
+            && cfg.capture_site.is_none_or(|s| s.as_hook_point() == hook),
+        "hf2q calibrates Qwen4 at --hook-point residual only"
+    );
+    ensure!(
+        cfg.refusal_prefix.is_none()
+            && cfg.compliance_prefix == CalibrateConfig::default().compliance_prefix,
+        "Qwen4 is calibrated from prompts alone; it takes no refusal or compliance prefix"
+    );
+    ensure!(cfg.alpha.is_finite() && cfg.alpha > 0.0, "calibration needs a positive --alpha");
+    let config = EngineConfig {
+        requested_context: operator_settings::requested_context(Some(8192), None)
+            .map_err(anyhow::Error::msg)?,
+        engine_mode: EngineMode::SerialFifo,
+        slot_spill_budget_bytes: Some(0),
+        lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
+        ..Default::default()
+    };
+    let companions::Found { files, mut notes } = open(&cfg.model, None)?;
+    let finding = glp::checkpoint::identify(files.text())?;
+    eprintln!("[calibrate] {}", finding.text);
+    let fixed = Fixed { context: true, slots: true };
+    let (files, decision, reservation) = fit(files, &cfg.model, &config, fixed, &mut notes)?;
+    let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
+    let target = span::Target {
+        family: "qwen4exp",
+        hook,
+        streams: Some("mean"),
+        checkpoint: finding.label(),
+    };
+    qwen4::calibrate(runtime(decision, reservation, files)?, tokenizer, |model| {
+        span::run(cfg, model, &target)
+    })
 }

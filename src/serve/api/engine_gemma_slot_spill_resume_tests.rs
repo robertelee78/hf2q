@@ -277,7 +277,7 @@ fn turn_one(guard: &mut Gemma4KvGuard<'_>, ledgers: &mut Ledgers, slot: usize, p
     ledgers.anchors[slot] = Some(Gemma4PromptAnchor {
         prompt_tokens: p1.to_vec(),
         kv,
-        vision_fingerprint: None,
+        pictures: Default::default(),
     });
 }
 
@@ -341,7 +341,7 @@ fn reclaim(
         &mut ledgers.anchors,
         preferred,
         prompt,
-        None,
+        &Default::default(),
     )
     .unwrap()
 }
@@ -382,7 +382,7 @@ fn between_turns_reference(guard: &mut Gemma4KvGuard<'_>, p1: &[u32], form: Form
         &ledgers.anchors,
         &[None, None, None, None],
         &prompt,
-        None,
+        &Default::default(),
     )
     .expect("in-place resume");
     follow_up(guard, &ledgers, SOURCE, &prompt, preference)
@@ -406,7 +406,7 @@ fn between_turns_moved(
         &ledgers.anchors,
         &[None, None, None, None],
         &prompt,
-        None,
+        &Default::default(),
     )
     .expect("own-slot preference");
     let granted = match form {

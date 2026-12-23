@@ -143,9 +143,14 @@ impl VerifyLayout {
     }
 }
 
-fn dflash2_verify_width(is_moe: bool, total: usize) -> usize {
+/// Dense: one lane of at most eight rows runs eight, through the few-row
+/// matrix-vector kernels; anything else runs the 32-row tile. Widths between
+/// them use a larger tile that costs more than 32 rows.
+fn dflash2_verify_width(is_moe: bool, lanes: usize, total: usize) -> usize {
     if is_moe {
         total.next_power_of_two().clamp(4, DFLASH2_VERIFY_WIDTH)
+    } else if lanes == 1 && total <= 8 {
+        8
     } else {
         DFLASH2_VERIFY_WIDTH
     }
@@ -468,7 +473,9 @@ impl Qwen35Model {
             )
         } else {
             let width = match layout {
-                VerifyLayout::DFlash2 => dflash2_verify_width(self.cfg.moe.is_some(), total),
+                VerifyLayout::DFlash2 => {
+                    dflash2_verify_width(self.cfg.moe.is_some(), windows.len(), total)
+                }
                 VerifyLayout::JointMtp
                     if options.projection == JointProjectionKernel::ColumnInvariantMma =>
                 {
@@ -797,9 +804,10 @@ mod tests {
     #[test]
     fn dflash2_moe_width_avoids_unverified_padding_expert_work() {
         for (rows, width) in [(1, 4), (4, 4), (5, 8), (8, 8), (9, 16), (17, 32)] {
-            assert_eq!(dflash2_verify_width(true, rows), width);
+            assert_eq!(dflash2_verify_width(true, 1, rows), width);
         }
-        assert_eq!(dflash2_verify_width(false, 1), DFLASH2_VERIFY_WIDTH);
-        assert_eq!(dflash2_verify_width(false, 17), DFLASH2_VERIFY_WIDTH);
+        assert_eq!(dflash2_verify_width(false, 1, 8), 8);
+        assert_eq!(dflash2_verify_width(false, 1, 9), DFLASH2_VERIFY_WIDTH);
+        assert_eq!(dflash2_verify_width(false, 2, 8), DFLASH2_VERIFY_WIDTH);
     }
 }

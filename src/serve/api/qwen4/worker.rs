@@ -52,7 +52,7 @@ pub(super) struct Place {
 }
 
 impl<'d> Lane<'d> {
-    fn load(device: &'d MlxDevice, runtime: &'d Runtime, shutdown: &'d AtomicBool) -> Result<Self> {
+    pub(super) fn load(device: &'d MlxDevice, runtime: &'d Runtime, shutdown: &'d AtomicBool) -> Result<Self> {
         let source = &runtime.source;
         let charge = runtime.ple;
         let table = source
@@ -64,9 +64,7 @@ impl<'d> Lane<'d> {
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
         );
-        if let Some(glp) = &runtime.glp {
-            graph.steer(glp)?;
-        }
+        graph.steer(runtime.glp.as_ref())?;
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
         let mut lane = Self {
             device,

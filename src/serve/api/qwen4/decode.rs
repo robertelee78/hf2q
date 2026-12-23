@@ -133,6 +133,12 @@ impl Decode {
         if self.req.thinking {
             if self.req.budget == Some(self.reasoning) {
                 logits[..BASE as usize].fill(f32::NEG_INFINITY);
+            } else if self.req.budget == Some(self.reasoning + 1) {
+                // The template trims the thinking the client sends back, so
+                // a cut after white space would lose the saved state.
+                for &id in &vocab.spaced {
+                    logits[id] = f32::NEG_INFINITY;
+                }
             }
             logits[END_THINK as usize] = end_think;
         } else if let Some(call) = self.call.as_ref() {
