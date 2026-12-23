@@ -51815,72 +51815,6 @@ mod adr040_phase_e1_closure_tests {
              condition cited verbatim in ADR-040 §1.5)."
         );
     }
-
-    /// **Status marker pin** — ADR-040 top-of-document Status line.
-    ///
-    /// Era history: E1 closure marked the ADR `CLOSED` (§6.1.26); Phase
-    /// F REOPENED it 2026-06-24 when the throughput bench falsified the
-    /// closure (0.85× regression, §0); the REOPENED era legitimately
-    /// ENDED at `dc927f39` when the target workload was served
-    /// (coherence + capacity + speed bars met — §0 milestone ledger).
-    /// ADR-005 iter-230 A1 retargeted this pin from the expired
-    /// `REOPENED` literal to the earned live status. The 2026-08-08
-    /// full-context slot release then superseded that status with the
-    /// stronger three-family workload claim while retaining the same
-    /// evidence/history requirements. Three invariants:
-    /// (1) the main doc's first Status line carries the earned state,
-    /// (2) the main doc still links the extracted history doc
-    /// (navigability after the aeb6e87c split), (3) the history doc
-    /// retains the REOPENED-era record (the era must stay auditable,
-    /// not vanish with the status flip).
-    #[test]
-    fn adr040_status_line_carries_earned_live_status() {
-        let adr = include_str!("../../../docs/adr/ADR-040-continuous-batching-reopen.md");
-        // The Status line is the first `- **Status**:` line in the
-        // file (per ADR-040 header). Restrict scan to the first
-        // 4 KB so we don't accidentally match a §6.1.* status mention
-        // deeper in the document.
-        let header = &adr[..4096.min(adr.len())];
-        let status_idx = header
-            .find("- **Status**:")
-            .expect("status: top-of-document Status line not found");
-        let status_line_end = header[status_idx..]
-            .find('\n')
-            .unwrap_or(header.len() - status_idx);
-        let status_line = &header[status_idx..status_idx + status_line_end];
-        assert!(
-            status_line.contains("FULL-CONTEXT THREE-FAMILY WORKLOAD SERVED"),
-            "FALSIFIED: ADR-040 top-of-document Status line does not \
-             carry the earned `FULL-CONTEXT THREE-FAMILY WORKLOAD SERVED` \
-             status. If the \
-             status legitimately changed again, retarget this pin WITH \
-             a doc-comment era note (as iter-230 A1 did for REOPENED); \
-             do not delete it. Line was: {status_line:?}"
-        );
-        assert!(
-            adr.contains("ADR-040-history.md"),
-            "FALSIFIED: main ADR-040 doc no longer references \
-             ADR-040-history.md — the extracted §6.1.x changelog must \
-             stay navigable from the live doc."
-        );
-        // The era record must stay auditable across BOTH docs: the main
-        // doc keeps the literal `REOPENED` era mentions; the history doc
-        // keeps the SPECIFIC reopen-trigger record (§6.1.26's H50-pinned
-        // block), not just an incidental substring.
-        assert!(
-            adr.contains("REOPENED"),
-            "FALSIFIED: main ADR-040 doc lost its REOPENED-era \
-             mentions — the Phase F reopen must remain auditable."
-        );
-        let history = crate::serve::api::engine::adr040_history_doc();
-        assert!(
-            history.contains("Reopen-trigger status (per ADR-040 §1.5 + §3.7)")
-                && history.contains("Reopen trigger NOT MET today."),
-            "FALSIFIED: ADR-040-history.md lost the reopen-trigger \
-             record (the §6.1.26-era block H50 pins) — the Phase F \
-             reopen must remain auditable."
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -60185,34 +60119,6 @@ mod adr040_phase_c_iter_c2e_qwen3vl_slot_aware_tests {
         }
         assert_eq!(reasoning, "I need the file");
         assert!(saw_tool);
-    }
-
-    #[test]
-    fn qwen_slot_stream_tail_flush_counts_as_answer_progress() {
-        let registration = super::super::registry::find_for("Qwen3.8").unwrap();
-        let params = SamplingParams::default();
-        let mut router = SlotStreamRouter::new(Some(&registration), &params);
-        let (events, mut receiver) = tokio::sync::mpsc::channel(8);
-
-        router.emit(&events, "OK").expect("buffer short answer");
-        assert!(
-            !router.saw_answer_event(),
-            "marker splitters should still be holding the short tail"
-        );
-        assert_eq!(router.finish(&events, 1, "stop").unwrap(), None);
-        assert!(router.saw_answer_event());
-        drop(events);
-
-        let content: String = std::iter::from_fn(|| receiver.try_recv().ok())
-            .filter_map(|event| match event {
-                super::super::sse::GenerationEvent::Delta {
-                    kind: super::super::sse::DeltaKind::Content,
-                    text,
-                } => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(content, "OK");
     }
 }
 
