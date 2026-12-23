@@ -107,10 +107,14 @@ impl Turn {
         Ok((id, done))
     }
 
+    /// Tokens that this answer may still have.
+    pub fn left(&self) -> usize {
+        self.decoder.req.sampling.max_tokens.saturating_sub(self.decoder.generated.len())
+    }
+
     /// What came after the last tokens when they were written before.
     pub fn follow(&self) -> Vec<u32> {
-        let left = self.decoder.req.sampling.max_tokens - self.decoder.generated.len();
-        self.echo.next(PROPOSALS.min(left.saturating_sub(1)))
+        self.echo.next(PROPOSALS)
     }
 
     /// One window of the answer has checked `proposed` tokens.

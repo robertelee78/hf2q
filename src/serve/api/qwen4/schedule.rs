@@ -175,8 +175,6 @@ impl Schedule<'_, '_> {
             if grants[i] == 0 {
                 continue;
             }
-            let decoder = &turn.decoder;
-            let left = decoder.req.sampling.max_tokens.saturating_sub(decoder.generated.len());
             lanes.push(forward::Lane {
                 slot: caches[place.slot].take().context("Qwen4 slot not active")?,
                 tokens: &place.tokens,
@@ -188,13 +186,13 @@ impl Schedule<'_, '_> {
                 proposed: match demand[i] {
                     Demand::Decode(_) => Some(grants[i] - 1),
                     Demand::Prefill(_) => {
-                        (place.cursor + grants[i] == decoder.req.prompt.len()).then_some(0)
+                        (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
                 draft: if reading {
                     0
                 } else {
-                    place.depth.min(far).min(left.saturating_sub(2))
+                    place.depth.min(far).min(turn.left().saturating_sub(2))
                 },
             });
             order.push(i);
@@ -231,7 +229,12 @@ impl Schedule<'_, '_> {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
             }
+            // A copy may be as long as a draft, and longer once one held.
+            let held = place.copied && kept.rows == grants[i];
+            let most = if held { PROPOSALS } else { far };
             (place.proposals, place.copied) = (kept.proposals, kept.copied);
+            // More than the answer may have would not fit into the context.
+            place.proposals.truncate(most.min(turn.left().saturating_sub(1)));
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {
