@@ -242,7 +242,7 @@ impl Profile<'_> {
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
-            graph_scratch: 2 << 30,
+            graph_scratch: 3 << 30,
             media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,

@@ -4,7 +4,10 @@ use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Instant;
 
 /// Wall intervals on the submitting host. Overlap is the intersection of the
@@ -23,7 +26,9 @@ pub(super) enum Storage {
     /// Rows in their stored type, widened per lookup.
     Cpu(Vec<u8>),
     Gpu(Box<Gpu>),
-    SsdPrefetch(rayon::ThreadPool),
+    /// Rows stay in the file. Many small reads of one file wait for each
+    /// other in the kernel, so it is mapped.
+    SsdPrefetch(rayon::ThreadPool, Arc<memmap2::Mmap>),
 }
 
 fn raw_rows(
@@ -162,6 +167,27 @@ fn dispatch<'s>(
     }
 }
 
+/// Bring the table into the file cache, so that the first prompts do not wait
+/// for thousands of single reads. The system takes these pages back whenever
+/// it needs the memory. Ends early when the model is unloaded.
+fn warm(map: &Arc<memmap2::Mmap>) {
+    const STEP: usize = 64 << 20;
+    let map = Arc::downgrade(map);
+    let read = move || {
+        for start in (0..).step_by(STEP) {
+            let Some(map) = map.upgrade().filter(|m| start < m.len()) else {
+                return;
+            };
+            let end = map.len().min(start + STEP);
+            let _ = map.advise_range(memmap2::Advice::WillNeed, start, end - start);
+            for at in (start..end).step_by(4096) {
+                std::hint::black_box(map[at]);
+            }
+        }
+    };
+    let _ = std::thread::Builder::new().name("qwen4-ple-warm".into()).spawn(read);
+}
+
 impl Storage {
     pub(super) fn load(
         source: &Descriptor,
@@ -189,13 +215,22 @@ impl Storage {
                     cancel,
                 )?)))
             }
-            Placement::SsdPrefetch => Ok(Self::SsdPrefetch(
-                rayon::ThreadPoolBuilder::new()
+            Placement::SsdPrefetch => {
+                let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(source.read_lanes(envelope.budget.page))
                     .stack_size(STACK)
                     .thread_name(|n| format!("qwen4-ple-{n}"))
-                    .build()?,
-            )),
+                    .build()?;
+                let map = source.table.map(source.rows)?;
+                map.advise(memmap2::Advice::Random)?;
+                let map = Arc::new(map);
+                // Never at the cost of other programs.
+                let free = super::admission::Capacity::read(None)?.available_bytes;
+                if free > 2 * map.len() as u64 {
+                    warm(&map);
+                }
+                Ok(Self::SsdPrefetch(pool, map))
+            }
         }
     }
 
@@ -222,7 +257,9 @@ impl Storage {
         };
         let width = source.width;
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch(pool) => {
+            Self::SsdPrefetch(pool, map) => {
+                let table = &source.table;
+                let map = &map[..];
                 let stop = AtomicBool::new(false);
                 let failed = std::sync::OnceLock::new();
                 let mut clocks = [None; HEADS];
@@ -245,7 +282,11 @@ impl Storage {
                                     if stop.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    if let Err(error) = fill(source, id, dst, cancel) {
+                                    let at = id as usize * table.row_bytes;
+                                    let raw = &map[at..at + table.row_bytes];
+                                    let done = check(cancel)
+                                        .and_then(|_| table.narrow(raw, bytemuck::cast_slice_mut(dst)));
+                                    if let Err(error) = done {
                                         let _ = failed.set(error);
                                         stop.store(true, Ordering::Release);
                                         break;
