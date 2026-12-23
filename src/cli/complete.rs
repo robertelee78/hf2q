@@ -325,30 +325,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn public_projection_excludes_every_hidden_surface() {
-        let projected = public_completion_command();
-        projected.clone().debug_assert();
-        let rendered = format!("{projected:#?}");
-        for hidden in [
-            "__standalone-install",
-            "__fetch-hub-gguf",
-            "__catalog-hub-gguf",
-            "__verify-local-gguf",
-            "inkling-control",
-            "source-teacher",
-            "source-teacher-reference",
-            "source-teacher-acceptance-verify",
-            "chat_parent_lifeline_fd",
-            "no_clobber",
-        ] {
-            assert!(
-                !rendered.contains(hidden),
-                "hidden surface leaked: {hidden}"
-            );
-        }
-    }
-
-    #[test]
     fn quant_candidates_are_exactly_parseable_shipped_names() {
         let values = quant_names(OsStr::new(""));
         assert_eq!(

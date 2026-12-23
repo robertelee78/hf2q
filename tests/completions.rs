@@ -4,6 +4,7 @@ use std::process::Command as ProcessCommand;
 
 use assert_cmd::Command;
 
+// Without dashes: fish writes `-l name`.
 const HIDDEN: &[&str] = &[
     "__standalone-install",
     "__fetch-hub-gguf",
@@ -13,8 +14,9 @@ const HIDDEN: &[&str] = &[
     "source-teacher",
     "source-teacher-reference",
     "source-teacher-acceptance-verify",
-    "--chat-parent-lifeline-fd",
-    "--chat-startup-progress-fd",
+    "chat-parent-lifeline-fd",
+    "chat-startup-progress-fd",
+    "experimental-family",
     "experimental-qwen4-preflight",
     "no-clobber",
 ];
