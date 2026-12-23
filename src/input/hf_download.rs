@@ -1071,6 +1071,13 @@ pub struct HubGgufHeaderCompatibility {
     pub architecture: String,
     pub requires_projector: bool,
     pub quant: crate::serve::quant_select::QuantType,
+    /// Most weights take 16 or 32 bits each.
+    pub full_precision: bool,
+}
+
+/// Whether `general.file_type` names F32, F16 or BF16.
+fn is_full_precision(file_type: Option<u32>) -> bool {
+    matches!(file_type, Some(0 | 1 | 32))
 }
 
 pub fn validate_hub_gguf_header_compatibility(
@@ -1101,6 +1108,7 @@ pub fn validate_hub_gguf_header_compatibility(
                     requires_projector: header.requires_projector,
                     quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
                         .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
+                    full_precision: is_full_precision(header.file_type),
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1186,6 +1194,7 @@ pub(crate) fn validate_retained_local_hub_gguf_compatibility(
         requires_projector: header.requires_projector,
         quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
             .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
+        full_precision: is_full_precision(header.file_type),
     })
 }
 

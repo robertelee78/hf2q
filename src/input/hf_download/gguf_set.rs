@@ -168,10 +168,16 @@ impl HubGgufSet {
         })
     }
 
-    /// The type its headers name, or why this build cannot run the set.
-    pub(crate) fn probe(&self) -> Result<QuantType, DownloadError> {
-        let file_type = admission::probe(self)?;
-        Ok(file_type.and_then(QuantType::from_gguf_file_type).unwrap_or(QuantType::OTHER))
+    /// What its headers say, or why this build cannot run the set. Its
+    /// projector is looked for when the set is opened.
+    pub(crate) fn probe(&self) -> Result<HubGgufHeaderCompatibility, DownloadError> {
+        let (architecture, file_type) = admission::probe(self)?;
+        Ok(HubGgufHeaderCompatibility {
+            architecture,
+            requires_projector: false,
+            quant: file_type.and_then(QuantType::from_gguf_file_type).unwrap_or(QuantType::OTHER),
+            full_precision: is_full_precision(file_type),
+        })
     }
 
     /// When the last member arrived, if this machine holds all of them.

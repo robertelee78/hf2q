@@ -149,11 +149,11 @@ pub(in crate::input::hf_download) fn not_a_model(
 
 /// Whether this build can run the set, judged like a single file, and the type
 /// that its header names.
-pub(super) fn probe(set: &HubGgufSet) -> Result<Option<u32>, DownloadError> {
+pub(super) fn probe(set: &HubGgufSet) -> Result<(String, Option<u32>), DownloadError> {
     preflight(set)
         .and_then(|admitted| {
             ensure!(admitted.runnable, "hf2q does not implement this model");
-            Ok(admitted.file_type)
+            Ok((admitted.architecture, admitted.file_type))
         })
         .map_err(incompatible)
 }
@@ -184,16 +184,19 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     let directory = tempfile::tempdir()?;
     let mut prefixes = Vec::with_capacity(set.members.len());
     let mut file_type = None;
+    let mut model = String::new();
     for (index, member) in set.members.iter().enumerate() {
         let bytes = header(&source(set, member))?;
         if index == 0 {
             let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
+            model = architecture.to_owned();
             if gguf_contract::runtime_contract(architecture).is_none() {
                 // An explicit transfer of something hf2q does not run.
                 return Ok(Admitted {
                     prefixes: vec![Prefix::new(&bytes)],
                     table: None,
                     runnable: false,
+                    architecture: model,
                     file_type,
                 });
             }
@@ -207,7 +210,7 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
     )?;
     gguf_contract::validate_hosted(&merged)?;
-    Ok(Admitted { prefixes, table, runnable: true, file_type })
+    Ok(Admitted { prefixes, table, runnable: true, architecture: model, file_type })
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
@@ -269,6 +272,7 @@ pub(super) struct Admitted {
     /// An Engram table that the repository publishes outside the set.
     pub(super) table: Option<SetMember>,
     runnable: bool,
+    architecture: String,
     file_type: Option<u32>,
 }
 

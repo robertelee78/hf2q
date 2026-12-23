@@ -86,7 +86,6 @@ use crate::input::hf_download::{
     gguf_set, prepare_native_planning_source, resolve_model_reference,
     validate_hub_gguf_header_compatibility, validate_retained_local_hub_gguf_compatibility,
     DownloadError, DownloadedHubArtifact, HubGgufArtifact, HubGgufCatalog,
-    HubGgufHeaderCompatibility,
 };
 use crate::input::hf_reference::HfModelReference;
 use crate::model_spec::{

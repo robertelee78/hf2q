@@ -480,7 +480,7 @@ fn resolve_repository_core_with_sources(
 
     // Discover runtime quant from bounded metadata when the publisher label
     // supplies no canonical hint. Preserve that exact artifact, not an alias.
-    let mut probed = std::collections::BTreeMap::<String, Option<HubGgufHeaderCompatibility>>::new();
+    let mut probed = std::collections::BTreeMap::new();
     let mut admitted_hints = Vec::new();
     let mut offered_sets = Vec::new();
     // Side by side, so that a long list stays quick.
@@ -490,11 +490,8 @@ fn resolve_repository_core_with_sources(
             let probes = batch.iter().map(|artifact| {
                 scope.spawn(|| match (&artifact.quant_hint, set_named(&artifact.filename)) {
                     (Some(_), _) => None,
-                    (None, Some(set)) => Some(set.probe().map(|quant| (quant, None))),
-                    (None, None) => Some(
-                        validate_hub_gguf_header_compatibility(artifact)
-                            .map(|known| (known.quant, Some(known))),
-                    ),
+                    (None, Some(set)) => Some(set.probe()),
+                    (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)),
                 })
             }).collect::<Vec<_>>();
             headers.extend(probes.into_iter().map(|probe| probe.join().expect("header probe")));
@@ -503,8 +500,8 @@ fn resolve_repository_core_with_sources(
     for (mut artifact, header) in selectable.into_iter().zip(headers) {
         if let Some(header) = header {
             match header {
-                Ok((quant, known)) => {
-                    artifact.quant_hint = Some(quant.as_str().to_owned());
+                Ok(known) => {
+                    artifact.quant_hint = Some(known.quant.as_str().to_owned());
                     probed.insert(artifact.filename.clone(), known);
                 }
                 Err(DownloadError::IncompatibleHostedGguf { reason }) => {
@@ -608,24 +605,29 @@ fn resolve_repository_core_with_sources(
     // automatic recommendation displace compatible bytes the operator owns.
     let mut selected_requires_projector = false;
     let offered = [selectable.as_slice(), offered_sets.as_slice()].concat();
-    // The largest model that fits and runs, as a command to copy.
+    // The largest quantized model that this Mac can run with nothing else
+    // open, as a command to copy.
     let suggestion = || {
-        let mut labels = gguf_set::labels(&catalog).unwrap_or_default();
-        labels.retain(|(_, _, file)| offered.iter().any(|artifact| artifact.filename == *file));
+        let working_set = mlx_native::MlxDevice::new()
+            .map_or(0, |device| device.metal_device().recommended_max_working_set_size());
+        let fits = |bytes| automatic_artifact_admissible(bytes, working_set, pool_budget_bytes);
         let runs = |file: &str| {
-            probed.contains_key(file)
-                || match set_named(file) {
-                    Some(set) => set.probe().is_ok(),
-                    None => offered.iter().any(|artifact| {
-                        artifact.filename == file
-                            && validate_hub_gguf_header_compatibility(artifact).is_ok()
-                    }),
-                }
+            let known = match (probed.get(file), set_named(file)) {
+                (Some(known), _) => Some(known.clone()),
+                (None, Some(set)) => set.probe().ok(),
+                (None, None) => catalog
+                    .artifacts
+                    .iter()
+                    .find(|artifact| artifact.filename == file)
+                    .and_then(|artifact| validate_hub_gguf_header_compatibility(artifact).ok()),
+            };
+            known.is_some_and(|known| !known.full_precision)
         };
-        labels
+        gguf_set::labels(&catalog)
+            .unwrap_or_default()
             .iter()
             .rev()
-            .find(|(_, _, file)| runs(file))
+            .find(|(bytes, _, file)| fits(*bytes) && runs(file))
             .map(|(_, label, _)| format!("\nFor this Mac: hf2q serve {}:{label}", catalog.repository))
             .unwrap_or_default()
     };
@@ -639,10 +641,10 @@ fn resolve_repository_core_with_sources(
             |artifact| {
                 let known = match (probed.get(&artifact.filename), set_named(&artifact.filename)) {
                     (Some(known), _) => known.clone(),
-                    (None, Some(set)) => set.probe().map(|_| None)?,
-                    (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)?),
+                    (None, Some(set)) => set.probe()?,
+                    (None, None) => validate_hub_gguf_header_compatibility(artifact)?,
                 };
-                selected_requires_projector = known.is_some_and(|known| known.requires_projector);
+                selected_requires_projector = known.requires_projector;
                 Ok(())
             },
             &mut warnings,
@@ -691,8 +693,8 @@ fn resolve_repository_core_with_sources(
                 let repository = &catalog.repository;
                 let labels = choose_a_label(&catalog);
                 if all_too_large {
-                    bail!("every model in {repository} needs more than the {} GB of memory that is available now. {labels}",
-                        hardware.available_memory_bytes.min(pool_budget_bytes) / 1_000_000_000);
+                    bail!("every model in {repository} needs more than the {} GB of memory that is available now. {labels}{}",
+                        hardware.available_memory_bytes.min(pool_budget_bytes) / 1_000_000_000, suggestion());
                 }
                 if let Some(label) = spec.requested_selector() {
                     bail!("nothing in {repository} matches {label:?}. {labels}");
