@@ -664,15 +664,6 @@ pub(super) fn run_qwen35_joint_decode(
     }) {
         return Qwen35JointRun::NotEligible(Qwen35JointIneligible::DuplicateSlots);
     }
-    // A lone lane runs the serial one-row forward: the padded step computes
-    // four rows for it. The two round differently, so a near-tie token can
-    // depend on whether another agent shares the turn.
-    if handles.len() == 1 && !config.joint_mtp {
-        return Qwen35JointRun::NotEligible(Qwen35JointIneligible::TooFewReady {
-            ready: 1,
-            refusals: Vec::new(),
-        });
-    }
     // Repeatable route: plan every lane's tick from its own state before the
     // partition, so a lane that speculates or drains verified output never
     // joins a joint step and the serial loop runs the same decision. A plan
@@ -693,8 +684,11 @@ pub(super) fn run_qwen35_joint_decode(
         let kv = guard.kv.as_ref().expect("kv Some during loop");
         // Joint MTP: every joint-ready lane joins (a speculating lane as a
         // window), a lone one included, so no request ever runs a serial
-        // speculation round.
-        let solo = config.solo || config.joint_mtp;
+        // speculation round. Otherwise the only lane of a turn runs the serial
+        // one-row forward: the padded step computes four rows for it. The two
+        // round differently, so a near-tie token can depend on whether another
+        // agent shares the turn.
+        let solo = config.joint_mtp || (config.solo && decode_ready_lanes >= 2);
         partition_qwen35_joint_lanes(handles, config.max_rows, solo, |handle| {
             let Some((Qwen35SlotWork::Decode(state), reply, installed)) = slots
                 .get(handle.slot_id.0 as usize)

@@ -2104,7 +2104,8 @@ fn resolve_with(
     let memory_host = HostFacts::read(config.kv_cache_budget_bytes, resident_bytes);
     // An overlay's experts run on the per-row MoE route only.
     let env = |name: &str| {
-        route_profile::process_value(name).or_else(|| {
+        let value = route_profile::process_value(name).filter(|value| !value.trim().is_empty());
+        value.or_else(|| {
             (facts.dwq_overlay && name == "HF2Q_QWEN_MOE_BATCHED").then(|| "0".to_owned())
         })
     };
