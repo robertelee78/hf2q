@@ -140,7 +140,7 @@ fn body_114_gib_names_the_needed_limit_without_tuning_or_lowering_quality() {
     plan.expanded_norm_bytes = gib;
     plan.planned_kv_bytes = 3 * gib;
     plan.prefill_scratch_bytes = Some(4 * gib);
-    plan.scratch_basis = ScratchBasis::ProvisionalV41SyntheticCachePlan;
+    plan.scratch_basis = ScratchBasis::V41Plain;
     plan.engram_staging_bytes = gib / 8;
     plan.runtime_reserve_bytes = gib;
     plan.os_reserve_bytes = 4 * gib;
@@ -158,7 +158,7 @@ fn body_114_gib_names_the_needed_limit_without_tuning_or_lowering_quality() {
     let report = plan.report(&capacity, None).unwrap();
     assert_eq!(assessment.required_physical_bytes, 127 * gib + gib / 8);
     assert!(report.contains("Binding limit: configured Metal working-set limit"));
-    assert!(report.contains("PROVISIONAL V4.1"));
+    assert!(report.contains("DeepSeek V4.1 plain graph"));
     assert!(report.contains("resource fit does not authorize serving"));
     assert_eq!(plan.envelope.slots, 4);
     assert_eq!(plan.envelope.context_tokens, 1024);
@@ -288,7 +288,7 @@ fn header_consumer_counts_shared_kv_all_slots_and_exact_off_gpu_staging() {
     assert_eq!(single.engram_staging_bytes, actual.staging_bytes() as u64);
     assert_eq!(
         single.scratch_basis,
-        ScratchBasis::ProvisionalV41SyntheticCachePlan
+        ScratchBasis::V41Plain
     );
     assert!(single.prefill_scratch_bytes.is_some());
     let total = single.resident_body_bytes
@@ -354,7 +354,7 @@ fn standard_policy_refuses_114_gib_body_on_128_gib_physical_limit() {
     plan.expanded_norm_bytes = gib;
     plan.planned_kv_bytes = 3 * gib;
     plan.prefill_scratch_bytes = Some(4 * gib); // synthetic accounting input
-    plan.scratch_basis = ScratchBasis::ProvisionalV41SyntheticCachePlan;
+    plan.scratch_basis = ScratchBasis::V41Plain;
     plan.engram_staging_bytes = gib / 8;
     plan.runtime_reserve_bytes = policy.runtime_reserve_bytes;
     plan.os_reserve_bytes = policy.os_reserve_bytes;

@@ -1,16 +1,14 @@
-//! Up to four requests take turns on one graph. Prompts are mostly read
-//! shortest remainder first; when some requests already write, reading and writing get
-//! equal time, so neither a new agent nor a running one is starved.
+//! Up to four requests share each window of the graph. Every request that
+//! writes gets its rows. Prompts are read shortest remainder first, but every
+//! fourth window starts with the one that has waited longest.
 use super::{
     turn::Turn,
     worker::{Lane, Place},
     GenerationEvent, Job,
 };
+use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
 use anyhow::{Context, Result};
-use std::{
-    sync::atomic::{AtomicBool, Ordering::Acquire},
-    time::{Duration, Instant},
-};
+use std::sync::atomic::{AtomicBool, Ordering::Acquire};
 use tokio::sync::mpsc;
 
 struct Waiting {
@@ -69,7 +67,7 @@ impl Schedule<'_, '_> {
                     self.active.push(Active { turn, place });
                 }
                 Err(error) => {
-                    tracing::error!(%error, "Qwen4 request not started");
+                    tracing::error!("Qwen4 request not started: {error:#}");
                     self.waiting.remove(i).turn.end(None);
                 }
             }
@@ -93,43 +91,148 @@ impl Schedule<'_, '_> {
         }
     }
 
-    /// The prompt to read next: the shortest remainder, so a small question
-    /// need not wait for a long one, but every fourth window goes to the one
-    /// that has waited longest.
+    /// The prompt that is read before all others in this window, if it is not
+    /// the shortest. A small question need not wait for a long one, but the
+    /// long one must get on too.
     fn reader(&mut self) -> Option<usize> {
+        let first = self.active.iter().position(|a| a.left() > 0)?;
         self.windows += 1;
-        let mut reading = (0..self.active.len()).filter(|&i| self.active[i].left() > 0);
-        if self.windows % 4 == 0 {
-            reading.next()
-        } else {
-            reading.min_by_key(|&i| self.active[i].left())
-        }
+        (self.windows % 4 == 0).then_some(first)
     }
 
-    /// One window for one request. An error here ends the worker.
-    fn advance(&mut self, i: usize) -> Result<()> {
-        let Active { turn, place } = &mut self.active[i];
-        let result = (|| {
-            let req = &turn.decoder.req;
-            if place.cursor < req.prompt.len() {
-                if !self.lane.prefill(place, req, &|| turn.cancelled())? {
-                    return Ok(None);
-                }
-            } else {
-                let id = *turn.decoder.generated.last().context("no Qwen4 token")?;
-                self.lane.decode(place, id, req)?;
+    /// One window with rows of every request that can go on. An error here
+    /// ends the worker.
+    fn step(&mut self, shutdown: &AtomicBool) -> Result<()> {
+        let first = self.reader();
+        let lane = &mut *self.lane;
+        let demand: Vec<_> = self
+            .active
+            .iter()
+            .map(|a| match a.left() {
+                0 => Demand::Decode(1 + a.place.proposals.len()),
+                _ => Demand::Prefill(
+                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor),
+                ),
+            })
+            .collect();
+        let mut grants = allot(&demand, first, lane.table.charge().envelope.tokens)?;
+        // Proposals would be dropped while a prompt still has to be read.
+        let reading = self.active.iter().zip(&grants).any(|(a, &n)| a.left() > n);
+
+        for i in 0..self.active.len() {
+            let Active { turn, place } = &mut self.active[i];
+            if grants[i] == 0 {
+                continue;
             }
-            turn.consume(&mut self.lane.logits)
-        })();
-        match result {
-            Ok(None) => (),
-            Ok(done) => self.finish(i, done),
-            Err(error) if self.lane.fatal => return Err(error),
-            Err(error) => {
-                if !turn.cancelled() {
-                    tracing::warn!(%error, "Qwen4 request failed");
+            let req = &turn.decoder.req;
+            let rows = place.cursor + grants[i] + PROPOSALS;
+            let room = lane.conversations.reserve(lane.device, place.slot, rows);
+            let ready = room.and_then(|_| if matches!(demand[i], Demand::Decode(_)) {
+                let last = turn.decoder.generated.last().context("no Qwen4 token")?;
+                let mut ids = vec![*last];
+                ids.extend(&place.proposals[..grants[i] - 1]);
+                req.media.tokens(place.cursor, &ids, &mut place.tokens);
+                Ok(true)
+            } else {
+                let rows = place.cursor..place.cursor + grants[i];
+                req.media
+                    .tokens(place.cursor, &req.prompt[rows.clone()], &mut place.tokens);
+                let slot = lane.conversations.slot(place.slot);
+                slot.checkpoint(place.cursor)
+                    .and_then(|_| {
+                        let stop = || turn.cancelled();
+                        lane.vision.gather(&req.media, rows, &mut place.features, &stop)
+                    })
+            });
+            match ready {
+                Ok(true) => (),
+                // Its picture is not encoded yet. The others go on meanwhile.
+                Ok(false) => grants[i] = 0,
+                Err(error) => {
+                    if !turn.cancelled() {
+                        tracing::warn!("Qwen4 request failed: {error:#}");
+                    }
+                    self.finish(i, None);
+                    return Ok(());
                 }
-                self.finish(i, None);
+            }
+        }
+        if grants.iter().all(|&n| n == 0) {
+            return Ok(());
+        }
+
+        let mut caches = lane.conversations.caches();
+        // Rows of one request take time from the others, so several look less
+        // far ahead: three tokens for two of them, one for four.
+        let far = match grants.iter().filter(|&&n| n > 0).count() {
+            1 => PROPOSALS,
+            n => 5 - n,
+        };
+        let mut order = Vec::with_capacity(grants.len());
+        let mut lanes = Vec::with_capacity(grants.len());
+        let mut turns = Vec::with_capacity(grants.len());
+        for (i, Active { turn, place }) in self.active.iter_mut().enumerate() {
+            if grants[i] == 0 {
+                continue;
+            }
+            let decoder = &turn.decoder;
+            let left = decoder.req.sampling.max_tokens.saturating_sub(decoder.generated.len());
+            lanes.push(forward::Lane {
+                slot: caches[place.slot].take().context("Qwen4 slot not active")?,
+                tokens: &place.tokens,
+                media: match demand[i] {
+                    Demand::Prefill(_) => place.features.window(),
+                    Demand::Decode(_) => forward::Media::default(),
+                },
+                pending_limit: lane.pending,
+                proposed: match demand[i] {
+                    Demand::Decode(_) => Some(grants[i] - 1),
+                    Demand::Prefill(_) => {
+                        (place.cursor + grants[i] == decoder.req.prompt.len()).then_some(0)
+                    }
+                },
+                draft: if reading {
+                    0
+                } else {
+                    place.depth.min(far).min(left.saturating_sub(2))
+                },
+            });
+            order.push(i);
+            turns.push((turn, None));
+        }
+        let kept = lane
+            .graph
+            .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
+                let (turn, end) = &mut turns[n];
+                Ok(match turn.consume(row) {
+                    Ok((id, None)) => Some(id),
+                    Ok((_, done)) => {
+                        *end = Some(done);
+                        None
+                    }
+                    Err(error) => {
+                        if !turn.cancelled() {
+                            tracing::warn!("Qwen4 request failed: {error:#}");
+                        }
+                        *end = Some(None);
+                        None
+                    }
+                })
+            })?;
+        drop(lanes);
+        let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
+        for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
+            let Active { place, .. } = &mut self.active[i];
+            place.cursor += kept.rows;
+            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 {
+                // Try one more than what just worked.
+                place.depth = kept.rows.min(PROPOSALS);
+            }
+            place.proposals = kept.proposals;
+            let slot = self.active[i].place.slot;
+            self.lane.conversations.slot(slot).grow();
+            if let Some(done) = end {
+                self.finish(i, done);
             }
         }
         Ok(())
@@ -141,8 +244,6 @@ impl Schedule<'_, '_> {
         jobs: &mut mpsc::Receiver<Job>,
         shutdown: &AtomicBool,
     ) -> Result<()> {
-        // Reading time not yet matched by writing time.
-        let mut owed = Duration::ZERO;
         while !shutdown.load(Acquire) {
             if self.active.is_empty() && self.waiting.is_empty() {
                 let Some(job) = jobs.blocking_recv() else {
@@ -155,20 +256,8 @@ impl Schedule<'_, '_> {
             }
             self.reap();
             self.admit(slots);
-            let writers = self.active.iter().filter(|a| a.left() == 0).count();
-            let start = Instant::now();
-            if writers > 0 && (owed > Duration::ZERO || writers == self.active.len()) {
-                for i in (0..self.active.len()).rev() {
-                    if self.active[i].left() == 0 {
-                        self.advance(i)?;
-                    }
-                }
-                owed = owed.saturating_sub(start.elapsed());
-                continue;
-            }
-            if let Some(i) = self.reader() {
-                self.advance(i)?;
-                owed = start.elapsed();
+            if !self.active.is_empty() {
+                self.step(shutdown)?;
             }
         }
         Ok(())
@@ -202,5 +291,5 @@ pub(super) fn run(
     if shutdown.load(Acquire) {
         return Ok(());
     }
-    result
+    result.inspect_err(|error| tracing::error!("Qwen4 worker stopped: {error:#}"))
 }

@@ -83,7 +83,7 @@ impl Service {
             .await
             .map_err(|_| ApiError::internal_error())?
             .map_err(|error| {
-                tracing::error!(%error, "Qwen4 activation refused");
+                tracing::error!("Qwen4 activation refused: {error:#}");
                 ApiError::engine_failed(
                     "Qwen4 activation refused; check pool revision and server log",
                 )

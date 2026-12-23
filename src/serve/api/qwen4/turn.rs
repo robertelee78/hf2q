@@ -54,10 +54,10 @@ impl Turn {
             || self.timeout != 0 && self.start.elapsed().as_secs() >= self.timeout
     }
 
-    pub fn consume(&mut self, row: &mut [f32]) -> Result<Option<GenerationEvent>> {
+    pub fn consume(&mut self, row: &mut [f32]) -> Result<(u32, Option<GenerationEvent>)> {
         ensure!(!self.cancelled(), "cancelled Qwen4 generation");
         let decode = *self.decode.get_or_insert_with(Instant::now);
-        let (_, finish) = self.decoder.step(&self.vocab, row, |event| {
+        let (id, finish) = self.decoder.step(&self.vocab, row, |event| {
             self.first
                 .get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.0);
             self.tx
@@ -65,7 +65,7 @@ impl Turn {
                 .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
         })?;
         ensure!(!self.cancelled(), "cancelled Qwen4 output");
-        Ok(finish.map(|finish_reason| GenerationEvent::Done {
+        let done = finish.map(|finish_reason| GenerationEvent::Done {
             finish_reason,
             prompt_tokens: self.decoder.req.prompt.len(),
             completion_tokens: self.decoder.generated.len(),
@@ -78,7 +78,8 @@ impl Turn {
                 total_time_secs: Some(self.start.elapsed().as_secs_f64()),
                 ..Default::default()
             },
-        }))
+        });
+        Ok((id, done))
     }
 
     pub fn end(self, done: Option<GenerationEvent>) {
