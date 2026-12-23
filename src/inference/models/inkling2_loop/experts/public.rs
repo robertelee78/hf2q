@@ -639,12 +639,6 @@ impl Workspace {
         })
     }
 
-    pub(crate) fn trace_input(&self) -> Result<&MlxBuffer> {
-        self.trace_input
-            .as_ref()
-            .context("public MoE has not encoded an input")
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
