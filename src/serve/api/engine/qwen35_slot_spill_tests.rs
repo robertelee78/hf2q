@@ -230,7 +230,7 @@ fn seat_conversation(
         tokens: tokens.to_vec(),
         spec: None,
         draft_prefix: Default::default(),
-        vision_fingerprint: None,
+        pictures: Default::default(),
     };
     let mut anchors = Qwen35AnchorStore::new(4).expect("test anchor store");
     anchors
@@ -242,7 +242,7 @@ fn seat_conversation(
                 prompt_tokens: tokens[..anchor_len].to_vec(),
                 kv,
                 prefill_logits: vec![0.25; 8],
-                vision_fingerprint: None,
+                pictures: Default::default(),
                 spec: None,
                 draft: None,
                 discard_only: false,
@@ -329,8 +329,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[0],
         None,
         &c,
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -357,8 +356,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[2],
         None,
         &a_turn,
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -406,8 +404,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[2],
         in_place,
         &d,
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -430,8 +427,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[2],
         in_place,
         &continuation,
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -450,8 +446,7 @@ fn reclaimed_conversation_is_spilled_then_restored_bitwise_into_its_granted_slot
         &mut anchors[1],
         None,
         &a_turn,
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -491,8 +486,7 @@ fn a_spill_above_the_budget_is_not_stored_and_the_victim_goes_cold() {
         &mut anchor,
         None,
         &[7, 7, 7],
-        None,
-        None,
+        &Default::default(),
         None,
         false,
     )
@@ -773,13 +767,13 @@ fn a_deeper_live_spill_restores_its_own_draft_image_in_another_physical_slot() {
     let peer_draft = runtime.test_lane_checkpoint_bits(1).unwrap();
     let mut store = Qwen35SlotSpillStore::new(1 << 30, 8);
     reclaim_qwen35_slot(&mut cache, &mut store, SlotId(0), &mut retained, &mut anchors,
-        None, &[700, 701], None, None, Some((&device, &mut runtime)), true).unwrap();
+        None, &[700, 701], &Default::default(), Some((&device, &mut runtime)), true).unwrap();
     let mut destination = Qwen35RetainedPrefix::default();
     let mut destination_anchors = Qwen35AnchorStore::new(1).unwrap();
     let mut next_turn = live.clone();
     next_turn.push(20);
     let preference = reclaim_qwen35_slot(&mut cache, &mut store, SlotId(2),
-        &mut destination, &mut destination_anchors, None, &next_turn, None, None,
+        &mut destination, &mut destination_anchors, None, &next_turn, &Default::default(),
         Some((&device, &mut runtime)), true).unwrap().preference.unwrap();
     assert_eq!(preference.cached_tokens, live.len());
     assert!(!preference.restore_prompt_anchor);
@@ -814,7 +808,7 @@ fn a_live_draft_spill_must_fit_the_existing_budget_before_either_image_is_copied
         + super::ledger_bytes(&retained, &anchors);
     let mut store = Qwen35SlotSpillStore::new(target_and_ledger as u64, 8);
     reclaim_qwen35_slot(&mut cache, &mut store, SlotId(0), &mut retained, &mut anchors,
-        None, &[700, 701], None, None, Some((&device, &mut runtime)), true).unwrap();
+        None, &[700, 701], &Default::default(), Some((&device, &mut runtime)), true).unwrap();
     assert!(store.is_empty(), "the target and old anchor fitting is not enough for a deeper live ring");
     assert_eq!(retained.tokens, live);
     assert!(cache.spill_slot(SlotId(0)).unwrap() == before_target);
@@ -953,7 +947,7 @@ fn ordinary_tails_continue_ordinary_then_reenter_from_the_paired_ancestor_in_pla
             use_prefill_logits: false,
         });
         let selected = reclaim_qwen35_slot(guard.kv.as_mut().unwrap(), &mut spills, destination,
-            &mut retained[index], &mut anchors[index], original, &prompt, None, None,
+            &mut retained[index], &mut anchors[index], original, &prompt, &Default::default(),
             Some((&device, guard.model.dflash2.as_mut().unwrap())), true)
             .unwrap_or_else(|error| panic!(
                 "reclaimed={reclaimed} destination={} selection: {error:#}", destination.0));
@@ -962,7 +956,7 @@ fn ordinary_tails_continue_ordinary_then_reenter_from_the_paired_ancestor_in_pla
         let selected = selected.preference.expect("paired ancestor selected");
         assert!(selected.restore_prompt_anchor);
         assert_eq!(selected.cached_tokens, PARENT, "replay only the suffix behind the maintained ancestor");
-        let id = anchors[index].deepest_prefix_for_route(&prompt, None, None, true).unwrap().id;
+        let id = anchors[index].deepest_prefix_for_route(&prompt, &Default::default(), true).unwrap().id;
         restore_committed_anchor(guard.kv.as_mut().unwrap(), destination, &mut anchors[index],
             id, &supervisor, Some((&device, guard.model.dflash2.as_mut().unwrap())))
             .unwrap_or_else(|error| panic!(
@@ -1025,9 +1019,9 @@ fn pre_submission_vision_cancellation_preserves_target_only_live_prefix_and_peer
     let prefix: Vec<u32> = (1..=10).collect();
     let (mut saved, old) = seat_conversation(&mut cache, SlotId(0), &prefix, 6, 17);
     saved.draft_prefix = Qwen35DraftPrefix::TargetOnly(DFlash2Refusal::Vision);
-    saved.vision_fingerprint = Some([4; 32]);
+    saved.pictures = crate::inference::vision::PromptPictures::new([(0, [4; 32])]);
     let mut image = old.deepest().unwrap().clone();
-    image.vision_fingerprint = Some([4; 32]);
+    image.pictures = crate::inference::vision::PromptPictures::new([(0, [4; 32])]);
     image.draft_prefix = saved.draft_prefix;
     let mut vision_anchor = Qwen35AnchorStore::new(1).unwrap();
     vision_anchor.stage(1, image).unwrap();
@@ -1053,7 +1047,7 @@ fn pre_submission_vision_cancellation_preserves_target_only_live_prefix_and_peer
     let vision_positions =
         crate::inference::models::qwen35::spec_decode::positions_for_range(0, prompt.len());
     let mut state = Qwen35PrefillState::begin(prompt, SamplingParams {
-        max_tokens: 2, vision_fingerprint: Some([4; 32]), ..SamplingParams::default()
+        max_tokens: 2, pictures: crate::inference::vision::PromptPictures::new([(0, [4; 32])]), ..SamplingParams::default()
     }, None, guard.kv.as_mut().unwrap(), handle.slot_id, prefix.len(), None, None,
         Some(Qwen35VisionPrefillData::new(Vec::new(), None, Some(vision_positions))),
         guard.model.hidden_size, None).unwrap();
@@ -1187,7 +1181,7 @@ fn tombstoned_branch_handles_stay_dead_after_same_or_changed_token_regrowth_and_
         let mut destination = Qwen35RetainedPrefix::default();
         let mut destination_anchors = Qwen35AnchorStore::new(4).unwrap();
         let selected = reclaim_qwen35_slot(&mut cache, &mut spills, SlotId(1),
-            &mut destination, &mut destination_anchors, None, &prompt, None, None,
+            &mut destination, &mut destination_anchors, None, &prompt, &Default::default(),
             None, false).unwrap().preference.unwrap();
         assert_eq!(selected.cached_tokens, 20);
         assert!(cache.spill_slot(SlotId(1)).unwrap().observable_state_eq(&source_state));
@@ -1500,7 +1494,7 @@ fn no_tail_and_full_live_reclaims_leave_native_ledger_and_spill_budget_unchanged
         let preferred = Some(preference(anchor_len, true));
         let result = reclaim_qwen35_slot(
             &mut cache, &mut spills, SlotId(0), &mut retained, &mut anchors,
-            preferred, &prompt, None, None, None, false,
+            preferred, &prompt, &Default::default(), None, false,
         ).unwrap();
         assert_eq!(result.preference, preferred);
         assert!(spills.is_empty());

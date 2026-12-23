@@ -10,7 +10,7 @@ use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
-    engine_deepseek41::{save_prompt, solo_dice, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
+    engine_deepseek41::{vision::PromptImages, save_prompt, solo_dice, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
     omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,
@@ -52,7 +52,10 @@ struct Slot {
     params: SamplingParams,
     prompt: Prompt,
     pending: Pending,
-    images: Vec<ImageSpan>,
+    /// Images that the prompt has not read yet, and the projected rows of the
+    /// next ones.
+    images: Option<PromptImages>,
+    encoded: Vec<ImageSpan>,
     decode: Decode,
     token: Option<u32>,
     spec: JointSpec,
@@ -147,7 +150,7 @@ impl Worker {
             }
         }
         let mut reserve = || -> Result<SlotHandle> {
-            let preferred = self.cohort.best_slot(&free[..count], &prompt, options, params.vision_fingerprint)?;
+            let preferred = self.cohort.best_slot(&free[..count], &prompt, options, &params.pictures)?;
             // All physical KV is reserved up front. A flat per-token estimate
             // cannot account for the ragged shared compressor/index pools.
             let admitted = self
@@ -176,8 +179,8 @@ impl Worker {
         let idx = handle.slot_id.0 as usize;
         activity.assign_slot(handle.slot_id.0);
         decode.ui = activity.clone();
-        let persistent = self.cohort.persistent() && params.vision_fingerprint.is_none();
-        let mut begin = || self.cohort.begin(idx, &prompt, options, params.vision_fingerprint);
+        let persistent = self.cohort.persistent() && params.pictures.is_empty();
+        let mut begin = || self.cohort.begin(idx, &prompt, options, &params.pictures);
         let resumed = if persistent {
             self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
         } else {
@@ -194,15 +197,10 @@ impl Worker {
         }
         self.scheduler
             .advance_after_prefill(handle, pending.cached_tokens as u32);
-        let images = match params.v41_images.take() {
-            Some(inputs) => match supervised_gpu_call(&self.supervisor, "deepseek41_vision", || {
-                inputs.encode(self.vision.as_mut(), pending.cached_tokens)
-            }) {
-                Ok(images) => images,
-                Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
-            },
-            None => Vec::new(),
-        };
+        let mut images = params.v41_images.take().map(Arc::unwrap_or_clone);
+        if let Some(images) = &mut images {
+            images.release(pending.cached_tokens);
+        }
         reply.accept_stream_admission();
         self.slots[idx] = Some(Slot {
             handle,
@@ -212,6 +210,7 @@ impl Worker {
             prompt: Prompt::new(prompt),
             pending,
             images,
+            encoded: Vec::new(),
             decode,
             spec: JointSpec::default(),
             token: None,
@@ -393,7 +392,8 @@ impl Worker {
                 if !complete {
                     continue;
                 }
-                slot.images.clear();
+                slot.images = None;
+                slot.encoded.clear();
                 tracing::info!(slot = idx, source = ?slot.pending.source, cached_tokens = slot.pending.cached_tokens,
                     prompt_tokens = slot.prompt.tokens().len(), "DeepSeek-V4.1 prefill complete");
             }
@@ -460,7 +460,7 @@ impl Worker {
             });
             self.cohort.touch(idx);
             self.scheduler.release(slot.handle);
-            if result.is_ok() && self.cohort.persistent() && slot.params.vision_fingerprint.is_none() {
+            if result.is_ok() && self.cohort.persistent() && slot.params.pictures.is_empty() {
                 save_prompt(&self.supervisor, || self.cohort.save_prompt(idx))
                     .map_err(SlotAwareGpuFatal::invariant)?;
             }

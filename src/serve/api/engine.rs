@@ -58,6 +58,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::{mpsc, oneshot};
 
 use super::engine_error::EngineRequestError;
+use crate::inference::vision::PromptPictures;
 use super::engine_qwen35::anchor_store::{
     anchor_non_payload_bytes, configured_anchor_depth, configured_anchor_quota,
     record_anchor_capture_skipped_quota, record_anchor_equality_hit,
@@ -440,11 +441,10 @@ pub struct SamplingParams {
     pub(crate) omp_trace: Option<Arc<super::omp_trace::Witness>>,
     pub(crate) gemma_full_input_checkpoint: Option<gemma_full_input::Checkpoint>,
 
-    /// Digest of the authoritative vision inputs and image-grid layout
-    /// used to replace placeholder tokens in this request. `None` is the
-    /// text-only contract. Prompt/KV caches include this value so identical
-    /// placeholder token streams backed by different images cannot collide.
-    pub vision_fingerprint: Option<[u8; 32]>,
+    /// What stands behind this request's placeholder tokens. Prompt/KV caches
+    /// compare it, so identical placeholder token streams backed by different
+    /// images cannot collide.
+    pub pictures: PromptPictures,
     /// Test-only opaque HTTP acquisition owner; never part of sampling/cache identity.
     #[cfg(test)]
     pub(crate) c2_ticket: Option<String>,
@@ -485,7 +485,7 @@ impl Default for SamplingParams {
             v41_images: None,
             omp_trace: None,
             gemma_full_input_checkpoint: None,
-            vision_fingerprint: None,
+            pictures: Default::default(),
             #[cfg(test)]
             c2_ticket: None,
         }
@@ -2864,9 +2864,9 @@ pub struct PromptCacheKey {
     pub thinking_token_budget: Option<usize>,
     pub reasoning_end_tokens: Option<Arc<Vec<u32>>>,
     pub reasoning_close_tokens: Option<Arc<Vec<u32>>>,
-    /// See [`SamplingParams::vision_fingerprint`]. This participates in
+    /// See [`SamplingParams::pictures`]. This participates in
     /// terminal-response replay keys for the same collision-safety reason.
-    pub vision_fingerprint: Option<[u8; 32]>,
+    pub pictures: PromptPictures,
 }
 
 impl PromptCacheKey {
@@ -2897,7 +2897,7 @@ impl PromptCacheKey {
             thinking_token_budget: params.thinking_token_budget,
             reasoning_end_tokens: params.reasoning_end_tokens.clone(),
             reasoning_close_tokens: params.reasoning_close_tokens.clone(),
-            vision_fingerprint: params.vision_fingerprint,
+            pictures: params.pictures.clone(),
         }
     }
 }
@@ -3178,7 +3178,7 @@ impl PromptCache {
                 thinking_token_budget: None,
                 reasoning_end_tokens: None,
                 reasoning_close_tokens: None,
-                vision_fingerprint: None,
+                pictures: Default::default(),
             },
             text: String::new(),
             reasoning_text: None,
@@ -6762,7 +6762,7 @@ fn gemma4_pending_disposition(
         prompt_anchors,
         slots,
         prompt_tokens,
-        gemma4_request_vision_fingerprint(request),
+        request_pictures(request),
     ) {
         Some(preference) => Gemma4PendingDisposition::WaitForActive(preference),
         None => Gemma4PendingDisposition::ReadyRequest,
@@ -7217,7 +7217,7 @@ impl Gemma4PrefillState {
                     rollback_anchor = Some(Gemma4PromptAnchor {
                         prompt_tokens: self.prompt_tokens[..plan.end].to_vec(),
                         kv,
-                        vision_fingerprint: self.params.vision_fingerprint,
+                        pictures: self.params.pictures.until(plan.end),
                     });
                 }
                 Ok(None) => {}
@@ -7274,7 +7274,7 @@ impl Gemma4PrefillState {
 
         let full_input = gemma_full_input::effective(&self.params);
         // Without hybrid KV there is no checkpoint; the next turn reads again.
-        if ((self.params.vision_fingerprint.is_some() && guard.hybrid.is_some())
+        if ((!self.params.pictures.is_empty() && guard.hybrid.is_some())
             || full_input.is_some())
             && self.progress.stable_boundary.is_none()
         {
@@ -7319,7 +7319,7 @@ impl Gemma4PrefillState {
                 rollback_anchor = Some(Gemma4PromptAnchor {
                     prompt_tokens: self.prompt_tokens.clone(),
                     kv,
-                    vision_fingerprint: self.params.vision_fingerprint,
+                    pictures: self.params.pictures.clone(),
                 });
             }
         }
@@ -7368,7 +7368,7 @@ struct Gemma4DecodeState {
     /// Exact family-rendered prompt tokens whose KV entries are live in this
     /// physical slot.  This is the cache identity; raw chat messages are not.
     prompt_tokens: Vec<u32>,
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: PromptPictures,
     prompt_len: usize,
     /// Exact prefix reused at admission. Zero denotes a cold prefill.
     cached_tokens: usize,
@@ -7978,7 +7978,7 @@ impl Gemma4DecodeState {
         Ok(Gemma4DecodeState {
             slot_id,
             prompt_tokens: prompt_tokens.to_vec(),
-            vision_fingerprint: params.vision_fingerprint,
+            pictures: params.pictures.clone(),
             prompt_len: prompt_tokens.len(),
             cached_tokens,
             graft_len: loaded.weights.kv_graft_len(),
@@ -8007,6 +8007,15 @@ impl Gemma4DecodeState {
             prefill_duration,
             decode_started,
         })
+    }
+
+    /// Leave this conversation in its idle slot. The anchor may be older than
+    /// the last pictures, and its list also speaks for the rows after it.
+    fn retain(&self, retained: &mut Vec<u32>, anchor: &mut Option<Gemma4PromptAnchor>) {
+        *retained = self.retained_prefix();
+        if let Some(anchor) = anchor {
+            anchor.pictures = self.pictures.clone();
+        }
     }
 
     fn retained_prefix(&self) -> Vec<u32> {
@@ -11948,10 +11957,10 @@ impl Gemma4SlotWork {
         }
     }
 
-    fn vision_fingerprint(&self) -> Option<[u8; 32]> {
+    fn pictures(&self) -> &PromptPictures {
         match self {
-            Self::Prefill(state) => state.params.vision_fingerprint,
-            Self::Decode(state) => state.vision_fingerprint,
+            Self::Prefill(state) => &state.params.pictures,
+            Self::Decode(state) => &state.pictures,
         }
     }
 }
@@ -12428,7 +12437,7 @@ fn fail_stop_deepseek4_worker(
 struct Gemma4PromptAnchor {
     prompt_tokens: Vec<u32>,
     kv: crate::inference::models::gemma4::kv_cache::GemmaHybridSlotAnchor,
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: PromptPictures,
 }
 
 /// ADR-040 Phase F M1 (F1) — Gemma 4 SlotAware admit-while-decoding loop.
@@ -13975,7 +13984,7 @@ fn admit_gemma4_slot_routed(
             anyhow::ensure!(
                 guard.hybrid.is_some()
                     && params.stable_prompt_prefix_tokens.is_none()
-                    && params.vision_fingerprint.is_none(),
+                    && params.pictures.is_empty(),
                 "Gemma full-input checkpoint requires text Hybrid without split cue"
             );
             Ok(())
@@ -14033,7 +14042,6 @@ fn admit_gemma4_slot_routed(
         slot_fire_done(reply, Err(error), false);
         return None;
     }
-    let bounded_prefill = prompt_tokens.len() > GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize;
     // Build borrowed injection slices from the owned data — same shape as
     // the legacy SoftTokens arm (engine.rs:8212-8218). Empty ⇒ identity
     // over the text-only prefill (Generate path).
@@ -14049,7 +14057,7 @@ fn admit_gemma4_slot_routed(
         prompt_anchors,
         slots,
         &prompt_tokens,
-        params.vision_fingerprint,
+        &params.pictures,
     );
     let admit_req = gemma4_slot_admit_request(
         shape,
@@ -14113,7 +14121,7 @@ fn admit_gemma4_slot_routed(
         prompt_anchors,
         preferred,
         &prompt_tokens,
-        params.vision_fingerprint,
+        &params.pictures,
     ) {
         Ok(preference) => preference,
         Err(error) => {
@@ -14172,10 +14180,10 @@ fn admit_gemma4_slot_routed(
                     &anchor.prompt_tokens,
                     &prompt_tokens
                 )),
-        vision_fingerprint = ?params.vision_fingerprint,
-        anchor_vision_fingerprint = ?prompt_anchors[handle.slot_id.0 as usize]
+        pictures = ?params.pictures,
+        anchor_pictures = ?prompt_anchors[handle.slot_id.0 as usize]
             .as_ref()
-            .and_then(|anchor| anchor.vision_fingerprint),
+            .map(|anchor| &anchor.pictures),
         cached_tokens,
         cache = if selected_preference.is_some_and(|preference| preference.restore_prompt_anchor) {
             "prompt-anchor"
@@ -14326,8 +14334,11 @@ fn admit_gemma4_slot_routed(
         && guard.hybrid.is_some()
         && soft_token_data.is_empty()
         && params.stable_prompt_prefix_tokens.is_none()
-        && params.vision_fingerprint.is_none()
+        && params.pictures.is_empty()
         && gemma_warm_batch::lane_eligible(prompt_tokens.len(), cached_tokens);
+    // Only the bounded path adds pictures to rows the slot already holds.
+    let bounded_prefill = prompt_tokens.len() > GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize
+        || (cached_tokens > 0 && soft_tokens.iter().any(|soft| soft.range.end > cached_tokens));
     if bounded_prefill || install_joint_warm {
         let slot_idx = handle.slot_id.0 as usize;
         let pending_anchor = match take_gemma4_request_rollback_anchor(
@@ -14336,7 +14347,7 @@ fn admit_gemma4_slot_routed(
             cached_tokens,
             &prompt_tokens,
             &mut prompt_anchors[slot_idx],
-            params.vision_fingerprint,
+            &params.pictures,
         ) {
             Ok(anchor) => anchor,
             Err(error) => {
@@ -14403,7 +14414,7 @@ fn admit_gemma4_slot_routed(
         cached_tokens,
         &prompt_tokens,
         &mut prompt_anchors[slot_idx],
-        params.vision_fingerprint,
+        &params.pictures,
     ) {
         Ok(anchor) => anchor,
         Err(error) => {
@@ -14500,9 +14511,9 @@ fn admit_gemma4_slot_routed(
         Some(Gemma4PromptAnchor {
             prompt_tokens: prompt_tokens[..boundary].to_vec(),
             kv,
-            vision_fingerprint: params.vision_fingerprint,
+            pictures: params.pictures.until(boundary),
         })
-    } else if (params.vision_fingerprint.is_some() && guard.hybrid.is_some())
+    } else if (!params.pictures.is_empty() && guard.hybrid.is_some())
         || gemma_full_input::effective(&params).is_some()
     {
         let full_input = gemma_full_input::effective(&params);
@@ -14532,7 +14543,7 @@ fn admit_gemma4_slot_routed(
             Ok(Some(kv)) => Some(Gemma4PromptAnchor {
                 prompt_tokens: prompt_tokens.clone(),
                 kv,
-                vision_fingerprint: params.vision_fingerprint,
+                pictures: params.pictures.clone(),
             }),
             Ok(None) => None,
             Err(error) => {
@@ -14654,7 +14665,7 @@ fn admit_gemma4_slot_routed(
     }
 
     if state.finished_at_seed() {
-        retained_tokens[handle.slot_id.0 as usize] = state.retained_prefix();
+        state.retain(&mut retained_tokens[handle.slot_id.0 as usize], &mut prompt_anchors[handle.slot_id.0 as usize]);
         record_retained_slot_kv(
             scheduler,
             handle,
@@ -14812,7 +14823,7 @@ fn install_gemma4_prefill_advance(
                 let result = state.finish(registration);
                 slot_fire_done(reply, result, true);
             } else if state.finished_at_seed() {
-                retained_tokens[slot_idx] = state.retained_prefix();
+                state.retain(&mut retained_tokens[slot_idx], &mut prompt_anchors[slot_idx]);
                 record_retained_slot_kv(
                     scheduler,
                     handle,
@@ -15604,10 +15615,10 @@ fn admit_gemma4_slots_batched(
                 prompt_anchors,
                 slots,
                 prompt,
-                params.vision_fingerprint,
+                &params.pictures,
             )
             .map_or(0, |preference| preference.cached_tokens)
-            .max(slot_spills.resume_tokens(prompt, params.vision_fingerprint));
+            .max(slot_spills.resume_tokens(prompt, &params.pictures));
             (prompt.len(), cached)
         }),
         guard.model.weights.kv_graft_len(),
@@ -16089,7 +16100,7 @@ fn admit_gemma4_slots_batched(
             continue;
         }
         if state.finished_at_seed() {
-            retained_tokens[handle.slot_id.0 as usize] = state.retained_prefix();
+            state.retain(&mut retained_tokens[handle.slot_id.0 as usize], &mut prompt_anchors[handle.slot_id.0 as usize]);
             record_retained_slot_kv(
                 scheduler,
                 handle,
@@ -16165,10 +16176,10 @@ fn admit_gemma4_slots_stable_batched(
                         prompt_anchors,
                         slots,
                         prompt,
-                        None,
+                        &Default::default(),
                     ),
                     slot_spills
-                        .best_match(prompt, None, &[])
+                        .best_match(prompt, &Default::default(), &[])
                         .map(|(_, preference)| preference),
                 ]
                 .into_iter()
@@ -16968,7 +16979,7 @@ fn decode_batch_gemma4(
 
         let client_dropped = slot_emit_token(&mut reply, &tick);
         if tick.finished && !client_dropped {
-            retained_tokens[slot_idx] = state.retained_prefix();
+            state.retain(&mut retained_tokens[slot_idx], &mut prompt_anchors[slot_idx]);
             record_retained_slot_kv(
                 scheduler,
                 handle,
@@ -17350,6 +17361,8 @@ fn recover_gemma4_slot_after_cancellation(
         && live_token_count == retained_tokens.len()
         && validate_gemma4_slot_cursor(guard, handle.slot_id, live_token_count).is_ok()
     {
+        // The rows stay, and so does what says which pictures they hold.
+        *prompt_anchor = prompt_anchor.take().or(rollback_anchor);
         return Ok(());
     }
 
@@ -17581,12 +17594,12 @@ fn recover_qwen35_slot_after_cancellation(
         AnchorRecovery::Preserved { tokens } => ("preserved", tokens, -1i64, 0),
         AnchorRecovery::Restored { rank, tokens } => {
             // A restore drops every deeper anchor: the restored one is last.
-            retained_tokens.vision_fingerprint =
-                prompt_anchor.committed().last().and_then(|anchor| anchor.vision_fingerprint);
+            retained_tokens.pictures =
+                prompt_anchor.committed().last().map(|anchor| anchor.pictures.clone()).unwrap_or_default();
             ("restored", tokens, rank as i64, 1)
         }
         AnchorRecovery::Reset => {
-            retained_tokens.vision_fingerprint = None;
+            retained_tokens.pictures = Default::default();
             ("reset", 0, -1i64, 0)
         }
     };
@@ -17889,10 +17902,10 @@ impl Qwen35SlotWork {
         }
     }
 
-    fn vision_fingerprint(&self) -> Option<[u8; 32]> {
+    fn pictures(&self) -> &PromptPictures {
         match self {
-            Self::Prefill(state) => state.vision_fingerprint(),
-            Self::Decode(state) => state.prompt_cache_identity().1.vision_fingerprint,
+            Self::Prefill(state) => state.pictures(),
+            Self::Decode(state) => &state.prompt_cache_identity().1.pictures,
         }
     }
 }
@@ -18158,7 +18171,7 @@ pub(in crate::serve::api) struct Qwen35RetainedPrefix {
     pub(in crate::serve::api) spec: Option<super::engine_qwen35::Qwen35SpecPrefixBoundary>,
     pub(in crate::serve::api) draft_prefix: super::engine_qwen35::Qwen35DraftPrefix,
     /// The pictures these tokens hold.
-    pub(in crate::serve::api) vision_fingerprint: Option<[u8; 32]>,
+    pub(in crate::serve::api) pictures: PromptPictures,
 }
 
 impl std::ops::Deref for Qwen35RetainedPrefix {
@@ -18180,7 +18193,7 @@ impl Qwen35RetainedPrefix {
         self.tokens.clear();
         self.spec = None;
         self.draft_prefix = super::engine_qwen35::Qwen35DraftPrefix::default();
-        self.vision_fingerprint = None;
+        self.pictures = Default::default();
     }
 }
 
@@ -18217,7 +18230,7 @@ fn install_qwen35_stable_prompt_checkpoint(
             prompt_tokens: checkpoint.prompt_tokens,
             kv: checkpoint.kv,
             prefill_logits: checkpoint.prefill_logits,
-            vision_fingerprint: checkpoint.vision_fingerprint,
+            pictures: checkpoint.pictures.clone(),
             spec: checkpoint.spec,
             draft: checkpoint.draft,
             discard_only: checkpoint.discard_only,
@@ -18397,12 +18410,10 @@ pub(in crate::serve::api) fn test_qwen35_slot_preference(
     retained: &Qwen35RetainedPrefix,
     prompt: &[u32],
     params: &SamplingParams,
-    vision: Option<&super::engine_qwen35::Qwen35VisionPrefillData>,
 ) -> Qwen35TestSlotPreference {
-    let text_limit = vision.and_then(|vision| vision.text_anchor_reuse_limit(prompt.len()));
-    let deepest = store.deepest_prefix_of(prompt, params.vision_fingerprint, text_limit);
+    let deepest = store.deepest_prefix_of(prompt, &params.pictures);
     let (live_tokens, anchor_tokens) = qwen35_slot_spill::qwen35_resume_candidate(
-        retained, deepest, params.vision_fingerprint, text_limit,
+        retained, deepest, &params.pictures,
     );
     let preference = preferred_qwen35_slot(
         std::iter::once((slot.0 as usize, live_tokens, anchor_tokens, None, false)), prompt,
@@ -18470,84 +18481,15 @@ fn qwen35_request_prompt_tokens(request: &Request) -> Option<&[u32]> {
     }
 }
 
-fn qwen35_request_vision_fingerprint(request: &Request) -> Option<[u8; 32]> {
-    match request {
-        Request::Generate { params, .. }
-        | Request::GenerateStream { params, .. }
-        | Request::GenerateWithSoftTokens { params, .. } => params.vision_fingerprint,
-        _ => None,
-    }
-}
-
-/// Return the longest pure-text prefix that may be restored from a text-only
-/// Qwen anchor before this request's first vision span.
-///
-/// A request-global vision fingerprint deliberately prevents image-backed KV
-/// from colliding with different pixels behind identical placeholder tokens.
-/// It is too coarse for the text prefix *before* the first image, however:
-/// causal attention and Qwen's left-to-right mRoPE construction make that
-/// prefix independent of a later image. This helper proves that narrow case
-/// from the actual expanded prompt layout. Any malformed or non-text mRoPE
-/// coordinate fails closed.
-pub(crate) fn qwen35_text_anchor_reuse_limit(
-    prompt_len: usize,
-    soft_ranges: &[std::ops::Range<usize>],
-    deepstack_positions: Option<&[u32]>,
-    positions_flat: Option<&[i32]>,
-) -> Option<usize> {
-    let first = soft_ranges.first()?;
-    let positions = positions_flat?;
-    if prompt_len == 0
-        || positions.len() != 4usize.checked_mul(prompt_len)?
-        || first.is_empty()
-        || first.end > prompt_len
-    {
-        return None;
-    }
-
-    let mut prior_end = 0usize;
-    for range in soft_ranges {
-        if range.is_empty()
-            || range.end > prompt_len
-            || range.start < prior_end
-            || range.start < first.start
-        {
-            return None;
-        }
-        prior_end = range.end;
-    }
-    if let Some(deepstack_positions) = deepstack_positions {
-        if !deepstack_positions.windows(2).all(|pair| pair[0] < pair[1])
-            || deepstack_positions.iter().any(|&position| {
-                let position = position as usize;
-                position < first.start || position >= prompt_len
-            })
-        {
-            return None;
-        }
-    }
-
-    for axis in 0..4 {
-        let channel = &positions[axis * prompt_len..(axis + 1) * prompt_len];
-        for (index, &position) in channel[..first.start].iter().enumerate() {
-            if position != i32::try_from(index).ok()? {
-                return None;
-            }
-        }
-    }
-    Some(first.start)
-}
-
-pub(crate) fn qwen35_anchor_vision_compatible(
-    anchor_fingerprint: Option<[u8; 32]>,
-    anchor_tokens: usize,
-    request_fingerprint: Option<[u8; 32]>,
-    text_anchor_reuse_limit: Option<usize>,
+/// Whether a state of `tokens` rows holds only pictures that the request also
+/// has there. A picture request's state carries no draft rows, so one before
+/// its first picture is not offered to a text request, which may draft.
+pub(crate) fn qwen35_state_fits(
+    pictures: &PromptPictures,
+    tokens: usize,
+    request: &PromptPictures,
 ) -> bool {
-    anchor_fingerprint == request_fingerprint
-        || (anchor_fingerprint.is_none()
-            && request_fingerprint.is_some()
-            && text_anchor_reuse_limit.is_some_and(|limit| anchor_tokens <= limit))
+    pictures.same_before(request, tokens) && (pictures.is_empty() || !request.is_empty())
 }
 
 fn qwen35_request_has_response_cache_hit(request: &Request, prompt_caches: &[PromptCache]) -> bool {
@@ -18753,7 +18695,7 @@ fn qwen35_pending_request_is_ready(
                 prompt_anchors,
                 slots,
                 prompt_tokens,
-                qwen35_request_vision_fingerprint(request),
+                request_pictures(request),
             )
         });
     matches!(
@@ -18808,7 +18750,7 @@ fn active_qwen35_slot_affinity(
     prompt_anchors: &[Qwen35AnchorStore],
     slots: &[Option<Qwen35Slot>],
     prompt_tokens: &[u32],
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> Option<Qwen35SlotPreference> {
     match qwen35_slot_affinity(
         retained_tokens
@@ -18817,12 +18759,12 @@ fn active_qwen35_slot_affinity(
             .zip(slots.iter())
             .enumerate()
             .map(|(index, ((retained, anchor), active))| {
-                let anchor = anchor.deepest_prefix_of(prompt_tokens, vision_fingerprint, None);
+                let anchor = anchor.deepest_prefix_of(prompt_tokens, pictures);
                 let anchor_matches =
-                    anchor.is_some() && retained.vision_fingerprint == vision_fingerprint;
+                    anchor.is_some() && qwen35_state_fits(&retained.pictures, retained.len(), pictures);
                 let active_matches = active
                     .as_ref()
-                    .is_some_and(|(work, _, _)| work.vision_fingerprint() == vision_fingerprint);
+                    .is_some_and(|(work, _, _)| work.pictures().same_before(pictures, work.prompt_tokens().len()));
                 (
                     index,
                     if anchor_matches {
@@ -18983,14 +18925,14 @@ fn preferred_gemma4_slot_for_request(
     prompt_anchors: &[Option<Gemma4PromptAnchor>],
     active_slots: &[Option<Gemma4Slot>],
     prompt_tokens: &[u32],
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> Option<Gemma4SlotPreference> {
     preferred_gemma4_slot_for_request_excluding(
         retained_tokens,
         prompt_anchors,
         active_slots,
         prompt_tokens,
-        vision_fingerprint,
+        pictures,
         &[],
     )
 }
@@ -19003,7 +18945,7 @@ fn preferred_gemma4_slot_for_request_excluding(
     prompt_anchors: &[Option<Gemma4PromptAnchor>],
     active_slots: &[Option<Gemma4Slot>],
     prompt_tokens: &[u32],
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
     excluded_slots: &[bool],
 ) -> Option<Gemma4SlotPreference> {
     match gemma4_slot_affinity(
@@ -19016,11 +18958,11 @@ fn preferred_gemma4_slot_for_request_excluding(
                 let (retained, anchor) = gemma4_slot_spill::gemma4_resume_candidate(
                     retained,
                     anchor.as_ref(),
-                    vision_fingerprint,
+                    pictures,
                 );
                 let active_matches = active
                     .as_ref()
-                    .is_some_and(|(work, _, _)| work.vision_fingerprint() == vision_fingerprint);
+                    .is_some_and(|(work, _, _)| work.pictures().same_before(pictures, work.prompt_tokens().len()));
                 (
                     index,
                     retained,
@@ -19059,6 +19001,16 @@ fn preferred_gemma4_slot_excluding(
     }
 }
 
+fn request_pictures(request: &Request) -> &PromptPictures {
+    static NONE: std::sync::LazyLock<PromptPictures> = std::sync::LazyLock::new(Default::default);
+    match request {
+        Request::Generate { params, .. }
+        | Request::GenerateStream { params, .. }
+        | Request::GenerateWithSoftTokens { params, .. } => &params.pictures,
+        _ => &NONE,
+    }
+}
+
 fn gemma4_request_prompt_tokens(request: &Request) -> Option<&[u32]> {
     match request {
         Request::Generate { prompt_tokens, .. }
@@ -19068,21 +19020,12 @@ fn gemma4_request_prompt_tokens(request: &Request) -> Option<&[u32]> {
     }
 }
 
-fn gemma4_request_vision_fingerprint(request: &Request) -> Option<[u8; 32]> {
-    match request {
-        Request::Generate { params, .. }
-        | Request::GenerateStream { params, .. }
-        | Request::GenerateWithSoftTokens { params, .. } => params.vision_fingerprint,
-        _ => None,
-    }
-}
-
 fn active_gemma4_slot_affinity(
     retained_tokens: &[Vec<u32>],
     prompt_anchors: &[Option<Gemma4PromptAnchor>],
     slots: &[Option<Gemma4Slot>],
     prompt_tokens: &[u32],
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> Option<Gemma4SlotPreference> {
     match gemma4_slot_affinity(
         retained_tokens
@@ -19094,11 +19037,11 @@ fn active_gemma4_slot_affinity(
                 let (retained, anchor) = gemma4_slot_spill::gemma4_resume_candidate(
                     retained,
                     anchor.as_ref(),
-                    vision_fingerprint,
+                    pictures,
                 );
                 let active_matches = active
                     .as_ref()
-                    .is_some_and(|(work, _, _)| work.vision_fingerprint() == vision_fingerprint);
+                    .is_some_and(|(work, _, _)| work.pictures().same_before(pictures, work.prompt_tokens().len()));
                 (
                     index,
                     retained,
@@ -19140,7 +19083,7 @@ fn take_gemma4_request_rollback_anchor(
     cached_tokens: usize,
     prompt_tokens: &[u32],
     prompt_anchor: &mut Option<Gemma4PromptAnchor>,
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> Result<Option<Gemma4PromptAnchor>> {
     if cached_tokens == 0 {
         return Ok(None);
@@ -19148,7 +19091,7 @@ fn take_gemma4_request_rollback_anchor(
     let existing_is_sufficient = prompt_anchor.as_ref().is_some_and(|anchor| {
         prompt_tokens.starts_with(&anchor.prompt_tokens)
             && anchor.prompt_tokens.len() >= cached_tokens
-            && anchor.vision_fingerprint == vision_fingerprint
+            && anchor.pictures.same_before(pictures, anchor.prompt_tokens.len())
     });
     if existing_is_sufficient {
         return Ok(prompt_anchor.take());
@@ -19159,7 +19102,7 @@ fn take_gemma4_request_rollback_anchor(
         // otherwise cancellation will fail closed to a cold reset.
         return Ok(prompt_anchor.take().filter(|anchor| {
             prompt_tokens.starts_with(&anchor.prompt_tokens)
-                && anchor.vision_fingerprint == vision_fingerprint
+                && anchor.pictures.same_before(pictures, anchor.prompt_tokens.len())
         }));
     };
     let snapshot = gemma_full_input::capture_or_skip(
@@ -19179,14 +19122,14 @@ fn take_gemma4_request_rollback_anchor(
             Ok(Some(Gemma4PromptAnchor {
                 prompt_tokens: prompt_tokens[..cached_tokens].to_vec(),
                 kv,
-                vision_fingerprint,
+                pictures: pictures.until(cached_tokens),
             }))
         }
         // Quota refusal: keep an older compatible checkpoint if present;
         // otherwise a later cancellation fails closed to a cold reset.
         Ok(None) => Ok(prompt_anchor.take().filter(|anchor| {
             prompt_tokens.starts_with(&anchor.prompt_tokens)
-                && anchor.vision_fingerprint == vision_fingerprint
+                && anchor.pictures.same_before(pictures, anchor.prompt_tokens.len())
         })),
         Err(error) if prompt_anchor.is_some() => {
             tracing::warn!(
@@ -19197,7 +19140,7 @@ fn take_gemma4_request_rollback_anchor(
             );
             Ok(prompt_anchor.take().filter(|anchor| {
                 prompt_tokens.starts_with(&anchor.prompt_tokens)
-                    && anchor.vision_fingerprint == vision_fingerprint
+                    && anchor.pictures.same_before(pictures, anchor.prompt_tokens.len())
             }))
         }
         Err(error) => Err(error.context("capture Gemma4 request-start rollback checkpoint")),
@@ -19424,7 +19367,7 @@ fn run_slot_aware_qwen35(
                                 &prompt_anchors,
                                 &slots,
                                 prompt_tokens,
-                                qwen35_request_vision_fingerprint(request),
+                                request_pictures(request),
                             )
                         });
                     qwen35_pending_disposition(
@@ -20121,18 +20064,15 @@ fn admit_qwen35_slot(
         replay_slot_prompt_cache(reply, result);
         return None;
     }
-    let request_vision_fingerprint = params.vision_fingerprint;
+    let request_pictures = params.pictures.clone();
     let request_exclusion = super::engine_qwen35::request_dflash2_exclusion(
-        guard.model.dflash2.is_some(), vision.is_some() || params.vision_fingerprint.is_some(), graft_bound)
+        guard.model.dflash2.is_some(), vision.is_some() || !params.pictures.is_empty(), graft_bound)
         .or_else(|| (!dflash2_configured).then_some(
             super::engine_qwen35::decode_route_evidence::DFlash2Refusal::NoJointConfiguration));
     if matches!(request_exclusion, Some(super::engine_qwen35::decode_route_evidence::DFlash2Refusal::Vision)) {
         tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting is off for this conversation: it contains a picture");
     }
     let require_paired = request_exclusion.is_none();
-    let text_anchor_reuse_limit = vision
-        .as_ref()
-        .and_then(|vision| vision.text_anchor_reuse_limit(prompt_tokens.len()));
     let preferred = preferred_qwen35_slot(
         retained_tokens
             .iter()
@@ -20142,17 +20082,15 @@ fn admit_qwen35_slot(
             .map(|(index, ((retained, anchor), active))| {
                 let deepest = anchor.deepest_prefix_of(
                     &prompt_tokens,
-                    request_vision_fingerprint,
-                    text_anchor_reuse_limit,
+                    &request_pictures,
                 );
                 let (retained, anchor) = qwen35_slot_spill::qwen35_resume_candidate(
                     retained,
                     deepest,
-                    request_vision_fingerprint,
-                    text_anchor_reuse_limit,
+                    &request_pictures,
                 );
                 let active_matches = active.as_ref().is_some_and(|(work, _, _)| {
-                    work.vision_fingerprint() == request_vision_fingerprint
+                    work.pictures().same_before(&request_pictures, work.prompt_tokens().len())
                 });
                 (
                     index,
@@ -20275,8 +20213,7 @@ fn admit_qwen35_slot(
         &mut prompt_anchors[handle.slot_id.0 as usize],
         preferred.filter(|preference| preference.slot == handle.slot_id),
         &prompt_tokens,
-        request_vision_fingerprint,
-        text_anchor_reuse_limit,
+        &request_pictures,
         qwen.dflash2.as_mut().map(|runtime| (device, runtime)),
         require_paired,
     ))
@@ -20333,8 +20270,7 @@ fn admit_qwen35_slot(
             let anchor_id = prompt_anchors[slot_idx]
                 .deepest_prefix_for_route(
                     &prompt_tokens,
-                    request_vision_fingerprint,
-                    text_anchor_reuse_limit,
+                    &request_pictures,
                     require_paired,
                 )
                 .map(|anchor| anchor.id)
@@ -21355,7 +21291,7 @@ fn finish_qwen35_prefill(
         .chain(prompt_anchors[slot_idx].committed())
         .any(|anchor| {
             anchor.prompt_tokens == desired_anchor_tokens
-                && anchor.vision_fingerprint == params.vision_fingerprint
+                && anchor.pictures.same_before(&params.pictures, desired_anchor_tokens.len())
         });
     if stable_boundary.is_some() && !already_anchored {
         // This is safe for generation—the full prompt has committed—but the
@@ -21480,7 +21416,7 @@ fn finish_qwen35_prefill(
                             prompt_tokens: prompt_tokens.clone(),
                             kv,
                             prefill_logits,
-                            vision_fingerprint: params.vision_fingerprint,
+                            pictures: params.pictures.clone(),
                             spec,
                             draft,
                             discard_only,
@@ -21582,8 +21518,8 @@ fn finish_qwen35_prefill(
         let preserve_committed_parent = state.preserve_committed_parent();
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
-        retained_tokens[slot_idx].vision_fingerprint =
-            state.prompt_cache_identity().1.vision_fingerprint;
+        retained_tokens[slot_idx].pictures =
+            state.prompt_cache_identity().1.pictures.clone();
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -22123,8 +22059,8 @@ fn settle_qwen35_decode_lane(
         };
         retained_tokens[slot_idx].tokens = state.retained_prefix(valid_tokens);
         retained_tokens[slot_idx].draft_prefix = state.draft_prefix();
-        retained_tokens[slot_idx].vision_fingerprint =
-            state.prompt_cache_identity().1.vision_fingerprint;
+        retained_tokens[slot_idx].pictures =
+            state.prompt_cache_identity().1.pictures.clone();
         retained_tokens[slot_idx].spec = state.spec_prefix_candidate(valid_tokens).filter(|spec| {
             guard
                 .kv
@@ -47252,74 +47188,6 @@ mod qwen35_bounded_prefill_watchdog_tests {
     }
 
     #[test]
-    fn qwen_text_anchor_vision_reuse_requires_suffix_only_mrope_proof() {
-        use crate::serve::forward_prefill::{build_qwen3vl_positions, Qwen3VlImageGrid};
-
-        let prompt_len = 12;
-        let image_start = 8usize;
-        let positions = build_qwen3vl_positions(
-            prompt_len,
-            &[(Qwen3VlImageGrid { n_x: 2, n_y: 2 }, image_start as u32)],
-        )
-        .unwrap();
-        let ranges = [image_start..prompt_len];
-        let deepstack: Vec<u32> = (image_start as u32..prompt_len as u32).collect();
-        let limit =
-            qwen35_text_anchor_reuse_limit(prompt_len, &ranges, Some(&deepstack), Some(&positions));
-        assert_eq!(limit, Some(image_start));
-        assert!(qwen35_anchor_vision_compatible(
-            None,
-            image_start,
-            Some([0x11; 32]),
-            limit,
-        ));
-        assert!(!qwen35_anchor_vision_compatible(
-            None,
-            image_start + 1,
-            Some([0x11; 32]),
-            limit,
-        ));
-
-        let mut corrupt_positions = positions.clone();
-        corrupt_positions[prompt_len + 3] += 1;
-        assert_eq!(
-            qwen35_text_anchor_reuse_limit(
-                prompt_len,
-                &ranges,
-                Some(&deepstack),
-                Some(&corrupt_positions),
-            ),
-            None,
-            "every mRoPE axis before the image must be ordinary text positions"
-        );
-        assert_eq!(
-            qwen35_text_anchor_reuse_limit(prompt_len, &ranges, Some(&deepstack), None),
-            None,
-            "missing mRoPE evidence must fail closed"
-        );
-    }
-
-    #[test]
-    fn qwen_vision_anchor_compatibility_keeps_image_identity_fail_closed() {
-        let image_a = Some([0x11; 32]);
-        let image_b = Some([0x22; 32]);
-        assert!(qwen35_anchor_vision_compatible(image_a, 32, image_a, None));
-        assert!(!qwen35_anchor_vision_compatible(
-            image_a,
-            32,
-            image_b,
-            Some(64),
-        ));
-        assert!(!qwen35_anchor_vision_compatible(
-            image_a,
-            32,
-            None,
-            Some(64),
-        ));
-        assert!(!qwen35_anchor_vision_compatible(None, 32, image_b, None,));
-    }
-
-    #[test]
     fn qwen_continuation_waits_for_the_strongest_active_anchor() {
         let prompt = vec![21_u32; 64];
         assert_eq!(
@@ -47887,7 +47755,7 @@ mod qwen35_bounded_prefill_watchdog_tests {
         let request = Request::GenerateStream {
             prompt_tokens: vec![7, 8],
             params: SamplingParams {
-                vision_fingerprint: Some([9; 32]),
+                pictures: PromptPictures::new([(0, [9; 32])]),
                 ..SamplingParams::default()
             },
             events,

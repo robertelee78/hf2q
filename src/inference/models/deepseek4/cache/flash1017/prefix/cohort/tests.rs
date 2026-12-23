@@ -57,9 +57,9 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
     let run = |cohort: &mut Cohort, borrow: bool| -> Result<_> {
         cohort.reset(0)?;
         cohort.reset(1)?;
-        let mut x = cohort.begin(0, &a, &chat, None)?;
-        let mut y = cohort.begin(1, &b, &chat, None)?;
-        let third = cohort.begin(2, &a, &chat, None)?;
+        let mut x = cohort.begin(0, &a, &chat, &Default::default())?;
+        let mut y = cohort.begin(1, &b, &chat, &Default::default())?;
+        let third = cohort.begin(2, &a, &chat, &Default::default())?;
         for three in [[&x, &y, &third], [&third, &x, &y], [&y, &third, &x]] {
             assert!(cohort.encode_group(three.into_iter().map(Some)).is_none());
         }
@@ -126,7 +126,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
         for i in 0..2 {
             cohort.model.cache_at(i)?.write_image(&mut state)?;
         }
-        let mut retry = cohort.begin(0, &a, &chat, None)?;
+        let mut retry = cohort.begin(0, &a, &chat, &Default::default())?;
         assert_eq!(
             (retry.source, retry.cached_tokens),
             (PrefixSource::Recovery, a.len() - 1)
@@ -145,7 +145,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
     // Reproduce the near-1M suffix geometry with just the last two chunks:
     // Replay 512, Last 255, final ID. The chat suffix replaces two IDs.
     cohort.reset(0)?;
-    let mut prompt = cohort.begin(0, &a[..768], &chat, None)?;
+    let mut prompt = cohort.begin(0, &a[..768], &chat, &Default::default())?;
     for span in [0..512, 512..767, 767..768] {
         let remaining = prompt.remaining_after(span.len());
         cohort.forward_vision(&[(0, &a[span], &[], Some(remaining))])?;
@@ -153,8 +153,8 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
     }
     let mut edited = a[..1280].to_vec();
     edited[766] = 42;
-    assert_eq!(cohort.best_slot(&[3, 0], &edited, &chat, None)?, 0);
-    let resumed = cohort.begin(0, &edited, &chat, None)?;
+    assert_eq!(cohort.best_slot(&[3, 0], &edited, &chat, &Default::default())?, 0);
+    let resumed = cohort.begin(0, &edited, &chat, &Default::default())?;
     assert_eq!(
         (resumed.source, resumed.cached_tokens),
         (PrefixSource::EncoderCut, 766)
@@ -186,13 +186,13 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
     let ids: Vec<u32> = (1000..1000 + 17 + 2 * 8192 + 4096 + 384 + 1).collect();
     let mut run = |wide: bool| -> Result<_> {
         cohort.reset(3)?;
-        let mut seed = cohort.begin(3, &ids[..17], &chat, None)?;
+        let mut seed = cohort.begin(3, &ids[..17], &chat, &Default::default())?;
         for span in [0..16, 16..17] {
             let left = seed.remaining_after(span.len());
             cohort.forward_vision(&[(3, &ids[span], &[], Some(left))])?;
             cohort.advance(3, &mut seed)?;
         }
-        let mut pending = cohort.begin(3, &ids, &chat, None)?;
+        let mut pending = cohort.begin(3, &ids, &chat, &Default::default())?;
         assert_eq!(pending.cached_tokens, 17);
         if wide {
             let part = &ids[17..17 + 8192];
@@ -206,7 +206,7 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
             }
             cohort.encode_solo(3, part, &ids[17 + 8192..ids.len() - 1], None)?;
             assert!(!cohort.advance(3, &mut pending)?);
-            let other = cohort.begin(1, &ids, &chat, None)?;
+            let other = cohort.begin(1, &ids, &chat, &Default::default())?;
             assert_eq!(
                 cohort.encode_group([Some(&pending), Some(&other)].into_iter()),
                 Some(1024)
@@ -218,7 +218,7 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
             cohort.reset(1)?;
             // Supersede the incomplete append. Its wide rows are not a turn.
             let mut cancelled = pending;
-            pending = cohort.begin(3, &ids, &chat, None)?;
+            pending = cohort.begin(3, &ids, &chat, &Default::default())?;
             assert_eq!(
                 (pending.source, pending.cached_tokens),
                 (PrefixSource::Prompt, 17)
@@ -290,8 +290,8 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     let thinking = EncodeOptions::new(ThinkingMode::Thinking);
 
     // Distinct recovery boundaries in the same submission, in reverse order.
-    let mut a = cohort.begin(0, &ids, &chat, None)?;
-    let mut b = cohort.begin(1, &ids[..7], &chat, None)?;
+    let mut a = cohort.begin(0, &ids, &chat, &Default::default())?;
+    let mut b = cohort.begin(1, &ids[..7], &chat, &Default::default())?;
     let budget = cohort.max_rows();
     assert_eq!(a.next(budget, None), 0..4);
     assert_eq!(b.next(budget, None), 0..3);
@@ -312,12 +312,12 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     rewritten.push(1);
     let mut edited = ids;
     edited[5] ^= 1;
-    assert_eq!(cohort.best_slot(&[1, 0], &edited, &chat, None)?, 0);
-    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &chat, None)?, 0);
-    assert_eq!(cohort.best_slot(&[0, 1], &ids, &chat, None)?, 1);
-    assert!(cohort.begin(0, &[u32::MAX], &chat, None).is_err());
-    let mut prompt = cohort.begin(0, &rewritten, &chat, None)?;
-    let mut live = cohort.begin(1, &ids, &chat, None)?;
+    assert_eq!(cohort.best_slot(&[1, 0], &edited, &chat, &Default::default())?, 0);
+    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &chat, &Default::default())?, 0);
+    assert_eq!(cohort.best_slot(&[0, 1], &ids, &chat, &Default::default())?, 1);
+    assert!(cohort.begin(0, &[u32::MAX], &chat, &Default::default()).is_err());
+    let mut prompt = cohort.begin(0, &rewritten, &chat, &Default::default())?;
+    let mut live = cohort.begin(1, &ids, &chat, &Default::default())?;
     assert_eq!(
         (prompt.source, prompt.cached_tokens),
         (PrefixSource::Prompt, 8)
@@ -333,7 +333,7 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
 
     // A one-token continuation needs its recovery snapshot at begin, before
     // that token overwrites the live state. Replaying it must be bitwise exact.
-    let mut retry = cohort.begin(1, &ids, &chat, None)?;
+    let mut retry = cohort.begin(1, &ids, &chat, &Default::default())?;
     assert_eq!(
         (retry.source, retry.cached_tokens),
         (PrefixSource::Recovery, 7)
@@ -344,12 +344,12 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
 
     // Change only controls, cancel at the recovery split, then reuse the same
     // physical lane. Even at a matching cursor the cancelled turn cannot win.
-    let mut cancelled = cohort.begin(0, &rewritten, &thinking, None)?;
+    let mut cancelled = cohort.begin(0, &rewritten, &thinking, &Default::default())?;
     assert_eq!(cancelled.source, PrefixSource::Cold);
     cohort.forward(&[(0, &rewritten[cancelled.next(budget, None)])])?;
     assert!(!cohort.advance(0, &mut cancelled)?);
     cohort.reset(0)?;
-    let mut fresh = cohort.begin(0, &rewritten, &thinking, None)?;
+    let mut fresh = cohort.begin(0, &rewritten, &thinking, &Default::default())?;
     assert_eq!((fresh.source, fresh.cached_tokens), (PrefixSource::Cold, 0));
     for range in [0..2, 2..5] {
         assert_eq!(fresh.next(range.len(), None), range);
@@ -360,19 +360,19 @@ fn converted_cohort_prefix_resume_and_controls() -> Result<()> {
     assert!(cohort.advance(0, &mut cancelled).is_err());
     assert!(cohort.advance(0, &mut fresh)?);
     rewritten.push(2);
-    assert_eq!(cohort.best_slot(&[0, 1], &rewritten, &chat, None)?, 1);
-    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &thinking, None)?, 0);
+    assert_eq!(cohort.best_slot(&[0, 1], &rewritten, &chat, &Default::default())?, 1);
+    assert_eq!(cohort.best_slot(&[1, 0], &rewritten, &thinking, &Default::default())?, 0);
 
     // The worker drops Pending on disconnect. Its completed GPU transaction
     // is not a usable hit, even if the retry has exactly the same suffix.
     let mut continuation = ids.to_vec();
     continuation.extend_from_slice(&ids[..6]);
-    let mut partial = cohort.begin(1, &continuation, &chat, None)?;
+    let mut partial = cohort.begin(1, &continuation, &chat, &Default::default())?;
     assert_eq!(partial.cached_tokens, ids.len());
     cohort.forward(&[(1, &continuation[partial.next(budget, None)])])?;
     assert!(!cohort.advance(1, &mut partial)?);
     drop(partial);
-    let mut resumed = cohort.begin(1, &continuation, &chat, None)?;
+    let mut resumed = cohort.begin(1, &continuation, &chat, &Default::default())?;
     assert_eq!(
         (resumed.source, resumed.cached_tokens),
         (PrefixSource::Prompt, ids.len())

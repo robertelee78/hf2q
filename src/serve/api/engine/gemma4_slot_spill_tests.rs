@@ -142,7 +142,7 @@ fn gemma_ledger_match_binds_the_retained_prefix_to_its_anchor_identity() {
 
     // Without an anchor (or with another vision identity) the retained
     // prefix is not offered, exactly as for an idle slot.
-    let (retained, anchor) = gemma4_resume_candidate(&prompt[..12], None, None);
+    let (retained, anchor) = gemma4_resume_candidate(&prompt[..12], None, &Default::default());
     assert!(retained.is_empty() && anchor.is_none());
 }
 
@@ -254,7 +254,7 @@ fn seat(
     ledgers.anchors[slot] = Some(Gemma4PromptAnchor {
         prompt_tokens: tokens[..anchor_len].to_vec(),
         kv: anchor,
-        vision_fingerprint: None,
+        pictures: Default::default(),
     });
 }
 
@@ -276,7 +276,7 @@ fn admit(
         &mut ledgers.anchors,
         preferred,
         prompt,
-        None,
+        &Default::default(),
     )
     .expect("reclaim")
 }
@@ -446,5 +446,5 @@ fn gemma_spill_above_the_budget_is_not_stored_and_the_victim_goes_cold() {
         None
     );
     assert_eq!(disabled.len(), 0);
-    assert_eq!(disabled.resume_tokens(&a, None), 0);
+    assert_eq!(disabled.resume_tokens(&a, &Default::default()), 0);
 }
