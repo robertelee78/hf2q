@@ -10,11 +10,10 @@
 //!
 //! Exact mode: a turn with fewer than two eligible lanes is serial, including
 //! MTP K3 and history speculation, and lanes beyond `max_rows` stay serial;
-//! both are bitwise equal to the joint row. Padded mode (#717): every eligible
-//! lane runs in consecutive joint groups of at most `max_rows`, a lone
-//! ordinary lane included, so an ordinary request's arithmetic does not depend
-//! on which tenants share its turns; only a lone lane that would speculate
-//! stays serial.
+//! both are bitwise equal to the joint row. Padded mode (#717): a turn of
+//! two or more lanes runs every eligible lane in consecutive joint groups of at
+//! most `max_rows`. A turn with one lane is serial, which computes one row
+//! instead of four but rounds differently from the joint row.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -67,10 +66,10 @@ const QWEN_JOINT_DECODE_ENV: &str = "HF2Q_QWEN_JOINT_DECODE";
 const QWEN_JOINT_DECODE_MAX_ROWS_ENV: &str = "HF2Q_QWEN_JOINT_DECODE_MAX_ROWS";
 const DEFAULT_QWEN_JOINT_DECODE_ROWS: usize = 4;
 
-/// Kill switch for the padded-mode solo route (#717). Unset or
-/// `1`/`on`/`true`: every eligible ordinary lane, a lone one included, runs
-/// the padded joint forward. `0`/`off`/`false`: a lone lane and lanes beyond
-/// `max_rows` run the serial one-row forward (the phase-1 partition).
+/// Kill switch for padded-mode grouping (#717). Unset or `1`/`on`/`true`: in
+/// a turn of two or more lanes, every eligible ordinary lane runs the padded
+/// joint forward. `0`/`off`/`false`: lanes beyond `max_rows` run the serial
+/// one-row forward (the phase-1 partition).
 const QWEN_JOINT_SOLO_ENV: &str = "HF2Q_QWEN_JOINT_SOLO";
 
 /// Joint decode configuration resolved once at worker start.
@@ -81,9 +80,9 @@ pub(in crate::serve::api) struct Qwen35JointDecodeConfig {
     /// Dense FFN gate/up route; `HF2Q_QWEN_JOINT_FFN_SHARED=0` keeps the
     /// serial builder in the padded mode (exact mode always keeps it).
     pub dense_ffn: JointDenseFfnRoute,
-    /// Padded mode on a multi-slot worker with the solo route on: every
-    /// eligible lane joins a joint group, and a lone ordinary lane runs a
-    /// one-lane joint step instead of the serial forward.
+    /// Padded mode on a multi-slot worker: in a turn of two or more lanes,
+    /// every eligible lane joins a joint group, a leftover ordinary lane as a
+    /// one-lane group.
     pub solo: bool,
     /// Per-step options; their switches are read here, once.
     pub step: JointStepOptions,
@@ -664,6 +663,15 @@ pub(super) fn run_qwen35_joint_decode(
             .any(|earlier| earlier.slot_id == handle.slot_id)
     }) {
         return Qwen35JointRun::NotEligible(Qwen35JointIneligible::DuplicateSlots);
+    }
+    // A lone lane runs the serial one-row forward: the padded step computes
+    // four rows for it. The two round differently, so a near-tie token can
+    // depend on whether another agent shares the turn.
+    if handles.len() == 1 && !config.joint_mtp {
+        return Qwen35JointRun::NotEligible(Qwen35JointIneligible::TooFewReady {
+            ready: 1,
+            refusals: Vec::new(),
+        });
     }
     // Repeatable route: plan every lane's tick from its own state before the
     // partition, so a lane that speculates or drains verified output never
