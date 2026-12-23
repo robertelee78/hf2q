@@ -104,6 +104,29 @@ Priority: High.
 
 Delivery boundary: Merged to main for v0.1.40.
 
+### A2. Reuse the conversation prefix in real omp use
+
+Outcome: A follow-up turn in omp starts quickly on Inkling, because the unchanged part of the conversation is not read again.
+
+Requirement: Find out why a real omp session reports no reuse. On 2026-12-22 the pinned omp 19.4.10 task ran on the G3 code, before and after the A1 port, and every follow-up reported `cached_tokens` 0 while the prompt grew from 4,815 to 6,905 tokens over unchanged leading messages. The same task on Flash-1214, Qwen 3.6, Qwen 3.8 and Gemma 4 reuses the prefix on every turn. First settle whether the state is not reused or only not reported, then correct that cause. G3's accepted tests stay, but they did not cover this client.
+
+Acceptance:
+
+- In the same omp task, every follow-up reports reuse of its unchanged prefix, and the server's own counters show that only the new tokens were read.
+- First-token time on follow-ups falls accordingly and is reported beside the run without reuse.
+- The generated text and tool calls equal a cold run at matching partitions.
+- It holds with one and four agents, after a restart, and with `--glp`, without mixing steered and unsteered state.
+
+Validation: The real omp task on one hf2q-converted file and one public file from A1.
+
+Ownership: hf2q.
+
+Predecessors: A1, G3; cross-ADR predecessor ADR-069 A1.
+
+Priority: High.
+
+Delivery boundary: Merged to main for v0.1.40.
+
 ## B. References, oracles and protection
 
 ### B1. Immutable source, license and comparator lock
@@ -576,7 +599,7 @@ Delivery boundary: Qualified compatible adapter(s)/proposal consumers or reviewe
 
 Outcome: Every applicable speculation mode preserves target semantics and state.
 
-Requirement: Integrate D1/D2b with common joint target verification, acceptance/rejection, canonical mismatch/bonus, sampling/grammar overlap, stop/length and atomic per-lane target/draft commit/restore.
+Requirement: The earlier hold until target-only speed reached 1,000/75 tok/s ended with the v0.1.40 plan; this work proceeds once its predecessors are done. Integrate D1/D2b with common joint target verification, acceptance/rejection, canonical mismatch/bonus, sampling/grammar overlap, stop/length and atomic per-lane target/draft commit/restore.
 
 Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output preserves target law with owned target/draft RNG. All48 KV/conv entries, captures, full/ring draft contexts, GLP/graft state and grammar share one committed prefix. Rejection, stop inside block, cancellation, failure and cached-prefix reassignment preserve decoder continuity and never publish speculative-only tokens. Optional draft failure has visible qualified fallback; explicit selection cannot be ignored.
 
@@ -724,7 +747,7 @@ Validation: Independent consumer replay of raw requests/responses/SSE and task o
 
 Ownership: hf2q independent agentic acceptance owner; integration owner schedules model windows.
 
-Predecessors: A1, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I2, I5; cross-ADR predecessor ADR-066 R13.
+Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I2, I5; cross-ADR predecessor ADR-066 R13.
 
 Priority: High.
 
