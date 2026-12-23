@@ -180,7 +180,12 @@ impl Decode {
                 );
                 return Ok(id);
             }
-            mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+            // A repetition penalty changes the order that top-k sees.
+            if (1..=256).contains(&params.top_k) && params.repetition_penalty == 1.0 {
+                mask::mask_to_top_k(runtime, &vocab.bytes, eog, logits, params.top_k);
+            } else {
+                mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+            }
         }
         ensure!(
             logits.iter().any(|v| v.is_finite()),

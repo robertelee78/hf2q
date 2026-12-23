@@ -231,6 +231,55 @@ pub fn sample_greedy_valid_token(
     crate::serve::sampler_pure::sample_greedy(logits)
 }
 
+/// Keep only the `k` highest-logit tokens that the grammar allows. A sampler
+/// that starts with top-k then draws exactly as after the exhaustive mask,
+/// which takes about 15 ms for a vocabulary of 248K tokens.
+pub fn mask_to_top_k(
+    grammar: &GrammarRuntime,
+    token_bytes: &[Vec<u8>],
+    eog_token_ids: &[u32],
+    logits: &mut [f32],
+    k: usize,
+) {
+    if grammar.is_awaiting_trigger() {
+        return;
+    }
+    let mut best: Vec<_> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, logit)| logit.is_finite())
+        .collect();
+    let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let probes = k + GREEDY_PROBE_LIMIT;
+    let every = best.len() <= probes;
+    if !every {
+        best.select_nth_unstable_by(probes, order);
+        best.truncate(probes);
+    }
+    best.sort_unstable_by(order);
+    let allowed = |&(token, _): &(usize, f32)| {
+        let Some(bytes) = token_bytes.get(token) else {
+            return true;
+        };
+        if eog_token_ids.contains(&(token as u32)) {
+            return grammar.is_terminally_accepted();
+        }
+        !bytes.is_empty()
+            && bytes[0] != 0
+            && grammar.clone().accept_token(token as u32, bytes)
+    };
+    let kept: Vec<_> = best.into_iter().filter(allowed).take(k).collect();
+    if kept.len() < k && !every {
+        mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
+        return;
+    }
+    logits.fill(f32::NEG_INFINITY);
+    for (token, logit) in kept {
+        logits[token] = logit;
+    }
+}
+
 /// The first candidate of the probe order: the finite logit that is largest
 /// under [`f32::total_cmp`] (so `0.0` ranks above `-0.0`), lowest index among
 /// equal values; `None` when no logit is finite. Two vectorizable passes over
