@@ -42,19 +42,16 @@ use mlx_native::ops::transpose::{permute_021_f32, transpose_last2_f16};
 use mlx_native::{CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDevice};
 use std::sync::LazyLock;
 
-const VIT_FLASH_ATTN_F16_D64: &str = "hf2q_vit_flash_attn_f16_d64";
 const VIT_FLASH_ATTN_F16_D72: &str = "hf2q_vit_flash_attn_f16_d72";
 
 /// The published compute backend contains the generic tiled prefill-attention
-/// implementation but does not export these entry points. Vision towers in the
-/// supported Qwen and SigLIP profiles have heads of 72, Inkling's of 64. Compile
-/// the additional specializations from the backend-owned source and retain them
+/// implementation but does not export a 72-wide entry point. Vision towers in
+/// the supported Qwen and SigLIP profiles use exactly that head width. Compile
+/// one additional specialization from the backend-owned source and retain it
 /// for the process lifetime, matching `KernelRegistry`'s static-source contract.
-static VIT_FLASH_ATTN_SOURCE: LazyLock<&'static str> = LazyLock::new(|| {
+static VIT_FLASH_ATTN_D72_SOURCE: LazyLock<&'static str> = LazyLock::new(|| {
     let source = format!(
         "{FLASH_ATTN_PREFILL_SHADER_SOURCE}\n\n\
-         instantiate_flash_attn_prefill(\"{VIT_FLASH_ATTN_F16_D64}\", \
-         half, 32, 16, 64, 4, 1, half)\n\
          instantiate_flash_attn_prefill(\"{VIT_FLASH_ATTN_F16_D72}\", \
          half, 32, 16, 72, 4, 1, half)\n"
     );
@@ -808,7 +805,7 @@ pub(crate) fn vit_flash_attention_f16(
     const BK: u32 = 16;
     const WM: u32 = 4;
     let name = match head_dim {
-        64 => VIT_FLASH_ATTN_F16_D64,
+        64 => "flash_attn_prefill_f16_d64",
         72 => VIT_FLASH_ATTN_F16_D72,
         _ => anyhow::bail!("vit_flash_attention_f16: no kernel for heads of {head_dim}"),
     };
@@ -1982,8 +1979,7 @@ pub fn register_vit_custom_shaders(registry: &mut KernelRegistry) {
     registry.register_source("vit_gelu_erf_f32", VIT_CUSTOM_SHADERS_SOURCE);
     registry.register_source("vit_scores_v_small_f32_f16", VIT_CUSTOM_SHADERS_SOURCE);
     registry.register_source("vit_bounded_attention_f16_f32", VIT_CUSTOM_SHADERS_SOURCE);
-    registry.register_source(VIT_FLASH_ATTN_F16_D64, *VIT_FLASH_ATTN_SOURCE);
-    registry.register_source(VIT_FLASH_ATTN_F16_D72, *VIT_FLASH_ATTN_SOURCE);
+    registry.register_source(VIT_FLASH_ATTN_F16_D72, *VIT_FLASH_ATTN_D72_SOURCE);
 }
 
 /// Apply erf-form GELU to an f32 GPU buffer.

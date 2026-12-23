@@ -571,8 +571,9 @@ fn media_bytes(queue: usize, slots: usize, tokens: usize, page: u64) -> Result<u
             16 << 20,
         )?,
         128 << 20, // tokenizer and renderer
-        // One picture file is decoded at a time, with codec scratch.
-        sum(&[4 * MAX_DECODED_PIXELS as u64, 112 << 20])?,
+        // One picture file is decoded at a time: its pixels, a converted copy
+        // and codec scratch.
+        sum(&[8 * MAX_DECODED_PIXELS as u64, 112 << 20])?,
         // The tower reads the pixels of one picture.
         times(4 * 1600, u64::try_from(tokens)?)?,
         // Each lane has the rows of the picture it reads.

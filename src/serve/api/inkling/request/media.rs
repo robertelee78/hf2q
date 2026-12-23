@@ -128,6 +128,13 @@ fn fitted(width: u32, height: u32) -> ImageSize {
 }
 
 fn guard(width: u32, height: u32) -> Result<(), String> {
+    // JPEG cannot be longer; a hair-thin picture would grow when it is scaled.
+    if width.max(height) > u16::MAX.into() {
+        return Err(format!(
+            "the picture has {width}x{height} pixels; no side may be over {}",
+            u16::MAX
+        ));
+    }
     let pixels = width as usize * height as usize;
     match pixels {
         0 => Err("the picture is empty".into()),
@@ -170,7 +177,13 @@ fn decode(bytes: &[u8]) -> Result<Pixels, String> {
             let decoder = reader.into_decoder().map_err(|e| broken(&e))?;
             let (width, height) = decoder.dimensions();
             guard(width, height)?;
-            // The first frame of an animation.
+            if decoder.total_bytes() > 4 * MAX_DECODED_PIXELS as u64 {
+                return Err(format!(
+                    "the picture has {width}x{height} pixels of {:?}, more than can be read",
+                    decoder.color_type()
+                ));
+            }
+            // The first frame of an animated GIF or WebP.
             DynamicImage::from_decoder(decoder).map_err(|e| broken(&e))?
         }
         _ => return Err("send a PNG, JPEG, WebP or GIF picture".into()),
