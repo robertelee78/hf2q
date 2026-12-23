@@ -842,11 +842,15 @@ fn qualify(
             "the scheduler is not SlotAware".to_owned(),
         ));
     };
-    if !(1..=MAX_DFLASH2_SLOTS).contains(&slots) {
-        return Err(Unqualified::Refused(format!(
+    // Fewer slots help only a target that has a drafter.
+    let served = |descriptor, class| {
+        if (1..=MAX_DFLASH2_SLOTS).contains(&slots) {
+            return Ok((descriptor, class));
+        }
+        Err(Unqualified::Refused(format!(
             "DFlash2 supports 1..={MAX_DFLASH2_SLOTS} physical slots, got {slots}"
-        )));
-    }
+        )))
+    };
     let mut candidates = KNOWN_DFLASH2_CHECKPOINTS.iter().filter(|descriptor| {
         matches!(
             descriptor.family_adapter,
@@ -858,7 +862,7 @@ fn qualify(
             .clone()
             .find(|descriptor| descriptor.target_source_sha256 == Some(source_sha256.as_str()))
         {
-            return Ok((descriptor, QualifiedClass::PinnedPair));
+            return served(descriptor, QualifiedClass::PinnedPair);
         }
     }
     let Some(geometry) = facts.geometry.as_ref() else {
@@ -880,7 +884,7 @@ fn qualify(
         }
     });
     match matched {
-        Some(descriptor) => Ok((descriptor, QualifiedClass::SameShapes)),
+        Some(descriptor) => served(descriptor, QualifiedClass::SameShapes),
         None => Err(Unqualified::Refused(format!(
             "the target has neither the source identity nor the shapes of a pinned DFlash2              target ({})",
             nearest.unwrap_or_else(|| "no descriptor for this architecture".to_owned())
@@ -1916,6 +1920,8 @@ pub(crate) fn admission_bytes(
     config: Option<&crate::serve::multi_model::EngineConfig>,
 ) -> Option<u64> {
     let gguf = crate::inference::gguf_storage::open(path).ok()?;
+    let fitted = config.and_then(|config| crate::serve::fit_slots(&gguf, config));
+    let config = fitted.as_ref().map(|(fitted, _)| fitted).or(config);
     let facts = TargetFacts::read(
         &gguf,
         config.map_or(EngineMode::SlotAware { max_slots: 4 }, |config| {
@@ -2012,6 +2018,19 @@ pub(crate) fn resolve_for_load(
 ) -> Result<Selection> {
     let gguf = crate::inference::gguf_storage::open(path)?;
     resolve_with(&gguf, config, resident_bytes, &HubDrafterStore)
+}
+
+/// Whether DFlash2 serves this file when it runs at most four slots.
+pub(crate) fn can_draft(gguf: &GgufFile, config: &crate::serve::multi_model::EngineConfig) -> bool {
+    let request = parse_policy(route_profile::process_value(DFLASH2_ENV).as_deref());
+    request != Ok(PolicyRequest::Off)
+        && TargetFacts::read(
+            gguf,
+            config.engine_mode,
+            config.dwq_overlay_path.is_some(),
+            config.requested_context,
+        )
+        .is_ok_and(|facts| qualify(&facts).is_ok())
 }
 
 /// The decision a load would take now, for `info`: nothing is downloaded.

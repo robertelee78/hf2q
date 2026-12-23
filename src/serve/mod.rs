@@ -3920,6 +3920,14 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
         return Err(qwen4_admission::withhold(path, config, None));
     }
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
+    let fitted = fit_slots(&crate::inference::gguf_storage::open(path)?, config);
+    let config = match &fitted {
+        Some((fitted, line)) => {
+            tracing::warn!("{line}");
+            fitted
+        }
+        None => config,
+    };
     // ADR-067 D6: the DFlash2 policy and its route profile are resolved from
     // the GGUF header, the scheduler and the drafter's availability before
     // any weight is read. Several profile switches are consumed while the
@@ -3976,9 +3984,8 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
-/// V4.1 runs at most four conversations at once. A larger setting, often a
-/// saved default for another model, is a preference and not a reason to stop.
-pub(crate) fn deepseek41_mode(mode: api::engine::EngineMode) -> api::engine::EngineMode {
+/// V4.1, and drafting for Qwen, run at most four conversations at once.
+fn at_most_four_slots(mode: api::engine::EngineMode) -> api::engine::EngineMode {
     use api::engine::EngineMode;
     match mode {
         EngineMode::SlotAware { max_slots } if max_slots > 4 => {
@@ -3988,9 +3995,35 @@ pub(crate) fn deepseek41_mode(mode: api::engine::EngineMode) -> api::engine::Eng
     }
 }
 
+/// The slots to run this file with when more were set than suit it, and one
+/// line that says why. A saved setting, often a default for another model, is
+/// a preference: it neither stops V4.1 nor turns off drafting for Qwen, where
+/// `--max-slots` still chooses more slots over drafting.
+pub(crate) fn fit_slots(
+    gguf: &mlx_native::gguf::GgufFile,
+    config: &multi_model::EngineConfig,
+) -> Option<(multi_model::EngineConfig, String)> {
+    let api::engine::EngineMode::SlotAware { max_slots } = config.engine_mode else {
+        return None;
+    };
+    let engine_mode = at_most_four_slots(config.engine_mode);
+    if engine_mode == config.engine_mode {
+        return None;
+    }
+    let fitted = multi_model::EngineConfig { engine_mode, ..config.clone() };
+    let line = if gguf.metadata_string("general.architecture") == Some("deepseek41") {
+        "DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.".to_owned()
+    } else if !config.max_slots_from_cli && dflash2_policy::can_draft(gguf, &fitted) {
+        format!("4 slots, because drafting supports up to 4; use --max-slots {max_slots} for {max_slots} without drafting")
+    } else {
+        return None;
+    };
+    Some((fitted, line))
+}
+
 /// Keep a one-lane inflight scheduler distinct from an explicit serial one.
 fn deepseek41_slots(mode: api::engine::EngineMode) -> u32 {
-    match deepseek41_mode(mode) {
+    match at_most_four_slots(mode) {
         api::engine::EngineMode::SerialFifo => 1,
         api::engine::EngineMode::SlotAware { max_slots } => max_slots,
     }
@@ -4062,8 +4095,6 @@ fn load_and_spawn_on_route(
     // the Qwen35 variant returns HTTP 501 with an operator-actionable
     // message (Wedge-3 deferred follow-up wires the live forward
     // pass).  See `LoadedModel::load` for the dispatch surface.
-    let fitted;
-    let mut config = config;
     startup_progress::load_stage(startup_progress::LoadStage::Header);
     let (resolved_context, model_id_uses_filename_fallback, glp_path) = {
         let gguf = crate::inference::gguf_storage::open(path)?;
@@ -4073,14 +4104,6 @@ fn load_and_spawn_on_route(
             .map(|s| s.to_string())
             .unwrap_or_default();
         crate::inference::gguf_contract::require_model(&gguf)?;
-        if arch == "deepseek41" && deepseek41_mode(config.engine_mode) != config.engine_mode {
-            tracing::warn!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
-            fitted = multi_model::EngineConfig {
-                engine_mode: deepseek41_mode(config.engine_mode),
-                ..config.clone()
-            };
-            config = &fitted;
-        }
         let resolved = operator_settings::resolve_context_for_gguf(&gguf, config.requested_context)
             .map_err(anyhow::Error::msg)?;
         info_catalog::validate_family_context_floor(&gguf, resolved).map_err(anyhow::Error::msg)?;
@@ -4647,7 +4670,7 @@ pub fn cmd_serve(
     if flash1017 {
         // The family loader reads the projector; generic discovery must not.
         family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
-        let fitted = deepseek41_mode(engine_mode);
+        let fitted = at_most_four_slots(engine_mode);
         if fitted != engine_mode {
             eprintln!("DeepSeek V4.1 runs up to 4 conversations at once; using 4 slots.");
             engine_mode = fitted;
@@ -4801,6 +4824,7 @@ pub fn cmd_serve(
         mmproj_path: None,
         lcp_resume_budget,
         engine_mode,
+        max_slots_from_cli: args.planning.max_slots.is_some(),
         requested_context,
         kv_cache_budget_bytes,
         kv_persist_dir: kv_persist_dir.clone(),
@@ -7970,6 +7994,7 @@ mod tests {
             // ADR-040 Phase C iter-4 (C4) — test path stays on the
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
@@ -8020,6 +8045,7 @@ mod tests {
             // ADR-040 Phase C iter-4 (C4) — test path stays on the
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
@@ -8064,6 +8090,7 @@ mod tests {
             kv_metrics_sink: None,
             dwq_overlay_path: None,
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+            max_slots_from_cli: false,
             requested_context: None,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
@@ -8140,6 +8167,7 @@ mod tests {
                 // ADR-040 Phase C iter-4 (C4) — test path stays on the
                 // SerialFifo default (the ADR-005 byte-equivalent route).
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
+                max_slots_from_cli: false,
                 requested_context: None,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,

@@ -165,8 +165,8 @@ def main():
         for role, yes, no in family(hf2q, name, first):
             read = [k for k, why in no.items() if "cannot read" not in why]
             unread |= {k for k, why in no.items() if "cannot read" in why}
-            fixed = FIXED_BY.get(name, "") if read else ""
-            print(f"| {role} | {', '.join(yes)} | {', '.join(read) or 'none'} | {fixed or '-'} |")
+            fixed = FIXED_BY.get(name, "not planned") if read else "-"
+            print(f"| {role} | {', '.join(yes)} | {', '.join(read) or 'none'} | {fixed} |")
         print()
     print("Not read for any family: " + ", ".join(sorted(unread)) + ".")
 

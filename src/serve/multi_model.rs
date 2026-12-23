@@ -174,6 +174,8 @@ pub struct EngineConfig {
     /// full-context slot cache and fails startup rather than falling back if
     /// that family cannot honor the requested mode.
     pub engine_mode: crate::serve::api::engine::EngineMode,
+    /// The slot count was typed for this run with `--max-slots`, not saved.
+    pub max_slots_from_cli: bool,
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
