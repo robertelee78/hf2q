@@ -24,7 +24,7 @@ import urllib.request
 
 from adr066_reference_task_client import FLAGS, _session_path, prepare_client, verify_client
 from adr066_reference_task_fixture import (IMAGE_DATA_URL, IMAGE_EXPECTED, IMAGE_PROMPT, TURNS,
-    bootstrap_content, confined_command, final_content, fixture_files)
+    bootstrap_content, confined_command, expected_call, final_content, fixture_files)
 from deepseek_omp_task import SETTINGS
 
 PORT = 18084
@@ -94,7 +94,7 @@ class Server:
             raise SystemExit('FAIL: the server did not stop within 60 seconds')
 
 
-def turn(client, name, prompt, expected, evidence, reuse):
+def turn(client, name, prompt, expected, evidence, reuse, tool=None):
     """One omp run; returns the prompt tokens its first request read and reused."""
     argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'],
             '--thinking', client['thinking'], '--session-dir', client['session_dir']]
@@ -106,8 +106,10 @@ def turn(client, name, prompt, expected, evidence, reuse):
     label = f'{evidence.name}, turn {name}'
     require(receipt['exit'] == 0 and not receipt.get('error'), f'{label}: omp failed')
     events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
-    require(not any(e.get('isError') for e in events if e.get('type') == 'tool_execution_end'),
-            f'{label}: a tool call failed')
+    tools = [e for e in events if e.get('type') == 'tool_execution_end']
+    require(not any(e.get('isError') for e in tools), f'{label}: a tool call failed')
+    used = [e['toolName'] for e in tools]
+    require(tool in used if tool else not used, f'{label}: asked for tool {tool}, used {used}')
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
@@ -126,7 +128,8 @@ def coding_task(root, omp, model, thinking, evidence, reuse):
     began = time.monotonic()
     turns = [turn(client, 'start', client['bootstrap_prompt'], bootstrap_content(sentinel), evidence, False)]
     for index in range(len(TURNS)):
-        turns.append(turn(client, str(index), client['prompts'][index], final_content(index, sentinel), evidence, reuse))
+        turns.append(turn(client, str(index), client['prompts'][index], final_content(index, sentinel), evidence, reuse,
+                          expected_call(index, Path(client['workspace']), sentinel)['name']))
     seconds = round(time.monotonic() - began, 1)
     for name, wanted in fixture_files(sentinel, final=True).items():
         found = (Path(client['workspace']) / name).read_text()

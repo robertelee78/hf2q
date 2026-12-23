@@ -1563,6 +1563,10 @@ def dispatch(root: Path, work: str, script: Path, profile: str | None = None) ->
                 if attempt_path(root, work, "end").exists() else None})
     require(not interrupted and rc == 0, f"{work}: ticket failed or driver interrupted; see {log_path}")
     verify_record(root, work, plan_sha, {})
+    if work.endswith("-omp"):
+        summary = load(root / COVERAGE[work][0] / "summary.json")
+        if summary["status"] == "skipped":
+            print(f"{work}: skipped, {summary['reason']}", file=sys.stderr, flush=True)
 
 
 def canonical_script(value: str | None) -> Path:
