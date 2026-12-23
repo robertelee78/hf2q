@@ -124,13 +124,17 @@ impl Slot {
         }
         let turn = !self.cuts.is_empty() || self.turn;
         let mark = self.cache()?.mark(turn)?;
-        if self.marks.len() >= MARKS {
-            // Keep the first one: it ends the system prompt and tools.
+        self.thin(MARKS - 1);
+        self.marks.push(mark);
+        Ok(())
+    }
+
+    /// Keep `most` marks. The first one ends the system prompt and tools.
+    fn thin(&mut self, most: usize) {
+        while self.marks.len() > most {
             let step = self.marks.iter().skip(1).position(|m| !m.turn);
             self.marks.remove(1 + step.unwrap_or(0));
         }
-        self.marks.push(mark);
-        Ok(())
     }
 
     /// To its end, or to a row that has a mark.
@@ -374,7 +378,7 @@ impl Conversations {
         slot.cuts = cuts;
         slot.want = want.to_vec();
         if let Some(journal) = &mut slot.journal {
-            if let Err(error) = journal.reserve(&self.plan, req.prompt.len()) {
+            if let Err(error) = journal.reserve(&self.plan, want, cached) {
                 tracing::warn!(%error, "Qwen4 conversation will not be saved to disk");
             }
         }
@@ -470,7 +474,10 @@ impl Conversations {
                 }
             }
         }
-        self.slots[dest].marks.retain(|m| m.rows() <= rows);
+        let slot = &mut self.slots[dest];
+        slot.marks.retain(|m| m.rows() <= rows);
+        // A copy in memory has one more, for its end.
+        slot.thin(MARKS);
         Ok(rows)
     }
 

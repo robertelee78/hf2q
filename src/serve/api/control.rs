@@ -29,6 +29,13 @@ use crate::serve::quant_select::QuantType;
 const HF2Q_RUNTIME_SCHEMA: &str = "hf2q.runtime.v1";
 const HF2Q_ACTIVATION_SCHEMA: &str = "hf2q.model-activation.v2";
 
+fn reject_inkling_pool_activation(architecture: Option<&str>) -> Result<(), &'static str> {
+    if architecture == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        return Err("Inkling uses its native single-model worker; start `hf2q serve MODEL` with HF2Q_UNSAFE_EXPERIMENTS=1 instead of pool activation");
+    }
+    Ok(())
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelActivationRequest {
@@ -486,9 +493,6 @@ impl ActivationTarget {
                 )
             }
         };
-        if !validate_catalog_type {
-            return Ok((self.repo, self.quant, path, self.bytes, self.request_model));
-        }
         let actual = crate::inference::gguf_storage::open(&path).map_err(|error| {
             ApiError::invalid_request(
                 format!("selected artifact is not a loadable GGUF: {error}"),
@@ -496,6 +500,12 @@ impl ActivationTarget {
             )
             .into_response()
         })?;
+        reject_inkling_pool_activation(actual.metadata_string("general.architecture")).map_err(
+            |error| ApiError::invalid_request(error, Some("artifact".into())).into_response(),
+        )?;
+        if !validate_catalog_type {
+            return Ok((self.repo, self.quant, path, self.bytes, self.request_model));
+        }
         crate::serve::qwen4_admission::require_ordinary_arch(
             actual.metadata_string("general.architecture"),
         )
@@ -797,6 +807,8 @@ async fn resolve_activation_target(
             .into_response());
         }
     }
+    reject_inkling_pool_activation(header.metadata_string("general.architecture"))
+        .map_err(|error| ApiError::invalid_request(error, Some("model".into())).into_response())?;
     crate::serve::qwen4_admission::require_ordinary_arch(header.metadata_string("general.architecture"))
         .map_err(|error| ApiError::invalid_request(error.to_string(), Some("model".into())).into_response())?;
     let actual_file_type = header.metadata_u32("general.file_type");

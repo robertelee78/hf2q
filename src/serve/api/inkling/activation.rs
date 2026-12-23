@@ -51,7 +51,7 @@ pub(super) async fn select(
     State(e): State<Arc<Endpoint>>,
     Json(req): Json<ModelActivationRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if !known_model(&req.model) {
+    if !e.model.accepts(&req.model) {
         return Err(ApiError::model_not_found(&req.model));
     }
     let gate = &e.gate;

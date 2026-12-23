@@ -49,7 +49,7 @@ enum Sample {
 
 impl Delivery {
     fn finish_sample(
-        &self,
+        &mut self,
         record: TokenRecord<'_>,
         trace: &mut Option<File>,
         done: GenerationEvent,
@@ -61,6 +61,7 @@ impl Delivery {
         }
         record.record(trace)?;
         Ok(if self.tx.try_send(done).is_ok() {
+            self.ui_outcome = "completed";
             Sample::Finished
         } else {
             Sample::Cancelled
@@ -105,12 +106,20 @@ impl Active<'_> {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("Inkling generation failed: {error:#}");
+                job.delivery.ui_outcome = "failed";
                 let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "invalid Inkling generation or stalled receiver".into(),
                 ));
                 return Ok(Sample::Finished);
             }
         };
+        if let Some(ui) = &job.delivery.ui {
+            ui.decode(
+                decoder.generated.len(),
+                job.req.sampling.max_tokens,
+                decoder.generated.len() as f64 / decode.elapsed().as_secs_f64(),
+            );
+        }
         if let Some((offset, raw_top)) = header {
             self.headers.push(HeaderChoice {
                 offset,
@@ -261,6 +270,10 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             &job.projected,
         )?;
         let cached = execution.cached();
+        if let Some(ui) = &job.delivery.ui {
+            ui.assign_slot(handle.slot_id.0);
+            ui.plan(cached, job.req.prompt.len() - cached);
+        }
         if cached != 0 {
             self.scheduler
                 .advance_after_prefill(handle, cached.try_into()?);
@@ -394,6 +407,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     let committed = execution.target().position() - before;
                     self.scheduler
                         .advance_after_prefill(handle, committed.try_into()?);
+                    if let Some(ui) = &a.job.delivery.ui {
+                        let processed = execution.target().position() - a.cached;
+                        ui.prefill(
+                            processed,
+                            a.job.req.prompt.len() - a.cached,
+                            processed as f64 / a.prefill.elapsed().as_secs_f64(),
+                        );
+                    }
                 }
                 if let Some(row) = row {
                     match a.sample(&mut execution, row, self.trace)? {
@@ -452,7 +473,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
 
 pub(super) fn run(
     targets: Vec<Target<'_>>,
-    tower: vision::Tower,
+    tower: impl Into<Option<vision::Tower>>,
     archive: Option<Archive>,
     jobs: &mut mpsc::Receiver<Job>,
     vocab: &Vocabulary,
@@ -478,12 +499,12 @@ pub(super) fn run(
         trace,
         schedule,
     )?;
-    drive(owner, tower, jobs)
+    drive(owner, tower.into(), jobs)
 }
 
 fn drive(
     mut owner: Owner<'_, '_, '_, '_>,
-    mut tower: vision::Tower,
+    mut tower: Option<vision::Tower>,
     jobs: &mut mpsc::Receiver<Job>,
 ) -> Result<()> {
     let slots = owner.lanes.len();
@@ -501,7 +522,7 @@ fn drive(
             };
             let Some(job) = job else {
                 if n == 0 {
-                    return tower.settle();
+                    return tower.map_or(Ok(()), vision::Tower::settle);
                 }
                 break;
             };
@@ -509,14 +530,21 @@ fn drive(
                 job.delivery.cancel();
             } else if job.req.images.is_empty() {
                 owner.admit(job)?;
-            } else {
+            } else if tower.is_some() {
                 projection.enqueue(job)?;
+            } else {
+                let _ = job.delivery.tx.try_send(GenerationEvent::Error(
+                    "Inkling image input unavailable: no projector loaded".into(),
+                ));
             }
         }
         // A projection owns at most one layer before returning to ready
         // streams. Do not block on arrivals while a projection is pending.
         if projection.len() != 0 {
-            projection.step(&mut tower, &mut owner)?;
+            projection.step(
+                tower.as_mut().context("missing admitted projector")?,
+                &mut owner,
+            )?;
         }
         let step = owner
             .scheduler

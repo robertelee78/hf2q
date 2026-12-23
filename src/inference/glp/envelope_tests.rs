@@ -286,7 +286,7 @@ fn visit_bytes(coords: &Value, tensor: &str, mode: &str, values: &[f32]) -> Vec<
 }
 
 fn read_loop(bytes: &[u8], dose: Option<f32>) -> Result<Envelope> {
-    Envelope::read_for(bytes, &loop_target(&loop_model()), dose, Some(&LOOP))
+    Envelope::read_for(bytes, &loop_target(&loop_model()), dose, Some(&LOOP), None)
 }
 
 #[test]

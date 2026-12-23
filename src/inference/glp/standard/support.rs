@@ -17,6 +17,8 @@ pub(crate) struct Geometry {
 
 pub(crate) const NOT_STEERED: &str = "hf2q does not steer this model family yet";
 
+pub(crate) const MALFORMED: &str = "the file does not follow the GLP format";
+
 impl Geometry {
     /// Reads configuration metadata only. `None` for a family hf2q does not steer.
     pub fn of(gguf: &GgufFile) -> Result<Option<Self>> {
@@ -62,6 +64,12 @@ fn text<'a>(wire: &'a Wire, key: &str) -> Option<&'a str> {
         Some(Value::Str(value)) => Some(value),
         _ => None,
     }
+}
+
+/// A value from the file as a client may see it: a word of the format or nothing.
+fn word(value: &str) -> &str {
+    let known = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.');
+    if value.len() <= 40 && value.chars().all(known) { value } else { "(not a GLP value)" }
 }
 
 fn uint(wire: &Wire, key: &str) -> Option<u32> {
@@ -119,7 +127,7 @@ fn unimplemented(wire: &Wire) -> Vec<String> {
             .metadata
             .keys()
             .filter(|key| key.starts_with("glp.") && !KNOWN.contains(&key.as_str()))
-            .map(String::as_str)
+            .map(|key| word(key))
             .collect();
         reasons.push(format!(
             "format version {version} (new keys: {})",
@@ -153,7 +161,7 @@ fn beyond_one_direction(wire: &Wire) -> Vec<String> {
         reasons.push("probe tensors (oblique projection)".into());
     }
     if let Some(clamp) = text(wire, "glp.clamp").filter(|clamp| *clamp != "none") {
-        reasons.push(format!("glp.clamp={clamp}"));
+        reasons.push(format!("glp.clamp={}", word(clamp)));
     }
     if wire.metadata.contains_key("glp.layer_biases") {
         reasons.push("glp.layer_biases".into());
@@ -215,8 +223,9 @@ fn damage(bytes: &[u8], wire: &Wire) -> Option<String> {
 }
 
 /// Empty when hf2q can run the file on this model. Errors only when the bytes
-/// are not a readable GLP container at all.
-pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
+/// are not a readable GLP container at all. Clients see the result; what they
+/// must not see goes to `private`.
+pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>) -> Result<Vec<String>> {
     let wire = wire::parse(bytes)?;
     let flash = model.architecture == "deepseek41";
     let mut reasons = if flash {
@@ -233,7 +242,8 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     };
     if !hooks.contains(&hook) {
         reasons.push(format!(
-            "glp.hook_point={hook} (this model steers at {})",
+            "glp.hook_point={} (this model steers at {})",
+            word(hook),
             hooks.join(" or ")
         ));
     }
@@ -260,7 +270,7 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
         // The format reads an undeclared convention as mean.
         reasons.push(format!(
             "glp.stream_convention={}",
-            stream.unwrap_or("mean (undeclared)")
+            stream.map_or("mean (undeclared)", word)
         ));
     }
     if width != hidden && (flash || width != hidden * u64::from(residual_streams)) {
@@ -292,7 +302,10 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
         } else {
             GlpVector::from_bytes(bytes).err()
         };
-        reasons.extend(error.map(|error| error.to_string()));
+        if let Some(error) = error {
+            reasons.push(MALFORMED.into());
+            private.push(error.to_string());
+        }
     }
     Ok(reasons)
 }

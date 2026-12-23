@@ -55,10 +55,47 @@ pub(super) struct Scratch(Option<Native>);
 
 struct Native {
     depth: Option<DepthWork>,
-    nv: experts::Workspace,
-    mx: experts::Workspace,
+    nv: Option<experts::Workspace>,
+    mx: Option<experts::Workspace>,
+    public: Option<experts::public::Workspace>,
     input: MlxBuffer,
     status: MlxBuffer,
+}
+impl Native {
+    fn source(&mut self, d: &MlxDevice, layer: &experts::Layer) -> Result<()> {
+        let space = if layer.is_nv() {
+            &mut self.nv
+        } else {
+            &mut self.mx
+        };
+        if space.is_none() {
+            let stride = self.input.shape()[0] as u32;
+            let physical = if layer.is_nv() { 0 } else { 20 };
+            let bytes = experts::Workspace::bytes(physical, stride, &[stride])?;
+            *space = Some(experts::Workspace::new(
+                d,
+                physical,
+                stride,
+                &[stride],
+                bytes,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn public(&mut self, d: &MlxDevice) -> Result<()> {
+        if self.public.is_none() {
+            let stride = self.input.shape()[0] as u32;
+            let bytes = experts::public::Workspace::bytes(stride, &[stride])?;
+            self.public = Some(experts::public::Workspace::new(
+                d,
+                stride,
+                &[stride],
+                bytes,
+            )?);
+        }
+        Ok(())
+    }
 }
 impl Scratch {
     pub(super) fn status(&mut self) -> Result<&mut MlxBuffer> {
@@ -79,9 +116,19 @@ impl Scratch {
         status: &MlxBuffer,
         raw: &mut MlxBuffer,
     ) -> Result<()> {
-        let layer = w.expert.as_ref().context("missing expert")?;
         let s = self.0.as_mut().context("missing native MoE scratch")?;
-        let space = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
+        if let Some(layer) = &w.public_expert {
+            s.public(d)?;
+            let space = s.public.as_mut().context("missing public MoE scratch")?;
+            space.encode(e, r, d, layer, 1, &[1], input, status)?;
+            std::mem::swap(&mut space.accumulated, raw);
+            return Ok(());
+        }
+        let layer = w.expert.as_ref().context("missing expert")?;
+        s.source(d, layer)?;
+        let space = if layer.is_nv() { &mut s.nv } else { &mut s.mx }
+            .as_mut()
+            .context("missing source MoE scratch")?;
         space.encode(e, r, d, layer, 1, &[1], input, status, false)?;
         std::mem::swap(&mut space.accumulated, raw);
         Ok(())
@@ -106,16 +153,12 @@ impl Scratch {
     }
 
     pub(super) fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
-        let stride = u32::try_from(rows)?;
-        let valid = &[stride];
-        let workspace = |p| {
-            let bytes = experts::Workspace::bytes(p, stride, valid)?;
-            experts::Workspace::new(device, p, stride, valid, bytes)
-        };
+        u32::try_from(rows)?;
         Ok(Self(Some(Native {
             depth: None,
-            nv: workspace(0)?,
-            mx: workspace(20)?,
+            nv: None,
+            mx: None,
+            public: None,
             input: alloc(device, DType::BF16, &[rows, K])?,
             status: alloc(device, DType::U32, &[1])?,
         })))
@@ -133,12 +176,29 @@ impl Scratch {
             self.0 = None;
             *self = Self::allocate(o.device, n)?;
         }
+        if let Some(layer) = &w.public_expert {
+            let s = self.0.as_mut().context("missing native MoE scratch")?;
+            s.public(o.device)?;
+            s.status.as_mut_slice::<u32>()?[0] = 0;
+            let workspace = s.public.as_mut().context("missing public MoE scratch")?;
+            workspace.encode(
+                command,
+                &mut o.registry.borrow_mut(),
+                o.device,
+                layer,
+                1,
+                &[1; 4][..n],
+                input,
+                &s.status,
+            )?;
+            return Ok((&workspace.accumulated, &s.status));
+        }
         let Prepared {
             workspace,
             status,
             layer,
             ..
-        } = prepare(self, w)?;
+        } = prepare(self, w, o.device)?;
         workspace.encode(
             command,
             &mut o.registry.borrow_mut(),
@@ -161,17 +221,20 @@ struct Prepared<'s> {
     layer: &'s experts::Layer,
 }
 
-fn prepare<'s>(scratch: &'s mut Scratch, w: &'s Weights) -> Result<Prepared<'s>> {
+fn prepare<'s>(scratch: &'s mut Scratch, w: &'s Weights, d: &MlxDevice) -> Result<Prepared<'s>> {
     let layer = w
         .expert
         .as_ref()
         .context("missing packed Inkling experts")?;
     let scratch = scratch.0.as_mut().context("missing native MoE scratch")?;
+    scratch.source(d, layer)?;
     let workspace = if layer.is_nv() {
         &mut scratch.nv
     } else {
         &mut scratch.mx
-    };
+    }
+    .as_mut()
+    .context("missing source MoE scratch")?;
     let input = &mut scratch.input;
     scratch.status.as_mut_slice::<u32>()?[0] = 0;
     Ok(Prepared {
@@ -203,12 +266,53 @@ pub(super) fn encode_visit<'a>(
     raw: &mut MlxBuffer,
     capture_mid: bool,
 ) -> Result<(mlx_native::CommandEncoder, Option<&'a depth::Gate>)> {
+    if let Some(layer) = &w.public_expert {
+        let s = o.scratch.0.as_mut().context("missing native MoE scratch")?;
+        s.public(o.device)?;
+        s.status.as_mut_slice::<u32>()?[0] = 0;
+        let workspace = s.public.as_mut().context("missing public MoE scratch")?;
+        let (mut command, gate, input) = match x {
+            depth::Ffn::Host(values) => {
+                ensure!(
+                    values.len() == workspace.input.element_count(),
+                    "wrong public input extent"
+                );
+                workspace
+                    .input
+                    .as_logical_mut_slice::<f32>()?
+                    .copy_from_slice(&values);
+                (o.device.command_encoder()?, None, workspace.input.clone())
+            }
+            depth::Ffn::Gated(gate, command) => (command, Some(gate), gate.result.clone()),
+        };
+        let n = raw.shape()[0] as u32;
+        workspace.encode(
+            &mut command,
+            &mut o.registry.borrow_mut(),
+            o.device,
+            layer,
+            n,
+            &[n],
+            &input,
+            &s.status,
+        )?;
+        if let Some(g) = gate.filter(|g| g.device_check()) {
+            g.encode_check(
+                &mut command,
+                &mut o.registry.borrow_mut(),
+                o.device,
+                &s.status,
+            )?;
+        }
+        std::mem::swap(&mut workspace.accumulated, raw);
+        return Ok((command, gate));
+    }
     let Prepared {
         workspace,
         input,
         status,
         layer,
-    } = prepare(&mut o.scratch, w)?;
+    } = prepare(&mut o.scratch, w, o.device)?;
     let (mut command, gate, input) = match x {
         depth::Ffn::Host(values) => {
             ensure!(
@@ -271,11 +375,17 @@ pub(super) fn encode_depth(
     residual: &MlxBuffer,
     raw: &mut MlxBuffer,
 ) -> Result<()> {
-    let layer = w
-        .expert
-        .as_ref()
-        .context("missing packed Inkling experts")?;
     let s = scratch.0.as_mut().context("missing native MoE scratch")?;
+    if w.public_expert.is_some() {
+        s.public(d)?;
+    } else {
+        s.source(
+            d,
+            w.expert
+                .as_ref()
+                .context("missing packed Inkling experts")?,
+        )?;
+    }
     let work = s.depth.as_mut().context("missing serial depth workspace")?;
     let n = blocks.len();
     ensure!((1..=4).contains(&n), "invalid Inkling depth stack");
@@ -324,9 +434,21 @@ pub(super) fn encode_depth(
         )?;
     }
     s.status.as_mut_slice::<u32>()?[0] = 0;
-    let workspace = if layer.is_nv() { &mut s.nv } else { &mut s.mx };
-    workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status, false)?;
-    std::mem::swap(&mut workspace.accumulated, raw);
+    if let Some(layer) = &w.public_expert {
+        let workspace = s.public.as_mut().context("missing public MoE scratch")?;
+        workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status)?;
+        std::mem::swap(&mut workspace.accumulated, raw);
+    } else {
+        let layer = w
+            .expert
+            .as_ref()
+            .context("missing packed Inkling experts")?;
+        let workspace = if layer.is_nv() { &mut s.nv } else { &mut s.mx }
+            .as_mut()
+            .context("missing source MoE scratch")?;
+        workspace.encode(e, r, d, layer, 1, &[1], &s.input, &s.status, false)?;
+        std::mem::swap(&mut workspace.accumulated, raw);
+    }
     Ok(())
 }
 
@@ -379,6 +501,29 @@ pub(super) fn check_visit(
     }
     check_status(&scratch.status, w)?;
     if trace.enabled() {
+        if w.public_expert.is_some() {
+            let workspace = scratch
+                .public
+                .as_ref()
+                .context("missing public MoE scratch")?;
+            trace.record("moe/router", workspace.logits.as_logical_slice()?);
+            let ids = workspace.ids.as_logical_slice::<u32>()?;
+            trace.ints(
+                "moe/ids",
+                &ids.iter().map(|&id| i64::from(id)).collect::<Vec<_>>(),
+            );
+            trace.record("moe/weights", workspace.weights.as_logical_slice()?);
+            trace.record(
+                "moe/public/input",
+                workspace.trace_input()?.as_logical_slice()?,
+            );
+            trace.record("moe/public/gate", workspace.gate.as_logical_slice()?);
+            trace.record("moe/public/up", workspace.up.as_logical_slice()?);
+            trace.record("moe/w2/intermediate", workspace.mid.as_logical_slice()?);
+            trace.record("moe/down", workspace.down.as_logical_slice()?);
+            trace.record("moe/accumulated", raw.as_logical_slice()?);
+            return Ok(());
+        }
         let layer = w
             .expert
             .as_ref()
@@ -387,7 +532,9 @@ pub(super) fn check_visit(
             &scratch.nv
         } else {
             &scratch.mx
-        };
+        }
+        .as_ref()
+        .context("missing source MoE scratch")?;
         capture(
             trace,
             workspace,

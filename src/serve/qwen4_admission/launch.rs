@@ -5,11 +5,17 @@ use crate::{
 };
 use std::net::TcpListener;
 
-fn acknowledge() -> Result<()> {
+/// Also asked before a download.
+pub(crate) fn check_gate() -> Result<()> {
     ensure!(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
         "Qwen4 is experimental in this release; set HF2Q_UNSAFE_EXPERIMENTS=1 to use it"
     );
+    Ok(())
+}
+
+fn acknowledge() -> Result<()> {
+    check_gate()?;
     for name in [
         "HF2Q_QWEN_SPECULATION",
         "HF2Q_QWEN_SPECULATION_ROUTE",
@@ -55,7 +61,7 @@ pub(in crate::serve) fn serve(
         "Qwen4 cannot share a server with an --embedding-model yet"
     );
     ensure!(
-        !matches!(args.overflow_policy, cli::OverflowPolicyArg::TruncateLeft),
+        !matches!(args.overflow_policy, Some(cli::OverflowPolicyArg::TruncateLeft)),
         "Qwen4 does not support --overflow-policy truncate-left"
     );
     ensure!(

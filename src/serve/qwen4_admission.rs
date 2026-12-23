@@ -6,6 +6,7 @@ mod plan;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
+pub(crate) use launch::check_gate;
 pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;
@@ -65,7 +66,7 @@ pub(crate) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
         "{WITHHELD}"
     );
     if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+        super::api::inkling::check_gate()?;
     }
     Ok(())
 }
@@ -286,9 +287,10 @@ fn admit(
     let stash = config
         .slot_spill_budget_bytes
         .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
-    let media = files.projector().map_or(0, |_| {
+    let media = |slots| files.projector().map_or(0, |_| {
         use crate::inference::vision::qwen4::{largest_picture, PATCH_BYTES};
-        (512 << 20) + largest_picture(physical) as u64 * PATCH_BYTES
+        let most = largest_picture(physical);
+        super::api::qwen4::media_memory(most, slots) + most as u64 * PATCH_BYTES
     });
     let mut last = None;
     for (context, slots) in attempts(
@@ -307,7 +309,7 @@ fn admit(
                 context,
                 slots,
                 kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
-                media,
+                media: media(slots as usize),
                 stash,
             },
         };
