@@ -205,7 +205,7 @@ impl Schedule<'_, '_> {
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some(id),
+                    Ok((id, None)) => Some((id, turn.follow())),
                     Ok((_, done)) => {
                         *end = Some(done);
                         None
@@ -224,11 +224,11 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, .. } = &mut self.active[i];
             place.cursor += kept.rows;
-            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 {
+            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
             }
-            place.proposals = kept.proposals;
+            (place.proposals, place.copied) = (kept.proposals, kept.copied);
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {

@@ -1,11 +1,13 @@
 //! A request owns one decoder, output reservation and clock across every
 //! scheduling cut. Never reconstruct grammar, penalties or RNG on resume.
-use super::*;
+use super::{echo::Echo, *};
+use crate::inference::models::qwen4exp::forward::PROPOSALS;
 
 pub(super) struct Turn {
     pub id: String,
     pub cached: usize,
     pub decoder: Decode,
+    echo: Echo,
     vocab: Arc<Vocabulary>,
     tx: mpsc::Sender<GenerationEvent>,
     terminal: mpsc::OwnedPermit<GenerationEvent>,
@@ -31,6 +33,7 @@ impl Job {
         Ok(Turn {
             id: self.id,
             cached: 0,
+            echo: Echo::new(&self.req.prompt),
             decoder: Decode::new(self.req),
             vocab: self.vocab,
             tx: self.tx,
@@ -65,6 +68,7 @@ impl Turn {
                 .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
         })?;
         ensure!(!self.cancelled(), "cancelled Qwen4 output");
+        self.echo.push(id);
         let done = finish.map(|finish_reason| GenerationEvent::Done {
             finish_reason,
             prompt_tokens: self.decoder.req.prompt.len(),
@@ -80,6 +84,12 @@ impl Turn {
             },
         });
         Ok((id, done))
+    }
+
+    /// What came after the last tokens when they were written before.
+    pub fn follow(&self) -> Vec<u32> {
+        let left = self.decoder.req.sampling.max_tokens - self.decoder.generated.len();
+        self.echo.next(PROPOSALS.min(left.saturating_sub(1)))
     }
 
     pub fn end(self, done: Option<GenerationEvent>) {

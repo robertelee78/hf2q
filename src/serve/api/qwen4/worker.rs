@@ -43,8 +43,10 @@ pub(super) struct Place {
     /// Its rows in the next window.
     pub tokens: Vec<Token>,
     pub features: Features,
-    /// What the draft block expects after the last sampled token.
+    /// What may come after the last sampled token.
     pub proposals: Vec<u32>,
+    /// They are from earlier in the conversation, not from the draft block.
+    pub copied: bool,
     /// How far it looks ahead.
     pub depth: usize,
 }
@@ -106,7 +108,7 @@ impl<'d> Lane<'d> {
             };
             let kept = self
                 .graph
-                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some(1)))?;
+                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some((1, Vec::new()))))?;
             start += kept[0].rows;
         }
         Ok(())
@@ -122,6 +124,7 @@ impl<'d> Lane<'d> {
             tokens: Vec::new(),
             features: Features::default(),
             proposals: Vec::new(),
+            copied: false,
             depth: 3,
         }))
     }

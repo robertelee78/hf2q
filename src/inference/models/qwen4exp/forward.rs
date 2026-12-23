@@ -96,6 +96,8 @@ pub struct Kept {
     pub rows: usize,
     /// Proposals to follow the last sampled token.
     pub proposals: Vec<u32>,
+    /// They came from `sample`.
+    pub copied: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -177,15 +179,15 @@ impl Graph<'_> {
     }
 
     /// Run one window for every lane and keep what `sample` agrees with. It
-    /// gets the logits of one row and returns the token that follows, or None
-    /// when this lane has ended. Nothing is published before all lanes are
-    /// ready, and nothing at all after an error.
+    /// gets the logits of one row and returns the token that follows and any
+    /// proposals after it, or None when this lane has ended. Nothing is
+    /// published before all lanes are ready, and nothing at all after an error.
     pub fn step(
         &mut self,
         lanes: &mut [Lane<'_>],
         table: &mut ple::Reader<'_>,
         stop: &AtomicBool,
-        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<u32>>,
+        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<(u32, Vec<u32>)>>,
     ) -> Result<Vec<Kept>> {
         check(stop)?;
         ensure!((1..=4).contains(&lanes.len()), Refusal::History);
@@ -357,9 +359,12 @@ impl Graph<'_> {
             let mut last = None;
             let mut n = lane.tokens.len() - range.len();
             let mut open = true;
+            let mut proposals = Vec::new();
             for row in logits.by_ref().take(range.len()) {
                 if open {
-                    last = sample(i, row)?;
+                    let next = sample(i, row)?;
+                    last = next.as_ref().map(|n| n.0);
+                    proposals = next.map_or_else(Vec::new, |n| n.1);
                     n += 1;
                     open = last.is_some() && lane.tokens.get(n).map(|t| t.id) == last;
                 }
@@ -367,7 +372,8 @@ impl Graph<'_> {
             next.push(last);
             kept.push(Kept {
                 rows: if range.is_empty() { lane.tokens.len() } else { n },
-                proposals: Vec::new(),
+                copied: !proposals.is_empty(),
+                proposals,
             });
         }
         drop(logits);
@@ -400,7 +406,8 @@ impl Graph<'_> {
         let mut lead = Vec::new();
         for (i, (lane, span)) in lanes.iter().zip(&spans).enumerate() {
             let end = span.prefix + kept[i].rows;
-            let depth = lane.draft.min(PROPOSALS).min(lane.slot.capacity() - end);
+            let draft = if kept[i].copied { 0 } else { lane.draft };
+            let depth = draft.min(PROPOSALS).min(lane.slot.capacity() - end);
             if let (Some(id), Some(t), 1..) = (next[i], trail.get(i), depth) {
                 let mut cursor = lane.slot.progress().target;
                 for &token in &lane.tokens[..kept[i].rows] {
