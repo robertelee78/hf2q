@@ -19,7 +19,10 @@ impl Turn<'_, '_> {
             Some(anchor) => anchor.bytes(),
             None => {
                 let ledger = self.owner.committed.as_ref()?;
-                ledger.anchor.as_ref()?.bytes() + ledger.trail_bytes()
+                let pending = self.pending.as_ref().and_then(|p| p.mark.as_ref());
+                ledger.anchor.as_ref()?.bytes()
+                    + ledger.trail_bytes()
+                    + pending.map_or(0, Anchor::bytes)
             }
         };
         Some(

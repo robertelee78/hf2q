@@ -28,18 +28,19 @@ impl Ledger {
 impl Recovery {
     /// Save the settled position `t` is at, unless one just before it exists.
     /// Positions after it borrow global rows this lane is about to replace.
-    pub(super) fn mark(&mut self, t: &Target<'_>) -> Result<()> {
+    /// The caller adds the result once `ids` of the ledger reach that far.
+    pub(super) fn mark(&mut self, t: &Target<'_>) -> Result<Option<Anchor>> {
         let free = self.payload_quota(t, 0);
         let Some(ledger) = &mut self.committed else {
-            return Ok(());
+            return Ok(None);
         };
         ledger.trail.retain(|a| a.position() <= t.cursor);
         let Some(anchor) = &ledger.anchor else {
-            return Ok(());
+            return Ok(None);
         };
         let last = ledger.trail.last().unwrap_or(anchor).position();
         if t.cursor < last + STEP || t.state.previous.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let root = anchor.bytes();
         if ledger.trail.len() == TRAIL {
@@ -47,8 +48,7 @@ impl Recovery {
         }
         // Leave as much again for the cue and prompt journals of this turn.
         let free = free.saturating_sub(2 * root + ledger.trail_bytes());
-        ledger.trail.extend(Anchor::capture(t, free)?);
-        Ok(())
+        Anchor::capture(t, free)
     }
 }
 
@@ -60,7 +60,10 @@ impl Turn<'_, '_> {
         };
         let old = self.owner.committed.take();
         let (anchor, trail, anchor_publication) = match old {
-            Some(old) if self.receipt.preserved => (old.anchor, old.trail, old.anchor_publication),
+            Some(mut old) if self.receipt.preserved => {
+                old.trail.extend(pending.mark);
+                (old.anchor, old.trail, old.anchor_publication)
+            }
             _ => (self.anchor.take(), Vec::new(), None),
         };
         if anchor.is_some() {

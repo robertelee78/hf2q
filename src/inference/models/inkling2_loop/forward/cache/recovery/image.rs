@@ -3,8 +3,8 @@
 //! corresponding conv inputs. Disk images include the global rows as well.
 use super::*;
 
-/// An anonymous staging or retained owner consumes the very same grant as
-/// Target::checkpoint. A short read, cancellation or preflight error unmaps it.
+/// An anonymous staging or retained image. A short read, cancellation or
+/// preflight error unmaps it.
 pub(super) struct Storage {
     pub(super) data: MmapMut,
     charge: usize,

@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 pub mod admission;
 mod cache;
 mod calibration;
-pub use cache::{recovery, Checkpoint};
+pub use cache::recovery;
 pub(crate) use calibration::Calibration;
 
 mod depth;

@@ -514,7 +514,10 @@ impl Recovery {
                     .keep_before_marker(t)?;
             }
             l.lineage = Rc::clone(&t.state.lineage);
-            self.mark(t)?;
+            let mark = self.mark(t)?;
+            if let Some(ledger) = &mut self.committed {
+                ledger.trail.extend(mark);
+            }
         } else {
             self.committed = None;
         }
@@ -546,6 +549,8 @@ struct Pending {
     ids: Vec<u32>,
     cue: Option<cue::Cue>,
     prompt_undo: Option<MmapMut>,
+    // The end of this prompt. A failed turn must not leave it with older IDs.
+    mark: Option<Anchor>,
 }
 
 #[must_use = "dropping the turn cancels its capture"]
@@ -629,11 +634,12 @@ impl<'a, 'd> Turn<'a, 'd> {
             ledger.prompt_undo = None;
         }
         let mut ids = Vec::new();
+        let mut mark = None;
         if self.session.is_some() {
             ids.try_reserve_exact(t.capacity)?;
             ids.extend_from_slice(prompt);
             if self.receipt.preserved {
-                self.owner.mark(t)?;
+                mark = self.owner.mark(t)?;
             } else if self.anchor.is_none() {
                 self.anchor =
                     Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
@@ -643,6 +649,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             ids,
             cue: None,
             prompt_undo: None,
+            mark,
         });
         Ok(())
     }
@@ -762,6 +769,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
                     trail = old.trail;
+                    trail.extend(pending.mark.take());
                 }
             }
             let prompt_undo = pending

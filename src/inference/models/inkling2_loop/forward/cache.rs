@@ -53,39 +53,6 @@ impl Pool {
     }
 }
 
-pub struct Checkpoint {
-    origin: [u8; 32],
-    prefix: [u8; 32],
-    position: usize,
-    // A snapshot may span GiB. Unmap on drop rather than leave freed
-    // history in the host allocator's large-object cache after lease expiry.
-    data: MmapMut,
-    digest: [u8; 32],
-    pool: Rc<Pool>,
-}
-
-impl Drop for Checkpoint {
-    fn drop(&mut self) {
-        self.pool.available.set(self.pool.available.get() + 1);
-    }
-}
-
-impl Checkpoint {
-    fn hash(&self) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(self.origin)
-            .chain_update(self.prefix)
-            .chain_update(self.position.to_le_bytes())
-            .chain_update(&self.data[..])
-            .finalize()
-            .into()
-    }
-
-    pub fn digest(&self) -> [u8; 32] {
-        self.digest
-    }
-}
-
 pub(super) struct State {
     origin: [u8; 32],
     prefix: [u8; 32],
@@ -284,73 +251,6 @@ impl Target<'_> {
         install(&mut self.slots, position, true, &self.state.undo)?;
         self.cursor = position;
         self.state.prefix = prefix;
-        self.state.lineage = Rc::new(());
-        self.state.previous = None;
-        Ok(())
-    }
-
-    pub fn checkpoint(&self, max_bytes: usize) -> Result<Checkpoint> {
-        self.state.check(&self.slots, self.cursor)?;
-        let pool = &self.state.pool;
-        let available = pool
-            .available
-            .get()
-            .checked_sub(1)
-            .context("Inkling checkpoint quota exhausted")?;
-        let n = elements(&self.slots, self.cursor, false)?;
-        let bytes = n
-            .checked_mul(2)
-            .and_then(|b| b.checked_add(size_of::<Checkpoint>()))
-            .context("checkpoint size overflow")?;
-        ensure!(
-            bytes <= max_bytes,
-            "Inkling checkpoint requires {bytes} bytes"
-        );
-        let mut data = MmapMut::map_anon(n * 2).context("Inkling checkpoint allocation")?;
-        let mut offset = 0;
-        for slot in &self.slots {
-            slot.capture(self.cursor, false, |part| {
-                let bytes = bytemuck::cast_slice(part);
-                data[offset..offset + bytes.len()].copy_from_slice(bytes);
-                offset += bytes.len();
-            })?;
-        }
-        pool.available.set(available);
-        let mut image = Checkpoint {
-            origin: self.state.origin,
-            prefix: self.state.prefix,
-            position: self.cursor,
-            data,
-            digest: [0; 32],
-            pool: Rc::clone(pool),
-        };
-        image.digest = image.hash();
-        Ok(image)
-    }
-
-    /// expected is the independently retained prefix key, not an assertion
-    /// obtained by reading the proposed image.
-    pub fn restore(&mut self, expected: [u8; 32], image: &Checkpoint) -> Result<()> {
-        self.state.check(&self.slots, self.cursor)?;
-        ensure!(
-            image.origin == self.state.origin
-                && image.prefix == expected
-                && image.position <= self.capacity,
-            "incompatible Inkling checkpoint"
-        );
-        ensure!(
-            image.data.len() == elements(&self.slots, image.position, false)? * 2
-                && image.hash() == image.digest,
-            "corrupt Inkling checkpoint"
-        );
-        install(
-            &mut self.slots,
-            image.position,
-            false,
-            bytemuck::cast_slice(&image.data),
-        )?;
-        self.cursor = image.position;
-        self.state.prefix = expected;
         self.state.lineage = Rc::new(());
         self.state.previous = None;
         Ok(())
