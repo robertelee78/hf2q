@@ -460,7 +460,7 @@ Accuracy: mean KL to llama.cpp over 512 teacher-forced rows, and rows with the s
 | Text, context | llama.cpp with another batch size | before | now, prompt | now, writing |
 |---|---:|---:|---:|---:|
 | Code, 2K | 0.0008 | 0.0043, 96.7% | 0.0042, 96.5% | 0.0039, 97.3% |
-| Code, 24K | 0.0019 | 0.0028, 99.0% | 0.0039, 98.2% | being measured |
+| Code, 24K | 0.0019 | 0.0028, 99.0% | 0.0039, 98.2% | 0.0035, 99.6% |
 | Prose, 2K | 0.0011 | 0.0033, 97.5% | 0.0040, 97.1% | not measured |
 | Prose, 24K | 0.0018 | 0.0032, 98.0% | 0.0034, 97.1% | not measured |
 
