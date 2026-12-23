@@ -49,14 +49,15 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
     } else {
         ""
     };
+    let served = value("deepseek41_execution") == "served";
     if value("deepseek41_speculation") == "dspark" {
-        let fastest = if stored { "" } else { ", the fastest route" };
+        let fastest = if stored || !served { "" } else { ", the fastest route" };
         return format!("DSpark drafter{fastest}{dense}");
     }
     let why = match value("deepseek41_speculation_reason") {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",
         "diagnostic-target" => "HF2Q_DEEPSEEK41_EXECUTION is diagnostic",
-        "gpu-lacks-fast-kernels" => "this Mac's GPU lacks its fast kernels",
+        "gpu-lacks-fast-kernels" => "this Mac's GPU lacks the matrix units its fast graph needs",
         "needs-retained-references" => "MLX_UNRETAINED_REFS or MLX_NO_RESIDENCY_SET is set",
         "no-drafter" => {
             "this machine has no usable DSpark drafter for it; to get one: hf download \
@@ -71,8 +72,10 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         }
         other => other,
     };
-    let half = if value("deepseek41_execution") == "served" { "" } else { " on the plain kernels" };
-    format!("no drafter{half}; replies come one token at a time ({why}){dense}")
+    if !served {
+        return format!("slow: prompts take long and replies come one token at a time ({why}){dense}");
+    }
+    format!("no drafter; replies come one token at a time ({why}){dense}")
 }
 
 /// Families without a drafter differ only in the kernels they can use.

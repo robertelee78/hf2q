@@ -198,7 +198,7 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            tracing::error!(%error, "Qwen4 teardown failed");
+            tracing::error!("Qwen4 teardown failed: {error:#}");
         }
     }
 }

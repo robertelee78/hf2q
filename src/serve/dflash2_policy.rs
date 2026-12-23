@@ -848,7 +848,7 @@ fn qualify(
             return Ok((descriptor, class));
         }
         Err(Unqualified::Refused(format!(
-            "DFlash2 supports 1..={MAX_DFLASH2_SLOTS} physical slots, got {slots}"
+            "DFlash2 supports up to {MAX_DFLASH2_SLOTS} slots, not {slots}; use --max-slots {MAX_DFLASH2_SLOTS} for faster answers"
         )))
     };
     let mut candidates = KNOWN_DFLASH2_CHECKPOINTS.iter().filter(|descriptor| {

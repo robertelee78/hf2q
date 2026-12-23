@@ -18,12 +18,15 @@ pub struct Request {
 pub enum Payload<'a> {
     Host(&'a [u8]),
     Metal(&'a MlxBuffer),
+    /// The device already wrote these rows to their place in the cache.
+    Placed,
 }
 
 impl<'a> Payload<'a> {
     fn bytes(self, request: Request) -> Result<&'a [u8]> {
         let bytes = match self {
             Self::Host(src) => src,
+            Self::Placed => &[],
             Self::Metal(src) => {
                 let dtype = request
                     .plane
@@ -166,8 +169,8 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         // A single settled state covers the entire chunk, not its interior.
         // prepare() accepts only zero or the exact staged boundary.
         ensure!(
-            self.recurrent.is_empty() || (self.steps.is_empty() && mtp.is_empty()),
-            "exchange requires a single target-only boundary"
+            self.recurrent.is_empty() || self.steps.is_empty(),
+            "exchange requires a single boundary"
         );
         ensure!(
             pending <= self.limit,
@@ -206,7 +209,12 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
                     first_row: range.start / plane.row_bytes,
                     rows: range.len() / plane.row_bytes,
                 };
-                Cow::Borrowed(provide(request)?.bytes(request)?)
+                let payload = provide(request)?;
+                if matches!(payload, Payload::Placed) {
+                    self.cache.plane(plane.component)?;
+                    continue;
+                }
+                Cow::Borrowed(payload.bytes(request)?)
             };
             validate(plane, next, &bytes)?;
             updates.push(Update {

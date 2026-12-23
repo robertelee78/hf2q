@@ -281,9 +281,9 @@ hf2q info \
 context, scheduler, concurrent-slot cap, estimated KV residency, tokenizer and
 tensor-directory validation, a model-file-plus-full-slot-KV planning estimate,
 vision capability, and either `Serve support: ready` or the exact static
-rejection reason. Add `--mmproj path.gguf` to check one explicit vision pair;
-hf2q never guesses a sibling projector. The command does not load tensor
-payloads, initialize Metal, or claim a successful runtime warmup; scratch and
+rejection reason. It names the projector next to the model that
+`serve` would use; add `--mmproj path.gguf` to check another one. The command
+does not load the model's tensor payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
 **Qwen4-35B-A3B** is experimental. Use any GGUF of the model, from any
@@ -297,9 +297,10 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images and video on; `--mmproj` chooses one. hf2q does not use
-the model's draft (MTP) block yet. Qwen4 runs alone: other models,
-`hf2q chat`, GLP and grafts do not work with it yet.
+snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
+(MTP) block makes answers faster when it is in the model or in a file next to
+it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
+other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
@@ -531,11 +532,16 @@ path. It does not make a second model-sized copy or move the cache blob. Legacy
 new write.
 
 For supported multimodal text GGUFs, serve automatically uses an exact bound
-local projector or downloads the one unambiguous matching hosted `mmproj`.
-If no valid companion exists it warns and serves text-only; an explicit
-`--mmproj` remains fail-closed.
-An explicit local text-GGUF path likewise reuses a valid managed/receipt-bound,
-digest-bound, or unambiguous present sibling projector without Hub access.
+local projector or downloads one from the same repository revision, for single
+files and split sets. Of several precisions it takes the most precise 16-bit
+file. If no projector fits, or the Hub cannot be reached, it says so in one line
+and serves text-only; an explicit `--mmproj` remains fail-closed. DeepSeek V4.1
+needs `--mmproj` for images; serve names the file it found.
+An explicit local text-GGUF path likewise reuses a valid managed/receipt-bound
+or digest-bound projector without Hub access, and otherwise the projector next
+to the model. When a publisher ships one projector in several precisions, hf2q
+uses the most precise one, or the 16-bit file beside an F32 one. It compares tensors, not names. When the files hold
+different projectors, it names them, serves text-only and waits for `--mmproj`.
 
 When you specifically need an hf2q-produced conversion, the remote form can
 derive both quant and revision-bound output from setup and hardware:
@@ -699,8 +705,10 @@ curl http://127.0.0.1:8081/v1/models
 ```
 
 Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
-on any Apple M5 with macOS 26 or later; other Macs run the plain graph. Startup
-says so on a chip hf2q has not been tested on. Vision and GLP keep drafting on;
+on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
+been tested on. Other Macs run the plain graph, which is slow: prompts take
+long and replies come one token at a time, and startup says so. It has not been
+tested on a real M1 to M4. Vision and GLP keep drafting on;
 grafts and disk persistence do not automatically enable it. If the default
 context and slots do not fit in memory, hf2q lowers them and prints the new
 values before it gives up drafting. Values you set are kept.

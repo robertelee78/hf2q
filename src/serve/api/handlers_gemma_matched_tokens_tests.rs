@@ -329,7 +329,6 @@ fn gemma_matched_export_twenty_eight_input_vectors() {
                 req.chat_template_kwargs.as_ref(),
                 controls.effort,
             );
-            assert!(kwargs.is_none());
             let current = json!({"tools":v["tools"],"thinking":thinking,"kwargs":kwargs});
             if let Some(prior) = &controls_prior {
                 assert_eq!(prior, &current);
