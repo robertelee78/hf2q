@@ -586,8 +586,8 @@ pub fn register(entry: ModelRegistration) {
 pub struct ReasoningSplitter {
     open_marker: &'static str,
     close_marker: &'static str,
-    /// Qwen may transition directly from thinking into a native tool call
-    /// without first emitting `</think>`. Treat the tool opener as an
+    /// Qwen and Gemma may transition directly from thinking into a native tool call
+    /// without first emitting the close marker. Treat the tool opener as an
     /// implicit reasoning boundary, but preserve it for ToolCallSplitter.
     implicit_reasoning_close_marker: Option<&'static str>,
     /// Some native templates place a structural separator immediately after
@@ -646,7 +646,7 @@ impl ReasoningSplitter {
             _ => return None,
         };
         let implicit_reasoning_close_marker =
-            (reg.family == "qwen35").then_some(reg.tool_open).flatten();
+            matches!(reg.family, "qwen35" | "gemma4").then_some(reg.tool_open).flatten();
         Some(Self {
             open_marker: open,
             close_marker: close,
@@ -768,7 +768,7 @@ impl ReasoningSplitter {
                     if marker_start > out_cursor {
                         out.push((slot, scan[out_cursor..marker_start].to_string()));
                     }
-                    // A Qwen tool opener closes the reasoning channel
+                    // A Qwen or Gemma tool opener closes the reasoning channel
                     // implicitly, but it is input to the downstream tool
                     // splitter and therefore must not be swallowed here.
                     if implicit_close {
@@ -1890,13 +1890,17 @@ pub fn make_reasoning_splitter(
 ///   * qwen thinking-off → ends `</think>` + ws → FALSE (suppressor)
 ///   * Gemma thinking-on → ends `<|turn>model`  → FALSE (model emits its
 ///     own open marker in the completion)
+///   * Gemma thinking-on after a tool result → ends `<|channel>thought`
+///     → TRUE
 ///   * Gemma thinking-off → ends `<channel|>`   → FALSE (closed seed)
 pub fn prompt_seeds_reasoning_open(rendered: &str, reg: &ModelRegistration) -> bool {
+    let mut rendered = rendered.trim_end();
+    if reg.family == "gemma4" {
+        rendered = rendered.strip_suffix(GEMMA4_CHANNEL_LABEL).unwrap_or(rendered);
+    }
     match reg.reasoning_open {
-        // Both sides trimmed: markers may carry a trailing newline
-        // (Gemma's `<|channel>thought\n`), which `trim_end()` on the
-        // prompt side would otherwise make unmatchable.
-        Some(open) if !open.trim_end().is_empty() => rendered.trim_end().ends_with(open.trim_end()),
+        // Both sides trimmed: a marker may carry a trailing newline.
+        Some(open) if !open.trim_end().is_empty() => rendered.ends_with(open.trim_end()),
         _ => false,
     }
 }

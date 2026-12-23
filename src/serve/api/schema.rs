@@ -1348,8 +1348,8 @@ pub struct ChatCompletionRequest {
     /// `eos_token`, `raise_exception`) are rejected 400 naming the key;
     /// `enable_thinking` is deliberately overridable. Values reach Jinja
     /// verbatim (no type coercion). Canonical use:
-    /// `{"preserve_thinking": false}` explicitly opts out of the Qwen API
-    /// path's append-stable default. Keeping it enabled makes prior assistant
+    /// `{"preserve_thinking": false}` explicitly opts out of the Qwen and
+    /// Gemma API path's append-stable default. Keeping it enabled makes prior assistant
     /// render bytes stable when a later user turn is appended, which allows
     /// the saved KV prefix to remain reusable after tool-bearing turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
