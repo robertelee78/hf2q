@@ -158,18 +158,17 @@ def main():
     print("a change to a reader or a kernel. \"Fixed by\" names the ADR-066 story.\n")
     print("A type is listed as not run when one role stored that way makes hf2q refuse the")
     print("file. \"Not read\" means the GGUF reader does not know the type for any family.")
-    print("Integer types never hold weights and are left out.\n")
-    unread = {"Q4_1": "R6", "TQ1_0": "", "TQ2_0": "", "NVFP4": "", "F64": ""}
+    print("Integer types hold small lookup tables, never weights, and are left out.\n")
+    unread = set()
     for name, first in models:
         print(f"## {name}\n\n| Tensors | Runs | Read, not run | Fixed by |\n| --- | --- | --- | --- |")
         for role, yes, no in family(hf2q, name, first):
             read = [k for k, why in no.items() if "cannot read" not in why]
-            seen = {k for k, why in no.items() if "cannot read" in why}
-            assert seen <= unread.keys(), seen
+            unread |= {k for k, why in no.items() if "cannot read" in why}
             fixed = FIXED_BY.get(name, "") if read else ""
             print(f"| {role} | {', '.join(yes)} | {', '.join(read) or 'none'} | {fixed or '-'} |")
         print()
-    print("Not read for any family: " + ", ".join(f"{k} (added by {by})" if by else k for k, by in unread.items()) + ".")
+    print("Not read for any family: " + ", ".join(sorted(unread)) + ".")
 
 
 if __name__ == "__main__":
