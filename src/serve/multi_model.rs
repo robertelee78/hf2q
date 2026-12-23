@@ -827,8 +827,8 @@ pub struct LoadedEngine<E> {
     pub engine: E,
     /// HuggingFace repo id (or path stem) — same key the pool uses.
     pub repo: String,
-    /// Canonical or loader-supplied GGUF path for exact local-artifact
-    /// resident matching. Empty only in synthetic tests.
+    /// The file this engine was loaded from, with links followed at that time.
+    /// Empty only in synthetic tests.
     pub gguf_path: PathBuf,
     /// Quantization variant resident on this engine.
     pub quant: QuantType,
@@ -1273,6 +1273,10 @@ fn pool_key(repo: &str, quant: QuantType) -> String {
     format!("{repo}@{}", quant.as_str())
 }
 
+fn followed(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Inverse of [`pool_key`] for the iter-213 telemetry path.  Given a
 /// victim's composed pool key (`{repo}@{quant_str}`) plus its
 /// canonical quant string (already stored on [`LoadedHandle.quant`] —
@@ -1586,6 +1590,24 @@ impl<E> HotSwapManager<E> {
         Ok(retained)
     }
 
+    /// The pool name for a file requested by path. Two files can share a file
+    /// name; each gets its own engine.
+    pub(crate) fn repo_for_file(&self, repo: &str, path: &Path) -> String {
+        if repo != crate::serve::pool_key_for_path(path) {
+            return repo.to_owned();
+        }
+        let file = followed(path);
+        if let Some(loaded) = self.engines.values().find(|loaded| loaded.gguf_path == file) {
+            return loaded.repo.clone();
+        }
+        if self.engines.values().any(|loaded| loaded.repo == repo) {
+            // Clients see this name, so it tells the files apart without the path.
+            let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(file.as_os_str().as_encoded_bytes()));
+            return format!("{repo}-{}", &digest[..8]);
+        }
+        repo.to_owned()
+    }
+
     /// Refuse a load for the reasons known before it, and settle what the
     /// config names, while the models it would replace still run.
     pub(crate) fn check_load(&self, path: &Path, config: &mut EngineConfig) -> Result<(), HotSwapError> {
@@ -1752,6 +1774,7 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
@@ -1767,6 +1790,7 @@ impl<E> HotSwapManager<E> {
             return Ok(NonEvictingLoad::Conflict(plan));
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(gguf_path, &loader_config)
@@ -1775,7 +1799,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: gguf_path.to_path_buf(),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
@@ -1859,6 +1883,7 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
+        let repo = &self.repo_for_file(repo, gguf_path);
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.
@@ -1908,6 +1933,7 @@ impl<E> HotSwapManager<E> {
             _ => {}
         }
 
+        let file = followed(gguf_path);
         let engine = self
             .loader
             .load(activation_path, &loader_config)
@@ -1917,7 +1943,7 @@ impl<E> HotSwapManager<E> {
         let loaded_engine = Arc::new(LoadedEngine {
             engine,
             repo: repo.to_string(),
-            gguf_path: gguf_path.to_path_buf(),
+            gguf_path: file,
             quant,
             bytes_resident,
             loaded_at: SystemTime::now(),
@@ -2710,7 +2736,7 @@ mod tests {
             loader.0.lock().unwrap().as_ref(),
             Some(&(activation, Some(logical.path().to_path_buf())))
         );
-        assert_eq!(loaded.gguf_path, logical.path());
+        assert_eq!(loaded.gguf_path, logical.path().canonicalize().unwrap());
         assert_eq!(loaded.bytes_resident, 1_000);
 
         let display_engine = crate::serve::api::engine::make_synthetic_engine_for_test(
