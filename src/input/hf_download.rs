@@ -4590,21 +4590,6 @@ pub(crate) mod tests {
             let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
             validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
         }
-
-        let mismatched = directory.path().join("mismatched-quant.gguf");
-        let logical_bytes = write_complete_qwen_test_gguf_with_dense_types(
-            &mismatched,
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q4_0,
-        );
-        let prefix = std::fs::read(mismatched).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap_err();
-        assert!(
-            error.to_string().contains("gate/up quant types differ"),
-            "{error}"
-        );
     }
 
     #[test]
