@@ -317,7 +317,14 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>
     // nothing above already explains it.
     if reasons.is_empty() {
         let error = if flash || qwen4 {
-            StandardGlp::from_bytes(bytes).err()
+            let file = StandardGlp::from_bytes(bytes);
+            if file.as_ref().is_ok_and(|file| {
+                let covered = |layer| file.directions.iter().any(|row| row.coordinate.layer == layer);
+                !file.layer_scales.keys().all(|&layer| covered(layer))
+            }) {
+                reasons.push("glp.layer_scales names a layer without directions".into());
+            }
+            file.err()
         } else {
             GlpVector::from_bytes(bytes).err()
         };

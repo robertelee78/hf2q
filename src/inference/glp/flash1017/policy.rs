@@ -26,13 +26,6 @@ impl AdmittedStandard {
         problems.append(&mut private);
         ensure!(problems.is_empty(), "hf2q cannot run this file: {}", problems.join("; "));
         let standard = StandardGlp::from_bytes(bytes)?;
-        ensure!(
-            standard.layer_scales.keys().all(|layer| standard
-                .directions
-                .iter()
-                .any(|row| row.coordinate.layer == *layer)),
-            "GLP layer scale names an uncovered layer"
-        );
         let alpha = dose
             .or(standard.alpha_default)
             .context("standard project GLP needs a declared or explicit effective dose")?;
