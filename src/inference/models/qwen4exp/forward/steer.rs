@@ -44,8 +44,24 @@ impl Run<'_, '_, '_> {
         self.steer(layer, Hook::FfnOutPreResidual, "branch", self.rows, 1)
     }
 
+    /// What a file with the residual hook and the mean of the streams acts on.
+    fn observe(&mut self, layer: usize, x: &mut Streams) -> Result<()> {
+        let Some(seen) = self.seen.filter(|_| (1..LAYERS).contains(&layer)) else {
+            return Ok(());
+        };
+        self.settle(x, None)?;
+        self.pass.send()?;
+        self.pass.wait(usize::MAX)?;
+        let streams = self.s.b[x.at].as_logical_slice::<f32>()?;
+        let last = &streams[(self.rows - 1) * 4 * 2048..][..4 * 2048];
+        let mean = (0..2048).map(|i| (0..4).map(|s| last[s * 2048 + i]).sum::<f32>() / 4.0);
+        seen.borrow_mut().push(mean.collect());
+        Ok(())
+    }
+
     /// The streams after a layer, before the n-gram rows of the next one.
     pub fn steer_streams(&mut self, layer: usize, x: &mut Streams) -> Result<()> {
+        self.observe(layer, x)?;
         let Some(glp) = self.glp.filter(|g| g.bound.bank(layer as u32).is_some()) else {
             return Ok(());
         };
