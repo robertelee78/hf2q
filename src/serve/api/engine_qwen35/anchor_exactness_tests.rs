@@ -176,6 +176,7 @@ impl Fixture {
             requested_context: crate::serve::operator_settings::requested_context(Some(packet.capacity), None)
                 .map_err(anyhow::Error::msg)?,
             kv_graft_path: packet.graft.clone(),
+            mmproj_path: None,
             ..Default::default()
         };
         let selection = dflash2_policy::resolve_for_load(&packet.model, &config, 0)?;
@@ -293,7 +294,7 @@ impl Fixture {
 fn load_options(model: &Path, graft: Option<PathBuf>) -> LoadOptions {
     LoadOptions { model_path: model.into(), tokenizer_path: None, config_path: None,
         dwq_overlay_path: None, kv_persist_dir: None, kv_persist_budget_bytes: 0,
-        glp_path: None, glp_alpha: None, kv_graft_path: graft,
+        glp_path: None, glp_alpha: None, kv_graft_path: graft, mmproj_path: None,
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::DEFAULT }
 }
 fn output_preflight(path: &Path) -> Result<()> {

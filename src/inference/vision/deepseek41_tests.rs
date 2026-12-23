@@ -173,10 +173,13 @@ fn deepseek41_catalog_rejects_missing_wrong_and_extra_family_tensors() {
         let (_file, gguf) = open(&f);
         assert!(ValidatedProjector::new(&gguf).is_err(), "extra {name}");
     }
-    for (name, ty) in [
-        ("v.blk.31.ln2.weight", 1),
-        ("mm.1.weight", 0),
-        ("v.patch_embd.weight", 30),
+    for (name, ty, runs) in [
+        ("v.blk.31.ln2.weight", 8, false),
+        ("mm.1.weight", 2, false),
+        ("v.blk.31.ln2.weight", 30, true),
+        ("v.blk.0.attn_qkv.weight", 8, true),
+        ("mm.1.weight", 0, true),
+        ("v.patch_embd.weight", 30, true),
     ] {
         let mut f = fixture("BF16");
         let t = f["tensors"]
@@ -187,7 +190,7 @@ fn deepseek41_catalog_rejects_missing_wrong_and_extra_family_tensors() {
             .unwrap();
         t["type"] = json!(ty);
         let (_file, gguf) = open(&f);
-        assert!(ValidatedProjector::new(&gguf).is_err(), "dtype {name}");
+        assert_eq!(ValidatedProjector::new(&gguf).is_ok(), runs, "{name} as type {ty}");
     }
 }
 
@@ -208,7 +211,6 @@ fn deepseek41_metadata_refuses_malformed_types_lengths_nonfinite_and_cross_famil
         ("clip.vision.projection_dim", 4, json!(4096)),
         ("clip.vision.projector.scale_factor", 4, json!(2)),
         ("clip.vision.image_min_pixels", 4, json!(0)),
-        ("clip.vision.image_size", 8, json!("672")),
         ("clip.vision.attention.layer_norm_epsilon", 6, json!("NaN")),
         (
             "clip.vision.image_mean",
@@ -245,7 +247,6 @@ fn deepseek41_metadata_refuses_malformed_types_lengths_nonfinite_and_cross_famil
         "clip.projector_type",
         "clip.has_vision_encoder",
         "clip.use_silu",
-        "clip.vision.image_size",
         "clip.vision.patch_size",
         "clip.vision.embedding_length",
         "clip.vision.feed_forward_length",

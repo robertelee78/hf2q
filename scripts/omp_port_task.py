@@ -8,7 +8,7 @@ from adr066_reference_task_fixture import (TURNS, bootstrap_content, check_contr
     confined_command, expected_call, final_content, safe_bytes)
 from adr066_reference_task_validate import (complete_history, loads, schema_valid,
     text_content, validate_prompt)
-from deepseek_omp_task import controls
+from deepseek_omp_task import SETTINGS
 from adr066_reference_wire import digest, encode
 from verify_adr066_reference_lock import file_identity, require
 
@@ -150,9 +150,55 @@ def run_task_turn(client, binary, turn, timeout):
     return receipt
 
 
+def _template_controls(model):
+    """The pinned OMP vLLM dialect, not an inference about weight architecture.
+
+    ef465a6 catalog taxonomy reads the numeric revision after the bounded
+    `qwen` wire-ID prefix: `qwen36-...` is revision 36, not 3.6. Its local
+    Qwen >=3.8 policy requires effort even when the CLI requested off.
+    Explicit compat suppresses effort emission, but not that enabled state.
+    """
+    bare = model.strip().lower().rsplit('/', 1)[-1]
+    qwen = re.match(r'qwen(?=[-_.:0-9]|$)', bare)
+    enabled = False
+    if qwen:
+        revision = re.search(r'[0-9]+(?:\.[0-9]+)*', bare[len('qwen'):])
+        if revision:
+            parts = [int(part) for part in revision[0].split('.')]
+            enabled = (parts[0], parts[1] if len(parts) > 1 else 0) >= (3, 8)
+    result = {'thinking': enabled, 'enable_thinking': enabled}
+    if qwen:
+        result['preserve_thinking'] = True
+    return result
+
+
+def _request_controls(body, client):
+    require(client['thinking'] == 'off' and body['model'] == client['model'] and
+            body['stream'] is True and body['stream_options'] == {'include_usage': True},
+            'wrong model, thinking request or transport')
+    require(body['hf2q_enable_thinking'] is False and 'reasoning' not in body and
+            'reasoning_effort' not in body, 'effort changed')
+    expected = _template_controls(client['model'])
+    kwargs = body.get('chat_template_kwargs')
+    require(isinstance(kwargs, dict) and kwargs.keys() == expected.keys() and
+            all(kwargs[key] is value for key, value in expected.items()), 'template changes thinking')
+    require(all(body.get(k) == v and not isinstance(body.get(k), bool) for k, v in SETTINGS.items()),
+            'sampling or budget changed')
+    allowed = SETTINGS.keys() | {'model', 'stream', 'stream_options', 'hf2q_enable_thinking',
+                                'chat_template_kwargs', 'messages', 'tools', 'tool_choice'}
+    require(body.keys() <= allowed, 'unsupported request settings')
+    require(body.get('tool_choice', 'auto') == 'auto' and len(body['tools']) == 3 and
+            all(tool['type'] == 'function' for tool in body['tools']) and
+            {tool['function']['name'] for tool in body['tools']} == {'read', 'write', 'bash'},
+            'unrestricted tools or forced call')
+    return {'requested_omp_level': client['thinking'],
+            'hf2q_enable_thinking': body['hf2q_enable_thinking'],
+            'chat_template_kwargs': dict(kwargs)}
+
+
 def wire_history(client, previous, body, reply, turn, position, receipt, seen):
     """Bind every response to native OMP output and every continuation to real results."""
-    controls(body, client)
+    thinking = _request_controls(body, client)
     native = receipt['assistants'][position]
     text = ''.join(b.get('text', '') for b in native['content'] if b['type'] == 'text')
     reasoning = ''.join(b.get('thinking', '') for b in native['content'] if b['type'] == 'thinking')
@@ -178,6 +224,7 @@ def wire_history(client, previous, body, reply, turn, position, receipt, seen):
         prior_body, prior_reply = previous
         prior = prior_body['messages']
         require(messages[:len(prior)] == prior and body['tools'] == prior_body['tools'], 'rewritten OMP history')
+        require(body['chat_template_kwargs'] == prior_body['chat_template_kwargs'], 'changed thinking dialect')
         tail = messages[len(prior):]
         require(tail and tail[0]['role'] == 'assistant' and
                 text_content(tail[0]) == prior_reply['content'], 'missing resumed assistant')
@@ -209,3 +256,4 @@ def wire_history(client, previous, body, reply, turn, position, receipt, seen):
         require(call['arguments'].keys() <= schemas[0]['properties'].keys(), 'unknown tool argument')
         seen.add(call['id'])
     require(bool(reply['calls']) == (position < len(receipt['assistants']) - 1), 'unexpected final/extra request')
+    return thinking

@@ -114,6 +114,7 @@ fn trained_served_logits() -> Result<()> {
         glp_path: None,
         glp_alpha: None,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: LcpResumeBudget::DEFAULT,
     };
     let _gpu = crate::inference::hf2q_gpu_test_lock();

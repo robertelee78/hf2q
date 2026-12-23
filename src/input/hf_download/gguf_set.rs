@@ -66,9 +66,6 @@ fn selector_for(prefix: &str) -> String {
     if let Some(index) = basename.find("-UD-") {
         return basename[index + 1..].to_owned();
     }
-    if let Some(quant) = infer_filename_quant(&basename.to_ascii_lowercase()) {
-        return quant;
-    }
     if let Some((parent, _)) = prefix.rsplit_once('/') {
         let parent = parent.rsplit('/').next().unwrap_or(parent);
         if basename
@@ -77,6 +74,9 @@ fn selector_for(prefix: &str) -> String {
         {
             return parent.to_owned();
         }
+    }
+    if let Some(quant) = infer_filename_quant(&basename.to_ascii_lowercase()) {
+        return quant;
     }
     basename.to_owned()
 }
@@ -124,6 +124,9 @@ impl HubGgufSet {
             && spec.requested_selector().is_some_and(|selector| {
                 selector.eq_ignore_ascii_case(&self.selector)
                     || selector == self.members[0].filename
+                    || split_name(&self.members[0].filename)
+                        .and_then(|(prefix, _, _)| infer_filename_quant(&prefix.to_ascii_lowercase()))
+                        .is_some_and(|quant| quant.eq_ignore_ascii_case(selector))
                     || spec.matches_hosted_filename(&self.members[0].filename)
                     || split_name(&self.members[0].filename).is_some_and(|(prefix, _, _)| {
                         prefix
@@ -132,6 +135,16 @@ impl HubGgufSet {
                             .is_some_and(|basename| basename.eq_ignore_ascii_case(selector))
                     })
             })
+    }
+
+    /// The selector is this set's own name or folder, not just the end of its
+    /// name: `Q2_K` means the folder `Q2_K` even beside `HC-Q2_K`.
+    pub(crate) fn named_exactly(&self, spec: &RepositoryModelSpec) -> bool {
+        spec.requested_selector().is_some_and(|selector| {
+            selector.eq_ignore_ascii_case(&self.selector)
+                || self.members[0].filename.rsplit('/').nth(1)
+                    .is_some_and(|folder| folder.eq_ignore_ascii_case(selector))
+        })
     }
 
     pub(crate) fn request_model(&self) -> String {
@@ -213,7 +226,7 @@ pub(crate) fn verify_native_members(
     let native = crate::inference::gguf_storage::open(&paths[0])
         .map_err(|error| SetError::Native(error.to_string()))?;
     ensure!(
-        native.shard_count() == members.len(),
+        crate::inference::gguf_storage::published_shards(&native) == members.len(),
         SetError::Incomplete("native member count".into())
     );
     for (index, file) in retained.iter().enumerate() {
@@ -381,11 +394,15 @@ pub(crate) fn select_set(
     catalog: &HubGgufCatalog,
     spec: &RepositoryModelSpec,
 ) -> Result<Option<HubGgufSet>> {
-    let mut matches = catalog_choices(catalog)?
+    let mut matches: Vec<_> = catalog_choices(catalog)?
         .into_iter()
-        .filter(|choice| choice.set.matches(spec));
-    let selected = matches.next();
-    if matches.next().is_some() {
+        .filter(|choice| choice.set.matches(spec))
+        .collect();
+    if matches.len() > 1 && matches.iter().any(|choice| choice.set.named_exactly(spec)) {
+        matches.retain(|choice| choice.set.named_exactly(spec));
+    }
+    let selected = matches.pop();
+    if !matches.is_empty() {
         return Err(
             SetError::SelectorCollision(spec.requested_selector().unwrap_or("").into()).into(),
         );
@@ -410,9 +427,12 @@ pub(crate) fn download_set(
     set: &HubGgufSet,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<VerifiedHubSet> {
-    let prefixes = admission::preflight(set)?;
+    let admission::Admitted { prefixes, table } = admission::preflight(set)?;
+    // A table published on its own is fetched like a member. It stays out of
+    // the set's identity, which other quantizations of the repository share.
+    let files: Vec<&SetMember> = set.members.iter().chain(&table).collect();
     let cache_dir = resolve_hf_cache_dir();
-    let uncached = set.members.iter().try_fold(0_u64, |sum, member| {
+    let uncached = files.iter().try_fold(0_u64, |sum, member| {
         let bytes = if cached_hub_file_path(
             &cache_dir,
             &set.repository,
@@ -430,8 +450,7 @@ pub(crate) fn download_set(
             .context("uncached set byte sum overflow")
     })?;
     // Bytes an interrupted download left on disk need no new space.
-    let written: u64 = set
-        .members
+    let written: u64 = files
         .iter()
         .filter(|member| {
             cached_pinned_file(&set.repository, &set.revision, &member.filename).is_none()
@@ -453,8 +472,8 @@ pub(crate) fn download_set(
     let started = std::time::Instant::now();
     let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();
     let mut finished = 0;
-    let mut paths = Vec::with_capacity(set.members.len());
-    for member in &set.members {
+    let mut paths = Vec::with_capacity(files.len());
+    for member in &files {
         let mut whole = |file: HubTransferProgress| {
             let elapsed = started.elapsed();
             let completed_bytes = finished + file.completed_bytes;
@@ -480,7 +499,46 @@ pub(crate) fn download_set(
         };
         paths.push(path);
     }
+    if let Some(table) = &table {
+        let path = paths.pop().expect("the table is the last file");
+        verify_member(table, &path)?;
+    }
     set.verify_prefetched_paths(&paths, &prefixes)
+}
+
+/// Fetch and authenticate a table that one hosted file needs beside it.
+pub(super) fn download_table(
+    repository: &str,
+    revision: &str,
+    table: &SetMember,
+    progress: &mut dyn FnMut(HubTransferProgress),
+) -> Result<()> {
+    let path = match cached_pinned_file(repository, revision, &table.filename) {
+        Some(path) => path,
+        None => download_pinned_file_with_progress(
+            repository, revision, &table.filename, Some(table.bytes), Some(&table.sha256), progress,
+        )?,
+    };
+    verify_member(table, &path)
+}
+
+/// The digest is remembered, so the load that follows does not read it again.
+fn verify_member(member: &SetMember, path: &Path) -> Result<()> {
+    let mut file = [StableRegularFile::open_operator_path_exact(path, member.bytes)?
+        .ok_or_else(|| SetError::Payload(member.filename.clone()))?];
+    let digest = crate::core::bounded_file::digests::sha256_members(
+        &mut file,
+        crate::serve::api::state::default_cache_dir().as_deref(),
+        |_, _| {},
+    )?
+    .remove(0);
+    if digest.as_deref() != Some(member.sha256.as_str()) {
+        if digest.is_some_and(|actual| discard_corrupt_blob(path, &actual)) {
+            tracing::warn!("`{}` was damaged and has been removed; start again to download it", member.filename);
+        }
+        return Err(SetError::Payload(member.filename.clone()).into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

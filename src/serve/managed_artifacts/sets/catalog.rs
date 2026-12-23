@@ -128,10 +128,14 @@ pub(in crate::serve::managed_artifacts) fn find(
     cache_root: &Path,
 ) -> Result<Option<HubGgufSet>> {
     let mut selected = None;
-    for set in list(cache_root, Some(&spec.repository))?
+    let mut matches: Vec<_> = list(cache_root, Some(&spec.repository))?
         .into_iter()
         .filter(|set| set.matches(spec))
-    {
+        .collect();
+    if matches.iter().any(|set| set.named_exactly(spec)) {
+        matches.retain(|set| set.named_exactly(spec));
+    }
+    for set in matches {
         if selected
             .as_ref()
             .is_some_and(|old: &HubGgufSet| old != &set)

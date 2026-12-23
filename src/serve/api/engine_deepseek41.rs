@@ -12,7 +12,7 @@ pub(super) mod vision;
 mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Block, Decode, JointSpec, RequestActivity};
-pub(in crate::serve) use vision_admission::validate_vision_request;
+pub(in crate::serve) use vision_admission::check_projector;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -176,7 +176,7 @@ impl Deepseek41LoadedModel {
         );
 
         let prepared = artifact::inspect(
-            &gguf, &opts.model_path, effective_context, None, admission.is_some(),
+            &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), admission.is_some(),
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
             .map(|path| crate::inference::glp::flash1017::read_policy(path, opts.glp_alpha, &gguf))
@@ -283,6 +283,16 @@ impl Deepseek41LoadedModel {
             }
         } else {
             plan.require_admission(&CapacitySnapshot::for_device(&device)?)?;
+        }
+        if let Some(reason) = prepared.routes.dropped_draft() {
+            tracing::warn!(
+                "speculative decoding is off ({reason}); replies will be about half as fast{}",
+                if reason.ends_with("capacity") || reason == "kv-budget" {
+                    ". A smaller --ctx, fewer --max-slots or a smaller quantization makes room for it"
+                } else {
+                    ""
+                }
+            );
         }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
         ensure!(

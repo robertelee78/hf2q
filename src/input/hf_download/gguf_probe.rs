@@ -143,7 +143,8 @@ pub(super) fn parse_bounded_header(
         has_output_norm |= name == b"output_norm.weight";
         has_block_tensor |= name.starts_with(b"blk.0.");
         let relative_offset = reader.u64()?;
-        let tensor_bytes = tensor_bytes(&shape[..dimensions], ggml_type)?;
+        let tensor_bytes = tensor_bytes(&shape[..dimensions], ggml_type)
+            .map_err(|error| format!("tensor {}: {error}", String::from_utf8_lossy(name)))?;
         let relative_end = relative_offset
             .checked_add(tensor_bytes)
             .ok_or("tensor relative range overflow")?;
@@ -326,6 +327,14 @@ fn align_up(value: u64, alignment: u64) -> Result<u64, String> {
 /// GGUF stores dimensions innermost-first. Block-quantized payloads cannot
 /// span rows, so the first wire dimension is divided by the block width.
 fn tensor_bytes(shape: &[u64], ggml_type: u32) -> Result<u64, String> {
+    // Types that hf2q reads but does not write. Type 43 has two layouts; the
+    // runtime reader tells them apart, and the smaller one bounds both here.
+    match ggml_type {
+        41 => return blocks_bytes(shape, 128, 18),
+        42 => return blocks_bytes(shape, 64, 18),
+        43 => return blocks_bytes(shape, 1, 1),
+        _ => {}
+    }
     let storage = crate::quantize::ggml_quants::GgmlType::try_from(ggml_type)
         .map_err(|_| format!("unsupported GGML tensor type {ggml_type}"))?;
     storage_bytes(shape, storage)
@@ -335,8 +344,10 @@ fn storage_bytes(
     shape: &[u64],
     storage: crate::quantize::ggml_quants::GgmlType,
 ) -> Result<u64, String> {
-    let block_values = storage.block_size() as u64;
-    let block_bytes = storage.type_size() as u64;
+    blocks_bytes(shape, storage.block_size() as u64, storage.type_size() as u64)
+}
+
+fn blocks_bytes(shape: &[u64], block_values: u64, block_bytes: u64) -> Result<u64, String> {
     let inner = shape[0];
     if inner % block_values != 0 {
         return Err(format!(

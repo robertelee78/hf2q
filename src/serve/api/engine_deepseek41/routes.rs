@@ -84,15 +84,11 @@ impl Routes {
     pub fn exclusion(
         self,
         e: ScratchEnvelope,
-        vision: bool,
         graft: bool,
         persistent: bool,
     ) -> Option<&'static str> {
         if !self.automatic_draft() {
             return None;
-        }
-        if vision {
-            return Some("vision-not-qualified");
         }
         if graft || persistent {
             return Some("modifiers-or-persistence-not-qualified");
@@ -108,6 +104,11 @@ impl Routes {
         debug_assert!(self.automatic_draft());
         self.speculation = Resolved::fallback(false);
         self.reason = reason;
+    }
+
+    /// Why a drafter that would have run by default was left out.
+    pub fn dropped_draft(self) -> Option<&'static str> {
+        (self.speculation == Resolved::fallback(false)).then_some(self.reason)
     }
 
     pub fn validate_device(self, device: &str) -> Result<()> {

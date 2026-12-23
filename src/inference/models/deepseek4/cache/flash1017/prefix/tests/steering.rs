@@ -31,6 +31,7 @@ fn trained_steering_routes() -> Result<()> {
         glp_path,
         glp_alpha,
         kv_graft_path: None,
+        mmproj_path: None,
         lcp_resume_budget: LcpResumeBudget::DEFAULT,
     };
     let standard = if env::var_os("HF2Q_F7_STANDARD").is_some() {

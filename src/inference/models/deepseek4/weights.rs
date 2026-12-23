@@ -309,23 +309,8 @@ pub fn validate_tensor_catalog(
     gguf: &GgufFile,
     cfg: &Deepseek4Config,
 ) -> Result<Vec<TensorSpec>, WeightCatalogError> {
-    use crate::convert::quant_selector::Deepseek41Profile;
-    use mlx_native::GgmlType;
-
     let v41 = matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_));
-    let profile = if v41 {
-        gguf.metadata_string("hf2q.quantization.profile")
-            .and_then(Deepseek41Profile::from_name)
-    } else {
-        None
-    };
     let mut specs = required_tensor_specs(cfg);
-    if v41 && matches!(
-        gguf.metadata("deepseek41.vision_enabled"),
-        Some(mlx_native::gguf::MetadataValue::Bool(false))
-    ) && gguf.metadata("hf2q.mmproj_sha256").is_none() {
-        specs.retain(|entry| !entry.name.ends_with(".exp_probs_b_vl.bias"));
-    }
     // Text-only publications may omit the image router biases.
     if v41 && !specs.iter().any(|entry| {
         entry.name.ends_with(".exp_probs_b_vl.bias") && gguf.tensor_info(&entry.name).is_some()
@@ -346,48 +331,6 @@ pub fn validate_tensor_catalog(
                 actual: info.shape.clone(),
             });
         }
-        if let Some(profile) = profile {
-            let lossless = profile == Deepseek41Profile::Lossless;
-            let ty = info.ggml_type;
-            let valid = match entry.role {
-                TensorRole::ElementwiseF32 => ty == GgmlType::F32,
-                TensorRole::IntegerLookupI32 => false,
-                TensorRole::RawMatrix if entry.name.ends_with("_exps.weight") => {
-                    use Deepseek41Profile::*;
-                    let down = entry.name.ends_with(".ffn_down_exps.weight");
-                    ty == match profile {
-                        Lossless | Reduced => GgmlType::MXFP4,
-                        Iq3 if down => GgmlType::IQ3_S,
-                        Iq3 => GgmlType::IQ3_XXS,
-                        Iq2 if down => GgmlType::IQ2_S,
-                        Iq2 => GgmlType::IQ2_XXS,
-                    }
-                }
-                TensorRole::RawMatrix if entry.name == super::engram::reader::ENGRAM_TABLE_NAME => {
-                    // Native type 43 is marker-dependent; its enum discriminant
-                    // is not the GGUF wire type.
-                    use crate::convert::quant_selector::EngramEncoding;
-                    let encoding = profile.engram();
-                    let expected = match encoding {
-                        EngramEncoding::Mxfp8 => GgmlType::MXFP8,
-                        EngramEncoding::Q8_0 => GgmlType::Q8_0,
-                        EngramEncoding::Q6_K => GgmlType::Q6_K,
-                        EngramEncoding::Q5_K => GgmlType::Q5_K,
-                    };
-                    ty == expected
-                        && gguf.metadata_string("deepseek41.engram.encoding") == Some(encoding.name())
-                }
-                TensorRole::RawMatrix if lossless => matches!(ty, GgmlType::BF16 | GgmlType::F32),
-                TensorRole::RawMatrix => ty == GgmlType::Q8_0,
-            };
-            if !valid {
-                return Err(WeightCatalogError::ProfileStorage {
-                    name: entry.name.clone(),
-                    profile: profile.name(),
-                    actual: ty,
-                });
-            }
-        }
     }
     if let Some(name) = gguf
         .tensor_names()
@@ -400,6 +343,71 @@ pub fn validate_tensor_catalog(
         });
     }
     Ok(specs)
+}
+
+/// Whether an hf2q profile label describes the stored tensors. The converter
+/// refuses to publish a mismatch. A reader only mentions it: the tensors, not
+/// the label, decide whether and how a file runs.
+pub fn validate_profile_storage(
+    gguf: &GgufFile,
+    cfg: &Deepseek4Config,
+    specs: &[TensorSpec],
+) -> Result<(), WeightCatalogError> {
+    use crate::convert::quant_selector::Deepseek41Profile;
+    use mlx_native::GgmlType;
+
+    let Some(profile) = matches!(cfg.variant, Deepseek4Variant::V41Flash1017(_))
+        .then(|| gguf.metadata_string("hf2q.quantization.profile"))
+        .flatten()
+        .and_then(Deepseek41Profile::from_name)
+    else {
+        return Ok(());
+    };
+    for entry in specs {
+        let info = gguf.tensor_info(&entry.name)
+            .ok_or_else(|| WeightCatalogError::Missing { name: entry.name.clone() })?;
+        let lossless = profile == Deepseek41Profile::Lossless;
+        let ty = info.ggml_type;
+        let valid = match entry.role {
+            TensorRole::ElementwiseF32 => ty == GgmlType::F32,
+            TensorRole::IntegerLookupI32 => false,
+            TensorRole::RawMatrix if entry.name.ends_with("_exps.weight") => {
+                use Deepseek41Profile::*;
+                let down = entry.name.ends_with(".ffn_down_exps.weight");
+                ty == match profile {
+                    Lossless | Reduced => GgmlType::MXFP4,
+                    Iq3 if down => GgmlType::IQ3_S,
+                    Iq3 => GgmlType::IQ3_XXS,
+                    Iq2 if down => GgmlType::IQ2_S,
+                    Iq2 => GgmlType::IQ2_XXS,
+                }
+            }
+            TensorRole::RawMatrix if entry.name == super::engram::reader::ENGRAM_TABLE_NAME => {
+                // Native type 43 is marker-dependent; its enum discriminant
+                // is not the GGUF wire type.
+                use crate::convert::quant_selector::EngramEncoding;
+                let encoding = profile.engram();
+                let expected = match encoding {
+                    EngramEncoding::Mxfp8 => GgmlType::MXFP8,
+                    EngramEncoding::Q8_0 => GgmlType::Q8_0,
+                    EngramEncoding::Q6_K => GgmlType::Q6_K,
+                    EngramEncoding::Q5_K => GgmlType::Q5_K,
+                };
+                ty == expected
+                    && gguf.metadata_string("deepseek41.engram.encoding") == Some(encoding.name())
+            }
+            TensorRole::RawMatrix if lossless => matches!(ty, GgmlType::BF16 | GgmlType::F32),
+            TensorRole::RawMatrix => ty == GgmlType::Q8_0,
+        };
+        if !valid {
+            return Err(WeightCatalogError::ProfileStorage {
+                name: entry.name.clone(),
+                profile: profile.name(),
+                actual: ty,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

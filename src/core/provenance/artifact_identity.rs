@@ -47,7 +47,7 @@ pub(crate) fn kind(gguf: &GgufFile) -> IdentityKind {
     if gguf.shard_count() > 1
         || gguf
             .metadata("split.count")
-            .is_some_and(|_| declared_count(gguf) != Some(1))
+            .is_some_and(|_| !matches!(declared_count(gguf), Some(0 | 1)))
     {
         IdentityKind::UnverifiedLocalSplitV1
     } else {
@@ -127,7 +127,8 @@ pub(crate) fn fingerprint(gguf: &GgufFile, single_path: &Path) -> Result<String>
             .context("retained GGUF source changed while fingerprinting");
     }
     anyhow::ensure!(
-        declared_count(gguf) == Some(gguf.shard_count() as u64),
+        declared_count(gguf).unwrap_or(1).max(1)
+            == crate::inference::gguf_storage::published_shards(gguf) as u64,
         "a split fingerprint requires the complete native-validated set, not a first-shard descriptor"
     );
     let mut retained = Vec::with_capacity(gguf.shard_count());
