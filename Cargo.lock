@@ -1775,7 +1775,6 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "resvg",
- "ring",
  "rustix",
  "ruvector-core",
  "safetensors",

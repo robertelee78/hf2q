@@ -279,6 +279,10 @@ fn admit(
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
+    let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
+    let stash = config
+        .slot_spill_budget_bytes
+        .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
     let mut last = None;
     for (context, slots) in attempts(
         context.effective_tokens as usize,
@@ -296,9 +300,7 @@ fn admit(
                 context,
                 slots,
                 kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
-                stash: config
-                    .slot_spill_budget_bytes
-                    .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
+                stash,
             },
         };
         match candidate.reserve(resident_memory::process(), path, pool, || {
@@ -325,6 +327,9 @@ fn resolve(
         context: args.ctx.is_some(),
         slots: args.max_slots.is_some(),
     };
+    let spill =
+        operator_settings::resolve_slot_spill_budget(args.slot_spill_budget.as_deref(), defaults)
+            .map_err(anyhow::Error::msg)?;
     let config = EngineConfig {
         experimental_qwen4_ple: args.experimental_qwen4_ple,
         requested_context: operator_settings::requested_context(args.ctx, defaults)
@@ -340,14 +345,9 @@ fn resolve(
         lcp_resume_budget: operator_settings::resolve_lcp_resume_budget(lcp, defaults)
             .map_err(anyhow::Error::msg)?
             .budget,
-        slot_spill_budget_bytes: Some(
-            operator_settings::resolve_slot_spill_budget(
-                args.slot_spill_budget.as_deref(),
-                defaults,
-            )
-            .map_err(anyhow::Error::msg)?
-            .bytes,
-        ),
+        slot_spill_budget_bytes: Some(spill)
+            .filter(|s| s.origin != operator_settings::SettingOrigin::BuiltIn)
+            .map(|s| s.bytes),
         kv_persist_dir: args.kv_persist_path.clone(),
         kv_persist_budget_bytes: settings.bytes.unwrap_or_default(),
         ..EngineConfig::default()

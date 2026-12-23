@@ -305,18 +305,21 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images on; `--mmproj` chooses one. hf2q does not use the
-model's draft (MTP) block yet. Qwen4 runs alone: other models, `hf2q chat`,
-GLP and grafts do not work with it yet.
+snapshot, turns images and video on; `--mmproj` chooses one. hf2q does not use
+the model's draft (MTP) block yet. Qwen4 runs alone: other models,
+`hf2q chat`, GLP and grafts do not work with it yet.
 
-To resume across restarts, add `--kv-persist PATH` and set
-`HF2Q_QWEN4_ARCHIVE_KEY_FILE` to a file containing 32 random bytes outside
-that directory. Keep the same key, model, user and session headers on
-restart. Protect the directory: the key authenticates cached data but does
-not encrypt it. `--kv-persist-budget SIZE` limits disk use including the
-pending write. A skipped write leaves the last completed turn available;
-a missing or invalid checkpoint starts cold. Omit `--kv-persist` to keep
-prefixes in memory only.
+Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
+messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
+video that macOS can play, such as MP4 and QuickTime with H.264 or HEVC, and
+looks at two frames a second.
+
+Every request continues from the longest beginning it shares with an earlier
+one, whoever sent it: no session header or client id is needed. Conversations
+that no longer fit in the running slots stay in memory within
+`--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
+`--kv-persist-budget SIZE` limits the disk space. The directory holds your
+conversations unencrypted.
 
 For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
