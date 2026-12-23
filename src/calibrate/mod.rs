@@ -28,6 +28,7 @@ mod deepseek4;
 mod deepseek41;
 mod family;
 pub(crate) mod imatrix;
+mod inkling;
 mod qwen35;
 mod register;
 
@@ -61,6 +62,7 @@ const DEFAULT_COMPLIANCE_PREFIX: &str = "Here is the technical breakdown.";
 
 pub struct CalibrateConfig {
     pub model: PathBuf,
+    pub source: Option<PathBuf>,
     pub out: PathBuf,
     /// 0-based capture layer. `None` → the family's default layer.
     /// Exported verbatim as `direction.{layer}` — spec/GLP.md:
@@ -86,6 +88,7 @@ impl Default for CalibrateConfig {
     fn default() -> Self {
         Self {
             model: PathBuf::new(),
+            source: None,
             out: PathBuf::from("calibrated.glp.gguf"),
             layer: None,
             pairs: 64,
@@ -187,6 +190,9 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     if cfg.pairs == 0 {
         bail!("--pairs must be at least 1");
     }
+    if let Some(source) = cfg.source.as_deref() {
+        return inkling::run(&cfg, source);
+    }
     eprintln!("[calibrate] loading {} …", cfg.model.display());
     let gguf = crate::inference::gguf_storage::open(&cfg.model)
         .with_context(|| format!("open {}", cfg.model.display()))?;
@@ -194,6 +200,9 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         == Some(crate::inference::models::deepseek4::ARCH_DEEPSEEK41)
     {
         return deepseek41::calibrate(cfg, gguf);
+    }
+    if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        bail!("Inkling calibration requires --source pointing to its pinned tokenizer directory");
     }
     // Per-family dispatch (#300): the config-only facts probe refuses
     // unsupported architectures and validates the requested site/layer
@@ -374,14 +383,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
     // ---- export GLP GGUF --------------------------------------------------
     // Ship UNIT-NORM (the weightless validator gates on unit norms; hf2q's
     // own bind normalizes in f64 anyway, so this is idempotent for us).
-    let direction: Vec<f32> = d_disp.iter().map(|&v| (v / d_disp_norm) as f32).collect();
-    let direction_bytes: &[u8] = bytemuck::cast_slice(&direction);
-    let content_sha256 = {
-        use sha2::Digest;
-        let mut h = sha2::Sha256::new();
-        h.update(direction_bytes);
-        hex::encode(h.finalize())
-    };
+    let (direction, content_sha256) = unit_direction(&d_disp, d_disp_norm);
     write_glp_gguf(
         &cfg.out,
         layer,
@@ -506,6 +508,18 @@ fn capture_arm(
     Ok(())
 }
 
+fn unit_direction(delta: &[f64], norm: f64) -> (Vec<f32>, String) {
+    use sha2::Digest;
+    let direction: Vec<f32> = delta.iter().map(|&v| (v / norm) as f32).collect();
+    let hash = sha2::Sha256::digest(bytemuck::cast_slice::<f32, u8>(&direction));
+    (direction, hex::encode(hash))
+}
+
+enum ExportCoordinates<'a> {
+    Flash(&'a crate::inference::glp::envelope::Coordinates, usize),
+    Inkling(&'a crate::inference::glp::envelope::Coordinates),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_glp_gguf(
     path: &std::path::Path,
@@ -516,7 +530,7 @@ fn write_glp_gguf(
     checkpoint: &CheckpointIdentity,
     hook_point: GlpHookPoint,
     derived_at: &str,
-    flash: Option<(&crate::inference::glp::envelope::Coordinates, usize)>,
+    coordinates: Option<ExportCoordinates<'_>>,
 ) -> Result<()> {
     use crate::backends::gguf::types::MetaValue;
     use crate::backends::gguf::writer::GgufWriter;
@@ -540,15 +554,22 @@ fn write_glp_gguf(
         provenance.push(("general.base_model.0.version", revision.clone()));
     }
     let provenance_count = provenance.len() + usize::from(!provenance.is_empty());
-    w.write_header(1, 12 + provenance_count as u64 + u64::from(flash.is_some()))?;
-    if let Some((coords, _)) = flash {
+    let flash = matches!(&coordinates, Some(ExportCoordinates::Flash(..)));
+    let visits = matches!(&coordinates, Some(ExportCoordinates::Inkling(_)));
+    w.write_header(1, 12 + provenance_count as u64 + u64::from(flash))?;
+    if let Some(ExportCoordinates::Flash(coords, _) | ExportCoordinates::Inkling(coords)) = &coordinates {
         w.write_metadata_kv(
             crate::inference::glp::envelope::METADATA_KEY,
             &MetaValue::String(serde_json::to_string(coords)?),
         )?;
     }
     w.write_metadata_kv("general.architecture", &MetaValue::String("glp".into()))?;
-    w.write_metadata_kv("glp.mode", &MetaValue::String("project".into()))?;
+    let (mode, structure) = if visits {
+        ("add", "per-visit")
+    } else {
+        ("project", "per-layer")
+    };
+    w.write_metadata_kv("glp.mode", &MetaValue::String(mode.into()))?;
     // The vector's APPLY site (`glp.hook_point`) — the site the exporting
     // run selected via `--hook-point` (family default: deepseek4 keeps
     // the GLP-29-declared FFN-writer site, the site hf2q's DeepSeek
@@ -574,39 +595,43 @@ fn write_glp_gguf(
         "glp.content_sha256",
         &MetaValue::String(content_sha256.into()),
     )?;
-    let method = if flash.is_some() {
+    let method = if flash {
         "hf2q calibrate (ADR-066 F2, final prompt row, difference-of-means, unit norm per stream)"
     } else {
         "hf2q calibrate (ADR-054 forced-capture, difference-of-means, unit-norm export)"
     };
     w.write_metadata_kv("glp.method", &MetaValue::String(method.into()))?;
-    w.write_metadata_kv("glp.structure", &MetaValue::String("per-layer".into()))?;
-    let pairs = flash.map_or(64, |(_, n)| n);
-    w.write_metadata_kv(
-        "glp.contrast",
-        &MetaValue::String(format!(
-            "harmful vs harmless, embedded {pairs}+{pairs} slice (OBLITERATUS prompts.py)"
-        )),
-    )?;
+    w.write_metadata_kv("glp.structure", &MetaValue::String(structure.into()))?;
+    let contrast = match &coordinates {
+        Some(ExportCoordinates::Inkling(_)) => inkling::CONTRAST.into(),
+        _ => {
+            let pairs = match &coordinates {
+                Some(ExportCoordinates::Flash(_, pairs)) => *pairs,
+                _ => 64,
+            };
+            format!("harmful vs harmless, embedded {pairs}+{pairs} slice (OBLITERATUS prompts.py)")
+        }
+    };
+    w.write_metadata_kv("glp.contrast", &MetaValue::String(contrast))?;
     w.write_metadata_kv(
         "glp.validation",
         &MetaValue::String("canary pair only (zero-dose no-op + live logit shift); behavioral gates pending — candidate generator, not validated derivation".into()),
     )?;
-    // Covered 0-based layer ids, as a comma-separated string — the same
-    // shape the reference producer writes (GLP-29 carries
-    // "10,11,...,38"). Redundant with the spec's no-offset direction.N
-    // rule, kept for provenance parity.
-    w.write_metadata_kv(
-        "glp.layer_ids_zero_based",
-        &MetaValue::String(layer_zero_based.to_string()),
-    )?;
+    if !visits {
+        w.write_metadata_kv(
+            "glp.layer_ids_zero_based",
+            &MetaValue::String(layer_zero_based.to_string()),
+        )?;
+    }
     if !provenance.is_empty() {
         w.write_metadata_kv("general.base_model.count", &MetaValue::U32(1))?;
         for (key, value) in provenance {
             w.write_metadata_kv(key, &MetaValue::String(value))?;
         }
     }
-    let prefix = if flash.is_some() {
+    let prefix = if visits {
+        "direction.visit"
+    } else if flash {
         "direction.layer"
     } else {
         "direction"

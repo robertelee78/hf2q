@@ -65,6 +65,7 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
+    crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
     runtime_contract(architecture).ok_or_else(|| {
         let known: Vec<_> = CONTRACTS.iter().map(|entry| entry.architecture).collect();
         anyhow!(

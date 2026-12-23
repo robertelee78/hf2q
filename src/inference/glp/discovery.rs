@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use mlx_native::gguf::GgufFile;
 
 use super::compatibility::{validate_glp_for_model, CheckpointIdentity};
+use super::envelope;
+use crate::arch::entries::inkling2_loop;
+use crate::core::bounded_file::StableRegularFile;
 use crate::input::hf_download::{self, HubApi};
 use crate::input::hf_reference::{HfModelReference, ResolvedHfModelReference};
 use crate::progress::ProgressReporter;
@@ -151,8 +154,7 @@ pub fn resolve_glp(
 ) -> Result<ResolvedGlp> {
     // Resolve local files before constructing the Hub client: local modifiers
     // must continue working offline, without consulting Hub credentials.
-    let mut hub = LiveHub { api: None };
-    let resolved = resolve_with(reference, model_path, &mut hub)?;
+    let resolved = resolve_with(reference, model_path, &mut LiveHub { api: None })?;
     let model = GgufFile::open(model_path).context("open resolved model for GLP binding")?;
     validate_glp_for_model(&resolved.path, model_path, &model)?;
     tracing::info!(
@@ -163,6 +165,45 @@ pub fn resolve_glp(
         "resolved GLP artifact"
     );
     Ok(resolved)
+}
+
+/// Inkling placement authenticates a split descriptor against H, not a single
+/// model GGUF. Re-resolve on every activation and bind the very bytes read.
+pub(crate) fn load_inkling_glp(reference: &Path, dose: Option<f32>) -> Result<envelope::Envelope> {
+    load_inkling_with(reference, dose, &mut LiveHub { api: None })
+        .with_context(|| format!("bind Inkling GLP modifier {}", reference.display()))
+}
+
+pub(crate) fn inkling_checkpoint() -> CheckpointIdentity {
+    CheckpointIdentity {
+        repository: Some(inkling2_loop::REPO.into()),
+        revision: Some(inkling2_loop::REVISION.into()),
+        ..Default::default()
+    }
+}
+
+fn load_inkling_with(
+    reference: &Path,
+    dose: Option<f32>,
+    hub: &mut impl GlpHub,
+) -> Result<envelope::Envelope> {
+    let checkpoint = inkling_checkpoint();
+    let resolved = resolve_reference(reference, || discovery_search(&checkpoint), hub)?;
+    // Hub snapshots can be symlinks. Retain and check both link and file
+    // through the bounded read. All 48 F32 directions occupy only 432 KiB.
+    let size = resolved.path.metadata()?.len();
+    let bytes = StableRegularFile::open_operator_path_exact(&resolved.path, size)?
+        .context("expected a stable regular GLP file")?
+        .read_bounded(1024 * 1024)?
+        .context("Inkling GLP file changed or exceeds 1 MiB")?;
+    let target = envelope::Target {
+        architecture: inkling2_loop::ENTRY.arch,
+        checkpoint: &checkpoint,
+        layers: 24,
+        hidden: 2304,
+        residual_streams: 1,
+    };
+    envelope::Envelope::read(&bytes, &target, dose)
 }
 
 struct RepositoryInventory {
@@ -246,7 +287,34 @@ impl GlpHub for LiveHub {
     }
 }
 
-fn resolve_with(reference: &Path, model_path: &Path, hub: &mut impl GlpHub) -> Result<ResolvedGlp> {
+fn discovery_search(identity: &CheckpointIdentity) -> Result<String> {
+    let slug = identity.slug().context("GLP auto-discovery needs a declared model identity; select a local file or Hub reference explicitly")?;
+    Ok(format!("{}-abliterated-cyber-GLP-", slug.replace(' ', "-")))
+}
+
+fn resolve_with(
+    reference: &Path,
+    model_path: &Path,
+    hub: &mut impl GlpHub,
+) -> Result<ResolvedGlp> {
+    if reference == Path::new("auto")
+        && !reference.is_file()
+        && crate::core::split_artifact::is_split_document_path(model_path)
+    {
+        let target = super::flash1017::VerifiedTarget::for_model_path(model_path)?;
+        return resolve_flash1214_pinned_with(&target, hub);
+    }
+    resolve_reference(reference, || {
+        let model = GgufFile::open(model_path).context("open resolved model for GLP discovery")?;
+        discovery_search(&CheckpointIdentity::for_model_path(model_path, &model)?)
+    }, hub)
+}
+
+fn resolve_reference(
+    reference: &Path,
+    search: impl FnOnce() -> Result<String>,
+    hub: &mut impl GlpHub,
+) -> Result<ResolvedGlp> {
     if reference.is_file() {
         return Ok(ResolvedGlp {
             path: reference.to_owned(),
@@ -269,14 +337,7 @@ fn resolve_with(reference: &Path, model_path: &Path, hub: &mut impl GlpHub) -> R
         );
     }
     let parsed = if value == "auto" {
-        if crate::core::split_artifact::is_split_document_path(model_path) {
-            let target = super::flash1017::VerifiedTarget::for_model_path(model_path)?;
-            return resolve_flash1214_pinned_with(&target, hub);
-        }
-        let model = GgufFile::open(model_path).context("open resolved model for GLP discovery")?;
-        let identity = CheckpointIdentity::for_model_path(model_path, &model)?;
-        let slug = identity.slug().context("GLP auto-discovery needs a declared model identity; select a local file or Hub reference explicitly")?;
-        let search = format!("{}-abliterated-cyber-GLP-", slug.replace(' ', "-"));
+        let search = search()?;
         let found = hub.search(DISCOVERY_AUTHOR, &search, MAX_DISCOVERY_REPOS + 1)?;
         let repo = unique_discovery_repo(&search, found)?;
         HfModelReference::parse(&repo, None)?

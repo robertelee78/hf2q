@@ -68,6 +68,10 @@ pub fn cmd_info(
     operator_defaults: Option<&ServeDefaultsV2>,
     report_rejection: bool,
 ) -> Result<()> {
+    args.validate_experimental_modifiers()?;
+    if args.planning.experimental_qwen4_ple.is_some() {
+        return super::qwen4_admission::info(&args, operator_defaults);
+    }
     let requested_model = args.model.clone();
     let inspected = (|| {
         let snapshot = crate::core::split_artifact::resolve_split_bundle(&requested_model)?;

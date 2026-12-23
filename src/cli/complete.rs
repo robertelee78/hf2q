@@ -66,11 +66,30 @@ fn project_public(source: &clap::Command) -> clap::Command {
     out = out.visible_aliases(source.get_visible_aliases().map(str::to_owned));
     out = out.visible_short_flag_aliases(source.get_visible_short_flag_aliases());
     out = out.visible_long_flag_aliases(source.get_visible_long_flag_aliases().map(str::to_owned));
+    // Zsh resolves conflict IDs against the projected command. A public
+    // option can conflict with a hidden one (e.g. catalog vs no-clobber).
+    let has_hidden = source.get_arguments().any(|arg| arg.is_hide_set());
     out = out.args(
         source
             .get_arguments()
-            .filter(|argument| !argument.is_hide_set())
-            .cloned(),
+            .filter(|arg| !arg.is_hide_set())
+            .map(|arg| {
+                if !has_hidden {
+                    return arg.clone();
+                }
+                let conflicts = source.get_arg_conflicts_with(arg);
+                if !conflicts.iter().any(|other| other.is_hide_set()) {
+                    return arg.clone();
+                }
+                arg.clone()
+                    .conflicts_with(clap::builder::Resettable::Reset)
+                    .conflicts_with_all(
+                        conflicts
+                            .into_iter()
+                            .filter(|other| !other.is_hide_set())
+                            .map(|other| other.get_id().clone()),
+                    )
+            }),
     );
     out.subcommands(
         source
@@ -315,10 +334,13 @@ mod tests {
             "__fetch-hub-gguf",
             "__catalog-hub-gguf",
             "__verify-local-gguf",
+            "inkling-control",
             "source-teacher",
             "source-teacher-reference",
             "source-teacher-acceptance-verify",
             "chat_parent_lifeline_fd",
+            "no_clobber",
+            "experimental_qwen4_ple",
         ] {
             assert!(
                 !rendered.contains(hidden),

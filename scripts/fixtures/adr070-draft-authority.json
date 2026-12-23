@@ -1,0 +1,1819 @@
+{
+  "schema": "hf2q.adr070.d2a.v1",
+  "bindings": {
+    "adr070-hub-lock.json": "b72ee0cbb7a172ac4dfbef6c96be12ddc2a1e6ae707acf16ae4b24199724a72a",
+    "adr070-target-payload-receipt.json": "513fec3e2e111e41b52696aa6a7e0e908227c9f36133c9102745861acf415c55",
+    "adr069-070-reference-sources.json": "a04e240ec65c15a2704339e457e8cd089fe29a92698411f8a2328da787e6b72d",
+    "adr070-oracle.json": "2572026ebe118a6e51cc0bb32fcd5ee9f3352e68856a4336809550f251c76078",
+    "adr070-gates.json": "c754aa40f8d50b24e84907ca337be2ece6c7eed57c0d33902077bd948419d36a",
+    "adr070-draft-discovery.json": "eaa91a191b4bd0013fe57bd6328e17a4136b5f3da8d82afc9ee08a72d64baf1d"
+  },
+  "discovery_cutoff": "2026-12-14T04:46:41Z",
+  "discovery": {
+    "inkling-2-mini-dflash": [
+      34,
+      "c6b238b7b97107f9befc9eed9594ea3f6f9f121401fdb95897febebab289d909"
+    ],
+    "inkling-2-mini-draft": [
+      11,
+      "1afa6bb5bc39458d6d139d752331d42c906d1511e181c2f7080dcd10a7c847fa"
+    ],
+    "inkling-2-mini-eagle": [
+      0,
+      "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    ],
+    "inkling-2-mini-mtp": [
+      59,
+      "6caaaaf7dd528bf10734b107af33b31043d6d38973b91a4ebeb5f9d7c0d0bde7"
+    ],
+    "inkling-dflash": [
+      36,
+      "7c5c6b671d938e51a6005639d15bad08154e9c590b4baa94683cd599c9f3c834"
+    ],
+    "inkling2-dflash": [
+      30,
+      "2ecc37a0ed227509fc9a906d62a3e9139b8c52ace0890dc3f9e47dd081e3283e"
+    ]
+  },
+  "target": {
+    "pin": "thinkingmachines/Inkling-2-Mini@fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "catalog": "971af2107391efcecf6fcd6416eb07501b98880791fb5c2c196e71848a322fdf",
+    "weights_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+    "tokenizer": {
+      "chat_template.jinja": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+      "special_tokens_map.json": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0",
+      "tiktoken/tokenizer.model": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8",
+      "tokenizer.json": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "tokenizer_config.json": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+    },
+    "head": {
+      "model.llm.embed.weight": {
+        "dtype": "BF16",
+        "shape": [
+          201024,
+          2304
+        ],
+        "data_offsets": [
+          991392,
+          927309984
+        ]
+      },
+      "model.llm.embed_norm.weight": {
+        "dtype": "BF16",
+        "shape": [
+          2304
+        ],
+        "data_offsets": [
+          927309984,
+          927314592
+        ]
+      },
+      "model.llm.unembed.weight": {
+        "dtype": "BF16",
+        "shape": [
+          201024,
+          2304
+        ],
+        "data_offsets": [
+          2292595872,
+          3218914464
+        ]
+      }
+    },
+    "valid_vocab": 200058,
+    "padded_vocab": 201024,
+    "output": "F32"
+  },
+  "draft": {
+    "pin": "incoai/Inkling-2-Mini-DFlash2@4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+    "license": "apache-2.0",
+    "declared_base": [
+      "thinkingmachines/Inkling-2-Mini"
+    ],
+    "weight_lfs": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+    "tensor_catalog": "c396af7db68eab1d70fbc3ce20ad52e1c26442a7e8d7a94c27ac4696d7a41290",
+    "descriptor": {
+      "architectures": [
+        "DFlash2DraftModel"
+      ],
+      "attention_bias": false,
+      "attention_dropout": 0.0,
+      "bos_token_id": null,
+      "dflash_config": {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "final_logit_softcapping": 30.0,
+        "mask_token_id": 200056,
+        "selector_rank": 256,
+        "selector_softcap_mode": "after_correction",
+        "selector_top_k": 16,
+        "target_layer_ids": [
+          5,
+          23,
+          41,
+          48
+        ]
+      },
+      "dtype": "bfloat16",
+      "eos_token_id": null,
+      "head_dim": 128,
+      "hidden_act": "silu",
+      "hidden_size": 2304,
+      "initializer_range": 0.02,
+      "intermediate_size": 6912,
+      "is_causal": false,
+      "layer_types": [
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention",
+        "sliding_attention"
+      ],
+      "max_position_embeddings": 1048576,
+      "max_window_layers": 5,
+      "model_type": "qwen3",
+      "num_attention_heads": 32,
+      "num_hidden_layers": 5,
+      "num_key_value_heads": 8,
+      "num_target_layers": 48,
+      "pad_token_id": null,
+      "rms_norm_eps": 1e-06,
+      "rope_parameters": {
+        "rope_theta": 10000.0,
+        "rope_type": "default"
+      },
+      "sliding_window": 2048,
+      "tie_word_embeddings": false,
+      "transformers_version": "5.12.1",
+      "use_cache": false,
+      "use_sliding_window": true,
+      "vocab_size": 201024
+    },
+    "authority": {
+      "training_target_revision": null,
+      "training_tokenizer_digest": null,
+      "training_head_digest": null,
+      "trainer_revision": null,
+      "export_run": null,
+      "paired_captures": null,
+      "paired_draft_outputs": null
+    }
+  },
+  "runtime_hypothesis": {
+    "ordered_sites": [
+      [
+        5,
+        5,
+        0,
+        5
+      ],
+      [
+        23,
+        11,
+        2,
+        29
+      ],
+      [
+        41,
+        17,
+        3,
+        47
+      ]
+    ],
+    "transform": "visit-input live partial before depth/message",
+    "terminal": [
+      48,
+      "final depth then learned norm"
+    ],
+    "dtype": "BF16",
+    "layout": [
+      "tokens",
+      9216
+    ]
+  },
+  "applicability": {
+    "prompt_lookup": "applicable-unqualified: exact trusted token copy; target verifier and transactions required",
+    "autoregressive": "inconclusive-unadmitted: no independently bound autoregressive proposer established",
+    "tree": "conditional-unqualified: candidate graph policy; require branch isolation and target law",
+    "bundled": "separate D1: not an external adapter or a D golden"
+  },
+  "history": [
+    {
+      "id": "4f9088ea66c21f2b99ed657d1941c306b03e84d2",
+      "title": "Mirror incoai-internal/Inkling-2-Mini-DFlash2@6ed24812d1fb",
+      "message": "",
+      "date": "2026-11-24T00:53:30.000Z"
+    },
+    {
+      "id": "51d7198ef16c84a77fbd2d21b664ff7e76d27d2f",
+      "title": "initial commit",
+      "message": "",
+      "date": "2026-11-24T00:53:25.000Z"
+    }
+  ],
+  "lineage": {
+    "initial.hub.json": [
+      "incoai/Inkling-2-Mini-DFlash2@51d7198ef16c84a77fbd2d21b664ff7e76d27d2f",
+      "ae5bea8c00335697c98ffe8c2034790971228099e2d27e65ab3e1d3aedb318eb"
+    ],
+    "redhat.target.json": [
+      "thinkingmachines/Inkling-2-Mini@c9d028302cd0f035fdf8e7e91f089a4ce94d2195",
+      "323e6095ada4ced5426d3b5dd2f5d482708655c795f1b8ab2af89fc9cdaba4ba"
+    ]
+  },
+  "sources": {
+    "incoai.README.md": {
+      "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/README.md",
+      "sha256": "e809da60c54b754707657585ef479981925cfc9a14d3d4fe5223189b354a8a91",
+      "reviewed_lines": "1-62"
+    },
+    "incoai.config.json": {
+      "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/config.json",
+      "sha256": "d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa",
+      "reviewed_lines": "1-58"
+    },
+    "incoai.sglang_inkling_dflash2.py": {
+      "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/sglang_inkling_dflash2.py",
+      "sha256": "14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50",
+      "reviewed_lines": "39-131"
+    },
+    "target.config.json": {
+      "url": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/resolve/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9/config.json",
+      "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+      "reviewed_lines": "text_config, mtp_config"
+    },
+    "P.inkling2-loop.cpp": {
+      "url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/3118aeab4c604f6a9bb958e0230b377101ae1357/src/models/inkling2-loop.cpp",
+      "sha256": "b5983c6ef955b54d35187933fb0295988997385a12d608c762eb67d06b473772",
+      "reviewed_lines": "84-122"
+    },
+    "T.modeling_inkling2_loop.py": {
+      "url": "https://raw.githubusercontent.com/huggingface/transformers/228fb4590c2bb124b01671631881fe1e2b120884/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py",
+      "sha256": "b4c72d82fcacb13b8d0b15e7d79a886212a0e2ad2fc00db95a9cb25c0aa07d9f",
+      "reviewed_lines": "937-952,1469-1554"
+    },
+    "M.dflash2.zig": {
+      "url": "https://raw.githubusercontent.com/ddalcu/mlx-serve/b0e52437536096902a49df6864194af9d32dd31f/src/plugins/inkling2/dflash2.zig",
+      "sha256": "ea1f532917143077aa436f2ed7528d879c49e5fa2d01dd48cc31fa14e70f4bcd",
+      "reviewed_lines": "1-10,145-150,547-655"
+    },
+    "M.config.zig": {
+      "url": "https://raw.githubusercontent.com/ddalcu/mlx-serve/b0e52437536096902a49df6864194af9d32dd31f/src/plugins/inkling2/config.zig",
+      "sha256": "68f4060e913ebfdaa1e6000eaefe6b3b15c9a39a75c068e9faff6ec8f7adc189",
+      "reviewed_lines": "304-353"
+    },
+    "S.model": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/inkling2.py",
+      "sha256": "9997cb15177eb92b021c8b44b843bd988adfd9fbe3f069dcc6c667dabd7e0418",
+      "reviewed_lines": "501-529,560-598,702-714"
+    },
+    "S.config": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/configs/inkling2.py",
+      "sha256": "f474685760229febdb91d13e33fbfa1db9b62625e00cf79b0f59db75b00fe520",
+      "reviewed_lines": "23-82,188-202,327-345"
+    },
+    "S.depth": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/inkling_common/inkling2_attn_res.py",
+      "sha256": "ccb4d6c85472f13d90018d252c0e4673de7aecc2cb6fc3ab4e90836e0b6bc0b6",
+      "reviewed_lines": "136-191"
+    },
+    "S.draft": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/models/dflash.py",
+      "sha256": "62791763f6125b01b8c20a220021c204e3660dc555430004109b9cdd9c8d537c",
+      "reviewed_lines": "1245-1257,1652-1673,1710-1799,1843-1875"
+    },
+    "S.pack": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/layers/aux_hidden_states.py",
+      "sha256": "29d2f3c202a8e870d1ff230462c32dc17703ecd935730982fc4e4068ccab06b7",
+      "reviewed_lines": "30-90"
+    },
+    "S.vocab": {
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang/1bbbc0f215a90eea26a6b3be968c0d20516f8457/python/sglang/srt/configs/inkling.py",
+      "sha256": "93e82c38f67e9906074617ed93dbbd05bf08ad8fb96ae08a0b4eedd5557f424e",
+      "reviewed_lines": "128-140"
+    },
+    "Z.card": {
+      "url": "https://raw.githubusercontent.com/z-lab/dflash/1a3834c3bcadca24a3b996ef102ec8dd957514a0/README.md",
+      "sha256": "9f006d231370598abad8876f59b5d9f6f0fbce20feb8d696c9de6a594d5a3163",
+      "reviewed_lines": "27-34,65-82"
+    },
+    "Z.model": {
+      "url": "https://raw.githubusercontent.com/z-lab/dflash/1a3834c3bcadca24a3b996ef102ec8dd957514a0/dflash/model.py",
+      "sha256": "a001a79f20a93bd911d79dacccb747e39971409926986e0372b54b3fab5e5bfd",
+      "reviewed_lines": "514-538,580-600,646-654"
+    },
+    "Forge.recipe": {
+      "url": "https://raw.githubusercontent.com/shanedertrain/photon-forge/989f976caf98ba31cf3e5114449c97b0fc9dd381/recipes/dflash2_wise_ft/README.md",
+      "sha256": "cd6903f43f87ddc16e6cb2255de1a19e071d7ddb4d9e060e8c9f56952dd0fcf1",
+      "reviewed_lines": "1-36"
+    },
+    "Forge.data": {
+      "url": "https://raw.githubusercontent.com/shanedertrain/photon-forge/989f976caf98ba31cf3e5114449c97b0fc9dd381/photon_forge/data/tap_dataset.py",
+      "sha256": "30732332ff40080b99ba64de1b7ab7f6af35b128f5eb6198858fb386454027c1",
+      "reviewed_lines": "45-63,91-107"
+    },
+    "Spec.core": {
+      "url": "https://raw.githubusercontent.com/vllm-project/speculators/9a74c673c42b8c255336bf0df4353c71b5b9bb6a/src/speculators/models/dflash2/core.py",
+      "sha256": "9113aa68f12a7911d5eafd1e929bb291a90ee213149678d669e5a4d1ac5907be",
+      "reviewed_lines": "32-67,93-124"
+    }
+  },
+  "samples": {
+    "fc.weight": {
+      "owner": "inco",
+      "rows": 4,
+      "range": [
+        207036992,
+        207110719,
+        989975616
+      ],
+      "sha256": "055678e4828b5948b7e9a4f72d9d48a871bc89f6ac9b0c83e9c73f0b81815c38"
+    },
+    "candidate_selector.hidden_projection.weight": {
+      "owner": "inco",
+      "rows": 256,
+      "range": [
+        8768,
+        1188415,
+        989975616
+      ],
+      "sha256": "0695e992a0844669f7e6149c13dcca8942f40831fbc9cbdf6e8a8ecaad270dcc"
+    },
+    "candidate_selector.predecessor_codebook": {
+      "owner": "inco",
+      "rows": 32,
+      "range": [
+        1188416,
+        1204799,
+        989975616
+      ],
+      "sha256": "371873368589bb95f86ededb98568c715f0f67df3e0272f32ebdbdc81786bc4f"
+    },
+    "candidate_selector.successor_codebook": {
+      "owner": "inco",
+      "rows": 32,
+      "range": [
+        104112704,
+        104129087,
+        989975616
+      ],
+      "sha256": "373b37f6e2603f73a9cb986219edabe1be127baa39381ddf4b3802a930ffb8da"
+    },
+    "model.llm.unembed.weight": {
+      "owner": "target",
+      "rows": 32,
+      "range": [
+        2292744288,
+        2292891743,
+        19526019168
+      ],
+      "sha256": "e21b58ad1df39497b5a584dbec697f66f315d8406ef959cb8a79b8d649dcce5b"
+    }
+  },
+  "diagnostic": {
+    "digests": {
+      "attention_inputs": "59a83156ee05a334f62ffcb3a2e96af53a43c909d2ac0919a278c00f25160603",
+      "bundled": "d82cc9a0f3f9ce1f6d1d91fa0513c8c7c2493b6631a572af12c55338dbe754a4",
+      "capture": "1c9f49052605626be8642e3c68975eeaadce814f8d08a08e95b9315dbe1f3776",
+      "depth": "96fe28aae71220f807ba1e5d2a3011034b1fe62741b173d38f05d9dd055a4130",
+      "output": "f898520b2629b9249379a374268ff5ea647995b31a1214fe1afd4fcb4c66643f",
+      "prior_pass": "11813c80af0726220e836c7fa84c1735853adddc25c29bd4863766791b55b8a5",
+      "projection": "4fec5ffba4cd4921e5ae73d9b0ae3aa61b9be48bf7859af351902a8094a604e0",
+      "selector": "cdae1117c7bfe414e48ebcd07dd1a8a6195a6496d4e435dd032c796991a78706",
+      "terminal": "54b32641e79bb400f439688311eb1a6a76c917b861e7a53ec5b5803095bcab76"
+    },
+    "witnesses": {
+      "selector/proposals": [
+        29,
+        13,
+        3,
+        2,
+        28,
+        1,
+        15
+      ],
+      "bundled/proposals": [
+        9,
+        21,
+        43,
+        58,
+        38,
+        37,
+        8
+      ],
+      "projection/projected": [
+        -7.689145088195801,
+        -1.7972517013549805,
+        -9.331235885620117,
+        6.1651811599731445
+      ],
+      "projection/swapped": [
+        -15.111907005310059,
+        2.434239149093628,
+        -11.14073371887207,
+        -4.847219467163086
+      ]
+    }
+  },
+  "candidates": {
+    "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Bare-Speed@b1d3fd59bb99423f0b4d0e010e26e413217e61d4": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
+        "thinkingmachines/Inkling-2-Mini",
+        "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed"
+      ],
+      "catalog": "508501b14d741221d71910ecaaaa3c08ca61b754a55da6ff6c3b649dca505996",
+      "files": 23,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Optimized-Speed@d73a45258188efa6aaeb6554f0baa51b0d4ea249": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
+        "thinkingmachines/Inkling-2-Mini",
+        "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed"
+      ],
+      "catalog": "106086bd9d18fa726b8f2fd7c427c058bfd4fbeced41ed61d7c77b81525d5ded",
+      "files": 21,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "0xroyce/Inkling-2-Mini-Cyber-MTPLX-Speed-Head4@38cec3cdf971fd469483af9d2b10d12b4484548c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "sergiogmn/Inkling-2-Mini-Cyber-GGUF",
+        "thinkingmachines/Inkling-2-Mini",
+        "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed"
+      ],
+      "catalog": "d62654b20f4665f884f5c477691bd81b57cac2d15d29f1b122aa6f1b4a8eafde",
+      "files": 23,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Aule14/Inkling-2-Mini-Unbound-v3-oQ4e-mtp@7e75c71918cf2c95e95d389aca510f1d9ec863a7": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "nokeepai/Inkling-2-Mini-Unbound"
+      ],
+      "catalog": "8c6f84403e120dcf9341ccd6e8c639331ab3c8f55f2b68b125e119abd341bc2a",
+      "files": 18,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "CanadaApollo6/Inkling-2-Mini-DFlash2@61fce00964ed141fdd3dc444b554df2c8887290d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "D-payload-also-present",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "df2838966261f80033cbac55c698b47e7add97ce23ab1e3e71592ac724134559",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "Chriserer/Inkling-2-Mini-Unbound-v3.1-DFlash2-Basalt@ac5f18abab4198bda8617e07ae5d43c689c44c5b": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "403ee7517c5029ae586027ec44679ca231453d2355ad61310f825824090c45c4",
+      "files": 3
+    },
+    "FastFlowLM/Inkling-2-Mini-DFlash2-NPU2@34bb2427cf5367b8806bd40d892fba70c0e2da5b": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "dfa22598dc1b0e31f55a8667717d3d0a8d717cbd7cdb177857bf82855d1e7df1",
+      "files": 8,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "Gs3s/Inkling-2-Mini-DFlash2@851b383333bf33291537f87cd2208832def02741": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "3f68fe8a7c12167428b75f7bd96b788f005ec80bef2fb2a7275453ec4e92c0a3",
+      "files": 6
+    },
+    "Jundot/Inkling-2-Mini-oQ2h-mtp@01914b94d049f799963d5c6c0e87a0543041e6ab": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "9cb9dfc7287c353919e70e5e3ef800ceb289fbcb53e47ffb447f02c1b4d6c36b",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Jundot/Inkling-2-Mini-oQ3h-mtp@d00694bfd51415293b8352dab2a31f06b8e7f3ee": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "49cbaab2c5718ec3e0ec5068129d8b84c9656d14c4cbb7aae85bd35d5061cae7",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Jundot/Inkling-2-Mini-oQ4h-mtp@b762e55e35b8fa0c83592f510dcd7a656e151e80": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "9c03663d859559203f0270e3708ca3a2047ca63e4016e34bf4d67a8f3789416d",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Lanilen/Inkling-2-Mini-Draft-Kit@05e9cb9ca641f9a1195287dfacb28644d8afdfa8": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "policy-files-only",
+      "license": "mit",
+      "base": null,
+      "catalog": "007292812924cc69484e995c822c481f268de6b70fca537283d0e7badb3decd2",
+      "files": 13
+    },
+    "Launch80/Inkling-2-Mini-DFlash2-SABER@1a30ba1c827a7e96234b242f6aaa525af96785e6": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "d0f49b31188c2c51eaef24fdfa2735f189e792287179ed427bb36755b68a517b",
+      "files": 160
+    },
+    "Maxrio/Inkling-2-Mini-DFlash2-FP8@ccf7a049caa6823c321bfc7f45753b078a1fd553": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "ff66a07d633b092def967e68a7024c3257dbb1d5019099b89898aedbcf326b4d",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "Morrowmake/Inkling-2-Mini-DFlash2-FITQ-6.00bpw-Morrowmake@c540e2bfd898f79359cc1a74e75c243f13839409": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "1442c81cd1e363374a6c8211afc108fb772bc422f17ef0393703106ec46d2b00",
+      "files": 7,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "NeosQ/Inkling-2-Mini-abliterated-MTPLX@57e74ce47653eedc1f94308bcb779848a6b7f8a0": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "orcarouter/Inkling-2-Mini-abliterated",
+      "catalog": "ff994313aee3387b03adaa4c71cb195ea65e16dfd74e908ab819536eeae0711d",
+      "files": 43,
+      "tokenizer_members": [
+        "12G/chat_template.jinja",
+        "12G/tiktoken/tokenizer.model",
+        "12G/tokenizer.json",
+        "12G/tokenizer_config.json",
+        "16G/chat_template.jinja",
+        "16G/tiktoken/tokenizer.model",
+        "16G/tokenizer.json",
+        "16G/tokenizer_config.json"
+      ]
+    },
+    "OrbitLabsCo/Inkling-2-Mini-DFlash2@2b3979570537b92e39b462dcebf3d64678805231": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "D-payload-also-present",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "5ee5c2c2d3d3c44fc5a2e39d4c13f97f7442fb800e1f07e706ac6e6c888d3a9c",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "RedHatAI/Inkling-2-Mini-speculator.dflash2-FP8@46f6c11cd08621cbdf68454d46fecc2fb46c921c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "redhat-unpinned-training-patches",
+      "license": null,
+      "base": "RedHatAI/Inkling-2-Mini-speculator.dflash2",
+      "catalog": "db1a82aa4550650d7f53be493dcf100d73d9f19ecd525a82089a7ab6792f5304",
+      "files": 17,
+      "aux_ids": [
+        0,
+        41,
+        42,
+        47,
+        48
+      ]
+    },
+    "RedHatAI/Inkling-2-Mini-speculator.dflash2@c7850bd1d133a5cf04af153df9c631ced4a838ee": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "redhat-unpinned-training-patches",
+      "license": null,
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "e2de4ee7fffa13068baba27f59ae5d37cfc486baad0ca8c70ebc1d68087583bc",
+      "files": 16,
+      "aux_ids": [
+        0,
+        41,
+        42,
+        47,
+        48
+      ]
+    },
+    "Shiftedx/Inkling-2-Mini-MTPLX-Native-Experts-Mixed-Abliteration-Experiment@04f3a3efac8eb2e4da20f4199fcc520ed8ac66fc": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "5e4cceef5059526821de6fa5c67d5d3b568cc3c503e850364a7407f392e542b8",
+      "files": 21,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Shiftedx/Inkling-2-Mini-MTPLX-Native-Experts-Mixed@a0c2e1b77ec55fc94f74b2ca12cf88330cf463e0": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "9cbc1b7d46e160e8fcad6deb42d41fadb04e982fbad211857b65a8ce1f7d0ccd",
+      "files": 21,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ4-mtp@d3a11dae23c3828c63ca900eeb42ed6f98f608a4": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "84d623701829b39f6413179b9c666f6353becbbc8d64a5298c20b66c5baf3ac1",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ6-mtp@53fd03f1a6edfc678de00ecf8f82adcf73c32378": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "db737987ffb5922418f0f29c9bed27f21a4959a31aac6950fea223041561aa59",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ8-mtp@72dbfe4a6156aacfc659f1e81bff81edb4c6f62c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "3ab9dfda147e3b4b28b52bc984748707939e9c82f764291d50b090b811818750",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Wa1k3r/Inkling-2-Mini-NVFP4exp-Q8-draft-LexiSuite-AIO-for-AMD-RDNA@b53d5bf1512ffdb6f685431af83c3c383111c678": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "other",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "f13747e8720474e713197b5a548f24e74a4b9a0413c01f76db8d7c45133fe342",
+      "files": 16
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed-FP16@8206326bd7c225a4ff68db72cb230035c98ddcff": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "7884b5d05ddce6aae9676209911a47fb282ac592938d99960797b879af81af91",
+      "files": 22,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Bare-Speed@388ab6d1b75ad2cecae0845a70a3e84227cf3d56": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "bba4783a15e837491ea1bed5743f5a9acb2553607447b646e2aefe71fa956179",
+      "files": 21,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality-FP16@f2c04ad855f60ba623acfa24a1c15a0d692066fd": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "14f9714c50de16a037e89ae200d0862accf9caa3cae7f5893ea2a90caa3be690",
+      "files": 19,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Quality@1ee9bded6a180953aae72654fc88110184172d53": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "112e9edaf587157598e017ed043eb05616040bda719a3945f5193814d619957d",
+      "files": 18,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed-FP16@f50873d770a4de15142a9af9cfd0950a834dfae5": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "40e63cc501ef510d5b27d7713ae7e3532f8f4847944902d685fcfe86344168b2",
+      "files": 22,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "Youssofal/Inkling-2-Mini-MTPLX-Optimized-Speed@b7570c070c17d2c148979ce2fb9404efa4760bd6": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "ddbd999181e756f0aa030c7c67d372755e5680134a1801c2b046b20e4d0fc0e6",
+      "files": 21,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "aicopilot-fr-2/Inkling-2-Mini-Uncensored-V6-Offload-Elite-mtp@faba07e3dc207136e845391c03cc50497aa28c7a": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "b21acc2b88029a0f2a0cc1b812963eee76443acc231eceef15f419db100f596a",
+      "files": 17,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "archmag3/Inkling-2-Mini-DSpark-drafter-selfdistill@7d93f7b588922d613757d28ba843a2ed10c09b3c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "altered-mtp",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "4794cbfc52d58ba2f8dadf4ba26a045f05a4797ec5428079e35497fc512f982b",
+      "files": 5
+    },
+    "audiohacking/Inkling-2-Mini-pi-oQ4e-mtp@a6741a7fa193537ede1d5ff3a8108648e8e5932d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "audiohacking/Inkling-2-Mini-pi",
+      "catalog": "8b28a0c3bdc7682d9d1079e08e656c1f75b4cb083b462c3db86d33e973a0e246",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored@28cd6433a062c435599af08d86fa163b5cc566df": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        "OpenUncensored/Inkling-2-Mini-Uncensored"
+      ],
+      "catalog": "96ff9b89854d7e6813e0cc1eaaee336c2fca5ce7c3c0ac4fd9877a711afd9b65",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "barozp/Inkling-2-Mini-MTPLX-3bit@f792735562f88e208086f593dc919d3ae4a1c450": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "barozp/Inkling-2-Mini-MLX-3bit",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "87b80d04851a175cdc1d083498874abed269bc240230463eee9e4ced21804d26",
+      "files": 17,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "barozp/Inkling-2-Mini-Uncensored-MTPLX-3bit@56fe0a289beca680a12f09ff8cacc028ea0b05e2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "barozp/Inkling-2-Mini-Uncensored-MLX-3bit",
+        "OpenUncensored/Inkling-2-Mini-Uncensored",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "e696fa819adb9c4d887b731843f8f92f54ad3d43aa594675f787c2613b66d4bd",
+      "files": 17,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "basecompute/Inkling-2-Mini-DFlash2@eeed9599afc26fccd3fac299ece4eb887640f867": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "59d00f2c1c0bd5efab6764bd45026c17e230d980b00087285e02355f9c6ab448",
+      "files": 4
+    },
+    "cambash23/Inkling-2-Mini-DFlash2-Global-L13@19d7b7034687acf99cbf95507e390ccdc2343370": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "altered-D-architecture",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini",
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "b779b8c4b2bb142ac881e37725010887ee5c6e2f50724c43a8fd6d24db381734",
+      "files": 7,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "cambash23/Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16@44888d448a5def6ab5a883f606e45fbae13bf203": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "altered-D-architecture",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "443555690aa48d423a6b91d728633dfba61ebb3df0d61c0a070b5a5bd1f974d7",
+      "files": 5,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "cowWhySo/Inkling-2-Mini-Uncensored-pi-oQ4-mtp@7a25a35c967c1ae39ecc5af665fcf4953fe3cf70": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ4-mtp",
+        "harness-hub/Inkling-2-Mini-pi-adapted-preview"
+      ],
+      "catalog": "f8b19944f90f7899181fde13e582b5ca93f8269c6be38e59b6e850193cd6ddfb",
+      "files": 18,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "cowWhySo/Inkling-2-Mini-Uncensored-pi-oQ8-mtp@00aa8ce7d74f7b091e823169f2cd04ef50e8ec58": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "TokenAI-zer/Inkling-2-Mini-Uncensored-oQ8-mtp",
+        "harness-hub/Inkling-2-Mini-pi-adapted-preview"
+      ],
+      "catalog": "6a643a4acf343af101e60fe73784f14aa060c7ae65abb2a4221ed8e98ebe239a",
+      "files": 18,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "cowWhySo/Inkling-2-Mini-pi-oQ3e-mtp@531e12407a1def9643429dec0ce2b98ba7e3acfa": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "mlx-community/Inkling-2-Mini-oQ3e-mtp",
+        "harness-hub/Inkling-2-Mini-pi-adapted-preview"
+      ],
+      "catalog": "f3509a9e2701a88bd8dc0d328423974cc6f7d8dc4c5cfba94a8a7a727d8590c9",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "cowWhySo/Inkling-2-Mini-pi-oQ4e-mtp@62537bc2d7616eb246cdd59895b7979fe4d2c4d2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+        "harness-hub/Inkling-2-Mini-pi-adapted-preview"
+      ],
+      "catalog": "af0f62686bfb2f800be6ebb1e50bc8177a5d778cf0f2126b1e619ea942360949",
+      "files": 17,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "diffbot/Inkling-2-Mini-DFlash2-DGX-Spark@6722a159ac4f5eebdd65729a6bfc179c4982d629": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "5f6cd7c9c176f831e7bc6af250143cd27b745e6fab349e68159a2a5843ec85e7",
+      "files": 812
+    },
+    "emee-ai/Inkling-2-Mini-DFlash2@c8559e12dfe80d7758dd05a0f49186044453b576": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "D-payload-also-present",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "d9af5bfb63716cedf64fded6f86ef00d9e78e73e1739b8100b07e247a0607ad4",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "emee-ai/Inkling-2-Mini-oQ4e-mtp@1f0dcf41bd6f0e47ba2a543cc5b6262cf559f9fc": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "32532b1abd605bb93bac776befb6f2ce7440db06a76e3c0cf25bb8f41f6a90df",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "ethanwtodd/Inkling-2-Mini-DFlash2-Q8_0-GGUF@0f5f662b8da9569064a0d1b469849e719d1dc50b": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "ea3281379ee10c7fb2e41601af265d64ace2cd630a178c52ff37b6abbd4b8f61",
+      "files": 3
+    },
+    "gufo-org/Inkling-2-Mini-DFlash2-GGUF@96e03104870e60b3ac1220ed24150bba9c4eb5a6": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "a363975b732b8fd9da0b650e5e600948528f78506a55dd7a4c016e22cf36ae67",
+      "files": 6
+    },
+    "hermitdave/Inkling-2-Mini-RCO-6.5bpw-mtp@8d9f8958f792f83da509e70219e6120427d56c5c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "10a3067ea95ea3bdd080ac99618c3037904cab1772976cc61b62e3426fc45b02",
+      "files": 22,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "incoai/Inkling-2-Mini-DFlash2@4f9088ea66c21f2b99ed657d1941c306b03e84d2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "D-runtime-only",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "d9af5bfb63716cedf64fded6f86ef00d9e78e73e1739b8100b07e247a0607ad4",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "inference-optimization/thinkingmachines-Inkling-speculator.dflash@b8f2de36f44d0c315ba3326d4b1b1e60855b5c76": {
+      "verdict": "incompatible",
+      "reason": "foreign-width6144",
+      "license": null,
+      "base": null,
+      "catalog": "80589f33115548e1dcd48dfbd7dada2d694f9d6367c5e7d4d5b370bb37374604",
+      "files": 4,
+      "aux_ids": [
+        2,
+        18,
+        30,
+        42,
+        54,
+        60
+      ]
+    },
+    "jayyun98/Inkling-2-Mini-Uncensored-DFlash2@65304745b85b8f707049d409e473f9a833a96605": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+      "catalog": "a105076524b81ef90c3dbf93fe3ee75ca536c89f3f0f14c5ea6eccc3c1ca359a",
+      "files": 2
+    },
+    "jknlsn/Inkling-2-Mini-oQ4e-mtp@93a1a5220db59746df231681ce5366c5599c6d21": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "13e2f5c47b7d7adb04afd80616ac1b540544c9a852206ea149eb2d998432edcd",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "jknlsn/Inkling-2-Mini-oQ8e-mtp@f4fb94d09fb60be576ca3aa50a28711d850130ab": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "06999b3fd7deb8710e28ee329852cd56adeb96e3100fde9e5242b96e82519cb3",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "joseveda/Inkling-2-Mini-REAP-E112-MTPLX@0d2b444800c219fc53fa4d48bc68b5051249239d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "joseveda/Inkling-2-Mini-REAP-E112",
+      "catalog": "3bedf31dd046315eb3c22648f3270b4355a3da07bb90e4430c6a869ea6864061",
+      "files": 19,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "joseveda/Inkling-2-Mini-REAP-E96-MTPLX@8e25c0849a582581038b12d20a4c5bcfa8fa5696": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "joseveda/Inkling-2-Mini-REAP-E96",
+      "catalog": "4782cc713f56a797a2b802106f8c2eca7cb6484e8538566fe746a79ad748fec6",
+      "files": 19,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "kr4ckhe4d/huihui-inkling-2-mini-abliterated-i8-u6e-dflash2-radiance@4b5794b9b0799936b98ab6219645c62a771516bc": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "huihui-ai/Huihui-Inkling-2-Mini-abliterated",
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "d8093b265c591068e5ef94760df93d6ff1351605c366c0543cb36dd49ac3029f",
+      "files": 5
+    },
+    "kr4ckhe4d/inkling-2-mini-i8-u6e-dflash2-radiance@82baaa4891bf1b7475c4f99b08048630a1fd673e": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini",
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "a2549597ef7e15adc68aab70933cd48143a9c53bb030cb2ee26e50a04303ed3f",
+      "files": 5
+    },
+    "loom-draft/bartowski-Inkling-2-Mini-loom@207031797d0ca9d2276326a8996ae9234154614c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "loom-package",
+      "license": "mit",
+      "base": "bartowski/Inkling-2-Mini-GGUF",
+      "catalog": "35c8cf237319ce682b5fb82cb3820d6c43dfe1889e4a19ec18db562b17f62f99",
+      "files": 16,
+      "tokenizer_members": [
+        "tokenizer.json"
+      ]
+    },
+    "loom-draft/bartowski-nokeepai_Inkling-2-Mini-Unbound-loom@08b5584a69766cb02c1f23985be697112f52dc33": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "loom-package",
+      "license": "mit",
+      "base": "bartowski/nokeepai_Inkling-2-Mini-Unbound-GGUF",
+      "catalog": "d2b8c9bb8493ac84ea46ff8641e2eb461857ae957e3afd2a98329b1e2b76ed90",
+      "files": 16,
+      "tokenizer_members": [
+        "tokenizer.json"
+      ]
+    },
+    "loom-draft/unsloth-Inkling-2-Mini-GGUF-loop-loom@00041f7497c2733c7397bb433ef48c05d4e6a652": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "loom-package",
+      "license": "mit",
+      "base": "unsloth/Inkling-2-Mini-GGUF",
+      "catalog": "d7591cb654943f632c2c162bc75472734f5714c215e00b3fbdd5ee68fbe41f8d",
+      "files": 18,
+      "tokenizer_members": [
+        "tokenizer.json"
+      ]
+    },
+    "loom-draft/unsloth-Inkling-2-Mini-loom@89aa8112a12e670afc5873e8d93deb03148c7af6": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "loom-package",
+      "license": "mit",
+      "base": "unsloth/Inkling-2-Mini-GGUF",
+      "catalog": "47ea5a699225f997d272b602d3786284beb8f193c56adcb1656b90d3c0803bd7",
+      "files": 18,
+      "tokenizer_members": [
+        "tokenizer.json"
+      ]
+    },
+    "loom-fun/Inkling-2-Mini-inco-dflash2-GGUF@d98614b0a05fd659af837454bb36abd2cf92eff4": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "a380034a094c7c7afddeda3ef4d8ffc4fa4f59c3e73794a515f70c16588218f5",
+      "files": 6
+    },
+    "magnitudedev/Inkling-2-Mini-DFlash2-GGUF@4f46d7792b40671c19cb464f9f0aa34606371823": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "09982ee2998c413e4de6b6856a659ce2f0dc5bf310fe65cc17198560439c85a9",
+      "files": 3
+    },
+    "maternion/Inkling-2-Mini-DFlash2-GGUF@376876d5c1a89df5d7987fa0c2bcbf125e920f3d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "47be6058c3e9ad6d1628adb07b70de9a9c40bc9869933b3eace51170361f3be4",
+      "files": 7
+    },
+    "mike2307/Inkling-2-Mini-Prime-oQ4e-mtp@364dd7c8cd363a156534d154072c55cee6153b5c": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": null,
+      "base": [
+        "nokeepai/Inkling-2-Mini-Prime"
+      ],
+      "catalog": "ef79bed1f17126d60dbf596b3f63d2e29ee06b3f044295e250d0ecd4b6051c1e",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "minseo25/2dsd-inkling-2-mini-varloop-dflash-drafter@22169bab5841bf1b65afcee0d5de59ca0a2c1d23": {
+      "verdict": "incompatible",
+      "reason": "foreign-varloop",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/TML-d24-varloop-research",
+      "catalog": "ab2a97d8b01f9131be0a3005e717c117675012cffbd61cc9630c524cafffe238",
+      "files": 6,
+      "tap_ids": [
+        2,
+        31,
+        36,
+        41,
+        46
+      ]
+    },
+    "minseo25/2dsd-inkling-2-mini-varloop-dflash2-drafter@30f34e6d24fc9b3538b9744cc7bf9ea2216f1721": {
+      "verdict": "incompatible",
+      "reason": "foreign-varloop",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/TML-d24-varloop-research",
+      "catalog": "143e582febea8a791411f3164bddfec1cb2d5fdbb69edfc144bfc7e67c075336",
+      "files": 6,
+      "tap_ids": [
+        2,
+        31,
+        36,
+        41,
+        46
+      ]
+    },
+    "minseo25/2dsd-inkling-2-mini-varloop-dspark-drafter@1ec048181db7949f49ca22f2fd1c72714a20ada7": {
+      "verdict": "incompatible",
+      "reason": "foreign-varloop",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/TML-d24-varloop-research",
+      "catalog": "b293826dbb320f9f683cc221779f4a60d0ba1bf71082627e518265fc2c70ee44",
+      "files": 6,
+      "tap_ids": [
+        2,
+        31,
+        36,
+        41,
+        46
+      ]
+    },
+    "mlx-community/Inkling-2-Mini-oQ2.5e-mtp@d4a4f3f555fdf6f06102de1865d07e8ac5effe6d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "094725bfd132319039580a11a27020294884160a27534dd7830dba6310760159",
+      "files": 14,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "mlx-community/Inkling-2-Mini-oQ3e-mtp@5552e32ec7a50fa8e9b0bfe2002aab72f8b78975": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "c351e2a076da622e7987d300bd895de7859ab206518f6e1414dd830dc576bd29",
+      "files": 14,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "mlx-community/Inkling-2-Mini-oQ4e-mtp@3eea042751cd296b7266628a8342c1749242e1fe": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "32532b1abd605bb93bac776befb6f2ce7440db06a76e3c0cf25bb8f41f6a90df",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "modal-labs/Inkling-NVFP4-DFlash@8ba841c58c594ef163520c8566644f66c93a230f": {
+      "verdict": "incompatible",
+      "reason": "foreign-width6144",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-NVFP4"
+      ],
+      "catalog": "469317b4e4d9ea98ba26bcbf3f28ed2d487e7eddaf1ea2a48119a00e0355ad41",
+      "files": 4,
+      "tap_ids": [
+        1,
+        17,
+        29,
+        41,
+        53,
+        59
+      ]
+    },
+    "munaikh/Inkling-2-Mini-Uncensored-AtomicChat-MTPLX-4bit@722dbcbd7e90d407502b05bbdaef863731356e4e": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "thinkingmachines/Inkling-2-Mini",
+        "AtomicChat/Inkling-2-Mini-Uncensored-GGUF"
+      ],
+      "catalog": "708a7bfb74b86c5576e3502f96ca3984862fc88284f5e7c303cf0f6269ab5613",
+      "files": 49,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "na0x2c6/Inkling-2-Mini-DFlash2-GGUF@e12c9c89cf07a2e063a7a95cc753165c662976d1": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "74aeb3dc2e82d05ec8f14eab53bba0bacfdd6cb3c296fd728a71eb491d989a44",
+      "files": 7
+    },
+    "parth-thakre/Inkling-2-Mini-DFlash2-EXL3-8.0bpw@b98b0818dbe67b03497495567f3bfa543ef4dc61": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "0daccdf4783a5745a36b7c86c750a4a6cb8cca0b65e87647fbe33af53b17acfc",
+      "files": 6,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3@cb45a3285a600bd37f0642ce13a00bb1ec9d0b69": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "091e21ba3765fd26099650df80107a86855dcb444011c74c1b55d134a444daf2",
+      "files": 7,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "robrrrrt/Inkling-2-Mini-oQ2h-mtp@caa898c26e36fa4362271a1da99187c7ef78f0b3": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "0b514b977d0f225192997d66cd66416f395627ba83b6526eccada2dc4ea3fa1b",
+      "files": 14,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "robrrrrt/Inkling-2-Mini-oQ3.5h-mtp@9afedf2182795a0b6531b6e6ebb890806995d3c2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "eb4f07fd3634f5ce1863796c1c84fb3b407d2cfd42fbb973b9095ac3b819da37",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "robrrrrt/Inkling-2-Mini-oQ6e-mtp@15f785899b67e726e1eb90b5b130492f7a0bb512": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "999422ce9e92efa457e78ae1892e28b8f5e518ff9abe4ecf7f229a7a392c77d1",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "sermonis-ai/Inkling-2-Mini-oQ4e-mtp@3a81fe76222153a55d9f4806498e8534eaab32a2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "73944a38d3b9eaf529a6dc12cd3f22a0ed265e4719b3d541582938e4c367b158",
+      "files": 18,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter@066145afce01614b6b4b57b6eabc355a9e90b905": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "altered-mtp",
+      "license": null,
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "7f3089d0c84f03384f659546e4994a1ae8efb301f252e79f62833a3e3b48d1ff",
+      "files": 8,
+      "tokenizer_members": [
+        "shortlist_freq_32k.npy"
+      ]
+    },
+    "slybase/Swift-Inkling-2-Mini-MXFP4-GPTQ-DFlash2@500ccb6da461238ba55d018e5e45428a3f9b9890": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "D-payload-also-present",
+      "license": "apache-2.0",
+      "base": [
+        "ukisai/Swift-Inkling-2-Mini"
+      ],
+      "catalog": "8be902c1b479edcb6e064d5f17e62eea2e11960d8fc6c45536667458feb87c53",
+      "files": 28,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tiktoken/tokenizer.model",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "strata-engine/Inkling-2-Mini-DFlash2@04ecd36faef74e696f0a7b6b3c119264442a6234": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "3f68fe8a7c12167428b75f7bd96b788f005ec80bef2fb2a7275453ec4e92c0a3",
+      "files": 6
+    },
+    "tfjack/Inkling-2-Mini-Uncensored-oQ6e-mtp@c22d08419f7bfb5015ea6383ea469f813425d855": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": null,
+      "base": null,
+      "catalog": "4d058d9540760f864f6460923f140680fbaa4c6944a027bb07d424be7a59ad1d",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "tfjack/Inkling-2-Mini-Uncensored-oQ8e-fp16-mtp@945cfdf8ad9bea7823abea88455799acb785913e": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": null,
+      "base": null,
+      "catalog": "1bee437f0822cc83ad5ef8fa7913f377953bd426c2acbf26cab4c99b18c73504",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "tfjack/Inkling-2-Mini-Uncensored-oQ8e-mtp@752abfa4ae0f7111069e4bbc36b3584be87d3630": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": null,
+      "base": null,
+      "catalog": "43472822709bafd5a272b2b65148d915a0dce5caab9a18b72541ebe292329a8e",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "theblackcat102/Inkling-2-Mini-oQ2.5e-mtp-emb3-head3@7fa913e544ff7e3e99b655a3f01dcffe31350d18": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "mlx-community/Inkling-2-Mini-oQ2.5e-mtp",
+      "catalog": "744da310ee20766e4b0edd19caeb5569336e1879dd4fdf584225686407f65a31",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "theblackcat102/Inkling-2-Mini-oQ2.5e-mtp-offload@f5ffd024d478708e7658dbc728be8d4e186f7ae1": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "34ee5bacd76819315040d76ef3c7a008bf87a6ae518012fa98e9b320c3d416ac",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "thoddnn/Inkling-2-Mini-oQ4e-mtp@737249fcf749b6a3cd53e7daed01519a088f63b7": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "32532b1abd605bb93bac776befb6f2ce7440db06a76e3c0cf25bb8f41f6a90df",
+      "files": 15,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "ufrik/Inkling-2-Mini-Dflash2-GGUF@ff37ba0f6cb12f53caf4fb88ad8289e9c2e1f303": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "unknown",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "77a6b5422122176517779d2afb47e0ed463823d63cd954cc895360cca6ca526c",
+      "files": 3
+    },
+    "unigilby/Inkling-2-Mini-DFlash2-SiOQ-L0-sm70@906cdb372a9121784e7cdd2a280152917c690ea9": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": "incoai/Inkling-2-Mini-DFlash2",
+      "catalog": "ffd91102c0cb6281d21955c31b1e6ebafc4b67f00c8dcca9d78fc0bb8d2a094f",
+      "files": 7,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "urakozz/Inkling-2-Mini-DFlash2-W4A16-g64-AutoRound@8844a79cdd01d2d6094d8abea416ab6346fee112": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-dflash-edition",
+      "license": "apache-2.0",
+      "base": [
+        "incoai/Inkling-2-Mini-DFlash2"
+      ],
+      "catalog": "51131a504e32daa06b6c0523bcaaa7a42a8f31702fb3b9f0515e0967bb998301",
+      "files": 5,
+      "tap_ids": [
+        5,
+        23,
+        41,
+        48
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Unbound-v3-oQ8e-mtp@e793ba5759f81b3368ed82f325f84324a32c0229": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "nokeepai/Inkling-2-Mini-Unbound",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "2abfec0584348d101bd0815fa4506c65d7310e773929ca87c46c8814e0b9d5a3",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Unbound-v3-pi-adapted-oQ8e-mtp@b4fe7ffa237f495754c3305f4f7f6201bdc0c181": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "nokeepai/Inkling-2-Mini-Unbound",
+        "harness-hub/Inkling-2-Mini-pi-adapted",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "31f4d8fd9fb23620e4b712c154846462f6cee75c21eed54912e07d30d5af952d",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Unbound-v3.1-codex-adapted-oQ8e-mtp@9c47084e0641621d3dc36fd7e2538cdb030b0ee8": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "nokeepai/Inkling-2-Mini-Unbound",
+        "harness-hub/Inkling-2-Mini-codex-adapted",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "4bb68a2a5977e73be46fb1e52a33b2d4ccdd912af036429a89787250cd4e1f65",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Unbound-v3.1-pi-adapted-oQ8e-mtp@87b2c1d56bb118f92835035d217b579b9245c2f6": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "nokeepai/Inkling-2-Mini-Unbound",
+        "harness-hub/Inkling-2-Mini-pi-adapted",
+        "thinkingmachines/Inkling-2-Mini"
+      ],
+      "catalog": "936932a3fe7154ca4e98566faf8b6af39e626d4f17ce9c3e0d638ba73e344c17",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Uncensored-oQ6e-mtp@8875a29a6135fe7d96462779055497f2bd70721f": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "e07dbbd5c22614e6b20a0a4d4cda8227d763da5528042467384804033f51925c",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-Uncensored-oQ8e-mtp@0d9b6dc8ed1b77a4436a72bf2f383639da301b23": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "catalog": "60fe6c0ca2d4fb47234953cef6c36d5b875eabb972cbf06775653fbb62f7e39a",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-oQ6e-mtp@7dfbddef3970bf2f258d58bd448481a2101109b9": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "336b5a01328d33248b3f50483e917a56060fc362a8e3b17d506173d3dbf9fef3",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vanch007/Inkling-2-Mini-oQ8e-mtp@a5e0776d10ba5f750d0b2dbe6f989c53596d261d": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "df1045526323c40a7ffbd59ea45576569ceb77aa775ff39c6c6ffaf9de4e3235",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "vaultai/Inkling-2-Mini-oQ4e-mtp@ae7b439cd2a93c4ebbd1a4bd83b966ada2146b48": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": "thinkingmachines/Inkling-2-Mini",
+      "catalog": "2ba52dc6bf1d49318022cd115b9650b2882f6f2665aef944df1df71feaeef026",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    },
+    "youtonghy/Huihui-Inkling-2-Mini-abliterated-oQ4e-mtp@fb96d56bd7692e5cb69fb6b788ce0a8ac920dad2": {
+      "verdict": "inconclusive-unadmitted",
+      "reason": "unbound-target-package",
+      "license": "apache-2.0",
+      "base": [
+        "huihui-ai/Huihui-Inkling-2-Mini-abliterated"
+      ],
+      "catalog": "bd33183f4b1d6130e98aab732bd24eaa1f651f64860e669830c7025a6bab8adf",
+      "files": 16,
+      "tokenizer_members": [
+        "chat_template.jinja",
+        "tokenizer.json",
+        "tokenizer_config.json"
+      ]
+    }
+  },
+  "scope": "Hub publication at each complete repo@revision pin, including all packaged editions. Catalog = SHA-256 of the compact sorted-key B1-normalized entire file inventory. License and base are declarations only. No matched training/export input/output pair established."
+}

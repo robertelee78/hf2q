@@ -52,10 +52,10 @@ pub(crate) fn deepseek41_target(
 }
 
 pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, UnsupportedModelArch> {
-    if deepseek41_target(config).map_err(|(_, reason)| UnsupportedModelArch {
-        observed: reason.to_owned(),
-    })? {
-        return Ok(ArchName::Deepseek41);
+    if crate::arch::entries::inkling2_loop::identifies(config) {
+        return Err(UnsupportedModelArch {
+            observed: crate::arch::entries::inkling2_loop::refusal("weight conversion or calibration"),
+        });
     }
     let model_type = config.get("model_type").and_then(|value| value.as_str());
     let architectures: Vec<&str> = config
@@ -63,6 +63,28 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
         .and_then(|value| value.as_array())
         .map(|values| values.iter().filter_map(|value| value.as_str()).collect())
         .unwrap_or_default();
+
+    // An experimental identity must never fall through to a conflicting
+    // legacy discriminator. It has a header inspector but no payload path.
+    let qwen4 = &crate::arch::entries::qwen4exp::ENTRY;
+    if model_type == Some(qwen4.model_type)
+        || architectures.contains(&qwen4.hf_architecture)
+        || config["text_config"]["model_type"] == "qwen4_moe_text"
+        || config["vision_config"]["model_type"] == "qwen4_moe_vision"
+    {
+        return Err(UnsupportedModelArch {
+            observed: format!(
+                "{} is catalog-only; use --experimental-catalog {} for local headers",
+                qwen4.model_type, qwen4.arch
+            ),
+        });
+    }
+
+    if deepseek41_target(config).map_err(|(_, reason)| UnsupportedModelArch {
+        observed: reason.to_owned(),
+    })? {
+        return Ok(ArchName::Deepseek41);
+    }
 
     if let Some(model_type) = model_type {
         let arch = match model_type {

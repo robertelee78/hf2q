@@ -185,6 +185,7 @@ fn public_record(record: &str) -> bool {
         "__fetch-hub-gguf",
         "__catalog-hub-gguf",
         "__verify-local-gguf",
+        "inkling-control",
         "source-teacher",
         "source-teacher-reference",
         "source-teacher-acceptance-verify",

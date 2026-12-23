@@ -196,6 +196,9 @@ fn quant_type_from_gguf(
     gguf: &mlx_native::gguf::GgufFile,
     display_path: &str,
 ) -> Result<QuantType> {
+    if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
+        anyhow::bail!(crate::arch::entries::inkling2_loop::refusal("serving"));
+    }
     let _ = display_path;
     Ok(gguf
         .metadata_u32("general.file_type")

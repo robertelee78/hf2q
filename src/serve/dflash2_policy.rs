@@ -2041,6 +2041,7 @@ fn resolve_with(
 ) -> Result<Selection> {
     let facts = {
         let gguf = crate::inference::gguf_storage::open(path)?;
+        super::qwen4_admission::require_ordinary_arch(gguf.metadata_string("general.architecture"))?;
         TargetFacts::read(
             &gguf,
             config.engine_mode,

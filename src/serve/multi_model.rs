@@ -110,6 +110,8 @@ use crate::core::hardware::HardwareProfile;
 /// next-to-the-GGUF lookup performed inside `LoadedModel::load`.
 #[derive(Clone, Default)]
 pub struct EngineConfig {
+    /// Local C2 preflight only. Never an ordinary pool quant or a serving route.
+    pub experimental_qwen4_ple: Option<crate::inference::models::qwen4exp::ple::Placement>,
     /// Stable operator-facing path for a model opened through a retained
     /// descriptor such as `/dev/fd/N`. The loader uses the descriptor for
     /// bytes while load telemetry continues to name this logical path.
@@ -442,6 +444,13 @@ impl LoadedPool {
     /// memory yet should still be allowed to fit, the pool's own
     /// accounting determines that).
     pub fn from_hardware(hw: &HardwareProfile) -> Self {
+        Self::with_capacity_and_budget(
+            DEFAULT_POOL_CAPACITY,
+            Self::configured_budget(hw.total_memory_bytes),
+        )
+    }
+
+    pub(super) fn configured_budget(physical_bytes: u64) -> u64 {
         // ADR-017 Closure iter-8 (2026-05-05): operator can override the
         // hardware-derived budget via `HF2Q_POOL_BUDGET_BYTES` (raw bytes
         // as a u64). Used by the stress smoke + production deployments
@@ -465,7 +474,7 @@ impl LoadedPool {
         // don't lose their server.
         if let Ok(s) = std::env::var("HF2Q_POOL_BUDGET_BYTES") {
             if let Ok(n) = s.parse::<u64>() {
-                return Self::with_capacity_and_budget(DEFAULT_POOL_CAPACITY, n);
+                return n;
             } else {
                 eprintln!(
                     "[ADR-017 iter-8] HF2Q_POOL_BUDGET_BYTES={s:?} did not \
@@ -473,7 +482,7 @@ impl LoadedPool {
                 );
             }
         }
-        Self::from_hardware_with(hw, DEFAULT_POOL_CAPACITY, DEFAULT_MEMORY_BUDGET_FRACTION)
+        Self::fraction_budget(physical_bytes, DEFAULT_MEMORY_BUDGET_FRACTION)
     }
 
     /// Same as [`Self::from_hardware`] with explicit capacity and
@@ -482,10 +491,16 @@ impl LoadedPool {
     /// 0.0 yields a zero-budget pool that refuses everything (matches
     /// `from_hardware_with(_, 0, _)` semantically).
     pub fn from_hardware_with(hw: &HardwareProfile, capacity_models: usize, fraction: f64) -> Self {
+        Self::with_capacity_and_budget(
+            capacity_models,
+            Self::fraction_budget(hw.total_memory_bytes, fraction),
+        )
+    }
+
+    fn fraction_budget(physical_bytes: u64, fraction: f64) -> u64 {
         let f = fraction.clamp(0.0, 1.0);
         // f64 → u64 with floor; never panics for finite f.
-        let budget = ((hw.total_memory_bytes as f64) * f).floor() as u64;
-        Self::with_capacity_and_budget(capacity_models, budget)
+        ((physical_bytes as f64) * f).floor() as u64
     }
 
     /// Capacity (number of distinct loaded models permitted).
@@ -1491,7 +1506,7 @@ impl<E> HotSwapManager<E> {
                 path: gguf_path.to_path_buf(),
                 source,
             })?;
-        let body_bytes = crate::inference::gguf_storage::resident_bytes(gguf_path)
+        let body_bytes = super::qwen4_admission::ordinary_body_bytes(gguf_path)
             .map_err(HotSwapError::LoaderFailed)?;
         // A file that cannot run is refused for that, whatever its size.
         self.loader.check(gguf_path).map_err(HotSwapError::LoaderFailed)?;
@@ -1537,6 +1552,8 @@ impl<E> HotSwapManager<E> {
         quant: QuantType,
         gguf_path: &Path,
     ) -> Result<AdmissionPlan, HotSwapError> {
+        super::qwen4_admission::require_ordinary_document(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
         let bytes_resident = self.resident_bytes_for(gguf_path, None)?;
         Ok(self.admission_plan(repo, quant, bytes_resident))
     }
@@ -1679,12 +1696,17 @@ impl<E> HotSwapManager<E> {
         gguf_path: &Path,
         config: &EngineConfig,
     ) -> Result<NonEvictingLoad<E>, HotSwapError> {
+        if config.experimental_qwen4_ple.is_some() {
+            return Err(self.qwen4_preflight(gguf_path, config));
+        }
         let k = pool_key(repo, quant);
         if let Some(existing) = self.engines.get(&k).cloned() {
             self.pool.touch(&k);
             return Ok(NonEvictingLoad::Resident(existing));
         }
 
+        super::qwen4_admission::require_ordinary_document(gguf_path)
+            .map_err(HotSwapError::LoaderFailed)?;
         let bytes_resident = self.resident_bytes_for(gguf_path, Some(config))?;
         let plan = self.admission_plan(repo, quant, bytes_resident);
         if !matches!(plan.outcome, AdmissionOutcome::FitsAlongside { .. }) {
@@ -1769,6 +1791,20 @@ impl<E> HotSwapManager<E> {
         self.load_or_get_from_authority(repo, quant, gguf_path, gguf_path, config)
     }
 
+    // C2 BF16 has no pool key. Decide before even an LRU hit or a proposed
+    // eviction: an unqualified load must never displace a running model.
+    fn qwen4_preflight(&self, path: &Path, config: &EngineConfig) -> HotSwapError {
+        let remaining = self
+            .pool
+            .memory_budget_bytes()
+            .saturating_sub(self.pool.total_resident_bytes());
+        HotSwapError::LoaderFailed(super::qwen4_admission::withhold(
+            path,
+            config,
+            Some(remaining),
+        ))
+    }
+
     /// Load through a retained descriptor path while publishing the stable
     /// operator path as the resident identity. This closes the pathname
     /// swap-and-restore window for structurally admitted manual artifacts
@@ -1783,6 +1819,9 @@ impl<E> HotSwapManager<E> {
         activation_path: &Path,
         config: &EngineConfig,
     ) -> Result<Arc<LoadedEngine<E>>, HotSwapError> {
+        if config.experimental_qwen4_ple.is_some() {
+            return Err(self.qwen4_preflight(activation_path, config));
+        }
         let k = pool_key(repo, quant);
 
         // Fast path: already loaded.  Touch the LRU and clone the Arc.
@@ -1790,6 +1829,11 @@ impl<E> HotSwapManager<E> {
             self.pool.touch(&k);
             return Ok(existing);
         }
+
+        // Only the retained activation authority may be reopened on a miss.
+        // The public descriptor can have changed since selection.
+        super::qwen4_admission::require_ordinary_document(activation_path)
+            .map_err(HotSwapError::LoaderFailed)?;
 
         // Slow path: load.  Read the file size FIRST so a missing GGUF
         // fails fast without driving the loader (which would itself

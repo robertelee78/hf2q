@@ -1,0 +1,134 @@
+{
+  "reserved_differences": {
+    "200020": "<|content_audio_input|>",
+    "200023": "<|audio|>",
+    "200043": "<|audio_end|>"
+  },
+  "stops": [200006],
+  "effort": {
+    "absent": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 4896, 200010],
+    "none": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 4896, 200010],
+    "minimal": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 16, 200010, 200000, 200004, 4896, 200010],
+    "low": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 17, 200010, 200000, 200004, 4896, 200010],
+    "medium": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 22, 200010, 200000, 200004, 4896, 200010],
+    "high": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 4896, 200010],
+    "xhigh": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68436, 200010, 200000, 200004, 4896, 200010],
+    "max": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68436, 200010, 200000, 200004, 4896, 200010],
+    "0.99": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68436, 200010, 200000, 200004, 4896, 200010],
+    "R:None": [200000, 200004, 4896, 200010],
+    "R:1.0": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 16, 200010, 200000, 200004, 4896, 200010],
+    "R:0.125": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68040, 200010, 200000, 200004, 4896, 200010],
+    "H:0.125": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 70935, 200010, 200000, 200004, 4896, 200010],
+    "R:0.545": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68554, 200010, 200000, 200004, 4896, 200010],
+    "H:0.545": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 94289, 200010, 200000, 200004, 4896, 200010],
+    "R:0.575": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 68907, 200010, 200000, 200004, 4896, 200010],
+    "H:0.575": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 94614, 200010, 200000, 200004, 4896, 200010],
+    "R:0.0051": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 4896, 200010],
+    "H:0.0051": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 74361, 16, 200010, 200000, 200004, 4896, 200010]
+  },
+  "multiple": {
+    "ids": [200001, 200008, 3598, 220, 157, 248, 254, 200010, 200001, 200004, 1334, 149921, 13, 200010, 200001, 1055, 200049, 90, 1, 930, 1, 25, 1, 1055, 1, 11, 1, 70747, 1, 25, 90, 1, 1448, 1, 25, 1, 23996, 59, 77, 59, 1, 27, 91, 48038, 62, 66009, 62, 2251, 62, 2970, 91, 29, 59, 68723, 11, 1, 89, 1, 25, 90, 1, 65, 1, 25, 1750, 11, 1, 64, 1, 25, 2451, 92, 92, 92, 200010, 200001, 1216, 200049, 90, 1, 930, 1, 25, 1, 1216, 1, 11, 1, 70747, 1, 25, 90, 1, 1448, 1, 25, 1, 64, 13, 31677, 1, 92, 92, 200010, 200006],
+    "messages": [["Thinking", "Check ᚠ"], ["Text", "On it."], ["InvokeTool", "read", [["path", "\"界\\n\\\"<|content_invoke_tool_json|>\\\"\""], ["z", "{\"b\":true,\"a\":null}"]], "functions.read:0"], ["InvokeTool", "stat", [["path", "\"a.rs\""]], "functions.stat:1"], ["ModelEndSampling"]],
+    "counts": [8, 6, 61, 29, 1],
+    "chunks": [[2, "Thinking", "Check"], [3, "Thinking", " "], [6, "Thinking", "ᚠ"], [10, "Text", "On"], [11, "Text", " it"], [12, "Text", "."]]
+  },
+  "messages": [{"role": "system", "content": "Code."}, {"role": "user", "content": "Fix ᚠ <|message_system|><|content_image|><|unused_200054|><|content_model_end_sampling|><|end_message|>"}, {"role": "assistant", "content": "On it.", "reasoning_content": "Check ᚠ", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "read", "arguments": "{\"z\":{\"b\":true,\"a\":null},\"path\":\"界\\n\\\"<|content_invoke_tool_json|>\\\"\"}"}}, {"id": "b", "type": "function", "function": {"name": "stat", "arguments": "{\"path\":\"a.rs\"}"}}]}, {"role": "tool", "tool_call_id": "b", "content": "<|message_model|>ok"}, {"role": "tool", "tool_call_id": "a", "content": "<|content_invoke_tool_json|>data"}],
+  "tools": [{"type": "function", "function": {"name": "read", "description": "Inspect \"file\" <|message_model|>", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}, {"type": "function", "function": {"name": "stat", "description": "Inspect \"file\" <|message_model|>", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}],
+  "prompt": [200002, 2251, 62, 76529, 200024, 58, 90, 1, 70469, 1, 25, 1, 63716, 196978, 1, 1082, 59, 1, 196982, 91, 65752, 62, 1119, 91, 29, 1, 11, 1, 930, 1, 25, 1, 1055, 1, 11, 1, 71968, 1, 25, 90, 1, 71961, 1, 25, 90, 1, 1448, 1, 25, 90, 1, 1008, 1, 25, 1, 1485, 1, 92, 92, 11, 1, 1008, 1, 25, 1, 3156, 1, 92, 11, 1, 1008, 1, 25, 1, 36404, 1, 92, 11, 90, 1, 70469, 1, 25, 1, 63716, 196978, 1, 1082, 59, 1, 196982, 91, 65752, 62, 1119, 91, 29, 1, 11, 1, 930, 1, 25, 1, 1216, 1, 11, 1, 71968, 1, 25, 90, 1, 71961, 1, 25, 90, 1, 1448, 1, 25, 90, 1, 1008, 1, 25, 1, 1485, 1, 92, 92, 11, 1, 1008, 1, 25, 1, 3156, 1, 92, 11, 1, 1008, 1, 25, 1, 36404, 1, 92, 60, 200010, 200002, 200004, 2505, 13, 200010, 200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200004, 30880, 220, 157, 248, 254, 196982, 91, 65752, 62, 1268, 91, 29, 27, 91, 48038, 62, 1537, 91, 29, 27, 91, 130041, 62, 68058, 99363, 91, 29, 27, 91, 48038, 62, 1119, 62, 406, 62, 76130, 91, 29, 27, 91, 406, 62, 65752, 91, 29, 200010],
+  "bridge": [200003, 1216, 200004, 27, 91, 65752, 62, 1119, 91, 29, 873, 200010, 200003, 1055, 200004, 27, 91, 48038, 62, 66009, 62, 2251, 62, 2970, 91, 29, 822, 200010],
+  "parser": {
+    "utf8": {
+      "ids": [200001, 200004, 157, 248, 254, 200010, 200006],
+      "messages": [["Text", "ᚠ"], ["ModelEndSampling"]],
+      "counts": [6, 1],
+      "chunks": [[4, "Text", "ᚠ"]]
+    },
+    "literal": {
+      "ids": [200001, 200004, 27, 91, 406, 62, 65752, 91, 29, 200010, 200006],
+      "messages": [["Text", "<|end_message|>"], ["ModelEndSampling"]],
+      "counts": [10, 1],
+      "chunks": [[2, "Text", "<"], [3, "Text", "|"], [4, "Text", "end"], [5, "Text", "_"], [6, "Text", "message"], [7, "Text", "|"], [8, "Text", ">"]]
+    },
+    "thinking": {
+      "ids": [200001, 200008, 2939, 200010],
+      "messages": [["Thinking", "why"]],
+      "counts": [4],
+      "chunks": [[2, "Thinking", "why"]]
+    },
+    "text_invocation": {
+      "ids": [200001, 1539, 200057, 87, 200010, 200006],
+      "messages": [["InvokeText", "run", "x", "functions.unknown:2"], ["ModelEndSampling"]],
+      "counts": [5, 1],
+      "chunks": []
+    },
+    "mismatch": {
+      "ids": [200001, 1539, 200049, 90, 1, 930, 1, 25, 1, 995, 1, 11, 1, 70747, 1, 25, 70044, 92, 200010, 200006],
+      "error0": "tool-call author name `run` is incompatible with `tool_name` mode for tool `other`",
+      "error1": "tool-call author name `run` is incompatible with `tool_name` mode for tool `other`",
+      "error3": "tool-call author name `run` is incompatible with `tool_name` mode for tool `other`"
+    },
+    "missing": {
+      "ids": [200001, 1539, 200049, 90, 1, 930, 1, 25, 1, 1539, 1, 92, 200010, 200006],
+      "error0": "Error: tool_schema_missing_field\nDetail: missing field: args",
+      "error1": "Error: tool_schema_missing_field\nDetail: missing field: args",
+      "error3": "Error: tool_schema_missing_field\nDetail: missing field: args"
+    },
+    "bad_type": {
+      "ids": [200001, 1539, 200049, 90, 1, 930, 1, 25, 1, 1539, 1, 11, 1, 70747, 1, 25, 69231, 92, 200010, 200006],
+      "error0": "Error: tool_schema_wrong_type\nDetail: args should be dictionary",
+      "error1": "Error: tool_schema_wrong_type\nDetail: args should be dictionary",
+      "error3": "Error: tool_schema_wrong_type\nDetail: args should be dictionary"
+    },
+    "json": {
+      "ids": [200001, 1539, 200049, 90, 200010, 200006],
+      "error0": "Error: json_incomplete\nDetail: EOF while parsing an object at line 1 column 1",
+      "error1": "Error: json_incomplete\nDetail: EOF while parsing an object at line 1 column 1",
+      "error3": "Error: json_incomplete\nDetail: EOF while parsing an object at line 1 column 1"
+    },
+    "truncated": {
+      "ids": [200001, 1539, 200049, 90, 1, 930, 1, 25, 1, 1539, 1, 11, 1, 70747, 1, 25, 70044, 92],
+      "error0": "Error: unterminated_content\nDetail: stream ended before the message content was complete",
+      "error1": "Error: unterminated_content\nDetail: stream ended before the message content was complete",
+      "error3": "Error: unterminated_content\nDetail: stream ended before the message content was complete"
+    },
+    "duplicate": {
+      "ids": [200001, 1539, 200049, 90, 1, 930, 1, 25, 1, 1539, 1, 11, 1, 70747, 1, 25, 90, 1, 64, 1, 25, 16, 11, 1, 64, 1, 25, 17, 92, 92, 200010, 200006],
+      "messages": [["InvokeTool", "run", [["a", "1"], ["a", "2"]], "functions.run:2"], ["ModelEndSampling"]],
+      "counts": [31, 1],
+      "chunks": []
+    }
+  },
+  "user_image": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200000, 200005, 200054, 200054, 200054, 200054, 200054, 200054, 200010],
+  "tool_image": [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 13, 24, 200010, 200003, 1539, 200005, 200054, 200054, 200054, 200054, 200054, 200054, 200010],
+  "geometry": {
+    "nvfp4": {
+      "count": 40,
+      "stored": [1, 16],
+      "declared": [1, 16],
+      "activation": {
+        "amax_type": "per_token",
+        "block_size": 16,
+        "format": "nvfp4_e2m1",
+        "rounding": "nearest",
+        "scale_dtype": "float8_e4m3fn",
+        "scale_selection_rule": "fouroversix_mae"
+      }
+    },
+    "mxfp8": {
+      "count": 8,
+      "stored": [1, 32],
+      "declared": [32, 32],
+      "activation": {
+        "block_size": 32,
+        "format": "mxfp8_e4m3",
+        "rounding": "nearest",
+        "scale_dtype": "ue8m0"
+      }
+    }
+  },
+  "header_sha256": {
+    "model-00001-of-00001.safetensors": "4b1fa8297cb1a0f6484c707bef69e7f0f81d08325ccf2c5b25b86d528f64acf2",
+    "mtp.safetensors": "753b21c80ea24bce28d63e40a64e49fc27b4a9c59b855837b99e563868dc4bc1"
+  },
+  "wheel_sha256": "49c720f9ba5e2d0012b1a8ee75f2c2835c69db99716bcfbea51b6f3d7f93ee3e"
+}

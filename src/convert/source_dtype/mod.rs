@@ -3,9 +3,8 @@
 //!
 //! `F32 / F16 / BF16` live in `core::mlx_safetensors_loader::read_floats_to_f32`
 //! (they're elementwise and shared with the runtime loader). This
-//! module hosts the per-format dequantizers that the runtime path does
-//! NOT need: today, just `float8_e4m3fn` for MiniMax-M2.7 / DeepSeek-V3
-//! / other FP8-quantized HF releases.
+//! module also hosts source-preserving expert repackers. Packed expert
+//! rows and their scale companions must travel together.
 //!
 //! Per ADR-033 Decision §"FP8 source-dtype auto-detect": when
 //! `config.json::quantization_config.quant_method == "fp8"`, the
@@ -16,4 +15,5 @@
 //! native F32/BF16 directly (no FP8 dequant needed).
 
 pub mod fp8;
+pub mod inkling;
 pub mod mxfp4;

@@ -76,6 +76,7 @@ struct HubMetadataResponse {
 }
 
 mod gguf_probe;
+pub(crate) mod qwen4;
 mod resolution;
 pub(crate) mod gguf_set;
 mod catalog_wire;
@@ -763,11 +764,17 @@ pub fn resolve_hub_gguf_catalog(
 pub fn resolve_native_source_plan(
     reference: HfModelReference,
 ) -> Result<NativeSourcePlan, DownloadError> {
+    resolve_native_source_plan_in(reference, &resolve_hf_cache_dir())
+}
+
+fn resolve_native_source_plan_in(
+    reference: HfModelReference,
+    cache_dir: &Path,
+) -> Result<NativeSourcePlan, DownloadError> {
     if reference.filename().is_some() {
         return Err(DownloadError::FileReferenceUnsupported);
     }
-    let cache_dir = resolve_hf_cache_dir();
-    let api = build_hub_api(&cache_dir, false)?;
+    let api = build_hub_api(cache_dir, false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
     let repo = hub_model_repo(&api, resolved.repo_id());
     // Metadata is a bounded first stage: establish every exact extent and
@@ -775,7 +782,7 @@ pub fn resolve_native_source_plan(
     // intentionally not counted again in the weight/output preflight; the
     // subsequent free-space measurement already reflects those bytes.
     let metadata_records =
-        resolve_source_metadata_records(&api, &repo, &resolved, &inventory, &cache_dir)?;
+        resolve_source_metadata_records(&api, &repo, &resolved, &inventory, cache_dir)?;
     let (total_metadata_bytes, _uncached_metadata_bytes) = checked_inventory_extents(
         metadata_records
             .iter()
@@ -784,17 +791,17 @@ pub fn resolve_native_source_plan(
     )?;
     admit_and_stage_native_metadata(
         resolved.repo_id(),
-        &cache_dir,
+        cache_dir,
         &metadata_records,
         None,
         |records| stage_native_source_metadata(&repo, &resolved, records),
     )?;
-    let weight_records = resolve_source_weight_records(
-        &api, &repo, &resolved, &inventory, &cache_dir,
-    )?
-    .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
-        reason: "repository has no supported model.safetensors source inventory".into(),
-    })?;
+    let weight_records =
+        resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir)?.ok_or_else(
+            || DownloadError::InvalidRepositoryInventory {
+                reason: "repository has no supported model.safetensors source inventory".into(),
+            },
+        )?;
     let (total_weight_bytes, uncached_weight_bytes) = checked_inventory_extents(
         weight_records
             .iter()
@@ -831,8 +838,13 @@ fn resolve_source_metadata_records(
     inventory: &BTreeSet<String>,
     cache_dir: &Path,
 ) -> Result<Vec<(String, ShardIntegrity, bool)>, DownloadError> {
-    let mut records = Vec::new();
-    for filename in initial_download_files(inventory)? {
+    let filenames = if resolved.repo_id() == qwen4::REPOSITORY {
+        qwen4::NATIVE_METADATA.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        initial_download_files(inventory)?
+    };
+    let mut records = Vec::with_capacity(filenames.len());
+    for filename in filenames {
         let record = fetch_expected_file_metadata(api, repo, resolved, &filename)?;
         let cached = cached_hub_file_path(
             cache_dir,
@@ -938,6 +950,9 @@ fn resolve_source_weight_records(
     } else {
         return Ok(None);
     };
+    if resolved.repo_id() == qwen4::REPOSITORY {
+        qwen4::check_index(&required)?;
+    }
 
     let mut records = Vec::new();
     for filename in required {
@@ -3178,12 +3193,14 @@ fn resolve_with_api(
         .requested_revision()
         .unwrap_or_else(|| default_revision_for(reference.repo_id()))
         .to_owned();
+    qwen4::check_request(reference.repo_id(), &requested_revision)?;
     let lookup_repo = hub_model_repo(api, reference.repo_id());
     let repo_info = lookup_repo
         .info()
         .revision(requested_revision.clone())
         .send()
         .map_err(|error| map_hub_repository_error(error, reference.repo_id()))?;
+    qwen4::check_publisher(reference.repo_id(), &repo_info.id, repo_info.card_data.as_ref())?;
     let returned_sha = repo_info
         .sha
         .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
@@ -3221,13 +3238,17 @@ fn fetch_expected_file_metadata(
         },
         "Authenticated immutable Hugging Face file metadata"
     );
-    validate_file_metadata(
+    let record = validate_file_metadata(
         filename,
         resolved.revision(),
         &metadata.commit_hash,
         &metadata.etag,
         metadata.file_size,
-    )
+    )?;
+    if resolved.repo_id() == qwen4::REPOSITORY {
+        qwen4::check_record(&record)?;
+    }
+    Ok(record)
 }
 
 fn require_native_xet_payload(filename: &str, xet_hash: Option<&str>) -> Result<(), DownloadError> {
@@ -3253,6 +3274,9 @@ pub(crate) fn fetch_selected_hub_integrity(
     filenames: &[String],
 ) -> Result<Vec<ShardIntegrity>, DownloadError> {
     let reference = HfModelReference::parse(repo_id, Some(revision))?;
+    if repo_id == qwen4::REPOSITORY {
+        qwen4::check_local_selection(filenames)?;
+    }
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, _) = resolve_with_api(&api, reference)?.into_download_parts();
     let repo = hub_model_repo(&api, repo_id);
@@ -3540,6 +3564,8 @@ pub(super) fn metadata_size_cap(filename: &str) -> Option<u64> {
 pub(super) fn default_revision_for(repo_id: &str) -> &'static str {
     if repo_id == QWEN38_REPOSITORY_ID {
         QWEN38_ACCEPTED_REVISION
+    } else if repo_id == qwen4::REPOSITORY {
+        qwen4::REVISION
     } else {
         DEFAULT_HF_REVISION
     }
