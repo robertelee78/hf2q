@@ -1,7 +1,8 @@
 //! An empty native thought has no representation in returned chat history.
 //! The next rendered turn can echo ASSISTANT but not the following THINK.
-//! Keep that live boundary, not a second committed checkpoint. The pending
-//! undo borrows only unused bytes of the K1 grant and dies with this turn.
+//! Keep that live boundary, not a second committed checkpoint. Cue capture
+//! borrows only unused bytes of the K1 grant. Deferred persistence may retain
+//! the prompt journal under the same charge until the next lane mutation.
 use super::*;
 use crate::core::inkling_encoding::{ASSISTANT, END, THINK};
 

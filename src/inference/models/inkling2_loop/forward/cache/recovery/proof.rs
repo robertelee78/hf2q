@@ -21,7 +21,6 @@ use std::{
 
 mod cases;
 mod projected;
-mod recorded;
 
 const PRIME: usize = 1023;
 const END: usize = PRIME + 128;
@@ -327,9 +326,6 @@ fn converted_recovery() -> Result<()> {
     );
     let log = File::create_new(root.join("recovery.jsonl"))?;
     let mut evidence = Evidence { root, log };
-    if let Some(recording) = env::var_os("HF2Q_INKLING_G3_RECORDING") {
-        return recorded::run(&mut evidence, Path::new(&recording));
-    }
     let model = PathBuf::from(env::var("HF2Q_INKLING_C2")?);
     let source = PathBuf::from(env::var("HF2Q_INKLING_SOURCE")?);
     let tok = InklingTokenizer::load(&source)?;

@@ -112,15 +112,11 @@ def task_output(receipt, client, turn, stdout):
             'assistants': assistants, 'tools': tools}
 
 
-def run_task_turn(client, binary, turn, timeout, *, after=None, evidence_name=None):
-    """Run a frozen step; an explicit predecessor permits a genuine post-restart repeat."""
+def run_task_turn(client, binary, turn, timeout):
+    """Same confined argv as run_turn; resume genuine persisted state, not oracle receipts."""
     require(-1 <= turn < len(TURNS), 'invalid task turn')
-    require(after is None or turn >= 0, 'bootstrap cannot resume a predecessor')
     root = Path(client['root'])
-    label = evidence_name if evidence_name is not None else ('bootstrap' if turn < 0 else f'{turn:02}')
-    require(isinstance(label, str) and Path(label).parts == (label,) and label not in ('.', '..'),
-            'evidence name must be one relative component')
-    evidence = root / 'turns' / label
+    evidence = root / 'turns' / ('bootstrap' if turn < 0 else f'{turn:02}')
     require(str(binary.resolve()) == client['binary'] and
             list(file_identity(binary.stat())) == client['file_identity'], 'client binary changed')
     check_controls(client)
@@ -128,8 +124,7 @@ def run_task_turn(client, binary, turn, timeout, *, after=None, evidence_name=No
             '--thinking', client['thinking'], '--session-dir', client['session_dir']]
     before = _session_files(client)
     if turn >= 0:
-        previous = after if after is not None else (
-            'turns/' + ('bootstrap' if turn == 0 else f'{turn - 1:02}') + '/a1-receipt.json')
+        previous = 'turns/' + ('bootstrap' if turn == 0 else f'{turn - 1:02}') + '/a1-receipt.json'
         prior = loads(safe_bytes(root, previous))
         require(prior['valid'] and before == prior['session_files_after'], 'previous A1 failure/session changed')
         argv += ['--resume', str(_session_path(client))]
@@ -141,8 +136,6 @@ def run_task_turn(client, binary, turn, timeout, *, after=None, evidence_name=No
     # receipt.json is the original confined process receipt: never rewritten or cleared.
     receipt = dict(original, valid=False, turn=turn, session_id=client['session_id'],
                    session_files_before=before, process_receipt_sha256=digest(evidence / 'receipt.json'))
-    if after is not None:
-        receipt['resumed_from'] = previous
     try:
         receipt.update(task_output(original, client, turn, evidence / 'stdout.bin'))
         check_controls(client)

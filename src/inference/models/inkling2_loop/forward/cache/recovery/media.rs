@@ -195,7 +195,10 @@ impl Recovery {
         };
         (
             matched.min(ids.len().saturating_sub(1)),
-            self.committed.is_none(),
+            self.committed.as_ref().is_none_or(|ledger| {
+                !ledger.current(t)
+                    && (!Rc::ptr_eq(&ledger.lineage, &t.state.lineage) || ledger.anchor.is_none())
+            }),
         )
     }
 

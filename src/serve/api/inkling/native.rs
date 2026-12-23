@@ -31,8 +31,8 @@ fn archive(args: &InklingControlArgs) -> Result<Option<Archive>> {
     Ok(Some(Archive::open(root, budget, archive_key(root, key)?)?))
 }
 
-// Resolve an absent destination without creating it: `info` validates the
-// same key/root policy as serve while remaining a read-only preview.
+// Resolve an absent destination without creating it, including for the
+// source control's explicit outside-the-archive key check.
 fn archive_root(path: &std::path::Path) -> Result<std::path::PathBuf> {
     match path.canonicalize() {
         Ok(path) => {
@@ -100,34 +100,11 @@ impl TokenRecord<'_> {
             writer.write_all(b"\n")?;
             writer.flush()?;
         }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            // Ordinary diagnostics deliberately exclude the source control's
-            // optional numerical header evidence. Borrow IDs, never clone them.
-            #[derive(serde::Serialize)]
-            struct Record<'a> {
-                kind: &'static str,
-                id: &'a str,
-                stage: &'static str,
-                ids: &'a [u32],
-                cached: usize,
-                terminal: Option<u32>,
-                recovery: Option<Receipt>,
-            }
-            let record = Record {
-                kind: "tokens",
-                id: self.id,
-                stage: self.stage,
-                ids: self.ids,
-                cached: self.cached,
-                terminal: self.terminal,
-                recovery: self.recovery,
-            };
-            tracing::debug!(inkling_record = %serde_json::to_string(&record)?, "Inkling execution");
-        }
         Ok(())
     }
 }
 
+mod private_key;
 mod public;
 mod schedule;
 pub(crate) use public::{generate_public, info_public, serve_public};

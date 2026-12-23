@@ -131,9 +131,10 @@ def exercise(api, previous, runtime):
         more = root + [answer, user('Repeat the same digit and nothing else.')]
         second, live, sig = send(more, session, '4', None, False)
         # Empty thoughts are rolled back to the canonical ASSISTANT cue.
-        # Otherwise the terminal decision is sampled but has no cache row.
-        check(initial[1] and initial[1][-1] == initial[3], 'missing unconsumed terminal')
-        consumed = initial[1][:1] if initial[1][:3] == EMPTY_THOUGHT else initial[1][:-1]
+        # Otherwise all recorded IDs were consumed; the unconsumed terminal
+        # decision is a separate field, not the last recorded generated ID.
+        check(initial[1], 'missing consumed generation')
+        consumed = initial[1][:1] if initial[1][:3] == EMPTY_THOUGHT else initial[1]
         prior = initial[0] + consumed
         lcp = next((i for i, (a, b) in enumerate(zip(prior, sig[0])) if a != b),
                    min(len(prior), len(sig[0])))
