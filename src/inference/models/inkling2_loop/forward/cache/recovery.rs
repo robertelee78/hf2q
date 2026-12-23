@@ -225,6 +225,14 @@ impl Recovery {
             )
     }
 
+    /// What an image from the disk may take beside the saved positions.
+    fn staging_quota(&self, t: &Target<'_>, pending: usize) -> usize {
+        let retained = self.committed.as_ref().map_or(0, |l| {
+            l.anchor.as_ref().map_or(0, Anchor::bytes) + l.trail_bytes()
+        });
+        self.payload_quota(t, pending).saturating_sub(retained)
+    }
+
     /// Before moving this session off its slot, callers can also persist the
     /// live (post-decode) boundary. Never spill a cancelled request's writes.
     pub fn spill(&self, t: &Target<'_>) -> Result<bool> {
@@ -375,12 +383,7 @@ impl Recovery {
         let Some(archive) = &self.archive else {
             return Ok(false);
         };
-        let retained = self.committed.as_ref().map_or(0, |l| {
-            l.anchor.as_ref().map_or(0, Anchor::bytes) + l.trail_bytes()
-        });
-        let quota = self
-            .payload_quota(t, input.media.len())
-            .saturating_sub(retained);
+        let quota = self.staging_quota(t, input.media.len());
         let found = match archive.find(t, &self.identity, session, input, quota, minimum) {
             Ok(found) => found,
             Err(err) => {
@@ -447,7 +450,7 @@ impl Recovery {
             (Some(archive), Some(session)) if self.deferred && source != Source::Cold => {
                 archive.holds_more(t, &self.identity, session, input, held)
             }
-            _ => false,
+            _ => None,
         };
         match source {
             Source::Live => (),
@@ -482,19 +485,16 @@ impl Recovery {
             }
             Source::Disk => unreachable!(),
         }
-        // Keep the validated position *installed* as the fallback, and its
-        // ledger until a candidate from the disk has really replaced it.
-        if ahead || (spilled && source == Source::Ancestor) {
+        // Keep the validated position *installed* as the fallback. Its ledger
+        // stays too, unless the candidate only fits in the room it takes.
+        if ahead.is_some() || (spilled && source == Source::Ancestor) {
+            let bytes = image::charge(t, ahead.unwrap_or(0))?;
+            if spilled || bytes > self.staging_quota(t, media.len()) {
+                self.committed = None;
+            }
             let conversation = session.context("missing Inkling fork session")?;
             let reached = t.cursor;
-            let mut found = self.disk(t, conversation, input, reached)?;
-            if let Some(ledger) = self.committed.as_mut().filter(|_| !found) {
-                // It may fit without the optional positions.
-                if !std::mem::take(&mut ledger.trail).is_empty() {
-                    found = self.disk(t, conversation, input, reached)?;
-                }
-            }
-            if found {
+            if self.disk(t, conversation, input, reached)? {
                 source = Source::Disk;
             }
         }

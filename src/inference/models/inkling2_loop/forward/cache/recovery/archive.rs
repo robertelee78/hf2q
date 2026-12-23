@@ -462,8 +462,8 @@ impl Archive {
         )
     }
 
-    /// Whether a saved image goes further into this prompt than `held`. Reads
-    /// headers only; `find` still authenticates whatever it loads.
+    /// The size of the largest saved image that goes further into this prompt
+    /// than `held`. Reads headers only; `find` still authenticates a load.
     pub(super) fn holds_more(
         &self,
         t: &Target<'_>,
@@ -471,18 +471,15 @@ impl Archive {
         session: Namespace,
         input: Prefix<'_>,
         held: usize,
-    ) -> bool {
-        self.0.entries().is_ok_and(|entries| {
-            entries.into_iter().any(|entry| {
-                candidate(&entry.file, input, held)
-                    .and_then(|n| input.through(n))
-                    .and_then(|prefix| Frame::new(t, identity, session, prefix).ok())
-                    .is_some_and(|frame| {
-                        frame.bytes().is_ok_and(|n| n == entry.bytes)
-                            && frame.same_prefix(&entry.file)
-                    })
-            })
-        })
+    ) -> Option<usize> {
+        let entries = self.0.entries().ok()?.into_iter();
+        let more = entries.filter_map(|entry| {
+            let prefix = input.through(candidate(&entry.file, input, held)?)?;
+            let frame = Frame::new(t, identity, session, prefix).ok()?;
+            let same = frame.bytes().ok()? == entry.bytes && frame.same_prefix(&entry.file);
+            same.then(|| usize::try_from(entry.bytes).ok())?
+        });
+        more.max()
     }
 
     /// I/O and incompatible or unauthenticated candidates are optional cache
