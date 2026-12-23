@@ -311,7 +311,7 @@ impl Prepared {
             // Grouped prompts of 8192 rows are fitted to four slots.
             let wide = self.gpu.wide && self.graft.is_none() && g6::retained()
                 && shape.slots == 4 && plan.envelope.prefill_rows == 2048 && shape.context >= 8192;
-            g6::plan(&mut plan, &self.cfg, wide, loading)?;
+            g6::plan(&mut plan, &self.cfg, wide, shape.draft, loading)?;
         }
         if let Some(vision) = &self.vision {
             vision.plan(&mut plan)?;
