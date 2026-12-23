@@ -163,7 +163,7 @@ impl Flash1017 {
         modifiers: Modifiers,
     ) -> Result<Self> {
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)
+        Ok(Self::load_graph(gguf, ctx, identity, context, max_rows, modifiers)?.0)
     }
 
     pub(crate) fn load_dspark(
@@ -177,7 +177,7 @@ impl Flash1017 {
     ) -> Result<(Self, Draft)> {
         use super::dspark::{DsparkTargetWeights, DsparkWeights};
         let gguf = gguf.with_tensor_exclusions(&[ENGRAM_TABLE_NAME])?;
-        let mut model = Self::load_graph(&gguf, ctx, identity, context, max_rows, modifiers)?;
+        let (mut model, gguf) = Self::load_graph(gguf, ctx, identity, context, max_rows, modifiers)?;
         let device = model.ctx.device().clone();
         load_stage(LoadStage::CompanionLoad);
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
@@ -200,13 +200,13 @@ impl Flash1017 {
     }
 
     fn load_graph(
-        gguf: &GgufFile,
+        gguf: GgufFile,
         mut ctx: GpuContext,
         identity: CacheIdentity,
         context: usize,
         max_rows: usize,
         modifiers: Modifiers,
-    ) -> Result<Self> {
+    ) -> Result<(Self, GgufFile)> {
         let Modifiers { glp, graft, stored_dense } = modifiers;
         ensure!(
             identity.graft_sha256 == graft.as_ref().map(graft::Bank::digest)
@@ -246,7 +246,7 @@ impl Flash1017 {
             (1..=MAX_ENGRAM_CHUNK_TOKENS.min(context)).contains(&max_rows),
             "invalid V4.1 query capacity"
         );
-        let cfg = Arc::new(Deepseek4Config::from_gguf(gguf)?);
+        let cfg = Arc::new(Deepseek4Config::from_gguf(&gguf)?);
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             anyhow::bail!("expected DeepSeek-V4.1")
         };
@@ -298,7 +298,7 @@ impl Flash1017 {
         );
         let max_selected_rows = extra.engram.output_len(max_rows)?;
         let reader = EngramReader::new(
-            gguf,
+            &gguf,
             EngramReaderConfig {
                 max_selected_rows,
                 workers: max_selected_rows.min(EngramReaderConfig::FLASH1017_WORKERS),
@@ -309,7 +309,7 @@ impl Flash1017 {
         load_stage(LoadStage::CacheAllocation);
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let mut weights = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
+        let (mut weights, gguf) = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
         load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
             weights.compact_served(cfg.layer_plans.len())?;
@@ -320,7 +320,7 @@ impl Flash1017 {
         if served.is_some() && !identity.has_draft() {
             weights.release_head();
         }
-        Ok(Self {
+        let model = Self {
             cfg,
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
@@ -338,7 +338,8 @@ impl Flash1017 {
             max_rows,
             solo_rows: max_rows,
             flash: identity.flash_attention,
-        })
+        };
+        Ok((model, gguf))
     }
 
     pub fn cache(&mut self) -> &mut Cache {

@@ -31,7 +31,7 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::Plan},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
-        residency::added_bytes,
+        residency::{added_bytes, replaced},
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
@@ -127,17 +127,15 @@ impl Prepared {
     fn shapes(&self, want: &Request) -> Vec<Shape> {
         const FLOOR: u32 = 131_072;
         let context_set = want.context_set || self.graft.is_some();
-        let mut sizes = vec![(self.context, want.slots)];
-        if !context_set {
-            sizes.extend([524_288, 262_144, FLOOR].into_iter()
-                .filter(|&context| context < self.context)
-                .map(|context| (context, want.slots)));
-        }
-        let least = sizes.last().expect("the requested size").0;
-        if !want.slots_set {
-            sizes.extend([2, 1].into_iter().filter(|&slots| slots < want.slots)
-                .map(|slots| (least, slots)));
-        }
+        let contexts = [self.context, 524_288, 262_144, FLOOR].into_iter().enumerate()
+            .filter(|&(i, context)| i == 0 || (!context_set && context < self.context))
+            .map(|(_, context)| context);
+        // At each number of conversations, the longest context that fits.
+        let sizes: Vec<_> = [want.slots, 2, 1].into_iter().enumerate()
+            .filter(|&(i, slots)| i == 0 || (!want.slots_set && slots < want.slots))
+            .flat_map(|(_, slots)| contexts.clone().map(move |context| (context, slots)))
+            .collect();
+        let (least, _) = *sizes.last().expect("the requested size");
         let shape = |draft, stored_dense| move |&(context, slots): &(u32, u32)| {
             Shape { context, slots, draft, stored_dense }
         };
@@ -233,8 +231,8 @@ impl Prepared {
         )?;
         let execution = self.routes.execution.value;
         let served = execution == Execution::Served;
-        // Tensors the graph cannot read as stored are copied; the file stays
-        // mapped whole, so the copies are extra.
+        // Tensors the graph cannot read as stored are copied. The stored form
+        // is then left out of the mapping, except for a page at either end.
         let (mut kept, mut loading) = (0u64, 0u64);
         for spec in validate_tensor_catalog(gguf, &self.cfg)? {
             if spec.name == ENGRAM_TABLE_NAME {
@@ -245,6 +243,11 @@ impl Prepared {
             // Head8 replaces the source head, which only a drafter reads again.
             let released = served && !shape.draft && spec.name == "output.weight";
             let (keep, load) = if released { (0, keep + load) } else { (keep, load) };
+            if replaced(&spec, info, shape.stored_dense) {
+                let stored = u64::try_from(info.byte_len.saturating_sub(2 << 14))?;
+                plan.resident_body_bytes = plan.resident_body_bytes.checked_sub(stored)
+                    .context("copied weights exceed the file")?;
+            }
             kept = kept.checked_add(u64::try_from(keep)?).context("copied weights overflow")?;
             loading = loading.checked_add(u64::try_from(load)?).context("copied weights overflow")?;
         }
