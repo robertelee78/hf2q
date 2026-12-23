@@ -337,10 +337,10 @@ pub(in crate::serve) fn serve(
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
                 let name = asked_to_stop(&mut signals).await;
-                tracing::info!("received {name}, shutting down");
                 stopping.shutdown.store(true, Release);
                 stopping.state.mark_not_ready();
                 tokio::spawn(stop_now(signals, saves));
+                tracing::info!("received {name}, shutting down");
             })
             .await;
         service.shutdown.store(true, Release);
