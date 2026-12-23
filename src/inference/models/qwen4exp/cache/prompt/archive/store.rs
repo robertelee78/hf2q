@@ -1,4 +1,4 @@
-//! One worker and sixteen independently replaceable roots, one conversation
+//! One worker and up to 32 independently replaceable roots, one conversation
 //! each. Immutable pages are named by their digest.
 use super::image::{CUTS, PAGE};
 use crate::core::bounded_file::StableDirectory;
@@ -18,7 +18,7 @@ use std::{
 
 pub(super) type Hash = [u8; 32];
 const MAGIC: &[u8; 8] = b"Q4PAGES2";
-const ROOTS: usize = 16;
+const ROOTS: usize = 32;
 const PENDING: &str = ".pending";
 const FIXED: usize = 8 + 32 + CUTS * (4 + 32) + 32;
 const TAG: usize = 32;

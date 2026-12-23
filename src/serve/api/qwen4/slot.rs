@@ -130,8 +130,9 @@ impl Slot {
 
     /// To its end, or to a row that has a mark.
     fn rewind(&mut self, rows: usize) -> Result<()> {
-        // What it leaves behind is worth keeping, on disk as in memory.
-        let parts = self.rows() - rows > SMALL;
+        // The same prompt with another answer replaces its saved copy. With
+        // less than that in common, both conversations may go on.
+        let parts = self.marks.last().is_some_and(|m| rows < m.rows());
         if rows < self.rows() {
             let mark = self.marks.iter().find(|m| m.rows() == rows).cloned();
             self.cache()?.rewind(&mark.context("missing Qwen4 mark")?)?;
