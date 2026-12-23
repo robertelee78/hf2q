@@ -489,7 +489,8 @@ impl Recovery {
         // stays too, unless the candidate only fits in the room it takes.
         if ahead.is_some() || (spilled && source == Source::Ancestor) {
             let bytes = image::charge(t, ahead.unwrap_or(0))?;
-            if spilled || bytes > self.staging_quota(t, media.len()) {
+            let fits = bytes <= self.payload_quota(t, media.len());
+            if spilled || (fits && bytes > self.staging_quota(t, media.len())) {
                 self.committed = None;
             }
             let conversation = session.context("missing Inkling fork session")?;

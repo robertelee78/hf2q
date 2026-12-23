@@ -27,6 +27,7 @@ impl Ledger {
 
 impl Recovery {
     /// Save the settled position `t` is at, unless one just before it exists.
+    /// Leaves room for the cue and prompt journals of the turn.
     /// Positions after it borrow global rows this lane is about to replace.
     /// The caller adds the result once `ids` of the ledger reach that far.
     pub(super) fn mark(&mut self, t: &Target<'_>) -> Result<Option<Anchor>> {
@@ -42,20 +43,19 @@ impl Recovery {
         if t.cursor < last + STEP {
             return Ok(None);
         }
-        let root = anchor.bytes();
-        if ledger.trail.len() == TRAIL {
+        // The oldest position goes only if the new one will take its place.
+        let full = ledger.trail.len() == TRAIL;
+        let oldest = ledger.trail.first().filter(|_| full);
+        let kept = ledger.trail_bytes() - oldest.map_or(0, Anchor::bytes);
+        let free = free.saturating_sub(2 * anchor.bytes() + kept);
+        if t.state.previous.is_none() || Anchor::charge(t)? > free {
+            return Ok(None);
+        }
+        if full {
             ledger.trail.remove(0);
         }
-        near_end(t, free.saturating_sub(root + ledger.trail_bytes()), root)
+        Anchor::capture(t, free)
     }
-}
-
-/// Leaves room for the cue and prompt journals of this turn.
-fn near_end(t: &Target<'_>, free: usize, journals: usize) -> Result<Option<Anchor>> {
-    if t.state.previous.is_none() {
-        return Ok(None);
-    }
-    Anchor::capture(t, free.saturating_sub(journals))
 }
 
 impl Turn<'_, '_> {
@@ -65,11 +65,11 @@ impl Turn<'_, '_> {
         let Some(anchor) = &self.anchor else {
             return Ok(None);
         };
-        if t.cursor < anchor.position() + STEP {
+        if t.cursor < anchor.position() + STEP || t.state.previous.is_none() {
             return Ok(None);
         }
         let free = self.owner.payload_quota(t, self.media.capacity());
-        near_end(t, free.saturating_sub(anchor.bytes()), anchor.bytes())
+        Anchor::capture(t, free.saturating_sub(2 * anchor.bytes()))
     }
 
     /// Give up the oldest optional position for the journals of this turn.

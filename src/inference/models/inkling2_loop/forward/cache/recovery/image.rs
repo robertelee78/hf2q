@@ -172,6 +172,12 @@ fn anchor_digest(bytes: &[u8]) -> Hash {
 }
 
 impl Anchor {
+    /// The size `capture` would take now.
+    pub(super) fn charge(t: &Target<'_>) -> Result<usize> {
+        let layout = Layout::at(t, t.cursor)?;
+        charge(t, layout.rings + layout.journal)
+    }
+
     pub(super) fn capture(t: &Target<'_>, quota: usize) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor)?;
         ensure!(

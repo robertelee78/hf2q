@@ -72,6 +72,15 @@ impl Delivery {
 }
 
 impl Active<'_> {
+    /// End this request with an error; the other conversations go on.
+    fn fail(&mut self, what: &str, error: &anyhow::Error) {
+        eprintln!("{what}: {error:#}");
+        self.job.delivery.ui_outcome = "failed";
+        let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
+            "{what}: the computation failed and was undone. Please send the request again. If it fails again, the model file or the --glp file may be damaged."
+        )));
+    }
+
     fn sample(
         &mut self,
         execution: &mut Turn<'_, '_>,
@@ -357,6 +366,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .iter()
             .find(|s| before < s.start + s.rows.len() / 2304);
         let is_image = span.is_some_and(|s| before >= s.start);
+        let mut failed = false;
         let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
             (0, Poll::Pending)
         } else {
@@ -378,8 +388,16 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 }
                 a.pending = true;
             }
-            let slice = execution.target().resume_row(cap, end)?;
-            (slice.stages, slice.result)
+            match execution.target().resume_row(cap, end) {
+                Ok(slice) => (slice.stages, slice.result),
+                Err(error) if execution.target().recovered(&error) => {
+                    a.fail("Inkling could not read this prompt", &error);
+                    a.pending = false;
+                    failed = true;
+                    (0, Poll::Pending)
+                }
+                Err(error) => return Err(error),
+            }
         };
         self.complete(
             a,
@@ -393,7 +411,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 stages,
                 cap,
                 lanes: 0,
-                failed: false,
+                failed,
             },
         )?;
         Ok(stages)
@@ -422,7 +440,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let mut finished = failed;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
-            if !cancelled {
+            if cancelled {
+                // The whole prompt is read, so the next turn can use it.
+                if row.is_some() && a.decode.is_none() {
+                    execution.retain(&a.job.req.prompt)?;
+                }
+            } else {
                 if prefill {
                     let committed = execution.target().position() - before;
                     self.scheduler

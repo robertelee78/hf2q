@@ -324,6 +324,15 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
+    /// Whether a failed row or tile was put back, and only its values were at
+    /// fault. The lane can go on then; an error of the GPU ends the worker.
+    pub(crate) fn recovered(&self, error: &anyhow::Error) -> bool {
+        self.tile.is_none()
+            && self.pending.is_none()
+            && self.state.check(&self.slots, self.cursor).is_ok()
+            && !error.chain().any(|e| e.is::<mlx_native::MlxError>())
+    }
+
     pub fn cancel_row(&mut self) -> Result<()> {
         if let Some(tile) = self.tile.take() {
             return tile.cancel(self);
