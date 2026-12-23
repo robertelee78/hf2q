@@ -1686,7 +1686,7 @@ mod tests {
             let error = state.pool.write().unwrap().load_or_get(
                 "new/model", crate::serve::quant_select::QuantType::Q4_K_M, shard, &config
             ).err().unwrap();
-            assert!(error.to_string().contains("Qwen4 execution withheld"), "{error}");
+            assert!(error.to_string().contains("Qwen4 cannot share a server"), "{error}");
             assert_eq!(state.pool.read().unwrap().pool_stats().loaded_count, 1);
             engine.shutdown().await.unwrap();
         }

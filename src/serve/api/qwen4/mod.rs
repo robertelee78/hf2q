@@ -11,6 +11,7 @@ mod slot;
 mod tests;
 mod tools;
 mod turn;
+mod vision;
 mod vocabulary;
 mod worker;
 
@@ -146,6 +147,7 @@ async fn chat(State(endpoint): State<Arc<Endpoint>>, body: Bytes) -> Result<Resp
             source.context,
             &source.state.config,
             &source.vocab,
+            false,
         )
     })
     .await

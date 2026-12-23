@@ -1,8 +1,9 @@
-//! Explicit, operator-bounded catalog. Request strings only select records;
+//! The one model this server was started with. Request strings only name it;
 //! they never become filesystem paths, Hub references or download authority.
 mod pool;
 
 use super::*;
+use crate::inference::models::qwen4exp::files::Files;
 use crate::serve::{
     api::{control::ModelActivationRequest, handlers},
     multi_model::{EngineConfig, LoadedPool},
@@ -23,35 +24,32 @@ use tokio::sync::{Mutex, Semaphore};
 pub(in crate::serve) struct Model {
     pub id: String,
     pub path: PathBuf,
-    pub identity: [u8; 32],
+    /// Holds the open files, so a replaced file cannot change the model.
+    pub files: Arc<Files>,
+    pub quant: String,
     pub context: usize,
     pub peak: u64,
-    pub projector: String,
 }
 
 impl Model {
     fn candidate(&self) -> String {
-        hex::encode(self.identity)
+        hex::encode(self.files.identity())
     }
 
-    fn verify(&self) -> Result<()> {
-        let set = crate::convert::arch::qwen4exp::VerifiedSet::open(&self.path)?;
-        ensure!(
-            set.identity() == self.identity && set.projector().is_some(),
-            "Qwen4 catalog changed"
-        );
-        Ok(())
+    /// Clients name the model by its id, its path or its file name.
+    fn answers(&self, name: &str) -> bool {
+        self.id == name
+            || self.path.as_os_str() == name
+            || self.path.file_name().is_some_and(|file| file == name)
     }
 
     fn json(&self, loaded: bool) -> Value {
         json!({
             "object":"model", "id":self.id, "created":0, "owned_by":"hf2q",
-            "architecture":ENTRY.arch, "profile":"qwen4exp-bf16", "loaded":loaded,
+            "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
-            "candidate_id":self.candidate(), "projector_sha256":self.projector,
+            "candidate_id":self.candidate(), "vision":self.files.projector().is_some(),
             "request_model":self.id, "selectable":true, "qualified":false,
-            "repository":crate::input::hf_download::qwen4::REPOSITORY,
-            "revision":crate::input::hf_download::qwen4::REVISION,
         })
     }
 }
@@ -69,7 +67,7 @@ impl Service {
     fn index(&self, model: &str) -> Result<usize, ApiError> {
         self.catalog
             .iter()
-            .position(|m| m.id == model)
+            .position(|m| m.answers(model))
             .ok_or_else(|| ApiError::model_not_found(model))
     }
 
@@ -104,7 +102,6 @@ async fn catalog(
     let selected = filter
         .model
         .as_deref()
-        .filter(|v| *v != crate::input::hf_download::qwen4::REPOSITORY)
         .map(|id| service.index(id))
         .transpose()?;
     let pool = service.pool.lock().await;
@@ -212,6 +209,7 @@ async fn deferred(
             source.catalog[index].context,
             &source.state.config,
             &source.vocab,
+            source.catalog[index].files.projector().is_some(),
         )?;
         Ok::<_, ApiError>((index, namespace(&choice, &headers), req))
     })
@@ -245,18 +243,30 @@ pub(in crate::serve) fn serve(
     listener: TcpListener,
     state: AppState,
     config: EngineConfig,
-    models: Vec<Model>,
+    model: Model,
     tokenizer: Qwen4Tokenizer,
+    quiet: bool,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let service = Arc::new(Service {
         pending: Semaphore::new(config.queue_capacity),
         state: state.clone(),
-        catalog: models,
+        catalog: vec![model],
         vocab: Arc::new(Vocabulary::new(tokenizer)?),
         pool: Arc::new(Mutex::new(Pool::new(budget, config))),
         shutdown: Arc::default(),
     });
+    // Load before accepting anyone: a model that cannot load ends the command
+    // with the reason, and the first request does not pay for the load.
+    let address = listener.local_addr()?;
+    service
+        .pool
+        .blocking_lock()
+        .load(&service, &service.catalog[0])
+        .context("loading the Qwen4 model")?;
+    if !quiet {
+        eprintln!("Ready: http://{address}/v1 (model {})", service.catalog[0].id);
+    }
     async fn ready(State(service): State<Arc<Service>>) -> Response {
         if service.pool.lock().await.failed() {
             return ApiError::engine_failed("Qwen4 worker failed; evict before reload")
@@ -272,7 +282,7 @@ pub(in crate::serve) fn serve(
         axum::extract::Path(id): axum::extract::Path<String>,
     ) -> Result<Json<Value>, ApiError> {
         let model = &service.catalog[service.index(&id)?];
-        let loaded = service.pool.lock().await.ready(&id);
+        let loaded = service.pool.lock().await.ready(&model.id);
         Ok(Json(model.json(loaded)))
     }
     async fn health(State(service): State<Arc<Service>>) -> Json<Value> {

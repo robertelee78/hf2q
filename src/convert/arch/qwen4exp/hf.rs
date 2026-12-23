@@ -11,11 +11,13 @@ use sha2::{Digest, Sha256};
 
 use crate::core::bounded_file::{read_bounded_regular_nofollow, StableRegularFile};
 use crate::input::config_parser::qwen4;
-use crate::core::qwen4_encoding::TOKENIZER_FILES;
+use crate::backends::gguf::types::MetaValue as M;
+use crate::core::qwen4_encoding::{gguf_vocabulary, EOS};
 use crate::core::split_artifact::BundleFileRecord;
 use crate::input::hf_download::qwen4::{LOCK, NATIVE_METADATA, REPOSITORY, REVISION};
 
 use super::catalog::{Catalog, Profile};
+use super::layout::Fields;
 
 #[derive(Deserialize)]
 struct Lock {
@@ -163,21 +165,39 @@ impl Source {
     }
 }
 
-pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Vec<(&'static str, String)>> {
+/// The publisher's GPT-2 style export of the same vocabulary. Other engines
+/// read merges and a chat template from the file; hf2q itself needs neither.
+const COMPAT: [&str; 2] = ["tokenizer-compat/merges.txt", "tokenizer-compat/chat_template.jinja"];
+
+pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
     let target = target(p)?;
-    let mut fields = Vec::with_capacity(3);
-    for &name in p.pick(NATIVE_METADATA, B2_METADATA) {
+    let mut files = BTreeMap::new();
+    for &name in p.pick(NATIVE_METADATA, B2_METADATA).iter().chain(p.pick(&COMPAT[..], &[])) {
         let member = &target.files[name];
         let bytes = read_bounded_regular_nofollow(&root.join(name), member.size)?
             .with_context(|| format!("missing, oversized or unstable {name}"))?;
         check_hash(&bytes, member.sha256.as_deref().context("missing metadata hash")?, name)?;
-        if let Some(&(_, key)) = TOKENIZER_FILES.iter().find(|(file, _)| *file == name) {
-            fields.push((key, String::from_utf8(bytes)?));
-        }
+        files.insert(name, bytes);
     }
-    ensure!(fields.len() == TOKENIZER_FILES.len(), "missing original Qwen4 tokenizer");
-    fields.sort_by_key(|(key, _)| TOKENIZER_FILES.iter().position(|(_, k)| k == key));
-    Ok(fields)
+    let text = |name: &str| Ok::<_, anyhow::Error>(std::str::from_utf8(&files[name])?);
+    let (tokens, types) = gguf_vocabulary(text("tiktoken.model")?, &files["tokenizer_config.json"])?;
+    let string = |s: &str| M::String(s.into());
+    let mut fields = vec![
+        ("tokenizer.ggml.model", string("gpt2")),
+        ("tokenizer.ggml.pre", string("qwen4")),
+        ("tokenizer.ggml.tokens", M::ArrayString(tokens)),
+        ("tokenizer.ggml.token_type", M::ArrayI32(types)),
+        ("tokenizer.ggml.eos_token_id", M::U32(EOS[0])),
+        ("tokenizer.ggml.padding_token_id", M::U32(EOS[1])),
+        ("tokenizer.ggml.add_bos_token", M::Bool(false)),
+        ("tokenizer.ggml.add_eos_token", M::Bool(false)),
+    ];
+    if p == Profile::B1 {
+        let merges = text(COMPAT[0])?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        fields.push(("tokenizer.ggml.merges", M::ArrayString(merges)));
+        fields.push(("tokenizer.chat_template", string(text(COMPAT[1])?)));
+    }
+    Ok(fields.into_iter().map(|(key, value)| (key.into(), value)).collect())
 }
 
 pub(super) fn inspect(root: &Path) -> Result<Catalog> {

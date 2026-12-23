@@ -1,6 +1,11 @@
 //! One thread owns the graph and every slot. A slot's window publications
 //! are private until its decoder emits Done. Failed turns cannot be resumed.
-use super::{slot::Slot, turn::Turn, worker, GenerationEvent, Job};
+use super::{
+    slot::Slot,
+    turn::Turn,
+    vision::{Features, Vision},
+    worker, GenerationEvent, Job,
+};
 use crate::{
     core::qwen4_encoding::VOCAB,
     inference::models::qwen4exp::{
@@ -32,6 +37,7 @@ struct Seat {
     turn: Option<Turn>,
     cursor: usize,
     tokens: Vec<Token>,
+    features: Features,
 }
 
 impl Seat {
@@ -53,6 +59,7 @@ impl Seat {
         ) {
             Ok(cached) => {
                 self.cursor = cached;
+                self.features = Features::default();
                 turn.cached = cached;
                 self.owner = Some(namespace);
                 self.turn = Some(turn);
@@ -98,7 +105,7 @@ impl Seat {
         }
     }
 
-    fn prepare(&mut self, count: usize) -> Result<()> {
+    fn prepare(&mut self, count: usize, vision: &mut Vision<'_>) -> Result<()> {
         let turn = self.turn.as_ref().context("idle Qwen4 window")?;
         let prompt = &turn.decoder.req.prompt;
         let ids = if self.cursor < prompt.len() {
@@ -118,7 +125,11 @@ impl Seat {
             ids,
             &turn.decoder.req.media.spans,
         );
-        Ok(())
+        vision.gather(
+            &turn.decoder.req.media,
+            self.cursor..self.cursor + count,
+            &mut self.features,
+        )
     }
 }
 
@@ -126,6 +137,7 @@ struct Cohort<'a, 'd> {
     seats: Vec<Seat>,
     graph: &'a mut forward::Graph<'d>,
     table: &'a mut ple::Reader<'d>,
+    vision: &'a mut Vision<'d>,
     trace: Option<File>,
     shutdown: &'a AtomicBool,
     pending: usize,
@@ -146,7 +158,7 @@ impl Cohort<'_, '_> {
             if grants[i] == 0 {
                 continue;
             }
-            if let Err(error) = seat.prepare(grants[i]) {
+            if let Err(error) = seat.prepare(grants[i], self.vision) {
                 tracing::error!(%error, "Qwen4 lane preparation failed");
                 seat.finish(None, &mut self.trace)?;
                 continue;
@@ -157,7 +169,7 @@ impl Cohort<'_, '_> {
                     slot: seat.slot.cache()?,
                     window: forward::Window {
                         tokens: &seat.tokens,
-                        media: Default::default(),
+                        media: seat.features.window(),
                         pending_limit: self.pending,
                         cancel: self.shutdown,
                     },
@@ -259,6 +271,7 @@ pub(super) fn run<'d>(
     shutdown: &AtomicBool,
     graph: &mut forward::Graph<'d>,
     table: &mut ple::Reader<'d>,
+    vision: &mut Vision<'d>,
     mut jobs: mpsc::Receiver<Job>,
     ready: SyncSender<u64>,
 ) -> Result<()> {
@@ -288,12 +301,14 @@ pub(super) fn run<'d>(
             turn: None,
             cursor: 0,
             tokens: Vec::new(),
+            features: Features::default(),
         })
         .collect();
     let mut cohort = Cohort {
         seats,
         graph,
         table,
+        vision,
         trace,
         shutdown,
         pending: runtime.pending,

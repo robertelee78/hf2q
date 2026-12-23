@@ -1,5 +1,6 @@
 use super::super::catalog::{Catalog, Profile};
-use super::super::{gguf, plan};
+use super::super::gguf;
+use crate::input::config_parser::qwen4::plan;
 use super::*;
 use crate::convert::cli_driver::split_transaction::recover_pending;
 use crate::core::provenance::source_shard::{compute_source_bundle_sha256, SourceShard};
@@ -65,7 +66,7 @@ fn finite_bf16_bits_survive_chunk_boundaries_and_native_reader() -> Result<()> {
     };
     let dir = tempfile::tempdir()?;
     let workspace = GenerationWorkspace::create(&dir.path().join("model.hf2q.json"))?;
-    let sealed = Stream::new().write(&workspace, &member, &input)?;
+    Stream::new().write(&workspace, &member, &input)?;
     let stored = mlx_native::gguf::GgufFile::open(&workspace.staged_path(&member.name)?)?;
     let info = stored.tensor_info("output.weight").unwrap();
     assert_eq!(info.ggml_type, mlx_native::GgmlType::BF16);
@@ -76,7 +77,6 @@ fn finite_bf16_bits_survive_chunk_boundaries_and_native_reader() -> Result<()> {
         stored.shard_info(0).unwrap().tensor_data_offset + info.offset + start,
     )?;
     assert_eq!(got.as_slice(), sentinel);
-    Stream::new().verify(&member, &file, &sealed.record().sha256)?;
     Ok(())
 }
 

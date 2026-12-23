@@ -138,26 +138,6 @@ fn processor_capture() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs both verified C2 manifests and HF2Q_UNSAFE_EXPERIMENTS=1"]
-fn reject_crossed_profiles() -> Result<()> {
-    // A corrupt companion would stop in C2 before reaching the pair check.
-    for (key, requested) in [
-        ("HF2Q_V1_B2", Profile::Official),
-        ("HF2Q_V1_OFFICIAL", Profile::B2),
-    ] {
-        let error = Pair::open(&variable(key)?, requested)
-            .err()
-            .context("accepted the wrong Qwen4 projector family")?;
-        assert_eq!(
-            error.to_string(),
-            format!("wrong Qwen4 pair profile: expected {}", requested.name())
-        );
-        println!("{key}: {error}");
-    }
-    Ok(())
-}
-
-#[test]
 #[ignore = "needs a checked C2 pair, independent V1 source cases and reserved Metal device"]
 fn paired_vision_capture() -> Result<()> {
     let _gpu = crate::inference::hf2q_gpu_test_lock();
@@ -169,10 +149,11 @@ fn paired_vision_capture() -> Result<()> {
         _ => bail!("unknown V1 proof profile"),
     };
     ensure!(!plan.cases.is_empty(), "empty V1 proof");
-    let pair = Pair::open(&variable("HF2Q_V1_MANIFEST")?, profile)?;
+    let pair = Projector::open(&variable("HF2Q_V1_MANIFEST")?)?;
+    ensure!(pair.profile == profile, "wrong V1 projector");
     let out = root.join("candidate");
     fs::create_dir(&out)?;
-    let file = pair.projector();
+    let file = pair.file();
     let mut catalog = BTreeMap::new();
     for key in file.tensor_names() {
         let info = file.tensor_info(key).context("missing V1 payload")?;

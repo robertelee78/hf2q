@@ -1,41 +1,8 @@
-use super::{CaptureSite, Fingerprint, NativeMtp, Refusal, Target, Weight};
+use super::NativeMtp;
 use anyhow::{ensure, Context, Result};
 use half::bf16;
 use mlx_native::ops::dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params};
 use mlx_native::{DType, KernelRegistry, MlxBuffer};
-
-/// One settled target writer row, in original stream-major BF16 order.
-/// Borrowed until consumed or copied by G1 into Component::PreMixer.
-pub struct PreMixer<'a> {
-    model_set: Fingerprint,
-    row: &'a [u16],
-}
-
-impl<'a> PreMixer<'a> {
-    pub fn bits(&self) -> &'a [u16] {
-        self.row
-    }
-}
-
-impl Target {
-    pub fn capture<'a>(&self, site: CaptureSite, row: &'a [u16]) -> Result<PreMixer<'a>> {
-        ensure!(
-            site == self.descriptor.capture && row.len() == self.descriptor.capture_width,
-            Refusal::Capture
-        );
-        Ok(PreMixer {
-            model_set: self.descriptor.model_set,
-            row,
-        })
-    }
-}
-
-/// Embedding of the *next* input. Media carries its substituted soft row,
-/// never a lookup of the original placeholder ID used by PLE.
-pub enum Successor<'a> {
-    Token(u32),
-    Soft(&'a [u16]),
-}
 
 /// Reusable one-position workspace. The five input rows are [embedding,0]
 /// and four [0,stream] rows. This uses the mapped C2 [fc_embedding|fc_hidden]
@@ -53,7 +20,7 @@ const ROWS: usize = STREAMS + 1;
 
 impl<'d> NativeMtp<'d> {
     pub fn fusion(&self) -> Result<Fusion<'_, 'd>> {
-        let h = self.target.descriptor.hidden;
+        let h = self.descriptor.hidden;
         let mut inputs =
             self.device
                 .alloc_buffer(ROWS * 2 * h * 4, DType::F32, vec![ROWS, 2 * h])?;
@@ -117,46 +84,35 @@ impl Fusion<'_, '_> {
         self.inputs.byte_len() + self.products.byte_len() + self.fused.byte_len()
     }
 
+    /// `capture` is one settled row of the target's last block, before its
+    /// final mixer. `next` embeds the following input; media carries its
+    /// substituted soft row, never a lookup of the placeholder ID.
     /// Returns a settled [1,4*H] BF16 row ready for the native draft block.
     /// Caller owns scheduling; this boundary never mutates a live cache.
     pub fn project(
         &mut self,
-        capture: &PreMixer<'_>,
-        next: Successor<'_>,
+        capture: &[u16],
+        next: &[u16],
         registry: &mut KernelRegistry,
     ) -> Result<&MlxBuffer> {
         let draft = self.draft;
-        let target = draft.target();
-        let h = target.descriptor.hidden;
+        let h = draft.descriptor.hidden;
         ensure!(
-            capture.model_set == target.descriptor.model_set,
-            Refusal::Target
+            capture.len() == STREAMS * h && next.len() == h,
+            "wrong Qwen4 draft input width"
         );
-        let token = match next {
-            Successor::Token(id) => target.embedding_row(id)?,
-            Successor::Soft(row) => row,
-        };
-        ensure!(token.len() == h, Refusal::Embedding);
         let input = self.inputs.as_mut_slice::<f32>()?;
-        normalize(
-            token,
-            draft.weight(Weight::EmbeddingNorm).as_slice()?,
-            &mut input[..h],
-            h,
-        );
-        normalize(
-            capture.row,
-            draft.weight(Weight::HiddenNorm).as_slice()?,
-            &mut input[3 * h..],
-            h,
-        );
+        let norm = draft.weight("nextn.enorm.weight")?;
+        normalize(next, norm.as_slice()?, &mut input[..h], h);
+        let norm = draft.weight("nextn.hnorm.weight")?;
+        normalize(capture, norm.as_slice()?, &mut input[3 * h..], h);
 
         let mut encoder = draft.device.command_encoder()?;
         dense_matmul_bf16_f32_tensor(
             &mut encoder,
             registry,
             draft.device,
-            draft.weight(Weight::Projection),
+            draft.weight("nextn.eh_proj.weight")?,
             &self.inputs,
             &mut self.products,
             &DenseMmBf16F32Params {

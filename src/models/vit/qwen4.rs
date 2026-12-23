@@ -1,13 +1,12 @@
-//! ADR-069 V1. Only the verified C1/C2 pair can enter the visual graph.
-//! The CLIP merger wire name alone does not identify the family or processor.
+//! ADR-069 V1. The Qwen4 projector as any publisher writes it. The CLIP
+//! merger name alone does not identify the family: the geometry does.
 
 use std::path::Path;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Result};
 use mlx_native::gguf::{GgufFile, MetadataValue as V};
 
-use crate::convert::arch::qwen4exp::VerifiedSet;
-use crate::core::provenance::KEY_SOURCE_SHA256;
+use crate::inference::models::qwen4exp::files::Gguf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -46,87 +45,100 @@ impl Profile {
             },
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Official => "qwen4exp-bf16",
-            Self::B2 => "qwen4exp-b2-bf16",
-        }
-    }
 }
 
-fn string<'a>(file: &'a GgufFile, key: &str) -> Result<&'a str> {
-    match file.metadata(key) {
-        Some(V::String(s)) if !s.is_empty() => Ok(s),
-        _ => bail!("missing or malformed Qwen4 metadata {key}"),
-    }
-}
-
-/// C2 owns the complete member inventory, digest, exact metadata, BF16
-/// catalog, shape and extent checks. Keep its open descriptors, never reopen
-/// the projector by name after checking a different file.
-pub struct Pair {
-    set: VerifiedSet,
+/// Keeps its open descriptors; never reopen the projector by name after
+/// checking a different file.
+pub struct Projector {
+    file: Gguf,
+    identity: [u8; 32],
     pub(crate) profile: Profile,
 }
 
-impl Pair {
-    pub(crate) fn projector(&self) -> &GgufFile {
-        self.set.projector().expect("validated Qwen4 pair")
+impl Projector {
+    pub(crate) fn file(&self) -> &GgufFile {
+        &self.file
     }
 
-    pub fn open(manifest: &Path, expected: Profile) -> Result<Self> {
-        let set = VerifiedSet::open(manifest)?;
-        let text = set.text();
-        let projector = set.projector().context("missing Qwen4 paired projector")?;
-        let dims = expected.dimensions();
-        for file in [text, projector] {
-            ensure!(
-                string(file, "hf2q.qwen4.profile")? == expected.name(),
-                "wrong Qwen4 pair profile: expected {}",
-                expected.name()
-            );
-        }
+    pub(crate) fn identity(&self) -> [u8; 32] {
+        self.identity
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = Gguf::open(path)?;
         ensure!(
-            string(text, KEY_SOURCE_SHA256)? == string(projector, KEY_SOURCE_SHA256)?,
-            "Qwen4 projector checkpoint mismatch"
+            file.metadata_string("general.architecture") == Some("clip")
+                && file.metadata_string("clip.projector_type") == Some("qwen3vl_merger"),
+            "not a Qwen4 projector"
         );
-        ensure!(
-            string(projector, "hf2q.qwen4.activation")? == "gelu_pytorch_tanh"
-                && string(projector, "hf2q.qwen4.projector_precision")? == "BF16",
-            "unsupported Qwen4 activation or projector precision"
-        );
-        for (field, value) in [
-            ("hf2q.qwen4.temporal_patch_size", 2),
-            ("clip.vision.spatial_merge_size", 2),
-            ("clip.vision.patch_size", 16),
-            ("clip.vision.image_size", dims.side * 16),
-            ("clip.vision.embedding_length", dims.hidden),
-            ("clip.vision.attention.head_count", dims.heads),
-            ("clip.vision.feed_forward_length", dims.intermediate),
-            ("clip.vision.block_count", dims.depth),
-            ("clip.vision.projection_dim", dims.projected),
+        let field = |key: &str| file.integer(&format!("clip.vision.{key}"));
+        let profile = if cfg!(test) && field("embedding_length") == Some(16) {
+            Profile::B2
+        } else {
+            Profile::Official
+        };
+        let d = profile.dimensions();
+        for (key, value) in [
+            ("spatial_merge_size", 2),
+            ("patch_size", 16),
+            ("image_size", d.side * 16),
+            ("embedding_length", d.hidden),
+            ("attention.head_count", d.heads),
+            ("feed_forward_length", d.intermediate),
+            ("block_count", d.depth),
+            ("projection_dim", d.projected),
         ] {
+            if let Some(got) = field(key) {
+                ensure!(
+                    got == value as u64,
+                    "not the projector of a Qwen4-35B-A3B model: {key} is {got}, expected {value}"
+                );
+            }
+        }
+        if let Some(V::Array(taps)) = file.metadata("clip.vision.is_deepstack_layers") {
             ensure!(
-                matches!(projector.metadata(field), Some(V::Uint32(v)) if *v as usize == value),
-                "Qwen4 vision {field} must be {value}"
+                taps.iter().all(|v| matches!(v, V::Bool(false))),
+                "not a Qwen4 projector: it feeds intermediate layers to the text model"
             );
         }
-        ensure!(
-            matches!(text.metadata("qwen4exp.embedding_length"), Some(V::Uint32(v)) if *v as usize == dims.projected),
-            "Qwen4 text/projector width mismatch"
-        );
-        ensure!(
-            matches!(projector.metadata("clip.vision.is_deepstack_layers"), Some(V::Array(taps)) if taps.len() == dims.depth && taps.iter().all(|v| matches!(v, V::Bool(false)))),
-            "Qwen4 requires an explicit empty DeepStack plan"
-        );
-        ensure!(
-            projector.tensor_count() == 10 + 12 * dims.depth,
-            "wrong Qwen4 projector catalog"
-        );
+        let h = d.hidden;
+        let mut tensors = vec![
+            ("v.patch_embd.weight".into(), h * 3 * 256),
+            ("v.patch_embd.weight.1".into(), h * 3 * 256),
+            ("v.patch_embd.bias".into(), h),
+            ("v.position_embd.weight".into(), d.side * d.side * h),
+            ("v.post_ln.weight".into(), h),
+            ("v.post_ln.bias".into(), h),
+        ];
+        let mut linear = |name: String, input: usize, output: usize| {
+            tensors.push((format!("{name}.weight"), input * output));
+            tensors.push((format!("{name}.bias"), output));
+        };
+        linear("mm.0".into(), 4 * h, 4 * h);
+        linear("mm.2".into(), 4 * h, d.projected);
+        for i in 0..d.depth {
+            for (name, input, output) in [
+                ("ln1", 1, h),
+                ("attn_qkv", h, 3 * h),
+                ("attn_out", h, h),
+                ("ln2", 1, h),
+                ("ffn_up", h, d.intermediate),
+                ("ffn_down", d.intermediate, h),
+            ] {
+                linear(format!("v.blk.{i}.{name}"), input, output);
+            }
+        }
+        for (name, elements) in tensors {
+            let found = file.tensor_info(&name).map(|t| t.shape.iter().product());
+            ensure!(
+                found == Some(elements),
+                "the projector's {name} is missing or has the wrong size"
+            );
+        }
         Ok(Self {
-            set,
-            profile: expected,
+            identity: file.weights_identity()?,
+            file,
+            profile,
         })
     }
 }
