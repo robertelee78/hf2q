@@ -24,7 +24,8 @@ use store::{Hash, Index, Store};
 
 type Task = Box<dyn FnOnce() + Send>;
 
-/// Pages that wait for the disk, at most. One is about 20 MB.
+/// Pages and ends of conversations that wait for the disk, at most. A page is
+/// about 20 MB, an end with its marks about 60 MB each.
 const QUEUE: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -270,7 +271,7 @@ impl Journal {
                 return;
             }
             if let Err(error) = run(lineage) {
-                tracing::warn!(%error, "Qwen4 conversation not saved to disk");
+                tracing::warn!("Qwen4 conversation not saved to disk: {error:#}");
                 lineage.promise(0);
                 lineage.failed.store(true, Relaxed);
             }
@@ -382,11 +383,12 @@ impl Journal {
     /// Make room for the prompt `want` before the rows after `cached` are read.
     pub(crate) fn reserve(&mut self, plan: &Plan, want: &[u8], cached: usize) -> Result<()> {
         image::check_plan(plan)?;
-        // A new request tries again what failed before it.
+        // A new request tries again what failed before it, also when the
+        // writer has not come to that yet.
         if self.failed.load(Relaxed) {
             self.sent = self.sent.min(lock(&self.pages).len());
-            self.send(self.task(|lineage| lineage.failed.store(false, Relaxed)));
         }
+        self.send(self.task(|lineage| lineage.failed.store(false, Relaxed)));
         self.limit = want.len() / Token::BYTES / PAGE;
         let (full, page) = (self.limit, Part::page(plan, 1).bytes(plan));
         let (plan, known) = (plan.fingerprint(), want[..cached * Token::BYTES].to_vec());
@@ -427,6 +429,13 @@ impl Journal {
         Arc::strong_count(&self.archive.writer.waiting) > QUEUE
     }
 
+    /// Memory for what the disk has not taken yet is limited.
+    fn wait(&self) {
+        while self.busy() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Save the rows added since the last time, the end and two marks.
     pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
         let plan = &cache.plan;
@@ -454,15 +463,18 @@ impl Journal {
         self.send(self.attempt(move |lineage| lineage.reserve(full, page, more)));
         self.sent = self.sent.max(self.saved.load(Relaxed));
         while self.sent < full {
-            while self.busy() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            self.wait();
             self.send(self.page(cache, self.sent)?);
             self.sent += 1;
         }
+        self.wait();
         let mut parts = vec![Arc::new(Part::tail(plan, n).copy(cache)?)];
         parts.extend(marks.into_iter().flatten().map(|m| m.bytes.clone()));
-        self.send(self.attempt(move |lineage| lineage.publish(index, &parts)));
+        let waiting = self.archive.writer.waiting.clone();
+        self.send(self.attempt(move |lineage| {
+            let _waiting = waiting;
+            lineage.publish(index, &parts)
+        }));
         Ok(())
     }
 }

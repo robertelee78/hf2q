@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     core::qwen4_encoding::Qwen4Tokenizer,
-    inference::models::qwen4exp::{cache::Token, forward, ple},
+    inference::models::qwen4exp::{cache::Token, forward::{self, PROPOSALS}, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -63,14 +63,51 @@ impl<'d> Lane<'d> {
             "Qwen4 root charge changed"
         );
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
-        Ok(Self {
+        let mut lane = Self {
             device,
             graph,
             table,
             conversations: Conversations::new(runtime, source.descriptor())?,
             vision: Vision::new(source.files().projector()),
             pending: runtime.pending,
-        })
+        };
+        lane.warm(runtime.context, shutdown)
+            .context("the first Qwen4 windows failed on this GPU")?;
+        Ok(lane)
+    }
+
+    /// Run every kind of window once: a long one, one with a refused proposal
+    /// and a single row. A kernel that does not build stops the start, and the
+    /// first request does not wait for the compiler.
+    fn warm(&mut self, context: usize, stop: &AtomicBool) -> Result<()> {
+        let long = 2100.min(self.table.charge().envelope.tokens).min(context / 2);
+        let mut cache = self.conversations.blank(self.device, long + 32)?;
+        let mut start = 0;
+        for (rows, proposed) in [(long, 0), (1 + PROPOSALS, PROPOSALS), (1, 0)] {
+            let tokens: Vec<_> = (start as u32..(start + rows) as u32)
+                .map(|at| Token {
+                    id: 0,
+                    absolute: at,
+                    rope: [at; 3],
+                    segment: 0,
+                    valid: true,
+                    media: 0,
+                })
+                .collect();
+            let lane = forward::Lane {
+                slot: &mut cache,
+                tokens: &tokens,
+                media: forward::Media::default(),
+                pending_limit: self.pending,
+                proposed: Some(proposed),
+                draft: 1,
+            };
+            let kept = self
+                .graph
+                .step(&mut [lane], &mut self.table, stop, &mut |_, _| Ok(Some(1)))?;
+            start += kept[0].rows;
+        }
+        Ok(())
     }
 
     /// `None` when it is faster to wait for a running request; see `begin`.

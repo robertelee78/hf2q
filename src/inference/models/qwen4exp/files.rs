@@ -349,6 +349,12 @@ impl Files {
         Ok(self)
     }
 
+    /// Go on without a draft block that has a file of its own.
+    pub fn drop_draft(&mut self) -> bool {
+        self.descriptor.draft = has_draft(&self.text).then_some(self.descriptor.model_set);
+        self.draft.take().is_some()
+    }
+
     /// Check a file of its own before `with_draft`.
     pub fn open_draft(&self, path: &Path) -> Result<Gguf> {
         let file = Gguf::open(path)?;

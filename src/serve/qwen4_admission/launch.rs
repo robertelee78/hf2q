@@ -84,10 +84,9 @@ pub(in crate::serve) fn serve(
     let listener = TcpListener::bind((server.host.as_str(), server.port))
         .with_context(|| format!("bind {}:{}", server.host, server.port))?;
     let path = args.model.as_deref().context("Qwen4 needs a model file")?;
-    let companions::Found { files, notes } = open(path, args.mmproj.as_deref())?;
-    let files = Arc::new(files);
+    let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
-    let (decision, reservation) = admit(&files, path, &config, fixed, None)?;
+    let (files, decision, reservation) = fit(files, path, &config, fixed, &mut notes)?;
     drop(reservation);
     if args.experimental_qwen4_preflight {
         println!(
@@ -161,10 +160,9 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
-    let companions::Found { files, .. } = open(&args.model, None)?;
-    let files = Arc::new(files);
+    let companions::Found { files, mut notes } = open(&args.model, None)?;
     let fixed = Fixed { context: true, slots: true };
-    let (decision, reservation) = admit(&files, &args.model, &config, fixed, None)?;
+    let (files, decision, reservation) = fit(files, &args.model, &config, fixed, &mut notes)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],

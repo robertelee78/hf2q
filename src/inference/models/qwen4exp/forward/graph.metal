@@ -134,6 +134,10 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
     for (uint i = 0; i < 4; ++i) state[base + i * 32] = packed_float4(s[i]);
 }
 
+// Below every score. The compiler may assume that nothing is infinite, and
+// differences of this stay finite.
+constant float LOWEST = -FLT_MAX / 4;
+
 kernel void q4_delta_out(device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
                          device const float *w [[buffer(3)]], device float *out [[buffer(4)]],
                          uint i [[thread_position_in_grid]]) {
@@ -151,7 +155,7 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
                      device float *weights [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     uint row = i / 32, lane = i % 32;
     float v[8];
-    float best = -INFINITY;
+    float best = LOWEST;
     for (uint j = 0; j < 8; ++j) {
         v[j] = logits[row * 257 + j * 32 + lane];
         best = max(best, v[j]);
@@ -342,7 +346,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
     float2x4 x, o = float2x4(0.0f);
     device const float *src = q + (row * 16 + head) * 256 + lane;
     for (uint i = 0; i < 8; ++i) x[i / 4][i % 4] = src[i * 32] * 0.0625f;
-    float top = -INFINITY, sum = 0;
+    float top = LOWEST, sum = 0;
     for (uint i = sg; i < len; i += sgs) {
         uint col = !p.b ? i : i < complete ? pick[i / 4] * 4 + i % 4 : count - count % 4 + i - complete;
         ulong at = (ulong(col) * 2 + head / 8) * 256 + lane;
@@ -359,7 +363,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
     for (uint i = 0; i < 8; ++i) parts[sg * 256 + i * 32 + lane] = o[i / 4][i % 4];
     if (lane == 0) heads[sg] = float2(top, sum);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float peak = -INFINITY, total = 0;
+    float peak = LOWEST, total = 0;
     for (uint i = 0; i < sgs; ++i) peak = max(peak, heads[i].x);
     for (uint i = 0; i < sgs; ++i) total += heads[i].y * exp(heads[i].x - peak);
     device const float *z = gate + row * 9216 + head * 512 + 256;
@@ -418,7 +422,7 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
         device const float *src = q + (row * 16 + g.x * 8 + h) * 256 + lane;
         for (uint i = 0; i < 8; ++i) x[h][i / 4][i % 4] = src[i * 32] * 0.0625f;
         o[h] = float2x4(0.0f);
-        top[h] = -INFINITY;
+        top[h] = LOWEST;
         sum[h] = 0;
     }
     for (uint i = sg; i < len; i += sgs) {
@@ -453,7 +457,7 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint h = sg; h < 8; h += sgs) {
-        float peak = -INFINITY, total = 0, share[4];
+        float peak = LOWEST, total = 0, share[4];
         for (uint i = 0; i < sgs; ++i) peak = max(peak, heads[i][h].x);
         for (uint i = 0; i < sgs; ++i) total += share[i] = heads[i][h].y * exp(heads[i][h].x - peak);
         uint head = g.x * 8 + h;

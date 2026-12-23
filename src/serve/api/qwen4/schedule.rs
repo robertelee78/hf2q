@@ -67,7 +67,7 @@ impl Schedule<'_, '_> {
                     self.active.push(Active { turn, place });
                 }
                 Err(error) => {
-                    tracing::error!(%error, "Qwen4 request not started");
+                    tracing::error!("Qwen4 request not started: {error:#}");
                     self.waiting.remove(i).turn.end(None);
                 }
             }
@@ -150,7 +150,7 @@ impl Schedule<'_, '_> {
                 Ok(false) => grants[i] = 0,
                 Err(error) => {
                     if !turn.cancelled() {
-                        tracing::warn!(%error, "Qwen4 request failed");
+                        tracing::warn!("Qwen4 request failed: {error:#}");
                     }
                     self.finish(i, None);
                     return Ok(());
@@ -212,7 +212,7 @@ impl Schedule<'_, '_> {
                     }
                     Err(error) => {
                         if !turn.cancelled() {
-                            tracing::warn!(%error, "Qwen4 request failed");
+                            tracing::warn!("Qwen4 request failed: {error:#}");
                         }
                         *end = Some(None);
                         None
@@ -291,5 +291,5 @@ pub(super) fn run(
     if shutdown.load(Acquire) {
         return Ok(());
     }
-    result
+    result.inspect_err(|error| tracing::error!("Qwen4 worker stopped: {error:#}"))
 }
