@@ -309,6 +309,24 @@ snapshot, turns images on; `--mmproj` chooses one. hf2q does not use the
 model's draft (MTP) block yet. Qwen4 runs alone: other models, `hf2q chat`,
 GLP and grafts do not work with it yet.
 
+To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
+local directory and a new output name:
+
+```sh
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+```
+
+| `--quant` | Size | Experts | N-gram table | Other matrices |
+|---|---:|---|---|---|
+| `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
+| `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
+| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+
+`bf16` keeps every matrix value of the source. In all three, the residual
+mixers, the sparse-attention index, the DeltaNet gates and the table's filter
+stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
+projector; `--text-only` leaves it out. No calibration file is used.
+
 To resume across restarts, add `--kv-persist PATH` and set
 `HF2Q_QWEN4_ARCHIVE_KEY_FILE` to a file containing 32 random bytes outside
 that directory. Keep the same key, model, user and session headers on
