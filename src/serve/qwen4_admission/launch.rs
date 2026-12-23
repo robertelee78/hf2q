@@ -80,6 +80,7 @@ pub(in crate::serve) fn serve(
     let path = args.model.as_deref().context("Qwen4 needs a model file")?;
     let companions::Found { files, notes } = open(path, args.mmproj.as_deref())?;
     let files = Arc::new(files);
+    check_glp(&files, &mut config)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let (decision, reservation) = admit(&files, path, &config, fixed, None)?;
     drop(reservation);

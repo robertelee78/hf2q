@@ -128,6 +128,7 @@ impl Pool {
                     && entry.bytes_resident == victim.bytes_resident,
                 "stale or busy Qwen4 victim"
             );
+            qwen4_admission::check_glp(&model.files, &mut self.config)?;
             self.stop()?;
         } else {
             ensure!(request.victims.is_empty(), "unexpected Qwen4 victims");

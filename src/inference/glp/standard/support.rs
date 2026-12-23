@@ -46,6 +46,8 @@ impl Geometry {
                     config.hyper_connection_count,
                 )
             }
+            // The only geometry the Qwen4 loader accepts.
+            "qwen4exp" => (crate::input::config_parser::qwen4::LAYERS as u32, 2048, 4),
             _ => return Ok(None),
         };
         Ok(Some(Self {
@@ -139,7 +141,7 @@ fn neutral_scales(values: &str) -> bool {
     })
 }
 
-/// What the plain one-direction engines (every family but Flash) lack.
+/// What the plain one-direction engines (every family but Flash and Qwen4) lack.
 fn beyond_one_direction(wire: &Wire) -> Vec<String> {
     let mut reasons = unimplemented(wire);
     if let Some(rank) = uint(wire, "glp.rank").filter(|rank| *rank != 1) {
@@ -219,7 +221,8 @@ fn damage(bytes: &[u8], wire: &Wire) -> Option<String> {
 pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     let wire = wire::parse(bytes)?;
     let flash = model.architecture == "deepseek41";
-    let mut reasons = if flash {
+    let qwen4 = model.architecture == "qwen4exp";
+    let mut reasons = if flash || qwen4 {
         unimplemented(&wire)
     } else {
         beyond_one_direction(&wire)
@@ -229,6 +232,11 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     let hooks: &[&str] = match model.architecture.as_str() {
         "deepseek41" => &["hc_fold_pre_engram"],
         "gemma4" => &["residual_stream_post_layer"],
+        "qwen4exp" => &[
+            "residual_stream_post_layer",
+            "ffn_out_pre_residual",
+            "hc_fold_pre_engram",
+        ],
         _ => &["residual_stream_post_layer", "ffn_out_pre_residual"],
     };
     if !hooks.contains(&hook) {
@@ -243,13 +251,24 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     } else {
         1
     };
-    if mode == "add" && (flash || residual_streams > 1) {
+    let projects_only = if qwen4 {
+        // The format defines this hook as a projection.
+        hook == "hc_fold_pre_engram"
+    } else {
+        flash || residual_streams > 1
+    };
+    if mode == "add" && projects_only {
         reasons.push("glp.mode=add".into());
     }
     let stream = text(&wire, "glp.stream_convention");
     let width = wire.tensors[0].width as u64;
     let hidden = u64::from(model.hidden);
     let runs = match stream {
+        // The expert output has no streams to reduce.
+        _ if qwen4 && hook == "ffn_out_pre_residual" => true,
+        None | Some("mean") if qwen4 => true,
+        Some("per_stream") if qwen4 => hook == "residual_stream_post_layer",
+        Some(_) if qwen4 => false,
         None => flash || residual_streams == 1,
         Some("mean") => flash || residual_streams == 1,
         Some("single" | "concat") => !flash && residual_streams == 1,
@@ -263,7 +282,7 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
             stream.unwrap_or("mean (undeclared)")
         ));
     }
-    if width != hidden && (flash || width != hidden * u64::from(residual_streams)) {
+    if width != hidden && (flash || qwen4 || width != hidden * u64::from(residual_streams)) {
         reasons.push(format!(
             "directions of {width} values (this model has {hidden} per token)"
         ));
@@ -287,7 +306,7 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
     // The strict readers stop at their first complaint, so they only speak when
     // nothing above already explains it.
     if reasons.is_empty() {
-        let error = if flash {
+        let error = if flash || qwen4 {
             StandardGlp::from_bytes(bytes).err()
         } else {
             GlpVector::from_bytes(bytes).err()

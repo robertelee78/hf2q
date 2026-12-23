@@ -50,7 +50,7 @@ pub(crate) struct Verdict {
 /// (`ffn_out_pre_residual`) vector is refused by name on gemma4 even though
 /// the architecture itself is servable with `--glp`.
 pub const GLP_SERVING_ARCHITECTURES: &[&str] =
-    &["qwen35", "qwen35moe", "deepseek4", "gemma4", "deepseek41"];
+    &["qwen35", "qwen35moe", "qwen4exp", "deepseek4", "gemma4", "deepseek41"];
 
 /// Why a model could not load with the server's GLP reference. Load paths
 /// keep this type in the error chain so serving can report a GLP refusal as

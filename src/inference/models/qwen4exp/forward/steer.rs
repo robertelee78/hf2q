@@ -1,0 +1,105 @@
+//! ADR-069 F1. GLP steering of the target's layers. Every window of every
+//! route goes through `Run::layer`, which calls this at each hook point. The
+//! draft block has no steered layer: it only proposes, and the steered target
+//! decides.
+use super::block::{Run, Streams};
+use super::gpu::Size;
+use super::*;
+use crate::inference::glp::{
+    flash1017::{AdmittedStandard, BoundStandard},
+    standard::{Hook, Stream as Reduction},
+};
+
+pub(super) struct Steering {
+    bound: BoundStandard,
+    hook: Hook,
+    /// Each stream loses its own component, not that of the streams' mean.
+    per_stream: bool,
+    pub rank: usize,
+}
+
+impl Steering {
+    pub fn new(glp: &AdmittedStandard, device: &MlxDevice) -> Result<Self> {
+        let file = glp.standard();
+        Ok(Self {
+            bound: BoundStandard::bind(glp, device)?,
+            hook: file.hook,
+            per_stream: file.stream_convention == Some(Reduction::PerStream),
+            rank: file.rank as usize,
+        })
+    }
+}
+
+impl Run<'_, '_, '_> {
+    /// The output of a layer's attention or recurrence. The format defines the
+    /// fold hook together with the attention output of the same layer. It does
+    /// not speak of recurrent layers; steering their output too, since it is
+    /// written to the streams in the same place, is hf2q's interpretation.
+    pub fn steer_mixer(&mut self, layer: usize) -> Result<()> {
+        self.steer(layer, Hook::HcFoldPreEngram, "branch", self.rows, 1)
+    }
+
+    /// The output of a layer's experts, before it is written to the streams.
+    pub fn steer_experts(&mut self, layer: usize) -> Result<()> {
+        self.steer(layer, Hook::FfnOutPreResidual, "branch", self.rows, 1)
+    }
+
+    /// The streams after a layer, before the n-gram rows of the next one.
+    pub fn steer_streams(&mut self, layer: usize, x: &mut Streams) -> Result<()> {
+        let Some(glp) = self.glp.filter(|g| g.bound.bank(layer as u32).is_some()) else {
+            return Ok(());
+        };
+        if glp.hook == Hook::FfnOutPreResidual {
+            return Ok(());
+        }
+        self.settle(x, None)?;
+        let (rows, streams) = if glp.per_stream { (4 * self.rows, 1) } else { (self.rows, 4) };
+        self.steer(layer, glp.hook, x.at, rows, streams)
+    }
+
+    fn steer(
+        &mut self,
+        layer: usize,
+        hook: Hook,
+        plane: &'static str,
+        rows: usize,
+        streams: usize,
+    ) -> Result<()> {
+        let Some(glp) = self.glp.filter(|g| g.hook == hook) else {
+            return Ok(());
+        };
+        let Some(bank) = glp.bound.bank(layer as u32) else {
+            return Ok(());
+        };
+        let (state, coefficients) = (&self.s.b[plane], &self.s.b["steer"]);
+        let probes = bank.probes.as_ref().unwrap_or(&bank.directions);
+        let params = [rows, 2048, streams, glp.rank, usize::from(glp.bound.relu)];
+        self.pass.barrier();
+        self.pass.run(
+            "glp_projection_coeff_f32",
+            params,
+            &[
+                (1, state, 0),
+                (2, probes, 0),
+                (3, &bank.biases, 0),
+                (4, &bank.strengths, 0),
+                (5, coefficients, 0),
+            ],
+            Size::Groups(glp.rank, rows, 256),
+        )?;
+        self.pass.barrier();
+        self.pass.run(
+            "glp_projection_apply_f32",
+            params,
+            &[
+                (1, state, 0),
+                (2, &bank.directions, 0),
+                (3, &bank.strengths, 0),
+                (4, coefficients, 0),
+            ],
+            Size::Groups(2048 / 256, rows, 256),
+        )?;
+        self.pass.barrier();
+        Ok(())
+    }
+}

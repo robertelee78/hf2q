@@ -57,11 +57,14 @@ impl<'d> Lane<'d> {
             .table
             .load(charge.placement, charge.envelope, Some(device), shutdown)?;
         ensure!(table.charge() == charge, "Qwen4 reader charge changed");
-        let graph = source.load(device, runtime.weights)?;
+        let mut graph = source.load(device, runtime.weights)?;
         ensure!(
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
         );
+        if let Some(glp) = &runtime.glp {
+            graph.steer(glp)?;
+        }
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
         Ok(Self {
             device,

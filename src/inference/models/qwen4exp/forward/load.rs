@@ -305,6 +305,7 @@ impl Source {
             blocks,
             head,
             draft,
+            glp: None,
             table: embedding.map(VOCAB)?,
             embedding,
             weight_bytes,

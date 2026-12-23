@@ -156,6 +156,15 @@ impl Scratch {
         Ok(())
     }
 
+    /// One coefficient per steered row or stream, and direction.
+    pub fn steering(&mut self, device: &MlxDevice, rows: usize, rank: usize) -> Result<()> {
+        let need = 4 * rows * rank;
+        if self.b.get("steer").is_none_or(|b| b.element_count() < need) {
+            self.b.insert("steer", Self::plane(device, F32, need)?);
+        }
+        Ok(())
+    }
+
     /// The open index block of a span, from the cache.
     pub fn open(&mut self, cache: &Cache, layer: usize, span: Span) -> Result<()> {
         let n = (span.prefix - span.block) * 256;
@@ -226,6 +235,7 @@ pub(super) struct Run<'a, 'g, 'd> {
     pub rows: usize,
     /// First row in "phase".
     pub phase: usize,
+    pub glp: Option<&'a super::steer::Steering>,
 }
 
 impl Run<'_, '_, '_> {
@@ -295,11 +305,13 @@ impl Run<'_, '_, '_> {
         } else {
             self.delta(w, layer)?;
         }
+        self.steer_mixer(layer)?;
         x.pending = true;
         self.read(w, FFN, x)?;
         self.experts(w)?;
+        self.steer_experts(layer)?;
         x.pending = true;
-        Ok(())
+        self.steer_streams(layer, x)
     }
 
     fn delta(&mut self, w: &Block, layer: usize) -> Result<()> {
