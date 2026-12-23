@@ -1049,7 +1049,7 @@ impl InfoArgs {
         ] {
             anyhow::ensure!(
                 !requested,
-                "experimental inspection does not support {flag}"
+                "`hf2q info` does not support {flag} for this model"
             );
         }
         Ok(())
