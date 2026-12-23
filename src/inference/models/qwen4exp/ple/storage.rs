@@ -1,10 +1,9 @@
 use super::admission::{BLOCK, STACK};
-use super::{check, filled, Descriptor, Envelope, Placement, HEADS};
+use super::{check, filled, uncached, Descriptor, Envelope, Placement, HEADS};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use serde::Serialize;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -23,20 +22,36 @@ pub struct Timing {
 }
 
 pub(super) enum Storage {
-    Cpu(Vec<u16>),
+    /// Rows in their stored type, widened per lookup.
+    Cpu(Vec<u8>),
     Gpu(Box<Gpu>),
     SsdPrefetch(rayon::ThreadPool),
 }
 
-fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
-    let mut offset = source.start + first_row * (source.width * 2) as u64;
-    for chunk in bytemuck::cast_slice_mut(dst).chunks_mut(BLOCK) {
+fn raw_rows(
+    source: &Descriptor,
+    first_row: usize,
+    dst: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let stride = BLOCK / source.table.row_bytes;
+    for (i, chunk) in dst.chunks_mut(stride * source.table.row_bytes).enumerate() {
         check(cancel)?;
         source
-            .file
-            .read_exact_at(chunk, offset)
-            .with_context(|| format!("Qwen4 PLE read at {offset}"))?;
-        offset += chunk.len() as u64;
+            .table
+            .read(first_row + i * stride, chunk)
+            .context("Qwen4 n-gram table")?;
+    }
+    Ok(())
+}
+
+fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
+    let count = BLOCK / source.table.row_bytes;
+    let mut raw = vec![0; count.min(dst.len() / source.width) * source.table.row_bytes];
+    for (i, out) in dst.chunks_mut(count * source.width).enumerate() {
+        let raw = &mut raw[..out.len() / source.width * source.table.row_bytes];
+        raw_rows(source, first_row as usize + i * count, raw, cancel)?;
+        source.table.narrow(raw, bytemuck::cast_slice_mut(out))?;
     }
     Ok(())
 }
@@ -157,11 +172,11 @@ impl Storage {
         device: Option<&MlxDevice>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
-        super::VerifiedSet::prepare_table_reads(&source.file)?;
+        uncached(source.table.file())?;
         match placement {
             Placement::Cpu => {
-                let mut data = filled(source.hash.extent()? * source.width, 0u16)?;
-                fill(source, 0, &mut data, cancel)?;
+                let mut data = filled(source.hash.extent()? * source.table.row_bytes, 0u8)?;
+                raw_rows(source, 0, &mut data, cancel)?;
                 Ok(Self::Cpu(data))
             }
             Placement::Gpu => {
@@ -281,8 +296,11 @@ impl Storage {
                         .zip(output.chunks_exact_mut(width))
                     {
                         check(cancel)?;
-                        let at = id as usize * width;
-                        dst.copy_from_slice(&data[at..at + width]);
+                        let at = id as usize * source.table.row_bytes;
+                        source.table.narrow(
+                            &data[at..at + source.table.row_bytes],
+                            bytemuck::cast_slice_mut(dst),
+                        )?;
                     }
                     Ok(())
                 })?;

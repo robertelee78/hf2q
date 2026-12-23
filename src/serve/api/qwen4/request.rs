@@ -2,6 +2,7 @@ mod media;
 #[cfg(test)]
 mod media_tests;
 mod wire;
+pub(super) use media::Media;
 
 use super::{tools::Tools, Vocabulary};
 use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
@@ -211,8 +212,14 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
+    images: bool,
 ) -> Result<Request, ApiError> {
-    prepare_inner(body, model, context, config, vocab, None)
+    let admission = media::Admission {
+        staging_bytes: 512 << 20,
+        cancelled: &|| false,
+        video: false,
+    };
+    prepare_inner(body, model, context, config, vocab, images.then_some(&admission))
 }
 
 fn prepare_inner(

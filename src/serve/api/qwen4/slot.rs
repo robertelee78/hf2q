@@ -3,7 +3,7 @@
 use crate::core::qwen4_encoding::Span;
 use crate::inference::models::qwen4exp::{
     cache::{Archive, Backend, Cache, Identity, Journal, Plan, Precision, Prompt, Stream},
-    mtp,
+    files,
 };
 use crate::serve::qwen4_admission::ancestor_cut;
 use anyhow::{ensure, Context, Result};
@@ -62,7 +62,7 @@ impl Slot {
     pub(super) fn begin(
         &mut self,
         device: &MlxDevice,
-        descriptor: &mtp::Descriptor,
+        descriptor: &files::Descriptor,
         namespace: [u8; 32],
         projector: [u8; 32],
         req: &super::Request,
@@ -71,7 +71,7 @@ impl Slot {
             conversation: namespace,
             generation: 0,
             model_set: descriptor.model_set,
-            profile: Sha256::digest(descriptor.profile.as_bytes()).into(),
+            profile: Sha256::digest(b"qwen4exp").into(),
             tokenizer: descriptor.token_map,
             encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
             media: req.media.identity(projector)?,

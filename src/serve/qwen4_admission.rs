@@ -1,11 +1,12 @@
-//! ADR-069 L2/E3. The exact paired family has its own pool keys; ordinary
-//! GGUF quant selection must never select or evict a Qwen4 runtime.
-mod hub;
+//! ADR-069 L2/E3. Qwen4 has its own worker and memory plan. Any GGUF of the
+//! model is accepted; `serve`, `generate` and `info` route here by themselves.
+mod companions;
 mod launch;
 mod plan;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
 pub(super) use plan::ancestor_cut;
 
@@ -14,8 +15,8 @@ use super::multi_model::{EngineConfig, LoadedPool};
 use super::resident_memory::{self, Commitment, Ledger, Reservation};
 use super::{dflash2_policy, operator_settings};
 use crate::cli;
-use crate::convert::arch::qwen4exp::VerifiedSet;
-use crate::inference::models::qwen4exp::{cache, mtp, ple};
+use crate::inference::models::qwen4exp::{cache, files::Files, forward::Source, ple};
+use mlx_native::gguf::GgufFile;
 use crate::setup::ServeDefaultsV2;
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
@@ -27,12 +28,32 @@ use std::{path::Path, sync::Arc};
 // always wins. Neither the system wired limit nor the Metal policy is changed.
 const WORKING_SET_MAX: u64 = 115_448_725_504;
 const RESERVE: u64 = 16 << 30;
-const SCHEMA: &str = "hf2q.qwen4exp.admission.v1";
 const WITHHELD: &str =
-    "Qwen4 execution withheld on ordinary routes; use --experimental-qwen4-ple with HF2Q_UNSAFE_EXPERIMENTS=1";
+    "Qwen4 cannot share a server with other models yet; start it on its own with `hf2q serve --model <file>`";
 
-// Ordinary server templates have no PLE selection. A split document must
-// not turn into a hit under an unrelated quant key or reach auto-conversion.
+/// Whether this operand names a local Qwen4 model. Every other operand,
+/// readable or not, keeps its ordinary route and its ordinary error.
+pub(super) fn claims(path: &Path) -> bool {
+    if crate::core::split_artifact::is_split_document_path(path) {
+        return crate::core::split_artifact::resolve_split_bundle(path)
+            .is_ok_and(|b| b.is_some_and(|b| b.manifest().text.architecture == QWEN4));
+    }
+    path.is_file()
+        && GgufFile::open(path)
+            .is_ok_and(|file| file.metadata_string("general.architecture") == Some(QWEN4))
+}
+
+const QWEN4: &str = crate::arch::entries::qwen4exp::ENTRY.arch;
+
+/// The table is read from SSD on demand unless the operator chose otherwise.
+pub(super) fn select(model: &Path, placement: &mut Option<ple::Placement>) {
+    if placement.is_none() && claims(model) {
+        *placement = Some(ple::Placement::SsdPrefetch);
+    }
+}
+
+// The multi-model server has no Qwen4 worker. A split document must not
+// turn into a hit under an unrelated quant key or reach auto-conversion.
 pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
     if let Some(bundle) = crate::core::split_artifact::resolve_split_bundle(path)? {
         require_ordinary_arch(Some(&bundle.manifest().text.architecture))?;
@@ -44,7 +65,7 @@ pub(super) fn require_ordinary_document(path: &Path) -> Result<()> {
 // final authority before planning victims or resolving a drafter.
 pub(super) fn require_ordinary_arch(arch: Option<&str>) -> Result<()> {
     ensure!(
-        arch != Some(crate::arch::entries::qwen4exp::ENTRY.arch),
+        arch != Some(QWEN4),
         "{WITHHELD}"
     );
     if arch == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
@@ -128,61 +149,40 @@ impl Limits {
 }
 
 #[derive(Debug, Serialize)]
-struct Decision {
-    profile: String,
-    projector_sha256: String,
+pub(super) struct Decision {
     context_per_slot: usize,
     slots: u32,
     limits: Limits,
     bytes: Terms,
 }
 
-/// A successful reservation is not a measured high-water or runtime verdict.
-/// Only this opt-in surface prints the receipt. Ordinary info keeps its text
-/// contract and does not initialize Metal.
-#[derive(Debug, Serialize)]
-struct Report {
-    schema: &'static str,
-    admitted: bool,
-    qualified: bool,
-    runtime: &'static str,
-    refusal: Option<String>,
-    decision: Option<Decision>,
+#[derive(Debug)]
+struct Refused {
+    reason: &'static str,
+    decision: Decision,
 }
 
-impl std::fmt::Display for Report {
+const GIB: f64 = (1_u64 << 30) as f64;
+
+impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&serde_json::to_string(self).map_err(|_| std::fmt::Error)?)
+        let d = &self.decision;
+        write!(
+            f,
+            "not enough memory for Qwen4 with {} tokens of context x {}: it needs {:.1} GiB and can use {:.1} GiB now ({})",
+            d.context_per_slot,
+            d.slots,
+            d.bytes.peak as f64 / GIB,
+            d.limits.effective_peak_limit as f64 / GIB,
+            self.reason
+        )
     }
 }
 
-impl std::error::Error for Report {}
-
-impl Report {
-    fn rejected(error: anyhow::Error) -> Self {
-        error.downcast::<Self>().unwrap_or_else(|error| Self {
-            schema: SCHEMA,
-            admitted: false,
-            qualified: false,
-            runtime: WITHHELD,
-            refusal: Some(format!("{error:#}")),
-            decision: None,
-        })
-    }
-
-    fn print(self) -> Result<()> {
-        println!("{self}");
-        if let Some(reason) = self.refusal {
-            anyhow::bail!("Qwen4 preflight refused: {reason}");
-        }
-        Ok(())
-    }
-}
+impl std::error::Error for Refused {}
 
 struct Candidate<'a> {
     profile: Profile<'a>,
-    name: &'a str,
-    projector: &'a str,
 }
 
 impl Candidate<'_> {
@@ -192,7 +192,7 @@ impl Candidate<'_> {
         path: &Path,
         pool_remaining: Option<u64>,
         mut sample: impl FnMut() -> Result<ple::Capacity>,
-    ) -> Result<(Report, Reservation)> {
+    ) -> Result<(Decision, Reservation)> {
         ledger.admit(path, |other| {
             let live = sample()?;
             let limits = Limits::new(live, other, pool_remaining, self.profile.kv_limit);
@@ -200,39 +200,18 @@ impl Candidate<'_> {
             let budget = live.budget(0).cap(limit, limit);
             let (bytes, commitment) = self.profile.charge(budget, live.page)?;
             let refusal = limits.refusal(&bytes);
-            let report = Report {
-                schema: SCHEMA,
-                admitted: refusal.is_none(),
-                qualified: false,
-                runtime: WITHHELD,
-                refusal: refusal.map(str::to_owned),
-                decision: Some(Decision {
-                    profile: self.name.to_owned(),
-                    projector_sha256: self.projector.to_owned(),
-                    context_per_slot: self.profile.context,
-                    slots: self.profile.slots,
-                    limits,
-                    bytes,
-                }),
+            let decision = Decision {
+                context_per_slot: self.profile.context,
+                slots: self.profile.slots,
+                limits,
+                bytes,
             };
-            if !report.admitted {
-                return Err(report.into());
+            if let Some(reason) = refusal {
+                return Err(Refused { reason, decision }.into());
             }
-            Ok((report, commitment))
+            Ok((decision, commitment))
         })
     }
-}
-
-fn validate(path: &Path, config: &EngineConfig) -> Result<ple::Placement> {
-    let placement = config
-        .experimental_qwen4_ple
-        .context("explicit Qwen4 PLE placement required")?;
-    ensure!(
-        crate::core::split_artifact::is_split_document_path(path) && path.is_file(),
-        "Qwen4 preflight requires a local .hf2q.json document; no repository downloads"
-    );
-    validate_options(config)?;
-    Ok(placement)
 }
 
 fn archive_key(root: &Path) -> Result<[u8; 32]> {
@@ -264,7 +243,7 @@ fn validate_options(config: &EngineConfig) -> Result<()> {
             && config.tokenizer_path.is_none() && config.dwq_overlay_path.is_none()
             && config.glp_reference.is_none() && config.glp_alpha.is_none()
             && config.kv_graft_path.is_none(),
-        "Qwen4 C2 requires paired BF16 without --config, --tokenizer, DWQ overlays, --glp or --kv-graft");
+        "Qwen4 does not support --config, --tokenizer, DWQ overlays, --glp or --kv-graft yet");
     if let Some(root) = &config.kv_persist_dir {
         archive_key(root)?;
     }
@@ -274,14 +253,9 @@ fn validate_options(config: &EngineConfig) -> Result<()> {
             != dflash2_policy::PolicyRequest::Required
             && std::env::var_os(dflash2_policy::DFLASH2_CONFIG_ENV).is_none()
             && std::env::var_os(dflash2_policy::DFLASH2_WEIGHTS_ENV).is_none(),
-        "Qwen4 C2 admits only the pinned native MTP, not an external drafter"
+        "hf2q cannot use a DFlash drafter with Qwen4 yet; unset HF2Q_DFLASH2 and its file settings"
     );
     Ok(())
-}
-
-fn evaluate(path: &Path, config: &EngineConfig, pool: Option<u64>) -> Result<Report> {
-    let (report, _, _) = admit(path, config, pool)?;
-    Ok(report)
 }
 
 fn requested_slots(config: &EngineConfig) -> u32 {
@@ -291,69 +265,100 @@ fn requested_slots(config: &EngineConfig) -> u32 {
     }
 }
 
-fn admit(
-    path: &Path,
-    config: &EngineConfig,
-    pool: Option<u64>,
-) -> Result<(Report, Reservation, Arc<VerifiedSet>)> {
-    let placement = validate(path, config)?;
-    let set = Arc::new(VerifiedSet::open(path)?);
-    let projector = set
-        .text()
-        .metadata_string(crate::core::provenance::KEY_MMPROJ_SHA256)
-        .context("Qwen4 admission requires the paired C2 projector")?;
-    let context = operator_settings::resolve_context_for_gguf(set.text(), config.requested_context)
-        .map_err(anyhow::Error::msg)?;
-    let draft = mtp::Source::from_verified(Arc::clone(&set))?;
-    let cache = plan::geometry(draft.descriptor())?;
-    let table = ple::Descriptor::from_set(&set)?;
-    // Query the native device only after the immutable set and routes pass.
-    // sysconf returns a process-wide page size; sample mutable limits inside
-    // Ledger::admit, after the teardown wait and on every competing admission.
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
-    ensure!(page.is_power_of_two(), "invalid host page size");
-    let candidate = Candidate {
-        name: &draft.descriptor().profile,
-        projector,
-        profile: Profile {
-            weights: Weights::from_set(&set, &draft, page)?,
-            table: &table,
-            cache: &cache,
-            placement,
-            context: context.effective_tokens as usize,
-            slots: requested_slots(config),
-            kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
-            spill: config
-                .slot_spill_budget_bytes
-                .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
-            lcp: config.lcp_resume_budget.bytes(),
-        },
-    };
-    let device = MlxDevice::new()?;
-    let (report, reservation) =
-        candidate.reserve(resident_memory::process(), path, pool, || {
-            ple::Capacity::read(Some(&device))
-        })?;
-    Ok((report, reservation, set))
+/// Which of the operator's settings are fixed and which hf2q may lower.
+#[derive(Clone, Copy)]
+struct Fixed {
+    context: bool,
+    slots: bool,
 }
 
-pub(super) fn withhold(path: &Path, config: &EngineConfig, pool: Option<u64>) -> anyhow::Error {
-    evaluate(path, config, pool)
-        .unwrap_or_else(Report::rejected)
-        .into()
+/// Contexts and slot counts to try, best first. Coding agents need long
+/// contexts more than parallel ones, so slots are given up before 128K is.
+fn attempts(context: usize, slots: u32, fixed: Fixed) -> Vec<(usize, u32)> {
+    const AMPLE: usize = 131_072;
+    const LEAST: usize = 8192;
+    let contexts: Vec<_> = std::iter::successors(Some(context), |&n| {
+        (!fixed.context && n / 2 >= LEAST).then_some(n / 2)
+    })
+    .collect();
+    let least = if fixed.slots { slots } else { 1 };
+    let ample = contexts.partition_point(|&n| n >= AMPLE);
+    let mut list = Vec::new();
+    for slots in (least..=slots).rev() {
+        list.extend(contexts[..ample].iter().map(|&n| (n, slots)));
+    }
+    for &n in &contexts[ample..] {
+        // A small context that was asked for keeps its slots if they fit.
+        let most = if fixed.context { slots } else { least };
+        list.extend((least..=most).rev().map(|slots| (n, slots)));
+    }
+    list
+}
+
+fn admit(
+    files: &Arc<Files>,
+    path: &Path,
+    config: &EngineConfig,
+    fixed: Fixed,
+    pool: Option<u64>,
+) -> Result<(Decision, Reservation)> {
+    validate_options(config)?;
+    let context = operator_settings::resolve_context_for_gguf(files.text(), config.requested_context)
+        .map_err(anyhow::Error::msg)?;
+    let cache = plan::geometry(files.descriptor())?;
+    let table = ple::Descriptor::from_set(files)?;
+    let weights = Weights::new(files)?;
+    // sysconf returns a process-wide page size; sample mutable limits inside
+    // Ledger::admit, after the teardown wait and on every competing admission.
+    let device = MlxDevice::new()?;
+    let mut last = None;
+    for (context, slots) in attempts(
+        context.effective_tokens as usize,
+        requested_slots(config),
+        fixed,
+    ) {
+        let candidate = Candidate {
+            profile: Profile {
+                weights,
+                table: &table,
+                cache: &cache,
+                placement: config
+                    .experimental_qwen4_ple
+                    .unwrap_or(ple::Placement::SsdPrefetch),
+                context,
+                slots,
+                kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
+                spill: config
+                    .slot_spill_budget_bytes
+                    .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES),
+                lcp: config.lcp_resume_budget.bytes(),
+            },
+        };
+        match candidate.reserve(resident_memory::process(), path, pool, || {
+            ple::Capacity::read(Some(&device))
+        }) {
+            Ok(admitted) => return Ok(admitted),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.context("no Qwen4 slot requested")?)
 }
 
 fn resolve(
     args: &cli::ServePlanningArgs,
     defaults: Option<&ServeDefaultsV2>,
     lcp: Option<&str>,
-) -> Result<EngineConfig> {
+) -> Result<(EngineConfig, Fixed)> {
     let settings =
         operator_settings::resolve_kv_persist_budget(args.kv_persist_budget.as_deref(), defaults)
             .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(args.kv_persist_path.as_deref(), settings)
         .map_err(anyhow::Error::msg)?;
-    Ok(EngineConfig {
+    let fixed = Fixed {
+        context: args.ctx.is_some(),
+        slots: args.max_slots.is_some(),
+    };
+    let config = EngineConfig {
         experimental_qwen4_ple: args.experimental_qwen4_ple,
         requested_context: operator_settings::requested_context(args.ctx, defaults)
             .map_err(anyhow::Error::msg)?,
@@ -379,20 +384,109 @@ fn resolve(
         kv_persist_dir: args.kv_persist_path.clone(),
         kv_persist_budget_bytes: settings.bytes.unwrap_or_default(),
         ..EngineConfig::default()
-    })
+    };
+    Ok((config, fixed))
+}
+
+/// The runtime has four lanes.
+fn fit_slots(config: &mut EngineConfig, quiet: bool) {
+    if let EngineMode::SlotAware { max_slots } = &mut config.engine_mode {
+        if *max_slots > 4 {
+            if !quiet {
+                eprintln!("Qwen4 runs up to 4 conversations at once; using 4 slots.");
+            }
+            *max_slots = 4;
+        }
+    }
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / GIB)
+}
+
+/// Bytes per storage type of the main model, largest first.
+fn storage(files: &Files) -> (Vec<(String, u64)>, String) {
+    let text = files.text();
+    let mut types = std::collections::BTreeMap::<String, u64>::new();
+    let mut table = String::new();
+    for name in text.tensor_names() {
+        let Some(info) = text.tensor_info(name) else { continue };
+        if name == ple::TABLE {
+            table = format!("{:?}, {}", info.ggml_type, gib(info.byte_len as u64));
+        } else {
+            *types.entry(format!("{:?}", info.ggml_type)).or_default() += info.byte_len as u64;
+        }
+    }
+    let mut types: Vec<_> = types.into_iter().collect();
+    types.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    (types, table)
+}
+
+pub(super) fn quant(files: &Files) -> String {
+    storage(files).0.swap_remove(0).0
+}
+
+pub(crate) fn describe(files: &Files) -> String {
+    let (types, table) = storage(files);
+    let types: Vec<_> = types
+        .iter()
+        .map(|(ty, bytes)| format!("{ty} {}", gib(*bytes)))
+        .collect();
+    format!(
+        "Architecture: {QWEN4} (Qwen4-35B-A3B: 40 layers, 256 experts)\n\
+         Files: {} text GGUF, {} tensors\n\
+         Weights: {}\n\
+         N-gram table: {table}, read from SSD as needed",
+        files.text().shard_count(),
+        files.text().tensor_count(),
+        types.join(", "),
+    )
 }
 
 pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> Result<()> {
+    println!("Model Information\nModel: {}", args.model.display());
     let result = (|| {
         args.validate_experimental_modifiers()?;
-        ensure!(
-            args.mmproj.is_none(),
-            "Qwen4 C2 owns its paired projector; omit --mmproj"
-        );
-        let config = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
-        evaluate(&args.model, &config, None)
+        let companions::Found { files, notes } = open(&args.model, args.mmproj.as_deref())?;
+        println!("{}", describe(&files));
+        for note in notes {
+            println!("{note}");
+        }
+        let (mut config, fixed) =
+            resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
+        fit_slots(&mut config, false);
+        let (decision, _) = admit(&Arc::new(files), &args.model, &config, fixed, None)?;
+        println!("{}", decision.summary());
+        Ok(())
     })();
-    result.unwrap_or_else(Report::rejected).print()
+    match &result {
+        Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+        Err(error) => println!("Serve support: rejected — {error:#}"),
+    }
+    result
+}
+
+impl Decision {
+    fn summary(&self) -> String {
+        format!(
+            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available",
+            self.context_per_slot,
+            self.slots,
+            gib(self.bytes.peak),
+            gib(self.limits.effective_peak_limit),
+        )
+    }
+
+    /// Load later with exactly what was admitted now.
+    fn pin(&self, config: &mut EngineConfig) {
+        config.requested_context = Some(operator_settings::RequestedContext {
+            tokens: self.context_per_slot as u32,
+            origin: operator_settings::SettingOrigin::Cli,
+        });
+        if let EngineMode::SlotAware { max_slots } = &mut config.engine_mode {
+            *max_slots = self.slots;
+        }
+    }
 }
 
 /// Native weights are mapped on the owning thread after a fresh L2 decision.
@@ -400,7 +494,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 pub(super) struct Runtime {
     pub archive: Option<cache::Archive>,
     pub projector: [u8; 32],
-    pub source: crate::inference::models::qwen4exp::forward::Source,
+    pub source: Source,
     pub context: usize,
     pub slots: usize,
     pub ple: ple::Charge,
@@ -425,17 +519,14 @@ impl Drop for Runtime {
 }
 
 pub(super) fn activate(
+    files: Arc<Files>,
     path: &Path,
     config: &EngineConfig,
-    expected: [u8; 32],
     pool: u64,
 ) -> Result<Runtime> {
-    let (report, reservation, set) = admit(path, config, Some(pool))?;
-    ensure!(
-        set.identity() == expected,
-        "Qwen4 catalog generation changed; restart and re-admit"
-    );
-    let mut runtime = runtime(report, reservation, set)?;
+    let fixed = Fixed { context: true, slots: true };
+    let (decision, reservation) = admit(&files, path, config, fixed, Some(pool))?;
+    let mut runtime = runtime(decision, reservation, files)?;
     if let Some(root) = &config.kv_persist_dir {
         let directory = crate::core::bounded_file::StableDirectory::create_and_open(root)?;
         let key = archive_key(directory.canonical_path())?;
@@ -452,25 +543,17 @@ pub(super) fn activate(
     Ok(runtime)
 }
 
-fn runtime(report: Report, reservation: Reservation, set: Arc<VerifiedSet>) -> Result<Runtime> {
-    let decision = report.decision.context("missing Qwen4 admission")?;
-    ensure!(
-        decision.profile == "qwen4exp-bf16",
-        "expected official paired Qwen4 BF16"
-    );
+fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> Result<Runtime> {
     let terms = decision.bytes;
     let slot = terms.per_slot;
     Ok(Runtime {
         archive: None,
-        projector: hex::FromHex::from_hex(&decision.projector_sha256)
-            .context("malformed Qwen4 projector digest")?,
-        source: crate::inference::models::qwen4exp::forward::Source::from_verified(set)?,
+        projector: files.projector().map_or([0; 32], |p| p.identity()),
+        source: Source::new(files)?,
         context: decision.context_per_slot,
         slots: decision.slots as usize,
         ple: terms.ple,
-        weights: (terms.weights.body
-            + terms.weights.shared_embedding_and_head
-            + terms.weights.prepared_planes) as usize,
+        weights: terms.weights.body as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,
         anchor: slot.anchor as usize / plan::mark_count(decision.context_per_slot),

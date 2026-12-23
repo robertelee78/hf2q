@@ -17,7 +17,7 @@ use anyhow::{ensure, Result};
 use half::bf16;
 use mlx_native::MlxBuffer;
 
-use crate::models::vit::qwen4::{Dimensions, Pair};
+use crate::models::vit::qwen4::{Dimensions, Projector};
 use attention::{attend, Positions};
 use dense::{vector, Compute, LayerNorm, Linear, PatchEmbed};
 pub(crate) use processor::ImagePlan;
@@ -152,12 +152,12 @@ fn add_positions(
 }
 
 impl Tower {
-    /// The graph is built only from a content-checked, typed pair. Allocate
+    /// The graph is built only from a checked, typed projector. Allocate
     /// widened weights once; no large text tensor is loaded by the encoder.
-    pub fn load(pair: &Pair, mode: Arithmetic) -> Result<Self> {
+    pub fn load(projector: &Projector, mode: Arithmetic) -> Result<Self> {
         let ctx = Compute::new(mode)?;
-        let dims = pair.profile.dimensions();
-        let file = pair.projector();
+        let dims = projector.profile.dimensions();
+        let file = projector.file();
         let h = dims.hidden;
         let mut blocks = Vec::with_capacity(dims.depth);
         for i in 0..dims.depth {

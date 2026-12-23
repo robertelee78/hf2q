@@ -1,8 +1,4 @@
 use super::*;
-use crate::serve::multi_model::{DefaultModelLoader, HotSwapError, HotSwapManager};
-use crate::serve::quant_select::QuantType;
-use clap::Parser;
-use std::path::PathBuf;
 
 pub(super) fn capacity() -> ple::Capacity {
     ple::Capacity {
@@ -29,15 +25,10 @@ fn geometry(tiny: bool) -> Result<cache::Plan> {
 
 fn synthetic<'a>(table: &'a ple::Descriptor, cache: &'a cache::Plan) -> Candidate<'a> {
     Candidate {
-        name: "synthetic",
-        projector: "synthetic",
         profile: Profile {
             weights: Weights {
                 body: 14 << 30,
-                shared_embedding_and_head: 1 << 30,
-                native_mtp: 512 << 20,
                 projector: 1 << 30,
-                prepared_planes: 0,
                 largest_root: 1 << 30,
             },
             table,
@@ -57,15 +48,12 @@ fn attempt(
     ledger: &Arc<Ledger>,
     live: ple::Capacity,
     pool: u64,
-) -> Result<(Report, Reservation)> {
+) -> Result<(Decision, Reservation)> {
     candidate.reserve(ledger, Path::new("test.hf2q.json"), Some(pool), || Ok(live))
 }
 
-fn refused(error: anyhow::Error) -> Result<Report> {
-    let report = error.downcast::<Report>()?;
-    assert!(!report.admitted);
-    assert!(report.decision.is_some());
-    Ok(report)
+fn refused(error: anyhow::Error) -> Result<Decision> {
+    Ok(error.downcast::<Refused>()?.decision)
 }
 
 #[test]
@@ -76,24 +64,11 @@ fn inclusive_limits_full_reservation_competition_and_release() -> Result<()> {
     let ledger = Ledger::new();
     let live = capacity();
     let (report, reservation) = attempt(&candidate, &ledger, live, u64::MAX)?;
-    let terms = report.decision.unwrap().bytes;
+    let terms = report.bytes;
     let peak = terms.peak;
     assert_eq!(ledger.total(), peak);
     drop(reservation);
     assert_eq!(ledger.total(), 0);
-
-    let tags = live.page as u64;
-    candidate.profile.weights.prepared_planes = tags;
-    refused(attempt(&candidate, &ledger, live, peak + tags - 1).unwrap_err())?;
-    let (report, reservation) = attempt(&candidate, &ledger, live, peak + tags)?;
-    assert_eq!(
-        report.decision.unwrap().bytes.metal_subset,
-        terms.metal_subset + tags
-    );
-    assert_eq!(ledger.total(), peak + tags);
-    drop(reservation);
-    candidate.profile.weights.prepared_planes = 0;
-
     let owner = ledger.reserve(
         Path::new("other"),
         Commitment {
@@ -113,11 +88,11 @@ fn inclusive_limits_full_reservation_competition_and_release() -> Result<()> {
         ..live
     };
     let (admitted, reservation) = attempt(&candidate, &ledger, exact, peak)?;
-    assert!(admitted.admitted && !admitted.qualified);
+    assert_eq!(admitted.bytes.peak, peak);
     assert_eq!(ledger.total(), peak + other);
     let denied = refused(attempt(&candidate, &ledger, exact, peak).unwrap_err())?;
     assert_eq!(
-        denied.decision.unwrap().limits.other_process_commitments,
+        denied.limits.other_process_commitments,
         peak + other
     );
     drop(reservation);
@@ -145,11 +120,11 @@ fn inclusive_limits_full_reservation_competition_and_release() -> Result<()> {
     }
     refused(attempt(&candidate, &ledger, exact, peak - 1).unwrap_err())?;
     candidate.profile.kv_limit = Some(kv - 1);
-    let report = refused(attempt(&candidate, &ledger, exact, peak).unwrap_err())?;
-    assert!(report.refusal.unwrap().contains("KV cache budget"));
+    let error = attempt(&candidate, &ledger, exact, peak).unwrap_err();
+    assert!(error.to_string().contains("KV cache budget"));
     candidate.profile.kv_limit = Some(kv + 1);
     let report = refused(attempt(&candidate, &ledger, exact, peak).unwrap_err())?;
-    assert_eq!(report.decision.unwrap().bytes.peak, peak + 1);
+    assert_eq!(report.bytes.peak, peak + 1);
     candidate.profile.kv_limit = Some(u64::MAX);
     assert!(attempt(&candidate, &ledger, live, u64::MAX)
         .unwrap_err()
@@ -168,7 +143,7 @@ fn native_mtp_and_every_qsa_layer_keep_full_context_in_all_lanes() -> Result<()>
     candidate.profile.context = 1_048_576;
     let ledger = Ledger::new();
     let report = refused(attempt(&candidate, &ledger, capacity(), u64::MAX).unwrap_err())?;
-    let terms = report.decision.unwrap().bytes;
+    let terms = report.bytes;
     let slot = &terms.per_slot;
     // Ten target QSA layers plus the appended native QSA, K and V, two
     // heads of 256 BF16 coordinates. top_k never enters the allocation.
@@ -208,11 +183,11 @@ fn placements_own_one_table_and_one_reader_even_with_four_pending_slots() -> Res
         candidate.profile.placement = placement;
         candidate.profile.slots = 1;
         let (one, reservation) = attempt(&candidate, &ledger, capacity(), u64::MAX)?;
-        let one = one.decision.unwrap().bytes;
+        let one = one.bytes;
         drop(reservation);
         candidate.profile.slots = 4;
         let (four, reservation) = attempt(&candidate, &ledger, capacity(), u64::MAX)?;
-        let four = four.decision.unwrap().bytes;
+        let four = four.bytes;
         let slot = &four.per_slot;
         let additional = slot.committed + slot.pending_except_ple + slot.pending_ple + slot.anchor;
         // Compare like-sized workspaces. The single-lane reader can now
@@ -253,9 +228,9 @@ fn frozen_ceiling_wins_on_larger_hosts_and_competing_admission_resamples() -> Re
     };
     let (first, reservation) = attempt(&candidate, &ledger, live, u64::MAX)?;
     drop(reservation);
-    candidate.profile.weights.body += WORKING_SET_MAX - first.decision.unwrap().bytes.peak;
+    candidate.profile.weights.body += WORKING_SET_MAX - first.bytes.peak;
     let (exact, reservation) = attempt(&candidate, &ledger, live, u64::MAX)?;
-    assert_eq!(exact.decision.unwrap().bytes.peak, WORKING_SET_MAX);
+    assert_eq!(exact.bytes.peak, WORKING_SET_MAX);
     drop(reservation);
     let mut competing = None;
     let error = candidate
@@ -274,7 +249,7 @@ fn frozen_ceiling_wins_on_larger_hosts_and_competing_admission_resamples() -> Re
         .unwrap_err();
     let report = refused(error)?;
     assert_eq!(
-        report.decision.unwrap().limits.working_set_remaining,
+        report.limits.working_set_remaining,
         WORKING_SET_MAX - 1
     );
     assert_eq!(ledger.total(), 1);
@@ -283,30 +258,6 @@ fn frozen_ceiling_wins_on_larger_hosts_and_competing_admission_resamples() -> Re
     Ok(())
 }
 
-fn args(command: &str, path: &Path, kv: &str) -> cli::Command {
-    cli::Cli::try_parse_from([
-        "hf2q",
-        command,
-        "--model",
-        path.to_str().unwrap(),
-        "--experimental-qwen4-ple",
-        "ssd-prefetch",
-        "--ctx",
-        "8192",
-        "--scheduler",
-        "inflight-batched",
-        "--max-slots",
-        "4",
-        "--kv-cache-budget",
-        kv,
-        "--slot-spill-budget",
-        "0",
-        "--lcp-resume-budget",
-        "16MiB",
-    ])
-    .unwrap()
-    .command
-}
 
 #[test]
 fn charged_slot_holds_a_real_anchor_and_rollback_at_every_cut() -> Result<()> {
@@ -316,7 +267,7 @@ fn charged_slot_holds_a_real_anchor_and_rollback_at_every_cut() -> Result<()> {
     candidate.profile.context = 8;
     let ledger = Ledger::new();
     let (report, _reservation) = attempt(&candidate, &ledger, capacity(), u64::MAX)?;
-    let terms = report.decision.unwrap().bytes;
+    let terms = report.bytes;
     let slot = terms.per_slot;
     let mut state = cache::Cache::allocate(
         cache.clone(),
@@ -362,139 +313,38 @@ fn charged_slot_holds_a_real_anchor_and_rollback_at_every_cut() -> Result<()> {
 }
 
 #[test]
-fn local_only_and_conflicting_routes_refuse_before_artifact_or_device_access() -> Result<()> {
-    let cli::Command::Info(info) = args("info", Path::new("Qwen/Qwen4-35B-A3B"), "0") else {
-        unreachable!()
-    };
-    let error = super::super::cmd_info(info, None, false).unwrap_err();
-    assert!(error.to_string().contains("local .hf2q.json"));
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("model.hf2q.json");
-    std::fs::write(&path, b"{}")?;
-    let config = EngineConfig {
-        experimental_qwen4_ple: Some(ple::Placement::Cpu),
-        dwq_overlay_path: Some(dir.path().join("overlay")),
-        ..Default::default()
-    };
-    let error = super::super::load_engine(&path, &config).err().unwrap();
-    let report = error.downcast::<Report>()?;
-    assert!(report.refusal.unwrap().contains("overlays"));
-    assert!(report.decision.is_none());
-    Ok(())
-}
-
-fn swap(path: &Path, config: &EngineConfig, budget: u64, non_evicting: bool) -> Result<Report> {
-    let mut pool = HotSwapManager::new(
-        LoadedPool::with_capacity_and_budget(1, budget),
-        Arc::new(DefaultModelLoader),
+fn ordinary_local_name_collision_uses_metadata() -> Result<()> {
+    const CHILD: &str = "HF2Q_ADMISSION_NAME_COLLISION_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let path = Path::new("Qwen/Qwen4-35B-A3B");
+        require_ordinary_document(path)?;
+        assert!(ordinary_body_bytes(path)? > 0);
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("Qwen"))?;
+    let path = root.path().join("Qwen/Qwen4-35B-A3B");
+    let mut writer = crate::backends::gguf::writer::GgufWriter::new(
+        std::fs::File::create(path)?,
     );
-    let before = pool.pool_stats();
-    // This existing key is deliberately unrelated. BF16 must not be resolved
-    // through the ordinary quant catalog, even on the non-evicting route.
-    let error = if non_evicting {
-        pool.load_or_get_non_evicting("existing", QuantType::Q4_K_M, path, config)
-            .err()
-    } else {
-        pool.load_or_get("existing", QuantType::Q4_K_M, path, config)
-            .err()
-    };
-    let Some(HotSwapError::LoaderFailed(error)) = error else {
-        anyhow::bail!("Qwen4 admission did not withhold the unqualified runtime")
-    };
-    assert_eq!(pool.pool_stats().revision, before.revision);
-    assert_eq!(pool.pool_stats().loaded_count, before.loaded_count);
-    error.downcast::<Report>()
-}
-
-#[test]
-#[ignore = "isolated Metal host; HF2Q_UNSAFE_EXPERIMENTS=1 and HF2Q_QWEN4_L2_TINY paired B2 document"]
-fn verified_consumers_agree_before_mapping_and_rollback() -> Result<()> {
-    let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_TINY")?);
-    let ledger = resident_memory::process();
-    assert_eq!(ledger.total(), 0, "run alone");
-    for (kv, fits) in [("0", true), ("1", false)] {
-        let cli::Command::Info(info) = args("info", &path, kv) else {
-            unreachable!()
-        };
-        let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
-        assert_eq!(super::super::cmd_info(info, None, false).is_ok(), fits);
-        let cli::Command::Serve(mut serve) = args("serve", &path, kv) else {
-            unreachable!()
-        };
-        serve.experimental_qwen4_preflight = true;
-        let error = super::super::cmd_serve(serve, cli::LogFormat::Text, None, None).unwrap_err();
-        let expected = if fits {
-            "official paired BF16"
-        } else {
-            "aggregate KV"
-        };
-        assert!(error.to_string().contains(expected), "{error:#}");
-        assert_eq!(ledger.total(), 0);
-        let report = swap(&path, &config, u64::MAX, !fits)?;
-        assert_eq!(report.admitted, fits);
-        let decision = report.decision.unwrap();
-        assert_eq!((decision.slots, decision.context_per_slot), (4, 8192));
-        assert!(decision.bytes.weights.native_mtp > 0 && decision.bytes.weights.projector > 0);
-        assert_eq!(decision.bytes.weights.prepared_planes, 0);
-        assert_eq!(ledger.total(), 0);
-        if fits {
-            let smaller = swap(&path, &config, decision.bytes.peak - 1, true)?;
-            assert!(smaller.refusal.unwrap().contains("pool budget"));
-            assert_eq!(ledger.total(), 0);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "isolated Metal host; HF2Q_UNSAFE_EXPERIMENTS=1 and HF2Q_QWEN4_L2_OFFICIAL paired B1 document"]
-fn official_hot_swap_receipt() -> Result<()> {
-    let path = PathBuf::from(std::env::var("HF2Q_QWEN4_L2_OFFICIAL")?);
-    let pool = LoadedPool::configured_budget(ple::Capacity::read(None)?.physical_bytes);
-    let exact = 1_033_175_040;
-    for (limit, fits) in [(exact, true), (exact - 1, false)] {
-        let cli::Command::Info(info) = args("info", &path, &limit.to_string()) else {
-            unreachable!()
-        };
-        let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
-        assert_eq!(resident_memory::process().total(), 0, "run alone");
-        let receipt = swap(&path, &config, pool, !fits)?;
-        println!("{receipt}");
-        assert_eq!(receipt.admitted, fits, "{receipt}");
-        if !fits {
-            assert!(receipt
-                .refusal
-                .as_deref()
-                .unwrap()
-                .contains("KV cache budget"));
-        }
-        let terms = &receipt.decision.as_ref().context("missing B1 terms")?.bytes;
-        assert_eq!(terms.per_slot.full_kv, 11 * 2 * 2 * 256 * 2 * 8192);
-        assert_eq!(terms.all_slots_committed, terms.per_slot.committed * 4);
-        assert_eq!(terms.all_slots_committed, exact);
-        assert!(terms.weights.prepared_planes > 0);
-        assert_eq!(terms.ple.resident_pages_bytes, 0);
-        assert!(terms.ple.cached_file_pages_bytes > 0);
-        assert!(terms.peak > terms.weights.body + terms.all_slots_committed);
-        assert_eq!(receipt.decision.as_ref().unwrap().profile, "qwen4exp-bf16");
-        assert_eq!(resident_memory::process().total(), 0);
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "HF2Q_UNSAFE_EXPERIMENTS=1; incomplete local document must not reach Metal"]
-fn incomplete_publication_reaches_no_admission_or_pool_mutation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("qwen4.hf2q.json");
-    std::fs::write(&path, b"{}")?;
-    let cli::Command::Info(info) = args("info", &path, "0") else {
-        unreachable!()
-    };
-    let config = resolve(&info.planning, None, info.lcp_resume_budget.as_deref())?;
-    let report = swap(&path, &config, u64::MAX, true)?;
-    assert!(!report.admitted && report.decision.is_none());
-    assert!(!report.refusal.unwrap().contains("HF2Q_UNSAFE_EXPERIMENTS"));
-    assert_eq!(resident_memory::process().total(), 0);
+    writer.write_header(1, 1)?;
+    writer.write_metadata_kv(
+        "general.architecture",
+        &crate::backends::gguf::types::MetaValue::String("qwen3vlmoe".into()),
+    )?;
+    let tensor = writer.reserve_tensor_info(
+        "body.weight", &[8], crate::quantize::ggml_quants::GgmlType::F32,
+    )?;
+    writer.pad_to_alignment()?;
+    writer.stream_tensor_payload(tensor, &[0; 32])?;
+    writer.finalize()?;
+    drop(writer);
+    // Isolate the relative-path collision without changing the test process's cwd.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "serve::qwen4_admission::tests::ordinary_local_name_collision_uses_metadata"])
+        .env(CHILD, "1")
+        .current_dir(root.path())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
     Ok(())
 }

@@ -10,12 +10,9 @@ mod storage;
 pub(crate) mod tests;
 
 use super::cache::{Cache, Component, Cursor, Ticket, Token};
-use crate::convert::arch::qwen4exp::VerifiedSet;
-use crate::input::config_parser::qwen4::PLE_LAYER;
+use super::files::{integers, uncached, Files, Stored};
 use anyhow::{ensure, Context, Result};
-use mlx_native::{gguf::MetadataValue, GgmlType, GgufFile, MlxDevice};
-use std::fs::File;
-use std::path::Path;
+use mlx_native::{GgufFile, MlxDevice};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -36,29 +33,13 @@ struct Hash {
 }
 
 fn controls<const N: usize>(gguf: &GgufFile, key: &str) -> Result<[u64; N]> {
-    let Some(MetadataValue::Array(values)) = gguf.metadata(key) else {
-        anyhow::bail!("missing Qwen4 {key}")
-    };
-    ensure!(values.len() == N, "wrong Qwen4 {key} count");
-    let mut result = [0; N];
-    for (out, value) in result.iter_mut().zip(values) {
-        let MetadataValue::Uint64(n) = value else {
-            anyhow::bail!("expected Qwen4 U64 {key}")
-        };
-        *out = *n;
-    }
-    Ok(result)
+    integers(gguf, key)?
+        .try_into()
+        .map_err(|v: Vec<u64>| anyhow::anyhow!("{key} has {} values, expected {N}", v.len()))
 }
 
 impl Hash {
     fn read(gguf: &GgufFile) -> Result<Self> {
-        // C1/C2 check the exact primes, SplitMix constants for PLE ordinal 0,
-        // and configuration ID 2. Read those controls, never regenerate them.
-        ensure!(
-            matches!(gguf.metadata("qwen4exp.ple.layers"), Some(MetadataValue::Array(layers))
-            if matches!(layers.as_slice(), [MetadataValue::Int32(i)] if *i == PLE_LAYER as i32)),
-            "Qwen4 requires zero-based PLE decoder {PLE_LAYER}"
-        );
         Ok(Self {
             multipliers: controls(gguf, "qwen4exp.ple.layer_multipliers")?,
             sizes: controls(gguf, "qwen4exp.ple.head_vocab_sizes")?,
@@ -112,11 +93,10 @@ impl Hash {
     }
 }
 
-/// Cloned from the owning physical member after complete split-set verification.
+/// The rows of the n-gram table in whatever type the file stores them.
 /// No pathname, full-model mapping or new tokenizer is needed for subsequent I/O.
 pub struct Descriptor {
-    file: File,
-    start: u64,
+    table: Stored,
     rows: usize,
     width: usize,
     hash: Hash,
@@ -124,31 +104,21 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
-    pub fn open(manifest: &Path) -> Result<Self> {
-        Self::from_set(&VerifiedSet::open(manifest)?)
-    }
-
-    pub(crate) fn from_set(set: &VerifiedSet) -> Result<Self> {
+    pub(crate) fn from_set(set: &Files) -> Result<Self> {
         let gguf = set.text();
-        let table = gguf.tensor_source(TABLE)?;
-        let info = table.tensor_info();
-        let [rows, width] = info.shape[..] else {
-            anyhow::bail!("Qwen4 PLE table must have rank two")
-        };
         let hash = Hash::read(gguf)?;
         let active = hash.extent()?;
-        let range = table.range();
+        let rows = gguf
+            .tensor_info(TABLE)
+            .and_then(|info| info.shape.first().copied())
+            .with_context(|| format!("{TABLE} is missing"))?;
         ensure!(
-            info.ggml_type == GgmlType::BF16
-                && matches!(width, 1 | 128)
-                && gguf.metadata_u32("qwen4exp.embedding_length") == Some((width * HEADS) as u32)
-                && active.next_multiple_of(512) == rows
-                && range.end - range.start == (rows * width * 2) as u64,
-            "invalid Qwen4 PLE BF16 layout"
+            rows >= active,
+            "{TABLE} has {rows} rows, but its vocabulary needs {active}"
         );
+        let width = set.geometry().pick(128, 1);
         Ok(Self {
-            file: table.try_clone_file()?,
-            start: range.start,
+            table: gguf.stored(TABLE, rows, width)?,
             rows,
             width,
             hash,

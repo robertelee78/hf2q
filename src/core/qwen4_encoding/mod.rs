@@ -17,7 +17,7 @@ mod tokenizer;
 mod tools;
 
 pub use parser::{Assistant, ToolCall};
-pub(crate) use tokenizer::{verified_gguf_tokenizer, CALL, END_CALL, END_THINK, TOKENIZER_FILES};
+pub(crate) use tokenizer::{gguf_vocabulary, CALL, END_CALL, END_THINK};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 
 use anyhow::{bail, ensure, Context, Result};
