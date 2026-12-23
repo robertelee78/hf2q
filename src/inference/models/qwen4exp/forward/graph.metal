@@ -191,7 +191,8 @@ kernel void q4_sum(device const float *down [[buffer(1)]], device const float *w
 
 // Per row 25 SIMD groups: 16 query heads, 2 key heads, 2 value heads, the 4
 // index queries, and the raw index key with its phases. a: first row in the
-// banks. b: rows of the open block before this window.
+// banks. b: rows of the open block before this window. c: store the query as
+// BF16, the eight heads of a key head together.
 kernel void q4_heads(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                      device const float *index [[buffer(4)]], device const float *qn [[buffer(5)]],
                      device const float *kn [[buffer(6)]], device const float *in [[buffer(7)]],
@@ -216,7 +217,9 @@ kernel void q4_heads(constant Params &p [[buffer(0)]], device const float *x [[b
         z[0] = a;
         for (uint i = 0; i < n; ++i) {
             uint j = i * 32 + lane;
-            if (h < 16) query[(t * 16 + h) * 256 + j] = z[i];
+            if (h < 16 && p.c)
+                reinterpret_cast<device bfloat *>(query)[((h / 8 * p.rows + t) * 8 + h % 8) * 256 + j] = bfloat(z[i]);
+            else if (h < 16) query[(t * 16 + h) * 256 + j] = z[i];
             else if (h < 18) keys[ulong(p.a + t) * 512 + (h - 16) * 256 + j] = bfloat(z[i]);
             else iq[(t * 4 + h - 20) * 128 + j] = z[i];
         }
@@ -365,6 +368,35 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
         for (uint i = 0; i < sgs; ++i) y += parts[i * 256 + d] * exp(heads[i].x - peak);
         out[row * 4096 + head * 256 + d] = y / total * logistic(z[d]);
     }
+}
+
+// The blocks that four rows attend to, ascending, after their number. Bit
+// 28 + r: row r of the four sees the block. a: committed rows. b: use the
+// selection.
+kernel void q4_tiles(constant Params &p [[buffer(0)]], device const uint *picks [[buffer(1)]],
+                     device uint *list [[buffer(2)]], uint g [[thread_position_in_grid]]) {
+    uint n[4], size[4], open[4];
+    for (uint r = 0; r < 4; ++r) {
+        uint count = g * 4 + r < p.rows ? p.a + g * 4 + r + 1 : 0;
+        n[r] = 0;
+        size[r] = p.b ? min(count / 4, 512u) : count / 4;
+        open[r] = count % 4 ? count / 4 : 0xffffffffu;
+    }
+    device uint *out = list + g * 2056;
+    uint total = 0;
+    while (true) {
+        uint head[4], next = 0xffffffffu;
+        for (uint r = 0; r < 4; ++r) {
+            head[r] = n[r] < size[r] ? (p.b ? picks[(g * 4 + r) * 512 + n[r]] : n[r])
+                                     : n[r] == size[r] ? open[r] : 0xffffffffu;
+            next = min(next, head[r]);
+        }
+        if (next == 0xffffffffu) break;
+        uint who = 0;
+        for (uint r = 0; r < 4; ++r) if (head[r] == next) { who |= 1u << r; ++n[r]; }
+        out[++total] = next | who << 28;
+    }
+    out[0] = total;
 }
 
 // The same for long windows: one threadgroup answers the eight query heads

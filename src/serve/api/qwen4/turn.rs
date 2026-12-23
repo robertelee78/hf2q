@@ -55,6 +55,17 @@ impl Turn {
     pub fn consume(&mut self, row: &mut [f32]) -> Result<(u32, Option<GenerationEvent>)> {
         ensure!(!self.cancelled(), "cancelled Qwen4 generation");
         let decode = *self.decode.get_or_insert_with(Instant::now);
+        // DBG
+        if std::env::var_os("Q4TOP").is_some() {
+            let top = row.iter().copied().fold(f32::MIN, f32::max);
+            let sum: f64 = row.iter().map(|v| ((v - top) as f64).exp()).sum();
+            let mut ids: Vec<usize> = (0..row.len()).collect();
+            ids.select_nth_unstable_by(4, |a, b| row[*b].total_cmp(&row[*a]));
+            ids.truncate(5);
+            ids.sort_by(|a, b| row[*b].total_cmp(&row[*a]));
+            let list: Vec<_> = ids.iter().map(|&i| format!("{i}:{:.4}", (row[i] - top) as f64 - sum.ln())).collect();
+            eprintln!("TOP {} {}", self.decoder.generated.len(), list.join(" "));
+        }
         let (id, finish) = self.decoder.step(&self.vocab, row, |event| {
             self.first
                 .get_or_insert_with(|| self.start.elapsed().as_secs_f64() * 1000.0);

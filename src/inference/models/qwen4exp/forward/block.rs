@@ -37,6 +37,8 @@ impl Span {
 pub(super) const RAW_SLACK: usize = 16;
 /// Until here every key is attended: 512 blocks of four and an open one.
 const ALL: usize = 512 * 4 + 3;
+/// Room for the blocks that four rows attend to; see q4_tiles.
+const TILE: usize = 2056;
 /// Scores of one selection pass.
 const SHEET: usize = 32 << 20;
 
@@ -111,6 +113,7 @@ impl Scratch {
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
             }
+            self.b.insert("tiles", Self::plane(device, U32, (rows / 4 + 5) * TILE)?);
             self.raw = (0..=QSA)
                 .map(|_| Self::plane(device, BF16, (rows + 4 * RAW_SLACK) * 256))
                 .collect::<Result<_>>()?;
@@ -302,6 +305,7 @@ impl Run<'_, '_, '_> {
 
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
         self.read(w, ATTN, x)?;
+        self.pass.stage("hc")?; // DBG
         self.probe(&format!("L{layer} attn-read"), &[x.at, "norm", "down", "low", "coeff", "up", "mixed"])?;
         if (layer + 1) % 4 == 0 || layer == LAYERS {
             self.heads(w, layer)?;
@@ -310,10 +314,13 @@ impl Run<'_, '_, '_> {
             self.delta(w, layer)?;
         }
         x.pending = true;
+        self.pass.stage(if (layer + 1) % 4 == 0 { "qsa-out" } else { "gdn-out" })?; // DBG
         self.probe(&format!("L{layer} attn"), &["wide", "rates", "core", "index", "query", "ranker", "gated", "branch"])?;
         self.read(w, FFN, x)?;
+        self.pass.stage("hc")?; // DBG
         self.probe(&format!("L{layer} ffn-read"), &[x.at, "mixed"])?;
         self.experts(w)?;
+        self.pass.stage("moe-down")?; // DBG
         self.probe(&format!("L{layer} ffn"), &["router", "ids", "weights", "shared", "active", "base", "gate", "lift", "routed", "branch"])?;
         x.pending = true;
         Ok(())
@@ -360,9 +367,11 @@ impl Run<'_, '_, '_> {
             Size::Threads(32, rows, 32),
         )?;
         self.pass.barrier();
+        self.pass.stage("gdn-in")?; // DBG
         for span in self.spans {
             self.scan(layer, *span, [qkv, decay, beta], span.rows, false)?;
         }
+        self.pass.stage("gdn-scan")?; // DBG
         self.pass.barrier();
         self.pass.run(
             "q4_delta_out",
@@ -430,11 +439,13 @@ impl Run<'_, '_, '_> {
         self.pass.lin(w.get("index")?, &s.b["mixed"], &s.b["index"], rows)?;
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
+        let tensor = self.pass.tensor();
         for span in self.spans {
             let cache = self.caches[span.lane];
+            let tiled = usize::from(tensor && span.rows > SMALL);
             self.pass.run(
                 "q4_heads",
-                [span.rows, span.prefix, span.prefix - span.block, 0],
+                [span.rows, span.prefix, span.prefix - span.block, tiled],
                 &[
                     (1, &s.b["wide"], span.start * 9216),
                     (4, &s.b["index"], span.start * 640),
@@ -473,6 +484,7 @@ impl Run<'_, '_, '_> {
     }
 
     fn attend(&mut self, w: &Block, layer: usize) -> Result<()> {
+        self.pass.stage("qsa-in")?; // DBG
         let s = self.s;
         for span in self.spans {
             let end = span.prefix + span.rows;
@@ -500,8 +512,34 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
+        self.pass.stage("qsa-select")?; // DBG
         for span in self.spans {
             let cache = self.caches[span.lane];
+            let selected = usize::from(span.prefix + span.rows > ALL);
+            if self.pass.tensor() && span.rows > SMALL {
+                let tiles = span.rows.div_ceil(4);
+                self.pass.run(
+                    "q4_tiles",
+                    [span.rows, span.prefix, selected, 0],
+                    &[(1, &s.b["picks"], span.start * 512), (2, &s.b["tiles"], (span.start / 4 + span.lane) * TILE)],
+                    Size::Threads(tiles, 1, 1),
+                )?;
+                self.pass.barrier();
+                self.pass.run(
+                    "q4_attend_tensor",
+                    [span.rows, span.prefix, 0, 0],
+                    &[
+                        (1, &s.b["query"], span.start * 4096),
+                        (2, cache.plane(Component::Keys(layer))?, 0),
+                        (3, cache.plane(Component::Values(layer))?, 0),
+                        (4, &s.b["tiles"], (span.start / 4 + span.lane) * TILE),
+                        (5, &s.b["wide"], span.start * 9216),
+                        (6, &s.b["gated"], span.start * 4096),
+                    ],
+                    Size::Groups(2, tiles, 256),
+                )?;
+                continue;
+            }
             let (name, size) = if span.rows <= SMALL {
                 ("q4_attend", Size::Groups(16, span.rows, 256))
             } else {
@@ -509,7 +547,7 @@ impl Run<'_, '_, '_> {
             };
             self.pass.run(
                 name,
-                [span.rows, span.prefix, usize::from(span.prefix + span.rows > ALL), 0],
+                [span.rows, span.prefix, selected, 0],
                 &[
                     (1, &s.b["query"], span.start * 4096),
                     (2, cache.plane(Component::Keys(layer))?, 0),
@@ -521,6 +559,7 @@ impl Run<'_, '_, '_> {
                 size,
             )?;
         }
+        self.pass.stage("qsa-attend")?; // DBG
         self.pass.barrier();
         self.pass.lin(w.get("attn_output.weight")?, &s.b["gated"], &s.b["branch"], self.rows)
     }
@@ -545,6 +584,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(512, rows, 256),
         )?;
         self.pass.barrier();
+        self.pass.stage("moe-route")?; // DBG
         self.pass.lin(w.get("ffn_down_shexp.weight")?, b("active"), b("base"), rows)?;
         self.pass.experts(gate, b("mixed"), b("ids"), b("gate"), rows, false)?;
         self.pass.experts(up, b("mixed"), b("ids"), b("lift"), rows, false)?;
@@ -556,6 +596,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(512, rows * 8, 256),
         )?;
         self.pass.barrier();
+        self.pass.stage("moe-gate-up")?; // DBG
         self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true)?;
         self.pass.barrier();
         self.pass.run(

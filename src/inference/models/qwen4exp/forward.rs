@@ -195,6 +195,7 @@ impl Graph<'_> {
         stop: &AtomicBool,
         sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<u32>>,
     ) -> Result<Vec<Kept>> {
+        prof(0); // DBG
         check(stop)?;
         ensure!((1..=4).contains(&lanes.len()), Refusal::History);
         let mut spans = Vec::with_capacity(lanes.len());
@@ -355,7 +356,9 @@ impl Graph<'_> {
             run.pass.send()?;
         }
         // The caller samples while the draft block catches up.
+        prof(1); // DBG
         pass.wait(target)?;
+        prof(2); // DBG
         check(stop)?;
         let mut kept = Vec::with_capacity(lanes.len());
         let mut next = Vec::with_capacity(lanes.len());
@@ -379,7 +382,9 @@ impl Graph<'_> {
             });
         }
         drop(logits);
+        prof(3); // DBG
         pass.wait(usize::MAX)?;
+        prof(4); // DBG
         drop(pass);
 
         // What the cache takes from the scratch, before drafting reuses it.
@@ -435,6 +440,7 @@ impl Graph<'_> {
             kept[lane].proposals = proposals;
         }
 
+        prof(5); // DBG
         let mut states = std::mem::take(&mut self.scratch.states);
         let s = &self.scratch;
         let mut ready = Vec::with_capacity(lanes.len());
@@ -474,6 +480,7 @@ impl Graph<'_> {
             lane.publish();
         }
         self.scratch.states = states;
+        prof(6 + rows); // DBG
         Ok(kept)
     }
 
@@ -543,6 +550,53 @@ impl Graph<'_> {
         }
         Ok(found)
     }
+}
+
+// DBG
+type Sums = HashMap<usize, (usize, Vec<f64>, HashMap<String, (f64, usize)>)>;
+fn prof(at: usize) {
+    use mlx_native::command_timeline as tl;
+    use std::{cell::RefCell, time::Instant};
+    thread_local!(static T: RefCell<(Vec<Instant>, Sums)> = RefCell::default());
+    if std::env::var_os("Q4PROF").is_none() {
+        return;
+    }
+    T.with_borrow_mut(|(t, sums)| {
+        if at == 0 {
+            t.clear();
+            tl::set_enabled(true);
+            tl::drain();
+        }
+        t.push(Instant::now());
+        if at < 6 {
+            return;
+        }
+        let list = tl::drain();
+        let mut row: Vec<f64> = t.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1e3).collect();
+        row.push(list.iter().map(|c| (c.gpu_end_s - c.gpu_start_s) * 1e3).sum());
+        let last = list.iter().map(|c| c.gpu_end_s).fold(f64::MIN, f64::max);
+        let first = list.iter().map(|c| c.gpu_start_s).fold(f64::MAX, f64::min);
+        row.push((last - first) * 1e3);
+        let span = |f: fn(&tl::CommandTimeline) -> u64| {
+            list.iter().map(f).max().unwrap_or(0) as f64 - list.iter().map(f).min().unwrap_or(0) as f64
+        };
+        row.extend([span(|c| c.dispatches_at_commit), span(|c| c.barriers_at_commit), list.len() as f64]);
+        let (n, sum, by) = sums.entry(at - 6).or_default();
+        *n += 1;
+        sum.resize(row.len(), 0.0);
+        sum.iter_mut().zip(row).for_each(|(a, b)| *a += b);
+        for c in &list {
+            let e = by.entry(c.label.clone()).or_default();
+            *e = (e.0 + (c.gpu_end_s - c.gpu_start_s) * 1e3, e.1 + 1);
+        }
+        if *n % 50 == 0 || at - 6 > SMALL && *n % 4 == 0 {
+            let mean: Vec<_> = sum.iter().map(|v| v / *n as f64).collect();
+            eprintln!("PROF rows={} n={n} encode/wait/sample/trail/draft/publish | gpu span disp barr cmds {mean:.2?}", at - 6);
+            let mut by: Vec<_> = by.iter().map(|(l, v)| (l.as_str(), v.0 / *n as f64, v.1 / *n)).collect();
+            by.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!("PROF   {by:.3?}");
+        }
+    });
 }
 
 #[derive(Default)]

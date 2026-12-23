@@ -16,6 +16,7 @@ use mlx_native::{
 };
 
 const SOURCE: &str = include_str!("graph.metal");
+const TENSOR: &str = include_str!("tensor.metal");
 /// Up to this many rows a product treats each row by itself, so a verified
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
@@ -32,15 +33,22 @@ pub(super) struct Gpu<'d> {
     registry: KernelRegistry,
     blocks: Option<IdMmScratch>,
     dense: Option<DenseMatmulIdScratch>,
+    /// The GPU has matrix units.
+    pub tensor: bool,
 }
 
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
+        let mut registry = KernelRegistry::new();
+        registry.register_source("q4_attend_tensor", TENSOR);
+        let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
+        let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
         Self {
             device,
-            registry: KernelRegistry::new(),
+            registry,
             blocks: None,
             dense: None,
+            tensor,
         }
     }
 
@@ -70,12 +78,29 @@ impl Drop for Pass<'_, '_> {
 }
 
 impl Pass<'_, '_> {
+    pub fn tensor(&self) -> bool {
+        self.gpu.tensor
+    }
+
     /// Start what is encoded so far.
     pub fn send(&mut self) -> Result<()> {
         let next = self.gpu.device.command_encoder()?;
         let mut command = std::mem::replace(&mut self.encoder, next);
         command.commit();
         self.sent.push(command);
+        Ok(())
+    }
+
+    // DBG
+    pub fn stage(&mut self, label: &'static str) -> Result<()> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("Q4PROF").is_ok_and(|v| v == "2"));
+        if *ON {
+            let next = self.gpu.device.command_encoder()?;
+            let mut command = std::mem::replace(&mut self.encoder, next);
+            command.commit_labeled(label);
+            self.sent.push(command);
+        }
         Ok(())
     }
 
@@ -124,7 +149,7 @@ impl Pass<'_, '_> {
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,
-                    &[(0, 32 * 256 * 2)],
+                    &[(0, if name == "q4_attend_tensor" { 29 << 10 } else { 32 * 256 * 2 })],
                     three(w, h),
                     three(group, 1),
                 );
@@ -218,6 +243,7 @@ impl Pass<'_, '_> {
             registry,
             blocks,
             dense,
+            ..
         } = &mut *self.gpu;
         let enc = &mut self.encoder;
         let small = rows <= SMALL;
