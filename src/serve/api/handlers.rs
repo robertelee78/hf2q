@@ -2262,13 +2262,7 @@ where
             ),
             messages_for_render
                 .last()
-                .is_some_and(|message| message.role == "tool")
-                && messages_for_render.iter().all(|message| {
-                    message
-                        .content
-                        .as_ref()
-                        .is_none_or(|content| content.image_urls().is_empty())
-                }),
+                .is_some_and(|message| message.role == "tool"),
             &prompt_tokens,
             stable_tokens,
         );
@@ -2600,6 +2594,8 @@ where
         Some(soft_tokens.iter().map(|s| s.range.len()).sum())
     };
     if !soft_tokens.is_empty() {
+        // Its tokens were counted before the pictures took their rows.
+        params.gemma_full_input_checkpoint = None;
         let starts = soft_tokens.iter().map(|soft| soft.range.start);
         params.pictures = crate::inference::vision::PromptPictures::new(starts.zip(vision_fingerprints));
     }
