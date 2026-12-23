@@ -709,8 +709,8 @@ pub fn resolve_hub_gguf_catalog(
             reason: format!("repository exposes {} GGUF choices; diagnostic catalog limit is 128", choices.len()),
         });
     }
-    for filename in gguf_filenames {
-        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+    for record in hosted_gguf_records(&resolved, &inventory)? {
+        let filename = &record.filename;
         let bytes = record.bytes;
         let sha256 = record.sha256.ok_or_else(|| DownloadError::InvalidRepositoryInventory {
             reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
@@ -2766,20 +2766,90 @@ pub(crate) fn is_drafter(filename: &str) -> bool {
     name.ends_with(".gguf") && (name.starts_with("dspark") || name.contains("-dspark"))
 }
 
+/// Size and SHA-256 of every GGUF in a repository, from one request.
+fn hosted_gguf_records(
+    resolved: &ResolvedHfModelReference,
+    inventory: &BTreeSet<String>,
+) -> Result<Vec<ShardIntegrity>, DownloadError> {
+    use std::io::Read;
+
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        sha: String,
+        siblings: Vec<Sibling>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Sibling {
+        rfilename: String,
+        lfs: Option<Lfs>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Lfs {
+        sha256: String,
+        size: u64,
+    }
+    const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
+
+    let mut url = reqwest::Url::parse(CANONICAL_HF_ENDPOINT).map_err(download_failed)?;
+    url.path_segments_mut()
+        .map_err(|()| download_failed("canonical Hugging Face endpoint cannot accept path segments"))?
+        .extend(["api", "models"])
+        .extend(resolved.repo_id().split('/'))
+        .extend(["revision", resolved.revision()]);
+    url.query_pairs_mut().append_pair("blobs", "true");
+    // Follows the redirect of a renamed repository; the token never leaves the host.
+    let mut request = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
+        .user_agent(concat!("hf2q/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(download_failed)?
+        .get(url);
+    if let Some(token) = resolve_auth_token() {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().map_err(download_failed)?;
+    match response.status() {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(DownloadError::AuthError { repo: resolved.repo_id().to_owned() });
+        }
+        reqwest::StatusCode::NOT_FOUND => {
+            return Err(DownloadError::RepoNotFound { repo: resolved.repo_id().to_owned() });
+        }
+        status if !status.is_success() => {
+            return Err(download_failed(format!("the file list was answered with HTTP {status}")));
+        }
+        _ => {}
+    }
+    let mut body = Vec::new();
+    response.take(MAX_LISTING_BYTES).read_to_end(&mut body).map_err(download_failed)?;
+    let listing: Listing = serde_json::from_slice(&body).map_err(download_failed)?;
+    let mut files: std::collections::HashMap<_, _> =
+        listing.siblings.into_iter().map(|file| (file.rfilename, file.lfs)).collect();
+    inventory
+        .iter()
+        .filter(|filename| filename.to_ascii_lowercase().ends_with(".gguf"))
+        .map(|filename| {
+            let lfs = files.remove(filename).flatten().ok_or_else(|| {
+                DownloadError::InvalidRepositoryInventory {
+                    reason: format!("GGUF artifact `{filename}` has no strong LFS SHA-256 identity"),
+                }
+            })?;
+            validate_file_metadata(filename, resolved.revision(), &listing.sha, &lfs.sha256, lfs.size)
+        })
+        .collect()
+}
+
 /// Files of a repository large enough to be an Engram table, in the order
 /// that the loader prefers them for `model`: 768 million rows of 256 values take over 20 GB at one bit each.
 fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
-    let repo = hub_model_repo(&api, resolved.repo_id());
     let mut files = Vec::new();
-    for filename in inventory.iter().filter(|name| {
-        name.to_ascii_lowercase().ends_with(".gguf")
-    }) {
-        let record = fetch_expected_file_metadata(&api, &repo, &resolved, filename)?;
+    for record in hosted_gguf_records(&resolved, &inventory)? {
         if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {
-            files.push(gguf_set::SetMember { filename: filename.clone(), bytes: record.bytes, sha256 });
+            files.push(gguf_set::SetMember { filename: record.filename, bytes: record.bytes, sha256 });
         }
     }
     files.sort_by_cached_key(|file| {

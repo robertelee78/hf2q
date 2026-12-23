@@ -105,13 +105,7 @@ fn single(file: &AuthenticatedHubFile<'_>) -> Result<Prefix> {
 pub(in crate::input::hf_download) fn check_single(
     file: &AuthenticatedHubFile<'_>,
 ) -> Result<Prefix, DownloadError> {
-    single(file).map_err(|error| {
-        error.downcast::<DownloadError>().unwrap_or_else(|error| {
-            DownloadError::IncompatibleHostedGguf {
-                reason: format!("{error:#}"),
-            }
-        })
-    })
+    single(file).map_err(incompatible)
 }
 
 /// Whether this file is a DSpark drafter, whatever its name. The tensor count
@@ -153,6 +147,25 @@ pub(in crate::input::hf_download) fn not_a_model(
     Ok(gguf_contract::not_a_model(&GgufFile::open(&path)?))
 }
 
+/// Whether this build can run the set, judged like a single file, and the type
+/// that its header names.
+pub(super) fn probe(set: &HubGgufSet) -> Result<Option<u32>, DownloadError> {
+    preflight(set)
+        .and_then(|admitted| {
+            ensure!(admitted.runnable, "hf2q does not implement this model");
+            Ok(admitted.file_type)
+        })
+        .map_err(incompatible)
+}
+
+fn incompatible(error: anyhow::Error) -> DownloadError {
+    error.downcast::<DownloadError>().unwrap_or_else(|error| {
+        DownloadError::IncompatibleHostedGguf {
+            reason: format!("{error:#}"),
+        }
+    })
+}
+
 fn source<'a>(set: &'a HubGgufSet, member: &'a SetMember) -> AuthenticatedHubFile<'a> {
     AuthenticatedHubFile {
         repository: &set.repository,
@@ -170,14 +183,21 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     set.validate()?;
     let directory = tempfile::tempdir()?;
     let mut prefixes = Vec::with_capacity(set.members.len());
+    let mut file_type = None;
     for (index, member) in set.members.iter().enumerate() {
         let bytes = header(&source(set, member))?;
         if index == 0 {
             let architecture = split::architecture(&bytes).map_err(anyhow::Error::msg)?;
             if gguf_contract::runtime_contract(architecture).is_none() {
                 // An explicit transfer of something hf2q does not run.
-                return Ok(Admitted { prefixes: vec![Prefix::new(&bytes)], table: None });
+                return Ok(Admitted {
+                    prefixes: vec![Prefix::new(&bytes)],
+                    table: None,
+                    runnable: false,
+                    file_type,
+                });
             }
+            file_type = split::file_type(&bytes).map_err(anyhow::Error::msg)?;
         }
         sparse(&directory.path().join(leaf(member)), member.bytes, &bytes)?;
         prefixes.push(Prefix::new(&bytes));
@@ -187,7 +207,7 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
     )?;
     gguf_contract::validate_hosted(&merged)?;
-    Ok(Admitted { prefixes, table })
+    Ok(Admitted { prefixes, table, runnable: true, file_type })
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
@@ -248,6 +268,8 @@ pub(super) struct Admitted {
     pub(super) prefixes: Vec<Prefix>,
     /// An Engram table that the repository publishes outside the set.
     pub(super) table: Option<SetMember>,
+    runnable: bool,
+    file_type: Option<u32>,
 }
 
 /// The real header at the real length, without tensor data.

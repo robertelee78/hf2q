@@ -6,6 +6,7 @@ pub(crate) use crate::core::provenance::artifact_identity::set::{
     hub_set_digest, SetIdentity, SetMember,
 };
 use crate::model_spec::RepositoryModelSpec;
+use crate::serve::quant_select::QuantType;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
 
@@ -147,6 +148,44 @@ impl HubGgufSet {
                 || self.members[0].filename.rsplit('/').nth(1)
                     .is_some_and(|folder| folder.eq_ignore_ascii_case(selector))
         })
+    }
+
+    /// The set as one hosted choice, to be weighed like a single file. Its
+    /// first member stands for all of them.
+    pub(crate) fn as_choice(&self) -> Result<HubGgufArtifact> {
+        let first = &self.members[0];
+        let (prefix, _, _) = split_name(&first.filename).context("not a split filename")?;
+        Ok(HubGgufArtifact {
+            repository: self.repository.clone(),
+            revision: self.revision.clone(),
+            filename: first.filename.clone(),
+            bytes: self.bytes()?,
+            sha256: first.sha256.clone(),
+            quant_hint: infer_filename_quant(&prefix.to_ascii_lowercase()),
+            role: "text_model".to_owned(),
+            selectable: true,
+            unavailable_reason: None,
+        })
+    }
+
+    /// The type its headers name, or why this build cannot run the set.
+    pub(crate) fn probe(&self) -> Result<QuantType, DownloadError> {
+        let file_type = admission::probe(self)?;
+        Ok(file_type.and_then(QuantType::from_gguf_file_type).unwrap_or(QuantType::OTHER))
+    }
+
+    /// When the last member arrived, if this machine holds all of them.
+    pub(crate) fn cached_since(&self) -> Option<std::time::SystemTime> {
+        self.members
+            .iter()
+            .map(|member| {
+                let path = cached_pinned_file(&self.repository, &self.revision, &member.filename)?;
+                let file = path.metadata().ok().filter(|file| file.len() == member.bytes)?;
+                file.modified().ok()
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .max()
     }
 
     pub(crate) fn request_model(&self) -> String {
@@ -392,6 +431,25 @@ pub(crate) fn catalog_sets(catalog: &HubGgufCatalog) -> Result<Vec<HubGgufSet>> 
         .collect()
 }
 
+/// What a user may write after `repository:` for each model on offer, with
+/// its size, smallest first.
+pub(crate) fn labels(catalog: &HubGgufCatalog) -> Result<Vec<(u64, String)>> {
+    let single = |file: &HubGgufArtifact| {
+        let stem = &file.filename[..file.filename.len() - ".gguf".len()];
+        let label = selector_for(stem);
+        // A name without a known ending is only found in full.
+        let label = if stem.rsplit('/').next() == Some(label.as_str()) { file.filename.clone() } else { label };
+        (file.bytes, label)
+    };
+    let mut labels = Vec::new();
+    for set in catalog_sets(catalog)? {
+        labels.push((set.bytes()?, set.selector));
+    }
+    labels.extend(catalog.artifacts.iter().filter(|file| file.selectable).map(single));
+    labels.sort();
+    Ok(labels)
+}
+
 pub(crate) fn select_set(
     catalog: &HubGgufCatalog,
     spec: &RepositoryModelSpec,
@@ -429,7 +487,7 @@ pub(crate) fn download_set(
     set: &HubGgufSet,
     progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<VerifiedHubSet> {
-    let admission::Admitted { prefixes, table } = admission::preflight(set)?;
+    let admission::Admitted { prefixes, table, .. } = admission::preflight(set)?;
     // A table published on its own is fetched like a member. It stays out of
     // the set's identity, which other quantizations of the repository share.
     let files: Vec<&SetMember> = set.members.iter().chain(&table).collect();
