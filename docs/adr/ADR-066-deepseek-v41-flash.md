@@ -2096,8 +2096,7 @@ Acceptance:
 - Collected from `deepseek41-mxfp4-lossless` after Q2a qualified it; per-expert statistics; receipt with corpus identity. Q2a qualifies C9a, not the reduced C9d profile.
 
 Run `hf2q imatrix <1214-lossless.hf2q.json> --out <new.imatrix.gguf>`
-with `HF2Q_UNSAFE_EXPERIMENTS=1`, `HF2Q_DEEPSEEK41_EXECUTION=served`,
-`HF2Q_DEEPSEEK41_SPECULATION=off` and `HF2Q_DEEPSEEK41_VISION=off`.
+with `HF2Q_UNSAFE_EXPERIMENTS=1`. It leaves drafter and projector out by itself.
 The collector uses the audited 1214 text shards and the pinned, baked `cdv3`
 corpus, without chat framing or added BOS. Each cold window contains
 128–256 corpus tokens plus one uncounted recovery EOS. Rebalance a short
@@ -2600,8 +2599,10 @@ Acceptance:
 - Synthetic parity for mixed text/image prompts; image-bearing prefixes never collide with text-only prefixes.
 - The reference's single-chunk image prefill constraint (`model.py:1258`) is either preserved or lifted with its own parity proof.
 
-Execution policy: the lossless experimental server opts into its generation's
-projector with `VISION_MODE=on`. Images may cross prefill chunks. The mixed
+Execution policy: `serve` uses the projector next to the model or in its
+repository without a flag. Context, slots and drafting are settled first; the
+projector, with the memory for encoding, is added only if it still fits.
+`--mmproj` names another one. Images may cross prefill chunks. The mixed
 oracle (`scripts/adr066_replay/mixed.py`) compares one-shot, serial and
 3/2/3-token appends, splitting before the image end, with flash attention
 both off and on for matrix and chunked runs. Prefix reuse is memory-only
