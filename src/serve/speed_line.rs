@@ -71,8 +71,10 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         }
         other => other,
     };
-    let half = if value("deepseek41_execution") == "served" { "" } else { " on the plain kernels" };
-    format!("no drafter{half}; replies come one token at a time ({why}){dense}")
+    if value("deepseek41_execution") != "served" {
+        return format!("slow without matrix units: prompts take long and replies come one token at a time ({why}){dense}");
+    }
+    format!("no drafter; replies come one token at a time ({why}){dense}")
 }
 
 /// Families without a drafter differ only in the kernels they can use.
