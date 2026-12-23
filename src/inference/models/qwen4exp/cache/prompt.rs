@@ -109,6 +109,13 @@ impl Cache {
         Ok(())
     }
 
+    /// Memory that `stash` takes with these marks, at most.
+    pub(crate) fn stash_bytes(&self, marks: &[Mark]) -> Result<usize> {
+        let marks = marks.iter().map(|m| m.bytes.len()).sum::<usize>();
+        let live = self.planes()?.into_iter().map(<[u8]>::len).sum::<usize>();
+        Ok(live + marks)
+    }
+
     pub(crate) fn stash(&self, mut marks: Vec<Mark>) -> Result<Stash> {
         let live = self.planes()?;
         let planes = self

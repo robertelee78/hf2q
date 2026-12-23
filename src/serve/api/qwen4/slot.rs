@@ -177,6 +177,13 @@ impl Slot {
     }
 }
 
+/// Forget the oldest copies until the rest take `budget` bytes at most.
+fn make_room(stash: &mut Vec<Stash>, budget: usize) {
+    while stash.iter().map(Stash::bytes).sum::<usize>() > budget {
+        stash.remove(0);
+    }
+}
+
 /// Where the beginning of a prompt comes from, when not from its own slot.
 enum Source {
     Disk,
@@ -358,7 +365,11 @@ impl Conversations {
     ) -> Result<usize> {
         let stays = source.is_none() && rows > 0;
         if self.slots[dest].rows() - if stays { rows } else { 0 } > SMALL {
-            self.keep(dest)?;
+            let held = match &source {
+                Some(Source::Stash(stash)) => stash.bytes(),
+                _ => 0,
+            };
+            self.keep(dest, held)?;
         }
         let slot = &mut self.slots[dest];
         if stays {
@@ -419,7 +430,8 @@ impl Conversations {
                 slot.marks.clone_from(&source.marks);
                 // Still a different conversation, unless this continues it.
                 if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
-                    self.remember(source);
+                    make_room(&mut self.stash, self.budget.saturating_sub(source.bytes()));
+                    self.stash.push(source);
                 }
             }
         }
@@ -427,25 +439,19 @@ impl Conversations {
         Ok(rows)
     }
 
-    /// Copy a slot's conversation to memory, dropping the oldest copies.
-    fn keep(&mut self, i: usize) -> Result<()> {
+    /// Copy a slot's conversation to memory, unless it is larger than what is
+    /// allowed next to the `held` bytes of a copy in use.
+    fn keep(&mut self, i: usize, held: usize) -> Result<()> {
         let slot = &self.slots[i];
         let Some(cache) = &slot.cache else {
             return Ok(());
         };
-        if cache.owned().total()? / self.context * slot.rows() > self.budget {
+        let bytes = cache.stash_bytes(&slot.marks)? + held;
+        if bytes > self.budget {
             return Ok(());
         }
-        let copy = cache.stash(slot.marks.clone())?;
-        self.remember(copy);
+        make_room(&mut self.stash, self.budget - bytes);
+        self.stash.push(cache.stash(slot.marks.clone())?);
         Ok(())
-    }
-
-    fn remember(&mut self, copy: Stash) {
-        self.stash.push(copy);
-        let mut bytes: usize = self.stash.iter().map(Stash::bytes).sum();
-        while bytes > self.budget {
-            bytes -= self.stash.remove(0).bytes();
-        }
     }
 }
