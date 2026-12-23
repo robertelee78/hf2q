@@ -53,6 +53,38 @@ fn neighbours(dir: &Path, model: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Whether two files hold one projector, up to the rounding of their types.
+/// The merger and a few layers of the encoder tell fine-tunes apart.
+fn copies(a: &Projector, b: &Projector) -> Result<bool> {
+    use mlx_native::GgmlType::{BF16, F16, F32};
+    for name in [
+        "mm.0.bias",
+        "mm.2.bias",
+        "mm.0.weight",
+        "mm.2.weight",
+        "v.patch_embd.weight",
+        "v.blk.0.attn_qkv.weight",
+        "v.blk.26.ffn_down.weight",
+    ] {
+        let (a, b) = (a.file(), b.file());
+        let float = [a, b].iter().all(|file| {
+            file.tensor_info(name)
+                .is_some_and(|t| matches!(t.ggml_type, F32 | F16 | BF16))
+        });
+        // BF16 keeps eight bits; Q8_0 has 127 steps for each 32 values.
+        let rounding = if float { 1.0 / 256.0 } else { 1.0 / 100.0 };
+        let (a, b) = (a.read_tensor_f32_host(name)?, b.read_tensor_f32_host(name)?);
+        let near = |(a, b): (&[f32], &[f32])| {
+            let largest = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() <= largest * rounding)
+        };
+        if a.len() != b.len() || !a.chunks(32).zip(b.chunks(32)).all(near) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Several files can hold the same projector in different precisions. Files
 /// with different weights belong to different models, and guessing between
 /// those would give wrong answers about images.
@@ -61,19 +93,18 @@ fn projector(model: &Path) -> Result<Option<Projector>> {
         let mut found = Vec::new();
         for path in neighbours(&dir, model) {
             if let Ok(projector) = Projector::open(&path) {
-                let sample = projector.file().read_tensor_f32_host("v.post_ln.bias")?;
-                found.push((std::fs::metadata(&path)?.len(), projector, sample));
+                found.push((std::fs::metadata(&path)?.len(), projector));
             }
         }
-        if let Some((.., first)) = found.first() {
-            anyhow::ensure!(
-                found.iter().all(|(.., sample)| sample == first),
-                "several different projectors are next to the model; choose one with --mmproj"
-            );
-        }
-        found.sort_by_key(|(bytes, ..)| *bytes);
-        if let Some((_, projector, _)) = found.pop() {
-            return Ok(Some(projector));
+        found.sort_by_key(|(bytes, _)| *bytes);
+        if let Some((_, best)) = found.pop() {
+            for (_, other) in &found {
+                anyhow::ensure!(
+                    copies(&best, other)?,
+                    "different projectors are next to the model; choose one with --mmproj"
+                );
+            }
+            return Ok(Some(best));
         }
     }
     Ok(None)
@@ -81,7 +112,9 @@ fn projector(model: &Path) -> Result<Option<Projector>> {
 
 pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
     let bundle = crate::core::split_artifact::resolve_split_bundle(path)?;
-    let path = bundle.as_ref().map_or(path, |b| b.first_shard_path());
+    // Without a directory in its name the model is in the current one.
+    let path = std::path::absolute(bundle.as_ref().map_or(path, |b| b.first_shard_path()))?;
+    let path = path.as_path();
     let mmproj = mmproj.or_else(|| bundle.as_ref().and_then(|b| b.projector_path()));
     let files = Files::open(path)?;
     let mut notes = Vec::new();

@@ -257,7 +257,7 @@ impl Profile<'_> {
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            media_workspace: 1 << 30,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             slot_spill: self.spill,

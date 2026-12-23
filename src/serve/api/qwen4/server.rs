@@ -163,13 +163,13 @@ struct Selection {
     user: Option<String>,
 }
 
-fn namespace(selection: &Selection, headers: &HeaderMap) -> [u8; 32] {
+fn namespace(model: &str, user: Option<&str>, headers: &HeaderMap) -> [u8; 32] {
     // The server is single-operator. Separate users/sessions even for equal
     // prompts; when omitted the exact full prompt prefix remains mandatory.
     let mut hash = Sha256::new();
     for part in [
-        Some(selection.model.as_bytes()),
-        selection.user.as_deref().map(str::as_bytes),
+        Some(model.as_bytes()),
+        user.map(str::as_bytes),
         headers.get("x-hf2q-session-id").map(|v| v.as_bytes()),
         headers.get("x-session-id").map(|v| v.as_bytes()),
     ] {
@@ -211,7 +211,7 @@ async fn deferred(
             &source.vocab,
             source.catalog[index].files.projector().is_some(),
         )?;
-        Ok::<_, ApiError>((index, namespace(&choice, &headers), req))
+        Ok::<_, ApiError>((index, namespace(&source.catalog[index].id, choice.user.as_deref(), &headers), req))
     })
     .await
     .map_err(|_| ApiError::internal_error())?
@@ -334,14 +334,10 @@ pub(in crate::serve) fn serve(
 
 #[test]
 fn cache_namespaces_frame_user_and_session_independently() {
-    let selection = |user: &str| Selection {
-        model: "worker".into(),
-        user: Some(user.to_owned()),
-    };
     let mut headers = HeaderMap::new();
     headers.insert("x-hf2q-session-id", "bc".parse().unwrap());
-    let original = namespace(&selection("a"), &headers);
-    assert_ne!(original, namespace(&selection("b"), &headers));
+    let original = namespace("worker", Some("a"), &headers);
+    assert_ne!(original, namespace("worker", Some("b"), &headers));
     headers.insert("x-hf2q-session-id", "c".parse().unwrap());
-    assert_ne!(original, namespace(&selection("ab"), &headers));
+    assert_ne!(original, namespace("worker", Some("ab"), &headers));
 }

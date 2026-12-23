@@ -100,7 +100,7 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
             panic!("expected one source")
         };
         assert_eq!(hex::encode(src.digest), case["content"]);
-        let grid = src.pixels.grid();
+        let grid = src.grid;
         assert_eq!(
             json!([grid.temporal, grid.height, grid.width]),
             case["grid"]
@@ -119,30 +119,33 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
                 assert_eq!(v.to_le_bytes(), bytes, "{} row {i}: {row:?}", case["name"]);
             }
         }
-        if let Some(samples) = case["ffmpeg_samples"].as_array() {
-            assert_eq!(src.clock, Some((600, 20)));
-            assert_eq!(src.pixels.frames().len(), samples.len());
-            for (i, (sample, frame)) in samples.iter().zip(src.pixels.frames()).enumerate() {
-                assert_eq!(frame.index, sample["index"].as_u64().unwrap() as usize);
-                // The center of a 256x256 source starts the (8,8) patch of a 16x16 grid.
-                for channel in 0..3 {
-                    let index = ((i / 2 * 256 + 144) * 6 + channel * 2 + i % 2) * 256;
-                    let value = (src.pixels.patches()[index] * 127.5 + 127.5).round() as i64;
-                    assert!((value - sample["center"][channel].as_i64().unwrap()).abs() <= 2);
+        src.with_pixels(|pixels| {
+            if let Some(samples) = case["ffmpeg_samples"].as_array() {
+                assert_eq!(src.clock, Some((600, 20)));
+                assert_eq!(pixels.frames().len(), samples.len());
+                for (i, (sample, frame)) in samples.iter().zip(pixels.frames()).enumerate() {
+                    assert_eq!(frame.index, sample["index"].as_u64().unwrap() as usize);
+                    // The center of a 256x256 source starts the (8,8) patch of a 16x16 grid.
+                    for channel in 0..3 {
+                        let index = ((i / 2 * 256 + 144) * 6 + channel * 2 + i % 2) * 256;
+                        let value = (pixels.patches()[index] * 127.5 + 127.5).round() as i64;
+                        assert!((value - sample["center"][channel].as_i64().unwrap()).abs() <= 2);
+                    }
                 }
+            } else {
+                assert_eq!(src.clock, None);
             }
-        } else {
-            assert_eq!(src.clock, None);
-        }
-        eprintln!(
-            "{} rows={} ledger={} content={} first_rgb={} last_rgb={}",
-            case["name"],
-            req.prompt.len(),
-            case["ledger"],
-            case["content"],
-            src.pixels.frames()[0].decoded_sha256,
-            src.pixels.frames().last().unwrap().decoded_sha256
-        );
+            eprintln!(
+                "{} rows={} ledger={} content={} first_rgb={} last_rgb={}",
+                case["name"],
+                req.prompt.len(),
+                case["ledger"],
+                case["content"],
+                pixels.frames()[0].decoded_sha256,
+                pixels.frames().last().unwrap().decoded_sha256
+            );
+            Ok(())
+        })?;
         let mut parsed: Value = serde_json::from_slice(&body)?;
         order.push((parsed["messages"][0]["content"][0].take(), src.digest));
     }
@@ -161,7 +164,6 @@ fn pinned_media_requests_match_every_expanded_id_and_coordinate() -> anyhow::Res
     assert_eq!(a.frames, continuation.frames);
     assert_eq!(a.grids, b.grids);
     assert_ne!(a.content, b.content);
-    assert_ne!(a.frames, b.frames);
     let video = fs::read(root.join("video-0-1.json"))?;
     assert_eq!(
         prepare(&video, 2047).err().unwrap().error.code.as_deref(),

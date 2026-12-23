@@ -148,7 +148,7 @@ impl<T: AsRef<[u8]>> ImagePlan<T> {
         })
     }
 
-    pub(crate) fn prepare(self, check: impl Fn() -> Result<()>) -> Result<Prepared> {
+    pub(crate) fn prepare(&self, check: impl Fn() -> Result<()>) -> Result<Prepared> {
         check()?;
         let rgb =
             image::load_from_memory_with_format(self.encoded.as_ref(), self.format)?.into_rgb8();

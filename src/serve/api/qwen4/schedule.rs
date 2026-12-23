@@ -75,7 +75,8 @@ impl Seat {
 
     fn finish(&mut self, event: Option<GenerationEvent>, trace: &mut Option<File>) -> Result<()> {
         let turn = self.turn.take().context("idle Qwen4 finish")?;
-        let commit = event.is_some() && !turn.cancelled();
+        let cancelled = turn.cancelled();
+        let commit = matches!(event, Some(GenerationEvent::Done { .. })) && !cancelled;
         self.slot.finish(commit)?;
         if !commit {
             self.used = false;
@@ -88,7 +89,7 @@ impl Seat {
                 json!({"event":"finish","id":turn.id,"commit":commit})
             )?;
         }
-        turn.end(if commit { event } else { None });
+        turn.end(event.filter(|_| !cancelled));
         Ok(())
     }
 
@@ -168,7 +169,7 @@ impl Cohort<'_, '_> {
         let seat = &mut self.seats[i];
         if let Err(error) = seat.prepare(count, self.vision) {
             tracing::error!(%error, "Qwen4 lane preparation failed");
-            return seat.finish(None, &mut self.trace);
+            return seat.finish(super::request::damaged(&error), &mut self.trace);
         }
         let start = seat.cursor;
         let turn = seat.turn.as_mut().context("missing Qwen4 participant")?;
