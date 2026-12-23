@@ -40,7 +40,7 @@ impl Case {
         encoder: &mut Option<crate::inference::vision::deepseek41::VisionEncoder>,
     ) -> Result<
         Option<(
-            [u8; 32],
+            crate::inference::vision::PromptPictures,
             Vec<crate::inference::models::deepseek4::flash1017::ImageSpan>,
         )>,
     > {
@@ -55,15 +55,14 @@ impl Case {
         let mut raw = self.ids[..self.prompt].to_vec();
         raw.dedup_by(|a, b| *a == 129264 && *b == 129264);
         let record = OrderedValue::Object(vec![("url".into(), OrderedValue::String(url.clone()))]);
-        let (expanded, images) = vision::PromptImages::expand(&raw, &[record], None)?;
+        let (expanded, images) = vision::PromptImages::expand(&raw, &[record], usize::MAX, None)?;
         ensure!(
             expanded == self.ids[..self.prompt],
             "teacher image position or grid changed"
         );
-        Ok(Some((
-            images.fingerprint,
-            images.encode(encoder.as_mut(), 0)?,
-        )))
+        let mut spans = Vec::new();
+        images.encode(encoder.as_mut(), 0..self.prompt, &mut spans)?;
+        Ok(Some((images.pictures, spans)))
     }
 }
 
@@ -153,7 +152,7 @@ fn trained_served_logits() -> Result<()> {
                     donor,
                     &options,
                     None,
-                    None,
+                    &Default::default(),
                     |model, chunk, remaining, scratch| {
                         model.prompt_chunk(chunk, &[], remaining, Some(draft), scratch)
                     },
@@ -173,7 +172,7 @@ fn trained_served_logits() -> Result<()> {
                     prompt,
                     &options,
                     None,
-                    None,
+                    &Default::default(),
                     |model, mut chunk, remaining, scratch| {
                         if model.cache().position() == p - 1 {
                             return model.prompt_chunk(chunk, &[], remaining, Some(draft), scratch);
@@ -212,7 +211,7 @@ fn trained_served_logits() -> Result<()> {
         loaded.session.teacher_anchor(
             prompt,
             &options,
-            images.as_ref().map(|x| x.0),
+            &images.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
             case.cached,
         )?;
 
@@ -223,7 +222,7 @@ fn trained_served_logits() -> Result<()> {
             prompt,
             &options,
             None,
-            images.as_ref().map(|x| x.0),
+            &images.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
             |model, chunk, remaining, scratch| {
                 let block = spans.next().context("missing reference prefill span")?;
                 ensure!(

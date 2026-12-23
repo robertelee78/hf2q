@@ -52,6 +52,7 @@ use super::slot_spill::{
     plan_reclaim, ResumePreference, SlotSpillStore, SpillInsert, VictimSpill,
     SLOT_SPILL_ENTRIES_PER_SLOT,
 };
+use crate::inference::vision::PromptPictures;
 use super::{gemma4_slot_affinity, Gemma4PromptAnchor, Gemma4SlotPreference, SlotId};
 use crate::inference::models::gemma4::kv_cache::slot_spill::{
     GemmaKvSlotSpill, GemmaSlotKvRegime, GemmaSlotScaffolds,
@@ -113,7 +114,7 @@ impl Gemma4SlotSpills {
     pub(super) fn best_match(
         &self,
         prompt_tokens: &[u32],
-        vision_fingerprint: Option<[u8; 32]>,
+        pictures: &PromptPictures,
         excluded: &[bool],
     ) -> Option<(usize, Gemma4SlotPreference)> {
         if self.store.is_empty() {
@@ -127,7 +128,7 @@ impl Gemma4SlotSpills {
                     let (retained, anchor) = gemma4_resume_candidate(
                         &entry.payload.retained,
                         entry.payload.anchor.as_ref(),
-                        vision_fingerprint,
+                        pictures,
                     );
                     (index, retained, anchor)
                 }),
@@ -140,28 +141,28 @@ impl Gemma4SlotSpills {
     pub(super) fn resume_tokens(
         &self,
         prompt_tokens: &[u32],
-        vision_fingerprint: Option<[u8; 32]>,
+        pictures: &PromptPictures,
     ) -> usize {
-        self.best_match(prompt_tokens, vision_fingerprint, &[])
+        self.best_match(prompt_tokens, pictures, &[])
             .map_or(0, |(_, preference)| preference.cached_tokens)
     }
 }
 
-/// The (retained, anchor) prefixes a Gemma ledger offers a request: a
-/// retained prefix is usable only beside an anchor with the request's vision
-/// identity, exactly as `preferred_gemma4_slot_for_request` filters idle
-/// slots.
+/// The (retained, anchor) prefixes a Gemma ledger offers a request: each is
+/// usable only when it holds no other pictures than the request, exactly as
+/// `preferred_gemma4_slot_for_request` filters idle slots.
 pub(super) fn gemma4_resume_candidate<'a>(
     retained: &'a [u32],
     anchor: Option<&'a Gemma4PromptAnchor>,
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> (&'a [u32], Option<&'a [u32]>) {
-    let identity_matches =
-        anchor.is_some_and(|anchor| anchor.vision_fingerprint == vision_fingerprint);
+    // Rows newer than the anchor may hold a picture its list lacks. A request
+    // with a picture there then does not match.
+    let fits = |rows: usize| anchor.is_some_and(|a| a.pictures.same_before(pictures, rows));
     (
-        if identity_matches { retained } else { &[] },
+        if fits(retained.len()) { retained } else { &[] },
         anchor
-            .filter(|_| identity_matches)
+            .filter(|anchor| fits(anchor.prompt_tokens.len()))
             .map(|anchor| anchor.prompt_tokens.as_slice()),
     )
 }
@@ -367,7 +368,7 @@ pub(super) fn reclaim_gemma4_slot(
     prompt_anchors: &mut [Option<Gemma4PromptAnchor>],
     preferred: Option<Gemma4SlotPreference>,
     prompt_tokens: &[u32],
-    vision_fingerprint: Option<[u8; 32]>,
+    pictures: &PromptPictures,
 ) -> anyhow::Result<Option<Gemma4SlotPreference>> {
     let slot_idx = slot.0 as usize;
     anyhow::ensure!(
@@ -379,7 +380,7 @@ pub(super) fn reclaim_gemma4_slot(
     let (restore, victim) = plan_gemma4_reclaim(
         slot,
         preferred,
-        spills.best_match(prompt_tokens, vision_fingerprint, &[]),
+        spills.best_match(prompt_tokens, pictures, &[]),
         prompt_tokens,
         &retained_tokens[slot_idx],
         prompt_anchors[slot_idx].is_some(),

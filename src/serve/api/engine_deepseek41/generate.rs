@@ -95,7 +95,7 @@ impl Deepseek41LoadedModel {
         // revokes the old turn before writing and publishes only a full prompt.
         let mut first = true;
         let mut spans = Vec::new();
-        let fingerprint = images.map(|images| images.fingerprint);
+        let pictures = images.map(|images| images.pictures.clone()).unwrap_or_default();
         client.check()?;
         let mut restore = if self.session.persistent() && images.is_none() {
             Some(supervisor.arm("deepseek41_prompt_restore", super::PROMPT_IO_TIMEOUT)?)
@@ -106,7 +106,7 @@ impl Deepseek41LoadedModel {
             prompt,
             options,
             None,
-            fingerprint,
+            &pictures,
             |model, chunk, remaining, scratch| {
                 if let Some(lease) = restore.take() {
                     lease.finish()?;
@@ -119,13 +119,14 @@ impl Deepseek41LoadedModel {
                     if let Some(trace) = trace {
                         trace.restored(model.cache().committed_tokens(), "pending");
                     }
-                    if let Some(images) = images {
-                        spans = supervised_gpu_call(supervisor, "deepseek41_vision", || {
-                            images.encode(self.vision.as_mut(), model.cache().position())
-                        })?;
-                        client.check()?;
-                    }
                     first = false;
+                }
+                if let Some(images) = images {
+                    let start = model.cache().position();
+                    supervised_gpu_call(supervisor, "deepseek41_vision", || {
+                        images.encode(self.vision.as_mut(), start..start + chunk.len(), &mut spans)
+                    })?;
+                    client.check()?;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
                     model.prompt_chunk(chunk, &spans, remaining, self.draft.as_ref(), scratch)
@@ -232,7 +233,7 @@ impl Decode {
         check_client(events)?;
         ensure!(params.max_tokens > 0, "DeepSeek-V4.1 requires max_tokens > 0");
         ensure!(
-            params.vision_fingerprint == params.v41_images.as_ref().map(|images| images.fingerprint)
+            params.v41_images.as_ref().map_or(params.pictures.is_empty(), |images| params.pictures == images.pictures)
                 && (params.v41_images.is_none() || params.v41_options.is_some()),
             "DeepSeek-V4.1 requires native image spans and matching content identity"
         );

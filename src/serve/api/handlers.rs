@@ -1979,7 +1979,7 @@ where
     let (
         mut messages_for_render,
         vision_embeddings,
-        vision_fingerprint,
+        vision_fingerprints,
         vit_forward_ms_v,
         vit_images_v,
         vision_family,
@@ -2193,9 +2193,10 @@ where
             engine, &messages_for_render, req_tools, enable_thinking, template_kwargs, &mut frontend_timing,
         )?;
         let span = frontend_timing.start();
+        let context = engine.context_length().unwrap_or(usize::MAX);
         let (expanded, images) = tokio::task::spawn_blocking(move || {
             super::engine_deepseek41::vision::PromptImages::expand(
-                &tokens, &records, cancellation.as_deref(),
+                &tokens, &records, context, cancellation.as_deref(),
             )
         })
         .await
@@ -2535,7 +2536,7 @@ where
         v41_options,
         omp_trace: None,
         gemma_full_input_checkpoint,
-        vision_fingerprint: v41_images.as_ref().map(|images| images.fingerprint).or(vision_fingerprint),
+        pictures: v41_images.as_ref().map(|images| images.pictures.clone()).unwrap_or_default(),
         v41_images,
         #[cfg(test)]
         c2_ticket: None,
@@ -2598,6 +2599,10 @@ where
     } else {
         Some(soft_tokens.iter().map(|s| s.range.len()).sum())
     };
+    if !soft_tokens.is_empty() {
+        let starts = soft_tokens.iter().map(|soft| soft.range.start);
+        params.pictures = crate::inference::vision::PromptPictures::new(starts.zip(vision_fingerprints));
+    }
     params.stable_prompt_prefix_tokens = expand_stable_prompt_boundary(
         params.stable_prompt_prefix_tokens,
         prompt_tokens_len_before_vision_expansion,
@@ -2672,7 +2677,7 @@ where
 fn dispatch_qwen3vl_seam_split(
     engine: &engine::Engine,
     mmproj: &super::state::LoadedMmproj,
-    vision_embeddings: &[Vec<f32>],
+    vision_embeddings: &[Arc<Vec<f32>>],
     image_token_positions_per_image: &[Vec<u32>],
     qwen3vl_image_grids: &[(u32, u32)],
     final_prompt_tokens: &[u32],
@@ -4126,8 +4131,8 @@ fn chat_messages_have_images(messages: &[super::schema::ChatMessage]) -> bool {
 
 type PreparedVisionContext = (
     Vec<super::schema::ChatMessage>,
-    Arc<Vec<Vec<f32>>>,
-    Option<[u8; 32]>,
+    Vec<Arc<Vec<f32>>>,
+    Vec<[u8; 32]>,
     Option<u64>,
     Option<usize>,
     crate::inference::vision::mmproj::VisionFamily,
@@ -4146,8 +4151,8 @@ async fn prepare_vision_context(
     {
         return Ok((
             messages.to_vec(),
-            Arc::new(Vec::new()),
-            None,
+            Vec::new(),
+            Vec::new(),
             None,
             None,
             crate::inference::vision::mmproj::VisionFamily::Gemma,
@@ -4228,7 +4233,7 @@ async fn prepare_vision_context(
     Ok((
         rewritten,
         prepared.embeddings,
-        Some(prepared.input_fingerprint),
+        prepared.input_fingerprints,
         Some(prepared.forward_ms),
         Some(n_images),
         prepared.family,
@@ -4724,7 +4729,7 @@ pub(crate) fn compute_soft_token_layout(
 fn expand_image_placeholders(
     engine: &engine::Engine,
     prompt_tokens: &[u32],
-    embeddings: &[Vec<f32>],
+    embeddings: &[Arc<Vec<f32>>],
 ) -> std::result::Result<(Vec<u32>, Vec<engine::SoftTokenData>), Response> {
     expand_image_placeholders_family(
         engine,
@@ -4761,7 +4766,7 @@ fn expand_image_placeholders(
 fn expand_image_placeholders_family(
     engine: &engine::Engine,
     prompt_tokens: &[u32],
-    embeddings: &[Vec<f32>],
+    embeddings: &[Arc<Vec<f32>>],
     family: crate::inference::vision::mmproj::VisionFamily,
     per_row_floats: usize,
 ) -> std::result::Result<(Vec<u32>, Vec<engine::SoftTokenData>, Vec<Vec<u32>>), Response> {

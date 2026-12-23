@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits};
 
-use super::{vision::MAX_IMAGES, ResourcePlan};
+use super::{vision::RESERVED_IMAGES, ResourcePlan};
 use crate::core::bounded_file::StableRegularFile;
 use crate::inference::vision::deepseek41::{mapped_as_stored, ValidatedProjector, VisionEncoder, MAX_IMAGE_TOKENS};
 use crate::serve::load_info::VisionProjector;
@@ -195,6 +195,6 @@ pub(super) fn scratch_bytes(slots: u32) -> u64 {
     const ATTENTION: u64 = 512 * (WIDTH * (TILES + 3) + 16 * (TILES + TILES - 1 + 3)) * 4;
     const AXIS: u64 = 3 * TOKENS * 32 * 4;
     // Each lane retains its own BF16 patch inputs, token types and spans.
-    const LANE: u64 = MAX_IMAGES as u64 * (ROWS * 588 * 2 + TOKENS * (1 + 5120 * 2));
+    const LANE: u64 = RESERVED_IMAGES as u64 * (ROWS * 588 * 2 + TOKENS * (1 + 5120 * 2));
     BLOCK + ATTENTION + AXIS + u64::from(slots) * LANE
 }
