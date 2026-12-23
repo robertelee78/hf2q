@@ -1,8 +1,14 @@
-//! The G2 device, reader, weights and caches never leave their owning thread.
-use super::{request, slot::Slot, Decode, GenerationEvent, Graph, Job, Vocabulary};
+//! The device, reader, weights and conversations never leave their owning
+//! thread. One graph serves every slot, one window at a time.
+use super::{
+    request::{self, Media, Request},
+    slot::Conversations,
+    vision::{Features, Vision},
+    Decode, GenerationEvent, Job, Vocabulary,
+};
 use crate::{
-    core::qwen4_encoding::{Qwen4Tokenizer, Span, VOCAB},
-    inference::models::qwen4exp::{cache, forward, mtp, ple},
+    core::qwen4_encoding::{Qwen4Tokenizer, VOCAB},
+    inference::models::qwen4exp::{cache, forward, ple},
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
@@ -17,33 +23,29 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-struct Lane<'d> {
+pub(super) struct Lane<'d> {
     device: &'d MlxDevice,
-    descriptor: &'d mtp::Descriptor,
-    projector: [u8; 32],
     graph: forward::Graph<'d>,
     table: ple::Reader<'d>,
-    slot: Slot,
+    pub conversations: Conversations,
+    vision: Vision<'d>,
     pending: usize,
     shutdown: &'d AtomicBool,
-    namespace: [u8; 32],
     tokens: Vec<cache::Token>,
-    logits: Vec<f32>,
-    fatal: bool,
+    pub logits: Vec<f32>,
+    /// A native failure can invalidate device state, so the worker must end.
+    /// Every other failure concerns one request only.
+    pub fatal: bool,
 }
 
-pub(super) fn tokens(dst: &mut Vec<cache::Token>, start: usize, ids: &[u32], spans: &[Span]) {
-    dst.clear();
-    dst.extend(ids.iter().enumerate().map(|(i, &id)| {
-        let absolute = (start + i) as u32;
-        cache::Token {
-            id,
-            absolute,
-            rope: Span::rope(spans, start + i),
-            segment: 0,
-            valid: true,
-        }
-    }));
+/// Where one request stands in its slot.
+pub(super) struct Place {
+    pub slot: usize,
+    /// Rows found in memory or on disk.
+    pub cached: usize,
+    /// Rows read so far.
+    pub cursor: usize,
+    features: Features,
 }
 
 impl<'d> Lane<'d> {
@@ -62,45 +64,74 @@ impl<'d> Lane<'d> {
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
         Ok(Self {
             device,
-            descriptor: source.descriptor(),
-            projector: runtime.projector,
             graph,
             table,
-            slot: Slot::new(
-                runtime.context,
-                runtime.committed,
-                runtime.anchor,
-                runtime.archive.as_ref(),
-            ),
+            conversations: Conversations::new(runtime, source.descriptor())?,
+            vision: Vision::new(source.files().projector()),
             pending: runtime.pending,
             shutdown,
-            namespace: [0; 32],
             tokens: Vec::with_capacity(charge.envelope.tokens),
             logits: Vec::new(),
             fatal: false,
         })
     }
 
-    fn step(
+    /// `None` when it is faster to wait for a running request; see `begin`.
+    pub(super) fn place(&mut self, req: &Request, want: &[u8]) -> Result<Option<Place>> {
+        let found = self.conversations.begin(self.device, req, want)?;
+        Ok(found.map(|(slot, cached)| Place {
+            slot,
+            cached,
+            cursor: cached,
+            features: Features::default(),
+        }))
+    }
+
+    /// Read the next window of the prompt, or encode the next frame pair for
+    /// it. True when it was the last window and
+    /// `logits` holds the row for the first output token.
+    pub(super) fn prefill(
         &mut self,
-        ids: &[u32],
-        req: &super::Request,
-        cancel: &dyn Fn() -> bool,
-        emit: bool,
-    ) -> Result<()> {
+        place: &mut Place,
+        req: &Request,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let slot = self.conversations.slot(place.slot);
+        slot.checkpoint(place.cursor)?;
+        let count = slot
+            .prefill_rows(place.cursor)
+            .min(self.table.charge().envelope.tokens);
+        let ids = &req.prompt[place.cursor..place.cursor + count];
+        let last = place.cursor + count == req.prompt.len();
+        let rows = place.cursor..place.cursor + count;
+        if !self.vision.gather(&req.media, rows, &mut place.features, stop)? {
+            return Ok(false);
+        }
+        self.read(place, ids, &req.media, last)?;
+        if !last {
+            self.conversations.slot(place.slot).grow();
+        }
+        Ok(last)
+    }
+
+    pub(super) fn decode(&mut self, place: &mut Place, id: u32, req: &Request) -> Result<()> {
+        // Text only: a picture is always in the prompt.
+        place.features = Features::default();
+        self.read(place, &[id], &req.media, true)
+    }
+
+    fn read(&mut self, place: &mut Place, ids: &[u32], media: &Media, emit: bool) -> Result<()> {
+        let cache = self.conversations.slot(place.slot).cache()?;
+        let start = place.cursor;
         ensure!(
-            !cancel() && !self.shutdown.load(Acquire),
-            "cancelled Qwen4 window"
+            cache.progress().target.physical == start,
+            "Qwen4 request out of step with its slot"
         );
-        let cache = self.slot.cache()?;
-        let start = cache.progress().target.physical;
-        tokens(&mut self.tokens, start, ids, &req.media.spans);
-        // A native failure can invalidate device state. Decoder/protocol
-        // failures are lane-local and only invalidate the active transaction.
+        media.tokens(start, ids, &mut self.tokens);
         self.fatal = true;
         let window = forward::Window {
             tokens: &self.tokens,
-            media: forward::Media::default(),
+            media: place.features.window(),
             pending_limit: self.pending,
             cancel: self.shutdown,
         };
@@ -115,91 +146,24 @@ impl<'d> Lane<'d> {
             self.graph.prefix(cache, &mut self.table, window)?;
         }
         self.fatal = false;
+        place.cursor += ids.len();
         Ok(())
-    }
-}
-
-impl Graph for Lane<'_> {
-    fn prefill(
-        &mut self,
-        req: &super::Request,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<(usize, &mut [f32])> {
-        let ids = &req.prompt;
-        let cached = self.slot.begin(
-            self.device,
-            self.descriptor,
-            self.namespace,
-            self.projector,
-            req,
-        )?;
-        let limit = self.table.charge().envelope.tokens;
-        let mut cursor = cached;
-        while cursor < ids.len() {
-            ensure!(!cancel(), "cancelled Qwen4 prefill");
-            let count = self.slot.prefill_rows(cursor, ids.len()).min(limit);
-            self.slot.checkpoint(ids.len())?;
-            self.step(
-                &ids[cursor..cursor + count],
-                req,
-                cancel,
-                cursor + 1 == ids.len(),
-            )?;
-            cursor += count;
-        }
-        Ok((cached, &mut self.logits))
-    }
-
-    fn decode(
-        &mut self,
-        id: u32,
-        req: &super::Request,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<&mut [f32]> {
-        self.step(&[id], req, cancel, true)?;
-        Ok(&mut self.logits)
-    }
-
-    fn finish(&mut self, commit: bool) -> Result<()> {
-        self.slot.finish(commit && !self.shutdown.load(Acquire))
     }
 }
 
 pub(super) fn run(
     runtime: Runtime,
-    mut jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Job>,
     ready: SyncSender<u64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let device = MlxDevice::new()?;
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
-    if runtime.slots > 1 {
-        let result = super::schedule::run(
-            &device,
-            &runtime,
-            &shutdown,
-            &mut lane.graph,
-            &mut lane.table,
-            jobs,
-            ready,
-        );
-        runtime.reservation.teardown_marker().begin();
-        return result;
-    }
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
-    while let Some(job) = jobs.blocking_recv() {
-        lane.namespace = job.namespace;
-        if let Err(error) = job.run(&mut lane) {
-            tracing::error!(%error, "Qwen4 job failed");
-        }
-        if shutdown.load(Acquire) {
-            break;
-        }
-        ensure!(!lane.fatal, "Qwen4 native worker failed; reload required");
-    }
+    let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     runtime.reservation.teardown_marker().begin();
     // Reverse declaration order drops lane and device before the reservation.
-    Ok(())
+    result
 }
 
 pub(in crate::serve) fn generate(
@@ -214,16 +178,20 @@ pub(in crate::serve) fn generate(
         runtime.context,
         &ServerConfig::default(),
         &vocab,
+        None,
+        &Default::default(),
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;
     let device = MlxDevice::new()?;
     let shutdown = AtomicBool::new(false);
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
-    let (_, mut row) = lane.prefill(&req, &|| false)?;
+    let want = req.media.ledger(&req.prompt);
+    let mut place = lane.place(&req, &want)?.context("no Qwen4 slot")?;
+    while !lane.prefill(&mut place, &req, &|| false)? {}
     let mut decoder = Decode::new(req);
     let mut out = std::io::stdout().lock();
     loop {
-        let (id, finish) = decoder.step(&vocab, row, |event| {
+        let (id, finish) = decoder.step(&vocab, &mut lane.logits, |event| {
             if let GenerationEvent::Delta { kind, text } = event {
                 match kind {
                     super::DeltaKind::Content => {
@@ -236,14 +204,13 @@ pub(in crate::serve) fn generate(
             Ok(())
         })?;
         if let Some(reason) = finish {
-            lane.finish(true)?;
             eprintln!(
                 "\nQwen4 completion_tokens={} finish_reason={reason}",
                 decoder.generated.len()
             );
             break;
         }
-        row = lane.decode(id, &decoder.req, &|| false)?;
+        lane.decode(&mut place, id, &decoder.req)?;
     }
     Ok(())
 }

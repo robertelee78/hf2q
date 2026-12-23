@@ -132,6 +132,7 @@ fn compare(official: bool) -> Result<()> {
                     absolute: j,
                     rope: [j, j + i, j + i * 2],
                     valid: true,
+                    media: 0,
                     segment: 0,
                 })
                 .collect()
@@ -141,7 +142,7 @@ fn compare(official: bool) -> Result<()> {
         log,
         "{}",
         json!({"schema":"hf2q.qwen4exp.joint.v1", "model_set":hex::encode(d.model_set),
-            "profile":d.profile, "target":hex::encode(d.target_payload),
+            
             "device":device.registry_id(), "weights":graph.weight_bytes(),
             "ple":table.charge(), "layers":d.block})
     )?;

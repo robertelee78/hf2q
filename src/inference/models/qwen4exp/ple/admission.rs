@@ -129,7 +129,7 @@ impl Descriptor {
     pub(super) fn read_lanes(&self, page: usize) -> usize {
         // A row spans 16 independent heads. Don't schedule extra readers for
         // a table with fewer physical pages than that.
-        (self.rows * self.width * 2).div_ceil(page).min(HEADS)
+        (self.rows * self.table.row_bytes).div_ceil(page).min(HEADS)
     }
 
     /// Payload ledger for a single reader; no model mapping, body scratch, or
@@ -147,7 +147,9 @@ impl Descriptor {
             "invalid Qwen4 PLE window or rollback boundary count"
         );
         let pages = |n: usize| n.next_multiple_of(budget.page);
+        // Widened rows on the graph side, stored rows on the file side.
         let row = self.width * 2;
+        let stored = self.table.row_bytes;
         let history_bytes = 4 * self.embedding_width() * TAIL * precision.dtype().size_of();
         let pending_history_bytes = history_bytes * boundaries;
         let hashes = tokens * HEADS * 8;
@@ -166,7 +168,7 @@ impl Descriptor {
         let mut lanes = 1;
         let window = match placement {
             Placement::Cpu => {
-                resident_payload_bytes = self.hash.extent()? * row;
+                resident_payload_bytes = self.hash.extent()? * stored;
                 resident_pages_bytes = pages(resident_payload_bytes);
                 BLOCK.min(resident_payload_bytes)
             }
@@ -198,15 +200,15 @@ impl Descriptor {
                 // F_NOCACHE cannot evict pages warmed by verification. Budget
                 // every possible page touched by one repeated window, even
                 // when process disk counters suggest a partial cache miss.
-                let offset = self.start as usize % budget.page;
-                let per_row = if offset % row == 0 && budget.page % row == 0 {
+                let offset = self.table.offset(0) as usize % budget.page;
+                let per_row = if offset % stored == 0 && budget.page % stored == 0 {
                     budget.page
                 } else {
-                    pages(row + budget.page - 1)
+                    pages(stored + budget.page - 1)
                 };
                 cached_file_pages_bytes =
-                    (tokens * HEADS * per_row).min(pages(offset + self.rows * row));
-                row
+                    (tokens * HEADS * per_row).min(pages(offset + self.rows * stored));
+                stored
             }
         };
         let file_window_bytes = lanes * pages(window + budget.page - 1);
@@ -219,7 +221,7 @@ impl Descriptor {
             model_set: self.identity,
             placement,
             envelope,
-            artifact_bytes: self.rows * row,
+            artifact_bytes: self.rows * stored,
             resident_payload_bytes,
             resident_pages_bytes,
             staging_bytes,

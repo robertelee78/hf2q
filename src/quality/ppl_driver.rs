@@ -236,7 +236,7 @@ pub fn measure_ppl_qwen35(
 
     // --- 2. Open the GGUF -----------------------------------------
     // The Qwen parity harness consumes raw GGUFs, not served bundle descriptors.
-    let gguf = GgufFile::open(model).map_err(|source| PplDriverError::Gguf {
+    let gguf = GgufFile::open(model).and_then(crate::inference::gguf_storage::prepare).map_err(|source| PplDriverError::Gguf {
         path: model.to_path_buf(),
         source,
     })?;

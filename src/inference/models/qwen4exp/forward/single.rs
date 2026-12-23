@@ -46,6 +46,8 @@ impl Mixer {
 }
 
 struct Experts {
+    // Only for banks that stay in the file's block format.
+    blocks: Option<experts::Scratch>,
     silu: B,
     sigmoid: B,
     logits: B,
@@ -84,6 +86,7 @@ impl Experts {
         };
         let row = |n| empty(d, BF16, &[1, n]);
         Ok(Self {
+            blocks: None,
             silu,
             sigmoid: scale,
             logits: row(256)?,
@@ -100,8 +103,48 @@ impl Experts {
         })
     }
 
-    fn encode(&self, b: &Block<'_>, enc: &mut CommandEncoder, k: &Kernels, x: &B) -> Result<()> {
+    fn encode(
+        &mut self,
+        b: &mut Block<'_>,
+        enc: &mut CommandEncoder,
+        k: &Kernels,
+        x: &B,
+    ) -> Result<()> {
         let w = b.weights;
+        if let Some(bank) = w.blocks() {
+            if self.blocks.is_none() {
+                self.blocks = Some(experts::Scratch::new(b.device, 1)?);
+            }
+            let scratch = self.blocks.as_ref().context(Refusal::Artifact)?;
+            let shared = experts::Shared {
+                router: &self.logits,
+                gate: &self.gate,
+                up: &self.up,
+                scale: &self.scale,
+                activation: &self.hidden,
+                output: &self.shared,
+            };
+            shared.project(enc, b.device, k, w, x)?;
+            experts::route(
+                enc,
+                b.registry,
+                b.device,
+                [&self.logits, &self.ids, &self.weights, &self.order],
+            )?;
+            shared.finish(enc, b.device, k, w, &self.silu)?;
+            enc.memory_barrier();
+            let ids = self.ids.view_dtype(DType::U32)?;
+            return scratch.encode(
+                enc,
+                b.registry,
+                b.device,
+                bank,
+                x,
+                (&ids, &self.weights),
+                &shared,
+                &self.writer,
+            );
+        }
         k.feed_forward(
             enc,
             b.device,
@@ -389,7 +432,12 @@ impl Single {
         if !self.experts.verified(b)? {
             // A last-bit difference can change a cutoff or BF16 rounding.
             // Discard the entire unpublished expert result, not just its IDs.
-            let writer = moe::apply(b, &floats(&self.ffn.mixed)?)?;
+            let mixed = floats(&self.ffn.mixed)?;
+            let writer = if b.weights.blocks().is_some() {
+                self.rows(b, &mixed)?
+            } else {
+                moe::apply(b, &mixed)?
+            };
             b.capture("writer", &writer);
             let post = mixer::write(
                 b,

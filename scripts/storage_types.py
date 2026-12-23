@@ -39,7 +39,7 @@ ROLES = [
     ("Engram table", r"per_layer_token_embd\.weight"),
     ("norms and other vectors", None),
 ]
-FIXED_BY = {"qwen35": "R6", "qwen35moe": "R6", "gemma4": "R6", "deepseek41": "R5"}
+FIXED_BY = {"deepseek41": "R5"}
 
 
 class Shard:
@@ -159,14 +159,17 @@ def main():
     print("A type is listed as not run when one role stored that way makes hf2q refuse the")
     print("file. \"Not read\" means the GGUF reader does not know the type for any family.")
     print("Integer types hold small lookup tables, never weights, and are left out.\n")
+    print("\"Runs\" says that hf2q computes the file, not that a very small quantization is still")
+    print("a good model. Qwen3.6-35B-A3B at IQ1_M loads and answers but is not reliable for coding")
+    print("with tools: it often puts quotes inside file paths, and does so in a peer engine too.\n")
     unread = set()
     for name, first in models:
         print(f"## {name}\n\n| Tensors | Runs | Read, not run | Fixed by |\n| --- | --- | --- | --- |")
         for role, yes, no in family(hf2q, name, first):
             read = [k for k, why in no.items() if "cannot read" not in why]
             unread |= {k for k, why in no.items() if "cannot read" in why}
-            fixed = FIXED_BY.get(name, "") if read else ""
-            print(f"| {role} | {', '.join(yes)} | {', '.join(read) or 'none'} | {fixed or '-'} |")
+            fixed = FIXED_BY.get(name, "not planned") if read else "-"
+            print(f"| {role} | {', '.join(yes)} | {', '.join(read) or 'none'} | {fixed} |")
         print()
     print("Not read for any family: " + ", ".join(sorted(unread)) + ".")
 
