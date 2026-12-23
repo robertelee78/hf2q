@@ -148,6 +148,14 @@ impl VideoPlan {
             "the video has no frames"
         );
         let count = ((duration * fps).round() as usize).max(1);
+        // The decoder scales down anything over 4K, so memory stays bounded.
+        let over = (size.0 as f64 * size.1 as f64 / (3840. * 2160.)).sqrt();
+        let size = if over > 1. {
+            let down = |x: u32| ((x as f64 / over) as u32).max(1);
+            (down(size.0), down(size.1))
+        } else {
+            size
+        };
         let k = ((count as f64 / fps * 2.) as usize)
             .clamp(4, 768)
             .min(count);

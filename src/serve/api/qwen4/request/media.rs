@@ -39,6 +39,8 @@ impl Plan {
     fn open(data: &str, video: bool, most: usize) -> Result<(Self, Prepared)> {
         let bytes = STANDARD.decode(data).context("not valid base64")?;
         if video {
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
             let file = File::new(&bytes)?;
             let plan = file.plan(most)?;
             let pixels = plan.prepare(&file)?;
