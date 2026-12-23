@@ -234,6 +234,7 @@ pub(in crate::serve) fn serve(
         pool: Arc::new(Mutex::new(Pool::new(budget, config))),
         shutdown: Arc::default(),
     });
+    crate::inference::vision::qwen4::video::sweep();
     // Load before accepting anyone: a model that cannot load ends the command
     // with the reason, and the first request does not pay for the load.
     let address = listener.local_addr()?;

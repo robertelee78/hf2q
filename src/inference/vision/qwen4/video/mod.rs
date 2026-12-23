@@ -7,11 +7,26 @@ use std::io::Write;
 /// A private copy that lives as long as the decoder needs a path.
 pub(crate) struct File(tempfile::NamedTempFile);
 
+const PREFIX: &str = "hf2q-video-";
+
+/// Remove copies that a killed server left. A live one is seconds old.
+pub(crate) fn sweep() {
+    let hour = std::time::Duration::from_secs(3600);
+    for entry in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|time| time.elapsed().ok());
+        if ours && age.is_some_and(|age| age > hour) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl File {
     pub(crate) fn new(bytes: &[u8]) -> Result<Self> {
         // MP4 and QuickTime differ in name only, but the system wants a name.
         let mut file = tempfile::Builder::new()
-            .prefix("hf2q-video-")
+            .prefix(PREFIX)
             .suffix(".mov")
             .tempfile()
             .context("no room for a copy of the video")?;

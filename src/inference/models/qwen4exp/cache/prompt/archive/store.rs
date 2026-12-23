@@ -193,13 +193,16 @@ impl Store {
         }
         let dir = StableDirectory::create_and_open(&path)?.try_clone()?;
         dir.try_lock().context("Qwen4 archive already owned")?;
-        Ok(Self {
+        let store = Self {
             dir,
             budget,
             held: Cell::default(),
             ahead: Cell::default(),
             pages: RefCell::default(),
-        })
+        };
+        // What a killed server had not finished.
+        store.sweep(&store.roots()?, 0)?;
+        Ok(store)
     }
 
     pub fn pages(&self) -> Rc<RefCell<Vec<Hash>>> {
@@ -355,12 +358,17 @@ impl Store {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut f = File::from(openat(&self.dir, PENDING, flags, Mode::RUSR | Mode::WUSR)?);
-        uncached(&f)?;
-        let dest = emit(&mut f)?;
-        ensure!(f.metadata()?.len() == len as u64, "short Qwen4 publication");
-        f.sync_all()?;
-        renameat(&self.dir, PENDING, &self.dir, dest.as_str())?;
-        Ok(())
+        (|| {
+            uncached(&f)?;
+            let dest = emit(&mut f)?;
+            ensure!(f.metadata()?.len() == len as u64, "short Qwen4 publication");
+            f.sync_all()?;
+            renameat(&self.dir, PENDING, &self.dir, dest.as_str())?;
+            Ok(())
+        })()
+        .inspect_err(|_| {
+            let _ = unlinkat(&self.dir, PENDING, AtFlags::empty());
+        })
     }
 
     /// Conversations share pages: a page that is already here is not written again.
