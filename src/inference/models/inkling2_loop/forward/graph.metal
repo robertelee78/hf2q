@@ -407,7 +407,8 @@ kernel void inkling_graph_steer(
 
 struct InkHead { uint rows, stride, valid; };
 
-// Soft cap of the scores. The only test for values that are not finite.
+// Soft cap of the scores. Flags a score that is not finite: the cap would
+// turn an infinite one into an ordinary 30.
 kernel void inkling_graph_cap(
         constant InkHead &p [[buffer(0)]], device float *scores [[buffer(1)]],
         device atomic_uint *status [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
