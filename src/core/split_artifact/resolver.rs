@@ -145,7 +145,16 @@ pub(crate) fn resolve_split_bundle(
     manifest.validate()?;
     let generation = directories.last().expect("at least the manifest parent");
     for record in manifest.files() {
-        let member = generation.open_file(&record.name)?;
+        let member = match generation.open_file(&record.name) {
+            Err(SplitArtifactError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && manifest.companions.iter().any(|extra| &extra.file == record) =>
+            {
+                // The model runs without it; `member` tells its user.
+                continue;
+            }
+            member => member?,
+        };
         member.check_record(record)?;
         files.push(member);
     }
@@ -197,7 +206,8 @@ pub(crate) fn resolve_split_bundle(
         .companions
         .iter()
         .find(|companion| companion.role == super::SplitCompanionRole::VisionProjector)
-        .map(|companion| generation.path.join(&companion.file.name));
+        .map(|companion| generation.path.join(&companion.file.name))
+        .filter(|path| files.iter().any(|file| &file.path == path));
     let generation_dir = generation.path.clone();
     Ok(Some(ResolvedSplitBundle {
         manifest,

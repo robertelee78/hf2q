@@ -52,6 +52,7 @@ fn loaded_with_rows(
         replay: ReplayPolicy::CedLastWindow,
         attention: AttentionPrecision::F16,
         flash_attention: true,
+        stored_dense: false,
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Dspark {
             artifact_sha256: hex::decode(&companion.file.sha256)?.try_into().unwrap(),
@@ -67,7 +68,7 @@ fn loaded_with_rows(
         identity,
         context,
         rows,
-        Modifiers { glp: None, graft },
+        Modifiers { graft, ..Default::default() },
     )?;
     model.provision_slots(4)?;
     Ok((model, draft))

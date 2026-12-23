@@ -69,6 +69,7 @@ pub(crate) fn fixture(
         replay: ReplayPolicy::Exact,
         attention: AttentionPrecision::Bf16,
         flash_attention: false,
+        stored_dense: false,
         output_head: OutputHead::AsLoaded,
         draft: if bound {
             DraftPolicy::Dspark {

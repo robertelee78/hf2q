@@ -74,6 +74,7 @@ fn replay(root: &Path, images: &[ImageSpan]) -> Result<()> {
             replay: ReplayPolicy::Exact,
             attention: AttentionPrecision::Bf16,
             flash_attention: flash,
+            stored_dense: false,
             output_head: OutputHead::AsLoaded,
             draft: DraftPolicy::Disabled,
         };
@@ -157,6 +158,7 @@ fn check_wide_lead(with_draft: bool) -> Result<()> {
         replay: ReplayPolicy::CedLastWindow,
         attention: AttentionPrecision::F16,
         flash_attention: true,
+        stored_dense: false,
         output_head: OutputHead::Q8Group64,
         draft: DraftPolicy::Disabled,
     };
@@ -572,6 +574,7 @@ fn trained_diagnostic_layers() -> Result<()> {
         replay: ReplayPolicy::Exact,
         attention: AttentionPrecision::Bf16,
         flash_attention: false,
+        stored_dense: false,
         output_head: OutputHead::AsLoaded,
         // The observer runs the draft separately, not as a target-cache participant.
         draft: DraftPolicy::Disabled,
