@@ -14,8 +14,8 @@ use inventory::{find_matching_loose, scan_roots, visit_files};
 use local::local_candidate_eligible;
 #[cfg(test)]
 use local::{
-    find_best_matching_cached_hub_with, find_best_matching_loose, find_best_matching_loose_with,
-    find_best_matching_loose_with_hash, select_local,
+    find_best_matching_cached_hub_with, find_best_matching_loose_with,
+    find_best_matching_loose_with_hash,
 };
 use local::{
     find_best_matching_cached_hub_with_progress, find_best_matching_loose_with_progress,
@@ -38,15 +38,13 @@ use projector::{
 #[cfg(test)]
 use projector::{resolve_projector, resolve_projector_with_catalog};
 pub(crate) use resolution::planned_native_product_bytes;
-#[cfg(test)]
-pub(crate) use resolution::resolve_repository;
 pub(crate) use resolution::resolve_repository_with_progress;
 #[cfg(test)]
 use resolution::{
     admit_automatic_projector_preflight, automatic_artifact_admissible,
     best_effort_manual_projector_with_catalog, bind_existing_local_projector,
     bound_candidate_is_at_least_as_recent, exact_local_projector_catalog_reference,
-    hosted_pair_requires_projector, native_convert, post_lock_local_candidate_wins,
+    hosted_pair_requires_projector, post_lock_local_candidate_wins,
     prepare_cached_projector_in_place_with_sources, prepare_local_candidate_with_catalog_resolver,
     prepare_selected_local, prepare_selected_local_decision_with_preflight,
     repository_recommended_quant, resolve_repository_with_progress_and_catalog,
@@ -218,8 +216,6 @@ fn verify_candidate_with_progress(
     candidate: &Candidate,
     progress: &mut StartupProgress<'_>,
 ) -> Result<crate::core::bounded_file::StableRegularFile> {
-    #[cfg(test)]
-    VERIFY_CANDIDATE_CALLS.with(|calls| calls.set(calls.get() + 1));
     progress(StartupEvent::LocalCandidate {
         quant: candidate.quant.as_str().to_owned(),
         origin: StartupOrigin::from_internal(&candidate.origin),
@@ -255,34 +251,12 @@ fn verify_candidate_with_progress(
 
 #[cfg(test)]
 thread_local! {
-    static VERIFY_CANDIDATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static VERIFY_PROJECTOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AFTER_AUTOMATIC_PROJECTOR_PREPARED: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         std::cell::RefCell::new(None);
     static AFTER_RETAINED_TEXT_PROJECTOR_METADATA: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static BEFORE_MANUAL_HOSTED_PROJECTOR_FALLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
-}
-
-#[cfg(test)]
-fn reset_verify_candidate_calls() {
-    VERIFY_CANDIDATE_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(test)]
-fn verify_candidate_calls() -> usize {
-    VERIFY_CANDIDATE_CALLS.with(std::cell::Cell::get)
-}
-
-#[cfg(test)]
-fn reset_verify_projector_calls() {
-    VERIFY_PROJECTOR_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(test)]
-fn verify_projector_calls() -> usize {
-    VERIFY_PROJECTOR_CALLS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -380,25 +354,12 @@ fn validate_retained_local_runtime_tensor_layout(
 ) -> Result<()> {
     let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
     crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
-    let arch = gguf.metadata_string("general.architecture").unwrap_or("");
-    for name in gguf.tensor_names() {
-        let info = gguf
-            .tensor_info(name)
-            .expect("tensor name returned by GGUF must have tensor info");
-        if let Some(reason) = local_runtime_tensor_incompatibility(arch, name, info.ggml_type) {
-            bail!("GGUF tensor layout is not executable by this build: {reason}");
-        }
-    }
-    if let Some(contract) = crate::inference::gguf_contract::runtime_contract(arch) {
-        contract.validate_before_load(&gguf)?;
-    }
+    crate::inference::gguf_contract::check(&gguf)?;
     if !retained.is_stable()? {
         bail!("local GGUF changed during runtime layout admission");
     }
     Ok(())
 }
-
-use crate::inference::models::qwen35::tensor_admission::tensor_incompatibility as local_runtime_tensor_incompatibility;
 
 fn verify_candidate_projector(candidate: &Candidate) -> Result<Option<PathBuf>> {
     let mut silent = |_| {};
@@ -412,8 +373,6 @@ fn verify_candidate_projector_with_progress(
     let Some((path, bytes, expected_sha256)) = candidate.projector.as_ref() else {
         return Ok(None);
     };
-    #[cfg(test)]
-    VERIFY_PROJECTOR_CALLS.with(|calls| calls.set(calls.get() + 1));
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

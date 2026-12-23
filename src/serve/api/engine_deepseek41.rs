@@ -57,11 +57,11 @@ pub(crate) fn glp_target(
     crate::inference::glp::flash1017::VerifiedTarget::new(&gguf)
 }
 
-/// Whether this host would draft, and has no drafter for the model yet.
+/// Whether this host would draft, and none lies beside the model yet.
 pub(crate) fn wants_drafter(gguf: &GgufFile, first_shard: &Path) -> bool {
     std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").is_none_or(|v| v != "off")
         && g6::Gpu::expected().served
-        && artifact::find_drafter(gguf, first_shard).is_none()
+        && artifact::drafter_beside(gguf, first_shard).is_none()
 }
 
 /// Check the reservation before HTTP stream gates and again at worker
@@ -166,11 +166,8 @@ pub(crate) fn resident_weight_bytes(
         let path = crate::inference::glp::resolve_glp_for_load(reference, path, ARCH_DEEPSEEK41)?;
         crate::inference::glp::flash1017::read_policy(&path, config.glp_alpha, &gguf)
     }).transpose()?;
-    let capacity = CapacitySnapshot::for_info();
-    let fit = prepared.fit(&gguf, glp.as_ref(), &Request::serving(config), |plan| {
-        ensure!(!plan.assess(&capacity)?.violates_physical, "too little memory");
-        Ok(())
-    })?;
+    let host = load_resource_admission::EmptyHost::new(&gguf, config)?;
+    let fit = prepared.fit(&gguf, glp.as_ref(), &Request::serving(config), |plan| host.admit(plan))?;
     fit.refused.map_or(Ok(()), Err)?;
     fit.plan.weight_commitment_bytes()
 }
@@ -257,7 +254,16 @@ impl Deepseek41LoadedModel {
         ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
-        prepared.verify_companions()?;
+        if prepared.draft.is_some() {
+            if let Err(error) = prepared.verify_companions() {
+                // Only an automatic drafter may be left out.
+                if !prepared.routes.automatic_draft() {
+                    return Err(error);
+                }
+                tracing::warn!("the DSpark drafter cannot be used: {error:#}");
+                prepared.without_draft("drafter-unusable")?;
+            }
+        }
 
         let model_id = gguf
             .metadata_string("general.name")
@@ -290,16 +296,6 @@ impl Deepseek41LoadedModel {
         }
         if prepared.stored_dense {
             tracing::warn!("memory is short, so this model's dense matrices run as stored; replies will be slower");
-        }
-        if let Some(reason) = prepared.routes.dropped_draft() {
-            tracing::warn!(
-                "speculative decoding is off ({reason}); replies will be about half as fast{}",
-                if reason.ends_with("capacity") || reason == "kv-budget" {
-                    ". A smaller --ctx, fewer --max-slots or a smaller quantization makes room for it"
-                } else {
-                    ""
-                }
-            );
         }
         if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());

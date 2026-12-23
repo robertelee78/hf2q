@@ -24,7 +24,7 @@ pub enum WeightResidencyError {
     UnsupportedVariant,
     #[error(transparent)]
     Catalog(#[from] WeightCatalogError),
-    #[error("tensor '{name}' with role {role:?} cannot use GGML storage {actual:?}")]
+    #[error("hf2q cannot run {name} stored as {actual:?}")]
     StorageType {
         name: String,
         role: TensorRole,
@@ -673,7 +673,7 @@ fn narrow(device: &MlxDevice, wide: &MlxBuffer) -> mlx_native::Result<MlxBuffer>
     Ok(out)
 }
 
-fn validate_storage_type(
+pub(super) fn validate_storage_type(
     name: &str,
     role: TensorRole,
     actual: GgmlType,

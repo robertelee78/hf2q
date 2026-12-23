@@ -99,11 +99,6 @@ impl Routes {
         self.reason = reason;
     }
 
-    /// Why a drafter that would have run by default was left out.
-    pub fn dropped_draft(self) -> Option<&'static str> {
-        (self.speculation == Resolved::fallback(false)).then_some(self.reason)
-    }
-
     pub fn audit(self) -> Vec<RouteAudit> {
         let target = if self.execution.value == Execution::Served {
             "served"

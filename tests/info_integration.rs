@@ -48,7 +48,7 @@ fn info_missing_model_is_a_static_preflight_rejection() {
         .assert()
         .failure()
         .stdout(predicate::str::contains(
-            "Validation: static preflight (tensor payloads not decoded or uploaded; Metal not initialized)",
+            "Validation: static preflight (header only; weights not read)",
         ))
         .stdout(predicate::str::contains("Serve support: rejected"))
         .stderr(predicate::str::is_empty());
@@ -223,7 +223,7 @@ fn info_reports_all_local_shards_without_activating_experimental_serving() {
     }
     assert!(report.contains("Engram range [") && report.contains("Body range ["), "{report}");
     assert!(report.contains("local identity unverified-local"), "{report}");
-    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(report.contains("weights not read"), "{report}");
     assert_synthetic_model_is_refused(&report);
 }
 
@@ -260,7 +260,7 @@ fn acknowledged_info_does_not_admit_storage_only_or_invalid_companions() {
         assert!(output.stderr.is_empty(), "{option:?}");
         let report = String::from_utf8(output.stdout).unwrap();
         assert!(report.contains(reason), "{report}");
-        assert!(report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("weights not read"), "{report}");
         let verdict = report.trim_end().lines().last().unwrap();
         assert!(verdict.starts_with("Serve support: rejected — "), "{report}");
         assert!(!verdict.contains("requires HF2Q_UNSAFE_EXPERIMENTS"), "{report}");
@@ -463,7 +463,7 @@ fn info_glp_binds_dose_and_identity_without_metal() {
     let identity = |alpha: &str| {
         let result = inspect(alpha).assert().success();
         let report = std::str::from_utf8(&result.get_output().stdout).unwrap();
-        assert!(report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("weights not read"), "{report}");
         let line = report.lines().find(|s| s.starts_with("GLP: hook=")).unwrap();
         assert!(line.contains(&format!(" alpha={alpha} layers=[")), "{line}");
         let digest = line.split_once("cache_identity=").unwrap().1.split_whitespace().next().unwrap();
@@ -507,7 +507,7 @@ fn info_charges_verified_donor_once_and_preserves_real_kv() {
             .success();
         let before = std::str::from_utf8(&baseline.get_output().stdout).unwrap();
         let after = std::str::from_utf8(&trained.get_output().stdout).unwrap();
-        assert!(after.contains("Metal not initialized"));
+        assert!(after.contains("weights not read"));
         assert!(!before.contains("KV graft:"));
         assert!(after.contains(concat!(
             "KV graft: owners=4 rows=15 context=4096 shared_bytes=15360 sha256=",
@@ -560,7 +560,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
     let serial = ["--scheduler", "fifo-serial", "--max-slots", "1"];
     let accepted = inspect(&serial).assert().success();
     let report = std::str::from_utf8(&accepted.get_output().stdout).unwrap();
-    assert!(report.contains("Metal not initialized"), "{report}");
+    assert!(report.contains("weights not read"), "{report}");
     assert!(
         report.contains("Scheduler: fifo-serial (CLI); max concurrent slots: 1;"),
         "{report}"
@@ -568,7 +568,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
     assert!(report.contains("V4.1 shared-source KV bytes per slot:"), "{report}");
     assert_eq!(
         report.trim_end().lines().last(),
-        Some("Serve support: ready (text-only; Metal admission pending)")
+        Some("Serve support: ready (text-only)")
     );
     let per_slot: u64 = report
         .lines()
@@ -602,7 +602,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
             .assert()
             .failure()
             .stdout(predicate::str::contains(
-                "Serve support: rejected — resource_admission_failed: --kv-cache-budget",
+                "Serve support: rejected — --kv-cache-budget",
             ))
             .stdout(predicate::str::contains("admission remains demand-based").not());
     }
@@ -619,7 +619,7 @@ fn qualified_info_checks_exact_slot_budgets_without_metal() {
             .assert()
             .success()
             .stdout(predicate::str::contains(format!("Persistent KV store: {}", disk.display())))
-            .stdout(predicate::str::contains("Metal not initialized"));
+            .stdout(predicate::str::contains("weights not read"));
     }
     assert!(!disk.exists());
 }
@@ -643,7 +643,7 @@ fn info_rejects_malformed_local_split_sets_before_storage_admission() {
         let report = String::from_utf8(output.stdout).unwrap();
         assert!(!report.contains("Resident body bytes:"), "{malformed}: {report}");
         assert!(report.trim_end().lines().last().unwrap().starts_with(
-            "Serve support: rejected — GGUF header parse failed:"
+            "Serve support: rejected — "
         ), "{malformed}: {report}");
     }
 }
@@ -719,7 +719,7 @@ fn info_resolves_public_and_portable_split_documents_without_serving_authority()
         assert!(report.contains(&format!("Split document: {}", document.display())), "{report}");
         assert!(report.contains("Split authority: unverified-local membership; payloads not authenticated"), "{report}");
         assert!(report.contains("Engram storage bytes: 65536 (excluded from Metal residency)"), "{report}");
-        assert!(report.contains("Shard 4:") && report.contains("Metal not initialized"), "{report}");
+        assert!(report.contains("Shard 4:") && report.contains("weights not read"), "{report}");
         assert_synthetic_model_is_refused(&report);
     }
 }

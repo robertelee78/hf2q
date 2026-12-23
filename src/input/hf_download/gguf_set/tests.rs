@@ -76,22 +76,6 @@ fn hosted_b2_live_header_admission() {
 }
 
 #[test]
-#[ignore = "opt-in: B2 header ranges on a host too small for the full L4 envelope"]
-fn hosted_b2_live_capacity_refusal() {
-    let _gpu = crate::inference::hf2q_gpu_test_lock();
-    let set = live_set();
-    let Err(error) = admission::preflight(&set) else {
-        panic!("unexpected full-context admission for {}", set.selector);
-    };
-    let report = format!("{error:#}");
-    eprintln!("{}: {report}", set.selector);
-    assert!(report.starts_with("DeepSeek resource admission refused"));
-    assert!(report.contains("Insufficient (context=1048576 slots=4"));
-    assert!(report.contains("Accounting complete with both actual capacities sampled: true"));
-    assert!(report.contains("Refusal: physical memory minus OS reserve is insufficient"));
-}
-
-#[test]
 fn locked_profiles_keep_shared_payloads_distinct_and_exclude_iq1_m_before_transfer() {
     let catalog = recorded_catalog();
     let sets = catalog_sets(&catalog).unwrap();

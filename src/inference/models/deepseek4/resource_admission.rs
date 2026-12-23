@@ -438,12 +438,28 @@ impl ResourcePlan {
     /// Capacity permission does not qualify a graph. The family loader retains
     /// its independent architecture/shipping gate, including V4.1's rejection.
     pub fn require_admission(&self, capacity: &CapacitySnapshot) -> Result<()> {
-        let assessment = self.assess(capacity)?;
+        self.refuse_deficit(capacity)?;
         ensure!(
-            assessment.status == ResourceStatus::Fits,
-            "DeepSeek resource admission refused\n{}",
-            self.report(capacity, None)?
+            self.assess(capacity)?.status == ResourceStatus::Fits,
+            "this machine does not say how much memory the model may use"
         );
+        Ok(())
+    }
+
+    /// Refuse a plan that is known not to fit.
+    pub fn refuse_deficit(&self, capacity: &CapacitySnapshot) -> Result<()> {
+        let assessment = self.assess(capacity)?;
+        if assessment.status == ResourceStatus::Insufficient {
+            let room = [assessment.metal_headroom_bytes, assessment.physical_headroom_bytes];
+            bail!(
+                "the model needs {:.1} GB of memory with {} slots of {} tokens and this machine has \
+                 {:.1} GB for it; a smaller --ctx, fewer --max-slots or a smaller quantization needs less",
+                assessment.known_required_bytes as f64 / 1e9,
+                self.envelope.slots,
+                self.envelope.context_tokens,
+                room.into_iter().flatten().min().unwrap_or(0) as f64 / 1e9,
+            );
+        }
         Ok(())
     }
 }
@@ -493,7 +509,16 @@ impl CapacitySnapshot {
         })
     }
 
-    /// Static info never initializes Metal merely to fabricate a capacity report.
+    /// The device as if this process held nothing on it: what is loaded now can
+    /// be evicted.
+    pub fn when_empty(mut self) -> Self {
+        if let Some(metal) = &mut self.metal {
+            metal.current_allocated_bytes = 0;
+        }
+        self
+    }
+
+    /// The capacity without a Metal device, for a process that may not see one.
     pub fn for_info() -> Self {
         Self {
             metal: None,

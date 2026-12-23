@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Qualified DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
 # (local GGUF, first shard or split document). Native info owns profile admission.
-# CHECK_ONLY=1 runs the same host/header checks without initializing Metal.
+# CHECK_ONLY=1 runs the same host/header checks without loading the model.
 # Default: SCHEDULER=inflight-batched with four independent slots at the model's
 # full context, or less when memory is short. MAX_SLOTS and --ctx fix them.
 # SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
@@ -192,33 +192,12 @@ elif [[ $? != 1 ]]; then
     fail 1 'could not check competing inference runtimes'
 fi
 
-# Native info resolves every shard and the excluded Engram table, validates
-# optional companions and compares the exact cache plan with host capacity.
-# Its last line is authoritative: a generic "ready" from another family (or
-# a name embedded in untrusted metadata) must never launch a different graph.
-if ! report=$("$HF2Q_BIN" "${INSPECT[@]}"); then
-    printf '%s\n' "$report"
-    exit 3
-fi
+# info makes the checks that serve makes before it loads, prints the reason
+# for a refusal, and fails when serve would refuse.
+report=$("$HF2Q_BIN" "${INSPECT[@]}") || { printf '%s\n' "$report"; exit 3; }
 printf '%s\n' "$report"
-support=text-only
-if [[ $VISION_MODE == on ]]; then
-    support='text + vision'
-fi
-[[ ${report##*$'\n'} == "Serve support: ready ($support; Metal admission pending)" ]] ||
-    fail 3 "expected $support support from hf2q info"
-if ! awk '
-    /^Model storage bytes: [1-9][0-9]*$/ { storage++ }
-    /^Resident body bytes: [1-9][0-9]*$/ { body++ }
-    /^Engram storage bytes: [1-9][0-9]* \(excluded from Metal residency\)$/ { engram++ }
-    /^Planned KV for configured context and slots bytes: [1-9][0-9]*$/ { kv++ }
-    /^Total required load bytes: [1-9][0-9]*$/ { total++ }
-    /^Physical hw.memsize=[1-9][0-9]* / { host++ }
-    /^Refusal:/ { refused++ }
-    END { exit !(storage == 1 && body == 1 && engram == 1 && kv == 1 && total == 1 && host == 1 && !refused) }
-' <<<"$report"; then
-    fail 4 'missing, ambiguous or refused native storage/Engram/resource plan'
-fi
+grep -q '^Architecture: deepseek41 ' <<<"$report" ||
+    fail 3 "$MODEL is not DeepSeek-V4.1-Flash-1214, the only model of this launcher; use: hf2q serve --model"
 if [[ $CHECK_ONLY == 1 ]]; then
     exit 0
 fi
