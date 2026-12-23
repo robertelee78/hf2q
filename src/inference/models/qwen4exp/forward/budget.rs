@@ -3,7 +3,7 @@ use super::SMALL;
 use anyhow::{ensure, Result};
 
 /// Prompt rows that are read at once while others are being answered.
-const PIECE: usize = 512;
+const PIECE: usize = 256;
 
 /// Windows for the answers between two such pieces.
 const ANSWERS: usize = 2;
