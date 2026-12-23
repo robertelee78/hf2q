@@ -371,6 +371,23 @@ fn admit(
 /// A draft in a file of its own, or a projector that hf2q found by itself,
 /// must not stop a model that fits without it.
 fn fit(
+    files: Files,
+    path: &Path,
+    config: &EngineConfig,
+    fixed: Fixed,
+    images_asked_for: bool,
+    notes: &mut Vec<String>,
+) -> Result<(Arc<Files>, Decision, Reservation)> {
+    let fitted = fit_any(files, path, config, fixed, images_asked_for, notes)?;
+    if images_asked_for && fitted.0.projector().is_none() {
+        let i = notes.iter().position(|note| note.starts_with(IMAGES_OFF)).context("no reason for images")?;
+        let reason = notes.remove(i);
+        anyhow::bail!("{}; without --mmproj the model starts", &reason[IMAGES_OFF.len()..]);
+    }
+    Ok(fitted)
+}
+
+fn fit_any(
     mut files: Files,
     path: &Path,
     config: &EngineConfig,
@@ -379,10 +396,9 @@ fn fit(
     notes: &mut Vec<String>,
 ) -> Result<(Arc<Files>, Decision, Reservation)> {
     let own = |files: Arc<Files>| Arc::into_inner(files).context("Qwen4 files are in use");
-    let may_drop_images = !images_asked_for && files.projector().is_some();
     // Whoever limits the KV cache wants a short context, with or without images.
     let mut shortest = match config.kv_cache_budget_bytes {
-        None | Some(0) if may_drop_images => LEAST_WITH_IMAGES,
+        None | Some(0) if files.projector().is_some() && !images_asked_for => LEAST_WITH_IMAGES,
         _ => LEAST,
     };
     loop {
@@ -404,10 +420,12 @@ fn fit(
             }
             files = own(shared)?.with_draft(draft)?;
         }
-        if !may_drop_images || files.projector().is_none() {
-            return Err(error);
+        let refused = error.downcast::<Refused>()?;
+        // Only a lack of memory can be helped by leaving the images out.
+        if files.projector().is_none() || refused.decision.bytes.peak <= refused.decision.limits.effective_peak_limit {
+            return Err(refused.into());
         }
-        let reason = error.downcast::<Refused>()?.without_images();
+        let reason = refused.without_images();
         notes.retain(|note| !note.starts_with("Images and video:"));
         notes.insert(0, format!("{IMAGES_OFF}{reason}"));
         files = files.with_projector(None);

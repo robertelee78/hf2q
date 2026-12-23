@@ -50,6 +50,7 @@ pub(in crate::serve) fn serve(
     args: &cli::ServeArgs,
     server: ServerConfig,
     defaults: Option<&ServeDefaultsV2>,
+    images_asked_for: bool,
 ) -> Result<()> {
     acknowledge()?;
     ensure!(
@@ -87,7 +88,7 @@ pub(in crate::serve) fn serve(
     let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
     check_glp(&files, &mut config)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
-    let (files, decision, reservation) = fit(files, path, &config, fixed, args.mmproj.is_some(), &mut notes)?;
+    let (files, decision, reservation) = fit(files, path, &config, fixed, images_asked_for, &mut notes)?;
     drop(reservation);
     if args.experimental_qwen4_preflight {
         println!(
