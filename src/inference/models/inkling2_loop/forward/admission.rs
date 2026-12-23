@@ -229,7 +229,6 @@ impl Drop for Queue<'_> {
 pub(super) enum Route {
     Serial,
     Calibration,
-    Bundled,
     Serving {
         queue: usize,
         glp: Option<super::steering::Plan>,
@@ -244,13 +243,7 @@ pub(super) fn reserve(
     slots: usize,
     route: &Route,
 ) -> Result<Lease> {
-    let mut plan = Plan::for_set(
-        set,
-        capacity,
-        slots,
-        page_size()?,
-        matches!(route, Route::Bundled),
-    )?;
+    let mut plan = Plan::for_set(set, capacity, slots, page_size()?)?;
     if let Route::Serving { queue, .. } = route {
         plan.add_vision(*queue)?;
     }
@@ -301,8 +294,14 @@ impl<'a> PublicPreflight<'a> {
                 .context("missing Inkling context maximum")?,
         )?
         .min(1 << 20);
-        ensure!(maximum > 0 && request.capacity > 0, "invalid Inkling context");
-        ensure!((1..=8).contains(&request.slots), "invalid Inkling slot count");
+        ensure!(
+            maximum > 0 && request.capacity > 0,
+            "invalid Inkling context"
+        );
+        ensure!(
+            (1..=8).contains(&request.slots),
+            "invalid Inkling slot count"
+        );
         ensure!(request.queue > 0, "Inkling queue capacity must be positive");
         if request.context_explicit {
             ensure!(
@@ -360,10 +359,21 @@ pub(super) fn reserve_public(
     has_glp: bool,
     projector: Option<&GgufFile>,
     automatic_projector: bool,
+    wide: bool,
 ) -> Result<(Lease, PublicGeometry)> {
     let request = preflight.request;
-    let minimum_slots = if request.slots_explicit { request.slots } else { 1 };
-    let floor = if request.context_explicit { request.capacity } else { 8192 };
+    // The wide kernels read the history in blocks of 64 rows.
+    let wide = wide && request.capacity >= 64;
+    let minimum_slots = if request.slots_explicit {
+        request.slots
+    } else {
+        1
+    };
+    let floor = if request.context_explicit {
+        request.capacity
+    } else {
+        8192
+    };
     let priority = if request.context_explicit {
         request.capacity
     } else {
@@ -389,7 +399,7 @@ pub(super) fn reserve_public(
                 }
                 Ok(())
             };
-            let fit = |projector| -> Result<(Plan, Option<String>)> {
+            let fit_rows = |projector, rows| -> Result<(Plan, Option<String>)> {
                 let build = |capacity, slots| -> Result<Plan> {
                     let mut plan = Plan::public_from_bank(
                         preflight.bank,
@@ -398,6 +408,7 @@ pub(super) fn reserve_public(
                         live.page,
                         request.queue,
                         projector,
+                        rows,
                     )?;
                     if has_glp {
                         plan.add_glp()?;
@@ -449,6 +460,26 @@ pub(super) fn reserve_public(
                 }
                 Ok((build(low / 1024 * 1024, selected_slots)?, Some(constraint)))
             };
+            // A wide prompt tile takes memory from the implicit context, but
+            // never a slot, nor context below the long-context priority. A
+            // smaller machine gets a narrower tile instead of a refusal.
+            let fit = |projector| -> Result<(Plan, Option<String>)> {
+                if !wide {
+                    return fit_rows(projector, None);
+                }
+                let [wider @ .., narrow] = super::Target::WIDE_ROWS;
+                let base = fit_rows(projector, Some(narrow))?;
+                for rows in wider {
+                    if let Ok(fitted) = fit_rows(projector, Some(rows)) {
+                        if fitted.0.slots == base.0.slots
+                            && fitted.0.capacity >= base.0.capacity.min(priority)
+                        {
+                            return Ok(fitted);
+                        }
+                    }
+                }
+                Ok(base)
+            };
             let ((plan, constraint), selected_projector) = match fit(projector) {
                 Ok(fitted) => (fitted, projector.is_some()),
                 // Retain an automatic projector whenever a usable shape fits.
@@ -457,7 +488,10 @@ pub(super) fn reserve_public(
                 Err(error) => return Err(error),
             };
             let commitment = plan.owners.commitment()?;
-            Ok(((live, limits, plan, selected_projector, constraint), commitment))
+            Ok((
+                (live, limits, plan, selected_projector, constraint),
+                commitment,
+            ))
         })?;
     let reason = if plan.capacity == request.capacity && plan.slots == request.slots {
         "full requested shape fits"
@@ -488,7 +522,13 @@ pub(super) fn reserve_public(
             report: Report {
                 schema: "hf2q.inkling2_loop.admission.v1",
                 identity: identity.to_owned(),
-                arithmetic: "inkling2-public-gguf-v1",
+                // Part of the key of a saved conversation. The wide kernels
+                // round differently, so neither route may resume the other's.
+                arithmetic: if plan.wide {
+                    "inkling2-public-gguf-v3-wide-tiles"
+                } else {
+                    "inkling2-public-gguf-v3"
+                },
                 qualified: false,
                 swap_warned: Cell::new(false),
                 before,
@@ -499,22 +539,6 @@ pub(super) fn reserve_public(
         },
         geometry,
     ))
-}
-
-pub(super) fn reserve_overlay(
-    d: &MlxDevice,
-    path: &Path,
-    set: &VerifiedSet,
-    overlay: &super::profile::Overlay,
-    identity: &str,
-    capacity: usize,
-) -> Result<Lease> {
-    let plan = Plan::for_overlay(set, overlay, capacity, page_size()?)?;
-    let mut lease = acquire(resident_memory::process(), path, identity, plan, || {
-        Sample::read(d)
-    })?;
-    lease.report.arithmetic = super::profile::ARITHMETIC;
-    Ok(lease)
 }
 
 fn acquire(
@@ -536,7 +560,7 @@ fn acquire(
         report: Report {
             schema: "hf2q.inkling2_loop.admission.v1",
             identity: identity.to_owned(),
-            arithmetic: experts::CONTROL,
+            arithmetic: super::Target::ARITHMETIC,
             qualified: false,
             swap_warned: Cell::new(false),
             before,

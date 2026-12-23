@@ -669,6 +669,7 @@ impl MlxModelWeights {
         );
         self.forward_prefill_batched_inner(
             suffix_tokens,
+            &[],
             max_decode_tokens,
             start_pos,
             true,
@@ -747,6 +748,7 @@ impl MlxModelWeights {
     ) -> Result<u32> {
         self.forward_prefill_batched_inner(
             prompt_tokens,
+            &[],
             max_decode_tokens,
             start_pos,
             false,
@@ -764,12 +766,14 @@ impl MlxModelWeights {
     pub fn forward_prefill_batched_slot_mounted(
         &mut self,
         prompt_tokens: &[u32],
+        soft_tokens: &[super::forward_prefill::SoftTokenInjection<'_>],
         max_decode_tokens: usize,
         start_pos: usize,
         gpu: &mut GpuContext,
     ) -> Result<u32> {
         self.forward_prefill_batched_inner(
             prompt_tokens,
+            soft_tokens,
             max_decode_tokens,
             start_pos,
             false,
@@ -783,6 +787,7 @@ impl MlxModelWeights {
     pub fn forward_prefill_batched_live_resume_slot_mounted(
         &mut self,
         suffix_tokens: &[u32],
+        soft_tokens: &[super::forward_prefill::SoftTokenInjection<'_>],
         max_decode_tokens: usize,
         start_pos: usize,
         gpu: &mut GpuContext,
@@ -793,6 +798,7 @@ impl MlxModelWeights {
         );
         self.forward_prefill_batched_inner(
             suffix_tokens,
+            soft_tokens,
             max_decode_tokens,
             start_pos,
             true,
@@ -804,6 +810,7 @@ impl MlxModelWeights {
     fn forward_prefill_batched_inner(
         &mut self,
         prompt_tokens: &[u32],
+        soft_tokens: &[super::forward_prefill::SoftTokenInjection<'_>],
         max_decode_tokens: usize,
         start_pos: usize,
         live_prefix_resume: bool,
@@ -846,6 +853,19 @@ impl MlxModelWeights {
                  production hybrid KV regime (HF2Q_HYBRID_KV=1; the graft \
                  splice primitive covers the hybrid F16-K + TQ-HB-V leg \
                  only — ADR-059); refusing rather than serving ungrafted"
+            );
+        }
+
+        anyhow::ensure!(
+            soft_tokens.is_empty() || (graft_len == 0 && self.multi_seq_prefill.is_none()),
+            "Gemma4 pictures cannot be combined with a KV graft or a joint prefill"
+        );
+        for soft in soft_tokens {
+            anyhow::ensure!(
+                start_pos <= soft.range.start && soft.range.end <= start_pos + seq_len,
+                "Gemma4 picture rows {:?} lie outside the prefill {start_pos}..{}",
+                soft.range,
+                start_pos + seq_len
             );
         }
 
@@ -1905,6 +1925,25 @@ impl MlxModelWeights {
                 seq_len,
             )
             .map_err(|e| anyhow::anyhow!("batched native embed: {e}"))?;
+            // A picture's rows replace the placeholder rows. Its range counts
+            // from the start of the prompt, this stream from `start_pos`.
+            if !soft_tokens.is_empty() {
+                s.barrier_between(&[&pf_hidden], &[&pf_hidden]);
+            }
+            for soft in soft_tokens {
+                mlx_native::ops::copy::dispatch_copy_f32(
+                    s.encoder_mut(),
+                    reg,
+                    metal_dev,
+                    soft.embeddings,
+                    &pf_hidden,
+                    0,
+                    (soft.range.start - start_pos) * hs,
+                    soft.range.len() * hs,
+                )
+                .map_err(|e| anyhow::anyhow!("batched picture rows {:?}: {e}", soft.range))?;
+                s.track_dispatch(&[soft.embeddings], &[&pf_hidden]);
+            }
             if let Some(t0) = t0_embed {
                 PROFILE_B_EMBED_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 PROFILE_B_EMBED_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -6506,6 +6545,7 @@ impl MlxModelWeights {
         let max_start = seqs.iter().map(|(_, _, start)| *start).max().unwrap_or(1);
         let forward_res = self.forward_prefill_batched_inner(
             &concat,
+            &[],
             max_decode_tokens,
             max_start,
             true,

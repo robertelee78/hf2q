@@ -18,14 +18,6 @@ use crate::input::config_parser::qwen4::{PART_ROWS, PLE_LAYER, ROTARY_DIM, TABLE
 use crate::input::hf_download::qwen4::{REPOSITORY, REVISION};
 use catalog::Mapping;
 
-/// Whether a directory holds a Qwen4 mixture-of-experts checkpoint.
-pub(crate) fn is_source(root: &Path) -> bool {
-    crate::core::bounded_file::read_source_config(root)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|config| config["model_type"] == ENTRY.model_type)
-}
-
 /// Check a checkpoint directory before converting it. For a GGUF, `hf2q info`
 /// without a catalog gives the full answer.
 pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {

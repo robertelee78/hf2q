@@ -1,0 +1,715 @@
+//! The writing graph: one row for each of up to four conversations, through
+//! all visits and the head without a read by the CPU in between.
+//!
+//! A row writes into the cache of its conversation while the graph runs.
+//! `State::begin` has saved the cells it replaces, and a row counts only
+//! after the whole window has ended and passed its checks. Until then a
+//! cancel or a failure waits for the GPU and puts the saved cells back.
+use super::*;
+use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
+use mlx_native::{
+    metal::{ComputePipelineState, MTLSize},
+    ops::encode_helpers::{as_bytes, KernelArg},
+    CommandEncoder,
+};
+
+mod step;
+use step::Pass;
+pub(crate) use step::{step, Outcome};
+
+const SHADER: &str = include_str!("graph.metal");
+/// Rows, and so conversations, of one window.
+pub(crate) const LANES: usize = 4;
+/// Four blocks, the two message planes, and a half visit's input and output.
+const PLANES: usize = 8;
+/// Parts of a long attention, as in the shader.
+const PARTS: usize = 128;
+const KV: usize = 1024;
+/// Visits per command buffer, so that the GPU starts while the rest is encoded.
+const SEND: usize = 6;
+
+const KERNELS: [(&str, u64); 8] = [
+    ("inkling_graph_depth", 256),
+    ("inkling_graph_query", 32),
+    ("inkling_graph_kv", 32),
+    ("inkling_graph_attention", 256),
+    ("inkling_graph_fold", 128),
+    ("inkling_graph_writer", 256),
+    ("inkling_graph_steer", 256),
+    ("inkling_graph_cap", 256),
+];
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Depth,
+    Query,
+    Kv,
+    Attention,
+    Fold,
+    Writer,
+    Steer,
+    Cap,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Rows {
+    rows: u32,
+    capacity: u32,
+    global: u32,
+    mode: u32,
+    start: [u32; LANES],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Depth {
+    rows: u32,
+    sources: u32,
+    gated: u32,
+    queries: u32,
+    message: u32,
+    narrow: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Steer {
+    rows: Rows,
+    alpha: f32,
+    norm: f32,
+    project: u32,
+    writer: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Head {
+    rows: u32,
+    stride: u32,
+    valid: u32,
+}
+
+/// What a half visit adds to its residual.
+#[derive(Clone, Copy)]
+enum Finish {
+    Attention = 0,
+    Boundary = 1,
+    Experts = 2,
+}
+
+/// Buffers of a window, allocated once for the most rows and used again by
+/// every visit and every step.
+pub(super) struct Graph {
+    rows: usize,
+    kernels: Vec<ComputePipelineState>,
+    planes: Vec<MlxBuffer>,
+    /// Inputs of the three attention paths, or of the experts.
+    inputs: MlxBuffer,
+    widening: MlxBuffer,
+    q: MlxBuffer,
+    rel: MlxBuffer,
+    sink: MlxBuffer,
+    gate: MlxBuffer,
+    dynamic: [MlxBuffer; 2],
+    key: MlxBuffer,
+    value: MlxBuffer,
+    query: MlxBuffer,
+    relative: MlxBuffer,
+    scratch: MlxBuffer,
+    gated: MlxBuffer,
+    output: MlxBuffer,
+    scores: MlxBuffer,
+    status: MlxBuffer,
+    /// Workspaces by the number of rows, each made at its first use.
+    experts: [Option<moe::Scratch>; LANES],
+    /// The control vector of each logical visit that has one.
+    steering: Vec<Option<(Steer, MlxBuffer)>>,
+}
+
+/// The window ends early, after the last writer of a visit, for calibration.
+#[derive(Clone, Copy)]
+struct Stop {
+    visits: usize,
+    /// Leave the residual out of that writer's result.
+    writer: bool,
+}
+
+fn view(buffer: &MlxBuffer, shape: &[usize]) -> Result<MlxBuffer> {
+    Ok(buffer
+        .slice_view(0, shape.iter().product())
+        .with_shape(shape.to_vec())?)
+}
+
+impl Graph {
+    /// Bytes of each buffer that `new` allocates, for the memory plan, with
+    /// the shape of the scores of a head of `columns`.
+    pub(super) fn sizes(rows: usize, columns: usize) -> Vec<usize> {
+        let mut sizes = vec![4 * rows * WIDTH; PLANES];
+        sizes.extend(
+            [
+                3 * WIDTH * 4,
+                3072 * 4,
+                3072 * 4,
+                24 * 16 * 4,
+                24 * 4,
+                3072 * 4,
+            ]
+            .map(|n| n * rows),
+        );
+        sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 3072 * 2, 24 * 16 * 2].map(|n| n * rows));
+        sizes.extend([24 * PARTS * 130 * 4, 3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
+        sizes.push(4);
+        sizes
+    }
+
+    pub(super) fn new(
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        rows: usize,
+        shared: &Weights,
+        glp: Option<&steering::Plan>,
+    ) -> Result<Self> {
+        let rows = rows.min(LANES);
+        let f = |shape: &[usize]| alloc(d, DType::F32, shape);
+        let b = |shape: &[usize]| alloc(d, DType::BF16, shape);
+        let kernels = KERNELS
+            .iter()
+            .map(|&(name, threads)| {
+                r.try_register_source(name, SHADER)?;
+                let kernel = r.get_pipeline(name, d.metal_device())?;
+                ensure!(
+                    kernel.thread_execution_width() == 32
+                        && kernel.max_total_threads_per_threadgroup() >= threads,
+                    "{name} does not fit this GPU"
+                );
+                Ok(kernel.clone())
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            rows,
+            kernels,
+            planes: (0..PLANES)
+                .map(|_| f(&[rows, WIDTH]))
+                .collect::<Result<_>>()?,
+            inputs: f(&[3 * rows, WIDTH])?,
+            widening: f(&[rows, 3072])?,
+            q: f(&[rows, 3072])?,
+            rel: f(&[rows, 24 * 16])?,
+            sink: f(&[rows, 24])?,
+            gate: f(&[rows, 3072])?,
+            dynamic: [f(&[rows, 32])?, f(&[rows, 32])?],
+            key: f(&[rows, KV])?,
+            value: f(&[rows, KV])?,
+            query: b(&[rows, 3072])?,
+            relative: b(&[rows, 24 * 16])?,
+            scratch: f(&[rows, 24, PARTS, 130])?,
+            gated: f(&[rows, 3072])?,
+            output: f(&[rows, WIDTH])?,
+            scores: f(&[rows, shared.head_columns()?])?,
+            status: alloc(d, DType::U32, &[1])?,
+            experts: std::array::from_fn(|_| None),
+            steering: match glp {
+                Some(plan) => plan
+                    .directions()?
+                    .into_iter()
+                    .map(|site| {
+                        site.map(|site| {
+                            let steer = Steer {
+                                rows: bytemuck::Zeroable::zeroed(),
+                                alpha: site.alpha,
+                                norm: site.values.iter().map(|x| x * x).sum(),
+                                project: site.project.into(),
+                                writer: site.writer.into(),
+                            };
+                            let values = upload(d, DType::F32, &[WIDTH], site.values)?;
+                            Ok((steer, values))
+                        })
+                        .transpose()
+                    })
+                    .collect::<Result<_>>()?,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    fn run<P: bytemuck::Pod>(
+        &self,
+        e: &mut CommandEncoder,
+        kernel: Kernel,
+        params: &P,
+        buffers: &[&MlxBuffer],
+        groups: [usize; 3],
+    ) {
+        let mut args: [_; 25] = std::array::from_fn(|_| (0, KernelArg::Bytes(as_bytes(params))));
+        for (i, buffer) in buffers.iter().enumerate() {
+            args[i + 1] = (i as u64 + 1, KernelArg::Buffer(buffer));
+        }
+        let [x, y, z] = groups.map(|n| n as u64);
+        e.encode_threadgroups_with_args(
+            &self.kernels[kernel as usize],
+            &args[..=buffers.len()],
+            MTLSize::new(x, y, z),
+            MTLSize::new(KERNELS[kernel as usize].1, 1, 1),
+        );
+    }
+
+    /// Input of the attention, the experts or the head: the blend of the
+    /// earlier blocks, the message and the learned norm.
+    #[allow(clippy::too_many_arguments)]
+    fn depth(
+        &self,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        params: Depth,
+        planes: &[usize],
+        bank: Option<[usize; 2]>,
+        query: Option<&str>,
+        norms: &[&str],
+    ) -> Result<()> {
+        let mut buffers = [&self.planes[0]; 23];
+        for (to, &from) in buffers.iter_mut().zip(planes) {
+            *to = &self.planes[from];
+        }
+        if let Some(query) = query {
+            buffers[7] = w.get(query)?;
+        }
+        for (path, norm) in norms.iter().enumerate() {
+            buffers[9 + path] = w.get(norm)?;
+        }
+        if let Some(bank) = bank {
+            buffers[5] = &self.planes[bank[0]];
+            buffers[6] = &self.planes[bank[1]];
+            buffers[8] = w.get("message_query")?;
+            for path in 0..norms.len() {
+                let i = params.message as usize + path;
+                buffers[12 + path] = w.get(DOWN[i])?;
+                buffers[15 + path] = w.get(FORGET_GAIN[2 * i])?;
+                buffers[18 + path] = w.get(FORGET_GAIN[2 * i + 1])?;
+            }
+        }
+        buffers[21] = &self.inputs;
+        buffers[22] = &self.status;
+        let groups = [norms.len(), params.rows as usize, 1];
+        self.run(e, Kernel::Depth, &params, &buffers, groups);
+        e.memory_barrier();
+        Ok(())
+    }
+
+    /// Path `i` of the last `depth`.
+    fn input(&self, w: &Weights, rows: usize, i: usize) -> Result<MlxBuffer> {
+        let n = rows * WIDTH;
+        if w.narrow() {
+            let bits = self.inputs.view_dtype(DType::BF16)?;
+            return Ok(bits
+                .slice_view((2 * i * n) as u64, n)
+                .with_shape(vec![rows, WIDTH])?);
+        }
+        Ok(self
+            .inputs
+            .slice_view((4 * i * n) as u64, n)
+            .with_shape(vec![rows, WIDTH])?)
+    }
+
+    fn attention(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        w: &Weights,
+        slots: &[&Slot],
+        rows: Rows,
+    ) -> Result<()> {
+        let n = slots.len();
+        let global = rows.global != 0;
+        let inputs = [
+            self.input(w, n, 0)?,
+            self.input(w, n, 1)?,
+            self.input(w, n, 2)?,
+        ];
+        // Local visits without a message have one input for all three paths.
+        let path = |i: usize| &inputs[if rows.mode == 1 { 0 } else { i }];
+        let mut project = |e: &mut CommandEncoder, name: &str, i: usize, to: &MlxBuffer| {
+            let to = view(to, &[n, to.shape()[1]])?;
+            w.project_row(e, r, d, name, path(i), &to, &self.widening)
+        };
+        project(e, "attn_q.weight", 0, &self.q)?;
+        project(e, "attn_gate.weight", 0, &self.gate)?;
+        project(e, "attn_rel.weight", 0, &self.rel)?;
+        project(e, "attn_sink.weight", 0, &self.sink)?;
+        project(e, "attn_k.weight", 1, &self.key)?;
+        project(e, "attn_v.weight", 2, &self.value)?;
+        if global {
+            project(e, "attn_k_sconv.weight_proj", 1, &self.dynamic[0])?;
+            project(e, "attn_v_sconv.weight_proj", 2, &self.dynamic[1])?;
+        }
+        e.memory_barrier();
+        let buffers = [
+            &self.q,
+            &self.rel,
+            w.get("attn_q_clip.scale")?,
+            w.get("attn_rel_clip.scale")?,
+            &self.query,
+            &self.relative,
+        ];
+        self.run(e, Kernel::Query, &rows, &buffers, [24, n, 1]);
+        let lane = |i: usize| slots[if i < n { i } else { 0 }];
+        let [kt, vt] = lane(0).kv_taps(w)?;
+        let mut buffers = [&self.key; 22];
+        buffers[1..6].copy_from_slice(&[&self.value, kt, vt, &self.dynamic[0], &self.dynamic[1]]);
+        for i in 0..LANES {
+            buffers[6 + i] = &lane(i).keys;
+            buffers[10 + i] = &lane(i).values;
+            buffers[14 + i] = &lane(i).history[0];
+            buffers[18 + i] = &lane(i).history[1];
+        }
+        self.run(e, Kernel::Kv, &rows, &buffers, [16, n, 1]);
+        e.memory_barrier();
+        let mut buffers = [&self.query; 15];
+        let table = w.get("attn_rel_logits.weight")?;
+        buffers[1..5].copy_from_slice(&[&self.relative, table, &self.sink, &self.gate]);
+        for i in 0..LANES {
+            buffers[5 + i] = &lane(i).keys;
+            buffers[9 + i] = &lane(i).values;
+        }
+        buffers[13] = &self.scratch;
+        buffers[14] = &self.gated;
+        let parts = |start: u32| (start as usize / 1024 + 1).min(PARTS);
+        let parts = match global {
+            true => rows.start[..n].iter().map(|&start| parts(start)).max(),
+            false => None,
+        }
+        .unwrap_or(1);
+        self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]);
+        e.memory_barrier();
+        if parts > 1 {
+            let buffers = [&self.scratch, &self.gate, &self.gated];
+            self.run(e, Kernel::Fold, &rows, &buffers, [24, n, 1]);
+            e.memory_barrier();
+        }
+        let (x, y) = (
+            view(&self.gated, &[n, 3072])?,
+            view(&self.output, &[n, WIDTH])?,
+        );
+        w.project_output(e, r, d, &x, &y)?;
+        e.memory_barrier();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn writer(
+        &self,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        slots: &[&Slot],
+        rows: Rows,
+        raw: &MlxBuffer,
+        finish: Finish,
+        live: usize,
+        result: usize,
+        steer: Option<&(Steer, MlxBuffer)>,
+    ) -> Result<()> {
+        let (taps, history) = match finish {
+            Finish::Experts => ("ffn_sconv.weight", 3),
+            _ => ("attn_sconv.weight", 2),
+        };
+        let rows = Rows {
+            mode: finish as u32,
+            ..rows
+        };
+        let ring = |i: usize| &slots[if i < slots.len() { i } else { 0 }].history[history];
+        let mut buffers = [
+            raw,
+            w.taps(taps)?,
+            &self.planes[live],
+            &self.planes[result],
+            ring(0),
+            ring(1),
+            ring(2),
+            ring(3),
+            raw,
+        ];
+        let n = slots.len();
+        if let Some((steer, direction)) = steer {
+            buffers[8] = direction;
+            let params = Steer { rows, ..*steer };
+            self.run(e, Kernel::Steer, &params, &buffers, [n, 1, 1]);
+        } else {
+            self.run(e, Kernel::Writer, &rows, &buffers[..8], [WIDTH / 256, n, 1]);
+        }
+        e.memory_barrier();
+        Ok(())
+    }
+
+    /// One row of every lane, up to the scores or to `stop`. Returns the
+    /// plane the last visit left behind.
+    fn forward(
+        &mut self,
+        worker: (&MlxDevice, &RefCell<KernelRegistry>),
+        bank: &Bank<'_>,
+        lanes: &[&mut Target<'_>],
+        stop: Option<Stop>,
+    ) -> Result<usize> {
+        let (d, registry) = worker;
+        let r = &mut *registry.borrow_mut();
+        let n = lanes.len();
+        ensure!((1..=self.rows).contains(&n), "invalid Inkling window");
+        // A later row of a conversation would replace a ring cell that an
+        // earlier row of the same window still has to read.
+        for (i, lane) in lanes.iter().enumerate() {
+            let keys = lane.slots[0].keys.contents_ptr();
+            ensure!(
+                lanes[..i]
+                    .iter()
+                    .all(|x| x.slots[0].keys.contents_ptr() != keys),
+                "two rows of one Inkling conversation in a window"
+            );
+        }
+        self.status.as_mut_slice::<u32>()?[0] = 0;
+        let mut start = [0; LANES];
+        let live = self.planes[0].as_mut_slice::<f32>()?;
+        for (i, lane) in lanes.iter().enumerate() {
+            let pending = lane.pending.as_ref().context("no pending Inkling row")?;
+            start[i] = lane.cursor.try_into()?;
+            live[i * WIDTH..(i + 1) * WIDTH].copy_from_slice(&pending.live);
+        }
+        if self.experts[n - 1].is_none() {
+            self.experts[n - 1] = Some(moe::Scratch::allocate(d, n)?);
+        }
+        let mut experts = self.experts[n - 1].take().unwrap();
+        let result = self.encode(r, d, bank, lanes, start, &mut experts, stop);
+        self.experts[n - 1] = Some(experts);
+        let (pass, live) = result?;
+        pass.finish()?;
+        self.check()?;
+        Ok(live)
+    }
+
+    fn check(&self) -> Result<()> {
+        let status = self.status.as_slice::<u32>()?[0];
+        ensure!(status == 0, "nonfinite Inkling values, status {status:#x}");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode<'d>(
+        &self,
+        r: &mut KernelRegistry,
+        d: &'d MlxDevice,
+        bank: &Bank<'_>,
+        lanes: &[&mut Target<'_>],
+        start: [u32; LANES],
+        experts: &mut moe::Scratch,
+        stop: Option<Stop>,
+    ) -> Result<(Pass<'d>, usize)> {
+        let n = lanes.len();
+        let plan = VisitPlan::reference().0;
+        let visits = stop.map_or(plan.len(), |stop| stop.visits);
+        let mut pass = Pass::new(d)?;
+        let mut live = 0;
+        let mut blocks: Vec<usize> = Vec::with_capacity(5);
+        let mut message = None;
+        let mut free: Vec<usize> = (1..PLANES).collect();
+        for (logical, &v) in plan[..visits].iter().enumerate() {
+            let w = &bank.layers[v.physical as usize];
+            let slots: Vec<_> = lanes
+                .iter()
+                .map(|t| &t.slots[v.cache_slot as usize])
+                .collect();
+            for (slot, lane) in slots.iter().zip(lanes) {
+                ensure!(slot.matches(v, lane.cursor), "wrong Inkling cache slot");
+            }
+            if v.physical == 6 && v.pass > 1 {
+                free.extend(message.into_iter().flatten());
+                let pair = restart(&mut blocks, &mut live)?;
+                message = Some([pair[0], pair[1]]);
+            }
+            let bank = message.filter(|_| v.pass > 1);
+            let e = &mut pass.encoder;
+            let mut sources = blocks.clone();
+            sources.push(live);
+            let depth = Depth {
+                rows: n as u32,
+                sources: if v.physical == 0 {
+                    0
+                } else {
+                    sources.len() as u32
+                },
+                gated: bank.is_some().into(),
+                queries: if v.global { 3 } else { 1 },
+                message: 0,
+                narrow: w.narrow().into(),
+            };
+            let norms = if v.global {
+                QKV_NORMS
+            } else {
+                ["attn_norm.weight"; 3]
+            };
+            let paths = if v.global || bank.is_some() { 3 } else { 1 };
+            let query = (v.physical != 0).then_some("attn_depth_query");
+            self.depth(e, w, depth, &sources, bank, query, &norms[..paths])?;
+            let rows = Rows {
+                rows: n as u32,
+                capacity: slots[0].capacity().try_into()?,
+                global: v.global.into(),
+                mode: paths as u32,
+                start,
+            };
+            self.attention(e, r, d, w, &slots, rows)?;
+            let residual = free.pop().context("no free Inkling plane")?;
+            let finish = if v.physical % 6 == 0 {
+                Finish::Boundary
+            } else {
+                Finish::Attention
+            };
+            self.writer(
+                e,
+                w,
+                &slots,
+                rows,
+                &self.output,
+                finish,
+                live,
+                residual,
+                None,
+            )?;
+            match finish {
+                Finish::Boundary => blocks.push(live),
+                _ => free.push(live),
+            }
+            let mut sources = blocks.clone();
+            sources.push(residual);
+            let depth = Depth {
+                sources: sources.len() as u32,
+                queries: 1,
+                message: 3,
+                ..depth
+            };
+            let query = Some("ffn_depth_query");
+            self.depth(e, w, depth, &sources, bank, query, &["ffn_norm.weight"])?;
+            let input = self.input(w, n, 0)?;
+            let raw = experts.rows(e, r, d, w, &input, &self.status)?;
+            e.memory_barrier();
+            live = free.pop().context("no free Inkling plane")?;
+            let steer = self.steering.get(logical).and_then(Option::as_ref);
+            let ends = stop.is_some_and(|stop| stop.writer && logical + 1 == visits);
+            if ends {
+                // The convolution alone, which the control vector acts on.
+                self.captured(e, w, &slots, rows, raw, residual, live)?;
+            } else {
+                self.writer(
+                    e,
+                    w,
+                    &slots,
+                    rows,
+                    raw,
+                    Finish::Experts,
+                    residual,
+                    live,
+                    steer,
+                )?;
+            }
+            free.push(residual);
+            if logical % SEND == SEND - 1 {
+                pass.send()?;
+            }
+        }
+        if stop.is_none()
+            && lanes
+                .iter()
+                .any(|t| t.pending.as_ref().is_some_and(|p| p.emit))
+        {
+            self.head(
+                &mut pass.encoder,
+                r,
+                d,
+                bank,
+                n,
+                &blocks,
+                live,
+                lanes[0].valid,
+            )?;
+        }
+        Ok((pass, live))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn captured(
+        &self,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        slots: &[&Slot],
+        rows: Rows,
+        raw: &MlxBuffer,
+        residual: usize,
+        result: usize,
+    ) -> Result<()> {
+        let rows = Rows {
+            mode: Finish::Boundary as u32,
+            ..rows
+        };
+        let ring = &slots[0].history[3];
+        let taps = w.taps("ffn_sconv.weight")?;
+        let (live, result) = (&self.planes[residual], &self.planes[result]);
+        let buffers = [raw, taps, live, result, ring, ring, ring, ring];
+        self.run(e, Kernel::Writer, &rows, &buffers, [WIDTH / 256, 1, 1]);
+        e.memory_barrier();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn head(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        bank: &Bank<'_>,
+        n: usize,
+        blocks: &[usize],
+        live: usize,
+        valid: usize,
+    ) -> Result<()> {
+        let w = &bank.shared;
+        let mut sources = blocks.to_vec();
+        sources.push(live);
+        let depth = Depth {
+            rows: n as u32,
+            sources: sources.len() as u32,
+            gated: 0,
+            queries: 1,
+            message: 0,
+            narrow: 0,
+        };
+        let query = Some("output_depth_query");
+        self.depth(e, w, depth, &sources, None, query, &["output_norm.weight"])?;
+        let stride = self.scores.shape()[1];
+        let (x, y) = (
+            view(&self.inputs, &[n, WIDTH])?,
+            view(&self.scores, &[n, stride])?,
+        );
+        w.project_head(e, r, d, &x, &y)?;
+        e.memory_barrier();
+        let params = Head {
+            rows: n as u32,
+            stride: stride as u32,
+            valid: valid as u32,
+        };
+        let buffers = [&self.scores, &self.status];
+        self.run(
+            e,
+            Kernel::Cap,
+            &params,
+            &buffers,
+            [valid.div_ceil(256), n, 1],
+        );
+        Ok(())
+    }
+
+    fn row(&self, i: usize, valid: usize) -> Result<Row> {
+        let stride = self.scores.shape()[1];
+        let scores = self.scores.as_slice::<f32>()?;
+        Ok(Row {
+            logits: scores[i * stride..i * stride + valid].to_vec(),
+        })
+    }
+}
