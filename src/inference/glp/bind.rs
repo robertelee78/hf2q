@@ -145,7 +145,7 @@ impl BoundGlp {
         Self::dose(vector, alpha_override)
     }
 
-    pub(super) fn dose(vector: &GlpVector, alpha_override: Option<f32>) -> Result<f32, GlpError> {
+    pub(crate) fn dose(vector: &GlpVector, alpha_override: Option<f32>) -> Result<f32, GlpError> {
         let alpha = alpha_override.unwrap_or(vector.alpha_default);
         if !alpha.is_finite() || alpha < 0.0 {
             return Err(GlpError::Conformance(format!(

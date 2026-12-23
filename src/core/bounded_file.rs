@@ -766,6 +766,16 @@ pub(crate) fn sha256_operator_path_exact(
     file.sha256()
 }
 
+/// A model directory's config.json, following the links the Hugging Face cache
+/// uses. The limit keeps a link to a weight file out of memory.
+pub(crate) fn read_source_config(directory: &Path) -> Result<Vec<u8>> {
+    let path = directory.join("config.json");
+    let refuse = |error: String| std::io::Error::other(format!("read source {}: {error}", path.display()));
+    let real = path.canonicalize().map_err(|error| refuse(error.to_string()))?;
+    read_bounded_regular_nofollow(&real, 16 << 20)?
+        .ok_or_else(|| refuse("not a regular file of at most 16 MiB".into()))
+}
+
 /// Read one regular file through a retained no-follow, nonblocking descriptor.
 /// Returns `None` for missing, symlinked, non-regular, oversized, replaced, or
 /// concurrently mutated paths.
