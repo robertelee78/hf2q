@@ -147,6 +147,43 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
     );
 }
 
+/// `hf2q info`: the checks and the plan of `serve`, without loading weights.
+pub(crate) fn info_public(
+    args: &cli::InfoArgs,
+    file: &GgufFile,
+    context: usize,
+    context_explicit: bool,
+    slots: usize,
+    kv_ceiling: Option<u64>,
+) -> Result<()> {
+    check_gate()?;
+    vocabulary(file, None)?;
+    let glp = args
+        .glp
+        .as_deref()
+        .map(|reference| {
+            crate::inference::glp::discovery::load_inkling_glp(reference, args.glp_alpha, file, Some("info"))
+        })
+        .transpose()?;
+    let device = MlxDevice::new()?;
+    let projector = projector(args.mmproj.as_deref(), false, context)?;
+    let preflight = admission::PublicPreflight::new(
+        &device,
+        file,
+        admission::PublicRequest {
+            capacity: context,
+            context_explicit,
+            slots,
+            slots_explicit: args.planning.max_slots.is_some(),
+            queue: ServerConfig::default().queue_capacity,
+            kv_ceiling,
+        },
+    )?;
+    let geometry = Target::plan_public(&device, &args.model, preflight, glp.is_some(), projector.as_ref())?;
+    report_geometry(&geometry, context);
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_public(
     args: &cli::ServeArgs,

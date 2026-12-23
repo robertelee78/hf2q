@@ -78,7 +78,7 @@ impl TokenRecord<'_> {
 
 mod public;
 mod schedule;
-pub(crate) use public::{generate_public, serve_public};
+pub(crate) use public::{generate_public, info_public, serve_public};
 
 fn evidence(path: &std::path::Path) -> Result<File> {
     Ok(File::options()

@@ -4,6 +4,18 @@ use mlx_native::GgufFile;
 use std::path::Path;
 
 impl<'a> Target<'a> {
+    /// The slots, context and memory `serve` would choose now. Nothing is
+    /// loaded and nothing stays reserved.
+    pub(crate) fn plan_public(
+        d: &MlxDevice,
+        path: &Path,
+        preflight: admission::PublicPreflight<'_>,
+        has_glp: bool,
+        projector: Option<&GgufFile>,
+    ) -> Result<admission::PublicGeometry> {
+        Ok(admission::reserve_public(d, path, preflight, "info", has_glp, projector, false)?.1)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_public_serving(
         worker: &'a Worker<'_>,
