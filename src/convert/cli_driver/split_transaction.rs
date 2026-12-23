@@ -530,8 +530,14 @@ fn prepare_output(parent: &Directory, output_name: &str) -> Result<Option<String
     let mut finished = Vec::new();
     if let Some(logical) = sets_of(parent, output_name)? {
         for name in logical.names()? {
-            if validate_generation(&name).is_ok() && current.as_deref() != Some(name.as_str()) {
-                finished.push(logical.path.join(&name).display().to_string());
+            if validate_generation(&name).is_err() || current.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let Ok(set) = logical.child(&name) else {
+                continue;
+            };
+            if set.names()?.iter().any(|file| file.ends_with(".gguf")) {
+                finished.push(set.path.display().to_string());
             }
         }
     }
