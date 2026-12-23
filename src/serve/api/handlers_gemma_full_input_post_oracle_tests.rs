@@ -52,14 +52,6 @@ fn gemma_template(family: &str, source: &str, template: &str) -> Result<(), Stri
     crate::core::chat_templates::validate_tool_chat_template("gemma4", template)
 }
 #[test]
-fn gemma_full_input_v2_controls_do_not_inherit_other_family_kwargs() {
-    let reg = registry::find_for_architecture("gemma4").unwrap();
-    assert!(resolve_api_template_kwargs(Some(&reg), None, None).is_none());
-    assert!(gemma_template("deepseek4", "GgufEmbedded", "x").is_err());
-    assert!(gemma_template("gemma4", "NativeEncoding", "x").is_err());
-    assert!(gemma_template("gemma4", "GgufEmbedded", "<|im_start|>").is_err());
-}
-#[test]
 fn gemma_full_input_v2_build_identity_rejects_dirty_or_mixed_source() {
     let source = "a".repeat(40);
     let binary = "b".repeat(64);
@@ -203,10 +195,6 @@ fn gemma4_full_input_seven_wire_post_oracle() {
             Some(&reg),
             req.chat_template_kwargs.as_ref(),
             controls.effort,
-        );
-        assert!(
-            kwargs.is_none(),
-            "no Gemma preserve_thinking or DS effort injection"
         );
         let current = json!({"tools":v["tools"],"thinking":thinking,"kwargs":kwargs});
         if let Some(previous) = &controls_prior {

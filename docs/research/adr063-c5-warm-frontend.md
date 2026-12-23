@@ -79,7 +79,7 @@ Even a 26k-token transcript at an unchanged TTFT stays under the gate: Gemma 4 a
 | `render_us`, `tokenize_us` | Primary render and encode |
 | `overflow_rewrite_us` | Truncate/summarize rewrite (0 unless the prompt overflowed) |
 | `stable_render_us`, `stable_tokenize_us`, `prefix_match_us` | Stable-prefix render, encode and match |
-| `probe_render_us` | Reasoning-open probe render |
+| `probe_render_us` | Check for an open reasoning block (a probe render until v0.1.40) |
 | `budget_us` | Thinking-budget resolution, including marker encodes |
 | `enqueue_us` | Stream budget admission plus worker enqueue (0 for unary) |
 | `prepare_us` | Request receipt to prepared |
