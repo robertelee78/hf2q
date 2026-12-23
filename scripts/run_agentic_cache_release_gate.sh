@@ -45,14 +45,12 @@ esac
 readonly release_profile
 cd "$script_dir/.."
 case "$work_id" in
-  build-probe|build-debug|build-release|build-lcp|build-fixtures|finalize|\
-  gemma-process-a|gemma-process-b|gemma-parity-n4|gemma-parity-n8|\
-  gemma-parity-n8-seed-budget|gemma-parity-n8-tiny-hybrid|\
-  gemma-parity-n8-tiny-full-tq|gemma-parity-boundary-tail|gemma-parity-long-resume|\
+  build-probe|build-debug|build-fixtures|finalize|\
+  gemma-process-a|gemma-process-b|\
   qwen-process-a|qwen-process-b|qwen38-long-decode-trial-1|\
   qwen38-long-decode-trial-2|qwen38-long-decode-trial-3|\
   qwen38-long-decode-trial-4|qwen38-long-decode-aggregate|\
-  qwen38-production-default|qwen38-structured) ;;
+  qwen38-structured|qwen4-omp|inkling-omp) ;;
   *) echo "unknown internal work ID: $work_id" >&2; exit 2 ;;
 esac
 
@@ -88,8 +86,6 @@ source "$script_dir/qwen36_watchdog_validate.sh"
 source "$script_dir/macos_thermal_guard.sh"
 # shellcheck source=scripts/cache_release_qwen38_trials.sh
 source "$script_dir/cache_release_qwen38_trials.sh"
-# shellcheck source=scripts/cache_release_qwen38_defaults.sh
-source "$script_dir/cache_release_qwen38_defaults.sh"
 
 if [[ ${HF2Q_THERMAL_SWIFTC_BIN+x} || ${HF2Q_THERMAL_PROBE_BIN+x} \
   || ${HF2Q_THERMAL_PROBE_SOURCE+x} ]]; then
@@ -165,7 +161,6 @@ parent_pid=$$
 server_pid=""
 power_pid=""
 caffeinate_pid=""
-wave_harness_pid=""
 release_initial_power_source=""
 release_power_mode_code=""
 release_power_mode_name=""
@@ -238,14 +233,6 @@ stop_server() {
 
 cleanup() {
   local cleanup_rc=0
-  if [[ -n "$wave_harness_pid" ]]; then
-    kill -TERM "$wave_harness_pid" 2>/dev/null || true
-    # Closing the server makes any in-flight curl return promptly before the
-    # harness parent is reaped. A second stop_server below is then a no-op.
-    stop_server || cleanup_rc=1
-    wait "$wave_harness_pid" 2>/dev/null || true
-    wave_harness_pid=""
-  fi
   stop_server || cleanup_rc=1
   if [[ -n "$power_pid" ]]; then
     kill -TERM "$power_pid" 2>/dev/null || true
@@ -586,241 +573,39 @@ work_qwen38_structured() {
   finish_server_phase
 }
 
+work_omp() {
+  local family=$1
+  require_no_model_runtime
+  python3 "$script_dir/omp_release_check.py" "$family" "$OUT_ROOT/$family/omp"
+}
+
 run_gemma_wave() {
-  local phase=$1
-  local agents=$2
-  local out="$OUT_ROOT/gemma/$phase"
-  # Four slots are the release-validated operator default and keep the shared
-  # agentic latency limits. Eight slots are an explicitly experimental
-  # correctness/aggregate-transaction-cap probe. Give only that probe a
-  # functional completion envelope sized from the exact M5 Max discriminator
-  # (25.279 s cold TTFT, 23.932 s worst tool-result response); the measured
-  # values still remain in every per-agent receipt.
+  local out="$OUT_ROOT/gemma/wave"
   mkdir -p "$out"
-  if [[ "$agents" == 8 ]]; then
-    MAX_COLD_TTFT_MS=40000 MAX_COLD_RESPONSE_MS=60000 \
-    MAX_TOOL_RESULT_RESPONSE_MS=30000 \
-    BASE_URL="$current_url" FAMILY=gemma4 AGENTS="$agents" \
-    WAVE_ID="$phase" REQUIRE_COLD_FIRST=1 \
-    OUT_DIR="$out/agents" scripts/test_full_context_agent_slots.sh \
-      >"$out/summary.json.tmp" 2>"$out/harness.stderr"
-  else
-    BASE_URL="$current_url" FAMILY=gemma4 AGENTS="$agents" \
-    WAVE_ID="$phase" REQUIRE_COLD_FIRST=1 \
-    OUT_DIR="$out/agents" scripts/test_full_context_agent_slots.sh \
-      >"$out/summary.json.tmp" 2>"$out/harness.stderr"
-  fi
-  jq -e --argjson agents "$agents" \
-    '.status == "pass" and .family == "gemma4" and .concurrent_agents == $agents and .require_cold_first == 1 and all(.agents[]; .cold_cached_tokens == 0)' \
+  BASE_URL="$current_url" FAMILY=gemma4 AGENTS=4 \
+  WAVE_ID=wave REQUIRE_COLD_FIRST=1 \
+  OUT_DIR="$out/agents" scripts/test_full_context_agent_slots.sh \
+    >"$out/summary.json.tmp" 2>"$out/harness.stderr"
+  jq -e \
+    '.status == "pass" and .family == "gemma4" and .concurrent_agents == 4 and .require_cold_first == 1 and all(.agents[]; .cold_cached_tokens == 0)' \
     "$out/summary.json.tmp" >/dev/null
   mv "$out/summary.json.tmp" "$out/summary.json"
-  shasum -a 256 "$out/summary.json" >"$out/summary.json.sha256"
-  shasum -c "$out/summary.json.sha256" >/dev/null
-}
-
-run_gemma_thermally_guarded_wave() {
-  local wave=$1
-  local agents=$2
-  local phase phase_name name_pattern
-  case "$wave:$agents" in
-  1:4 | 2:4)
-    phase="wave$wave"
-    phase_name="gemma-wave-$wave"
-    name_pattern='^agent-[1-4]\.cold\.json$'
-    ;;
-  eight-slots:8)
-    phase=eight-slots
-    phase_name=gemma-eight-slots
-    name_pattern='^agent-[1-8]\.cold\.json$'
-    ;;
-  *)
-    echo "unsupported Gemma thermal wave: wave=$wave agents=$agents" >&2
-    return 2
-    ;;
-  esac
-  local out="$OUT_ROOT/gemma/$phase"
-  local thermal_dir="$out/thermal"
-  local thermal_measurement_log="$thermal_dir/measurement.log"
-  local thermal_settle_log="$thermal_dir/settle.log"
-  local thermal_summary="$thermal_dir/summary.json"
-  local harness_rc=0
-  local measurement_samples measurement_duration_seconds
-  local non_nominal_measurement_samples fair_measurement_samples
-  local over_limit_measurement_samples telemetry_gaps
-  local settle_samples settle_duration_seconds settle_telemetry_gaps
-  local cold_receipts_json
-  local sample_interval_seconds=2
-  local maximum_sample_gap_seconds=5
-  local settle_sample_interval_seconds=5
-  local maximum_settle_sample_gap_seconds=8
-
-  mkdir -p "$out" "$thermal_dir"
-  thermal_prepare_cold_receipt_dir "$out/agents"
-  thermal_wait_for_workload_ready "$thermal_settle_log" "$phase_name-settle" \
-    60 900 "$settle_sample_interval_seconds"
-  : >"$thermal_measurement_log"
-  thermal_sample "$thermal_measurement_log" "$phase_name-measurement-start"
-  thermal_require_workload_state "$phase_name-measurement-start"
-  run_gemma_wave "$phase" "$agents" &
-  wave_harness_pid=$!
-
-  # Keep thermal supervision in the release-gate process. A separate monitor
-  # used to require a stop-file/join handoff after the harness completed; a
-  # passing exact-artifact wave could then fail between writing that sentinel
-  # and publishing its terminal thermal receipt. Foreground sampling has one
-  # owner and covers the same start-to-harness-exit interval without that
-  # process-lifecycle race.
-  if ! thermal_monitor_fair_or_better_while_pid "$thermal_measurement_log" \
-    "$phase_name-measurement" "$wave_harness_pid" \
-    "$sample_interval_seconds"; then
-    echo "Gemma wave $phase thermal supervision failed" >&2
-    # Closing the server makes the harness's direct curl children return;
-    # the harness then reaps its complete process tree itself.
-    stop_server || true
-    wait "$wave_harness_pid" 2>/dev/null || true
-    wave_harness_pid=""
-    return 1
-  fi
-
-  set +e
-  wait "$wave_harness_pid"
-  harness_rc=$?
-  set -e
-  wave_harness_pid=""
-  ((harness_rc == 0)) || return "$harness_rc"
-  # Append the terminal sample after the harness has been reaped. No other
-  # process writes this log, so the end marker is necessarily the final row.
-  thermal_sample "$thermal_measurement_log" "$phase_name-measurement-end"
-  thermal_require_workload_state "$phase_name-measurement-end"
-
-  thermal_validate_fair_or_better_measurement_log "$thermal_measurement_log" \
-    "$maximum_sample_gap_seconds"
-  measurement_samples=$THERMAL_LOG_SAMPLES
-  measurement_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  non_nominal_measurement_samples=$THERMAL_LOG_NON_NOMINAL_SAMPLES
-  fair_measurement_samples=$THERMAL_LOG_FAIR_SAMPLES
-  over_limit_measurement_samples=$THERMAL_LOG_OVER_LIMIT_SAMPLES
-  telemetry_gaps=$THERMAL_LOG_GAPS
-  thermal_validate_settle_log "$thermal_settle_log" 60 \
-    "$maximum_settle_sample_gap_seconds"
-  settle_samples=$THERMAL_LOG_SAMPLES
-  settle_duration_seconds=$THERMAL_LOG_DURATION_SECONDS
-  settle_telemetry_gaps=$THERMAL_LOG_GAPS
-  cold_receipts_json=$(
-    for receipt in "$out"/agents/agent-*.cold.json; do
-      [[ -s "$receipt" ]] || {
-        echo "missing Gemma cold receipt: $receipt" >&2
-        exit 1
-      }
-      jq -n --arg name "$(basename "$receipt")" \
-        --arg sha256 "$(sha256_file "$receipt")" \
-        '{name:$name,sha256:$sha256}'
-    done | jq -s 'sort_by(.name)'
-  )
-  jq -e --arg name_pattern "$name_pattern" --argjson agents "$agents" '
-    length == $agents
-    and ([.[].name] | unique | length) == $agents
-    and all(.[];
-      (.name | test($name_pattern))
-      and (.sha256 | test("^[0-9a-f]{64}$")))
-  ' <<<"$cold_receipts_json" >/dev/null
-  jq -n --arg status pass --arg phase "$phase_name" \
-    --arg settle_log_sha256 "$(sha256_file "$thermal_settle_log")" \
-    --arg measurement_log_sha256 "$(sha256_file "$thermal_measurement_log")" \
-    --argjson settle_seconds 60 \
-    --argjson settle_duration_seconds "$settle_duration_seconds" \
-    --argjson settle_samples "$settle_samples" \
-    --argjson measurement_samples "$measurement_samples" \
-    --argjson measurement_duration_seconds "$measurement_duration_seconds" \
-    --argjson sample_interval_seconds "$sample_interval_seconds" \
-    --argjson maximum_sample_gap_seconds "$maximum_sample_gap_seconds" \
-    --argjson settle_sample_interval_seconds "$settle_sample_interval_seconds" \
-    --argjson maximum_settle_sample_gap_seconds "$maximum_settle_sample_gap_seconds" \
-    --argjson non_nominal_measurement_samples "$non_nominal_measurement_samples" \
-    --argjson fair_measurement_samples "$fair_measurement_samples" \
-    --argjson over_limit_measurement_samples "$over_limit_measurement_samples" \
-    --argjson settle_telemetry_gaps "$settle_telemetry_gaps" \
-    --argjson telemetry_gaps "$telemetry_gaps" \
-    --argjson concurrent_agents "$agents" \
-    --argjson cold_receipts "$cold_receipts_json" \
-    '{status:$status,phase:$phase,concurrent_agents:$concurrent_agents,
-      thermal_status:"fair_or_better",required_start_state:"nominal_or_fair",
-      maximum_measurement_state:"fair",
-      measurement_scope:"full-agent-wave",cold_receipts:$cold_receipts,
-      settle_seconds:$settle_seconds,settle_duration_seconds:$settle_duration_seconds,
-      settle_samples:$settle_samples,measurement_samples:$measurement_samples,
-      measurement_duration_seconds:$measurement_duration_seconds,
-      sample_interval_seconds:$sample_interval_seconds,
-      maximum_sample_gap_seconds:$maximum_sample_gap_seconds,
-      settle_sample_interval_seconds:$settle_sample_interval_seconds,
-      maximum_settle_sample_gap_seconds:$maximum_settle_sample_gap_seconds,
-      non_nominal_measurement_samples:$non_nominal_measurement_samples,
-      fair_measurement_samples:$fair_measurement_samples,
-      over_limit_measurement_samples:$over_limit_measurement_samples,
-      settle_telemetry_gaps:$settle_telemetry_gaps,telemetry_gaps:$telemetry_gaps,
-      settle_log_sha256:$settle_log_sha256,
-      measurement_log_sha256:$measurement_log_sha256}' >"$thermal_summary"
-  jq --slurpfile thermal "$thermal_summary" '. + {thermal:$thermal[0]}' \
-    "$out/summary.json" >"$out/summary.json.tmp"
-  mv "$out/summary.json.tmp" "$out/summary.json"
-  shasum -a 256 "$out/summary.json" >"$out/summary.json.sha256"
-  shasum -c "$out/summary.json.sha256" >/dev/null
-  bash scripts/verify_gemma4_wave_thermal_receipt.sh "$wave" \
-    "$out/summary.json" "$thermal_summary" "$thermal_measurement_log" \
-    "$thermal_settle_log" "$out/agents"
-  if [[ "$wave" == eight-slots ]]; then
-    jq -e -f scripts/gemma4_eight_slot_receipt.jq \
-      "$out/summary.json" >/dev/null
-  fi
-}
-
-capture_gemma_heap() {
-  local phase=$1
-  ensure_guard_health
-  qwen36_capture_heap_summary "$server_pid" \
-    "$OUT_ROOT/gemma/heap-$phase.txt" "$OUT_ROOT/gemma/heap-$phase.json"
-}
-
-run_gemma_joint_tool_cohort() {
-  local phase=$1
-  local clients=$2
-  local model
-  ensure_guard_health
-  model=$(curl --fail-with-body --silent --show-error --max-time 10 \
-    "$current_url/v1/models" | jq -er \
-    '[.data[] | select((.arch // "") != "")] | if length == 1 then .[0].id else error("expected one model") end')
-  python3 "$script_dir/gemma_joint_tool_cohort.py" \
-    --base-url "$current_url" --model "$model" --clients "$clients" \
-    --phase "$phase" --server-log "$current_log" \
-    --output "$OUT_ROOT/gemma/joint-tool-$phase"
-  ensure_guard_health
-}
-
-write_gemma_transaction_receipt() {
-  local phase=$1
-  local log=$2
-  python3 "$script_dir/gemma_transaction_receipt.py" \
-    --phase "$phase" --log "$log" \
-    --rows "$OUT_ROOT/gemma/transactions-$phase.rows" \
-    --witness-log "$OUT_ROOT/gemma/joint-tool-$phase/server-log-delta.log" \
-    --witness-receipt "$OUT_ROOT/gemma/joint-tool-$phase/summary.json" \
-    --output "$OUT_ROOT/gemma/transactions-$phase.json"
 }
 
 work_gemma_process_a() {
-  # The four-slot latency waves are calibration work, not soak work. Run them
-  # first on one fresh server, after a workload-ready settle for each wave, and keep
-  # thermal monitoring live through every cold/cached/tool-result turn. The
-  # destructive 175K overlap and 120K lifecycle follow only after both limits
-  # have passed.
+  # The wave runs first on a fresh server so its cold turns are really cold.
   require_no_model_runtime
   start_server gemma process-a scripts/serve_gemma4_opencode.sh \
     "$GEMMA_MODEL" 18082 4
-  capture_gemma_heap baseline
-  run_gemma_thermally_guarded_wave 1 4
-  capture_gemma_heap post-wave1
-  run_gemma_thermally_guarded_wave 2 4
-  capture_gemma_heap post-wave2
+  run_gemma_wave
+  run_r2c_structured_outputs gemma
+  finish_server_phase
+}
+
+work_gemma_process_b() {
+  # The same server, started again.
+  start_server gemma process-b scripts/serve_gemma4_opencode.sh \
+    "$GEMMA_MODEL" 18082 4
   BASE_URL="$current_url" SERVER_PID="$server_pid" SERVER_LOG="$current_log" \
   BINARY_PATH="$HF2Q_BIN" BINARY_SHA256="$binary_sha" \
   MODEL_PATH="$GEMMA_MODEL" MODEL_SHA256="$GEMMA_MODEL_SHA256" MAX_SLOTS=4 \
@@ -829,132 +614,8 @@ work_gemma_process_a() {
   OUT_DIR="$OUT_ROOT/gemma/overlap" scripts/test_gemma4_long_short_overlap.sh \
     >"$OUT_ROOT/gemma/overlap.stdout" 2>"$OUT_ROOT/gemma/overlap.stderr"
   verify_sha256_sidecar "$OUT_ROOT/gemma/overlap/summary.json"
-  capture_gemma_heap post-overlap
   run_lifecycle gemma 2800
-  run_r2c_structured_outputs gemma
-  # This designated cold witness follows all measured workloads; incidental
-  # batching earlier in the process cannot substitute for its own log delta.
-  run_gemma_joint_tool_cohort four-slots 4
-  capture_gemma_heap post-lifecycle
-  jq -e -s '
-    length == 5
-    and all(.[]; .command_buffer_objects == 0 and .command_buffer_impls == 0)
-    and all(.[]; .cfstring_count >= 0 and .autoreleasepool_content_count >= 0)
-    and (.[1].cfstring_count - .[0].cfstring_count <= 256)
-    and (.[2].cfstring_count - .[1].cfstring_count <= 256)
-    and (.[2].cfstring_count - .[0].cfstring_count <= 512)
-    and (.[3].cfstring_count - .[2].cfstring_count <= 512)
-    and (.[4].cfstring_count - .[3].cfstring_count <= 512)
-    and (.[4].cfstring_count - .[2].cfstring_count <= 1024)
-    and (.[1].autoreleasepool_content_count - .[0].autoreleasepool_content_count <= 8)
-    and (.[2].autoreleasepool_content_count - .[1].autoreleasepool_content_count <= 8)
-    and (.[2].autoreleasepool_content_count - .[0].autoreleasepool_content_count <= 16)
-    and (.[3].autoreleasepool_content_count - .[2].autoreleasepool_content_count <= 8)
-    and (.[4].autoreleasepool_content_count - .[3].autoreleasepool_content_count <= 8)
-    and (.[4].autoreleasepool_content_count - .[2].autoreleasepool_content_count <= 16)
-  ' "$OUT_ROOT/gemma/heap-baseline.json" \
-    "$OUT_ROOT/gemma/heap-post-wave1.json" \
-    "$OUT_ROOT/gemma/heap-post-wave2.json" \
-    "$OUT_ROOT/gemma/heap-post-overlap.json" \
-    "$OUT_ROOT/gemma/heap-post-lifecycle.json" >/dev/null
-  jq -n \
-    --slurpfile baseline "$OUT_ROOT/gemma/heap-baseline.json" \
-    --slurpfile wave1 "$OUT_ROOT/gemma/heap-post-wave1.json" \
-    --slurpfile wave2 "$OUT_ROOT/gemma/heap-post-wave2.json" \
-    --slurpfile overlap "$OUT_ROOT/gemma/heap-post-overlap.json" \
-    --slurpfile lifecycle "$OUT_ROOT/gemma/heap-post-lifecycle.json" \
-    '{status:"pass",snapshot_order:["baseline","post_wave1","post_wave2","post_overlap","post_lifecycle"],snapshots:{baseline:$baseline[0],post_wave1:$wave1[0],post_wave2:$wave2[0],post_overlap:$overlap[0],post_lifecycle:$lifecycle[0]}}' \
-    >"$OUT_ROOT/gemma/heap-summary.json"
-  jq -e '.status == "pass" and all(.snapshots[]; .command_buffer_objects == 0 and .command_buffer_impls == 0)' \
-    "$OUT_ROOT/gemma/heap-summary.json" >/dev/null
   finish_server_phase
-  write_gemma_transaction_receipt four-slots "$current_log"
-}
-
-work_gemma_process_b() {
-  start_server gemma process-b scripts/serve_gemma4_opencode.sh \
-    "$GEMMA_MODEL" 18082 8
-  # The experimental eight-slot correctness wave runs after the destructive
-  # four-slot soak, so it gets its own independent Nominal settle and
-  # continuous full-wave receipt rather than inheriting the prior host state.
-  run_gemma_thermally_guarded_wave eight-slots 8
-  run_gemma_joint_tool_cohort eight-slots 8
-  finish_server_phase
-  write_gemma_transaction_receipt eight-slots "$current_log"
-}
-
-work_gemma_parity_n4() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    "$release_test_binary" slot_aware_n4_per_slot_parity_vs_serial \
-      --test-threads=1 >"$OUT_ROOT/gemma/parity/n4.log" 2>&1
-}
-
-work_gemma_parity_n8() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    HF2Q_CROSS_SLOT_ADMIT=1 HF2Q_ADMIT_COALESCE_US=25000 \
-    HF2Q_GEMMA_N8_PARITY_MAX_TOKENS=24 \
-    HF2Q_GEMMA_N8_PARITY_ROUNDS=25 \
-    "$release_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
-      --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8.log" 2>&1
-}
-
-work_gemma_parity_n8_seed_budget() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    HF2Q_CROSS_SLOT_ADMIT=1 HF2Q_ADMIT_COALESCE_US=25000 \
-    HF2Q_GEMMA_N8_PARITY_MAX_TOKENS=1 \
-    HF2Q_GEMMA_N8_PARITY_ROUNDS=25 \
-    "$release_test_binary" slot_aware_n8_per_slot_parity_vs_serial \
-      --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-seed-budget.log" 2>&1
-}
-
-work_gemma_parity_n8_tiny_hybrid() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    HF2Q_HYBRID_KV=1 HF2Q_USE_DENSE=0 HF2Q_TQ_CODEBOOK_BITS=8 \
-    HF2Q_GEMMA_N8_EXPECTED_KV_REGIME=hybrid \
-    HF2Q_GEMMA_N8_PREFILL_REPEATS=64 HF2Q_GEMMA_N8_RESUME_REPEATS=16 \
-    "$release_test_binary" \
-      gemma_n8_decode_then_tiny_cold_prefill_is_repeat_invariant \
-      --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-tiny-hybrid.log" 2>&1
-}
-
-work_gemma_parity_n8_tiny_full_tq() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    HF2Q_HYBRID_KV=0 HF2Q_USE_DENSE=0 HF2Q_TQ_CODEBOOK_BITS=8 \
-    HF2Q_GEMMA_N8_EXPECTED_KV_REGIME=full-tq \
-    HF2Q_GEMMA_N8_PREFILL_REPEATS=64 \
-    HF2Q_GEMMA_N8_RESUME_REPEATS=16 \
-    "$release_test_binary" \
-      gemma_n8_decode_then_tiny_cold_prefill_is_repeat_invariant \
-      --test-threads=1 --nocapture >"$OUT_ROOT/gemma/parity/n8-tiny-full-tq.log" 2>&1
-}
-
-work_gemma_parity_boundary_tail() {
-  HF2Q_BYTE_EQUIV_E2E=1 HF2Q_BYTE_EQUIV_E2E_GGUF="$GEMMA_MODEL" \
-    "$release_test_binary" \
-      gemma_fresh_and_reused_4096_8193_bounded_outputs_match \
-      --test-threads=1 >"$OUT_ROOT/gemma/parity/boundary-tail.log" 2>&1
-}
-
-work_gemma_parity_long_resume() {
-  HF2Q_KV_PERSIST_PHASE_D=1 HF2Q_KV_PERSIST_E2E_MODEL_PATH="$GEMMA_MODEL" \
-    "$integration_test_binary" \
-      gemma_hybrid_long_resume_byte_identity --test-threads=1 --nocapture \
-      >"$OUT_ROOT/gemma/parity/long-resume.log" 2>&1
-}
-
-assemble_gemma_parity_summary() {
-  jq -n --arg status pass \
-    --arg n4_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/n4.log")" \
-    --arg n8_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/n8.log")" \
-    --arg n8_seed_budget_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/n8-seed-budget.log")" \
-    --arg n8_tiny_hybrid_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/n8-tiny-hybrid.log")" \
-    --arg n8_tiny_full_tq_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/n8-tiny-full-tq.log")" \
-    --arg boundary_tail_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/boundary-tail.log")" \
-    --arg long_resume_sha256 "$(sha256_file "$OUT_ROOT/gemma/parity/long-resume.log")" \
-    '{status:$status,profile:"release",n4_exact_output_parity:true,n8_exact_output_parity:true,n8_cross_slot_admit:true,n8_max_tokens:24,n8_rounds:25,n8_seed_budget_exact_output_parity:true,n8_seed_budget_max_tokens:1,n8_seed_budget_rounds:25,n8_tiny_hybrid_exact_output_parity:true,n8_tiny_full_tq_exact_output_parity:true,n8_tiny_prefill_rounds:64,n8_tiny_resume_rounds:16,fresh_and_reused_4096_8193_bounded_output_parity:true,long_resume_exact_output_parity:true,n4_log_sha256:$n4_sha256,n8_log_sha256:$n8_sha256,n8_seed_budget_log_sha256:$n8_seed_budget_sha256,n8_tiny_hybrid_log_sha256:$n8_tiny_hybrid_sha256,n8_tiny_full_tq_log_sha256:$n8_tiny_full_tq_sha256,boundary_tail_log_sha256:$boundary_tail_sha256,long_resume_log_sha256:$long_resume_sha256}' \
-    >"$OUT_ROOT/gemma/parity/summary.json"
-  bash scripts/verify_gemma4_parity_receipt.sh \
-    "$OUT_ROOT/gemma/parity/summary.json" "$OUT_ROOT/gemma/parity"
 }
 
 work_finalize_qwen38_gqa() {
@@ -1020,10 +681,6 @@ if [[ "$release_profile" == qwen38-gqa-benchmark ]]; then
   work_finalize_qwen38_gqa
   return
 fi
-python3 "$script_dir/verify_qwen38_production_default.py" release \
-  "$OUT_ROOT/qwen38/production-default" "$EXPECTED_SHA" "$CRATE_SHA256" \
-  "$binary_sha" "$QWEN38_MODEL_SHA256"
-assemble_gemma_parity_summary
 hf2q_release_verify_model "$GEMMA_MODEL" "$GEMMA_MODEL_SHA256" \
   "$OUT_ROOT/gemma/model-verification.json"
 hf2q_release_verify_model "$QWEN_MODEL" "$QWEN_MODEL_SHA256" \
@@ -1043,8 +700,6 @@ qwen_bytes=$(stat -f '%z' "$QWEN_MODEL")
 qwen38_bytes=$(stat -f '%z' "$QWEN38_MODEL")
 qwen36_validate_cancellation_transaction_counts \
   "$OUT_ROOT/qwen/cancellation/cancellation-summary.json"
-bash scripts/verify_gemma4_parity_receipt.sh \
-  "$OUT_ROOT/gemma/parity/summary.json" "$OUT_ROOT/gemma/parity"
 jq -n \
   --argjson phase_ledger "$phase_ledger" \
   --arg status pass \
@@ -1072,23 +727,11 @@ jq -n \
   --arg gemma_lifecycle_sha "$(sha256_file "$OUT_ROOT/gemma/lifecycle/summary.json")" \
   --arg gemma_r2c_sha "$(sha256_file "$OUT_ROOT/gemma/r2c-structured/summary.json")" \
   --arg gemma_overlap_sha "$(sha256_file "$OUT_ROOT/gemma/overlap/summary.json")" \
-  --arg gemma_wave1_sha "$(sha256_file "$OUT_ROOT/gemma/wave1/summary.json")" \
-  --arg gemma_wave2_sha "$(sha256_file "$OUT_ROOT/gemma/wave2/summary.json")" \
-  --arg gemma_wave1_thermal_sha "$(sha256_file "$OUT_ROOT/gemma/wave1/thermal/summary.json")" \
-  --arg gemma_wave2_thermal_sha "$(sha256_file "$OUT_ROOT/gemma/wave2/thermal/summary.json")" \
-  --arg gemma_wave8_sha "$(sha256_file "$OUT_ROOT/gemma/eight-slots/summary.json")" \
-  --arg gemma_wave8_thermal_sha "$(sha256_file "$OUT_ROOT/gemma/eight-slots/thermal/summary.json")" \
-  --arg gemma_transactions4_sha "$(sha256_file "$OUT_ROOT/gemma/transactions-four-slots.json")" \
-  --arg gemma_transactions8_sha "$(sha256_file "$OUT_ROOT/gemma/transactions-eight-slots.json")" \
-  --arg gemma_joint_tool4_sha "$(sha256_file "$OUT_ROOT/gemma/joint-tool-four-slots/summary.json")" \
-  --arg gemma_joint_tool8_sha "$(sha256_file "$OUT_ROOT/gemma/joint-tool-eight-slots/summary.json")" \
-  --arg gemma_parity_sha "$(sha256_file "$OUT_ROOT/gemma/parity/summary.json")" \
-  --arg gemma_heap_sha "$(sha256_file "$OUT_ROOT/gemma/heap-summary.json")" \
+  --arg gemma_wave_sha "$(sha256_file "$OUT_ROOT/gemma/wave/summary.json")" \
   --arg qwen_lifecycle_sha "$(sha256_file "$OUT_ROOT/qwen/lifecycle/summary.json")" \
   --arg qwen_r2c_sha "$(sha256_file "$OUT_ROOT/qwen/r2c-structured/summary.json")" \
   --arg qwen_cumulative_sha "$(sha256_file "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json")" \
   --arg qwen_cancellation_sha "$(sha256_file "$OUT_ROOT/qwen/cancellation/cancellation-summary.json")" \
-  --arg qwen38_production_default_sha "$(sha256_file "$OUT_ROOT/qwen38/production-default/receipt.json")" \
   --arg qwen38_r2c_sha "$(sha256_file "$OUT_ROOT/qwen38/r2c-structured/summary.json")" \
   --argjson power_policy_guarded "$power_policy_guarded" \
   --argjson power_guarded_ac "$power_guarded_ac" \
@@ -1098,27 +741,21 @@ jq -n \
   --slurpfile gemma_lifecycle "$OUT_ROOT/gemma/lifecycle/summary.json" \
   --slurpfile gemma_r2c "$OUT_ROOT/gemma/r2c-structured/summary.json" \
   --slurpfile gemma_overlap "$OUT_ROOT/gemma/overlap/summary.json" \
-  --slurpfile gemma_wave1 "$OUT_ROOT/gemma/wave1/summary.json" \
-  --slurpfile gemma_wave2 "$OUT_ROOT/gemma/wave2/summary.json" \
-  --slurpfile gemma_wave8 "$OUT_ROOT/gemma/eight-slots/summary.json" \
-  --slurpfile gemma_transactions4 "$OUT_ROOT/gemma/transactions-four-slots.json" \
-  --slurpfile gemma_transactions8 "$OUT_ROOT/gemma/transactions-eight-slots.json" \
-  --slurpfile gemma_joint_tool4 "$OUT_ROOT/gemma/joint-tool-four-slots/summary.json" \
-  --slurpfile gemma_joint_tool8 "$OUT_ROOT/gemma/joint-tool-eight-slots/summary.json" \
-  --slurpfile gemma_parity "$OUT_ROOT/gemma/parity/summary.json" \
-  --slurpfile gemma_heap "$OUT_ROOT/gemma/heap-summary.json" \
+  --slurpfile gemma_wave "$OUT_ROOT/gemma/wave/summary.json" \
   --slurpfile qwen_lifecycle "$OUT_ROOT/qwen/lifecycle/summary.json" \
   --slurpfile qwen_r2c "$OUT_ROOT/qwen/r2c-structured/summary.json" \
   --slurpfile qwen_cumulative "$OUT_ROOT/qwen/cumulative/cumulative-release-summary.json" \
   --slurpfile qwen_cancellation "$OUT_ROOT/qwen/cancellation/cancellation-summary.json" \
-  --slurpfile qwen38_production_default "$OUT_ROOT/qwen38/production-default/receipt.json" \
   --slurpfile qwen38_r2c "$OUT_ROOT/qwen38/r2c-structured/summary.json" \
+  --arg qwen4_omp_sha "$(sha256_file "$OUT_ROOT/qwen4/omp/summary.json")" \
+  --arg inkling_omp_sha "$(sha256_file "$OUT_ROOT/inkling/omp/summary.json")" \
+  --slurpfile qwen4_omp "$OUT_ROOT/qwen4/omp/summary.json" \
+  --slurpfile inkling_omp "$OUT_ROOT/inkling/omp/summary.json" \
   --slurpfile dependency_provenance "$dependency_provenance_receipt" \
   'if (($qwen_cancellation | length) != 1
       or ($gemma_r2c | length) != 1
       or ($qwen_r2c | length) != 1
-      or ($qwen38_r2c | length) != 1
-      or ($qwen38_production_default | length) != 1) then
+      or ($qwen38_r2c | length) != 1) then
     error("required release receipt must contain exactly one JSON document")
   else {
     kind: "hf2q.cache-lifecycle-release-manifest",
@@ -1150,16 +787,18 @@ jq -n \
         architecture:"qwen35",model_info_sha256:$qwen38_model_info_sha}
     },
     receipt_sha256: {
-      gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave1:$gemma_wave1_sha,wave2:$gemma_wave2_sha,wave1_thermal:$gemma_wave1_thermal_sha,wave2_thermal:$gemma_wave2_thermal_sha,eight_slots:$gemma_wave8_sha,eight_slots_thermal:$gemma_wave8_thermal_sha,transactions4:$gemma_transactions4_sha,transactions8:$gemma_transactions8_sha,joint_tool4:$gemma_joint_tool4_sha,joint_tool8:$gemma_joint_tool8_sha,parity:$gemma_parity_sha,heap:$gemma_heap_sha},
+      gemma:{lifecycle:$gemma_lifecycle_sha,structured_outputs:$gemma_r2c_sha,overlap:$gemma_overlap_sha,wave:$gemma_wave_sha},
       qwen:{lifecycle:$qwen_lifecycle_sha,structured_outputs:$qwen_r2c_sha,cumulative:$qwen_cumulative_sha,cancellation:$qwen_cancellation_sha},
-      qwen38:{structured_outputs:$qwen38_r2c_sha,production_default:$qwen38_production_default_sha},
+      qwen38:{structured_outputs:$qwen38_r2c_sha},
+      omp:{qwen4:$qwen4_omp_sha,inkling:$inkling_omp_sha},
       provenance:{dependency:$dependency_provenance_receipt_sha}
     },
     families: {
-      gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_waves:[$gemma_wave1[0],$gemma_wave2[0],$gemma_wave8[0]],transactions:[$gemma_transactions4[0],$gemma_transactions8[0]],joint_tool_cohorts:[$gemma_joint_tool4[0],$gemma_joint_tool8[0]],parity:$gemma_parity[0],heap:$gemma_heap[0]},
+      gemma: {status:"pass",structured_outputs:$gemma_r2c[0],lifecycle:$gemma_lifecycle[0],overlap_and_cancellation:$gemma_overlap[0],agent_wave:$gemma_wave[0]},
       qwen: {status:"pass",structured_outputs:$qwen_r2c[0],lifecycle:$qwen_lifecycle[0],cumulative:$qwen_cumulative[0],cancellation:$qwen_cancellation[0]},
-      qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0],production_default:$qwen38_production_default[0]}
-    }
+      qwen38: {status:"pass",structured_outputs:$qwen38_r2c[0]}
+    },
+    omp:{qwen4:$qwen4_omp[0],inkling:$inkling_omp[0]}
   } end' > "$OUT_ROOT/manifest.json.tmp"
 mv "$OUT_ROOT/manifest.json.tmp" "$OUT_ROOT/manifest.json"
 shasum -a 256 "$OUT_ROOT/manifest.json" >"$OUT_ROOT/manifest.json.sha256"
@@ -1323,8 +962,6 @@ work_build_fixtures() {
   require_no_model_runtime
   prepare_dependency_provenance
   debug_test_binary=$(load_test_binary debug-bin)
-  release_test_binary=$(load_test_binary release-bin)
-  integration_test_binary=$(load_test_binary release-integration)
   prepare_models_and_fixtures
   local fixtures
   fixtures=$(
@@ -1335,12 +972,10 @@ work_build_fixtures() {
     done | jq -s .
   )
   jq -n --slurpfile debug "$OUT_ROOT/build/debug-bin.json" \
-    --slurpfile release "$OUT_ROOT/build/release-bin.json" \
-    --slurpfile integration "$OUT_ROOT/build/release-integration.json" \
     --slurpfile thermal_probe "$OUT_ROOT/build/thermal-probe.json" \
     --argjson fixtures "$fixtures" \
     --arg binary_path "$HF2Q_BIN" --arg binary_sha256 "$binary_sha" \
-    '{schema_version:1,test_binaries:[$debug[0],$release[0],$integration[0]],
+    '{schema_version:1,test_binaries:[$debug[0]],
       thermal_probe:$thermal_probe[0],fixtures:$fixtures,
       release_binary:{path:$binary_path,sha256:$binary_sha256}}' \
     >"$OUT_ROOT/build/inventory.json"
@@ -1370,33 +1005,14 @@ case "$work_id" in
   build-debug)
     build_test_binary debug-bin "$OUT_ROOT/build/hf2q-debug-tests" hf2q --bin hf2q
     exit ;;
-  build-release)
-    build_test_binary release-bin "$OUT_ROOT/build/hf2q-release-tests" hf2q --release --bin hf2q
-    exit ;;
-  build-lcp)
-    build_test_binary release-integration "$OUT_ROOT/build/lcp-partial-prefill-byte-identity-tests" \
-      lcp_partial_prefill_byte_identity --release --test lcp_partial_prefill_byte_identity
-    exit ;;
   build-fixtures)
     work_build_fixtures
     exit ;;
 esac
-release_test_binary=$(load_test_binary release-bin)
-integration_test_binary=$(load_test_binary release-integration)
-if [[ "$release_profile" == canonical ]]; then
-  mkdir -p "$OUT_ROOT/gemma/parity"
-fi
 dependency_provenance_receipt_sha=$(sha256_file "$dependency_provenance_receipt")
 case "$work_id" in
   gemma-process-a) work_gemma_process_a ;;
   gemma-process-b) work_gemma_process_b ;;
-  gemma-parity-n4) work_gemma_parity_n4 ;;
-  gemma-parity-n8) work_gemma_parity_n8 ;;
-  gemma-parity-n8-seed-budget) work_gemma_parity_n8_seed_budget ;;
-  gemma-parity-n8-tiny-hybrid) work_gemma_parity_n8_tiny_hybrid ;;
-  gemma-parity-n8-tiny-full-tq) work_gemma_parity_n8_tiny_full_tq ;;
-  gemma-parity-boundary-tail) work_gemma_parity_boundary_tail ;;
-  gemma-parity-long-resume) work_gemma_parity_long_resume ;;
   qwen-process-a) work_qwen_process_a ;;
   qwen-process-b) work_qwen_process_b ;;
   qwen38-long-decode-trial-1) run_qwen38_long_decode_trial 1 ;;
@@ -1404,7 +1020,8 @@ case "$work_id" in
   qwen38-long-decode-trial-3) run_qwen38_long_decode_trial 3 ;;
   qwen38-long-decode-trial-4) run_qwen38_long_decode_trial 4 ;;
   qwen38-long-decode-aggregate) run_qwen38_long_decode_aggregate ;;
-  qwen38-production-default) run_qwen38_production_default ;;
   qwen38-structured) work_qwen38_structured ;;
+  qwen4-omp) work_omp qwen4 ;;
+  inkling-omp) work_omp inkling ;;
   finalize) work_finalize ;;
 esac

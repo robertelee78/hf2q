@@ -40,7 +40,7 @@ concurrency:
 
 jobs:
   exact-artifact-cache-lifecycle:
-    name: exact signed artifact · Flash-1214 + Gemma + Qwen + Qwen3.8
+    name: exact signed artifact · Gemma + Qwen + Qwen3.8 + Qwen4 + Inkling + Flash-1214
     runs-on: [self-hosted, macOS, ARM64, hf2q-gates]
     timeout-minutes: 300
     env:
@@ -67,6 +67,11 @@ jobs:
           GEMMA_MODEL_SHA256: ${{ vars.GEMMA4_MODEL_SHA256 }}
           QWEN_MODEL_SHA256: ${{ vars.QWEN36_MODEL_SHA256 }}
           QWEN38_MODEL_SHA256: ${{ vars.QWEN38_MODEL_SHA256 }}
+          QWEN4_MODEL_PATH: ${{ vars.QWEN4_MODEL_PATH }}
+          QWEN4_MODEL_SHA256: ${{ vars.QWEN4_MODEL_SHA256 }}
+          INKLING_MODEL_PATH: ${{ vars.INKLING_MODEL_PATH }}
+          INKLING_MODEL_SHA256: ${{ vars.INKLING_MODEL_SHA256 }}
+          OMP_BIN: ${{ vars.OMP_BIN }}
         run: |
           set -euo pipefail
           OUT_ROOT="$RUNNER_TEMP/cache-lifecycle"
@@ -81,12 +86,12 @@ jobs:
           test -x "$CACHE_RELEASE_HOSTQ"
           [[ "$OUT_ROOT" == /* ]]
           for model in "$GEMMA_MODEL_PATH" "$QWEN_MODEL_PATH" \
-            "$QWEN38_MODEL_PATH"; do
+            "$QWEN38_MODEL_PATH" "$QWEN4_MODEL_PATH" "$INKLING_MODEL_PATH" "$OMP_BIN"; do
             [[ "$model" != *$'\n'* && "$model" != *$'\r'* ]]
             test -f "$model"
           done
           for digest in "$GEMMA_MODEL_SHA256" "$QWEN_MODEL_SHA256" \
-            "$QWEN38_MODEL_SHA256"; do
+            "$QWEN38_MODEL_SHA256" "$QWEN4_MODEL_SHA256" "$INKLING_MODEL_SHA256"; do
             [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
           done
           test "$QWEN38_MODEL_SHA256" = "$ACCEPTED_QWEN38_MODEL_SHA256"
@@ -97,6 +102,11 @@ jobs:
             printf 'GEMMA_MODEL_SHA256=%s\n' "$GEMMA_MODEL_SHA256"
             printf 'QWEN_MODEL_SHA256=%s\n' "$QWEN_MODEL_SHA256"
             printf 'QWEN38_MODEL_SHA256=%s\n' "$QWEN38_MODEL_SHA256"
+            printf 'QWEN4_MODEL=%s\n' "$QWEN4_MODEL_PATH"
+            printf 'QWEN4_MODEL_SHA256=%s\n' "$QWEN4_MODEL_SHA256"
+            printf 'INKLING_MODEL=%s\n' "$INKLING_MODEL_PATH"
+            printf 'INKLING_MODEL_SHA256=%s\n' "$INKLING_MODEL_SHA256"
+            printf 'OMP_BIN=%s\n' "$OMP_BIN"
           } >> "$GITHUB_ENV"
 
       - name: Toolchain
@@ -246,6 +256,7 @@ jobs:
             GEMMA_MODEL_SHA256="$GEMMA_MODEL_SHA256" \
             QWEN_MODEL_SHA256="$QWEN_MODEL_SHA256" \
             QWEN38_MODEL_SHA256="$QWEN38_MODEL_SHA256" \
+            CACHE_RELEASE_REQUIRE_OMP=1 \
             HF2Q_MODEL_VERIFICATION_CACHE_DIR="$RUNNER_TOOL_CACHE/hf2q-model-verification" \
             OUT_ROOT="$OUT_ROOT" \
             scripts/run_agentic_cache_release_gate.sh run
