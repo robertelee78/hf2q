@@ -248,16 +248,19 @@ pub(crate) fn resolve_repository_with_progress(
         spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
         configured_quant, progress, |reference| resolve_hub_gguf_catalog_within(reference, wait),
     ) {
-        Err(error) if error.is::<DownloadError>() => error,
+        Err(error) => error,
         done => return done,
     };
     // Only a missing or damaged file stops a start, not the state of the site.
-    let why = match error.downcast_ref::<DownloadError>() {
-        Some(DownloadError::DownloadFailed { .. }) => "could not be reached",
-        Some(DownloadError::AuthError { .. }) => "refused access",
-        Some(DownloadError::RepoNotFound { .. }) => "does not have this repository",
-        Some(DownloadError::InvalidRepositoryInventory { .. }) => "has no usable file list",
-        _ => return Err(error),
+    let site_trouble = |error: &anyhow::Error| match error.downcast_ref::<DownloadError>()? {
+        DownloadError::DownloadFailed { .. } => Some("could not be reached"),
+        DownloadError::AuthError { .. } => Some("refused access"),
+        DownloadError::RepoNotFound { .. } => Some("does not have this repository"),
+        DownloadError::InvalidRepositoryInventory { .. } => Some("has no usable file list"),
+        _ => None,
+    };
+    let Some(why) = site_trouble(&error) else {
+        return Err(error);
     };
     let Some(cached) = cached else {
         // The set that was served last time.
@@ -277,7 +280,7 @@ pub(crate) fn resolve_repository_with_progress(
         spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
         configured_quant, progress, |_| Ok(cached.clone()),
     ) {
-        Err(again) if again.is::<DownloadError>() => Err(error),
+        Err(again) if site_trouble(&again).is_some() => Err(error),
         done => done,
     }
 }
