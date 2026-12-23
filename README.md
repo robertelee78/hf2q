@@ -1029,20 +1029,21 @@ resolving published `mlx-native 0.11.2`:
   used by the explicitly dispatched `Cache lifecycle` workflow. Model
   qualification is separate from publication: neither ordinary CI nor the
   Release workflow depends on this gate (see [Releasing](docs/RELEASING.md)).
-  It consumes the exact signed
-  standalone candidate, runs Gemma, Qwen, and the Qwen3.8 short/long
-  decode discriminator sequentially under continuous AC and
-  `caffeinate` guards, verifies each GGUF against a protected SHA-256, and
-  emits a source/crate/binary/model-bound qualification manifest for independent
-  verification. Its calibrated four-slot Gemma waves run
-  before the long overlap/lifecycle soak, retain the default latency limits,
-  and bind continuous Nominal/Fair thermal telemetry across every cold, cached,
-  automatic-tool, and tool-result turn; Serious/Critical and invalid telemetry
-  remain outside qualification.
+  It consumes the exact signed standalone candidate and uses it as a user
+  does: Gemma and Qwen3.6 with four agents, cached follow-ups, a restart,
+  cancellation and structured outputs; Qwen3.8 with structured outputs; and
+  Qwen4 and Inkling with one picture, a six-turn omp coding task alone and
+  with four agents, and a restart (`scripts/omp_release_check.py`). It runs
+  them one after another on AC power or in High Power Mode, under `caffeinate`
+  and with the thermal state sampled throughout, verifies each GGUF against a
+  protected SHA-256, and emits a source/crate/binary/model-bound qualification
+  manifest.
   Invoke it with `run` and an executable `CACHE_RELEASE_HOSTQ` queue adapter;
   the workflow reads that adapter from the same-named repository variable.
-  Five separate build tickets precede an immutable plan and thirteen serial
-  model phases. Every build, model phase, and finalization uses a hostq lease
+  Qwen4 and Inkling need `QWEN4_MODEL` and `INKLING_MODEL`, each with its
+  `_SHA256`, and `OMP_BIN`. A local run skips them when these are unset; the
+  workflow requires them. Three separate build tickets precede an immutable plan
+  and seven serial model phases. Every build, model phase, and finalization uses a hostq lease
   with one 540-second clock started before path resolution or authorization.
   An independent guardian owns preflight (including signature/hash/inventory
   checks), canonical work, cleanup, and evidence sealing; authorization never
