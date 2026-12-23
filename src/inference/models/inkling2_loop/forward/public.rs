@@ -14,7 +14,17 @@ impl<'a> Target<'a> {
         projector: Option<&GgufFile>,
         automatic_projector: bool,
     ) -> Result<admission::PublicGeometry> {
-        let plan = admission::reserve_public(d, path, preflight, "info", has_glp, projector, automatic_projector)?;
+        let wide = wide::available(&mut KernelRegistry::new(), d)?;
+        let plan = admission::reserve_public(
+            d,
+            path,
+            preflight,
+            "info",
+            has_glp,
+            projector,
+            automatic_projector,
+            wide,
+        )?;
         Ok(plan.1)
     }
 
@@ -32,6 +42,7 @@ impl<'a> Target<'a> {
         let file = preflight.file;
         let d = worker.device;
         let glp = glp.map(steering::Plan::new).transpose()?;
+        let wide = wide::available(&mut worker.registry.borrow_mut(), d)?;
         let (lease, mut geometry) = admission::reserve_public(
             d,
             path,
@@ -40,6 +51,7 @@ impl<'a> Target<'a> {
             glp.is_some(),
             projector,
             automatic_projector,
+            wide,
         )?;
         let capacity = geometry.capacity;
         let lanes = geometry.slots;
@@ -71,6 +83,13 @@ impl<'a> Target<'a> {
             if rounded != 0 {
                 eprintln!("Inkling: rounded {rounded} small state/controller tensors to BF16.");
             }
+            let graph = graph::Graph::new(
+                d,
+                &mut worker.registry.borrow_mut(),
+                lanes,
+                &shared,
+                glp.as_ref(),
+            )?;
             let bank = Rc::new(Bank {
                 identity: weight_identity.to_owned(),
                 tokenizer_identity: Some(tokenizer_identity.to_owned()),
@@ -78,8 +97,7 @@ impl<'a> Target<'a> {
                 shared,
                 layers,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
-                draft: None,
-                joint: RefCell::default(),
+                graph: RefCell::new(graph),
                 _queue: queue,
             });
             let targets = (0..lanes)

@@ -10,7 +10,7 @@ use crate::inference::models::deepseek4::flash1017::ImageSpan;
 use crate::inference::vision::{
     deepseek41::{prepare, PreparedImage, VisionEncoder, MAX_IMAGE_TOKENS},
     load_image_bytes, parse_image_url,
-    preprocess::validate_decode_dimensions,
+    preprocess::decode_rgb,
 };
 
 pub(crate) const MAX_IMAGES: usize = 4;
@@ -75,8 +75,7 @@ impl PromptImages {
             .context("expected image_url")?;
             let rgb = (|| -> Result<_> {
                 let bytes = load_image_bytes(&parse_image_url(url)?)?;
-                validate_decode_dimensions(&bytes)?;
-                Ok(image::load_from_memory(&bytes)?.into_rgb8())
+                decode_rgb(&bytes)
             })()
             .with_context(|| {
                 format!(

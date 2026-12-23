@@ -5,13 +5,13 @@ use anyhow::{ensure, Context, Result};
 use mlx_native::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice};
 
 use super::AdmittedStandard;
-use crate::inference::glp::standard::{Clamp, Coordinate, Row};
+use crate::inference::glp::standard::{Clamp, Coordinate, Mode, Row};
 
-struct LayerBank {
-    directions: MlxBuffer,
-    probes: Option<MlxBuffer>,
-    biases: MlxBuffer,
-    strengths: MlxBuffer,
+pub(crate) struct LayerBank {
+    pub directions: MlxBuffer,
+    pub probes: Option<MlxBuffer>,
+    pub biases: MlxBuffer,
+    pub strengths: MlxBuffer,
     identity: bool,
 }
 
@@ -19,7 +19,7 @@ pub(crate) struct BoundStandard {
     banks: BTreeMap<u32, LayerBank>,
     rank: u32,
     width: u32,
-    relu: bool,
+    pub relu: bool,
 }
 
 fn upload(device: &MlxDevice, values: &[f32]) -> Result<MlxBuffer> {
@@ -53,14 +53,19 @@ fn upload_bank(device: &MlxDevice, rows: &[Row], rank: usize, width: usize) -> R
 }
 
 impl BoundStandard {
-    pub(super) fn bind(admitted: AdmittedStandard, device: &MlxDevice) -> Result<Self> {
+    pub(crate) fn bind(admitted: &AdmittedStandard, device: &MlxDevice) -> Result<Self> {
         let standard = &admitted.standard;
         let rank = standard.rank as usize;
+        // The kernel subtracts dose * (h . probe - bias) * direction. With a
+        // zero probe, a bias of -1 and the dose negated it adds the direction.
+        let add = standard.mode == Mode::Add;
         let mut banks = BTreeMap::new();
         for (index, rows) in standard.directions.chunks_exact(rank).enumerate() {
             let layer = rows[0].coordinate.layer;
             let directions = upload_bank(device, rows, rank, standard.width)?;
-            let probes = if standard.probes.is_empty() {
+            let probes = if add {
+                Some(upload(device, &vec![0.0; rank * standard.width])?)
+            } else if standard.probes.is_empty() {
                 None
             } else {
                 Some(upload_bank(
@@ -72,6 +77,9 @@ impl BoundStandard {
             };
             let bias_values = (0..standard.rank)
                 .map(|direction| {
+                    if add {
+                        return -1.0;
+                    }
                     standard
                         .layer_biases
                         .get(&Coordinate { layer, direction })
@@ -79,14 +87,15 @@ impl BoundStandard {
                         .unwrap_or(0.0)
                 })
                 .collect::<Vec<_>>();
-            let values = &admitted.strengths[&layer];
+            let sign = if add { -1.0 } else { 1.0 };
+            let values: Vec<f32> = admitted.strengths[&layer].iter().map(|v| sign * v).collect();
             banks.insert(
                 layer,
                 LayerBank {
                     directions,
                     probes,
                     biases: upload(device, &bias_values)?,
-                    strengths: upload(device, values)?,
+                    strengths: upload(device, &values)?,
                     identity: values.iter().all(|value| *value == 0.0),
                 },
             );
@@ -103,6 +112,11 @@ impl BoundStandard {
         self.banks
             .contains_key(&layer)
             .then_some(self.rank as usize)
+    }
+
+    /// What to apply at a layer; nothing where the dose is zero.
+    pub(crate) fn bank(&self, layer: u32) -> Option<&LayerBank> {
+        self.banks.get(&layer).filter(|bank| !bank.identity)
     }
 
     /// Host-known exact zero is safe to skip, but only after full admission.

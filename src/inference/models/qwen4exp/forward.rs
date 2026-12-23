@@ -6,6 +6,7 @@ mod block;
 mod budget;
 mod gpu;
 mod load;
+mod steer;
 
 use super::{
     cache::{Cache, Component, Payload, Stream, Token},
@@ -13,6 +14,7 @@ use super::{
     layout::VOCAB,
     ple,
 };
+use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
@@ -63,6 +65,7 @@ pub struct Graph<'d> {
     blocks: Vec<Block>,
     head: Block,
     draft: Option<Block>,
+    glp: Option<steer::Steering>,
     /// Token rows in the file's own storage type, widened per lookup.
     embedding: Stored,
     table: memmap2::Mmap,
@@ -117,6 +120,12 @@ fn best(logits: &[f32]) -> u32 {
 }
 
 impl Graph<'_> {
+    /// Steer every window from now on.
+    pub(crate) fn steer(&mut self, glp: &AdmittedStandard) -> Result<()> {
+        self.glp = Some(steer::Steering::new(glp, self.gpu.device)?);
+        Ok(())
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
@@ -153,7 +162,8 @@ impl Graph<'_> {
         Ok(())
     }
 
-    fn validate(&self, lane: &Lane<'_>) -> Result<()> {
+    /// Whether `step` can run this lane. Nothing has changed if not.
+    pub fn validate(&self, lane: &Lane<'_>) -> Result<()> {
         let progress = lane.slot.progress();
         let mut cursor = progress.target;
         ensure!(
@@ -205,6 +215,9 @@ impl Graph<'_> {
         let device = self.gpu.device;
         self.scratch.reserve(device, rows, lanes.len())?;
         self.scratch.sheet(device, &spans)?;
+        if let Some(glp) = &self.glp {
+            self.scratch.steering(device, rows, glp.rank)?;
+        }
         let mut embeds = Vec::with_capacity(rows * 2048);
         self.embeddings(lanes, &mut embeds)?;
         self.scratch.write("embeds", 0, &embeds)?;
@@ -270,7 +283,7 @@ impl Graph<'_> {
         let batches = {
             let s = &self.scratch;
             table.gather_lanes(&inputs, stop, || {
-                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0 }
+                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() }
                     .layer(&blocks[0], 0, &mut x)?;
                 pass.send()
             })?
@@ -281,7 +294,7 @@ impl Graph<'_> {
         }
         self.scratch.write("ngram", 0, &ngrams)?;
         let s = &self.scratch;
-        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0 };
+        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() };
         for (layer, block) in blocks.iter().enumerate().skip(1) {
             if layer == PLE_LAYER {
                 run.ngrams(block, &mut x)?;
@@ -500,7 +513,7 @@ impl Graph<'_> {
             let s = &self.scratch;
             let rows = lead.len();
             let mut pass = self.gpu.pass()?;
-            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0 };
+            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() };
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }

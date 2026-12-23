@@ -1,8 +1,9 @@
 //! One worker, no synthetic batch wait. The scheduler counts only committed
-//! tokens. The device may yield between the attention and FFN of any visit.
+//! tokens. A prompt piece may yield between the attention and FFN of any visit; a
+//! writing step is one short piece.
 use super::*;
 use crate::inference::models::inkling2_loop::{
-    forward::{joint, Row},
+    forward::{graph, Row},
     vision,
 };
 use crate::serve::scheduler::{
@@ -13,8 +14,8 @@ use std::{io::Write, task::Poll};
 mod cohort;
 mod projection;
 
-// Attention, FFN and head count as separate stages even when submitted
-// together. The clock limits new work, not GPU completion time.
+// Of a prompt piece, attention, FFN and head count as separate stages even when
+// submitted together. The clock limits new work, not GPU completion time.
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
 
@@ -183,14 +184,31 @@ struct Owner<'a, 'd, 'v, 'f> {
     completed: u64,
 }
 
-struct Service<'w> {
+struct Service {
     start: Instant,
     before: usize,
     prefill: bool,
     is_image: bool,
     stages: usize,
     cap: usize,
-    joint: Option<(&'w joint::Width, usize)>,
+    /// Conversations in the same window of the writing graph.
+    lanes: usize,
+    failed: bool,
+}
+
+impl Service {
+    fn decode(start: Instant, before: usize, lanes: usize) -> Self {
+        Self {
+            start,
+            before,
+            prefill: false,
+            is_image: false,
+            stages: 0,
+            cap: 0,
+            lanes,
+            failed: false,
+        }
+    }
 }
 
 impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
@@ -215,7 +233,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             budget,
             budget / slots as u64,
         );
-        scheduler.set_prefill_chunk_tokens(Target::PREFILL_ROWS as u32);
+        scheduler.set_prefill_chunk_tokens(owners[0].0.prefill_rows() as u32);
         let lanes = owners
             .iter_mut()
             .map(|(target, recovery)| Lane {
@@ -320,29 +338,20 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         Ok(())
     }
 
-    fn service(
-        &mut self,
-        handle: SlotHandle,
-        prefill: bool,
-        cap: usize,
-        end: Instant,
-    ) -> Result<usize> {
+    fn prefill(&mut self, handle: SlotHandle, cap: usize, end: Instant) -> Result<usize> {
         let start = Instant::now();
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let (mut a, mut execution) = lane.active.take().context("missing Inkling lane")?;
         ensure!(
-            a.handle == handle && a.decode.is_none() == prefill,
+            a.handle == handle && a.decode.is_none(),
             "stale Inkling turn"
         );
         let before = execution.target().position();
-        let span = prefill
-            .then(|| {
-                a.job
-                    .projected
-                    .iter()
-                    .find(|s| before < s.start + s.rows.len() / 2304)
-            })
-            .flatten();
+        let span = a
+            .job
+            .projected
+            .iter()
+            .find(|s| before < s.start + s.rows.len() / 2304);
         let is_image = span.is_some_and(|s| before >= s.start);
         let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
             (0, Poll::Pending)
@@ -354,7 +363,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     }
                     let offset = (before - s.start) * 2304;
                     execution.target().begin_image_prefill(&s.rows[offset..])?;
-                } else if prefill {
+                } else {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
@@ -362,9 +371,6 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;
-                } else {
-                    let token = a.next.take().context("missing feedback token")?;
-                    execution.target().begin_row(token, true)?;
                 }
                 a.pending = true;
             }
@@ -378,11 +384,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             Service {
                 start,
                 before,
-                prefill,
+                prefill: true,
                 is_image,
                 stages,
                 cap,
-                joint: None,
+                lanes: 0,
+                failed: false,
             },
         )?;
         Ok(stages)
@@ -393,7 +400,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         mut a: Active<'v>,
         mut execution: Turn<'a, 'd>,
         row: Poll<Option<Row>>,
-        service: Service<'_>,
+        service: Service,
     ) -> Result<()> {
         let Service {
             start,
@@ -402,12 +409,13 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             is_image,
             stages,
             cap,
-            joint,
+            lanes,
+            failed,
         } = service;
         let handle = a.handle;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let mut cancelled = a.job.delivery.cancelled() || self.stopping.load(Relaxed);
-        let mut finished = false;
+        let mut finished = failed;
         a.pending &= row.is_pending();
         if let Poll::Ready(row) = row {
             if !cancelled {
@@ -453,7 +461,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 "{}",
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
                 "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
-                "image":is_image,"joint":joint,"mask_start_end_applied_s":a.decoder.take_mask_interval(),
+                "image":is_image,"lanes":lanes,"mask_start_end_applied_s":a.decoder.take_mask_interval(),
                 "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.delivery.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
             )?;
@@ -525,8 +533,6 @@ fn drive(
     jobs: &mut mpsc::Receiver<Job>,
 ) -> Result<()> {
     let slots = owner.lanes.len();
-    let mut next_decode = 0;
-    let mut owed_prefill = false;
     let mut projection = projection::Queue::default();
     loop {
         projection.reap_waiters(owner.stopping.load(Relaxed));
@@ -583,7 +589,7 @@ fn drive(
             .scheduler
             .step()
             .map_err(|e| anyhow::anyhow!("Inkling schedule failed: {e:?}"))?;
-        let (mut decoders, prefill) = match step {
+        let (decoders, prefill) = match step {
             SchedulerStep::Idle => continue,
             SchedulerStep::Prefill { handle, n_tokens } => (Vec::new(), Some((handle, n_tokens))),
             SchedulerStep::Decode { handles } => (handles, None),
@@ -595,48 +601,23 @@ fn drive(
         };
         owner.round += 1;
         let start = Instant::now();
-        let end = start + QUANTUM;
-        let mut left = STAGES;
-        let has_decoders = !decoders.is_empty();
-        // Finish a deferred prefill slice before starting another Mixed step
-        // if one indivisible decode submission exhausted the last deadline.
-        if has_decoders && !(owed_prefill && prefill.is_some()) {
-            let (reserve, until) = if prefill.is_some() {
-                (STAGES / 2, start + QUANTUM / 2)
-            } else {
-                (0, end)
-            };
-            left -= owner.decode(&mut decoders, &mut next_decode, left - reserve, until)?;
-        }
-        owed_prefill = false;
+        owner.decode(&decoders)?;
         if let Some(first) = prefill {
             let fifo = owner.scheduler.prefill_quanta_fifo();
             ensure!(fifo.first() == Some(&first), "Inkling prefill order drift");
+            // Beside conversations that write, prompts get as long as the
+            // tokens before them took, so neither waits long for the other.
+            let writing = !decoders.is_empty();
+            let end = Instant::now() + if writing { start.elapsed() } else { QUANTUM };
+            let mut left = STAGES;
             let width = fifo.len();
-            owed_prefill = true;
             for (h, _) in fifo {
                 if Instant::now() >= end {
                     break;
                 }
-                // A joined decode cohort can use only one visit per turn.
-                // Don't spend its unused credit on a wide prompt before
-                // returning to the streams that are already generating.
-                let cap = if width > 1 {
-                    1
-                } else if has_decoders {
-                    left.min(2)
-                } else {
-                    left
-                };
-                let used = owner.service(h, true, cap, end)?;
-                left -= used;
-                if used > 0 {
-                    owed_prefill = false;
-                }
+                let cap = if width > 1 { 1 } else { left };
+                left -= owner.prefill(h, cap, end)?;
             }
         }
     }
 }
-
-#[cfg(test)]
-mod proof;
