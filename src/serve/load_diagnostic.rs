@@ -55,7 +55,7 @@ pub enum PublicLoadDiagnostic {
     MissingRequiredTensor(String),
     /// ADR-053: the server's `--glp` vector cannot be used with this model.
     GlpUnsupportedArchitecture(String),
-    GlpUnusable,
+    GlpUnusable(Option<String>),
     LoaderRejected,
     FileMetadataUnavailable,
 }
@@ -72,11 +72,13 @@ impl fmt::Display for PublicLoadDiagnostic {
                 "this server applies a GLP steering vector (--glp), and `{architecture}` models \
                  do not support GLP; serve this model from a server started without --glp"
             ),
-            Self::GlpUnusable => write!(
+            Self::GlpUnusable(Some(reason)) => {
+                write!(formatter, "this server steers with --glp: {reason}")
+            }
+            Self::GlpUnusable(None) => write!(
                 formatter,
-                "this server's GLP steering vector (--glp) cannot be applied to the selected \
-                 model, for example because it was made for a different checkpoint; inspect \
-                 server diagnostics"
+                "this server steers with --glp, and its GLP file cannot be used with the \
+                 selected model; the server log has the reason"
             ),
             Self::LoaderRejected => write!(
                 formatter,
@@ -120,7 +122,7 @@ fn public_glp_diagnostic(error: &GlpLoadError) -> PublicLoadDiagnostic {
         {
             PublicLoadDiagnostic::GlpUnsupportedArchitecture(architecture.clone())
         }
-        _ => PublicLoadDiagnostic::GlpUnusable,
+        _ => PublicLoadDiagnostic::GlpUnusable(error.public_reason().map(str::to_owned)),
     }
 }
 
@@ -148,9 +150,9 @@ mod tests {
             .context("/private/operator/model.gguf"),
         );
         let public = public_hotswap_diagnostic(&unusable);
-        assert_eq!(public, PublicLoadDiagnostic::GlpUnusable);
+        assert_eq!(public, PublicLoadDiagnostic::GlpUnusable(None));
         let text = public.to_string();
-        assert!(text.contains("GLP steering vector (--glp)"), "{text}");
+        assert!(text.contains("steers with --glp"), "{text}");
         assert!(!text.contains("hf_secret") && !text.contains("/private/"), "{text}");
         assert!(private_hotswap_diagnostic(&unusable).contains("repository mismatch"));
 
@@ -175,7 +177,7 @@ mod tests {
         ));
         assert_eq!(
             public_hotswap_diagnostic(&hostile),
-            PublicLoadDiagnostic::GlpUnusable
+            PublicLoadDiagnostic::GlpUnusable(None)
         );
     }
 
