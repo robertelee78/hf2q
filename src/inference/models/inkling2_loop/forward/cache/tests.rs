@@ -49,7 +49,7 @@ fn projected_tiles() -> Result<()> {
     let d = MlxDevice::new()?;
     let worker = Worker::new(&d);
     let path = PathBuf::from(std::env::var("HF2Q_INKLING_C2")?);
-    let (mut targets, mut tower) = Target::load_serving(&worker, &path, 2048, 1, 1, None)?;
+    let (mut targets, mut tower) = Target::load_serving(&worker, &path, 2048, 1, 1, |_| Ok(None))?;
     let mut t = targets.pop().unwrap();
     let pixels: Vec<_> = (0..641 * 319 * 4).map(|i| i as u8).collect();
     let images = [Image {

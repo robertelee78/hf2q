@@ -12,7 +12,8 @@ impl Draft {
         model: &mut Flash1017,
         seeds: [Option<u32>; 4],
         dice: [Option<crate::core::token_noise::Dice>; 4],
-    ) -> Result<[Option<(MlxBuffer, MlxBuffer)>; 4]> {
+        alone: bool,
+    ) -> Result<[Option<Forecast>; 4]> {
         // A second forecast supersedes any unread seed, including on failure.
         if let Some(scratch) = &mut model.encode_scratch {
             scratch.seed = None;
@@ -31,7 +32,7 @@ impl Draft {
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
                 if let Some(token) = first {
-                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot])?);
+                    predictions[slot] = Some(self.predict_at(model, slot, token, dice[slot], alone)?);
                 }
             }
             return Ok(predictions);
@@ -94,7 +95,7 @@ impl Draft {
                         rings,
                         None,
                         Some(&rotary),
-                        HeadOutput::ProposalScratch,
+                        HeadOutput::ProposalScratch { leads: alone },
                         dice[slot],
                         lead.then(|| free.next().expect("reserved attention lead")),
                     )?
@@ -130,7 +131,7 @@ impl Draft {
         for (slot, output) in outputs.into_iter().enumerate() {
             if let Some((invalid, block)) = output {
                 validate_result(&self.weights, &invalid, Some(&block))?;
-                predictions[slot] = Some((block.ids, block.confidence));
+                predictions[slot] = Some(block.forecast()?);
             }
         }
         if let Some((token, _)) = preview {

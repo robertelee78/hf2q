@@ -12,7 +12,7 @@
 //!    whose hook does not match must refuse the file rather than apply it
 //!    somewhere else" — the `*_pre_residual` and `residual_stream_post_layer`
 //!    hooks are different tensors and are NOT interchangeable).
-//! 3. `glp.spec_version` must be 1.
+//! 3. `glp.spec_version` must be 1, or newer without anything version 1 lacks.
 //! 4. `direction.0` is invalid; `direction.N` applies at layer N.
 //! 5. All direction tensors: fp32, 1-D, identical width.
 //! 6. `project` vectors never merge with any other control vector
@@ -440,11 +440,8 @@ impl GlpVector {
         // Gate 3: spec version
         match metadata.get("glp.spec_version") {
             Some(MetaValue::U32(1)) => {}
-            Some(MetaValue::U32(v)) => {
-                return Err(GlpError::Conformance(format!(
-                    "glp.spec_version {v} unsupported (this reader implements 1)"
-                )));
-            }
+            // Newer files are fine here as long as they use nothing newer.
+            Some(MetaValue::U32(_)) => super::standard::support::require_one_direction(bytes)?,
             Some(_) => return Err(GlpError::Malformed("glp.spec_version must be uint32".into())),
             None => {
                 return Err(GlpError::Conformance(

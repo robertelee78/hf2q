@@ -28,7 +28,7 @@ fn image_suffix_and_short_sse() -> Result<()> {
     let span = &prompt.images[0];
     let device = MlxDevice::new()?;
     let worker = Worker::new(&device);
-    let (targets, mut tower) = Target::load_serving(&worker, &path, 512, 2, 2, None)?;
+    let (targets, mut tower) = Target::load_serving(&worker, &path, 512, 2, 2, |_| Ok(None))?;
     let soft = {
         let width = image.width as usize;
         let height = image.height as usize;

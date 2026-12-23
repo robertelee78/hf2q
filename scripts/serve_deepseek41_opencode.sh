@@ -11,8 +11,8 @@
 # HF2Q_DEEPSEEK41_EXECUTION=diagnostic keeps full forward. Joint DSpark needs served.
 # VISION_MODE=on loads only this generation's deepseek41v projector.
 # MMPROJ or --mmproj may assert its path but never enable image serving.
-# GLP=auto or bare --glp selects the pinned checkpoint-bound standard vector;
-# GLP=PATH or --glp PATH overrides it. GLP_ALPHA or --glp-alpha
+# GLP=auto or bare --glp uses the GLP file hf2q tested for Flash-1214; a path,
+# OWNER/REPO or Hugging Face file URL overrides it. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
 # KV_GRAFT or --kv-graft PATH requires served execution and matching --ctx.
 # KV_PERSIST or --kv-persist DIR enables private text prompt checkpoints.
@@ -136,10 +136,7 @@ if [[ -n ${MMPROJ:-} ]]; then
     PLAN+=(--mmproj "$MMPROJ")
 fi
 if [[ ${GLP+x} ]]; then
-    [[ -n $GLP ]] || fail 3 'GLP requires auto or a local path'
-    if [[ $GLP != auto ]]; then
-        [[ -f $GLP && -r $GLP ]] || fail 3 "GLP GGUF not readable: $GLP"
-    fi
+    [[ -n $GLP ]] || fail 3 'GLP requires auto, a path, OWNER/REPO or a Hugging Face file URL'
     PLAN+=("--glp=$GLP")
 fi
 if [[ ${GLP_ALPHA+x} ]]; then

@@ -141,6 +141,8 @@ impl Worker {
                 });
             }
         }
+        let alone = self.adaptive
+            && self.slots.iter().flatten().filter(|s| s.token.is_some()).count() == 1;
         let mut blocks = [Block::default(); 4];
         let mut dice = [None; 4];
         let mut sizes = [0; 4];
@@ -173,24 +175,30 @@ impl Worker {
                     lookup,
                 )?;
                 dice[idx] = slot.decode.dice(&slot.params);
+                if alone {
+                    dice[idx] = dice[idx].map(solo_dice);
+                }
             }
             rows -= 1;
         }
+        let start = std::time::Instant::now();
         if let Some(draft) = &self.draft {
             let seeds = blocks.map(|block| block.seed());
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
-                        self.cohort.predict(draft, seeds, dice)
+                        self.cohort.predict(draft, seeds, dice, alone)
                     })?;
                 for (idx, prediction) in predictions.into_iter().enumerate() {
-                    if let Some((ids, confidence)) = prediction {
+                    if let Some((ids, confidence, leads)) = prediction {
                         let slot = self.slots[idx].as_mut().context("missing draft slot")?;
                         slot.spec.apply_prediction(
                             &mut blocks[idx],
                             draft,
                             ids,
                             confidence,
+                            &leads,
+                            alone,
                             self.adaptive,
                         )?;
                     }
@@ -202,6 +210,7 @@ impl Worker {
                 rows -= block.inputs().len() - 1;
             }
         }
+        let draft_time = start.elapsed();
         let chosen = || {
             self.slots
                 .iter()
@@ -265,6 +274,7 @@ impl Worker {
             indices[count] = idx;
             count += 1;
         }
+        let start = std::time::Instant::now();
         let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
             if let Some((idx, chunk, suffix)) = solo {
                 return self.cohort.encode_solo(idx, chunk, suffix, self.draft.as_ref());
@@ -298,6 +308,12 @@ impl Worker {
                 }
             })
         })?;
+        let verify_time = start.elapsed();
+        for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
+            if let Some(slot) = slot {
+                slot.spec.add_time(draft_time, verify_time);
+            }
+        }
         tracing::debug!(operation, lanes = count, rows = ?sizes, "Flash-1017 transaction");
         Ok(Step {
             sizes,
