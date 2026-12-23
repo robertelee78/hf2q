@@ -81,7 +81,9 @@ impl Worker {
         // one, and a prompt that needs more sits the step out.
         let writing = turn == choice::Turn::Joint && self.slots.iter().flatten().any(|s| s.token.is_some());
         let mut images = if writing { 1 } else { usize::MAX };
-        for i in 0..self.slots.len() {
+        let mut order: [usize; 4] = std::array::from_fn(|i| i);
+        order.sort_by_key(|&i| self.slots[i].as_ref().map(|s| s.arrival));
+        for i in order {
             included[i] = self.slots[i]
                 .as_ref()
                 .is_some_and(|s| turn.includes(i, s.token.is_some()));
