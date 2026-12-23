@@ -620,6 +620,9 @@ fn get_available_space_for_path(path: &std::path::Path) -> Option<u64> {
         }
     };
 
+    // Mount points are absolute, so a relative output matched none of them.
+    let existing = existing.canonicalize().ok()?;
+
     use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
     let mut best: Option<(usize, u64)> = None;
