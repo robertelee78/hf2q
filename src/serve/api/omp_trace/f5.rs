@@ -86,6 +86,7 @@ mod tests {
             replay: ReplayPolicy::CedLastWindow,
             attention: AttentionPrecision::F16,
             flash_attention: true,
+            stored_dense: false,
             output_head: OutputHead::Q8Group64,
             draft: DraftPolicy::Dspark {
                 artifact_sha256: [3; 32], exact_rows: false, adaptive: true, depth: 5,

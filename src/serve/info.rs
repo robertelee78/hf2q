@@ -224,7 +224,7 @@ fn inspect(
     crate::inference::gguf_contract::check_tokenizer(&gguf, &args.model, None)?;
     let requested = operator_settings::requested_context(args.planning.ctx, operator_defaults)
         .map_err(anyhow::Error::msg)?;
-    let context = operator_settings::resolve_context_for_gguf(&gguf, requested)
+    let mut context = operator_settings::resolve_context_for_gguf(&gguf, requested)
         .map_err(anyhow::Error::msg)?;
     validate_family_context_floor(&gguf, context).map_err(anyhow::Error::msg)?;
     let mut engine_mode = operator_settings::resolve_scheduler(&args.planning, operator_defaults)
@@ -338,7 +338,13 @@ fn inspect(
     let engine_config = super::multi_model::EngineConfig {
         engine_mode,
         requested_context: requested,
+        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         kv_cache_budget_bytes: kv_budget.bytes,
+        kv_persist_dir: args.planning.kv_persist_path.clone(),
+        mmproj_path: args.mmproj.clone(),
+        glp_reference: args.glp.clone(),
+        glp_alpha: args.glp_alpha,
+        kv_graft_path: args.kv_graft.clone(),
         ..Default::default()
     };
     let mut fits: Result<()> = Ok(());
@@ -347,14 +353,9 @@ fn inspect(
     let mut glp = None;
     let mut graft = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
-        use crate::inference::models::deepseek4::resource_admission::{CapacitySnapshot, ResourceStatus};
         let report = (|| -> Result<String> {
             // The device that a load would use, when this process may see one.
-            let device = mlx_native::MlxDevice::new();
-            let host = match &device {
-                Ok(device) => CapacitySnapshot::for_device(device)?,
-                Err(_) => CapacitySnapshot::for_info(),
-            };
+            let host = super::load_resource_admission::EmptyHost::new(&gguf, &engine_config)?;
             let mut plan = super::load_resource_admission::plan(
                 &gguf, context.effective_tokens, engine_mode,
                 super::load_resource_admission::AllocationProfile {
@@ -363,37 +364,33 @@ fn inspect(
                 },
                 host.physical_memory_bytes()?,
             )?;
-            let commitment = super::dflash2_policy::preview(&gguf, &engine_config)?.commitment;
-            let charge = |plan: &_| -> Result<_> {
-                Ok(super::load_resource_admission::charge(plan, commitment, 0, &host)?.1)
-            };
+            let mut lowered = None;
+            let mut verdict = None;
             if let Some(Ok((prepared, glp))) = &mut v41 {
-                let plain = super::api::engine_deepseek41::plan_load(
-                    prepared, &mut plan, glp.as_ref(), args.planning.kv_persist_path.is_some(),
-                    kv_budget.bytes,
-                )?;
-                if let Some(plain) = plain {
-                    if plan.assess(&charge(&plan)?)?.status == ResourceStatus::Insufficient {
-                        prepared.without_draft("device-or-ledger-capacity")?;
-                        plan = plain;
-                    }
+                let want = super::api::engine_deepseek41::Request::serving(&engine_config);
+                let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| host.admit(plan))?;
+                plan = fit.plan;
+                lowered = fit.lowered;
+                verdict = Some(fit.refused.map_or(Ok(()), Err));
+                context.effective_tokens = prepared.context;
+                if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
+                    *max_slots = plan.envelope.slots;
                 }
                 v41_vision = prepared.vision_summary(plan.envelope.slots);
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
-            let capacity = charge(&plan)?;
-            fits = if device.is_ok() {
-                super::load_resource_admission::require_fit(&plan, &capacity)
-            } else {
-                plan.refuse_deficit(&capacity)
-            };
+            let capacity = host.capacity(&plan)?;
+            fits = verdict.unwrap_or_else(|| host.admit(&plan));
             let mut text = plan.report(&capacity, kv_budget.bytes)?;
-            if let Err(error) = &device {
+            if let Some(error) = &host.no_metal {
                 text += &format!("Metal: not available to this process ({error})\n");
             }
             if let Some(Ok((prepared, _))) = &v41 {
                 use std::fmt::Write;
                 writeln!(text, "DeepSeek routes: {}", crate::inference::models::route_default::audit_text(&prepared.route_audit()))?;
+                if let Some(lowered) = lowered {
+                    writeln!(text, "Memory: {lowered}")?;
+                }
             }
             Ok(text)
         })();

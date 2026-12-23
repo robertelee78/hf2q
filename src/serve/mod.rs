@@ -4201,12 +4201,19 @@ fn load_and_spawn_on_route(
         api::engine::LoadedModel::Qwen35(q) => q.model.weight_device().cloned(),
         _ => None,
     };
+    let engine_mode = match (&loaded, config.engine_mode) {
+        // The loader may have run fewer slots than the default to fit memory.
+        (api::engine::LoadedModel::Deepseek41(d), api::engine::EngineMode::SlotAware { .. }) => {
+            api::engine::EngineMode::SlotAware { max_slots: d.session.slot_count() as u32 }
+        }
+        (_, mode) => mode,
+    };
     startup_progress::load_stage(startup_progress::LoadStage::WorkerProvisioning);
     let engine = api::engine::Engine::spawn_with_mode(
         loaded,
         config.queue_capacity,
         config.kv_cache_budget_bytes,
-        config.engine_mode,
+        engine_mode,
         // Taken when the worker thread is created: it owns the model from
         // there on, and with it the reservation. A spawn that fails before
         // that leaves the reservation here.
@@ -4801,6 +4808,7 @@ pub fn cmd_serve(
         lcp_resume_budget,
         engine_mode,
         requested_context,
+        slots_by_default: operator_settings::slots_by_default(&args.planning, operator_defaults),
         kv_cache_budget_bytes,
         kv_persist_dir: kv_persist_dir.clone(),
         kv_persist_budget_bytes,
@@ -7970,6 +7978,7 @@ mod tests {
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8020,6 +8029,7 @@ mod tests {
             // SerialFifo default (the ADR-005 byte-equivalent route).
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8064,6 +8074,7 @@ mod tests {
             dwq_overlay_path: None,
             engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
             requested_context: None,
+            slots_by_default: false,
             kv_cache_budget_bytes: None,
             kv_persist_dir: None,
             kv_persist_budget_bytes: 0,
@@ -8140,6 +8151,7 @@ mod tests {
                 // SerialFifo default (the ADR-005 byte-equivalent route).
                 engine_mode: crate::serve::api::engine::EngineMode::SerialFifo,
                 requested_context: None,
+                slots_by_default: false,
                 kv_cache_budget_bytes: None,
                 kv_persist_dir: None,
                 kv_persist_budget_bytes: 0,

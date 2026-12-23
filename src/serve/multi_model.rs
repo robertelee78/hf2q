@@ -177,6 +177,9 @@ pub struct EngineConfig {
     /// Optional operator-requested per-slot context cap. `None` means resolve
     /// each loaded model to the maximum declared in that model's GGUF.
     pub requested_context: Option<crate::serve::operator_settings::RequestedContext>,
+    /// Nobody chose the slot count in `engine_mode`, so a model that does not
+    /// fit in memory with it may run fewer.
+    pub slots_by_default: bool,
     /// Aggregate physical KV-cache budget for SlotAware full-context slots.
     /// Logical context capacity is independent of this value. `None`/zero
     /// preserves the unbounded legacy behavior.
@@ -211,6 +214,7 @@ impl std::fmt::Debug for EngineConfig {
             // assertions see what mode the engine spawn will request.
             .field("engine_mode", &self.engine_mode)
             .field("requested_context", &self.requested_context)
+            .field("slots_by_default", &self.slots_by_default)
             .field("kv_cache_budget_bytes", &self.kv_cache_budget_bytes)
             .field("kv_persist_dir", &self.kv_persist_dir)
             .field("kv_persist_budget_bytes", &self.kv_persist_budget_bytes)
@@ -351,8 +355,8 @@ impl std::fmt::Display for PoolError {
                 budget_bytes,
             } => write!(
                 f,
-                "the model needs {:.1} GB of memory and hf2q may use {:.1} GB on this machine; \
-                 choose a smaller quantization",
+                "the model needs {:.1} GB for its weights and hf2q may use {:.1} GB on this machine; \
+                 choose a smaller quantization, or raise HF2Q_POOL_BUDGET_BYTES if you set it",
                 *handle_bytes as f64 / 1e9,
                 *budget_bytes as f64 / 1e9,
             ),
@@ -378,6 +382,9 @@ pub struct LoadedPool {
     capacity_models: usize,
     /// Maximum sum of `bytes_resident` across the pool.  See module docs.
     memory_budget_bytes: u64,
+    /// Largest model admitted on its own. This is the budget when the user set
+    /// one; the default budget only limits what is kept side by side.
+    sole_model_bytes: u64,
     /// Repo → handle lookup.  O(1) reads.
     entries: HashMap<String, LoadedHandle>,
     /// LRU ordering.  Index 0 is the LRU; the last index is the MRU.
@@ -428,6 +435,7 @@ impl LoadedPool {
         Self {
             capacity_models,
             memory_budget_bytes,
+            sole_model_bytes: memory_budget_bytes,
             entries: HashMap::with_capacity(capacity_models.max(1)),
             lru_order: Vec::with_capacity(capacity_models.max(1)),
             total_resident_bytes: 0,
@@ -444,10 +452,21 @@ impl LoadedPool {
     /// memory yet should still be allowed to fit, the pool's own
     /// accounting determines that).
     pub fn from_hardware(hw: &HardwareProfile) -> Self {
-        Self::with_capacity_and_budget(
-            DEFAULT_POOL_CAPACITY,
-            Self::configured_budget(hw.total_memory_bytes),
-        )
+        let total = hw.total_memory_bytes;
+        let mut pool =
+            Self::with_capacity_and_budget(DEFAULT_POOL_CAPACITY, Self::configured_budget(total));
+        if Self::user_budget().is_none() {
+            // The loader checks the exact need against the host.
+            pool.sole_model_bytes = pool.memory_budget_bytes.max(total - total / 16);
+        }
+        pool
+    }
+
+    /// `HF2Q_POOL_BUDGET_BYTES`, if the user set it. It limits the weights of
+    /// all loaded models; KV caches, prompt scratch and the 2 GiB runtime
+    /// reserve come on top.
+    pub(crate) fn user_budget() -> Option<u64> {
+        std::env::var("HF2Q_POOL_BUDGET_BYTES").ok()?.parse().ok()
     }
 
     pub(super) fn configured_budget(physical_bytes: u64) -> u64 {
@@ -660,11 +679,11 @@ impl LoadedPool {
         if self.capacity_models == 0 {
             return Err(PoolError::ZeroCapacity);
         }
-        if handle.bytes_resident > self.memory_budget_bytes {
+        if handle.bytes_resident > self.sole_model_bytes {
             return Err(PoolError::OversizedHandle {
                 repo_id: handle.repo_id,
                 handle_bytes: handle.bytes_resident,
-                budget_bytes: self.memory_budget_bytes,
+                budget_bytes: self.sole_model_bytes,
             });
         }
 
@@ -692,9 +711,8 @@ impl LoadedPool {
             // Budget pass: evict OTHERS until the bound holds.  The
             // re-inserted entry is now at the MRU end (last index)
             // so the LRU-first eviction loop will not touch it
-            // unless it is the only entry (in which case
-            // `total_resident_bytes <= memory_budget_bytes` already
-            // by the OversizedHandle precheck).
+            // unless it is the only entry, which the OversizedHandle
+            // precheck already admitted on its own.
             self.evict_until_within_budget(&mut evicted, &handle.repo_id);
             return Ok(evicted);
         }
@@ -732,12 +750,8 @@ impl LoadedPool {
             }
         }
 
-        // The OversizedHandle precheck guarantees the post-eviction
-        // budget holds — `handle.bytes_resident <= memory_budget_bytes`
-        // and we evicted until `total_resident_bytes + handle.bytes
-        // <= memory_budget_bytes` OR the pool is empty.  In the
-        // pool-empty case, `0 + handle.bytes <= memory_budget_bytes`
-        // holds by the precheck.
+        // Either the budget holds now, or the pool is empty and the
+        // OversizedHandle precheck admitted this model on its own.
 
         // Insert + push to MRU end.
         self.total_resident_bytes = self
@@ -757,8 +771,7 @@ impl LoadedPool {
             // Find the LRU entry that is NOT the spare.
             let victim_idx = self.lru_order.iter().position(|k| k != spare_repo_id);
             let Some(idx) = victim_idx else {
-                // Only the spare remains; the precheck guaranteed
-                // `spare.bytes <= budget`, so the loop terminates here.
+                // Only the spare remains, admitted on its own.
                 break;
             };
             let victim_key = self.lru_order.remove(idx);
@@ -885,6 +898,10 @@ impl ModelLoader<Engine> for DefaultModelLoader {
     }
 
     fn admission_bytes(&self, path: &Path, config: Option<&EngineConfig>) -> Option<u64> {
+        let gguf = crate::inference::gguf_storage::open(path).ok()?;
+        if gguf.metadata_string("general.architecture") == Some("deepseek41") {
+            return crate::serve::api::engine_deepseek41::resident_weight_bytes(path, config?).ok();
+        }
         crate::serve::dflash2_policy::admission_bytes(path, config)
     }
 
@@ -2294,8 +2311,6 @@ mod tests {
         let order: Vec<&str> = p.iter().map(|h| h.repo_id.as_str()).collect();
         assert_eq!(order, vec!["a/1", "b/2", "c/3"]);
     }
-
-    // --- Display + error formatting ------------------------------------
 
     // ─────────────────────────────────────────────────────────────────
     // HotSwapManager tests — synthetic engine fixture (`MockEngine` is

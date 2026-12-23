@@ -44,7 +44,9 @@ impl Deepseek4Weights {
             if self.compact_decode(&mut registry, group.each_ref().map(String::as_str))? {
                 decode_count += group.len();
             } else {
-                self.compact_group(&group)?;
+                for name in group {
+                    self.compact_group(&[name])?;
+                }
             }
         }
         tracing::info!(
@@ -178,7 +180,7 @@ impl Deepseek4Weights {
     }
 }
 
-fn exact(values: &[f32]) -> bool {
+pub(super) fn exact(values: &[f32]) -> bool {
     values.iter().fold(0u32, |mask, x| mask | x.to_bits()) & 0xffff == 0
 }
 
