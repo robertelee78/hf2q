@@ -181,24 +181,6 @@ fn normalize_name(name: &str) -> String {
         .collect()
 }
 
-/// Validate local and downloaded vectors through the same loader boundary.
-pub fn validate_glp_for_model(
-    glp_path: &Path,
-    model_path: &Path,
-    model: &GgufFile,
-) -> Result<Compatibility> {
-    let vector = GgufFile::open(glp_path).context("open GLP checkpoint metadata")?;
-    let status = CheckpointIdentity::from_gguf(&vector)?
-        .validate_for(&CheckpointIdentity::for_model_path(model_path, model)?)?;
-    if status != Compatibility::Checkpoint {
-        tracing::warn!(
-            ?status,
-            "GLP does not declare a verified checkpoint revision; behavior requires validation"
-        );
-    }
-    Ok(status)
-}
-
 #[cfg(test)]
 #[path = "compatibility_tests.rs"]
 mod tests;

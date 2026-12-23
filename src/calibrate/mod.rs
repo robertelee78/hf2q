@@ -396,8 +396,6 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         None,
     )
     .context("write GLP GGUF")?;
-    crate::inference::glp::validate_glp_for_model(&cfg.out, &cfg.model, &gguf)
-        .context("verify exported GLP checkpoint compatibility")?;
     eprintln!("[calibrate] wrote {}", cfg.out.display());
 
     // ---- canary: zero-dose no-op, then live-dose logit shift -------------

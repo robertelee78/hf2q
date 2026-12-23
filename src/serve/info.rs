@@ -331,9 +331,7 @@ fn inspect(
                     let path = crate::inference::glp::resolve_glp_for_load(
                         reference, &args.model, &architecture,
                     )?;
-                    crate::inference::glp::flash1017::read_policy(
-                        &path, args.glp_alpha, &gguf,
-                    )
+                    crate::inference::glp::flash1017::read_policy(&path, args.glp_alpha)
                 })
                 .transpose()
                 .map_err(|error| {

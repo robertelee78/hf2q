@@ -17,6 +17,7 @@
 pub mod apply;
 pub mod apply_gpu;
 pub mod bind;
+pub(crate) mod checkpoint;
 pub mod compatibility;
 pub mod discovery;
 pub mod envelope;
@@ -30,8 +31,6 @@ pub use apply_gpu::{
     apply_layer_gpu, apply_layer_gpu_in_session, apply_layer_gpu_mhc, apply_layer_gpu_mhc_in_session,
 };
 pub use bind::{BoundGlp, GlpResidualSite};
-pub use compatibility::{validate_glp_for_model, CheckpointIdentity, Compatibility};
-pub use discovery::{
-    resolve_glp, resolve_glp_for_load, GlpLoadError, ResolvedGlp, GLP_SERVING_ARCHITECTURES,
-};
+pub use compatibility::{CheckpointIdentity, Compatibility};
+pub use discovery::{resolve_glp_for_load, GlpLoadError, GLP_SERVING_ARCHITECTURES};
 pub use reader::{GlpError, GlpHookPoint, GlpMode, GlpVector};

@@ -14,7 +14,7 @@ use crate::convert::receipt::{
     receipt_path, ConversionReceipt, ConverterReceipt, ExcludedDsparkReceipt, OutputReceipt,
     PeakChunkBoundReceipt, RemoteSourceReceipt, SourceReceipt, CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
-use crate::inference::glp::{validate_glp_for_model, Compatibility, GlpResidualSite};
+use crate::inference::glp::GlpResidualSite;
 use mlx_native::gguf::GgufFile;
 
 fn model_fixture(path: &PathBuf, with_receipt: bool) {
@@ -105,15 +105,6 @@ fn export_and_check(with_receipt: bool) {
     )
     .unwrap();
 
-    let status = validate_glp_for_model(&output, &model_path, &model).unwrap();
-    assert_eq!(
-        status,
-        if with_receipt {
-            Compatibility::Checkpoint
-        } else {
-            Compatibility::Named
-        }
-    );
     let exported = GgufFile::open(&output).unwrap();
     let identity = CheckpointIdentity::from_gguf(&exported).unwrap();
     assert_eq!(identity, checkpoint);

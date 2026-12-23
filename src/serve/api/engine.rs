@@ -3857,8 +3857,6 @@ impl GemmaLoadedModel {
         // refusal remains for the implemented site.
         if let Some(glp_path) = opts.glp_path.as_ref() {
             let device = ctx.device().clone();
-            crate::inference::glp::validate_glp_for_model(glp_path, model_path, &gguf)
-                .context("GLP checkpoint compatibility")?;
             let vector = crate::inference::glp::GlpVector::load(glp_path)
                 .with_context(|| format!("GLP load: {}", glp_path.display()))?;
             let bound = crate::inference::glp::BoundGlp::bind(

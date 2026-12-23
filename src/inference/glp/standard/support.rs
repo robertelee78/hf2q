@@ -1,0 +1,329 @@
+//! Every reason hf2q cannot run an upstream GLP file on one model, at once.
+use super::wire::{self, Value, Wire};
+use super::{Error, StandardGlp};
+use crate::inference::glp::GlpVector;
+use anyhow::{Context, Result};
+use mlx_native::gguf::GgufFile;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// The parts of a model a GLP file has to fit.
+pub(crate) struct Geometry {
+    pub architecture: String,
+    pub layers: u32,
+    pub hidden: u32,
+    pub streams: u32,
+}
+
+pub(crate) const NOT_STEERED: &str = "hf2q does not steer this model family yet";
+
+impl Geometry {
+    /// Reads configuration metadata only. `None` for a family hf2q does not steer.
+    pub fn of(gguf: &GgufFile) -> Result<Option<Self>> {
+        let architecture = gguf
+            .metadata_string("general.architecture")
+            .context("the model is missing general.architecture")?;
+        let (layers, hidden, streams) = match architecture {
+            "qwen35" | "qwen35moe" => {
+                let config =
+                    crate::inference::models::qwen35::model::Qwen35Model::load_config_only(gguf)?;
+                (config.num_hidden_layers, config.hidden_size, 1)
+            }
+            "gemma4" => {
+                let config = crate::serve::config::Gemma4Config::from_gguf(gguf)?;
+                (
+                    config.num_hidden_layers.try_into()?,
+                    config.hidden_size.try_into()?,
+                    1,
+                )
+            }
+            "deepseek4" | "deepseek41" => {
+                let config =
+                    crate::inference::models::deepseek4::Deepseek4Model::load_config_only(gguf)?;
+                (
+                    config.num_hidden_layers,
+                    config.hidden_size,
+                    config.hyper_connection_count,
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            architecture: architecture.to_owned(),
+            layers,
+            hidden,
+            streams,
+        }))
+    }
+}
+
+fn text<'a>(wire: &'a Wire, key: &str) -> Option<&'a str> {
+    match wire.metadata.get(key) {
+        Some(Value::Str(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn uint(wire: &Wire, key: &str) -> Option<u32> {
+    match wire.metadata.get(key) {
+        Some(Value::U32(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Keys of format versions 1-4 that change or describe the steering.
+const KNOWN: &[&str] = &[
+    "glp.alpha_default",
+    "glp.base_model",
+    "glp.base_revision",
+    "glp.clamp",
+    "glp.clamp_tau",
+    "glp.content_sha256",
+    "glp.contrast",
+    "glp.derived_at",
+    "glp.dir_scales",
+    "glp.dose_cos",
+    "glp.hook_point",
+    "glp.layer_biases",
+    "glp.layer_ids_zero_based",
+    "glp.layer_scales",
+    "glp.layer_taus",
+    "glp.method",
+    "glp.mode",
+    "glp.orientation_margin",
+    "glp.orthonormal",
+    "glp.probe_sha256",
+    "glp.rank",
+    "glp.resid_norm_median",
+    "glp.spec_version",
+    "glp.stream_convention",
+    "glp.structure",
+    "glp.validation",
+];
+
+/// What no hf2q engine implements, whatever the model.
+fn unimplemented(wire: &Wire) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for key in ["glp.preserve_norm", "controlvector.preserve_norm"] {
+        if !matches!(wire.metadata.get(key), None | Some(Value::Bool(false))) {
+            reasons.push(format!("{key} (restoring the original norm)"));
+        }
+    }
+    for key in ["glp.clamp_tau", "glp.layer_taus"] {
+        if wire.metadata.contains_key(key) {
+            reasons.push(format!("{key} (clamp thresholds)"));
+        }
+    }
+    if let Some(version) = uint(wire, "glp.spec_version").filter(|version| *version > 4) {
+        let new: Vec<_> = wire
+            .metadata
+            .keys()
+            .filter(|key| key.starts_with("glp.") && !KNOWN.contains(&key.as_str()))
+            .map(String::as_str)
+            .collect();
+        reasons.push(format!(
+            "format version {version} (new keys: {})",
+            new.join(", ")
+        ));
+    }
+    reasons
+}
+
+fn neutral_scales(values: &str) -> bool {
+    values.split(',').all(|entry| {
+        entry
+            .rsplit(':')
+            .next()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            == Some(1.0)
+    })
+}
+
+/// What the plain one-direction engines (every family but Flash) lack.
+fn beyond_one_direction(wire: &Wire) -> Vec<String> {
+    let mut reasons = unimplemented(wire);
+    if let Some(rank) = uint(wire, "glp.rank").filter(|rank| *rank != 1) {
+        reasons.push(format!("glp.rank={rank} (several directions per layer)"));
+    }
+    if wire
+        .tensors
+        .iter()
+        .any(|tensor| tensor.name.starts_with("probe."))
+    {
+        reasons.push("probe tensors (oblique projection)".into());
+    }
+    if let Some(clamp) = text(wire, "glp.clamp").filter(|clamp| *clamp != "none") {
+        reasons.push(format!("glp.clamp={clamp}"));
+    }
+    if wire.metadata.contains_key("glp.layer_biases") {
+        reasons.push("glp.layer_biases".into());
+    }
+    for key in ["glp.dir_scales", "glp.layer_scales"] {
+        if text(wire, key).is_some_and(|values| !neutral_scales(values)) {
+            reasons.push(format!("{key} (separate doses)"));
+        }
+    }
+    reasons
+}
+
+/// Guards the one-direction reader itself, for files newer than version 1.
+pub(crate) fn require_one_direction(bytes: &[u8]) -> Result<(), Error> {
+    let reasons = beyond_one_direction(&wire::parse(bytes)?);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    super::fail(format!(
+        "this GLP file needs features hf2q lacks here: {}",
+        reasons.join("; ")
+    ))
+}
+
+/// Do the tensors still have the bytes the publisher hashed? Hashes cover the
+/// directions, then the probes. Some publishers hash only the directions; that
+/// is enough when a separate probe hash covers the rest.
+fn damage(bytes: &[u8], wire: &Wire) -> Option<String> {
+    let mut rows: BTreeMap<(bool, u32, u32), &[u8]> = BTreeMap::new();
+    for tensor in &wire.tensors {
+        let (kind, position) = tensor.name.split_once('.')?;
+        let (layer, direction) = position.split_once('.').unwrap_or((position, "0"));
+        let key = (
+            kind == "probe",
+            layer.parse().ok()?,
+            direction.parse().ok()?,
+        );
+        rows.insert(key, &bytes[tensor.start..tensor.end]);
+    }
+    let hash = |keep: &dyn Fn(bool) -> bool| {
+        let mut hash = Sha256::new();
+        rows.iter()
+            .filter(|((probe, ..), _)| keep(*probe))
+            .for_each(|(_, raw)| hash.update(raw));
+        hex::encode(hash.finalize())
+    };
+    let declared = |key| text(wire, key).map(str::to_ascii_lowercase);
+    let probes = declared("glp.probe_sha256");
+    if probes
+        .as_ref()
+        .is_some_and(|declared| *declared != hash(&|probe| probe))
+    {
+        return Some("damaged file: the probes do not match glp.probe_sha256".into());
+    }
+    let content = declared("glp.content_sha256")?;
+    let intact =
+        content == hash(&|_| true) || (probes.is_some() && content == hash(&|probe| !probe));
+    (!intact).then(|| "damaged file: the directions do not match glp.content_sha256".into())
+}
+
+/// Empty when hf2q can run the file on this model. Errors only when the bytes
+/// are not a readable GLP container at all.
+pub(crate) fn problems(bytes: &[u8], model: &Geometry) -> Result<Vec<String>> {
+    let wire = wire::parse(bytes)?;
+    let flash = model.architecture == "deepseek41";
+    let mut reasons = if flash {
+        unimplemented(&wire)
+    } else {
+        beyond_one_direction(&wire)
+    };
+
+    let hook = text(&wire, "glp.hook_point").unwrap_or("undeclared");
+    let hooks: &[&str] = match model.architecture.as_str() {
+        "deepseek41" => &["hc_fold_pre_engram"],
+        "gemma4" => &["residual_stream_post_layer"],
+        _ => &["residual_stream_post_layer", "ffn_out_pre_residual"],
+    };
+    if !hooks.contains(&hook) {
+        reasons.push(format!(
+            "glp.hook_point={hook} (this model steers at {})",
+            hooks.join(" or ")
+        ));
+    }
+    let mode = text(&wire, "glp.mode").unwrap_or("add");
+    let residual_streams = if hook == "residual_stream_post_layer" {
+        model.streams
+    } else {
+        1
+    };
+    if mode == "add" && (flash || residual_streams > 1) {
+        reasons.push("glp.mode=add".into());
+    }
+    let stream = text(&wire, "glp.stream_convention");
+    let width = wire.tensors[0].width as u64;
+    let hidden = u64::from(model.hidden);
+    let runs = match stream {
+        None => true,
+        Some("mean") => flash || residual_streams == 1,
+        Some("single" | "concat") => !flash && residual_streams == 1,
+        Some("per_stream") => !flash,
+        Some(_) => false,
+    };
+    if !runs {
+        reasons.push(format!("glp.stream_convention={}", stream.unwrap_or("")));
+    }
+    if width != hidden && (flash || width != hidden * u64::from(residual_streams)) {
+        reasons.push(format!(
+            "directions of {width} values (this model has {hidden} per token)"
+        ));
+    }
+    let outside: std::collections::BTreeSet<_> = wire
+        .tensors
+        .iter()
+        .filter_map(|tensor| tensor.name.strip_prefix("direction."))
+        .filter_map(|position| position.split('.').next()?.parse::<u32>().ok())
+        .filter(|layer| *layer == 0 || *layer >= model.layers)
+        .collect();
+    if !outside.is_empty() {
+        let outside: Vec<_> = outside.iter().map(u32::to_string).collect();
+        reasons.push(format!(
+            "directions for layer {} (hf2q steers layers 1 to {})",
+            outside.join(", "),
+            model.layers - 1
+        ));
+    }
+    reasons.extend(damage(bytes, &wire));
+    // The strict readers stop at their first complaint, so they only speak when
+    // nothing above already explains it.
+    if reasons.is_empty() {
+        let error = if flash {
+            StandardGlp::from_bytes(bytes).err()
+        } else {
+            GlpVector::from_bytes(bytes).err()
+        };
+        reasons.extend(error.map(|error| error.to_string()));
+    }
+    Ok(reasons)
+}
+
+pub(crate) enum Base {
+    /// The file names no real model: nothing, "unknown", or a local build.
+    Unnamed,
+    Named(Vec<String>),
+}
+
+/// The model the publisher says the file was made for.
+pub(crate) fn declared_base(bytes: &[u8]) -> Result<Base> {
+    let wire = wire::parse(bytes)?;
+    let zeros = |value: &str| !value.is_empty() && value.bytes().all(|b| b == b'0');
+    let local = text(&wire, "general.base_model.0.organization") == Some("local")
+        || text(&wire, "general.base_model.0.version").is_some_and(zeros);
+    let names: Vec<_> = [
+        "general.base_model.0.repo_url",
+        "general.base_model.0.name",
+        "glp.base_model",
+    ]
+    .iter()
+    .filter_map(|key| text(&wire, key))
+    .map(|value| {
+        value
+            .trim()
+            .trim_end_matches('/')
+            .trim_start_matches("https://huggingface.co/")
+            .to_owned()
+    })
+    .filter(|value| !value.is_empty() && value != "unknown")
+    .collect();
+    Ok(if local || names.is_empty() {
+        Base::Unnamed
+    } else {
+        Base::Named(names)
+    })
+}
