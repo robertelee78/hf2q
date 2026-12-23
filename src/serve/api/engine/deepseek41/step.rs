@@ -109,6 +109,11 @@ impl Worker {
         let start = std::time::Instant::now();
         if let Some(draft) = &self.draft {
             let seeds = blocks.map(|block| block.seed());
+            let live = (0..4)
+                .filter(|&i| {
+                    included[i] && self.slots[i].as_ref().is_some_and(|s| s.token.is_some())
+                })
+                .count();
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
@@ -123,6 +128,7 @@ impl Worker {
                             ids,
                             confidence,
                             self.adaptive,
+                            live,
                         )?;
                     }
                 }

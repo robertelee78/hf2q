@@ -261,7 +261,7 @@ pub(super) fn run(
             if adaptive {
                 let confidence = confidence.as_logical_slice::<f32>()?;
                 ensure!(confidence.len() == k, "DSpark confidence block changed");
-                depth = super::super::policy::choose(&confidence[..depth]);
+                depth = super::super::policy::choose(&confidence[..depth], 1);
             }
             for (dst, &id) in inputs[1..][..depth].iter_mut().zip(&ids[1..]) {
                 *dst = id.try_into()?;

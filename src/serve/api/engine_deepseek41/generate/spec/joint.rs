@@ -75,6 +75,7 @@ impl JointSpec {
         ids: MlxBuffer,
         confidence: MlxBuffer,
         adaptive: bool,
+        live: usize,
     ) -> Result<()> {
         let k = draft.block_size().min(5);
         let ids = ids.as_logical_slice::<i32>()?;
@@ -85,7 +86,7 @@ impl JointSpec {
         if adaptive {
             let confidence = confidence.as_logical_slice::<f32>()?;
             ensure!(confidence.len() == k, "DSpark confidence block changed");
-            block.depth = policy::choose(&confidence[..block.depth]);
+            block.depth = policy::choose(&confidence[..block.depth], live);
         }
         for (dst, &id) in block.ids[1..][..block.depth].iter_mut().zip(&ids[1..]) {
             *dst = id.try_into()?;

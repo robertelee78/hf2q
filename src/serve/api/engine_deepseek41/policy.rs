@@ -5,6 +5,9 @@ use std::time::Duration;
 
 // M5 Ultra, ms for one whole drafted round with 0..5 guesses (ADR-066 R1).
 const COST: [f32; 6] = [22.8, 26.4, 30.3, 34.1, 38.7, 42.9];
+// With three or four agents a guess lengthens everyone's shared round. Price
+// each at this share of a round without guesses (ADR-066 R1).
+const SHARED_GUESS: f32 = 0.35;
 
 pub(super) struct PlainCost {
     ms: f32,
@@ -33,16 +36,24 @@ impl PlainCost {
     }
 }
 
-/// Best expected tokens per millisecond for one round. `odds` are the log odds
+/// Best expected tokens per unit of round time. `odds` are the log odds
 /// that the target draws each guess, given that it drew every earlier one.
-pub(super) fn choose(odds: &[f32]) -> usize {
+/// `live` counts the agents decoding in this round.
+pub(super) fn choose(odds: &[f32], live: usize) -> usize {
+    let cost = |guesses: usize| {
+        if live >= 3 {
+            1. + SHARED_GUESS * guesses as f32
+        } else {
+            COST[guesses] / COST[0]
+        }
+    };
     let mut tokens = 1.;
     let mut survival = 1.;
-    let (mut best, mut depth) = (1. / COST[0], 0);
+    let (mut best, mut depth) = (1., 0);
     for (i, &x) in odds.iter().enumerate() {
         survival /= 1. + (-x).exp();
         tokens += survival;
-        let rate = tokens / COST[i + 1];
+        let rate = tokens / cost(i + 1);
         if rate > best {
             (best, depth) = (rate, i + 1);
         }
@@ -96,9 +107,9 @@ mod tests {
     use super::*;
     #[test]
     fn width_stops_at_low_confidence_and_ignores_unreached_tail() {
-        assert_eq!(choose(&[-10.; 5]), 0);
-        assert_eq!(choose(&[10., 10., -10., 10., 10.]), 2);
-        assert_eq!(choose(&[10.; 5]), 5);
+        assert_eq!(choose(&[-10.; 5], 1), 0);
+        assert_eq!(choose(&[10., 10., -10., 10., 10.], 1), 2);
+        assert_eq!(choose(&[10.; 5], 1), 5);
     }
     #[test]
     fn probes_back_off_and_recover_without_retaining_request_history() {
