@@ -9,7 +9,7 @@ use crate::convert::receipt::{
     CONVERSION_RECEIPT_SCHEMA_VERSION,
 };
 use crate::core::paired_artifact::{PairArtifactError, PairLock};
-use crate::core::split_artifact::filesystem::{Directory, OpenedFile};
+use crate::core::split_artifact::filesystem::{Directory, Identity, OpenedFile};
 use crate::core::split_artifact::{
     is_split_document_path, logical_key, validate_generation, validate_name,
     BundleFileRecord, SplitArtifactError, SplitBundleManifest, SplitBundlePublication,
@@ -118,6 +118,8 @@ pub(crate) struct GenerationWorkspace {
     logical: Directory,
     stage: Directory,
     final_path: PathBuf,
+    /// The output as it was when the conversion started.
+    replaces: Option<Identity>,
     published: Cell<bool>,
     _lock: PairLock,
 }
@@ -141,6 +143,7 @@ impl GenerationWorkspace {
     pub(crate) fn create(output: &Path) -> Result<Self> {
         let (parent, output_name, lock) = lock_output(output)?;
         remove_unfinished(&parent, &output_name, true)?;
+        let replaces = optional(parent.open_file(&output_name))?.map(|file| file.identity);
         let store = parent.ensure_child(SPLIT_GENERATIONS_DIR)?;
         let logical = store.ensure_child(&logical_key(&output_name)?)?;
         let transaction_id = uuid::Uuid::new_v4().to_string();
@@ -154,6 +157,7 @@ impl GenerationWorkspace {
             store,
             logical,
             stage,
+            replaces,
             published: Cell::new(false),
             _lock: lock,
         })
@@ -283,9 +287,6 @@ impl GenerationWorkspace {
         no_clobber: bool,
     ) -> Result<PublishedSplitBundle> {
         self.validate_namespace()?;
-        if no_clobber && current_generation(&self.parent, &self.output_name)?.is_some() {
-            return Err(SplitPublicationError::Conflict(self.output.clone()));
-        }
         prepared.manifest.validate()?;
         self.validate_member(&prepared.member, &self.stage)?;
         let declared: HashMap<_, _> = prepared
@@ -365,9 +366,36 @@ impl GenerationWorkspace {
         let descriptor = format!("{DESCRIPTOR}{}", self.transaction_id);
         self.logical.create_file(&descriptor, &bytes)?;
         self.logical.sync()?;
+        // Replace only the output that was there at the start, never a file
+        // that appeared or changed since.
+        if let Some(before) = &self.replaces {
+            let now = self.parent.open_file(&self.output_name).map(|file| file.identity);
+            if !now.is_ok_and(|now| {
+                now.same_inode(before)
+                    && (now.bytes, now.modified) == (before.bytes, before.modified)
+            }) {
+                return Err(invalid(format!(
+                    "{} changed during the conversion and was not replaced",
+                    self.output.display()
+                )));
+            }
+        }
         // The only commit. Until this rename the set is unfinished.
         self.logical
-            .rename(&descriptor, &self.parent, &self.output_name, no_clobber)?;
+            .rename(
+                &descriptor,
+                &self.parent,
+                &self.output_name,
+                no_clobber || self.replaces.is_none(),
+            )
+            .map_err(|error| match error {
+                SplitArtifactError::Io { source, .. }
+                    if source.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    SplitPublicationError::Conflict(self.output.clone())
+                }
+                error => error.into(),
+            })?;
         self.published.set(true);
         self.parent
             .sync()
@@ -439,15 +467,22 @@ fn optional<T>(found: Result<T, SplitArtifactError>) -> Result<Option<T>> {
     }
 }
 
-/// Only these names are ever removed; `.tmp` is a receipt being written.
+/// Only these names are ever removed: shards, companions, and the temporary
+/// file (`.tmp` and six letters or digits) a receipt is written through.
 fn written_by_hf2q(name: &str) -> bool {
     let shard = name
         .strip_prefix("model-")
         .and_then(|name| name.strip_suffix(".gguf"))
         .and_then(|name| name.split_once("-of-"))
-        .is_some_and(|(n, of)| (n.to_owned() + of).bytes().all(|byte| byte.is_ascii_digit()));
+        .and_then(|(n, count)| Some((n.parse::<u32>().ok()?, count.parse::<u32>().ok()?)))
+        .is_some_and(|(n, count)| {
+            (1..=count).contains(&n) && name == format!("model-{n:05}-of-{count:05}.gguf")
+        });
+    let temporary = name.strip_prefix(".tmp").is_some_and(|random| {
+        random.len() == 6 && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
     shard
-        || name.starts_with(".tmp")
+        || temporary
         || matches!(
             name,
             super::split_conversion::PROJECTOR

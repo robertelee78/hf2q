@@ -606,21 +606,7 @@ pub fn check_disk_preflight(
 /// to find the matching mount point. `None` means capacity could not be
 /// established and exact transfer admission must fail closed.
 fn get_available_space_for_path(path: &std::path::Path) -> Option<u64> {
-    // Walk up to an existing ancestor
-    let existing = {
-        let mut p = std::path::absolute(path).ok()?;
-        loop {
-            if p.exists() {
-                break p;
-            }
-            match p.parent() {
-                Some(parent) => p = parent.to_path_buf(),
-                None => break std::path::PathBuf::from("/"),
-            }
-        }
-    };
-
-    let existing = existing.canonicalize().ok()?;
+    let existing = existing_ancestor(path)?.canonicalize().ok()?;
 
     use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
@@ -1243,27 +1229,33 @@ fn resolve_url(
     Ok(url)
 }
 
-/// Whether a resolved file lies in the Hugging Face cache that holds
-/// `repository_cache`. Newer `hf` versions keep large files in one `blobs`
-/// folder shared by all repositories.
+/// Whether a resolved file belongs to the cached repository: it lies in the
+/// repository's folder, which may be a link to another drive, or in the
+/// `blobs` folder beside it that newer `hf` versions share between
+/// repositories. `repository_cache` is the path inside the cache.
 pub(crate) fn in_hub_cache(repository_cache: &Path, blob: &Path) -> bool {
-    repository_cache
-        .canonicalize()
-        .is_ok_and(|repository| repository.parent().is_some_and(|cache| blob.starts_with(cache)))
+    [repository_cache.to_path_buf(), repository_cache.with_file_name("blobs")]
+        .iter()
+        .any(|root| root.canonicalize().is_ok_and(|root| blob.starts_with(root)))
 }
 
 /// Refuse a cache snapshot with a link that leads out of the cache. Any other
 /// directory is the user's own, and may link wherever they like.
 pub(crate) fn check_snapshot_links(directory: &Path) -> std::io::Result<()> {
-    let directory = directory.canonicalize()?;
-    let repository = directory.ancestors().find(|path| {
-        path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("models--"))
+    let named = std::path::absolute(directory)?;
+    let resolved = directory.canonicalize()?;
+    let repository = [&named, &resolved].into_iter().find_map(|directory| {
+        directory
+            .ancestors()
+            .find(|path| {
+                path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("models--"))
+            })
+            .filter(|path| directory.starts_with(path.join("snapshots")))
     });
-    let Some(repository) = repository.filter(|path| directory.starts_with(path.join("snapshots")))
-    else {
+    let Some(repository) = repository else {
         return Ok(());
     };
-    let mut pending = vec![directory.clone()];
+    let mut pending = vec![resolved.clone()];
     while let Some(directory) = pending.pop() {
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
@@ -2747,15 +2739,9 @@ fn same_filesystem(_left: &Path, _right: &Path) -> bool {
     false
 }
 
-fn existing_ancestor(path: &Path) -> Option<&Path> {
-    let mut current = Some(path);
-    while let Some(candidate) = current {
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        current = candidate.parent();
-    }
-    None
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    path.ancestors().find(|path| path.exists()).map(Path::to_path_buf)
 }
 
 pub(crate) fn is_drafter(filename: &str) -> bool {
