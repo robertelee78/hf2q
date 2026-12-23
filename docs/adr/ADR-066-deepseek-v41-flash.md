@@ -1175,20 +1175,32 @@ because mlx-native 0.29.50 accepts those kernels only there.
   for the overlapping previous transaction. Slot arenas, recovery cuts, vision,
   the drafter, GLP and grafts are charged separately.
 - The former 24 GiB load allowance was the packed second copies of tensors.
-  They are now charged as resident weights, from the tensors of the file.
+  They are charged as resident weights, from the tensors of the file. The stored
+  form of a replaced matrix is not mapped, so it is not charged.
 - OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
   20%). **Open:** section M asks for 30 minutes of real work without swap growth
-  or memory-pressure warning before a smaller reserve is accepted. That run has
-  not been done.
-- UD-Q4_K_XL with its drafter at 1M and four slots: 370.0 GB of 515.4 GB.
-  Without a drafter the same setting needs 358.3 GB, formerly 426.8 GB of
-  439.8 GB.
-- If the defaults do not fit, context goes to 512K, 256K, 128K, then slots to
-  2 and 1, all before drafting is dropped. Values the user set are never changed.
-  Last, the packed second copies are left out: the file's own tensors are used,
-  which is slower. Every reduction is printed. The ISTA-DASLab IQ1_S body then
-  needs 114.6 GB for one slot at 128K on a 128 GiB Mac (calculated, not run),
-  below the 116.0 GB budget and the 115.4 GB Metal working set.
+  or memory-pressure warning before a smaller reserve is accepted. That run on
+  the M5 Max has not been done.
+- UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
+  Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
+  tokens: all wired memory on the host, other programs included, peaked at
+  353.6 GB. Four of four hidden numbers were found and swap did not grow.
+- If the defaults do not fit, hf2q tries contexts of 512K, 256K and 128K at the
+  chosen slots, then the same contexts at two slots and at one, all before
+  drafting is dropped. Values the user set are never changed. Last, the packed
+  copies are left out and the file's own dense matrices are used. Every
+  reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
+  512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
+- Why stored and not packed on that Mac, measured on the M5 Ultra without a
+  drafter: packed decodes 43-45 tok/s and wires 129.6 GB in all, stored 39-43
+  tok/s and 116.4-116.8 GB. The packed form takes 3 bytes per weight, not one,
+  because long prompts read BF16 and single tokens read MXFP8. The drafter
+  needs 8.5 GB more and does not fit either way.
+- The fast and the plain graph do not give the same greedy text on this file:
+  three of four answers part within 75 to 310 characters, both coherent. They
+  use different attention and head precision.
+- A model larger than the default pool budget (80% of memory) loads alone if it
+  fits. Only a budget set with `HF2Q_POOL_BUDGET_BYTES` refuses it.
 
 Former four-slot capacity policy: `hf2q info` and the loader use the same measured
 reference on a 512 GiB Apple M5 Ultra, C9a lossless 1214 text, served
