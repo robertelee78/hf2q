@@ -3584,6 +3584,8 @@ Acceptance:
 - Messages such as "host plan unavailable" and "unexpected type Discriminant(4)" are replaced by the underlying reason.
 - Startup says in one line which speed route is active and, when it is not the fastest, why.
 - A file with damaged weights is still refused.
+- `info` works on a Hugging Face cache path, which is a symbolic link, with and without `--mmproj`. Today the pair lock fails there with "too many levels of symbolic links" for every family except Flash-1214.
+- A drafter is recognised by its tensors. Today a drafter whose file name lacks `dspark` is ignored.
 
 Repository ownership: hf2q.
 
@@ -3753,6 +3755,8 @@ Acceptance:
 - Kernels that use the Metal tensor API are checked for availability first, in both known failure cases: macOS older than 26, and a GPU outside the Metal 4 family. Either falls back to a portable kernel.
 - A fine-tune with the same shape gets the same fast routes, including drafting where a drafter is available.
 - Too little memory reduces slots or context visibly, or refuses with the numbers. It never fails later under load.
+- The scratch reserve is measured and sized to need. Today the default 1M context with four slots reserves about 92 GB. On the 512 GB M5 Ultra that refuses five public sets that are otherwise readable (OpenferenceLabs Q4_K_M, Q5_K_M and Q6_K; freakyskittle Q4_K_M and Q4_K_S), and it drops drafting when a vision file is added to Unsloth UD-Q4_K_XL, which cuts decode from about 110 to 50 tok/s.
+- When memory is short, context or slots are reduced before drafting is dropped. With the default settings, UD-Q4_K_XL plus a vision file keeps drafting on the M5 Ultra.
 
 Repository ownership: hf2q.
 
@@ -3781,7 +3785,7 @@ Repository ownership: hf2q/integration owner.
 
 Validation: An independent reader rebuilds the record from the commit and checks the signature and hash.
 
-Predecessors: R1, R2, R3, R4, R5, R6, R7, R8, R10, R12, G6r, G6s, M2; the profile-implementation part of C10 and Q2c; cross-ADR predecessors ADR-069 A1, A2, P1, F4 and the implementation part of C3, and ADR-070 A1, G6, D4, I2, I5 and the implementation part of C3.
+Predecessors: R1, R2, R3, R4, R5, R6, R7, R8, R10, R12, G6r, G6s, M2; the profile-implementation part of C10 and Q2c; cross-ADR predecessors ADR-069 A1, A2, P1, F4 and the implementation part of C3, and ADR-070 A1, A2, G6, D4, I2, I5 and the implementation part of C3.
 
 Priority: High.
 
@@ -3795,7 +3799,7 @@ Requirement: R11 is the only publisher of v0.1.40. It MUST NOT publish until ADR
 
 Acceptance:
 
-- Before approval, the owner gets a plain list of everything users would expect to work that is refused, slower or needs a special setting.
+- Before approval, the owner gets a plain list of everything users would expect to work that is refused, slower or needs a special setting. Known on 2026-12-22 for Flash-1214: vision files in the DwarfStar and Baekpica layouts, three magnitudedev sets that use I8 tensors, the t8star set that uses an I64 tensor, the mxxm-t and peasantsmith sets that rename required metadata, and two shardiolabs sets with a missing shard.
 - On the signed candidate, each family passes one ordinary-use run: clean install, download by name, a renamed local file, text without extras, drafter and vision files found when present, bare `--glp` with the family's tested default, `--glp` with a named file, tools in a resumed omp conversation, cancel and restart, and a fine-tuned checkpoint. No enabling flag is needed.
 - `info`, `serve`, `generate` and the launcher behave as documented for each family.
 - Main's runtime sources equal the R13 candidate's, every final receipt names its binary hash, and the published binary has that hash.
