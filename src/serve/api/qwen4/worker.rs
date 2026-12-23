@@ -80,10 +80,12 @@ impl<'d> Lane<'d> {
     /// and a single row. A kernel that does not build stops the start, and the
     /// first request does not wait for the compiler.
     fn warm(&mut self, context: usize, stop: &AtomicBool) -> Result<()> {
-        let long = 2100.min(self.table.charge().envelope.tokens).min(context / 2);
+        let ahead = PROPOSALS.min(context.saturating_sub(2));
+        let most = self.table.charge().envelope.tokens.min(context - ahead - 1);
+        let long = most.min(2100);
         let mut cache = self.conversations.blank(self.device, long + 32)?;
         let mut start = 0;
-        for (rows, proposed) in [(long, 0), (1 + PROPOSALS, PROPOSALS), (1, 0)] {
+        for (rows, proposed) in [(long, 0), (1 + ahead, ahead), (1, 0)] {
             let tokens: Vec<_> = (start as u32..(start + rows) as u32)
                 .map(|at| Token {
                     id: 0,

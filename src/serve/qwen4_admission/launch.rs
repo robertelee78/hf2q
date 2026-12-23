@@ -160,9 +160,13 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget::from_bytes(0),
         ..Default::default()
     };
-    let companions::Found { files, mut notes } = open(&args.model, None)?;
+    let companions::Found { files, .. } = open(&args.model, None)?;
+    let mut notes = Vec::new();
     let fixed = Fixed { context: true, slots: true };
     let (files, decision, reservation) = fit(files, &args.model, &config, fixed, &mut notes)?;
+    for note in notes {
+        eprintln!("{note}");
+    }
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let body = serde_json::json!({
         "model":"qwen4exp", "messages":[{"role":"user","content":prompt}],
