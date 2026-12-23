@@ -83,7 +83,7 @@ mod apple {
             Ok(CString::new(self.0.path().as_os_str().as_bytes())?)
         }
 
-        pub(crate) fn plan(&self) -> Result<VideoPlan> {
+        pub(crate) fn plan(&self, most: usize) -> Result<VideoPlan> {
             let mut v = Video::default();
             let path = self.path()?;
             // SAFETY: both pointers are valid for this synchronous call.
@@ -91,7 +91,7 @@ mod apple {
                 unsafe { hf2q_video_open(path.as_ptr(), &mut v) },
                 "macOS cannot play this video; send an MP4 or QuickTime file with H.264 or HEVC"
             );
-            VideoPlan::new((v.width, v.height), v.duration, v.fps)
+            VideoPlan::new((v.width, v.height), v.duration, v.fps, most)
         }
 
         pub(crate) fn read(
@@ -127,7 +127,7 @@ mod apple {
 
 #[cfg(not(target_os = "macos"))]
 impl File {
-    pub(crate) fn plan(&self) -> Result<VideoPlan> {
+    pub(crate) fn plan(&self, _: usize) -> Result<VideoPlan> {
         anyhow::bail!("video needs macOS")
     }
     pub(crate) fn read(

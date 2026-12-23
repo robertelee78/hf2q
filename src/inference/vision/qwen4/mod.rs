@@ -28,6 +28,16 @@ use crate::models::vit::qwen4::{Dimensions, Projector};
 pub(crate) use processor::{Grid, ImagePlan, Prepared, VideoPlan};
 use processor::{PATCH, PATCH_WIDTH};
 
+/// Memory the encoder uses per patch of a picture: about 24 results as wide as
+/// its state, one as wide as its feed-forward layer.
+pub(crate) const PATCH_BYTES: u64 = 4 * (24 * 1152 + 4304);
+
+/// The most patches one picture may have on a machine with this much memory.
+/// Larger pictures are scaled down, as those over the model's own limit are.
+pub(crate) fn largest_picture(physical: u64) -> usize {
+    ((physical / 32 / PATCH_BYTES) as usize).min(processor::IMAGE_PATCHES)
+}
+
 /// A weight and its bias.
 type Pair = [MlxBuffer; 2];
 
@@ -109,7 +119,6 @@ impl Pass<'_> {
             },
         )?;
         self.encoder.memory_barrier();
-        let out = self.out(m, n)?;
         bert_bias_add_into(
             self.encoder,
             self.registry,
@@ -118,10 +127,10 @@ impl Pass<'_> {
             bias,
             m as u32,
             n as u32,
-            &out,
+            &product,
         )?;
         self.encoder.memory_barrier();
-        Ok(out)
+        Ok(product)
     }
 
     fn norm(&mut self, x: &MlxBuffer, [scale, bias]: &Pair) -> Result<MlxBuffer> {
@@ -220,16 +229,15 @@ impl Pass<'_> {
         let state = self.add(state, &x)?;
         let x = self.norm(&state, &block.norm2)?;
         let x = self.linear(&x, &block.up)?;
-        let out = self.out(x.shape()[0], x.shape()[1])?;
         dispatch_gelu(
             self.encoder,
             self.registry,
             self.device.metal_device(),
             &x,
-            &out,
+            &x,
         )?;
         self.encoder.memory_barrier();
-        let x = self.linear(&out, &block.down)?;
+        let x = self.linear(&x, &block.down)?;
         self.add(&state, &x)
     }
 }

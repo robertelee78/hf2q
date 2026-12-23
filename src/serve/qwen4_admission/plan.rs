@@ -191,6 +191,8 @@ pub(super) struct Profile<'a> {
     pub context: usize,
     pub slots: u32,
     pub kv_limit: Option<u64>,
+    /// Decoded pictures and the encoder's memory for the largest one.
+    pub media: u64,
     pub stash: u64,
 }
 
@@ -245,7 +247,7 @@ impl Profile<'_> {
         let logits = logits_bytes(envelope.tokens, page);
         let provisional = Provisional {
             graph_scratch: 2 << 30,
-            media_workspace: 512 << 20,
+            media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             stash: self.stash,

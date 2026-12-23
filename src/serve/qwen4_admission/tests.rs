@@ -37,6 +37,7 @@ fn synthetic<'a>(table: &'a ple::Descriptor, cache: &'a cache::Plan) -> Candidat
             context: 8192,
             slots: 4,
             kv_limit: None,
+            media: 512 << 20,
             stash: 0,
         },
     }

@@ -20,6 +20,9 @@ use std::{
 /// Decoded pixels one request may hold while it waits for the encoder.
 const HELD: usize = 512 << 20;
 
+/// The projector's identity and the patches one picture may have.
+pub(crate) type Projection = ([u8; 32], usize);
+
 enum Plan {
     Image(ImagePlan),
     Video(VideoPlan),
@@ -33,15 +36,15 @@ impl Plan {
         }
     }
 
-    fn open(data: &str, video: bool) -> Result<(Self, Prepared)> {
+    fn open(data: &str, video: bool, most: usize) -> Result<(Self, Prepared)> {
         let bytes = STANDARD.decode(data).context("not valid base64")?;
         if video {
             let file = File::new(&bytes)?;
-            let plan = file.plan()?;
+            let plan = file.plan(most)?;
             let pixels = plan.prepare(&file)?;
             Ok((Self::Video(plan), pixels))
         } else {
-            let plan = ImagePlan::new(&bytes)?;
+            let plan = ImagePlan::new(&bytes, most)?;
             let pixels = plan.prepare(&bytes)?;
             Ok((Self::Image(plan), pixels))
         }
@@ -52,12 +55,14 @@ pub(crate) struct Source {
     /// Digest of the picture and of everything that shapes its features.
     id: [u8; 32],
     data: String,
+    /// Patches one picture may have here.
+    most: usize,
     plan: Arc<Plan>,
     pixels: Mutex<Option<Prepared>>,
 }
 
 impl Source {
-    fn new(part: &Part<'_>, projector: [u8; 32], held: &mut usize) -> Result<Self> {
+    fn new(part: &Part<'_>, (projector, most): Projection, held: &mut usize) -> Result<Self> {
         static SEEN: LazyLock<Mutex<HashMap<[u8; 32], Arc<Plan>>>> = LazyLock::new(Mutex::default);
         let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
         let (kind, data) = part
@@ -75,7 +80,7 @@ impl Source {
         let (plan, pixels) = if let Some(plan) = known {
             (plan, None)
         } else {
-            let (plan, pixels) = Plan::open(data, part.video)
+            let (plan, pixels) = Plan::open(data, part.video, most)
                 .with_context(|| format!("cannot read this {kind} file"))?;
             let plan = Arc::new(plan);
             let mut seen = seen();
@@ -89,6 +94,7 @@ impl Source {
         Ok(Self {
             id,
             data: data.to_owned(),
+            most,
             plan,
             pixels: Mutex::new(pixels),
         })
@@ -102,7 +108,7 @@ impl Source {
         let mut held = self.pixels.lock().unwrap_or_else(PoisonError::into_inner);
         match held.take() {
             Some(pixels) => Ok(pixels),
-            None => Ok(Plan::open(&self.data, self.video())?.1),
+            None => Ok(Plan::open(&self.data, self.video(), self.most)?.1),
         }
     }
 
@@ -128,7 +134,7 @@ pub(crate) struct Media {
 impl Media {
     pub(super) fn open(
         parts: &[Part<'_>],
-        projector: Option<[u8; 32]>,
+        projector: Option<Projection>,
     ) -> Result<Self, ApiError> {
         if parts.is_empty() {
             return Ok(Self::default());

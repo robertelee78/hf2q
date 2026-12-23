@@ -283,6 +283,10 @@ fn admit(
     let stash = config
         .slot_spill_budget_bytes
         .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
+    let media = files.projector().map_or(0, |_| {
+        use crate::inference::vision::qwen4::{largest_picture, PATCH_BYTES};
+        (512 << 20) + largest_picture(physical) as u64 * PATCH_BYTES
+    });
     let mut last = None;
     for (context, slots) in attempts(
         context.effective_tokens as usize,
@@ -300,6 +304,7 @@ fn admit(
                 context,
                 slots,
                 kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
+                media,
                 stash,
             },
         };

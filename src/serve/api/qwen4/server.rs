@@ -184,7 +184,10 @@ async fn deferred(
             source.catalog[index].context,
             &source.state.config,
             &source.vocab,
-            source.catalog[index].files.projector().map(|p| p.identity()),
+            source.catalog[index].files.projector().map(|p| {
+                let memory = source.state.hardware.total_memory_bytes;
+                (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
+            }),
         )?;
         Ok::<_, ApiError>((index, req))
     })

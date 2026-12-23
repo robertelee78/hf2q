@@ -7,7 +7,8 @@ use super::resize::Resize;
 
 pub(super) const PATCH: usize = 16;
 pub(super) const PATCH_WIDTH: usize = 3 * 2 * PATCH * PATCH;
-const IMAGE_PIXELS: usize = 16_777_216;
+pub(super) const IMAGE_PATCHES: usize = 65_536;
+const IMAGE_PIXELS: usize = IMAGE_PATCHES * PATCH * PATCH;
 const VIDEO_PIXELS: usize = 25_165_824;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +62,8 @@ impl Prepared {
     }
 }
 
-fn grid(width: u32, height: u32, padded: usize) -> Result<Grid> {
+/// `most` limits the patches of one picture.
+fn grid(width: u32, height: u32, padded: usize, most: usize) -> Result<Grid> {
     let w = width as usize;
     let h = height as usize;
     ensure!(
@@ -73,6 +75,7 @@ fn grid(width: u32, height: u32, padded: usize) -> Result<Grid> {
     } else {
         (4096, VIDEO_PIXELS)
     };
+    let max = max.min(padded * most * PATCH * PATCH);
     let align = |x: usize| (x as f64 / 32.).round_ties_even() as usize * 32;
     let (mut rh, mut rw) = (align(h), align(w));
     let pixels = padded * h * w;
@@ -104,7 +107,7 @@ pub(crate) struct ImagePlan {
 }
 
 impl ImagePlan {
-    pub(crate) fn new(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn new(bytes: &[u8], most: usize) -> Result<Self> {
         ensure!(
             bytes.len() <= super::super::MAX_ENCODED_IMAGE_BYTES,
             "the image file is too large"
@@ -112,7 +115,7 @@ impl ImagePlan {
         let size = super::super::preprocess::validate_decode_dimensions(bytes)?;
         Ok(Self {
             size,
-            grid: grid(size.0, size.1, 1)?,
+            grid: grid(size.0, size.1, 1, most)?,
         })
     }
 
@@ -139,7 +142,7 @@ pub(crate) struct VideoPlan {
 }
 
 impl VideoPlan {
-    pub(crate) fn new(size: (u32, u32), duration: f64, fps: f64) -> Result<Self> {
+    pub(crate) fn new(size: (u32, u32), duration: f64, fps: f64, most: usize) -> Result<Self> {
         ensure!(
             duration.is_finite() && duration > 0. && fps.is_finite() && fps > 0.,
             "the video has no frames"
@@ -161,7 +164,7 @@ impl VideoPlan {
             .collect();
         Ok(Self {
             size,
-            grid: grid(size.0, size.1, k.next_multiple_of(2))?,
+            grid: grid(size.0, size.1, k.next_multiple_of(2), most)?,
             // The middle of a frame is safe from rounding.
             times: indices.iter().map(|i| (i + 0.5) / fps).collect(),
             timestamps,

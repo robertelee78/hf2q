@@ -201,7 +201,7 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-    projector: Option<[u8; 32]>,
+    projector: Option<media::Projection>,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;
     let mut req: ChatCompletionRequest =
