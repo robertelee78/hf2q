@@ -473,12 +473,12 @@ pub(crate) fn build_moe_ffn_layer_gpu_batched_route_into(
         !weights.experts.has_affine(),
         "batched MoE layer {layer_idx} does not support DWQ affine expert overlays"
     );
-    if route == MoeExpertRoute::LiveTiles {
+    if route == MoeExpertRoute::LiveTiles && weights.takes_live_tiles() {
         return super::moe_live_tiles_fused::build_moe_ffn_layer_live_tiles_into(
             enc, device, registry, x, weights, shape, residual, out, rows, layer_idx, route_mask,
         );
     }
-    let staged_m8 = route == MoeExpertRoute::StagedM8;
+    let staged_m8 = route != MoeExpertRoute::Matvec;
     if staged_m8 {
         ensure!(
             matches!(shape.num_experts_per_tok, 1 | 6 | 8)

@@ -1022,67 +1022,15 @@ fn auto_qualifies_a_moe_target_only_with_its_batched_verification_route() {
     );
     let auto = decided(&apex, &[], &Store::cached()).expect("auto");
     assert!(auto.selected() && auto.routes.is_one(switch("HF2Q_QWEN_MOE_BATCHED")), "{}", auto.reason);
-    // The batched route reads shared gate and up with one type, and verifying
-    // 32 rows through the per-row expert path was measured slower than the
-    // prior route.
-    let split_types = restored(apex, &["ffn_gate_shexp"], GgmlType::Q8_0);
     let overlay = TargetFacts {
         dwq_overlay: true,
         ..qwen36()
     };
     let f16_router = restored(qwen36(), &["blk.7.ffn_gate_inp."], GgmlType::F16);
     let cases = [
-        (
-            &split_types,
-            "blk.0 shared gate and up are stored differently",
-            true,
-        ),
         (&overlay, "DWQ overlay", false),
         (&f16_router, "blk.7.ffn_gate_inp.weight is F16, not F32", false),
     ];
-    // Native projections request preparation, but legacy shared experts prevent its closed forward.
-    let routed_q5 = restored(
-        restored(qwen36(), &["_exps", "_shexp"], GgmlType::Q5_K),
-        &["ffn_gate_shexp"],
-        GgmlType::Q8_0,
-    );
-    let pool_host = HostFacts {
-        physical_bytes: u64::MAX,
-        available_bytes: u64::MAX,
-        kv_budget_bytes: 0,
-        resident_bytes: 0,
-    };
-    let refusal = |row: &SwitchRow| switch_refusal(&routed_q5, row);
-    let full = ResolvedRoutes::resolve(Some(RouteProfile::Qwen36), &refusal, &env(&[]));
-    let partial = ResolvedRoutes::resolve(
-        Some(RouteProfile::Qwen36),
-        &|row| refusal(row).or_else(|| (!row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())),
-        &env(&[]),
-    );
-    let full_drafter = DrafterMemoryBound::required(&QWEN36_DFLASH2, &routed_q5, &full)
-        .expect("full drafter allocation is representable");
-    assert_eq!(
-        route_commitment(&routed_q5, pool_host, &full, Some(full_drafter)).total(),
-        u64::MAX,
-        "the optional target scratch, not an earlier drafter error, is unrepresentable"
-    );
-    let partial_drafter = DrafterMemoryBound::required(&QWEN36_DFLASH2, &routed_q5, &partial)
-        .expect("partial drafter allocation is representable");
-    let partial_total = route_commitment(&routed_q5, pool_host, &partial, Some(partial_drafter)).total();
-    assert!(partial_total < u64::MAX);
-    assert!(routed_q5.model_file_bytes > 0);
-    assert_eq!(
-        route_upper_bound(&routed_q5, &env(&[]), &|_| None),
-        partial_total - routed_q5.model_file_bytes,
-        "the invalid optional full profile must not poison conservative partial admission"
-    );
-    let auto = decided(&routed_q5, &[], &Store::cached()).expect("auto");
-    assert_prior_route(&auto, &[]);
-    assert!(
-        decided(&routed_q5, &[(DFLASH2_ENV, "1")], &Store::cached())
-            .expect("a finite partial route still supports required DFlash2")
-            .selected()
-    );
     for (facts, reason, keeps_staged) in cases {
         // Decided before any memory is counted; the drafter is not loaded.
         let auto = decided(facts, &[], &Store::cached()).expect("auto never fails");

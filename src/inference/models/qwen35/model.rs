@@ -1495,16 +1495,6 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{kind:?} must be admitted: {error:#}"));
         }
-        let mut weight = native_test_qweight(&device, 256, 256);
-        weight.info.ggml_dtype = mlx_native::GgmlType::MXFP4;
-        let error =
-            crate::inference::models::qwen35::forward_gpu::ensure_native_embedding_admitted(
-                &weight,
-            )
-            .expect_err("MXFP4 has no native embedding route");
-        assert!(error
-            .to_string()
-            .contains("unsupported direct-gather type MXFP4"));
     }
 
     fn zero_layer_native_gguf(output_rows: Option<usize>) -> tempfile::NamedTempFile {

@@ -9607,7 +9607,9 @@ impl Qwen35Model {
                             "layer {i}: staged expert route requires native shared storage and canonical completed planes"
                         );
                     }
-                    if let Some((registry, encoder)) = shared_live_tile_preparation.as_mut() {
+                    if let Some((registry, encoder)) =
+                        shared_live_tile_preparation.as_mut().filter(|_| moe_gpu.takes_live_tiles())
+                    {
                         moe_gpu.live_tiles = Some(moe_gpu.prepare_live_tiles(
                             encoder,
                             registry,

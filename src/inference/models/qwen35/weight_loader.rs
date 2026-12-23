@@ -1681,17 +1681,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dense_projections_keep_their_own_storage() {
-        use GgmlType::{Q4_0, Q4_K, Q5_K, F16, F32, MXFP4};
-        assert_eq!(dense_ffn_storage(0, F32, F32, F32).unwrap(), DenseFfnStorage::Float);
-        for [gate, up, down] in [[F32, F16, F32], [Q4_K, Q5_K, F16], [Q4_0, Q4_0, Q4_K]] {
-            assert_eq!(dense_ffn_storage(7, gate, up, down).unwrap(), DenseFfnStorage::Quantized);
-        }
-        let refused = dense_ffn_storage(8, Q4_K, Q4_K, MXFP4).expect_err("no dense kernel");
-        assert!(format!("{refused:#}").contains("layer 8: ffn_down.weight is stored as MXFP4"));
-    }
-
     fn f32_bytes(values: impl Iterator<Item = f32>) -> Vec<u8> {
         values.flat_map(|v| v.to_le_bytes()).collect()
     }

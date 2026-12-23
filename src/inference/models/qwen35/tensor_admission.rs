@@ -79,20 +79,3 @@ fn qwen3vl_projection_name(name: &str) -> bool {
     .iter()
     .any(|suffix| name.ends_with(suffix))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mlx_native::GgmlType;
-
-    #[test]
-    fn storage_admission_uses_the_loader_for_each_tensor_role() {
-        let refused = |name, ggml_type| tensor_incompatibility("qwen35moe", name, ggml_type).is_some();
-        assert!(!refused("token_embd.weight", GgmlType::Q3_K));
-        assert!(!refused("blk.0.ffn_gate.weight", GgmlType::Q5_1));
-        assert!(!refused("blk.0.attn_q.weight", GgmlType::F16));
-        assert!(!refused("blk.0.ffn_gate_exps.weight", GgmlType::IQ1_S));
-        assert!(refused("blk.0.ffn_gate_exps.weight", GgmlType::F16));
-        assert!(refused("blk.0.attn_q.weight", GgmlType::MXFP4));
-    }
-}

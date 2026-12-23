@@ -597,6 +597,20 @@ impl MoeFfnWeightsGpuQ {
         })
     }
 
+    /// Whether the live-tile kernels read this layer's storage: one type for
+    /// routed gate and up, and a shared expert with planes of its own. Any
+    /// other layer runs the staged route.
+    pub(crate) fn takes_live_tiles(&self) -> bool {
+        self.ggml_type_gate == self.ggml_type_up
+            && matches!(
+                self.dense_storage,
+                MoeDenseStorage::Native {
+                    shared_gate_up: GgmlType::Q4_K | GgmlType::Q6_K,
+                    shared_down: GgmlType::Q4_K | GgmlType::Q6_K,
+                }
+            )
+    }
+
     /// The shared expert's one-expert planes and this device's register-path
     /// probe, for the live-tile route.
     pub(crate) fn prepare_live_tiles(

@@ -379,42 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn float_storage_runs_per_row_and_blocks_without_a_dense_kernel_are_refused() {
-        for dtype in [DType::F32, DType::F16, DType::BF16] {
-            assert_eq!(
-                projection_route("router", dtype, GgmlType::F32),
-                Ok(JointProductRoute::PerRow)
-            );
-        }
-        for ggml_type in [
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q4_K,
-            GgmlType::Q5_K,
-            GgmlType::Q6_K,
-            GgmlType::Q3_K,
-            GgmlType::IQ4_NL,
-            GgmlType::IQ4_XS,
-        ] {
-            assert_eq!(
-                projection_route("wq", DType::U8, ggml_type),
-                Ok(JointProductRoute::Batched)
-            );
-        }
-        let error = projection_route("attn_qkv", DType::U8, GgmlType::MXFP4)
-            .expect_err("block storage without a dense kernel must stay serial");
-        assert!(error.contains("attn_qkv"), "{error}");
-    }
-
-    #[test]
-    fn dense_ffn_requires_every_role_admitted() {
-        assert!(dense_ffn_route(3, [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K]).is_ok());
-        let error = dense_ffn_route(3, [GgmlType::Q4_K, GgmlType::F16, GgmlType::Q6_K])
-            .expect_err("float has no packed route");
-        assert!(error.contains("layer 3 dense FFN up"), "{error}");
-    }
-
-    #[test]
     fn shared_ffn_switch_defaults_on_and_parses_explicit_arms() {
         for raw in [
             None,

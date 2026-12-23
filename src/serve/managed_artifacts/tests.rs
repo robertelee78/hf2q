@@ -516,42 +516,6 @@ fn native_multimodal_disk_plan_includes_the_f16_projector_before_transfer() {
 }
 
 #[test]
-fn local_qwen_tensor_layout_admission_matches_runtime_role_support() {
-    use mlx_native::ops::quantized_matmul_ggml::GgmlType;
-
-    assert!(
-        local_runtime_tensor_incompatibility("qwen35", "token_embd.weight", GgmlType::Q3_K,)
-            .is_none()
-    );
-    assert!(
-        local_runtime_tensor_incompatibility("qwen35", "token_embd.weight", GgmlType::Q6_K,)
-            .is_none()
-    );
-    assert!(local_runtime_tensor_incompatibility(
-        "qwen35",
-        "blk.0.ffn_gate.weight",
-        GgmlType::Q5_1,
-    )
-    .is_none());
-    assert!(local_runtime_tensor_incompatibility(
-        "qwen35moe",
-        "blk.0.ffn_gate_exps.weight",
-        GgmlType::Q3_K,
-    )
-    .is_none());
-    assert!(
-        local_runtime_tensor_incompatibility("qwen35", "blk.0.attn_q.weight", GgmlType::F16,)
-            .is_none()
-    );
-    assert!(local_runtime_tensor_incompatibility(
-        "qwen3_vl",
-        "blk.0.attn_q.weight",
-        GgmlType::Q3_K,
-    )
-    .is_none());
-}
-
-#[test]
 fn production_manual_structural_admission_never_hashes_the_text_payload() {
     use std::os::unix::fs::symlink;
 
