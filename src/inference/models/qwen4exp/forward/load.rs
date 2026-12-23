@@ -110,6 +110,11 @@ fn mapped_bytes(stored: &Stored, rows: usize, page: usize) -> usize {
     (rows * stored.row_bytes + stored.offset(0) as usize % page).next_multiple_of(page)
 }
 
+/// Whether gate and up are rows of one tensor, which is then mapped once.
+fn joined(experts: &Experts) -> bool {
+    experts.gate.name == experts.up.name
+}
+
 impl Plan {
     fn new(files: &Files, dtype: DType, only: Option<&[usize]>) -> Result<Self> {
         let g = files.geometry();
@@ -141,10 +146,12 @@ impl Plan {
             }
             let experts = layout::experts(files, layer)?;
             if native && experts.packed() {
-                let bytes = [&experts.gate, &experts.up, &experts.down]
-                    .map(|b| mapped_bytes(&b.stored, experts.count * b.stride, page));
-                plan.bytes += bytes.iter().sum::<usize>();
-                plan.largest = plan.largest.max(bytes.into_iter().max().unwrap_or(0));
+                let up = (!joined(&experts)).then_some(&experts.up);
+                for b in [&experts.gate, &experts.down].into_iter().chain(up) {
+                    let bytes = mapped_bytes(&b.stored, experts.count * b.stride, page);
+                    plan.bytes += bytes;
+                    plan.largest = plan.largest.max(bytes);
+                }
                 plan.items.push(Item {
                     layer,
                     key: "",
@@ -338,10 +345,10 @@ impl Source {
     }
 
     fn blocks(&self, device: &MlxDevice, e: &Experts) -> Result<Blocks> {
-        let map = |bank: &ExpertBank| -> Result<Quantized> {
+        let load = |bank: &ExpertBank| self.files.text().load_tensor_mapped(&bank.name, device);
+        let view = |bank: &ExpertBank, whole: &MlxBuffer| {
             let row = bank.stored.row_bytes;
-            let whole = self.files.text().load_tensor_mapped(&bank.name, device)?;
-            Ok(Quantized {
+            Quantized {
                 blocks: whole.slice_view(
                     (bank.first * row) as u64,
                     whole.data_byte_len() - bank.first * row,
@@ -350,12 +357,17 @@ impl Source {
                 stride: (bank.stride * row) as u64,
                 rows: bank.rows as u32,
                 width: bank.stored.width as u32,
-            })
+            }
         };
+        let gate = load(&e.gate)?;
         Ok(Blocks {
-            gate: map(&e.gate)?,
-            up: map(&e.up)?,
-            down: map(&e.down)?,
+            up: if joined(e) {
+                view(&e.up, &gate)
+            } else {
+                view(&e.up, &load(&e.up)?)
+            },
+            gate: view(&e.gate, &gate),
+            down: view(&e.down, &load(&e.down)?),
         })
     }
 }

@@ -10,7 +10,7 @@ use half::bf16;
 use mlx_native::gguf::{test_only_dequantize, MetadataValue as V};
 use mlx_native::{GgmlType, GgufFile};
 use sha2::{Digest, Sha256};
-use std::{fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
+use std::{fs::File, os::unix::fs::{FileExt, MetadataExt}, path::Path, sync::Arc};
 
 pub(crate) struct Gguf {
     header: GgufFile,
@@ -34,13 +34,22 @@ impl Gguf {
         Ok(Self { header, shards })
     }
 
-    /// Identify weights by the tensor inventory and by samples of every
-    /// payload. A renamed or re-described file keeps its identity.
+    /// Identify weights by the tensor inventory, samples of every payload and
+    /// the n-gram lookup. Reading everything would delay each start, so a file
+    /// that was edited in place is told apart by its size, inode and time. A
+    /// renamed file keeps its identity; a copy only misses the saved caches.
     pub fn weights_identity(&self) -> Result<[u8; 32]> {
         const SAMPLE: usize = 4096;
         let mut names = self.tensor_names();
         names.sort_unstable();
         let mut hash = Sha256::new();
+        for shard in &self.shards {
+            let m = shard.metadata()?;
+            hash.update(format!("{} {} {}.{};", m.len(), m.ino(), m.mtime(), m.mtime_nsec()));
+        }
+        for key in super::ple::CONTROLS {
+            hash.update(format!("{:?};", self.metadata(key)));
+        }
         let mut sample = [0; SAMPLE];
         for name in names {
             let info = self.tensor_info(name).context("GGUF directory")?;
