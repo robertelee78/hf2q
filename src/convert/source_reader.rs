@@ -48,6 +48,7 @@ mod deepseek41;
 mod bytes;
 mod dspark;
 pub(crate) mod inkling2_loop;
+pub(crate) mod shards;
 pub use bytes::RawSourceBytes;
 pub use deepseek41::{RawScaleView, RawSourceTensorView};
 
