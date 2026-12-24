@@ -34,6 +34,7 @@ use crate::inference::models::deepseek4::{
     resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
+use crate::serve::kv_persist::SaveWarning;
 use crate::serve::{
     deepseek_encoding::DeepseekEncoding,
     gpu::GpuContext,
@@ -93,8 +94,10 @@ pub(super) fn save_prompt(
     save: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     supervisor.run("deepseek41_prompt_save", PROMPT_IO_TIMEOUT, || {
-        if let Err(error) = save() {
-            tracing::warn!(%error, "DeepSeek-V4.1 prompt checkpoint not saved");
+        static WARNING: SaveWarning = SaveWarning::new();
+        match save() {
+            Ok(()) => WARNING.saved(),
+            Err(error) => WARNING.failed(&format_args!("{error:#}")),
         }
         Ok(())
     })

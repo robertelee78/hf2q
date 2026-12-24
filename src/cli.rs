@@ -396,7 +396,8 @@ pub struct SetupArgs {
     pub serve_max_slots: Option<u32>,
 
     /// Default disk ceiling for persistent KV data. Accepts bytes or units
-    /// such as `32GiB`; `0` means no explicit ceiling.
+    /// such as `32GiB`; `0` means no limit. Without it hf2q uses at most
+    /// 64 GiB, less on a small disk.
     #[arg(long, value_name = "SIZE")]
     pub serve_kv_persist_budget: Option<String>,
 
@@ -1800,15 +1801,17 @@ pub struct ServePlanningArgs {
 
     /// Directory for persistent KV recovery and writeback. Serve creates and
     /// scans it before model load; info only previews the path. Omit this flag
-    /// to disable disk persistence. Qwen 3.5, 3.6 and 3.8 do not save yet with
-    /// the default scheduler.
+    /// to disable disk persistence. Gemma 4 and Qwen 3.5, 3.6 and 3.8 do not
+    /// save yet with the default scheduler.
     #[arg(long = "kv-persist", value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
     pub kv_persist_path: Option<PathBuf>,
 
     /// Disk ceiling for data written under --kv-persist. Overrides
     /// `[serve] kv_persist_budget` and accepts bytes or units such as `32GiB`.
-    /// `0` or omission means no explicit ceiling. This is independent of the
-    /// in-memory --kv-cache-budget.
+    /// `0` means no limit. Without it hf2q uses at most 64 GiB, and never more
+    /// than half of the free disk space plus what PATH already holds. Older
+    /// conversations go first. This is independent of the in-memory
+    /// --kv-cache-budget.
     #[arg(long, value_name = "SIZE", requires = "kv_persist_path")]
     pub kv_persist_budget: Option<String>,
 

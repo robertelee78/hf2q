@@ -125,7 +125,8 @@ scheduler behavior; it never shortens a conversation invisibly.
 under `serve --kv-persist PATH`. Setup accepts the optional string
 `[serve] kv_persist_budget`; interactive setup prompts for it and
 non-interactive setup exposes `--serve-kv-persist-budget`. CLI overrides
-config. The same checked SI/IEC parser is used, zero/omission is unlimited, and
+config. The same checked SI/IEC parser is used, zero is
+unlimited, omission means at most 64 GiB (less on a small disk), and
 malformed explicit input fails instead of silently becoming unlimited.
 An explicit CLI budget requires `--kv-persist PATH` so it cannot silently do
 nothing; a setup-level budget may remain dormant until an invocation enables a

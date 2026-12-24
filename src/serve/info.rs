@@ -172,6 +172,7 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         let persist = operator_settings::resolve_kv_persist_budget(
             args.planning.kv_persist_budget.as_deref(),
             defaults,
+            args.planning.kv_persist_path.as_deref(),
         )
         .map_err(anyhow::Error::msg)?;
         operator_settings::validate_kv_persist_plan(
@@ -180,6 +181,9 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         )
         .map_err(anyhow::Error::msg)?;
         println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
+        if let Some(directory) = &args.planning.kv_persist_path {
+            println!("{}", operator_settings::describe_kv_persist(directory, persist));
+        }
         // As serve does: without --mmproj, one that lies beside the model.
         let (projector, automatic) = match &args.mmproj {
             Some(path) => (Some(path.clone()), false),
@@ -330,6 +334,7 @@ fn inspect(
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
+        args.planning.kv_persist_path.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(
