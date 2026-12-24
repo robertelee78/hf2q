@@ -208,6 +208,10 @@ impl Schedule<'_, '_> {
             }
             lanes.push(next);
             order.push(i);
+            turn.window(place.copied, match demand[i] {
+                Demand::Decode(_) => &place.proposals[..grants[i] - 1],
+                Demand::Prefill(_) => &[],
+            });
             turns.push((turn, None));
         }
         if let Some((i, error)) = refused {
@@ -222,15 +226,15 @@ impl Schedule<'_, '_> {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
                     Ok((id, None)) => Some((id, turn.follow())),
-                    Ok((id, done)) => {
-                        *end = Some((Some(id), done));
+                    Ok((_, done)) => {
+                        *end = Some(done);
                         None
                     }
                     Err(error) => {
                         if !turn.cancelled() {
                             tracing::warn!("Qwen4 request failed: {error:#}");
                         }
-                        *end = Some((None, None));
+                        *end = Some(None);
                         None
                     }
                 })
@@ -240,10 +244,6 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
-            if matches!(demand[i], Demand::Decode(_)) {
-                let last = end.as_ref().map(|(id, _)| *id);
-                turn.checked(place.copied, &place.proposals[..grants[i] - 1], kept.rows, last);
-            }
             if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
@@ -256,7 +256,7 @@ impl Schedule<'_, '_> {
             place.proposals.truncate(most.min(turn.left().saturating_sub(1)));
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
-            if let Some((_, done)) = end {
+            if let Some(done) = end {
                 self.finish(i, done);
             }
         }

@@ -12,7 +12,7 @@ struct Tally {
     none: usize,
     all: usize,
     /// Tokens of the model itself: in place of a refused proposal, or after
-    /// the last accepted one. An answer may also end on an accepted one.
+    /// the last accepted one.
     replaced: usize,
     bonus: usize,
 }
@@ -20,7 +20,8 @@ struct Tally {
 impl std::fmt::Display for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { windows, proposed, accepted, none, all, replaced, bonus } = self;
-        write!(f, "{accepted} of {proposed} accepted in {windows} windows ({none} none, {all} all), {replaced} replaced, {bonus} bonus")
+        write!(f, "{accepted} of {proposed} accepted in {windows} windows ({none} none, {all} all)")?;
+        write!(f, ", {replaced} replaced, {bonus} bonus")
     }
 }
 
@@ -43,6 +44,9 @@ pub(super) struct Turn {
     copied: Tally,
     /// Tokens of windows without a proposal.
     single: usize,
+    /// The proposals of the running window, whether they are copies, and how
+    /// many tokens it gave so far.
+    checks: (Vec<u32>, bool, usize),
     _admitted: request::Admitted,
 }
 
@@ -73,6 +77,7 @@ impl Job {
             drafted: Tally::default(),
             copied: Tally::default(),
             single: 0,
+            checks: Default::default(),
             _admitted: self.admitted,
         })
     }
@@ -95,6 +100,7 @@ impl Turn {
                 .try_send(event)
                 .map_err(|_| anyhow::anyhow!("Qwen4 output backpressure"))
         })?;
+        self.count(id);
         ensure!(!self.cancelled(), "cancelled Qwen4 output");
         self.echo.push(id);
         let done = finish.map(|finish_reason| GenerationEvent::Done {
@@ -124,25 +130,35 @@ impl Turn {
         self.echo.next(PROPOSALS)
     }
 
-    /// One window of the answer has checked `proposals` and used `rows` rows.
-    /// `last` is there when the answer ended: its last token, if it got one.
-    pub fn checked(&mut self, copied: bool, proposals: &[u32], rows: usize, last: Option<Option<u32>>) {
-        // Every row but the last gave a proposed token, the last one may have.
-        let matched = last.flatten().is_some_and(|id| proposals.get(rows - 1) == Some(&id));
-        let accepted = rows - 1 + usize::from(matched);
-        let own = usize::from(!matched && last != Some(None));
+    /// The next tokens come from a window that checks `proposals`.
+    pub fn window(&mut self, copied: bool, proposals: &[u32]) {
+        self.checks = (proposals.to_vec(), copied, 0);
+    }
+
+    /// Where a token came from. The end token counts as well.
+    fn count(&mut self, id: u32) {
+        let (proposals, copied, seen) = &mut self.checks;
         if proposals.is_empty() {
-            self.single += own;
+            self.single += 1;
             return;
         }
-        let tally = if copied { &mut self.copied } else { &mut self.drafted };
-        let all = accepted == proposals.len();
-        tally.windows += 1;
-        tally.proposed += proposals.len();
-        tally.accepted += accepted;
-        tally.none += usize::from(accepted == 0);
-        tally.all += usize::from(all);
-        *(if all { &mut tally.bonus } else { &mut tally.replaced }) += own;
+        let tally = if *copied { &mut self.copied } else { &mut self.drafted };
+        if *seen == 0 {
+            tally.windows += 1;
+            tally.proposed += proposals.len();
+        }
+        match proposals.get(*seen) {
+            Some(&p) if p == id => {
+                tally.accepted += 1;
+                tally.all += usize::from(*seen + 1 == proposals.len());
+            }
+            Some(_) => {
+                tally.replaced += 1;
+                tally.none += usize::from(*seen == 0);
+            }
+            None => tally.bonus += 1,
+        }
+        *seen += 1;
     }
 
     pub fn end(mut self, done: Option<GenerationEvent>) {
@@ -154,11 +170,15 @@ impl Turn {
         req.media.tokens(0, &req.prompt, &mut rows);
         self.vocab.learn(&rows, from);
         if let Some(decode) = self.decode {
+            // What a client that left has received is not known.
+            let delivered = match done {
+                Some(_) => format!("{} delivered", self.decoder.delivered(&self.vocab)),
+                None => "not finished".into(),
+            };
             tracing::info!(
-                "Qwen4 answer: {} tokens in {:.2} s, {} delivered; drafted: {}; copied: {}; {} without a proposal",
+                "Qwen4 answer: {} tokens in {:.2} s, {delivered}; drafted: {}; copied: {}; {} without a proposal",
                 self.decoder.generated.len(),
                 decode.elapsed().as_secs_f64(),
-                self.decoder.delivered(&self.vocab),
                 self.drafted,
                 self.copied,
                 self.single,
