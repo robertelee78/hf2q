@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.
 - With a drafter, Qwen 3.6 and 3.8 ignored the `stop` strings of a request and wrote on. The answer now ends right before the first one. A streamed answer no longer shows the stop string itself, and a stop inside a longer token is found.
-- Gemma 4 and DeepSeek V4 0731 no longer show a request's `stop` string in the answer, whole or streamed. Gemma also finds a stop inside a longer token. The same holds for Qwen with `--scheduler fifo-serial`.
+- Gemma 4 no longer shows a request's `stop` string in a streamed answer, and it now also stops at one inside a longer token. DeepSeek V4 0731 no longer shows it in any answer. The same holds for Qwen with `--scheduler fifo-serial`.
 - When a Qwen answer reaches its thinking limit, the next turn normally reuses the cached answer. Before, the answer was read again.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 now steers every layer in requests with temperature 0, no repetition penalty and no tools. On some files, such as Q4_K_M, only one layer in every two or four was steered.
 
