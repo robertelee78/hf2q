@@ -879,6 +879,7 @@ impl Workspace {
         status: &MlxBuffer,
     ) {
         let rows = self.rows as u32;
+        e.memory_barrier(); // a quantized router leaves none behind it
         let stride = [layer.gate.stride, layer.up.stride];
         e.encode_threadgroups_with_args(
             ups,
