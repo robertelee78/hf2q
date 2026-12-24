@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::{fs, time::SystemTime};
 
 #[test]
 fn authenticates_with_an_independent_key_not_a_payload_checksum() -> Result<()> {
@@ -24,56 +24,59 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(6, |_| false, |file| Ok(file.write_all(b"parent")?))?
+        .publish(6, |_| false, None, |file| Ok(file.write_all(b"parent")?))?
         .is_some());
     assert!(archive
         .0
         .publish(
             12,
             |_| false,
+            None,
             |_| panic!("image over budget before payload")
-        )?
-        .is_none());
+        )
+        .is_err());
     assert!(archive
         .0
         .publish(
             5,
             |_| false,
+            None,
             |file| {
                 file.write_all(b"ab")?;
                 anyhow::bail!("interrupted")
             }
         )
         .is_err());
-    assert_eq!(fs::read(path.join(FILES[0]))?, b"parent");
+    assert_eq!(fs::read(path.join("0.k1"))?, b"parent");
     assert!(!path.join(PENDING).exists());
     drop(archive);
     fs::write(path.join(PENDING), b"torn")?;
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(5, |_| false, |file| Ok(file.write_all(b"child")?))?
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"child")?))?
         .is_some());
-    assert_eq!(fs::read(path.join(FILES[0]))?, b"parent");
-    assert_eq!(fs::read(path.join(FILES[1]))?, b"child");
+    assert_eq!(fs::read(path.join("0.k1"))?, b"parent");
+    assert_eq!(fs::read(path.join("1.k1"))?, b"child");
     assert!(archive
         .0
         .publish(
             6,
             |_| true,
+            None,
             |_| panic!("protected replacement exceeds write peak")
         )?
         .is_none());
     File::options()
         .write(true)
-        .open(path.join(FILES[0]))?
+        .open(path.join("0.k1"))?
         .set_modified(SystemTime::UNIX_EPOCH)?;
     assert!(archive
         .0
-        .publish(5, |_| false, |file| Ok(file.write_all(b"newer")?))?
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"newer")?))?
         .is_some());
-    assert_eq!(fs::read(path.join(FILES[0]))?, b"newer");
-    assert_eq!(fs::read(path.join(FILES[1]))?, b"child");
+    assert_eq!(fs::read(path.join("0.k1"))?, b"newer");
+    assert_eq!(fs::read(path.join("1.k1"))?, b"child");
     assert_eq!(archive.0.entries()?.len(), 2);
     Ok(())
 }
@@ -86,7 +89,7 @@ fn live_receipt_expires_on_replacement_damage_or_eviction() -> Result<()> {
     let publish = |archive: &Archive| -> Result<Publication> {
         archive
             .0
-            .publish(5, |_| true, |file| Ok(file.write_all(b"frame")?))?
+            .publish(5, |_| true, None, |file| Ok(file.write_all(b"frame")?))?
             .context("missing publication")
     };
     let first = publish(&archive)?;
@@ -97,7 +100,7 @@ fn live_receipt_expires_on_replacement_damage_or_eviction() -> Result<()> {
     let path = root
         .path()
         .join("inkling2-loop-g3-v1")
-        .join(replacement.name);
+        .join(&replacement.name);
     fs::write(&path, b"wrong")?;
     File::options()
         .write(true)
@@ -116,13 +119,10 @@ fn spill_names_do_not_follow_links() -> Result<()> {
     let archive = Archive::open(root.path(), 64, [1; 32])?;
     let other = root.path().join("unrelated");
     fs::write(&other, b"intact")?;
-    std::os::unix::fs::symlink(
-        &other,
-        root.path().join("inkling2-loop-g3-v1").join(FILES[0]),
-    )?;
+    std::os::unix::fs::symlink(&other, root.path().join("inkling2-loop-g3-v1").join("0.k1"))?;
     assert!(archive
         .0
-        .publish(5, |_| false, |file| Ok(file.write_all(b"child")?))
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"child")?))
         .is_err());
     assert_eq!(fs::read(other)?, b"intact");
     Ok(())
