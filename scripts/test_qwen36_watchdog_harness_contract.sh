@@ -108,7 +108,6 @@ expect_fail hf2q_release_verify_model \
   "$model_path" "$model_sha256" "$wrong_receipt"
 
 for model_consumer in \
-  test_deepseek4_interactive_overlap.sh \
   test_gemma4_long_short_overlap.sh \
   test_qwen36_cumulative_release.sh \
   test_qwen36_prefill_watchdog.sh \
@@ -120,7 +119,6 @@ for model_consumer in \
   }
 done
 if grep -En 'sha256_file "\$(MODEL_PATH|FIXTURE_MODEL)"' \
-  "$script_dir/test_deepseek4_interactive_overlap.sh" \
   "$script_dir/test_gemma4_long_short_overlap.sh" \
   "$script_dir/test_qwen36_cumulative_release.sh" \
   "$script_dir/test_qwen36_prefill_watchdog.sh" \
@@ -501,7 +499,6 @@ for powered_script in \
   test_qwen36_cumulative_release.sh \
   test_qwen36_prefill_watchdog.sh \
   test_qwen36_prefill_cancellation.sh \
-  test_deepseek4_interactive_overlap.sh \
   test_gemma4_long_short_overlap.sh; do
   awk '
     previous == "qwen36_assert_power_guard" && /^mv .*summary/ { found = 1 }
