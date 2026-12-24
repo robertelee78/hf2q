@@ -544,7 +544,6 @@ qwen36_power_snapshot_paths() {
 
 qwen36_release_power_snapshot_prefixes() {
   printf '%s\n' \
-    deepseek/interactive/caffeinate.log \
     gemma/overlap/caffeinate.log \
     qwen/cancellation/caffeinate.log \
     qwen/cumulative/caffeinate.log \

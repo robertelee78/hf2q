@@ -3373,7 +3373,7 @@ pub struct LoadOptions {
     pub kv_graft_path: Option<PathBuf>,
     /// The projector `--mmproj` names for this one model, when its family
     /// loader reads it (DeepSeek-V4.1). Other families load theirs beside it.
-    pub mmproj_path: Option<PathBuf>,
+    pub mmproj_path: Option<super::engine_deepseek41::ProjectorPath>,
     /// In-memory LCP resume registry byte budget, resolved once by `serve`
     /// (`--lcp-resume-budget` > `[serve] lcp_resume_budget` > 8 GiB).
     pub lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget,
