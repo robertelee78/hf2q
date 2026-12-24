@@ -66,9 +66,6 @@ impl DsparkConfig {
     }
 }
 
-/// SHA256 of compact UTF-8 JSON arrays, with unescaped Unicode and no trailing
-/// newline. This describes actual token-map contents; it is NOT payload or Hub
-/// authentication, and is never read from a model's self-declared digest key.
 /// Target-only dimensions are separate from the three-stage drafter geometry.
 /// Keeping them in this private contract permits explicit converted S1/B3
 /// fixtures without changing the fixed production 1017 entrypoints.

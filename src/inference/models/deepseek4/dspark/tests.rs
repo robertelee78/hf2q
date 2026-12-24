@@ -439,7 +439,7 @@ fn private_resized_geometry_loads_eight_layer_sixteen_expert_target_and_drafter(
         target.head().buffer
     ));
     // The same loaded target must not be borrowed under a different private
-    // target geometry even if every drafter dimension/token-map still agrees.
+    // target geometry even if every drafter dimension still agrees.
     let mut other = synthetic_contract();
     other.config = contract.config.clone();
     other.target = TargetGeometry {

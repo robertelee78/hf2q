@@ -761,12 +761,15 @@ fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
         "the downloaded file is damaged; delete it and download it again"
     );
     ensure!(file[0].is_stable()?, "the drafter was replaced while it was read");
-    // Restored projections are held unquantized.
-    let bytes = match storage {
-        dspark::DsparkStorage::Bf16 => bytes,
-        dspark::DsparkStorage::Q8_0 => bytes.checked_mul(2).context("drafter size overflow")?,
-    };
-    Ok(Companion { header, digest, path: path.to_owned(), bytes })
+    Ok(Companion { header, digest, path: path.to_owned(), bytes: loaded_bytes(bytes, storage)? })
+}
+
+/// Restored projections are held unquantized.
+fn loaded_bytes(file: u64, storage: dspark::DsparkStorage) -> Result<u64> {
+    match storage {
+        dspark::DsparkStorage::Bf16 => Ok(file),
+        dspark::DsparkStorage::Q8_0 => file.checked_mul(2).context("drafter size overflow"),
+    }
 }
 
 fn inspect_companions(
@@ -798,16 +801,11 @@ fn inspect_companions(
             "changed or foreign DeepSeek-V4.1 companion {}", companion.file.name
         );
         let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
-        ensure!(
-            storage == dspark::DsparkStorage::Bf16
-                && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
-            "expected the lossless DeepSeek-V4.1 DSpark companion"
-        );
         result.draft = Some(Companion {
             header,
             digest: companion.file.sha256.clone(),
             path,
-            bytes: companion.file.bytes,
+            bytes: loaded_bytes(companion.file.bytes, storage)?,
         });
         result.pending.push((index, file));
     }
