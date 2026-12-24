@@ -215,40 +215,47 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
 
 /// Errors only when the bytes are not a GLP file at all.
 pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
-    let Some(geometry) = Geometry::of(model)? else {
-        return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], private: Vec::new(), warning: None });
+    // Files `hf2q calibrate` wrote; only the engine's own reader knows the format.
+    let native = match Geometry::of(model)? {
+        Some(geometry) if geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)? => {
+            Ok(super::flash1017::read_native(bytes, None))
+        }
+        Some(geometry) => Err(geometry),
+        None if model.metadata_string("general.architecture") == Some(inkling2_loop::ENTRY.arch) => {
+            Ok(read_inkling_for(bytes, None, Some("")))
+        }
+        None => {
+            return Ok(Verdict { problems: vec![support::NOT_STEERED.into()], private: Vec::new(), warning: None });
+        }
     };
-    // Written by `hf2q calibrate`; only the engine's own reader knows the format.
-    let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
     let mut private = Vec::new();
     let mut other_revision = None;
-    let (mut problems, made_for) = if native {
-        match super::flash1017::read_native(bytes, None) {
-            Ok(envelope) => {
-                other_revision = finding.revision_warning(envelope.checkpoint().revision.as_deref());
-                (Vec::new(), envelope.checkpoint().names())
-            }
-            Err(error) => {
-                let reason = match error.downcast_ref::<super::envelope::Unfit>() {
-                    Some(unfit) => unfit.to_string(),
-                    None => {
-                        private.push(format!("{error:#}"));
-                        support::MALFORMED.into()
-                    }
-                };
-                (vec![reason], Vec::new())
-            }
+    let (mut problems, made_for) = match native {
+        Ok(Ok(envelope)) => {
+            other_revision = finding.revision_warning(envelope.checkpoint().revision.as_deref());
+            (Vec::new(), envelope.checkpoint().names())
         }
-    } else {
-        // Many published files state no revision, and a tested file needs no
-        // warning: the one for Qwen3.8 names an earlier commit of the model.
-        let tested = finding
-            .default()
-            .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)));
-        if let Some(own) = support::declared_revision(bytes)?.filter(|_| !tested) {
-            other_revision = finding.revision_warning(Some(&own));
+        Ok(Err(error)) => {
+            let reason = match error.downcast_ref::<super::envelope::Unfit>() {
+                Some(unfit) => unfit.to_string(),
+                None => {
+                    private.push(format!("{error:#}"));
+                    support::MALFORMED.into()
+                }
+            };
+            (vec![reason], Vec::new())
         }
-        (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
+        Err(geometry) => {
+            // Many published files state no revision, and a tested file needs no
+            // warning: the one for Qwen3.8 names an earlier commit of the model.
+            let tested = finding
+                .default()
+                .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)));
+            if let Some(own) = support::declared_revision(bytes)?.filter(|_| !tested) {
+                other_revision = finding.revision_warning(Some(&own));
+            }
+            (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
+        }
     };
     let warning = match finding.admit(&made_for) {
         Ok(warning) => warning.or(other_revision),
@@ -359,6 +366,13 @@ pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelo
 }
 
 fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> Result<Envelope> {
+    // Published files number Inkling's 48 passes through 24 layers in different
+    // ways and do not say which, so a guess could steer the wrong passes.
+    super::envelope::fits(super::flash1017::native_namespace(bytes)?, || {
+        "this file is in the standard GLP format, which does not say how Inkling's repeated layers are numbered; \
+         for Inkling hf2q runs files made by `hf2q calibrate`"
+            .into()
+    })?;
     ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
