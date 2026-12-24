@@ -52,6 +52,10 @@ hf2q serve "$HOME/.local/share/hf2q/models/qwen3.8.gguf" \
 These runtime modifiers target refusal suppression without editing model
 weights. Omit the three flags for stock behavior. The setup is text-only.
 
+Every other chat model that hf2q serves works with the rest of this guide too:
+Qwen, Qwen4, Gemma, DeepSeek or Inkling. Start it with
+`hf2q serve OWNER/REPO:QUANT` instead.
+
 Wait until the server is listening on `127.0.0.1:8081`. Leave this terminal
 open.
 
@@ -82,11 +86,18 @@ curl -fsSL https://hf2q.us/omp.sh | sh
 ```
 
 This creates a separate `hf2q` profile and the `omp-hf2q` launcher. It
-detects the loaded Qwen model and its context window, routes coding roles
+detects the loaded chat model and its context window, routes coding roles
 to it, runs task batches with up to four workers, and caps hf2q requests
 at four. Workers cannot spawn nested workers.
 Your default omp profile stays unchanged; changed hf2q-profile files are
 backed up.
+
+If you ran this command before hf2q 0.1.40, run it again. The older profile
+could not turn thinking off on Qwen3.8 and only accepted Qwen models.
+
+`omp-hf2q --thinking off` answers without long thinking. The other levels are
+`low`, `medium` (the default), `high` and `xhigh`. Gemma 4 only knows on and
+off, so every level means on there.
 
 omp requests normal text so the default GCD prose grammar cannot block
 tools. Native tool-call grammar stays active; omp's free-form prose is
@@ -120,7 +131,7 @@ Stop the server with **Ctrl-C** in terminal 1.
   throughout; don't start a second model server.
 - **Command not found:** run `export PATH="$HOME/.local/bin:$PATH"` in that
   terminal.
-- **Changed the served Qwen model or context limit:** rerun step 5 to refresh the
+- **Changed the served model or context limit:** rerun step 5 to refresh the
   omp profile.
 - **Memory pressure:** shorten conversations or choose a smaller model.
   Four full-context conversations are not a hardware-independent guarantee.
