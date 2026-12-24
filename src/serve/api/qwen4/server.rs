@@ -364,6 +364,7 @@ pub(in crate::serve) fn serve(
         .route("/v1/chat/completions", post(deferred))
         .layer(DefaultBodyLimit::max(crate::serve::api::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(state.clone(), bearer_auth))
+        .layer(from_fn(crate::serve::api::middleware::unfinished_body_layer))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&state.config.cors_allowed_origins))
         .with_state(service.clone());

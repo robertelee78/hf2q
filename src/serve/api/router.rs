@@ -23,6 +23,7 @@ use axum::Router;
 
 use super::middleware::{
     bearer_auth, cors_layer, fallback, request_cancellation_layer, request_id_layer,
+    unfinished_body_layer,
 };
 use super::state::AppState;
 use super::{control, handlers};
@@ -68,6 +69,7 @@ pub fn build_router(state: AppState) -> Router {
         // Order chosen: bearer_auth innermost, then request-id, then CORS.
         .layer(from_fn_with_state(state.clone(), bearer_auth))
         .layer(axum::middleware::from_fn(request_cancellation_layer))
+        .layer(axum::middleware::from_fn(unfinished_body_layer))
         .layer(axum::middleware::from_fn(request_id_layer))
         .layer(cors)
         .with_state(state);
