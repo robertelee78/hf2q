@@ -4,6 +4,7 @@
 //! never by a substring of a client-supplied model name.
 mod calibrate;
 mod decode;
+mod echo;
 mod request;
 mod schedule;
 mod server;

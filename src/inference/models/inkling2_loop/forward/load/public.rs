@@ -526,6 +526,7 @@ pub(in super::super) fn place(
             );
         }
     }
+    super::bounded(&layers)?;
     Ok((shared, layers, rounded))
 }
 

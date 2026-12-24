@@ -427,7 +427,8 @@ impl Graph {
             ring(1),
             ring(2),
             ring(3),
-            raw,
+            &self.status,
+            &self.status,
         ];
         let n = slots.len();
         if let Some((steer, direction)) = steer {
@@ -435,7 +436,7 @@ impl Graph {
             let params = Steer { rows, ..*steer };
             self.run(e, Kernel::Steer, &params, &buffers, [n, 1, 1]);
         } else {
-            self.run(e, Kernel::Writer, &rows, &buffers[..8], [WIDTH / 256, n, 1]);
+            self.run(e, Kernel::Writer, &rows, &buffers[..9], [WIDTH / 256, n, 1]);
         }
         e.memory_barrier();
         Ok(())
@@ -651,7 +652,17 @@ impl Graph {
         let ring = &slots[0].history[3];
         let taps = w.taps("ffn_sconv.weight")?;
         let (live, result) = (&self.planes[residual], &self.planes[result]);
-        let buffers = [raw, taps, live, result, ring, ring, ring, ring];
+        let buffers = [
+            raw,
+            taps,
+            live,
+            result,
+            ring,
+            ring,
+            ring,
+            ring,
+            &self.status,
+        ];
         self.run(e, Kernel::Writer, &rows, &buffers, [WIDTH / 256, 1, 1]);
         e.memory_barrier();
         Ok(())
