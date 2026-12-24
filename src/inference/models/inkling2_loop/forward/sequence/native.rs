@@ -56,8 +56,8 @@ impl Half<'_> {
                 start: self.cursor.try_into()?,
                 rows: row.q.shape()[0].try_into()?,
                 capacity: self.capacity().try_into()?,
-                global: u32::from(matches!(self.mode, state::Attention::Global { .. })),
             };
+            let global = matches!(self.mode, state::Attention::Global { .. });
             let buffers = [
                 &row.query,
                 &row.relative,
@@ -70,7 +70,7 @@ impl Half<'_> {
                 &row.value,
                 &row.gated,
             ];
-            wide::attention(e, r, d, history, &buffers)?;
+            wide::attention(e, r, d, history, global, &buffers)?;
             return Ok(());
         }
         batch.dispatch_attention(
