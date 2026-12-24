@@ -40,8 +40,9 @@ are too many, the one whose loss costs least is dropped, so they are dense near
 the end. A state is about 0.16 GB on Gemma 4 26B-A4B. Together the
 states of all slots take at most a quarter of what the loaded models and the
 8 GiB reserve leave of the Mac's memory; with less memory hf2q keeps fewer.
-They are dropped before another model loads, and when less than 8 GiB of memory
-is available.
+The count is fixed when the model loads and is part of the memory the model
+holds, so a second model is admitted with it. At a new request hf2q counts again
+and keeps none while less than 8 GiB of memory is available.
 On Gemma 4 a request takes an earlier state only if at least half of the
 conversation stays. States of a spilled conversation count toward
 `--slot-spill-budget`.

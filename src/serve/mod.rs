@@ -3932,7 +3932,6 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     startup_progress::load_stage(startup_progress::LoadStage::Admission);
     anyhow::ensure!(path.exists(), "Model not found: {}", path.display());
     let gguf = crate::inference::gguf_storage::open(path)?;
-    let _load = api::engine::restart_points::Load::begin();
     let fitted = fit_slots(&gguf, config);
     let drafted = fitted.as_ref().map_or(config, |(fitted, _)| fitted);
     // Qwen gives up slots only for its drafter: without one, the setting stands.
