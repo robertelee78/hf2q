@@ -163,27 +163,34 @@ async fn resolve_local(
 
 /// The server's own final `Error:` line, as one bounded terminal-safe line.
 ///
-/// Only that line is copied into the terminal. It is the message hf2q itself
-/// wrote for the operator, and without it an early exit tells the user nothing
-/// but a file name. Every other line of the private log stays private: loader
-/// output can carry local paths or credentials.
+/// Only the log's last line is considered, and only when it begins exactly
+/// with `Error: ` at column zero: that is the message hf2q itself wrote right
+/// before exiting, and without it an early exit tells the user nothing but a
+/// file name. Every other line stays private, because loader output can carry
+/// local paths or credentials. A last line that does not fit the bounded tail
+/// read is treated as absent rather than shown as a fragment.
 fn server_error_line(path: &std::path::Path) -> Option<String> {
     const TAIL_BYTES: u64 = 64 * 1024;
     const PREFIX: &str = "Error: ";
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    if length > TAIL_BYTES {
+    let truncated = length > TAIL_BYTES;
+    if truncated {
         use std::io::Seek;
-        file.seek(std::io::SeekFrom::Start(length - TAIL_BYTES)).ok()?;
+        file.seek(std::io::SeekFrom::Start(length - TAIL_BYTES))
+            .ok()?;
     }
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut file, &mut text).ok()?;
-    let line = text
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix(PREFIX))?;
-    let one_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, TAIL_BYTES), &mut bytes).ok()?;
+    let mut tail = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        // The window can start inside a line; that fragment is not a line.
+        let newline = tail.find('\n')?;
+        tail = tail.split_off(newline + 1);
+    }
+    let last = tail.lines().rev().find(|line| !line.trim().is_empty())?;
+    let reason = last.strip_prefix(PREFIX)?;
+    let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let rendered = super::control::terminal_safe(&one_line);
     (!rendered.is_empty()).then_some(rendered)
 }
@@ -801,6 +808,35 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["--kv-graft", "/tmp/graft.gguf"]));
+    }
+
+    #[test]
+    fn an_earlier_error_line_and_a_partial_tail_line_stay_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let earlier = directory.path().join("earlier.log");
+        std::fs::write(
+            &earlier,
+            "Error: token=hf_secret\nstartup aborted while reading /private/operator/model.gguf\n",
+        )
+        .unwrap();
+        assert_eq!(server_error_line(&earlier), None);
+        let note = retained_log_note(&earlier);
+        assert!(!note.contains("hf_secret"));
+        assert!(!note.contains("/private/operator"));
+        assert_eq!(note.lines().count(), 1);
+
+        // A last line longer than the bounded tail read is absent, never a fragment.
+        let long = directory.path().join("long.log");
+        std::fs::write(
+            &long,
+            format!("prelude token=hf_secret\nError: {}\n", "x".repeat(70 * 1024)),
+        )
+        .unwrap();
+        assert_eq!(server_error_line(&long), None);
+
+        let indented = directory.path().join("indented.log");
+        std::fs::write(&indented, "   Error: token=hf_secret\n").unwrap();
+        assert_eq!(server_error_line(&indented), None);
     }
 
     #[test]
