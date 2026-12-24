@@ -11,12 +11,16 @@ struct Tally {
     accepted: usize,
     none: usize,
     all: usize,
+    /// Tokens of the model itself: in place of a refused proposal, or after
+    /// the last accepted one. An answer may also end on an accepted one.
+    replaced: usize,
+    bonus: usize,
 }
 
 impl std::fmt::Display for Tally {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { windows, proposed, accepted, none, all } = self;
-        write!(f, "{accepted} of {proposed} accepted in {windows} windows ({none} none, {all} all)")
+        let Self { windows, proposed, accepted, none, all, replaced, bonus } = self;
+        write!(f, "{accepted} of {proposed} accepted in {windows} windows ({none} none, {all} all), {replaced} replaced, {bonus} bonus")
     }
 }
 
@@ -37,6 +41,8 @@ pub(super) struct Turn {
     first: Option<f64>,
     drafted: Tally,
     copied: Tally,
+    /// Tokens of windows without a proposal.
+    single: usize,
     _admitted: request::Admitted,
 }
 
@@ -66,6 +72,7 @@ impl Job {
             first: None,
             drafted: Tally::default(),
             copied: Tally::default(),
+            single: 0,
             _admitted: self.admitted,
         })
     }
@@ -117,14 +124,25 @@ impl Turn {
         self.echo.next(PROPOSALS)
     }
 
-    /// One window of the answer has checked `proposed` tokens.
-    pub fn checked(&mut self, copied: bool, proposed: usize, accepted: usize) {
+    /// One window of the answer has checked `proposals` and used `rows` rows.
+    /// `last` is there when the answer ended: its last token, if it got one.
+    pub fn checked(&mut self, copied: bool, proposals: &[u32], rows: usize, last: Option<Option<u32>>) {
+        // Every row but the last gave a proposed token, the last one may have.
+        let matched = last.flatten().is_some_and(|id| proposals.get(rows - 1) == Some(&id));
+        let accepted = rows - 1 + usize::from(matched);
+        let own = usize::from(!matched && last != Some(None));
+        if proposals.is_empty() {
+            self.single += own;
+            return;
+        }
         let tally = if copied { &mut self.copied } else { &mut self.drafted };
+        let all = accepted == proposals.len();
         tally.windows += 1;
-        tally.proposed += proposed;
+        tally.proposed += proposals.len();
         tally.accepted += accepted;
         tally.none += usize::from(accepted == 0);
-        tally.all += usize::from(accepted == proposed);
+        tally.all += usize::from(all);
+        *(if all { &mut tally.bonus } else { &mut tally.replaced }) += own;
     }
 
     pub fn end(mut self, done: Option<GenerationEvent>) {
@@ -137,11 +155,13 @@ impl Turn {
         self.vocab.learn(&rows, from);
         if let Some(decode) = self.decode {
             tracing::info!(
-                "Qwen4 answer: {} tokens in {:.2} s; drafted: {}; copied: {}",
+                "Qwen4 answer: {} tokens in {:.2} s, {} delivered; drafted: {}; copied: {}; {} without a proposal",
                 self.decoder.generated.len(),
                 decode.elapsed().as_secs_f64(),
+                self.decoder.delivered(&self.vocab),
                 self.drafted,
                 self.copied,
+                self.single,
             );
         }
         if self.tx.is_closed() {
