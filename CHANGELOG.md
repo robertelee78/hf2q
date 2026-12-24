@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
+- `generate --kv-bits` no longer offers 4, and `HF2Q_TQ_CODEBOOK_BITS=4` now uses 8 with a warning. The 4-bit cache wrote wrong text on Gemma 4, also in 0.1.39. 5, 6 and 8 work.
 
 ### Fixed
 
