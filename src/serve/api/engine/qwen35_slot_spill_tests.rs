@@ -231,6 +231,7 @@ fn seat_conversation(
         spec: None,
         draft_prefix: Default::default(),
         pictures: Default::default(),
+        saved: Default::default(),
     };
     let mut anchors = Qwen35AnchorStore::new(4).expect("test anchor store");
     anchors

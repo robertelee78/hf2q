@@ -241,9 +241,11 @@ fn hash_u32(h: &mut Sha256, value: u32) {
 /// they do not affect inference. Variant tags and all shape/position fields
 /// are included so differently interpreted byte-identical buffers cannot
 /// alias.
-fn vision_input_cache_key(inputs: &[VisionInput], hidden_size: usize) -> [u8; 32] {
+fn vision_input_cache_key(projector: &str, inputs: &[VisionInput], hidden_size: usize) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"hf2q-vision-input-v1\0");
+    h.update(b"hf2q-vision-input-v2\0");
+    // A saved conversation must not come back with another projector.
+    h.update(projector);
     h.update((hidden_size as u64).to_le_bytes());
     h.update((inputs.len() as u64).to_le_bytes());
     for input in inputs {
@@ -362,7 +364,7 @@ fn run_one_image(
     hidden_size: usize,
     cancelled: Option<&AtomicBool>,
 ) -> Result<VisionPipelineOutput> {
-    let cache_key = vision_input_cache_key(preprocessed_inputs, hidden_size);
+    let cache_key = vision_input_cache_key(&mmproj.artifact_sha256, preprocessed_inputs, hidden_size);
     if let Some(output) = mmproj.vision_cache.reserve_or_hit(cache_key, cancelled)? {
         tracing::info!(
             n_images = output.embeddings.len(),
@@ -632,8 +634,8 @@ mod tests {
         };
         b.source_label = "different-url-same-pixels".into();
         assert_eq!(
-            vision_input_cache_key(&[a], 16),
-            vision_input_cache_key(&[VisionInput::Siglip49(b)], 16)
+            vision_input_cache_key("", &[a], 16),
+            vision_input_cache_key("", &[VisionInput::Siglip49(b)], 16)
         );
     }
 
@@ -647,18 +649,18 @@ mod tests {
         };
         reshaped.pixel_w = Some(1);
         reshaped.pixel_h = Some(2);
-        let base_key = vision_input_cache_key(&[base.clone()], 16);
-        assert_ne!(base_key, vision_input_cache_key(&[changed], 16));
+        let base_key = vision_input_cache_key("", &[base.clone()], 16);
+        assert_ne!(base_key, vision_input_cache_key("", &[changed], 16));
         assert_ne!(
             base_key,
-            vision_input_cache_key(&[VisionInput::Siglip49(reshaped)], 16)
+            vision_input_cache_key("", &[VisionInput::Siglip49(reshaped)], 16)
         );
-        assert_ne!(base_key, vision_input_cache_key(&[base], 32));
+        assert_ne!(base_key, vision_input_cache_key("", &[base], 32));
     }
 
     #[test]
     fn vision_embedding_cache_key_separates_input_families_and_positions() {
-        let siglip_key = vision_input_cache_key(&[siglip(vec![1.0, 2.0])], 8);
+        let siglip_key = vision_input_cache_key("", &[siglip(vec![1.0, 2.0])], 8);
         let gemma = |pos_x| {
             VisionInput::Gemma4v(Gemma4vPreprocessedImage {
                 patches: vec![1.0, 2.0],
@@ -669,9 +671,9 @@ mod tests {
                 source_label: "ignored".into(),
             })
         };
-        let gemma_key = vision_input_cache_key(&[gemma(vec![0])], 8);
+        let gemma_key = vision_input_cache_key("", &[gemma(vec![0])], 8);
         assert_ne!(siglip_key, gemma_key);
-        assert_ne!(gemma_key, vision_input_cache_key(&[gemma(vec![1])], 8));
+        assert_ne!(gemma_key, vision_input_cache_key("", &[gemma(vec![1])], 8));
     }
 
     fn cached_output(key: [u8; 32], values: Vec<f32>) -> VisionPipelineOutput {

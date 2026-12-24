@@ -32,7 +32,7 @@ use super::{
     copy_slot_region_in, copy_slot_region_out, FullAttnKvSlot, HybridKvCache,
     HybridKvSlotAnchor, SlotStateLineage,
 };
-use crate::inference::kv_slot_rows::{read_rows, write_rows, SlotRows};
+use crate::inference::kv_slot_rows::{append_rows, place_rows, read_rows, write_rows, SlotRows};
 use crate::serve::multi_seq_kv::SlotId;
 
 /// Cursor-visible state of one full-attention block (a layer or the MTP
@@ -87,6 +87,15 @@ impl HybridKvSlotSpillRestoreReceipt<'_, '_> {
         self.spill.validate_anchor(anchor)?;
         anchor.lineage = self.cache.slot_state_lineage(self.slot)?;
         Ok(())
+    }
+}
+
+impl HybridKvSlotAnchor {
+    /// For the disk: the buffer with the state that is not rows, and the
+    /// prediction block's cursor.
+    pub(crate) fn saved_parts(&self) -> Result<(MlxBuffer, Option<u32>)> {
+        let image = self.linear_image.as_ref().context("anchor image missing")?;
+        Ok((image.storage().clone(), self.mtp_current_len))
     }
 }
 
@@ -318,6 +327,136 @@ impl HybridKvCache {
             );
         }
         Ok(())
+    }
+
+    /// What the bytes of a slot depend on: equal for caches that can take
+    /// each other's saved slots.
+    pub(crate) fn slot_layout(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        for block in self.full_attn.iter().chain(&self.mtp_slot) {
+            for buffer in attention_buffers(block) {
+                let row = SlotRows::of(buffer, self.n_seqs as usize, "layout")?.spilled_len(1, "layout")?;
+                out.extend(format!("{:?} {row};", buffer.dtype()).into_bytes());
+            }
+        }
+        out.extend(format!("{} {} {}", self.mtp_slot.is_some(), self.slot_anchor_image_bytes()?,
+            crate::debug::INVESTIGATION_ENV.tq_codebook_bits).into_bytes());
+        Ok(out)
+    }
+
+    /// For the disk: K/V rows `rows` of `slot`, block by block.
+    pub(crate) fn copy_slot_rows(
+        &self, slot: SlotId, rows: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>> {
+        let slot_idx = self.slot_spill_index(slot, "copy_slot_rows")?;
+        let mut out = Vec::new();
+        for block in &self.full_attn {
+            anyhow::ensure!(rows.end <= block_cursor(block, slot_idx, "copy_slot_rows")? as usize,
+                "copy_slot_rows: rows past the cursor");
+            for buffer in attention_buffers(block) {
+                append_rows(buffer, slot_idx, self.n_seqs as usize, rows.clone(), "rows", &mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// For the disk: the prediction block, which may be behind the others.
+    pub(crate) fn copy_slot_mtp(&self, slot: SlotId) -> Result<Option<(u32, Vec<u8>)>> {
+        let slot_idx = self.slot_spill_index(slot, "copy_slot_mtp")?;
+        let Some(mtp) = &self.mtp_slot else { return Ok(None) };
+        let cursor = block_cursor(mtp, slot_idx, "mtp")?;
+        let mut out = Vec::new();
+        for buffer in attention_buffers(mtp) {
+            append_rows(buffer, slot_idx, self.n_seqs as usize, 0..cursor as usize, "mtp", &mut out)?;
+        }
+        Ok(Some((cursor, out)))
+    }
+
+    /// A spill of `rows` rows, to be filled by [`Self::place_slot_rows`] and
+    /// [`Self::place_slot_state`] with what a slot was saved as.
+    pub(crate) fn blank_slot_spill(
+        &self, rows: u32, mtp: Option<(u32, &[u8])>,
+    ) -> Result<HybridKvSlotSpill> {
+        let n_seqs = self.n_seqs as usize;
+        let blank = |block: &FullAttnKvSlot, cursor: u32| -> Result<SpilledAttention> {
+            let rows = attention_buffers(block).into_iter().map(|buffer| {
+                // The rows may need more room than the cache has now.
+                let row = SlotRows::of(buffer, n_seqs, "blank")?.spilled_len(1, "blank")?;
+                Ok(vec![0; row.checked_mul(cursor as usize).context("saved rows overflow")?])
+            });
+            Ok(SpilledAttention { cursor, rows: rows.collect::<Result<_>>()? })
+        };
+        anyhow::ensure!(rows <= self.max_seq_len, "the saved conversation is longer than the context");
+        let mtp = match (&self.mtp_slot, mtp) {
+            (Some(block), Some((cursor, bytes))) => {
+                anyhow::ensure!(cursor <= rows, "the saved prediction rows do not fit this cache");
+                let mut spill = blank(block, cursor)?;
+                let all = 0..cursor as usize;
+                let mut rest = bytes;
+                for (buffer, out) in attention_buffers(block).into_iter().zip(&mut spill.rows) {
+                    rest = place_rows(rest, buffer, n_seqs, all.clone(), all.end, "mtp", out)?;
+                }
+                anyhow::ensure!(rest.is_empty(), "the saved prediction rows do not fit this cache");
+                Some(spill)
+            }
+            (None, None) => None,
+            _ => anyhow::bail!("the saved conversation has another prediction block"),
+        };
+        Ok(HybridKvSlotSpill {
+            // No slot has it, so only a restore can make its anchors usable.
+            lineage: SlotStateLineage { cache: self.lineage_id, slot: u32::MAX, generation: 0 },
+            full_attn: self.full_attn.iter().map(|block| blank(block, rows)).collect::<Result<_>>()?,
+            mtp,
+            linear_attn: Vec::new(),
+            graft_len: 0,
+        })
+    }
+
+    pub(crate) fn place_slot_rows(
+        &self, spill: &mut HybridKvSlotSpill, rows: std::ops::Range<usize>, bytes: &[u8],
+    ) -> Result<()> {
+        let mut rest = bytes;
+        for (block, spilled) in self.full_attn.iter().zip(&mut spill.full_attn) {
+            let total = spilled.cursor as usize;
+            for (buffer, out) in attention_buffers(block).into_iter().zip(&mut spilled.rows) {
+                rest = place_rows(rest, buffer, self.n_seqs as usize, rows.clone(), total, "rows", out)?;
+            }
+        }
+        anyhow::ensure!(rest.is_empty(), "the saved rows do not fit this cache");
+        Ok(())
+    }
+
+    /// The state that goes with all rows of `spill`.
+    pub(crate) fn place_slot_state(
+        &self, spill: &mut HybridKvSlotSpill, live: &HybridKvSlotAnchor,
+    ) -> Result<()> {
+        let image = live.linear_image.as_ref().context("the saved state is missing")?;
+        spill.linear_attn = image.slot_regions()?.into_iter().map(|[conv, recurrent]| {
+            let (conv_scratch, recurrent_scratch) = (vec![0; conv.len()], vec![0; recurrent.len()]);
+            SpilledLinear {
+                pp_flipped: false,
+                regions: vec![conv, conv_scratch, recurrent, recurrent_scratch],
+            }
+        }).collect();
+        Ok(())
+    }
+
+    /// The anchor after `rows` rows of `spill` whose image held `bytes`.
+    pub(crate) fn saved_slot_anchor(
+        &self, spill: &HybridKvSlotSpill, rows: u32, mtp: Option<u32>, bytes: &[u8],
+    ) -> Result<HybridKvSlotAnchor> {
+        let anchor = HybridKvSlotAnchor {
+            prompt_len: rows as usize,
+            lineage: spill.lineage,
+            graft_len: 0,
+            full_attn_current_len: vec![rows; self.full_attn.len()],
+            mtp_current_len: mtp,
+            linear_image: Some(self.anchor_image_from(bytes)?),
+            #[cfg(test)]
+            test_payload_owner: None,
+        };
+        spill.validate_anchor(&anchor)?;
+        Ok(anchor)
     }
 
     fn slot_spill_index(&self, slot: SlotId, operation: &str) -> Result<usize> {
