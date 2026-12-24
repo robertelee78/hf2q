@@ -28,6 +28,15 @@ use tokenizers::Tokenizer;
 
 pub const DEFAULT_VISION_EMBEDDING_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
+/// A client sends every picture of a conversation with each question, so hold
+/// the pictures of one full context, up to 1/32 of the machine's memory or
+/// 512 MiB, whichever is larger. It is a limit: memory is only used for pictures that were sent.
+pub fn embedding_cache_bytes(context: usize, row_floats: usize, physical: u64) -> usize {
+    let full = context.saturating_mul(row_floats).saturating_mul(std::mem::size_of::<f32>());
+    let share = usize::try_from(physical / 32).unwrap_or(usize::MAX);
+    full.min(share).max(DEFAULT_VISION_EMBEDDING_CACHE_BYTES)
+}
+
 /// Output of a single ViT GPU forward pass over a batch of preprocessed
 /// images, with all the family-derived bookkeeping the downstream
 /// soft-token splice needs.
@@ -102,6 +111,10 @@ impl VisionEmbeddingCache {
             state: Mutex::new(VisionEmbeddingCacheState::default()),
             wake: Condvar::new(),
         }
+    }
+
+    pub fn byte_budget(&self) -> usize {
+        self.byte_budget
     }
 
     fn reserve_or_hit(
