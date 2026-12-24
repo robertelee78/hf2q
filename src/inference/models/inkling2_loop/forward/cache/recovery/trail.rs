@@ -59,13 +59,14 @@ impl Recovery {
 }
 
 impl Turn<'_, '_> {
-    /// The end of a new prompt whose own anchor is before its first image.
+    /// The end of a new prompt whose own anchor is before its last message or
+    /// its first image. The same prompt may come again.
     pub(super) fn mark(&self) -> Result<Option<Anchor>> {
         let t = &*self.target;
         let Some(anchor) = &self.anchor else {
             return Ok(None);
         };
-        if t.cursor < anchor.position() + STEP || t.state.previous.is_none() {
+        if t.state.previous.is_none() {
             return Ok(None);
         }
         let free = self.owner.payload_quota(t, self.media.capacity());

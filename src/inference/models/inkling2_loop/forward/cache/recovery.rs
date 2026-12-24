@@ -92,7 +92,7 @@ fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
             "schema":"hf2q.inkling2_loop.recovery.v1", "model":t.identity(),
             "arithmetic":"inkling2-public-gguf-v1", "origin":hex::encode(t.state.origin),
             "tokenizer":tokenizer, "renderer":"inkling2-native-s1-v1",
-            "capacity":t.capacity, "visits":visits.as_slice(),
+            "visits":visits.as_slice(),
             "kv":"bf16-le/physical/8x128/global-full/local-1024",
             "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
             "head":"stored-ggml/f32-softcap30/200058",
@@ -109,7 +109,7 @@ fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
         "tokenizer":[asset_lock("tokenizer.json")["sha256"],
             asset_lock("tokenizer_config.json")["sha256"], asset_lock("tiktoken/tokenizer.model")["sha256"]],
         "renderer":"inkling2-native-s1-v1", "template":asset_lock("chat_template.jinja")["sha256"],
-        "capacity":t.capacity, "visits":visits.as_slice(),
+        "visits":visits.as_slice(),
         "kv":"bf16-le/physical/8x128/global-full/local-1024",
         "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
         "head":"T-eager-bf16-projection/f32-softcap30/200058",
@@ -637,15 +637,32 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// Capture the first available text boundary, including the IMAGE marker
     /// but no patch. Keep this private until the entire turn commits.
     pub(crate) fn before_image(&mut self) -> Result<()> {
+        ensure!(
+            self.media.iter().any(|s| s.start == self.target.cursor),
+            "wrong Inkling image boundary"
+        );
+        self.keep_position()
+    }
+
+    /// Where to keep a position before the last message of `prompt`, so that
+    /// it can be changed. An earlier turn has left one already, unless much of
+    /// the conversation is read new.
+    pub(crate) fn last_message(&self, prompt: &[u32]) -> Option<usize> {
+        crate::core::inkling_encoding::last_message(prompt).filter(|&start| {
+            self.session.is_some()
+                && !self.receipt.preserved
+                && start >= self.receipt.cached + trail::STEP
+        })
+    }
+
+    /// Capture the settled position of a new prompt, if it is the first.
+    pub(crate) fn keep_position(&mut self) -> Result<()> {
         if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
             return Ok(());
         }
         let t = &*self.target;
         t.state.check(&t.slots, t.cursor)?;
-        ensure!(
-            self.pending.is_none() && self.media.iter().any(|s| s.start == t.cursor),
-            "wrong Inkling image boundary"
-        );
+        ensure!(self.pending.is_none(), "Inkling position after the prompt");
         self.anchor = Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
         Ok(())
     }
