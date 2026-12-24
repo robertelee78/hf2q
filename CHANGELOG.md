@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DeepSeek V4.1 Flash: about 1 in 85 long prompts ended with an error instead of an answer, always the same ones, depending only on their length. Versions 0.1.37 to 0.1.39 have this fault.
 - Inkling 2 Mini: a conversation whose last answer was cancelled or cut now counts as recently used. Before, a new conversation could take its place first, and it had to be read again from the start.
 - `hf2q serve` now stops within about five seconds of Ctrl-C or SIGTERM when a client never finishes sending a request; it waited 150 seconds, or for good with Qwen4 and Inkling. A second Ctrl-C ends it at once.
 - On Gemma 4, a conversation with a picture failed with a server error (HTTP 500) after a tool call. Versions 0.1.29 to 0.1.39 have this fault.
