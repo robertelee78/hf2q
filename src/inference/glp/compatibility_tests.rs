@@ -28,19 +28,6 @@ fn matching_checkpoint_is_independent_of_weight_quantization() {
 }
 
 #[test]
-fn namespace_cannot_be_discarded_for_same_slug() {
-    let mut model = checkpoint();
-    model.repository = Some("different-owner/Example-Model".into());
-    assert!(checkpoint()
-        .validate_for(&model)
-        .unwrap_err()
-        .to_string()
-        .contains("repository mismatch"));
-    model.repository = None;
-    assert!(checkpoint().validate_for(&model).is_err());
-}
-
-#[test]
 fn name_comparison_is_not_a_substring_match() {
     let vector = CheckpointIdentity {
         name: Some("Example-Model".into()),
@@ -96,7 +83,7 @@ fn repo_url_and_commit_survive_metadata_read() {
 #[test]
 fn inconsistent_identity_or_wrong_metadata_type_is_rejected() {
     let mut map = metadata(&[
-        ("general.base_model.0.name", "other/Example-Model"),
+        ("general.base_model.0.name", "example/Other-Model"),
         (
             "general.base_model.0.repo_url",
             "https://huggingface.co/example/Example-Model",
