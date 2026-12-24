@@ -138,9 +138,6 @@ impl CheckpointIdentity {
             }
         }
         if let Some(revision) = self.revision.as_deref() {
-            if self.name.is_none() && self.repository.is_none() {
-                bail!("GLP checkpoint revision has no accompanying base model identity");
-            }
             let served = model.revision.as_deref()
                 .context("GLP declares an HF commit but the model has no verifiable checkpoint revision metadata")?;
             if !revision.eq_ignore_ascii_case(served) {
