@@ -324,11 +324,7 @@ impl Decode {
             }
         }
         if finish.is_none() && self.generated.len() == self.req.sampling.max_tokens {
-            ensure!(self.call.is_none(), "truncated Qwen4 function call");
-            ensure!(
-                self.calls != 0 || !self.req.tools.as_ref().is_some_and(|t| t.required),
-                "missing required Qwen4 function call"
-            );
+            // A call that is cut here is dropped; finished ones stay.
             self.text(&[], true, &mut emit)?;
             finish = Some("length");
         }

@@ -373,9 +373,62 @@ pub(crate) fn resolve_kv_cache_budget(
     })
 }
 
+/// Disk limit under `--kv-persist` when the user sets none.
+const KV_PERSIST_DEFAULT: u64 = 64 << 30;
+
+/// A default must not fill a small disk: never more than half of what is free
+/// plus what the directory already holds.
+fn default_kv_persist_budget(directory: &Path) -> u64 {
+    fn held(directory: &Path) -> u64 {
+        let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+        entries
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                Some(if meta.is_dir() {
+                    held(&entry.path())
+                } else {
+                    meta.len()
+                })
+            })
+            .sum()
+    }
+    // The directory may not exist yet; its nearest parent is on the same disk.
+    let absolute = std::path::absolute(directory).unwrap_or_else(|_| directory.to_owned());
+    let free = absolute
+        .ancestors()
+        .find_map(|path| rustix::fs::statvfs(path).ok())
+        .map(|disk| disk.f_bavail.saturating_mul(disk.f_frsize));
+    match free {
+        // Zero would mean "no limit".
+        Some(free) => (free.saturating_add(held(directory)) / 2).clamp(1, KV_PERSIST_DEFAULT),
+        None => KV_PERSIST_DEFAULT,
+    }
+}
+
+/// The start line of `serve --kv-persist`, the same for every model family.
+pub(crate) fn describe_kv_persist(directory: &Path, budget: ResolvedKvBudget) -> String {
+    let limit = match budget.bytes {
+        Some(bytes) if bytes >= 1 << 30 => {
+            format!("up to {:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+        }
+        Some(bytes) => format!("up to {:.1} MiB", bytes as f64 / (1u64 << 20) as f64),
+        None => "no limit".to_owned(),
+    };
+    let hint = match budget.origin {
+        Some(SettingOrigin::BuiltIn) => " (default; change it with --kv-persist-budget)",
+        _ => "",
+    };
+    format!(
+        "Saved conversations: {}, {limit}{hint}",
+        directory.display()
+    )
+}
+
+/// `bytes` is `None` only when the user wrote `0`, or when nothing is saved.
 pub(crate) fn resolve_kv_persist_budget(
     cli_value: Option<&str>,
     defaults: Option<&ServeDefaultsV2>,
+    directory: Option<&Path>,
 ) -> Result<ResolvedKvBudget, String> {
     let selected = cli_value
         .map(|value| (value, SettingOrigin::Cli))
@@ -386,8 +439,8 @@ pub(crate) fn resolve_kv_persist_budget(
         });
     let Some((value, origin)) = selected else {
         return Ok(ResolvedKvBudget {
-            bytes: None,
-            origin: None,
+            bytes: directory.map(default_kv_persist_budget),
+            origin: directory.map(|_| SettingOrigin::BuiltIn),
         });
     };
     let bytes = parse_byte_size(value).map_err(|error| {
@@ -396,7 +449,7 @@ pub(crate) fn resolve_kv_persist_budget(
             SettingOrigin::Config => "serve.kv_persist_budget",
             SettingOrigin::Gguf => unreachable!("GGUF never supplies a persistent-KV budget"),
             SettingOrigin::BuiltIn => {
-                unreachable!("the built-in layer never supplies a persistent-KV budget")
+                unreachable!("the built-in layer never supplies a persistent-KV budget string")
             }
         };
         format!("{setting}: {error}")
@@ -938,9 +991,12 @@ mod tests {
                 .unwrap();
         assert_eq!(budget.bytes, Some(2 * (1u64 << 30)));
         assert_eq!(budget.origin, Some(SettingOrigin::Cli));
-        let persist_budget =
-            resolve_kv_persist_budget(planning.kv_persist_budget.as_deref(), Some(&config.serve))
-                .unwrap();
+        let persist_budget = resolve_kv_persist_budget(
+            planning.kv_persist_budget.as_deref(),
+            Some(&config.serve),
+            None,
+        )
+        .unwrap();
         assert_eq!(persist_budget.bytes, Some(32 * (1u64 << 30)));
         assert_eq!(persist_budget.origin, Some(SettingOrigin::Cli));
     }

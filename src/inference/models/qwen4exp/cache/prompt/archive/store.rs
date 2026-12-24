@@ -278,8 +278,9 @@ impl Store {
         let pending = pending + *lock(&self.ahead);
         let full = |bytes: u64| {
             format!(
-                "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
-                self.budget
+                "with the conversations still open it needs {} MiB of disk and the limit is {} MiB; raise --kv-persist-budget",
+                bytes.div_ceil(1 << 20),
+                self.budget >> 20
             )
         };
         ensure!(pending <= self.budget, full(pending));

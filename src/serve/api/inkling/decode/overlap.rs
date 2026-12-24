@@ -80,9 +80,10 @@ impl Decode<'_> {
         let Some(state) = &self.active else {
             return Ok(());
         };
-        // Greedy probing is cheaper than exhaustive masking. Z_t requires the
-        // actual pre-mask scores, not a support bitmap.
+        // Probing the best tokens is cheaper than exhaustive masking. Z_t
+        // requires the actual pre-mask scores, not a support bitmap.
         if req.sampling.temperature < SAMPLING_EPS
+            || self.noise(req)
             || state.is_awaiting_trigger()
             || mask::zt_log_path().is_some()
         {
@@ -149,7 +150,7 @@ fn retired_worker_cannot_queue_the_next_generation() -> Result<()> {
     let vocab = Vocabulary::new(InklingTokenizer::load(&source)?)?;
     let prepare = |letter: &str| {
         let body = serde_json::json!({"model":ALIAS,"messages":[{"role":"user","content":"Letter"}],
-            "grammar":format!("root ::= \"{letter}\""),"temperature":0.7,"seed":19});
+            "grammar":format!("root ::= \"{letter}\""),"temperature":0.7,"top_p":0.99,"seed":19});
         request::prepare(
             &serde_json::to_vec(&body).unwrap(),
             128,

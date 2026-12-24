@@ -123,7 +123,7 @@ impl Deepseek41LoadedModel {
                 }
                 if let Some(images) = images {
                     let start = model.cache().position();
-                    images.encode(self.vision.as_mut(), supervisor, start..start + chunk.len(), &mut spans)?;
+                    images.encode(self.vision.as_mut(), supervisor, start..start + chunk.len(), &mut { usize::MAX }, &mut spans)?;
                     client.check()?;
                 }
                 let result = supervised_gpu_call(supervisor, "deepseek41_prefill", || {
