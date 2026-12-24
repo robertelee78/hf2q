@@ -122,14 +122,14 @@ fn tokenizer(small: &mut Small) -> Result<Fields> {
 pub(super) fn load(root: &Path, p: Profile, vision: bool) -> Result<Source> {
     let mut small = Small { root, records: Vec::new() };
     let config = small.need("config.json")?;
+    small.read(INDEX)?;
+    let shards = Shards::open(root)?;
     if p == Profile::B1 {
-        let missing = qwen4::check(&config, vision)?;
+        let missing = qwen4::check(&config, vision && shards.names().any(|name| name.starts_with("model.visual.")))?;
         if !missing.is_empty() {
             eprintln!("hf2q convert: config.json does not state {}; using the values of the Qwen4 architecture", missing.join(", "));
         }
     }
-    small.read(INDEX)?;
-    let shards = Shards::open(root)?;
     let mut catalog = Catalog::for_profile(&qwen4::plan(), p)?;
     catalog.drop_absent(|name| shards.has(name));
     let sources = catalog.sources()?;
