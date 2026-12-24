@@ -145,20 +145,23 @@ pub(crate) fn resolve_split_bundle(
     manifest.validate()?;
     let generation = directories.last().expect("at least the manifest parent");
     for record in manifest.files() {
-        let extra = manifest.companions.iter().any(|extra| &extra.file == record);
+        let extra = manifest.companions.iter().find(|extra| &extra.file == record);
+        let drafter = extra.is_some_and(|extra| extra.role == super::SplitCompanionRole::DsparkDrafter);
         let member = match generation.open_file(&record.name) {
+            // The model runs without it; its loader tells the user.
             Err(SplitArtifactError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound && extra =>
-            {
-                // The model runs without it; `member` tells its user.
-                continue;
-            }
+                if source.kind() == std::io::ErrorKind::NotFound && extra.is_some() => continue,
+            // Whether another drafter fits is decided from its tensors.
+            Err(_) if drafter => continue,
             member => member?,
         };
-        member.check_record(record).map_err(|error| {
-            let advice = if extra { "; delete it to start without it" } else { "" };
-            invalid(format!("{} is damaged ({error}){advice}", record.name))
-        })?;
+        if let Err(error) = member.check_record(record) {
+            if drafter {
+                continue;
+            }
+            let advice = if extra.is_some() { "; delete it to start without it" } else { "" };
+            return Err(invalid(format!("{} is damaged ({error}){advice}", record.name)));
+        }
         files.push(member);
     }
     let receipt = match receipt_record {

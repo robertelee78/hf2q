@@ -97,18 +97,6 @@ pub fn cmd_info(
                     "explicit projector differs from the selected immutable split generation",
                 );
             }
-            if let Some(explicit) = args.dspark.as_deref() {
-                use crate::core::split_artifact::SplitCompanionRole;
-                if let Some(drafter) = snapshot.manifest().companions.iter()
-                    .find(|entry| entry.role == SplitCompanionRole::DsparkDrafter)
-                {
-                    let member = snapshot.generation_dir().join(&drafter.file.name);
-                    anyhow::ensure!(
-                        std::fs::canonicalize(explicit)? == std::fs::canonicalize(member)?,
-                        "explicit DSpark differs from the selected immutable split generation"
-                    );
-                }
-            }
             args.model = snapshot.first_shard_path().to_owned();
             // The 1017 preflight checks the immutable generation's companions
             // as data. Their presence must not request vision execution.
