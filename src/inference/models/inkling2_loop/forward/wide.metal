@@ -14,7 +14,7 @@ struct InkTile {
     uint start, rows, capacity;
 };
 constant int ITA_Q = 16, ITA_C = 32, ITA_D = 128, ITA_W = 1024;
-constant float ITA_NEVER = -1e30f; // a score whose weight is zero
+constant float ITA_NEVER = -FLT_MAX; // below every BF16 score, so its weight is zero
 #define ITA_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
 inline float ita_b(float x) { return float(bfloat(x)); }
@@ -218,14 +218,18 @@ kernel void inkling_tile_layout(
     ita_blend blend;
     auto score = dots.template get_destination_cooperative_tensor<ita_plane, ita_plane, float>();
     auto value = blend.template get_destination_cooperative_tensor<ita_plane, ita_plane, float>();
-    uint count = score.get_capacity() != ITA_C / 2 || value.get_capacity() != ITA_D / 2;
+    // The layout may depend on the type of the elements.
+    auto weight = dots.template get_destination_cooperative_tensor<ita_plane, ita_plane, bfloat>();
+    uint count = score.get_capacity() != ITA_C / 2 || value.get_capacity() != ITA_D / 2
+        || weight.get_capacity() != ITA_C / 2;
     for (int i = 0; i < ITA_D / 2; ++i) {
         const int column = ita_column(lane, i), row = ita_row(lane) + ((i >> 2) & 1) * 8;
         const auto a = value.get_multidimensional_index(i);
         count += a[0] != column || a[1] != row;
         if (i >= ITA_C / 2) continue;
         const auto b = score.get_multidimensional_index(i);
-        count += b[0] != column || b[1] != row;
+        const auto c = weight.get_multidimensional_index(i);
+        count += b[0] != column || b[1] != row || c[0] != column || c[1] != row;
     }
     atomic_fetch_add_explicit(wrong, count, memory_order_relaxed);
 }
