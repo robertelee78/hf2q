@@ -7226,15 +7226,13 @@ impl Gemma4PrefillState {
         let mut rollback_anchor = self.pending_anchor.take();
         self.compute_duration += elapsed;
 
-        let boundary = self.progress.stable_boundary.unwrap_or(self.progress.prompt_len);
         if plan.capture_anchor
             || (guard.earlier_states > 0
                 && guard.hybrid.is_some()
-                && restart_points::wanted(
-                    plan.end,
-                    boundary,
-                    GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize,
-                ))
+                && self.progress.stable_boundary.is_some_and(|boundary| {
+                    let block = GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize;
+                    restart_points::wanted(plan.end, boundary, block)
+                }))
         {
             let Some(hybrid) = guard.hybrid.as_ref() else {
                 return Err(Gemma4PrefillFailure {
@@ -12561,7 +12559,7 @@ impl Gemma4PromptAnchor {
     fn keep_earlier(&mut self, keep: usize) {
         while self.earlier.len() > keep {
             let lengths: Vec<_> = self.earlier.iter().chain([&self.kv]).map(|kv| kv.prompt_len()).collect();
-            match restart_points::least_useful(&lengths, None) {
+            match restart_points::least_useful(&lengths, |_| false) {
                 Some(index) => drop(self.earlier.remove(index)),
                 None => break,
             }
@@ -14526,7 +14524,7 @@ fn admit_gemma4_slot_routed(
         };
         let stable_boundary = params
             .stable_prompt_prefix_tokens
-            .filter(|_| guard.hybrid.is_some());
+            .filter(|&boundary| guard.hybrid.is_some() && cached_tokens <= boundary);
         let prefill = match Gemma4PrefillState::new(
             handle.slot_id,
             prompt_tokens,

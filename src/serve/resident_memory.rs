@@ -494,11 +494,15 @@ impl Reservation {
         Ok(commitment)
     }
 
-    /// Charge the engine for the earlier conversation states it may keep.
-    pub(crate) fn add_earlier_states(&self, bytes: u64) {
-        if let Some(entry) = self.ledger.entries().reserved.get_mut(&self.id) {
+    /// Charge the engine for the earlier conversation states it may keep:
+    /// `bytes` of the total charged so far, with no load admitted in between.
+    pub(crate) fn add_earlier_states(&self, bytes: impl FnOnce(u64) -> u64) -> u64 {
+        let mut entries = self.ledger.entries();
+        let bytes = bytes(entries.total());
+        if let Some(entry) = entries.reserved.get_mut(&self.id) {
             entry.earlier_state_bytes = bytes;
         }
+        bytes
     }
 
     /// Accept only the completed producer's actual metadata, before KV,

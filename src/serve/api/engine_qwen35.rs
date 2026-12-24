@@ -5727,11 +5727,9 @@ impl Qwen35PrefillState {
         } else if self.stable_prompt_prefix_tokens == Some(end)
             // A chunk may end inside a picture.
             || (self.vision.is_none()
-                && super::engine::restart_points::wanted(
-                    end,
-                    self.stable_prompt_prefix_tokens.unwrap_or(self.prompt_tokens.len()),
-                    self.earlier_states_block,
-                ))
+                && self.stable_prompt_prefix_tokens.is_some_and(|boundary| {
+                    super::engine::restart_points::wanted(end, boundary, self.earlier_states_block)
+                }))
         {
             let spec = self
                 .mtp_pending_hidden

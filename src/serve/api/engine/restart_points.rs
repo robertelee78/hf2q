@@ -51,12 +51,18 @@ pub(super) fn reserve(
     slots: usize,
     memory: Option<&resident_memory::Reservation>,
 ) -> Reserved {
-    let per_slot = fitting(state_bytes, slots, &host_without(0));
-    let charged = memory.map_or(0, |memory| {
-        let bytes = (state_bytes * slots * per_slot) as u64;
-        memory.add_earlier_states(bytes);
-        bytes
-    });
+    let mut per_slot = 0;
+    let mut charge = |resident: u64| {
+        per_slot = fitting(state_bytes, slots, &dflash2_policy::HostFacts::read(None, resident));
+        (state_bytes * slots * per_slot) as u64
+    };
+    let charged = match memory {
+        Some(memory) => memory.add_earlier_states(&mut charge),
+        None => {
+            charge(resident_memory::process().total());
+            0
+        }
+    };
     tracing::debug!(state_bytes, slots, per_slot, "Earlier conversation states reserved");
     Reserved { state_bytes, per_slot, charged }
 }
@@ -83,19 +89,18 @@ pub(in crate::serve::api) fn wanted(end: usize, boundary: usize, block: usize) -
     block > 0 && end < boundary && matches!((boundary - end).div_ceil(block), 1 | 2 | 4)
 }
 
-/// Which of the ascending `lengths` to give up. The last one is the newest
-/// and stays, and so does `kept`. The first one, which other conversations
-/// and early changes go on from, goes last. Without a state, a change right
-/// after it is read again from the state before it: least is lost where that
-/// is little beside what follows.
-pub(in crate::serve::api) fn least_useful(lengths: &[usize], kept: Option<usize>) -> Option<usize> {
+/// Which of the ascending `lengths` to give up, except those that `stay`. The
+/// last one is the newest and stays too. Without a state, a change right after
+/// it is read again from the state before it: least is lost where that is
+/// little beside what follows.
+pub(in crate::serve::api) fn least_useful(
+    lengths: &[usize],
+    stay: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let (&newest, earlier) = lengths.split_last()?;
-    let loss = |i: usize| match i {
-        0 => f64::INFINITY,
-        _ => {
-            earlier[i].saturating_sub(earlier[i - 1]) as f64
-                / newest.saturating_sub(earlier[i]).max(1) as f64
-        }
+    let loss = |i: usize| {
+        let before = if i == 0 { 0 } else { earlier[i - 1] };
+        earlier[i].saturating_sub(before) as f64 / newest.saturating_sub(earlier[i]).max(1) as f64
     };
-    (0..earlier.len()).filter(|&i| Some(i) != kept).min_by(|&a, &b| loss(a).total_cmp(&loss(b)))
+    (0..earlier.len()).filter(|&i| !stay(i)).min_by(|&a, &b| loss(a).total_cmp(&loss(b)))
 }

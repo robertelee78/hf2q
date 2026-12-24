@@ -680,11 +680,13 @@ impl Qwen35AnchorStore {
             // `passed` was read after the committed ones, so this ascends.
             let lengths: Vec<_> = self.committed.iter().chain(&self.passed).chain(&self.pending)
                 .map(|anchor| anchor.prompt_tokens.len()).collect();
+            use crate::serve::api::engine::restart_points::least_useful;
             // Until the pending prompt is complete, a cancelled request goes
-            // back to the newest committed one.
+            // back to the newest committed one. The first one goes last: early
+            // changes and agents with the same system prompt start from it.
             let newest = self.pending.as_ref().and(self.committed.len().checked_sub(1));
-            let Some(index) =
-                crate::serve::api::engine::restart_points::least_useful(&lengths, newest)
+            let Some(index) = least_useful(&lengths, |i| i == 0 || Some(i) == newest)
+                .or_else(|| least_useful(&lengths, |i| Some(i) == newest))
             else { break };
             if index < self.committed.len() {
                 self.committed.remove(index);
