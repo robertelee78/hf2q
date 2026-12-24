@@ -292,7 +292,7 @@ impl Prompt {
         }
         self.ids.push(kind);
         let written = match &mut self.before {
-            Some(before) if role == ASSISTANT => tok.written.find(before, &self.ids, kind, data)?,
+            Some(before) if role == ASSISTANT => tok.written.find(before, &self.ids, data),
             _ => None,
         };
         match written {
@@ -405,7 +405,11 @@ impl Prompt {
                         && self.calls.used.insert(call.id.clone()),
                     "invalid Inkling tool identity"
                 );
-                let body = call_body(&f.name, &arguments(&f.arguments)?)?;
+                let args = arguments(&f.arguments)?;
+                let body = format!(
+                    "{{\"name\":{},\"args\":{args}}}",
+                    serde_json::to_string(&f.name)?
+                );
                 self.span(tok, ASSISTANT, Some(&f.name), CALL, &body)?;
                 self.calls.pending.insert(call.id.clone(), f.name.clone());
             }
@@ -419,21 +423,6 @@ impl Prompt {
         }
         Ok(())
     }
-}
-
-fn call_body(name: &str, args: &str) -> Result<String> {
-    let name = serde_json::to_string(name)?;
-    Ok(format!("{{\"name\":{name},\"args\":{args}}}"))
-}
-
-/// How a call that the model wrote is rendered when it comes back.
-pub(super) fn again(body: &str) -> Result<String> {
-    let json::Fields(fields) = serde_json::from_str(body)?;
-    let name: String = serde_json::from_str(fields.get("name").context("missing name")?.get())?;
-    call_body(
-        &name,
-        &arguments(fields.get("args").context("missing args")?)?,
-    )
 }
 
 fn arguments(raw: &RawValue) -> Result<String> {
