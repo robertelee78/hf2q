@@ -1,7 +1,7 @@
 //! Source-dtype dequantizers — load-side conversion of safetensors-on-
 //! disk dtypes to the F32 buffer the convert orchestrator expects.
 //!
-//! `F32 / F16 / BF16` live in `core::mlx_safetensors_loader::read_floats_to_f32`
+//! `F32 / F16 / BF16` live in `core::safetensors_source::read_floats_to_f32`
 //! (they're elementwise and shared with the runtime loader). This
 //! module also hosts source-preserving expert repackers. Packed expert
 //! rows and their scale companions must travel together.
