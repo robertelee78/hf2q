@@ -265,9 +265,13 @@ fn load_entry_with_hash(
     let _lock = verification::lock(&entry.directory)?;
     entry.validate()?;
     let original = entry.directory.open_file(BINDING)?;
+    // Checked, not changed: changing it would stale the identity validated
+    // above. On a disk that keeps no permissions the reported mode is not
+    // hf2q's to set; where ownership is enforced, a binding the other users of
+    // this Mac could reach is still refused, as before.
     anyhow::ensure!(
-        original.identity.mode & 0o7777 == 0o600,
-        "managed verification binding must be private (0600)"
+        !crate::core::mode_support::others_can_read(&original.file, original.identity.mode),
+        "managed verification binding can be read by the other users of this Mac"
     );
     let mut binding: Binding = serde_json::from_slice(&original.read_bounded(MAX_BINDING)?)?;
     binding.validate()?;

@@ -359,7 +359,7 @@ impl PairLock {
             }
             Err(error) => return Err(io(&path, error)),
         };
-        let mut metadata = file.metadata().map_err(|error| io(&path, error))?;
+        let metadata = file.metadata().map_err(|error| io(&path, error))?;
         let parent_metadata = fs::metadata(&parent).map_err(|error| io(&parent, error))?;
         if !metadata.is_file()
             || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -368,7 +368,7 @@ impl PairLock {
             || metadata.len() != 0
         {
             return Err(PairArtifactError::Invalid(format!(
-                "pair lock is not an owned private regular file: {}",
+                "pair lock is not an owned empty regular file: {}",
                 path.display()
             )));
         }
@@ -381,14 +381,16 @@ impl PairLock {
                 .map_err(|error| io(&path, error))?;
             full_sync(&file).map_err(|error| io(&path, error))?;
             sync_directory(&parent)?;
-            metadata = file.metadata().map_err(|error| io(&path, error))?;
         }
-        if metadata.mode() & 0o7777 != 0o600 {
-            return Err(PairArtifactError::Invalid(format!(
-                "pair lock could not be normalized to an owned private file: {}",
-                path.display()
-            )));
-        }
+        // The chmod above either succeeded or returned the error. If it
+        // succeeded and the mode is still not 0600, this disk stores no
+        // permission bits of its own: exFAT and FAT32, which many external
+        // drives use, keep none and report the mode the mount chose (0700 on
+        // the exFAT volume this was measured on). hf2q continues there. The
+        // mode was never what keeps two writers apart; the checks above (our
+        // own uid, one link, the parent's device, an empty file, opened with
+        // O_NOFOLLOW) and the flock below are, and a lock file holds no
+        // secrets of its own.
         rustix::fs::flock(&file, operation).map_err(|error| {
             if error == rustix::io::Errno::WOULDBLOCK {
                 return PairArtifactError::Busy(text.to_path_buf());
@@ -424,6 +426,8 @@ fn repair_owned_empty_lock(path: &Path, parent: &Path) -> Result<File, PairArtif
             path.display()
         )));
     }
+    // A disk without permission bits ignores this; `acquire` keeps the
+    // invariants that do not depend on a mode.
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|error| io(path, error))?;
     let file = OpenOptions::new()
@@ -644,16 +648,25 @@ pub(crate) fn read_pair_journal(path: &Path) -> Result<PairTransactionJournal, P
         .map_err(|error| io(path, error))?;
     let metadata = file.metadata().map_err(|error| io(path, error))?;
     let parent_metadata = fs::metadata(&parent).map_err(|error| io(&parent, error))?;
+    // The exact mode is not required: hf2q wrote this journal with 0600, but a
+    // disk that keeps no permissions reports the mount's own mode instead, and
+    // refusing that would leave an interrupted conversion on such a disk
+    // unrecoverable. What is still required is that no other user of this Mac
+    // could have written it wherever the disk enforces ownership at all;
+    // where it enforces nothing, refusing would protect nothing and only stop
+    // the recovery. Our own
+    // uid, one link, the parent's device, O_NOFOLLOW and the bounded size bind
+    // the rest.
     if !metadata.is_file()
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.nlink() != 1
         || metadata.dev() != parent_metadata.dev()
-        || metadata.mode() & 0o7777 != 0o600
         || metadata.len() == 0
         || metadata.len() > MAX_PAIR_JOURNAL_BYTES
+        || crate::core::mode_support::others_can_write(&file, metadata.mode())
     {
         return Err(PairArtifactError::Invalid(format!(
-            "pair journal is not one bounded owned private regular file: {}",
+            "pair journal is not one bounded owned regular file, or others could write it: {}",
             path.display()
         )));
     }

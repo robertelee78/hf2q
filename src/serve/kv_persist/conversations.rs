@@ -28,7 +28,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -158,9 +158,16 @@ impl Conversations {
     pub(crate) fn open(root: &Path, family: &str, budget: u64) -> Result<Self> {
         let path = root.join(family);
         let dir = StableDirectory::create_and_open(&path)?.try_clone()?;
-        if dir.metadata()?.permissions().mode() & 0o077 != 0 {
-            rustix::fs::fchmod(&dir, Mode::RWXU)
-                .context("cannot make the saved conversations private")?;
+        if crate::core::mode_support::make_private(&dir, 0o700)
+            .context("cannot make the saved conversations private")?
+            == crate::core::mode_support::Privacy::NotPossibleHere
+        {
+            // A disk without permissions, such as exFAT, still works; the user
+            // is told once what it means, and nothing is refused.
+            eprintln!(
+                "{}",
+                crate::core::mode_support::not_private_notice(&path, "Saved conversations")
+            );
         }
         dir.try_lock()
             .context("another server saves its conversations there")?;

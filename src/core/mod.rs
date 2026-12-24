@@ -57,6 +57,7 @@ pub mod inkling_encoding;
 pub mod integrity;
 pub mod kernel_parity;
 pub mod mlx_safetensors_loader;
+pub(crate) mod mode_support;
 pub mod model_arch;
 pub(crate) mod paired_artifact;
 pub mod provenance;

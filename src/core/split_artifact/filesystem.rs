@@ -110,14 +110,37 @@ impl Directory {
 
     pub(crate) fn ensure_child(&self, name: &str) -> Result<Self, SplitArtifactError> {
         validate_name(name)?;
-        match rfs::mkdirat(&self.file, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => self.sync()?,
-            Err(rustix::io::Errno::EXIST) => {}
+        let created = match rfs::mkdirat(&self.file, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => {
+                self.sync()?;
+                true
+            }
+            Err(rustix::io::Errno::EXIST) => false,
             Err(e) => return Err(io(&self.path.join(name), e.into())),
-        }
+        };
         let child = self.child(name)?;
-        if child.identity.mode & 0o7777 != 0o700 {
-            return Err(invalid("reserved split directory must have mode 0700"));
+        // `mkdirat`'s mode is filtered by the umask, and a disk with no
+        // permission bits (the exFAT of many external drives) reports its
+        // mount's own mode whatever was asked for. Ask through the descriptor we already hold,
+        // which `from_file` has checked is ours and on this device; a failure
+        // is a real fault, a mode the disk cannot store is not. What protects a
+        // split set is those descriptor-relative opens, the device check and
+        // the single reserved name, not this mode.
+        if created && child.identity.mode & 0o7777 != 0o700 {
+            crate::core::mode_support::make_private(&child.file, 0o700)
+                .map_err(|e| io(&child.path, e))?;
+            return self.child(name);
+        }
+        // A directory that was already there is checked, never changed: its
+        // mode is its owner's choice, and on a disk that keeps no permissions
+        // there is nothing to change anyway.
+        if !created
+            && crate::core::mode_support::others_can_read(&child.file, child.identity.mode)
+        {
+            return Err(SplitArtifactError::Invalid(format!(
+                "reserved directory {} can be read by the other users of this Mac",
+                child.path.display()
+            )));
         }
         Ok(child)
     }
