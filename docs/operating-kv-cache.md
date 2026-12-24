@@ -37,7 +37,7 @@ keeps up to four earlier states beside its newest one and goes on from the
 deepest one before the change. The states come from the end of each prompt and,
 during a long read, from one, two and four chunks before that end. When there
 are too many, the one whose loss costs least is dropped, so they are dense near
-the end; Qwen keeps the first one, for early changes and for other agents with
+the end; Qwen keeps the one at the end of the first prompt, for early changes and for other agents with
 the same system prompt. A state is about 0.16 GB on Gemma 4 26B-A4B. Together the
 states of all slots take at most a quarter of what the loaded models and the
 8 GiB reserve leave of the Mac's memory; with less memory hf2q keeps fewer.
