@@ -346,7 +346,7 @@ the draft block or the vision tower converts without it.
 |---|---:|---|---|---|
 | `bf16` | 113.7 GB | BF16 | BF16 | BF16 |
 | `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
-| `q4_k_m` | 34.5 GB | Q4_K | IQ4_NL | Q8_0 |
+| `q4_k_m` | 40.1 GB | Q5_K, down matrices Q6_K | IQ4_NL | Q8_0 |
 
 `bf16` keeps every matrix value of the source. In all three, the residual
 mixers, the sparse-attention index, the DeltaNet alpha and beta projections and

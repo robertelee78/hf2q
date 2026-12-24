@@ -95,8 +95,12 @@ impl Quant {
         let small = match self {
             Self::Bf16 => return Store::Bf16,
             Self::Q8_0 => (GgmlType::Q8_0, GgmlType::Q8_0),
-            // Rows of 128 are too short for a 256-value Q4_K block.
-            Self::Q4KM => (GgmlType::Q4_K, GgmlType::IQ4_NL),
+            // Qwen4 reacts strongly to rounding: Q4_K experts lose 1.8 times
+            // as much, and more bits help most in the down matrices
+            // (ADR-069 C3).
+            // Rows of 128 are too short for a 256-value K block.
+            Self::Q4KM if name.contains("ffn_down_exps.") => (GgmlType::Q6_K, GgmlType::IQ4_NL),
+            Self::Q4KM => (GgmlType::Q5_K, GgmlType::IQ4_NL),
         };
         if name.contains("_exps.") {
             Store::Blocks(small.0)

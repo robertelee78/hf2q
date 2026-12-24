@@ -206,7 +206,22 @@ Preliminary results (2026-12-23, M5 Ultra, one model loaded at a time). The qual
 - An independent reader found all 912 tensors of the lossless output equal to the official source. The relative error of the routed experts is about 0.073 in Q4_K_M, of its n-gram table 0.076, and of Q8_0 tensors 0.005 to 0.011.
 - No importance matrix is used, and none was collected.
 - The converter accepts only the official source at its pinned revision. A fine-tuned Qwen4 is refused.
+- The Q4_K_M row above is the first recipe, with Q4_K experts; the amendment below replaces it.
 - The three conversions ran before the last changes to publishing and to source options. A later complete conversion by repository name was not done, because the 114 GB source had been removed; planning by repository name was repeated on the merged code.
+
+Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up experts in Q5_K and the down experts in Q6_K, both Q4_K before. The n-gram table stays IQ4_NL, the other matrices Q8_0, and what the converter keeps in BF16 or F32 does not change; `bf16` and `q8_0` are the same as before. The first recipe missed two of the three limits on loss that were frozen for C3. Qwen4 reacts strongly to rounding, and nearly all of that loss came from the experts.
+
+| Text part, against lossless in the peer engine | Limit | First recipe | New recipe |
+|---|---|---|---|
+| Mean KL divergence | at most 0.0151 | 0.0228 | 0.0134 |
+| Same best token | at least 94.85 % | 94.69 % | 96.04 % |
+| Perplexity (lossless 3.3718) | at most 3.4055 | 3.3821 | 3.3741 |
+| Size | - | 33.6 GB | 39.2 GB |
+
+- The recipe was chosen on another text and then run once on the frozen one (16 passages of 2,048 tokens). On the first text: Q4_K experts 0.0267, Q5_K 0.0165, this mix 0.0151, Q6_K 0.0149 (42.1 GB), Q8_0 0.0129 (50.1 GB); Unsloth's UD-Q4_K_XL 0.0185 (36.2 GB).
+- Cost in hf2q on an M5 Ultra: reading is 5 to 7 % slower, one agent writes no slower, and four agents with 14,000-token prompts take about 15 % longer in total.
+- An importance matrix changed the loss of this mix by less than its error, so conversion still needs no calibration text.
+- The loss of the draft layer is not measured.
 
 ## N. Native primitives and loading
 
