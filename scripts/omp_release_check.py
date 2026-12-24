@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Use a model as an omp user does, and judge what the user gets.
 
-omp_release_check.py FAMILY OUT_DIR   (FAMILY: qwen4 or inkling)
-Set {QWEN4,INKLING}_MODEL, OMP_BIN and HF2Q_BIN. {QWEN4,INKLING}_MODEL_SHA256
-binds the file; for a split GGUF it is the hash of all parts joined in order.
-One picture question, a six-turn coding task alone, the same task by four agents
-at once, a restart, and one more turn in the first conversation.
+omp_release_check.py FAMILY OUT_DIR [--port N] [SERVE OPTIONS]
+FAMILY is qwen4, inkling or deepseek41; serve options, such as --glp, go to hf2q.
+Set {FAMILY}_MODEL, OMP_BIN and HF2Q_BIN. {FAMILY}_MODEL_SHA256 binds the file;
+for a split GGUF it is the hash of all parts joined in order.
+One picture question (on deepseek41 only if the server takes pictures), a
+six-turn coding task alone, the same task by four agents at once, a restart,
+and one more turn in the first conversation.
 An unset setting skips the check, unless CACHE_RELEASE_REQUIRE_OMP=1.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -16,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -60,21 +64,23 @@ def request(path, body=None):
 
 
 class Server:
-    def __init__(self, family, model, work, log):
-        script = Path(__file__).with_name(f'serve_{family}_opencode.sh')
-        argv = ['bash', str(script), '--state-root', str(work / 'state'),
-                '--kv-persist', str(work / 'conversations')]
-        env = {**os.environ, 'MODEL': str(model), 'PORT': str(PORT), 'HF2Q_UNSAFE_EXPERIMENTS': '1'}
+    def __init__(self, model, work, log, options):
+        binary = os.environ.get('HF2Q_BIN') or Path(__file__).parent.parent / 'target/release/hf2q'
+        argv = [str(binary), 'serve', '--model', str(model), '--host', '127.0.0.1', '--port', str(PORT),
+                '--state-root', str(work / 'state'), '--kv-persist', str(work / 'conversations'), *options]
+        with socket.socket() as probe:
+            require(probe.connect_ex(('127.0.0.1', PORT)), f'port {PORT} is in use')
         (work / 'state').mkdir(exist_ok=True)
         self.log = log
         with log.open('xb') as stream:
-            self.process = subprocess.Popen(argv, env=env, stdout=stream, stderr=stream)
+            self.process = subprocess.Popen(argv, stdout=stream, stderr=stream)
 
     def __enter__(self):
         while True:
             require(self.process.poll() is None, f'the server stopped while starting; see {self.log.name}')
             try:
-                self.model = request('/v1/models')['data'][0]['id']
+                self.model_row = request('/v1/models')['data'][0]
+                self.model = self.model_row['id']
                 return self
             except OSError:
                 time.sleep(0.5)
@@ -112,7 +118,9 @@ def turn(client, name, prompt, expected, evidence, tool=None):
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
-    require(text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
+    # After the restart the code is what counts: only the saved conversation holds it. A small model may
+    # repeat its last answer, which contains the code too.
+    require(expected in text if name == 'restarted' else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
     usage = replies[0]['usage']
     require(name == 'start' or usage['cacheRead'] > usage['input'],
             f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
@@ -136,32 +144,40 @@ def coding_task(root, omp, model, thinking, evidence):
     return client, {'agent': evidence.name, 'thinking': thinking, 'seconds': seconds, 'turns': turns}
 
 
-def check(family, model, omp, out, work):
+def check(family, model, omp, out, work, options):
     (work / 'omp').mkdir()
     verify_client(omp, work / 'omp')
-    with Server(family, model, work, out / 'server.log') as server:
-        picture = request('/v1/chat/completions', {
-            'model': server.model, 'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
-                {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
-                {'type': 'text', 'text': IMAGE_PROMPT}]}]})['choices'][0]['message']['content']
-        require(picture.strip().lower() == IMAGE_EXPECTED, f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}')
+    with Server(model, work, out / 'server.log', options) as server:
+        picture = None
+        if family != 'deepseek41' or 'image' in (server.model_row.get('input_modalities') or []):
+            picture = request('/v1/chat/completions', {
+                'model': server.model, 'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
+                    {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
+                    {'type': 'text', 'text': IMAGE_PROMPT}]}]})['choices'][0]['message']['content']
+            require(picture.strip().lower() == IMAGE_EXPECTED, f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}')
         client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone')
         with ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}')
                     for n in range(1, 5)]
             together = [job.result()[1] for job in jobs]
-    with Server(family, model, work, out / 'server-restarted.log'):
+    with Server(model, work, out / 'server-restarted.log', options):
         restarted = turn(client, 'restarted', AFTER_RESTART, client['sentinel'], out / 'alone')
     return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted}
 
 
 def main():
-    family, out = sys.argv[1], Path(sys.argv[2])
-    require(family in ('qwen4', 'inkling'), f'unknown family {family}')
+    global PORT
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('family', choices=('qwen4', 'inkling', 'deepseek41'))
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--port', type=int, default=PORT)
+    args, options = parser.parse_known_args()
+    family, out, PORT = args.family, args.out, args.port
     name = family.upper() + '_MODEL'
     required = os.environ.get('CACHE_RELEASE_REQUIRE_OMP') == '1'
     out.mkdir(parents=True)
-    summary = {'family': family}
+    summary = {'family': family, 'serve_options': options}
     needed = [name, 'OMP_BIN', *([name + '_SHA256'] if required else [])]
     missing = [key for key in needed if not os.environ.get(key)]
     if missing:
@@ -170,8 +186,8 @@ def main():
         summary |= {'status': 'skipped', 'reason': ', '.join(missing) + ' not set'}
     else:
         model = Path(os.environ[name])
-        digest = joined_sha256(model_parts(model))
         wanted = os.environ.get(name + '_SHA256')
+        digest = joined_sha256(model_parts(model)) if wanted else None
         require(not wanted or wanted == digest, f'{name} has SHA-256 {digest}, not {wanted}')
         if not os.environ.get('ADR066_RUST_TOOLCHAIN_BIN'):
             sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
@@ -179,7 +195,7 @@ def main():
         work = Path(tempfile.mkdtemp(prefix='hf2q-omp-')).resolve()
         try:
             summary |= {'status': 'pass', 'model_sha256': digest,
-                        **check(family, model, Path(os.environ['OMP_BIN']), out, work)}
+                        **check(family, model, Path(os.environ['OMP_BIN']), out, work, options)}
         finally:
             shutil.rmtree(work, ignore_errors=True)
     (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
