@@ -84,13 +84,13 @@ pub(in crate::serve::api) fn wanted(end: usize, boundary: usize, block: usize) -
 }
 
 /// Which of the ascending `lengths` to give up. The last one is the newest
-/// and stays. Without a state, a change right after it is read again from the
+/// and stays, and so does `kept`. Without a state, a change right after it is read again from the
 /// state before it: least is lost where that is little beside what follows.
-pub(in crate::serve::api) fn least_useful(lengths: &[usize]) -> Option<usize> {
+pub(in crate::serve::api) fn least_useful(lengths: &[usize], kept: Option<usize>) -> Option<usize> {
     let (&newest, earlier) = lengths.split_last()?;
     let loss = |i: usize| {
         let before = if i == 0 { 0 } else { earlier[i - 1] };
         earlier[i].saturating_sub(before) as f64 / newest.saturating_sub(earlier[i]).max(1) as f64
     };
-    (0..earlier.len()).min_by(|&a, &b| loss(a).total_cmp(&loss(b)))
+    (0..earlier.len()).filter(|&i| Some(i) != kept).min_by(|&a, &b| loss(a).total_cmp(&loss(b)))
 }

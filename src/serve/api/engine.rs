@@ -12561,7 +12561,7 @@ impl Gemma4PromptAnchor {
     fn keep_earlier(&mut self, keep: usize) {
         while self.earlier.len() > keep {
             let lengths: Vec<_> = self.earlier.iter().chain([&self.kv]).map(|kv| kv.prompt_len()).collect();
-            match restart_points::least_useful(&lengths) {
+            match restart_points::least_useful(&lengths, None) {
                 Some(index) => drop(self.earlier.remove(index)),
                 None => break,
             }
@@ -20779,7 +20779,12 @@ fn admit_qwen35_slot(
         ).map(|mut state| {
             state.initialize_route_evidence(guard.model.dflash2.is_some());
             state.set_preserve_committed_parent(reclaim.preserve_committed_parent);
-            if prompt_anchors[handle.slot_id.0 as usize].depth() > 1 {
+            let anchors = &mut prompt_anchors[handle.slot_id.0 as usize];
+            // A conversation back from the spill brings the depth it had there.
+            if let Some(earlier) = restart_points::per_slot(slots.len()) {
+                anchors.set_depth(anchors.depth().min(1 + earlier));
+            }
+            if anchors.keeps_passed() {
                 state.keep_earlier_states(qwen35_slot_prefill_chunk_tokens(slots.len()) as usize);
             }
             state.set_draft_prefix(if cached_tokens > 0 { cached_draft_prefix }

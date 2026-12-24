@@ -374,6 +374,8 @@ pub(in crate::serve::api) struct Qwen35AnchorStore {
     pending: Option<Qwen35Anchor>,
     /// Shorter prefixes of the pending prompt, taken while it was read.
     passed: Vec<Qwen35Anchor>,
+    /// The slot went back behind its newest checkpoint and has none since.
+    went_back: bool,
     transaction: Option<(AnchorTransaction, AnchorTicket)>,
     restore_rank: Option<usize>,
     next_operation: u64,
@@ -434,6 +436,7 @@ impl Qwen35AnchorStore {
             committed: Vec::new(),
             pending: None,
             passed: Vec::new(),
+            went_back: false,
             transaction: None,
             restore_rank: None,
             next_operation: 1,
@@ -467,12 +470,13 @@ impl Qwen35AnchorStore {
 
     pub fn quota_headroom(&self) -> Option<usize> {
         self.quota_bytes
-            .map(|quota| quota.saturating_sub(self.kept_bytes()))
+            .map(|quota| quota.saturating_sub(self.committed_owned().total()))
     }
 
-    /// What stays when a further checkpoint is staged.
-    fn kept_bytes(&self) -> usize {
-        if self.keep > 1 { self.owned_bytes() } else { self.committed_owned().total() }
+    /// Whether to keep states from the middle of a prompt too. A byte limit
+    /// belongs to the ones at its end.
+    pub fn keeps_passed(&self) -> bool {
+        self.keep > 1 && self.quota_bytes.is_none()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -565,13 +569,13 @@ impl Qwen35AnchorStore {
 
     /// [`Self::deepest_prefix_of`] for the slot of this store. A request waits
     /// for a busy slot only if it continues that slot's newest checkpoint, not
-    /// for a system prompt the two share.
+    /// for an earlier one, such as the end of a system prompt the two share.
     pub fn prefix_in_slot(
         &self, prompt: &[u32], pictures: &PromptPictures, busy: bool,
     ) -> Option<&Qwen35Anchor> {
         let newest = self.deepest().map_or(0, |anchor| anchor.prompt_tokens.len());
         self.deepest_prefix_of(prompt, pictures)
-            .filter(|anchor| !busy || anchor.prompt_tokens.len() == newest)
+            .filter(|anchor| !busy || (!self.went_back && anchor.prompt_tokens.len() == newest))
     }
 
     pub fn depth(&self) -> usize {
@@ -632,7 +636,8 @@ impl Qwen35AnchorStore {
             }
         }
         let projected = self
-            .kept_bytes()
+            .committed_owned()
+            .total()
             .checked_add(incremental_owned(&anchor, &self.committed).total())
             .ok_or_else(|| anyhow!("Qwen anchor owned-byte quota arithmetic overflow"))?;
         if self.quota_bytes.is_some_and(|quota| projected > quota) {
@@ -651,7 +656,7 @@ impl Qwen35AnchorStore {
             .ok_or_else(|| anyhow!("Qwen anchor id overflow"))?;
         let id = anchor.id;
         if let Some(shorter) = self.pending.take().filter(|old| {
-            self.keep > 1 && old.prompt_tokens.len() < anchor.prompt_tokens.len()
+            self.keeps_passed() && old.prompt_tokens.len() < anchor.prompt_tokens.len()
         }) {
             self.passed.push(shorter);
         }
@@ -675,7 +680,11 @@ impl Qwen35AnchorStore {
             // `passed` was read after the committed ones, so this ascends.
             let lengths: Vec<_> = self.committed.iter().chain(&self.passed).chain(&self.pending)
                 .map(|anchor| anchor.prompt_tokens.len()).collect();
-            let Some(index) = crate::serve::api::engine::restart_points::least_useful(&lengths)
+            // Until the pending prompt is complete, a cancelled request goes
+            // back to the newest committed one.
+            let newest = self.pending.as_ref().and(self.committed.len().checked_sub(1));
+            let Some(index) =
+                crate::serve::api::engine::restart_points::least_useful(&lengths, newest)
             else { break };
             if index < self.committed.len() {
                 self.committed.remove(index);
@@ -714,6 +723,7 @@ impl Qwen35AnchorStore {
         }
         self.committed
             .sort_by_key(|anchor| anchor.prompt_tokens.len());
+        self.went_back = false;
         self.trim();
         ANCHOR_TELEMETRY.committed.fetch_add(1, Ordering::Relaxed);
         self.changed();
@@ -812,6 +822,7 @@ impl Qwen35AnchorStore {
             ANCHOR_TELEMETRY.tombstoned_cursor.fetch_add(pending as u64, Ordering::Relaxed);
             self.changed();
         }
+        self.went_back |= rank > 0;
         self.restore_rank = Some(rank);
         Ok(())
     }
@@ -844,6 +855,7 @@ impl Qwen35AnchorStore {
         self.committed.clear();
         self.passed.clear();
         self.pending = None;
+        self.went_back = false;
         self.poisoned = false;
         self.transaction = None;
         self.restore_rank = None;
