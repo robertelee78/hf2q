@@ -93,7 +93,6 @@ impl Routes {
     }
 
     pub fn fallback(&mut self, reason: &'static str) {
-        debug_assert!(self.automatic_draft());
         self.speculation = Resolved::fallback(false);
         self.reason = reason;
     }

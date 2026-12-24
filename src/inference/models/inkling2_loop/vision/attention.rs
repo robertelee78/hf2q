@@ -37,6 +37,11 @@ impl Rotary {
         Ok(Self { angles, dims })
     }
 
+    /// The sine and cosine for each pair of values in a head, row by row.
+    pub fn pairs(&self) -> Vec<f32> {
+        self.angles.iter().flat_map(|&(s, c)| [s, c]).collect()
+    }
+
     pub fn rotate(&self, input: &mut [f32]) {
         let d = self.dims.width / self.dims.heads;
         for (row, angles) in input

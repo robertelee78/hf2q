@@ -20,7 +20,6 @@ use crate::core::{
     paired_artifact::{
         KEY_PAIR_GENERATION, KEY_PAIR_SCHEMA_VERSION, PAIR_METADATA_SCHEMA_VERSION,
     },
-    provenance::{self, KEY_MMPROJ_SHA256, KEY_SOURCE_SHA256},
     split_artifact::{
         is_split_document_path, resolve_split_bundle, ResolvedSplitBundle, SplitCompanionRole,
         SPLIT_MANIFEST_FILE,
@@ -36,7 +35,6 @@ use crate::inference::{
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
-    vision::deepseek41::{ValidatedProjector, PROJECTOR},
 };
 
 const PROFILE: &str = Deepseek41Profile::Lossless.name();
@@ -52,8 +50,6 @@ pub(super) struct Companion {
 #[derive(Default)]
 struct Companions {
     draft: Option<Companion>,
-    vision: Option<Projector>,
-    // Active vision owns and checks its own retained descriptor at preflight.
     pending: Vec<(usize, StableRegularFile)>,
 }
 
@@ -62,6 +58,8 @@ pub(crate) struct Prepared {
     pub(crate) graft: Option<crate::inference::models::deepseek4::flash1017::graft::Bank>,
     pub(super) draft: Option<Companion>,
     pub(super) vision: Option<Projector>,
+    /// Why a model that takes images runs without them.
+    pub(crate) images_off: Option<String>,
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
@@ -197,6 +195,13 @@ impl Prepared {
         if let Some(reason) = self.routes.exclusion(self.graft.is_some()) {
             self.without_draft(reason)?;
         }
+        // Images cost a text user nothing: the shape is settled without a
+        // projector that nobody asked for.
+        let found = if self.vision.as_ref().is_some_and(|vision| vision.found) {
+            self.vision.take()
+        } else {
+            None
+        };
         let asked = self.context;
         let mut drafting = None;
         let mut last = None;
@@ -234,7 +239,25 @@ impl Prepared {
                 break;
             }
         }
-        let (shape, plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
+        let (shape, mut plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
+        if found.is_some() && refused.is_some() {
+            self.images_off = Some("the model itself does not fit in memory".to_owned());
+        } else if let Some(projector) = found {
+            let bytes = projector.resident_bytes
+                + vision_admission::scratch_bytes(shape.slots, plan.envelope.prefill_rows);
+            self.vision = Some(projector);
+            let seeing = self.plan(gguf, shape, glp)?;
+            let weights = seeing.weight_commitment_bytes()?;
+            if want.pool_budget.is_none_or(|budget| weights <= budget) && admit(&seeing).is_ok() {
+                plan = seeing;
+            } else {
+                self.vision = None;
+                self.images_off = Some(format!(
+                    "the projector does not fit in memory beside this model; images need up to {:.1} GiB more free memory",
+                    bytes as f64 / (1u64 << 30) as f64
+                ));
+            }
+        }
         self.context = shape.context;
         self.routes.stored_dense = shape.stored_dense;
         if self.routes.speculation.value && !shape.draft {
@@ -395,11 +418,9 @@ pub(super) fn inspect(
     gguf: &GgufFile,
     path: &Path,
     context: Option<u32>,
-    mmproj: Option<&Path>,
+    images: vision_admission::Request<'_>,
     gpu: Gpu,
 ) -> Result<Prepared> {
-    let vision_request = vision_admission::request(mmproj)?;
-    let bound_vision = vision_request == vision_admission::Request::Bound;
     ensure!(
         gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41),
         "expected the deepseek41 text verifier"
@@ -429,17 +450,15 @@ pub(super) fn inspect(
         }
         None => None,
     };
-    ensure!(
-        !bound_vision || bundle.is_some(),
-        "HF2Q_DEEPSEEK41_VISION=on needs a model converted by hf2q with its projector; name any other with --mmproj"
-    );
     let first_shard = match &bundle {
         Some(bundle) => bundle.first_shard_path().to_owned(),
         None => gguf.shard_info(0).and_then(|s| s.path.clone())
             .context("DeepSeek-V4.1 requires file-backed weights")?,
     };
     for extra in bundle.iter().flat_map(|bundle| &bundle.manifest().companions) {
-        if bundle.as_ref().is_some_and(|bundle| bundle.member(&extra.file.name).is_err()) {
+        // The projector gets its own line below.
+        if extra.role == SplitCompanionRole::DsparkDrafter
+            && bundle.as_ref().is_some_and(|bundle| bundle.member(&extra.file.name).is_err()) {
             tracing::warn!("{} is missing from this model's files; the model runs without it", extra.file.name);
         }
     }
@@ -456,17 +475,17 @@ pub(super) fn inspect(
         cfg.num_hidden_layers, drafter, gpu,
     )?;
     let speculate = routes.speculation.value;
-    let Companions { mut draft, mut vision, pending } =
+    let Companions { mut draft, pending } =
         match &bundle {
             Some(bundle) => {
                 dspark::validate_ranges(gguf, dspark::ArtifactRole::Target)?;
-                match inspect_companions(gguf, bundle, speculate, bound_vision) {
+                match inspect_companions(gguf, bundle, speculate) {
                     Ok(companions) => Companions {
                         draft: companions.draft.or(beside.filter(|_| speculate)),
                         ..companions
                     },
                     // Someone who asked for a companion is told why there is none.
-                    Err(error) if bound_vision || (speculate && !routes.automatic_draft()) => {
+                    Err(error) if speculate && !routes.automatic_draft() => {
                         return Err(error)
                     }
                     Err(error) => {
@@ -482,9 +501,7 @@ pub(super) fn inspect(
         };
     let cache_bytes =
         u64::try_from(Plan::new(&cfg, context as usize, routes.speculation.value)?.bytes())?;
-    if let vision_admission::Request::File(path) = &vision_request {
-        vision = Some(vision_admission::open_file(gguf, path)?);
-    }
+    let (vision, images_off) = vision_admission::select(images, gguf, &first_shard)?;
     // Info cannot probe Metal. Reserve the worst case for served DSpark;
     // the plain plan and automatic fallback both drop the entire companion.
     if routes.execution.value == Execution::Served {
@@ -509,6 +526,7 @@ pub(super) fn inspect(
         gpu,
         pending,
         vision,
+        images_off,
         draft,
     })
 }
@@ -755,24 +773,16 @@ fn inspect_companions(
     text: &GgufFile,
     bundle: &ResolvedSplitBundle,
     speculate: bool,
-    enable_vision: bool,
 ) -> Result<Companions> {
     let mut result = Companions::default();
     let manifest = bundle.manifest();
-    ensure!(
-        !enable_vision || bundle.projector_path().is_some(),
-        "HF2Q_DEEPSEEK41_VISION=on requires a generation-bound deepseek41v mmproj"
-    );
     if speculate {
         // Both D1 inspectors pin the same token map and target geometry.
         dspark::inspect_target(text).context("DSpark target compatibility")?;
     }
     for (index, companion) in manifest.companions.iter().enumerate() {
         // An extra that is missing or will not be used cannot be wrong.
-        let used = match companion.role {
-            SplitCompanionRole::VisionProjector => enable_vision,
-            SplitCompanionRole::DsparkDrafter => speculate,
-        };
+        let used = speculate && companion.role == SplitCompanionRole::DsparkDrafter;
         if !used || bundle.member(&companion.file.name).is_err() {
             continue;
         }
@@ -788,36 +798,19 @@ fn inspect_companions(
                 && file.is_stable()?,
             "changed or foreign DeepSeek-V4.1 companion {}", companion.file.name
         );
-        match companion.role {
-            SplitCompanionRole::VisionProjector => {
-                ensure!(
-                    companion.architecture == PROJECTOR
-                        && text.metadata_string(KEY_MMPROJ_SHA256) == Some(companion.file.sha256.as_str())
-                        && header.metadata_string(KEY_PAIR_SCHEMA_VERSION) == Some(PAIR_METADATA_SCHEMA_VERSION)
-                        && header.metadata_string(KEY_SOURCE_SHA256) == text.metadata_string(KEY_SOURCE_SHA256),
-                    "DeepSeek-V4.1 mmproj binding does not match its text generation"
-                );
-                provenance::artifact_identity::require_file_authority(&header)?;
-                ValidatedProjector::new(&header)?.validate_text(text)?;
-                dspark::validate_ranges(&header, dspark::ArtifactRole::Target)?;
-                result.vision = Some(Projector::new(header, file, &path, &companion.file.sha256)?);
-            }
-            SplitCompanionRole::DsparkDrafter => {
-                let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
-                ensure!(
-                    storage == dspark::DsparkStorage::Bf16
-                        && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
-                    "expected the lossless DeepSeek-V4.1 DSpark companion"
-                );
-                result.draft = Some(Companion {
-                    header,
-                    digest: companion.file.sha256.clone(),
-                    path,
-                    bytes: companion.file.bytes,
-                });
-                result.pending.push((index, file));
-            }
-        }
+        let (_, storage) = dspark::inspect_drafter(&header).context("DSpark companion")?;
+        ensure!(
+            storage == dspark::DsparkStorage::Bf16
+                && header.metadata_string(PROFILE_KEY) == Some("dspark-bf16-mxfp4-lossless"),
+            "expected the lossless DeepSeek-V4.1 DSpark companion"
+        );
+        result.draft = Some(Companion {
+            header,
+            digest: companion.file.sha256.clone(),
+            path,
+            bytes: companion.file.bytes,
+        });
+        result.pending.push((index, file));
     }
     Ok(result)
 }
