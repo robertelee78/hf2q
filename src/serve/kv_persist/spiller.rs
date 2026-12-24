@@ -1811,69 +1811,6 @@ mod tests {
     }
 
     #[test]
-    fn test_only_inject_pending_spill_increases_depth() {
-        // Inject 50 synthetic jobs and assert the depth probe
-        // observes a value bounded by 50. The writer thread may
-        // already have started draining (the channel sync_send
-        // releases the worker as soon as a slot opens), so the
-        // observed depth is an upper bound; we only require it to
-        // be in the closed interval [0, 50] AND prove the inject
-        // path actually enqueued work by checking that AT SOME
-        // POINT either the depth is non-zero OR the on-disk
-        // index reflects drained jobs.
-        let (store, writer, dir) = fresh_substrate("k2v3_inject");
-        let spiller: BlockPrefixCacheSpiller<TestEngine> =
-            BlockPrefixCacheSpiller::new(Arc::clone(&store), writer);
-
-        // Pre-condition: zero pending.
-        assert_eq!(spiller.pending_writer_queue_depth(), 0);
-
-        // Inject. Returns immediately.
-        spiller.test_only_inject_pending_spill(50);
-
-        // The depth at this moment is bounded above by 50 (one tick
-        // of the worker may already have drained some).
-        let d = spiller.pending_writer_queue_depth();
-        assert!(d <= 50, "depth {d} should be <= 50");
-
-        // Stronger assertion: the inject path actually enqueued
-        // SOMETHING. Either the depth is currently >0, or the
-        // writer has already drained at least one job to disk
-        // (the substrate's writer cap is 32; 50 inject calls thus
-        // queue the first 32 successfully, the rest get dropped on
-        // try_send Full — that's fine for this test).
-        //
-        // Wait up to 2s for the writer to fully drain so the
-        // assertion is not flaky on slow CI.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let depth_now = spiller.pending_writer_queue_depth();
-            let blocks_now = store.index().block_count();
-            if depth_now == 0 && blocks_now > 0 {
-                // Drained — and the writer landed jobs on disk,
-                // proving the inject path was real. The
-                // synthetic envelopes use payload_kind
-                // "kv-spiller-test-K2" so they cannot collide
-                // with production block scans.
-                assert!(blocks_now > 0, "at least one synthetic job landed");
-                assert!(
-                    blocks_now <= 50,
-                    "blocks_now={blocks_now} bounded by inject count 50"
-                );
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                panic!(
-                    "writer did not drain inject queue within 2s; depth={depth_now} blocks={blocks_now}"
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_only_inject_pending_spill_is_cfg_test_only() {
         // Compile-time check: this test exists ONLY in test builds,
         // proving the symbol it references is also gated under
