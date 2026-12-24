@@ -3883,14 +3883,14 @@ Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-con
 | One agent, greedy (NVFP4) | 78 and 79 tok/s | 74 and 74 tok/s |
 | One agent, greedy (hf2q Q4_K_M), code and prose | 61 and 77 tok/s | 58 and 74 tok/s |
 
-Three-turn omp coding tasks on the ggml-org NVFP4 file with bare `--glp`, one run per cell:
+Three-turn omp coding tasks on the ggml-org NVFP4 file with bare `--glp`:
 
 | Thinking | 1 agent | 4 agents |
 |---|---|---|
-| on (low) | pass, 46 s | 4 of 4, 96 s |
-| off | pass, 62 s | 4 of 4, 97 s |
+| on (low) | pass twice, 46 and 46 s | 4 of 4, 96 s |
+| off | pass twice, 62 and 58 s | 4 of 4, 97 s |
 
-Every agent finished with working files. In the four-agent runs every follow-up reused the prefix, no answer was cut, and the two tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
+Every agent finished with working files. The request details of the first one-agent runs were lost, so both were repeated. In the four-agent runs and the repeats every follow-up reused the prefix, no answer was cut, and the three tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
 
 Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as the first plain start on both files. A second plain start on Q4_K_M gave different text without any GLP; this is measured separately. On NVFP4, one long conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
 
