@@ -334,7 +334,7 @@ pub(crate) fn serve_public(
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
-    drafter::attach(found_drafter, &geometry, &mut targets);
+    drafter::attach(found_drafter, &geometry, &mut targets)?;
     let context = geometry.capacity;
     let slots = geometry.slots;
     let config = Arc::make_mut(&mut app.config);
@@ -630,7 +630,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
-    drafter::attach(found_drafter, &geometry, &mut targets);
+    drafter::attach(found_drafter, &geometry, &mut targets)?;
     if !companion_warning {
         report_companions(if tower.is_some() {
             "available"
