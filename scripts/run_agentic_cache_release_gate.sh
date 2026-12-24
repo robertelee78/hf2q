@@ -576,7 +576,8 @@ work_qwen38_structured() {
 work_omp() {
   local family=$1
   require_no_model_runtime
-  python3 "$script_dir/omp_release_check.py" "$family" "$OUT_ROOT/$family/omp"
+  # Qwen4 and Inkling still ask for this switch; remove it with the switch.
+  HF2Q_UNSAFE_EXPERIMENTS=1 python3 "$script_dir/omp_release_check.py" "$family" "$OUT_ROOT/$family/omp"
 }
 
 run_gemma_wave() {
