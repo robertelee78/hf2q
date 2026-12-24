@@ -282,6 +282,15 @@ impl Conversations {
         })
     }
 
+    /// Every conversation on disk that this model can go on with.
+    pub(super) fn saved(&self, runtime: &Runtime, each: impl FnMut(&[Token])) {
+        if let Some(archive) = &runtime.archive {
+            if let Err(error) = archive.conversations(&self.plan, each) {
+                tracing::warn!("saved Qwen4 conversations unreadable: {error:#}");
+            }
+        }
+    }
+
     pub(super) fn slot(&mut self, i: usize) -> &mut Slot {
         &mut self.slots[i]
     }

@@ -58,9 +58,7 @@ impl Prompt<'_> {
         self.ids.push(CALL);
         self.data("\n")?;
         // Never split at '=' or around parameter data: e.g. '=bash' merges across '='.
-        self.data(body)?;
-        self.ids.push(END_CALL);
-        Ok(())
+        self.data(body)
     }
 
     pub(super) fn tools(&mut self, tools: &[Json]) -> Result<()> {
@@ -76,7 +74,9 @@ impl Prompt<'_> {
             self.data("\n")?;
         }
         self.data(USAGE)?;
-        self.call_body(EXAMPLE)
+        self.call_body(EXAMPLE)?;
+        self.ids.push(END_CALL);
+        Ok(())
     }
 
     pub(super) fn call(&mut self, call: &Json) -> Result<()> {
@@ -88,7 +88,11 @@ impl Prompt<'_> {
         let mut body = format!("<function={name}>\n");
         arguments(&mut body, field(f, "arguments"))?;
         body.push_str("</function>\n");
-        self.call_body(&body)
+        let start = self.ids.len() + 1;
+        self.call_body(&body)?;
+        self.answered(start);
+        self.ids.push(END_CALL);
+        Ok(())
     }
 
     pub(super) fn results(&mut self, run: &[Json], calls: &[Json]) -> Result<()> {

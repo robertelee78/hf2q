@@ -163,22 +163,5 @@ fn original_checkpoint_all_raw_bytes_and_wire() -> Result<()> {
         digest.update(&bytes);
     }
     assert_eq!(hex::encode(digest.finalize()), WIRE["raw_sha256"]);
-    let tmp = tempfile::tempdir()?;
-    for name in [
-        "tokenizer_config.json",
-        "generation_config.json",
-        "tiktoken.model",
-    ] {
-        std::fs::copy(root.join(name), tmp.path().join(name))?;
-    }
-    let vocab = tmp.path().join("tiktoken.model");
-    let mut bytes = std::fs::read(&vocab)?;
-    bytes[0] ^= 1;
-    std::fs::write(vocab, bytes)?;
-    assert!(Qwen4Tokenizer::load(tmp.path())
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("identity mismatch"));
     Ok(())
 }

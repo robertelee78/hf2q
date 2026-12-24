@@ -2,9 +2,6 @@
 //! the small F32 ones are converted value by value and read back; quantized
 //! ones are encoded in whole rows. The SHA-256 of the expected header + source stream + alignment
 //! must match the seal of the finalized, independently read output inode.
-use std::fs::File;
-use std::os::unix::fs::FileExt;
-
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -143,33 +140,7 @@ fn encode(ty: GgmlType, width: usize, pending: &mut Vec<u8>, out: &mut Vec<u8>) 
     Ok(())
 }
 
-fn chunks(
-    file: &File,
-    mut offset: u64,
-    mut len: usize,
-    scratch: &mut [u8],
-    mut emit: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    while len != 0 {
-        let count = scratch.len().min(len);
-        let chunk = &mut scratch[..count];
-        file.read_exact_at(chunk, offset)?;
-        emit(chunk)?;
-        offset += count as u64;
-        len -= count;
-    }
-    Ok(())
-}
-
 impl Source {
-    fn region(&self, tensor: &Tensor) -> Result<(&File, u64)> {
-        let &(index, offset) = self
-            .tensors
-            .get(&tensor.name)
-            .with_context(|| format!("missing source region {}", tensor.name))?;
-        Ok((&self.files[index], offset))
-    }
-
     /// Read the actual signed integers and require the independently frozen
     /// hash parameters. Never reconstruct controls in lieu of source data.
     pub fn controls(&self, fields: &mut Fields) -> Result<()> {
@@ -177,10 +148,9 @@ impl Source {
             let Mapping::Control { source, control } = mapping else {
                 continue;
             };
-            let (file, offset) = self.region(source)?;
             let mut bytes = [0; 16 * 8];
             let input = &mut bytes[..source.shape[0] * 8];
-            file.read_exact_at(input, offset)?;
+            self.shards.read(&source.name, 0, input)?;
             let values = input
                 .chunks_exact(8)
                 .map(|b| u64::try_from(i64::from_le_bytes(b.try_into().unwrap())))
@@ -278,13 +248,17 @@ impl Stream {
             let width = *dest.tensor().shape.last().context("scalar Qwen4 tensor")?;
             let mut left = dest.tensor().elements() * 2;
             stripes(dest, |input, start, len| {
-                let (file, base) = source.region(input)?;
-                chunks(file, base + start as u64, len, &mut self.scratch, |chunk| {
+                let mut at = start;
+                while at < start + len {
+                    let count = self.scratch.len().min(start + len - at);
+                    let chunk = &mut self.scratch[..count];
+                    source.shards.read(&input.name, at as u64, chunk)?;
+                    at += count;
                     if let Store::Blocks(ty) = store {
                         left -= chunk.len();
                         self.pending.extend_from_slice(chunk);
                         if left != 0 && self.pending.len() < BATCH {
-                            return Ok(());
+                            continue;
                         }
                         encode(ty, width, &mut self.pending, &mut self.stored)?;
                     } else {
@@ -293,9 +267,8 @@ impl Stream {
                     writer.write_tensor_payload_chunk(index, &self.stored)?;
                     hash.update(&self.stored);
                     tensor.update(&self.stored);
-                    Ok(())
-                })
-                .with_context(|| format!("streaming {}", input.name))
+                }
+                Ok(())
             })?;
             writer.finish_tensor_payload(index)?;
             self.tensors
