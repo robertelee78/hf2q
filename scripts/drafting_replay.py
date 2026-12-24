@@ -6,10 +6,11 @@ drafting_replay.py FAMILY --hf2q BIN --model GGUF [--off-model GGUF] [--port 809
 FAMILY is inkling, qwen4 or deepseek41. Qwen4 has no switch for its draft block, so --off-model names the same model
 in a folder without the mtp- file. Serve options, such as --glp, go to every server.
 
-Each server gets text, JSON by schema, tool calls, a picture (if the model takes one), follow-ups, an answer cut by
-max_tokens, a cancelled request and a sampled answer, from one agent and from four, twice. The follow-ups repeat the
-answers of the first server, so that all servers read the same prompts. Saved conversations are on; the last server
-starts from what the one before it saved. Ends with 1 if an answer, or what was reused after a restart, differs."""
+Each server gets text, JSON by schema, tool calls, a long prompt, a picture (if the model takes one), follow-ups, an
+answer cut by max_tokens, a cancelled request and a sampled answer, from one agent and from four, twice. The follow-ups
+repeat the answers of the first server, so that all servers read the same prompts. Saved conversations are on; the last
+server starts from what the one before it saved. Ends with 1 if an answer differs, or if a prompt of more than 1,000
+tokens is read again after a restart."""
 import argparse, json, os, re, signal, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -50,7 +51,7 @@ class Client:
         body = dict(body, model=self.server.model, stream=True, stream_options={'include_usage': True})
         call = urllib.request.Request(f'http://127.0.0.1:{self.server.port}/v1/chat/completions', json.dumps(body).encode(),
                                       {'Content-Type': 'application/json'})
-        got, use, parts, first = dict(text='', calls='', end=None), {}, 0, None
+        got, use, parts, first = dict(text='', thought='', calls='', end=None), {}, 0, None
         with urllib.request.urlopen(call, timeout=300) as reply:
             for line in reply:
                 if not line.startswith(b'data: {'):
@@ -61,7 +62,8 @@ class Client:
                 use = event.get('usage') or use
                 for choice in event.get('choices', []):
                     delta = choice['delta']
-                    got['text'] += (delta.get('reasoning_content') or '') + (delta.get('content') or '')
+                    got['text'] += delta.get('content') or ''
+                    got['thought'] += delta.get('reasoning_content') or ''  # Inkling thinks a little even when asked not to
                     got['calls'] += ''.join(str(c['function'].get(k) or '') for c in delta.get('tool_calls') or [] for k in ('name', 'arguments'))
                     got['end'] = choice.get('finish_reason') or got['end']
                     if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')):
@@ -78,13 +80,17 @@ class Client:
             many = lambda bodies: list(four.map(post, bodies))
             cells['text, one agent'] = [post(say(ASK[0]))]
             cells['text, four agents'] = many(say(q) for q in ASK)
-            cells['JSON, one agent'] = [post(say(LIBRARY[0], 400, response_format=SCHEMA))]
-            cells['JSON, four agents'] = many(say(q, 400, response_format=SCHEMA) for q in LIBRARY)
+            cells['JSON, one agent'] = [post(say(LIBRARY[0], 1000, response_format=SCHEMA))]
+            cells['JSON, four agents'] = many(say(q, 1000, response_format=SCHEMA) for q in LIBRARY)
             cells['tool call'] = [post(say(f'Call shelf_lookup once for code {c}. Do not write any prose.', 96, tools=[TOOL], tool_choice='auto'))
                                   for c in ('D-174', 'K-820')]
             answers.setdefault('text', [r['text'] for r in cells['text, four agents']])
             cells['follow-up, one agent'] = [post(then(say(ASK[0]), answers['text'][0], 'Now shorten it.'))]
             cells['follow-up, four agents'] = many(then(say(q), answers['text'][i], 'Name its weakest point.') for i, q in enumerate(ASK))
+            long = say('Which commands does this file offer?\n\n' + Path(__file__).read_text(), 200)
+            cells['long prompt'] = [post(long)]
+            answers.setdefault('long', cells['long prompt'][0]['text'])
+            cells['follow-up on the long prompt'] = [post(then(long, answers['long'], 'What does its last line do?'))]
             if picture:
                 look = say([{'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
                             {'type': 'text', 'text': 'Describe this picture in about 100 words.'}], 200)
@@ -107,7 +113,9 @@ def faults(cells):
                                            and len(f['arguments']) <= 4 and all(isinstance(x, str) for x in f['arguments']) for f in found)
         except (ValueError, KeyError, TypeError):
             return False
-    wrong = [k for k in ('JSON, one agent', 'JSON, four agents') if not all(valid(r['text']) for r in cells[k])]
+    wrong = [f'{k}: {r["end"]}, {r["text"][-120:]!r}' for k in ('JSON, one agent', 'JSON, four agents') for r in cells[k] if not valid(r['text'])]
+    last = cells['follow-up on the long prompt'][0]
+    wrong += [] if last['cached'] > last['prompt'] * .9 else [f'follow-up on the long prompt: reused only {last["cached"]} of {last["prompt"]}']
     wrong += [f'tool call {c}' for c, r in zip(('D-174', 'K-820'), cells['tool call'])
               if r['end'] != 'tool_calls' or r['calls'].replace(' ', '') != f'shelf_lookup{{"code":"{c}"}}']
     cut = cells['cut at 37 tokens'][0]
@@ -121,11 +129,12 @@ def differ(what, left, right, reuse=False):
         for n, (x, y) in enumerate(zip(left[key], right[key])):
             if key.startswith('sampled') and what.startswith('drafting'):
                 continue  # drafting keeps the odds of a sampled answer, not its words
-            if any(x[k] != y[k] for k in ('text', 'calls', 'end')):
+            if any(x[k] != y[k] for k in ('text', 'thought', 'calls', 'end')):
                 count += 1
-                at = next((i for i, (a, b) in enumerate(zip(x['text'], y['text'])) if a != b), min(len(x['text']), len(y['text'])))
-                print(f'  DIFFERS, {what}: {key} {n}, character {at}: {x["text"][at:at + 50]!r} / {y["text"][at:at + 50]!r}, {x["calls"]!r} / {y["calls"]!r}')
-            if reuse and y['cached'] < x['cached']:
+                p, q = x['thought'] + x['text'], y['thought'] + y['text']
+                at = next((i for i, (a, b) in enumerate(zip(p, q)) if a != b), min(len(p), len(q)))
+                print(f'  DIFFERS, {what}: {key} {n}, character {at}: {p[at:at + 50]!r} / {q[at:at + 50]!r}, {x["calls"]!r} / {y["calls"]!r}')
+            if reuse and x['prompt'] > 1000 and y['cached'] < x['cached']:
                 count += 1
                 print(f'  LESS REUSED, {what}: {key} {n}: {y["cached"]} instead of {x["cached"]} of {x["prompt"]}')
     return count
