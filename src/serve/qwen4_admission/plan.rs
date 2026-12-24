@@ -21,19 +21,24 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    pub fn new(files: &std::sync::Arc<Files>) -> Result<Self> {
-        let body = Source::new(files.clone())?.weight_bytes()? as u64;
+    /// Best first: with the small output matrix for drafts, and without it.
+    pub fn new(files: &std::sync::Arc<Files>) -> Result<Vec<Self>> {
+        let source = Source::new(files.clone())?;
+        let body = source.weight_bytes()? as u64;
+        let mut extras = vec![source.sketch_bytes()? as u64, 0];
+        extras.dedup();
         let projector = files.projector().map_or(0, |p| {
             let file = p.file();
             let elements = |name| file.tensor_info(name).map_or(0, |t| t.shape.iter().product());
             4 * file.tensor_names().into_iter().map(elements).sum::<usize>() as u64
         });
-        Ok(Self {
-            body,
+        let weights = |extra| Self {
+            body: body + extra,
             projector,
             // The gate and up projections of one layer's experts in BF16.
             largest_root: 1 << 30,
-        })
+        };
+        Ok(extras.into_iter().map(weights).collect())
     }
 }
 

@@ -3,7 +3,8 @@ use super::super::{
     layout::{self, ExpertBank, Matrix, EXPERTS, VOCAB},
 };
 use super::*;
-use mlx_native::GgmlType;
+use crate::quantize::ggml_quants::q3_k;
+use mlx_native::{gguf::decode_ggml_to_f32, GgmlType};
 use rayon::prelude::*;
 use std::{collections::HashMap, path::Path, sync::Arc};
 
@@ -29,6 +30,15 @@ pub(super) struct Lin {
     pub ty: GgmlType,
     pub rows: usize,
     pub width: usize,
+}
+
+impl Lin {
+    /// Widen one row.
+    pub fn row(&self, row: usize, out: &mut [f32]) -> Result<()> {
+        let n = bytes(self.ty, 1, self.width);
+        decode_ggml_to_f32(&self.data.as_slice()?[row * n..][..n], self.ty, out)?;
+        Ok(())
+    }
 }
 
 /// One projection of every expert.
@@ -200,6 +210,29 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
     })
 }
 
+const SKETCH: GgmlType = GgmlType::Q3_K;
+
+/// A small copy of the output matrix. A draft reads it instead of the full
+/// one and takes exact scores only for the best tokens it finds.
+fn sketch(device: &MlxDevice, full: &Lin) -> Result<Lin> {
+    const RUN: usize = 64;
+    let size = bytes(SKETCH, full.rows, full.width);
+    let mut data = device.alloc_buffer(size, DType::U8, vec![size])?;
+    data.as_logical_mut_slice::<u8>()?
+        .par_chunks_mut(bytes(SKETCH, RUN, full.width))
+        .enumerate()
+        .try_for_each(|(i, out)| {
+            let first = i * RUN;
+            let mut wide = vec![0.; RUN.min(full.rows - first) * full.width];
+            for (i, wide) in wide.chunks_mut(full.width).enumerate() {
+                full.row(first + i, wide)?;
+            }
+            out.copy_from_slice(&q3_k::quantize(&wide, full.width, None));
+            anyhow::Ok(())
+        })?;
+    Ok(Lin { data, ty: SKETCH, ..*full })
+}
+
 /// Bytes of all roots, and of the largest one.
 fn measure(files: &Files) -> Result<(usize, usize)> {
     // A mapped root owns its containing pages, including an unaligned prefix.
@@ -246,6 +279,20 @@ impl Source {
         &self.files
     }
 
+    /// What `load` holds on top of `weight_bytes` when the limit has room for
+    /// it: the small output matrix. 0 without a draft block, or when the full
+    /// one is no larger.
+    pub(crate) fn sketch_bytes(&self) -> Result<usize> {
+        let body = layout::body(&self.files)?;
+        let mut matrices = body.iter().flat_map(|part| &part.matrices);
+        let full = matrices.find(|m| m.key == "output.weight").context("missing Qwen4 output head")?;
+        let size = bytes(SKETCH, full.rows, full.width);
+        if self.files.draft().is_none() || bytes(run_type(full), full.rows, full.width) <= size {
+            return Ok(0);
+        }
+        Ok(size.next_multiple_of(page()?))
+    }
+
     /// Exactly what `load` will hold, known before anything is allocated.
     pub(crate) fn weight_bytes(&self) -> Result<usize> {
         Ok(measure(&self.files)?.0)
@@ -267,7 +314,7 @@ impl Source {
     }
 
     pub fn load<'d>(&self, device: &'d MlxDevice, limit: usize) -> Result<Graph<'d>> {
-        let (weight_bytes, largest) = measure(&self.files)?;
+        let (mut weight_bytes, largest) = measure(&self.files)?;
         ensure!(
             largest <= device.metal_device().max_buffer_length() as usize && weight_bytes <= limit,
             Refusal::Placement
@@ -297,6 +344,13 @@ impl Source {
             .collect::<Result<Vec<_>>>()?;
         let draft = self.files.draft().is_some().then(|| blocks.pop()).flatten();
         let head = blocks.pop().context("missing Qwen4 output head")?;
+        let extra = self.sketch_bytes()?;
+        let sketch = if extra != 0 && weight_bytes + extra <= limit {
+            weight_bytes += extra;
+            Some(sketch(device, head.get("output.weight")?)?)
+        } else {
+            None
+        };
         let embedding = layout::embedding(&self.files)?;
         Ok(Graph {
             gpu: Gpu::new(device),
@@ -304,6 +358,7 @@ impl Source {
             descriptor: self.descriptor.clone(),
             blocks,
             head,
+            sketch,
             draft,
             glp: None,
             seen: None,

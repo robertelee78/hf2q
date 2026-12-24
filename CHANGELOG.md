@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
+- Long conversations with many large pictures stay fast on Qwen3.5/3.6/3.8 and Gemma 4. hf2q kept about six 4K pictures, and with more it read some or all of them again for every question. It now keeps the pictures of one full context, up to 1/32 of the Mac's memory or 512 MiB, whichever is larger.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
 - DeepSeek V4.1 answers questions about pictures without a flag. hf2q finds the projector next to the model or in its repository and uses it when it fits in memory beside the model. `HF2Q_DEEPSEEK41_VISION` is gone; `--mmproj` names another projector.
 - `--kv-persist` has a disk limit now. Without `--kv-persist-budget`, hf2q keeps at most 64 GiB per model family, and at most half of the free space plus what the directory already holds. A larger directory is trimmed, older conversations first. `--kv-persist-budget 0` keeps everything.

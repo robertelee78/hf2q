@@ -6081,8 +6081,18 @@ pub fn cmd_serve(
                 "ViT GPU warmup complete"
             );
         }
+        let vision_cache = {
+            use crate::inference::vision::pipeline::{embedding_cache_bytes, VisionEmbeddingCache};
+            let layers = 1 + mmp_config.deepstack_indexes.as_ref().map_or(0, Vec::len);
+            VisionEmbeddingCache::new(embedding_cache_bytes(
+                text_engine.context_length().unwrap_or(0),
+                text_engine.hidden_size() * layers,
+                crate::core::hardware::HardwareProfiler::detect().map_or(0, |hardware| hardware.total_memory_bytes),
+            ))
+        };
         Ok((
             Some(api::state::LoadedMmproj {
+                vision_cache: std::sync::Arc::new(vision_cache),
                 gguf_path: mmp_path.clone(),
                 config: mmp_config,
                 arch,
@@ -6090,11 +6100,6 @@ pub fn cmd_serve(
                 model_id,
                 artifact_sha256: mmproj_sha256.clone(),
                 source_sha256: mmproj_source_sha256.map(str::to_owned),
-                vision_cache: std::sync::Arc::new(
-                    crate::inference::vision::pipeline::VisionEmbeddingCache::new(
-                        crate::inference::vision::pipeline::DEFAULT_VISION_EMBEDDING_CACHE_BYTES,
-                    ),
-                ),
             }),
             Some(load_info::VisionProjector {
                 mmproj_path: mmp_path.clone(),
@@ -6136,13 +6141,14 @@ pub fn cmd_serve(
         }
         Err(error) => return Err(error),
     };
-    if mmproj.is_some() {
+    if let Some(mmproj) = &mmproj {
         if let Some(started) = projector_started {
             emit_startup_event(
                 chat_startup_progress.as_mut(),
                 direct_startup_ui.as_mut(),
                 startup_progress::StartupEvent::ProjectorReady {
                     elapsed_ms: started.elapsed().as_millis() as u64,
+                    picture_bytes: mmproj.vision_cache.byte_budget() as u64,
                 },
             );
         }
