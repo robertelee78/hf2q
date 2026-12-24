@@ -132,6 +132,20 @@ impl HybridKvCache {
         self.grow_fa_backing(next, |plan| plan.allocate(&device))
     }
 
+    /// Whether the K/V grant has room for a slot of `rows` rows.
+    pub(crate) fn fa_backing_fits(&self, rows: usize) -> bool {
+        let Ok(next) = next_rows(self.fa_backing_rows, self.max_seq_len, rows) else {
+            return false;
+        };
+        let Some(budget) = self.fa_allocation_budget.filter(|_| next != self.fa_backing_rows) else {
+            return true;
+        };
+        let now: usize = self.full_attn.iter().chain(self.mtp_slot.iter())
+            .flat_map(roots).map(|root| root.byte_len()).sum();
+        let grown = now as u128 * next as u128 / self.fa_backing_rows.max(1) as u128;
+        self.fa_allocation_charge as u128 + grown <= budget as u128
+    }
+
     fn grow_fa_backing(
         &mut self, next: u32, mut allocate: impl FnMut(&BufferPlan) -> Result<MlxBuffer>,
     ) -> Result<()> {
