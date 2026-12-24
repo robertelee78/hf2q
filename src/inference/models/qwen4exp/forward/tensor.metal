@@ -27,7 +27,7 @@ kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bflo
     tensor<device bfloat, Size, tensor_inline> a(const_cast<device bfloat *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
     tensor<device float, Size, tensor_inline> b(const_cast<device float *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
     matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, true,
-                                 matmul2d_descriptor::mode::multiply_accumulate),
+                                 matmul2d_descriptor::mode::multiply),
              execution_simdgroups<4>> product;
     auto c = product.template get_destination_cooperative_tensor<decltype(b), decltype(a), float>();
     product.run(b, a, c);
