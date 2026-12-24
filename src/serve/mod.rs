@@ -5179,9 +5179,6 @@ pub fn cmd_serve(
                     "--kv-persist saves nothing for this model yet: conversations stay in memory \
                      and are read again after a restart"
                 ),
-                // The engine says the same for these.
-                Some("qwen35" | "qwen35moe")
-                    if matches!(engine_mode, api::engine::EngineMode::SlotAware { .. }) => {}
                 _ => eprintln!("{line}"),
             }
         }
