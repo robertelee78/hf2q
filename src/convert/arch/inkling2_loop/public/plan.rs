@@ -33,6 +33,25 @@ pub(super) enum Source<'a> {
     Outer {
         name: &'a str,
     },
+    /// A tensor of the model itself in the drafter's file.
+    Model {
+        name: &'a str,
+        dtype: Dtype,
+    },
+    /// One vector for each of the drafter's masked positions.
+    Repeat {
+        name: &'a str,
+    },
+    /// One row of layer weights, as shares that add up to one.
+    Shares {
+        name: &'a str,
+        row: usize,
+    },
+    /// The model's output matrix times the drafter's projection to it.
+    Head {
+        output: &'a str,
+        projection: &'a str,
+    },
 }
 
 pub(super) struct Entry<'a> {
@@ -266,7 +285,7 @@ pub(super) fn projector(catalog: &Catalog) -> Result<Vec<Entry<'_>>> {
     Ok(entries)
 }
 
-fn check(entries: &[Entry<'_>]) -> Result<()> {
+pub(super) fn check(entries: &[Entry<'_>]) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     for entry in entries {
         ensure!(

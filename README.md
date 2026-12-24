@@ -384,7 +384,8 @@ and those of layers 20-23 in 8 bits.
 
 `hf2q convert` says which tensors it kept. The vision projector goes to
 `NAME-mmproj.gguf` beside the model, with every source value kept, and is found
-there automatically; `--text-only` leaves it out. Serving also accepts
+there automatically; `--text-only` leaves it out. The source's own drafter
+(`mtp.safetensors`) goes to `dspark-NAME.gguf`. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.

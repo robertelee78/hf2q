@@ -4,12 +4,15 @@ use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backends::gguf::{types::MetaValue as M, writer::GgufWriter};
-use crate::convert::source_reader::{inkling2_loop::open_text_checkpoint, shards::Shards};
+use crate::convert::source_reader::{
+    inkling2_loop::{open_drafter, open_text_checkpoint}, shards::Shards,
+};
 use crate::core::inkling_encoding::InklingTokenizer;
 use crate::input::hf_download::check_conversion_output_preflight;
 use crate::quantize::ggml_quants::GgmlType;
 use anyhow::{ensure, Context, Result};
 
+mod drafter;
 mod plan;
 mod stream;
 
@@ -164,12 +167,16 @@ fn writer<W: Write + Seek>(
 /// [`Profile`]. MXFP8 experts are always re-encoded (wire 43 is not public
 /// MXFP8). Controls, norms, taps, router and small data use F32.
 /// Unless `text_only`, the vision projector goes to a second file beside the
-/// model, `NAME-mmproj.gguf`. Returns the planned size of both files.
+/// model, `NAME-mmproj.gguf`. The source's own drafter goes to
+/// `dspark-NAME.gguf`; without a usable one the model is still written.
+/// Returns the planned size of all files.
 /// Optional vision and drafter files are not read or required by this text writer.
 pub(crate) fn convert_public(
     root: &Path,
     quant: &str,
     output: &Path,
+    origin: Option<&str>,
+    drafter_problem: Option<&str>,
     text_only: bool,
     dry_run: bool,
 ) -> Result<u64> {
@@ -183,21 +190,58 @@ pub(crate) fn convert_public(
         "Inkling public export requires a local HF checkpoint"
     );
     let (catalog, source, vision) = open_text_checkpoint(root, !text_only)?;
+    let stem = output.file_stem().context("the output has no file name")?.to_string_lossy();
     let mut members = Vec::new();
-    // The projector is published first, so a model never appears without it.
+    // The model is published last, so it never appears without the others.
     if vision {
-        let stem = output.file_stem().context("the output has no file name")?;
-        let name = format!("{}-mmproj.gguf", stem.to_string_lossy());
         members.push(Member::new(
-            output.with_file_name(name),
+            output.with_file_name(format!("{stem}-mmproj.gguf")),
             projector_metadata(),
             plan::projector(&catalog)?,
+            None,
         )?);
     }
+    let drafter = || -> Result<Option<Member<'_>>> {
+        let Some(shards) = open_drafter(root, &catalog)? else {
+            return Ok(None);
+        };
+        Member::new(
+            output.with_file_name(format!("dspark-{stem}.gguf")),
+            drafter::metadata(root)?,
+            drafter::plan(&catalog)?,
+            Some(shards),
+        )
+        .map(Some)
+    };
+    let mut problem = drafter_problem.map(str::to_owned);
+    let mut no_drafter = false;
+    if problem.is_none() {
+        match drafter() {
+            Ok(Some(member)) => members.push(member),
+            Ok(None) => no_drafter = true,
+            Err(error) => problem = Some(format!("{error:#}")),
+        }
+    }
+    // Said last, where it is seen.
+    let report = |problem: Option<String>| {
+        let tense = if dry_run { "will be" } else { "was" };
+        if let Some(problem) = problem {
+            // Download errors go on with general advice.
+            let problem = problem.lines().next().unwrap_or_default();
+            eprintln!(
+                "hf2q convert: no drafter {tense} written: {}. The model works without it, but slower. To try again: {}",
+                problem.trim_end_matches('.'),
+                again(root, origin, quant, output, text_only)
+            );
+        } else if no_drafter {
+            eprintln!("hf2q convert: no drafter {tense} written: the source has none");
+        }
+    };
     members.push(Member::new(
         output.to_owned(),
         metadata(root, profile)?,
         plan::plan(&catalog, profile)?,
+        None,
     )?);
     let bytes = members.iter().map(|member| member.bytes).sum::<u64>();
     for member in &members {
@@ -222,8 +266,8 @@ pub(crate) fn convert_public(
     if !text_only && !vision {
         eprintln!("hf2q convert: the source has no vision tensors; the model will not read pictures");
     }
-    eprintln!("hf2q convert: the drafter is not included");
     if dry_run {
+        report(problem);
         return Ok(bytes);
     }
     check_conversion_output_preflight(crate::arch::entries::inkling2_loop::REPO, output, bytes)?;
@@ -235,17 +279,55 @@ pub(crate) fn convert_public(
     // Nothing gets its final name before every file is complete on disk.
     let mut staged = Vec::new();
     for member in &members {
-        staged.push((member.write(parent, &source)?, &member.path));
+        match member.write(parent, &source) {
+            Ok(file) => staged.push((file, member)),
+            Err(error) if member.drafter.is_some() => {
+                problem = Some(format!("{error:#}"))
+            }
+            Err(error) => return Err(error),
+        }
     }
     source.check_stable()?;
-    for (file, path) in staged {
-        file.persist_noclobber(path)
-            .map_err(|error| error.error)
-            .with_context(|| format!("publishing {}", path.display()))?;
-        eprintln!("published {}", path.display());
+    for (file, member) in staged {
+        let path = member.path.display();
+        match file.persist_noclobber(&member.path) {
+            Ok(_) => eprintln!("published {path}"),
+            Err(error) if member.drafter.is_some() => {
+                problem = Some(format!("publishing {path}: {}", error.error))
+            }
+            Err(error) => return Err(error.error).with_context(|| format!("publishing {path}")),
+        }
     }
     File::open(parent)?.sync_all()?;
+    report(problem);
     Ok(bytes)
+}
+
+/// The command that converts the same source again, to names that are free.
+fn again(root: &Path, origin: Option<&str>, quant: &str, output: &Path, text_only: bool) -> String {
+    let quote = |text: String| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+=:".contains(c);
+        if text.chars().all(plain) {
+            text
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let free = (2..)
+        .map(|n| format!("{stem}-{n}"))
+        .find(|name| {
+            [format!("{name}.gguf"), format!("{name}-mmproj.gguf"), format!("dspark-{name}.gguf")]
+                .iter()
+                .all(|file| std::fs::symlink_metadata(output.with_file_name(file)).is_err())
+        })
+        .unwrap_or_default();
+    format!(
+        "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert {} --quant {quant} -o {}{}",
+        quote(origin.map_or_else(|| root.display().to_string(), str::to_owned)),
+        quote(output.with_file_name(format!("{free}.gguf")).display().to_string()),
+        if text_only { " --text-only" } else { "" },
+    )
 }
 
 /// One GGUF file of the conversion.
@@ -254,10 +336,12 @@ struct Member<'a> {
     fields: Metadata,
     entries: Vec<plan::Entry<'a>>,
     bytes: u64,
+    /// Where the tensors of the drafter come from; the others are the model's.
+    drafter: Option<Shards>,
 }
 
 impl<'a> Member<'a> {
-    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>) -> Result<Self> {
+    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>, drafter: Option<Shards>) -> Result<Self> {
         let header = writer(Cursor::new(Vec::new()), &fields, &entries)?.planned_header()?;
         let payload = entries
             .iter()
@@ -268,13 +352,16 @@ impl<'a> Member<'a> {
             fields,
             entries,
             bytes: header.len() as u64 + payload,
+            drafter,
         })
     }
 
     fn write(&self, parent: &Path, source: &Shards) -> Result<tempfile::NamedTempFile> {
         let staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = writer(staged.as_file().try_clone()?, &self.fields, &self.entries)?;
-        stream::stream(&self.entries, source, &mut writer)?;
+        let shards = self.drafter.as_ref().unwrap_or(source);
+        stream::stream(&self.entries, shards, source, &mut writer)?;
+        shards.check_stable()?;
         writer.finalize()?;
         let file = writer.into_inner();
         file.sync_all()?;

@@ -400,6 +400,28 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
     Ok((catalog, shards, vision))
 }
 
+/// The model's own drafter, if it is in the source. Its files are not listed
+/// in the index, so they are found by the tensors they hold.
+pub(crate) fn open_drafter(root: &Path, catalog: &Catalog) -> Result<Option<Shards>> {
+    let tensors = catalog.iter().filter(|(_, spec)| spec.component == Component::Mtp);
+    let (shards, damage) = Shards::holding(root, |name| {
+        catalog.get(name).is_some_and(|spec| spec.component == Component::Mtp)
+    })?;
+    let Some(shards) = shards else {
+        return damage.map_or(Ok(None), Err);
+    };
+    let (config, _) = read_json(root, "config.json", 1 << 20)?;
+    let expected = serde_json::from_str::<Value>(&schema::configuration().to_string())?;
+    require(&config, &expected, "mtp_config")?;
+    for (name, spec) in tensors {
+        let shape = spec.shape.iter().map(|&n| n as usize).collect::<Vec<_>>();
+        if let Err(error) = shards.check(name, spec.dtype.name(), &shape, spec.byte_len()) {
+            return Err(damage.unwrap_or(error));
+        }
+    }
+    Ok(Some(shards))
+}
+
 pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
     let catalog = inventory(root)?;
     let main = MAIN.open(root, &catalog)?;
