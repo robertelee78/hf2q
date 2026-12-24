@@ -278,6 +278,7 @@ pub(crate) struct PublicPreflight<'a> {
     pub(super) file: &'a GgufFile,
     bank: plan::Bank,
     drafter: Option<plan::Drafter>,
+    drafter_required: bool,
     buffer_limit: u64,
     page: u64,
     registry: u64,
@@ -324,6 +325,7 @@ impl<'a> PublicPreflight<'a> {
             file,
             bank,
             drafter: None,
+            drafter_required: false,
             buffer_limit: d.metal_device().max_buffer_length(),
             page,
             registry: d.registry_id(),
@@ -331,8 +333,9 @@ impl<'a> PublicPreflight<'a> {
         })
     }
 
-    pub(crate) fn with_drafter(mut self, file: &GgufFile) -> Result<Self> {
+    pub(crate) fn with_drafter(mut self, file: &GgufFile, required: bool) -> Result<Self> {
         self.drafter = Some(plan::Drafter::read(file, self.page, self.buffer_limit)?);
+        self.drafter_required = required;
         Ok(self)
     }
 
@@ -502,6 +505,12 @@ pub(super) fn reserve_public(
                 Some(resources) => plan.try_drafter(resources, check)?,
                 None => None,
             };
+            if let Some(reason) = &drafter_constraint {
+                ensure!(
+                    !preflight.drafter_required,
+                    "Inkling required drafter cannot fit: {reason}"
+                );
+            }
             let commitment = plan.owners.commitment()?;
             Ok((
                 (live, limits, plan, selected_projector, constraint, drafter_constraint),

@@ -36,10 +36,67 @@ use super::sampler::{
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Maximum number of descending-logit candidates checked directly before
 /// falling back to the exhaustive vocabulary mask.
 const GREEDY_PROBE_LIMIT: usize = 64;
+
+/// Grammar states whose mask a runtime keeps.
+const KEPT_MASKS: usize = 16;
+
+/// Masks of the last grammar states over one token table, for a runtime and
+/// its clones. Text inside a tool argument leaves the grammar in the same state
+/// after nearly every token, and the same state allows the same tokens.
+#[derive(Debug)]
+pub(super) struct KeptMasks {
+    /// Held, so that no other table can take its address.
+    table: Arc<Vec<Vec<u8>>>,
+    kept: Mutex<Vec<KeptMask>>,
+}
+
+#[derive(Debug)]
+struct KeptMask {
+    stacks: super::sampler::Stacks,
+    partial_utf8: super::sampler::PartialUtf8,
+    dsml_scan: super::dsml_lexical::Scan,
+    eog_token_ids: Vec<u32>,
+    /// One bit for each token of the table.
+    allowed: Arc<[u64]>,
+}
+
+impl KeptMasks {
+    pub(super) fn new(table: Arc<Vec<Vec<u8>>>) -> Self {
+        Self { table, kept: Mutex::default() }
+    }
+
+    fn get(&self, grammar: &GrammarRuntime, eog_token_ids: &[u32]) -> Option<Arc<[u64]>> {
+        let mut kept = self.kept.lock().ok()?;
+        let at = kept.iter().rposition(|mask| {
+            mask.partial_utf8 == grammar.partial_utf8
+                && mask.dsml_scan == grammar.dsml_scan
+                && mask.stacks == grammar.stacks
+                && mask.eog_token_ids == eog_token_ids
+        })?;
+        // The last one is the newest, the first one goes when room is needed.
+        kept[at..].rotate_left(1);
+        kept.last().map(|mask| mask.allowed.clone())
+    }
+
+    fn put(&self, grammar: &GrammarRuntime, eog_token_ids: &[u32], allowed: Arc<[u64]>) {
+        let Ok(mut kept) = self.kept.lock() else { return };
+        if kept.len() == KEPT_MASKS {
+            kept.remove(0);
+        }
+        kept.push(KeptMask {
+            stacks: grammar.stacks.clone(),
+            partial_utf8: grammar.partial_utf8,
+            dsml_scan: grammar.dsml_scan,
+            eog_token_ids: eog_token_ids.to_vec(),
+            allowed,
+        });
+    }
+}
 
 thread_local! {
     /// Reused candidate storage for temperature-zero grammar sampling. A
@@ -360,9 +417,45 @@ pub fn mask_invalid_tokens_with_eog(
         None
     };
     let n = token_bytes.len().min(logits.len());
-    let masked = mask_tokens(grammar, token_bytes, eog_token_ids, logits, 0..n);
+    let masks = grammar.masks.as_ref();
+    let masks = masks.filter(|masks| std::ptr::eq(masks.table.as_slice(), token_bytes));
+    let masked = if let Some(masks) = masks {
+        let allowed = masks.get(grammar, eog_token_ids).unwrap_or_else(|| {
+            // Of all tokens, not only of those that are finite in this row.
+            let tokens = token_bytes.len();
+            let mut all = vec![0.0; tokens];
+            mask_tokens(grammar, token_bytes, eog_token_ids, &mut all, 0..tokens);
+            let words = all.chunks(64).map(|tokens| {
+                let bits = tokens.iter().enumerate();
+                bits.fold(0, |word, (i, logit)| word | u64::from(logit.is_finite()) << i)
+            });
+            let allowed: Arc<[u64]> = words.collect();
+            masks.put(grammar, eog_token_ids, allowed.clone());
+            allowed
+        });
+        apply_mask(&allowed, &mut logits[..n])
+    } else {
+        mask_tokens(grammar, token_bytes, eog_token_ids, logits, 0..n)
+    };
     if let Some(pre) = pre_snapshot {
         zt_record(&pre, logits, masked);
+    }
+    masked
+}
+
+/// Mask the finite logits without a bit in `allowed`; returns how many.
+fn apply_mask(allowed: &[u64], logits: &mut [f32]) -> usize {
+    let mut masked = 0;
+    for (&word, logits) in allowed.iter().zip(logits.chunks_mut(64)) {
+        if word == u64::MAX {
+            continue;
+        }
+        for (i, logit) in logits.iter_mut().enumerate() {
+            if word >> i & 1 == 0 && logit.is_finite() {
+                *logit = f32::NEG_INFINITY;
+                masked += 1;
+            }
+        }
     }
     masked
 }

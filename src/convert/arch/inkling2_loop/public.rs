@@ -263,6 +263,11 @@ pub(crate) fn convert_public(
             kept.map(plan::Entry::bytes).sum::<u64>() as f64 / 1e9
         );
     }
+    if profile == Profile::Q8 {
+        eprintln!(
+            "hf2q convert: nvfp4 is 10 GB smaller and was nearly identical to q8_0 in our test, because the source stores most experts in 4 bits"
+        );
+    }
     if !text_only && !vision {
         eprintln!("hf2q convert: the source has no vision tensors; the model will not read pictures");
     }

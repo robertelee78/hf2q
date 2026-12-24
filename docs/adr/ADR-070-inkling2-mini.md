@@ -475,6 +475,8 @@ Accuracy: mean KL to llama.cpp over 512 teacher-forced rows, and rows with the s
 
 At code 24K the prompt kernels are farther from llama.cpp than before. They are nearer on 50.8% of the rows, and a few rows make most of the difference, so no one-sided error is visible; the cause of these rows is not known. The Q2 quality comparison covers it. Prompts and written rows use different kernels, so a text can differ in its wording from the one before this change, and between a cached and a cold start.
 
+Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
+
 Validation: Direct primitive microbenchmarks explain actual target consumer traces; at least five matched warmed end-to-end pairs show latency/memory/fairness effects. Keep compatible-but-losing candidates unselected with negative verdict; indispensable graph/cache paths remain implemented.
 
 Ownership: hf2q performance owner with mlx-native kernel owner.
@@ -655,7 +657,7 @@ Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output p
 
 Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
 
-Default bundled-drafter policy: propose two tokens only while exactly one conversation is writing. With two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
+Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing. Until then, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
 
 Ownership: hf2q speculation/transaction owner.
 

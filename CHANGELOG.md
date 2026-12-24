@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
+- Long conversations with many large pictures stay fast on Qwen3.5/3.6/3.8 and Gemma 4. hf2q kept about six 4K pictures, and with more it read some or all of them again for every question. It now keeps the pictures of one full context, up to 1/32 of the Mac's memory or 512 MiB, whichever is larger.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
 - `generate --kv-bits` no longer offers 4, and `HF2Q_TQ_CODEBOOK_BITS=4` now uses 8 with a warning. The 4-bit cache wrote wrong text on Gemma 4, also in 0.1.39. 5, 6 and 8 work.
 
@@ -30,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When the disk is too small, converting a downloaded DeepSeek V4.1 source stops within seconds. Before, hf2q first read all 510 GB of the source and wrote the vision projector. For every model, the message now says how much space is missing, and it no longer suggests an option that `convert` does not have.
 - GGUF files made with a current llama.cpp load again. It writes every tensor shape with four dimensions, and hf2q refused such Qwen, Gemma 4 and Inkling files with a shape message. For DeepSeek V4.1 it skipped such a drafter.
 - Inkling 2 Mini files that llama.cpp requantized from the NVFP4 release to an ordinary type (Q6_K, Q4_K_M, ...) could load and write nonsense. They now answer correctly. Files converted by hf2q were not affected.
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.

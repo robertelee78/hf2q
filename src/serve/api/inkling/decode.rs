@@ -22,7 +22,7 @@ pub(super) use overlap::Worker as MaskWorker;
 
 pub(super) struct Vocabulary {
     pub tokenizer: InklingTokenizer,
-    bytes: Arc<Vec<Vec<u8>>>,
+    pub(super) bytes: Arc<Vec<Vec<u8>>>,
     invalid_lead: Vec<usize>,
     incomplete: Vec<(usize, usize)>,
     nul: Vec<usize>,

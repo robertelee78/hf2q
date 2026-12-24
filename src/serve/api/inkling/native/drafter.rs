@@ -4,7 +4,11 @@ use crate::inference::models::inkling2_loop::forward::draft;
 use mlx_native::GgufFile;
 use std::path::{Path, PathBuf};
 
-type Found = (PathBuf, GgufFile);
+pub(super) struct Found {
+    path: PathBuf,
+    file: GgufFile,
+    required: bool,
+}
 
 fn beside(model: &Path, target: &GgufFile) -> Result<Option<Found>> {
     let directory = model.parent().context("model has no companion directory")?;
@@ -17,7 +21,16 @@ fn beside(model: &Path, target: &GgufFile) -> Result<Option<Found>> {
     for path in files {
         let file = match GgufFile::open(&path) {
             Ok(file) => file,
-            Err(_) => continue,
+            Err(error) => {
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("dspark-"))
+                {
+                    rejected = Some(anyhow::Error::from(error).context(path.display().to_string()));
+                }
+                continue;
+            }
         };
         let candidate = file.tensor_info("joint_proj.weight").is_some()
             && file.tensor_info("markov_w2.weight").is_some();
@@ -25,7 +38,13 @@ fn beside(model: &Path, target: &GgufFile) -> Result<Option<Found>> {
             continue;
         }
         match draft::compatible(target, &file) {
-            Ok(()) => return Ok(Some((path, file))),
+            Ok(()) => {
+                return Ok(Some(Found {
+                    path,
+                    file,
+                    required: false,
+                }))
+            }
             Err(error) => rejected = Some(error.context(path.display().to_string())),
         }
     }
@@ -44,9 +63,9 @@ pub(super) fn prepare<'a>(
     let preflight = admission::PublicPreflight::new(device, target, request)?;
     use crate::serve::dflash2_policy as policy;
     let raw = std::env::var(policy::DFLASH2_ENV).ok();
-    if policy::parse_policy(raw.as_deref()).map_err(anyhow::Error::msg)?
-        == policy::PolicyRequest::Off
-    {
+    let requested = policy::parse_policy(raw.as_deref()).map_err(anyhow::Error::msg)?;
+    let required = requested == policy::PolicyRequest::Required;
+    if requested == policy::PolicyRequest::Off {
         eprintln!("Inkling drafter: off ({})", policy::DFLASH2_ENV);
         return Ok((preflight, None));
     }
@@ -55,29 +74,49 @@ pub(super) fn prepare<'a>(
             let path = PathBuf::from(path);
             GgufFile::open(&path)
                 .map_err(anyhow::Error::from)
+                .with_context(|| path.display().to_string())
                 .and_then(|file| {
                     draft::compatible(target, &file)
                         .with_context(|| path.display().to_string())?;
-                    Ok(Some((path, file)))
+                    Ok(Some(Found {
+                        path,
+                        file,
+                        required,
+                    }))
                 })
         }
         None => beside(path, target),
     };
-    let found = match selected {
+    let mut found = match selected {
         Ok(Some(found)) => found,
         Ok(None) => {
+            ensure!(
+                !required,
+                "Inkling required drafter: no compatible companion beside the model"
+            );
             eprintln!("Inkling writes without a drafter: no compatible companion beside the model");
             return Ok((preflight, None));
         }
         Err(error) => {
+            if required {
+                return Err(error).context("Inkling required drafter");
+            }
             eprintln!("Inkling writes without a drafter: {error:#}");
             return Ok((preflight, None));
         }
     };
-    match preflight.with_drafter(&found.1) {
+    found.required = required;
+    match preflight.with_drafter(&found.file, required) {
         Ok(preflight) => Ok((preflight, Some(found))),
         Err(error) => {
-            eprintln!("Inkling writes without a drafter: {error:#}");
+            if required {
+                return Err(error)
+                    .with_context(|| format!("Inkling required drafter {}", found.path.display()));
+            }
+            eprintln!(
+                "Inkling writes without a drafter: {}: {error:#}",
+                found.path.display()
+            );
             Ok((
                 admission::PublicPreflight::new(device, target, request)?,
                 None,
@@ -90,9 +129,9 @@ pub(super) fn attach(
     found: Option<Found>,
     geometry: &admission::PublicGeometry,
     targets: &mut [Target<'_>],
-) {
-    let Some((path, file)) = found else {
-        return;
+) -> Result<()> {
+    let Some(found) = found else {
+        return Ok(());
     };
     if geometry.drafter_dropped {
         eprintln!(
@@ -102,10 +141,20 @@ pub(super) fn attach(
                 .as_deref()
                 .unwrap_or("companion does not fit in memory")
         );
-        return;
+        return Ok(());
     }
-    match Target::attach_drafter(targets, &file) {
-        Ok(()) => eprintln!("Inkling drafter: {}", path.display()),
-        Err(error) => eprintln!("Inkling writes without a drafter: {error:#}"),
+    match Target::attach_drafter(targets, &found.file) {
+        Ok(()) => eprintln!("Inkling drafter: {}", found.path.display()),
+        Err(error) => {
+            if found.required {
+                return Err(error)
+                    .with_context(|| format!("Inkling required drafter {}", found.path.display()));
+            }
+            eprintln!(
+                "Inkling writes without a drafter: {}: {error:#}",
+                found.path.display()
+            );
+        }
     }
+    Ok(())
 }
