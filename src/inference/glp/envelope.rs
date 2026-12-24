@@ -204,7 +204,7 @@ impl std::fmt::Display for Unfit {
 
 impl std::error::Error for Unfit {}
 
-fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
+pub(super) fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
     fit.then_some(()).ok_or_else(|| Unfit(reason()).into())
 }
 
