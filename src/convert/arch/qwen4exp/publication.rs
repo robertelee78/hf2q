@@ -9,7 +9,7 @@ use mlx_native::gguf::GgufFile;
 use serde::Serialize;
 
 use crate::convert::cli_driver::split_transaction::GenerationWorkspace;
-use crate::core::provenance::KEY_MMPROJ_SHA256;
+use crate::core::provenance::{KEY_MMPROJ_SHA256, KEY_SOURCE_SHA256};
 use crate::core::split_artifact::{
     is_split_document_path, text_set_identity, BundleFileRecord, SplitBundleManifest, SplitCompanionRecord, SplitCompanionRole,
     SplitTextSetRecord, MANIFEST_KIND, SPLIT_MANIFEST_FILE,
@@ -19,7 +19,7 @@ use crate::input::hf_download::check_conversion_output_preflight;
 use super::catalog::{Catalog, Mapping, Profile, Quant};
 use super::layout::{Layout, PROJECTOR};
 use super::stream::{StoredTensor, Stream, CHUNK};
-use super::{hf, ENTRY, REPOSITORY, REVISION};
+use super::{hf, ENTRY};
 
 const RECEIPT: &str = "conversion.tensor-receipt.json";
 const RECEIPT_BOUND: u64 = 2 << 20;
@@ -28,7 +28,9 @@ const PRODUCER: &str = concat!("hf2q ", env!("CARGO_PKG_VERSION"));
 #[derive(Serialize)]
 struct Receipt<'a> {
     schema: &'static str,
-    source: &'static str,
+    /// The repository and commit, when hf2q downloaded or verified them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
     source_files: &'a [BundleFileRecord],
     profile: &'a str,
     generation: &'a str,
@@ -41,6 +43,7 @@ struct Receipt<'a> {
 }
 
 fn receipt(
+    origin: Option<&str>,
     catalog: &Catalog,
     manifest: &SplitBundleManifest,
     pins: &[BundleFileRecord],
@@ -67,7 +70,7 @@ fn receipt(
         .collect();
     let data = serde_json::to_vec(&Receipt {
         schema: "hf2q.qwen4.source-to-stored.v2",
-        source: catalog.profile.pick(REVISION, "adr069-b2"),
+        source: origin,
         source_files: pins,
         profile: &manifest.profile,
         generation: &manifest.generation,
@@ -85,12 +88,14 @@ fn receipt(
     Ok(data)
 }
 
+/// `origin` is the REPO@COMMIT the source is known to come from.
 /// Returns the size of the GGUF files it plans or writes.
 pub(crate) fn convert(
     family: &str,
     root: &Path,
     quant: &str,
     output: &Path,
+    origin: Option<&str>,
     text_only: bool,
     dry_run: bool,
 ) -> Result<u64> {
@@ -120,11 +125,18 @@ pub(crate) fn convert(
             output.display()
         );
     }
-    let mut source = hf::load(root, profile)?;
+    let mut source = hf::load(root, profile, !text_only)?;
+    if !source.catalog.draft {
+        eprintln!("hf2q convert: the source has no draft (MTP) block; converting the model without one");
+    }
+    let vision = !text_only && !source.catalog.vision.is_empty();
+    if !text_only && !vision {
+        eprintln!("hf2q convert: the source has no vision tensors; the model will not read pictures");
+    }
     source.catalog.quantize(quant);
     let name = format!("{}-{}", profile.name(), quant.name());
-    let tokenizer = hf::tokenizer(root, profile)?;
-    let pins = hf::pins(profile)?;
+    let title = output.file_name().and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix(".hf2q.json")).context("the output has no file name")?;
     // Recover an interrupted private stream before measuring available
     // storage. An old public generation is never implicitly overwritten.
     let workspace = if dry_run {
@@ -141,11 +153,12 @@ pub(crate) fn convert(
         .unwrap_or("00000000-0000-0000-0000-000000000000");
     let mut layout = Layout::new(
         &source.catalog,
+        title,
         quant,
         generation,
         PRODUCER,
-        tokenizer,
-        (!text_only).then_some("0000000000000000000000000000000000000000000000000000000000000000"),
+        std::mem::take(&mut source.tokenizer),
+        vision,
     )?;
     let mut bytes = 0;
     for member in layout.members() {
@@ -153,11 +166,12 @@ pub(crate) fn convert(
     }
     let Some(workspace) = workspace else {
         eprintln!("hf2q convert dry-run: profile={} text-members={} paired-projector={} GGUF bytes={bytes} payload-chunk-bound={CHUNK}",
-            name, layout.text.len(), !text_only);
+            name, layout.text.len(), vision);
         return Ok(bytes);
     };
-    check_conversion_output_preflight(REPOSITORY, output, bytes + RECEIPT_BOUND + (1 << 20))?;
-    hf::verify_shards(&mut source.shards, &pins)?;
+    check_conversion_output_preflight(title, output, bytes + RECEIPT_BOUND + (1 << 20))?;
+    let (pins, digest) = hf::hash(&mut source.shards.files, &source.small)?;
+    layout.bind(KEY_SOURCE_SHA256, &digest)?;
     source.controls(&mut layout.text[0].fields)?;
     let mut stream = Stream::new();
     let mut members = Vec::new();
@@ -202,7 +216,7 @@ pub(crate) fn convert(
         companions,
         evidence: Vec::new(),
     };
-    let data = receipt(&source.catalog, &manifest, &pins, &stream)?;
+    let data = receipt(origin, &source.catalog, &manifest, &pins, &stream)?;
     workspace
         .create_stream(RECEIPT)?
         .write_all(&data)?;
@@ -217,7 +231,7 @@ pub(crate) fn convert(
         let file = GgufFile::open(&workspace.staged_path(PROJECTOR)?)?;
         verify_catalog(std::slice::from_ref(vision), &file)?;
     }
-    source.check_stable()?;
+    source.shards.check_stable()?;
     let rounded: Vec<_> = stream.tensors.iter().filter(|t| t.rounded != 0).collect();
     let prepared = workspace.prepare_manifest(manifest)?;
     let published = workspace.publish(prepared, members, None, true)?;
