@@ -398,7 +398,7 @@ pub struct SetupArgs {
 
     /// Default disk ceiling for persistent KV data. Accepts bytes or units
     /// such as `32GiB`; `0` means no limit. Without it hf2q uses at most
-    /// 64 GiB, and never more than half of the free disk space.
+    /// 64 GiB, less on a small disk.
     #[arg(long, value_name = "SIZE")]
     pub serve_kv_persist_budget: Option<String>,
 

@@ -4734,6 +4734,8 @@ pub fn cmd_serve(
             "{}",
             operator_settings::describe_kv_persist(directory, kv_persist_budget)
         );
+        // Qwen4 reads the arguments again; free space may have changed by then.
+        args.planning.kv_persist_budget = Some(kv_persist_budget_bytes.to_string());
     }
     let slot_spill_budget = operator_settings::resolve_slot_spill_budget(
         args.planning.slot_spill_budget.as_deref(),

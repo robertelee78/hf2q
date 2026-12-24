@@ -525,6 +525,11 @@ fn enforce_budget(
     let entries = models
         .flatten()
         .filter(|model| model.file_name().to_string_lossy().starts_with("ds4-"))
+        // Of the other models, none through a symbolic link: it may lead out of
+        // the directory.
+        .filter(|model| {
+            model.path() == model_dir || model.file_type().is_ok_and(|kind| kind.is_dir())
+        })
         .filter_map(|model| fs::read_dir(model.path()).ok())
         .flat_map(|files| files.flatten());
     for entry in entries {

@@ -449,7 +449,7 @@ pub(crate) fn resolve_kv_persist_budget(
             SettingOrigin::Config => "serve.kv_persist_budget",
             SettingOrigin::Gguf => unreachable!("GGUF never supplies a persistent-KV budget"),
             SettingOrigin::BuiltIn => {
-                unreachable!("the built-in layer never supplies a persistent-KV budget")
+                unreachable!("the built-in layer never supplies a persistent-KV budget string")
             }
         };
         format!("{setting}: {error}")
