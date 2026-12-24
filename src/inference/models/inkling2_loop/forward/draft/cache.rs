@@ -4,6 +4,7 @@ use super::*;
 pub(in super::super) struct Memory {
     pub(super) history: History,
     pub(in super::super) prompt: Capture,
+    pub(in super::super) active: bool,
 }
 
 impl Memory {
@@ -23,7 +24,16 @@ impl Memory {
                 written: 0,
             },
             prompt: Capture::new(d, prompt_rows)?,
+            active: true,
         })
+    }
+
+    pub(in super::super) fn disable(&mut self, error: &anyhow::Error) {
+        if self.active {
+            tracing::warn!(%error, "Inkling optional drafting disabled; continuing target-only");
+            self.active = false;
+        }
+        self.history.forget();
     }
 
     pub(super) fn rewind(&mut self, position: usize) {
@@ -178,9 +188,11 @@ pub(in super::super) fn remember_tile(
     let Some(drafter) = drafter.as_ref() else {
         return Ok(());
     };
-    let memory = t.memory.as_mut().context("missing Inkling draft history")?;
-    let Memory { history, prompt } = memory;
-    let result = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
+    let Some(memory) = t.memory.as_mut().filter(|memory| memory.active) else {
+        return Ok(());
+    };
+    let Memory { history, prompt, .. } = memory;
+    mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
         let mut encoder = t.ops.device.command_encoder()?;
         let mut registry = t.ops.registry.borrow_mut();
         let mut gpu = Gpu {
@@ -209,9 +221,5 @@ pub(in super::super) fn remember_tile(
             "nonfinite draft terminal capture"
         );
         Ok(())
-    });
-    if result.is_err() {
-        history.forget();
-    }
-    result
+    })
 }

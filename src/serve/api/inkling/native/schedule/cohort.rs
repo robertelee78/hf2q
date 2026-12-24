@@ -2,9 +2,9 @@
 //! keeps its own sampler, pending token, delivery and rollback.
 use super::*;
 
-fn width(writing: usize, lanes: usize) -> usize {
+fn width(writing: usize) -> usize {
     if writing == 1 {
-        (graph::ROWS / lanes - 1).min(2)
+        2
     } else {
         0
     }
@@ -45,7 +45,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             return Ok(());
         }
         let lanes = jobs.len();
-        let proposals = width(writing, lanes);
+        let proposals = width(writing);
         for (a, execution, _) in &mut jobs {
             let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
             execution.target().propose(&a.draft[..count])?;
@@ -95,7 +95,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         if active == 0 {
             return Ok(());
         }
-        let each = width(writing, active);
+        let each = width(writing);
         let mut requests = Vec::with_capacity(active);
         let mut speeds = Vec::with_capacity(active);
         for lane in &mut self.lanes {
@@ -114,7 +114,15 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             speeds.push(&mut a.drafting);
         }
         let started = Instant::now();
-        draft::propose(&mut requests)?;
+        if let Err(error) = draft::propose(&mut requests) {
+            // One encoder may have advanced several private histories before
+            // failing. None of them, or their partially read proposals, survive.
+            for request in &mut requests {
+                request.tokens.clear();
+                request.count = 0;
+                request.target.disable_drafts(&error);
+            }
+        }
         let elapsed = started.elapsed();
         for (request, speed) in requests.iter().zip(speeds) {
             speed.drafted(elapsed, request.tokens.len());

@@ -190,8 +190,7 @@ impl Tile {
                     };
                     let sources = self.blocks.iter().chain([live]).collect::<Vec<_>>();
                     if let Err(error) = draft::cache::remember_tile(t, &sources, live.shape()[0]) {
-                        self.span.abort(t)?;
-                        return Err(error);
+                        t.disable_drafts(&error);
                     }
                     let mut space = self.space;
                     space.saved = self.span.publish(t);
@@ -264,8 +263,13 @@ impl Tile {
                 self.ffn,
             )?;
             if !self.ffn {
-                if let Some(memory) = &t.memory {
-                    memory.prompt.record(&t.ops, &mut cmd, logical, &self.space.write.live)?;
+                if let Some(memory) = t.memory.as_mut().filter(|memory| memory.active) {
+                    if let Err(error) =
+                        memory.prompt.record(&t.ops, &mut cmd, logical, &self.space.write.live)
+                    {
+                        memory.disable(&error);
+                        t.kept = None;
+                    }
                 }
             }
             let mut joined = false;

@@ -413,8 +413,13 @@ pub(crate) struct Request<'t, 'a> {
 pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
     for request in requests.iter_mut() {
         request.tokens.clear();
+        if !request.target.memory.as_ref().is_some_and(|memory| memory.active) {
+            request.count = 0;
+        }
     }
-    let Some(request) = requests.first() else {
+    let Some(request) = requests.iter().find(|request| {
+        request.target.memory.as_ref().is_some_and(|memory| memory.active)
+    }) else {
         return Ok(());
     };
     let bank = Rc::clone(&request.target.bank);
@@ -437,7 +442,8 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
                 .kept
                 .take()
                 .filter(|(window, _)| *window == graph.window());
-            let (Some((_, kept)), Some(memory)) = (kept, &mut t.memory) else {
+            let memory = t.memory.as_mut().filter(|memory| memory.active);
+            let (Some((_, kept)), Some(memory)) = (kept, memory) else {
                 request.count = 0;
                 continue;
             };
@@ -489,6 +495,15 @@ impl Target<'_> {
         }
         *bank.draft.borrow_mut() = Some(drafter);
         Ok(())
+    }
+
+    /// Retain optional buffers until normal retirement, but never reuse their
+    /// history after an encoding, fence or readback failure.
+    pub(crate) fn disable_drafts(&mut self, error: &anyhow::Error) {
+        self.kept = None;
+        if let Some(memory) = &mut self.memory {
+            memory.disable(error);
+        }
     }
 
     pub(super) fn rewind_drafts(&mut self) {
