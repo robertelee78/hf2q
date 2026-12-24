@@ -55,7 +55,7 @@ impl Routes {
             Some(v) if v == "dspark" => {
                 ensure!(
                     draft.is_some(),
-                    "DSpark requires a bound lossless companion"
+                    "HF2Q_DEEPSEEK41_SPECULATION=dspark needs a DSpark drafter that fits this model"
                 );
                 (Resolved::environment(true), "explicit-dspark")
             }
