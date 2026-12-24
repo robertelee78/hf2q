@@ -4,7 +4,6 @@ use crate::core::written::Spelling;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use tiktoken_rs::CoreBPE;
 
@@ -42,25 +41,14 @@ const PROTOCOL: [(u32, &str); 12] = [
     (248067, "</tool_response>"),
 ];
 
-/// Only the original pinned ranks and token spellings define the protocol.
 /// Never resolve a template, load Python or use the GPT-2 display alphabet.
 pub struct Qwen4Tokenizer(pub(super) CoreBPE);
 
 impl Qwen4Tokenizer {
     pub fn load(directory: &Path) -> Result<Self> {
-        let lock: Value =
-            serde_json::from_str(include_str!("../../../docs/research/adr069-hub-lock.json"))?;
         let read = |name: &str| -> Result<Vec<u8>> {
-            let entry = &lock["target"]["files"][name];
-            let size = entry["size"].as_u64().context("missing Qwen4 lock entry")?;
-            let bytes = read_bounded_regular_nofollow(&directory.join(name), size)?
-                .with_context(|| format!("invalid Qwen4 member {name}"))?;
-            ensure!(
-                bytes.len() as u64 == size
-                    && hex::encode(Sha256::digest(&bytes)) == entry["sha256"],
-                "Qwen4 identity mismatch: {name}"
-            );
-            Ok(bytes)
+            read_bounded_regular_nofollow(&directory.join(name), 64 << 20)?
+                .with_context(|| format!("missing {name}"))
         };
         Self::from_parts(
             std::str::from_utf8(&read("tiktoken.model")?)?,
@@ -162,12 +150,33 @@ impl Spelling for Qwen4Tokenizer {
     }
 }
 
-/// The vocabulary as GGUF files hold it: token spellings and types.
-pub(crate) fn gguf_vocabulary(model: &str, config: &[u8]) -> Result<(Vec<String>, Vec<i32>)> {
-    const NORMAL: i32 = 1;
-    const CONTROL: i32 = 3;
-    const UNUSED: i32 = 5;
+/// Token spellings and types as GGUF files hold them.
+pub(crate) type Vocabulary = (Vec<String>, Vec<i32>);
+
+const NORMAL: i32 = 1;
+const CONTROL: i32 = 3;
+const UNUSED: i32 = 5;
+
+/// `named` spells the tokens after the ordinary ones.
+fn vocabulary(mut tokens: Vec<String>, named: impl Fn(u32) -> Option<String>) -> Result<Vocabulary> {
+    ensure!(tokens.len() == BASE as usize, "Qwen4 has {BASE} ordinary tokens, but this tokenizer has {}", tokens.len());
+    let mut types = vec![NORMAL; tokens.len()];
+    for id in BASE..VOCAB {
+        let name = named(id);
+        types.push(if name.is_some() { CONTROL } else { UNUSED });
+        tokens.push(name.unwrap_or_else(|| format!("[PAD{id}]")));
+    }
+    for (id, text) in PROTOCOL {
+        ensure!(tokens[id as usize] == text, "token {id} must be {text} in a Qwen4 tokenizer, but this one has {}", tokens[id as usize]);
+    }
+    Ok((tokens, types))
+}
+
+/// The vocabulary of tiktoken.model and tokenizer_config.json.
+pub(crate) fn gguf_vocabulary(model: &str, config: &[u8]) -> Result<Vocabulary> {
     let config: Value = serde_json::from_slice(config)?;
+    let regex = config["pretokenize_regex"].as_str();
+    ensure!(regex.is_none_or(|regex| regex == SPLIT), "hf2q does not implement this tokenizer's pretokenize_regex");
     let mut display = ['\0'; 256];
     for c in '\u{21}'..='\u{143}' {
         if let Some(byte) = byte_level_byte(c) {
@@ -175,18 +184,49 @@ pub(crate) fn gguf_vocabulary(model: &str, config: &[u8]) -> Result<(Vec<String>
         }
     }
     let mut tokens = Vec::with_capacity(VOCAB as usize);
-    let mut types = Vec::with_capacity(VOCAB as usize);
     for line in model.lines() {
         let (raw, rank) = line.split_once(' ').context("missing BPE rank")?;
         ensure!(rank.parse() == Ok(tokens.len()), "noncontiguous Qwen4 BPE ranks");
         tokens.push(STANDARD.decode(raw)?.iter().map(|&b| display[usize::from(b)]).collect());
-        types.push(NORMAL);
     }
-    ensure!(tokens.len() == BASE as usize, "wrong Qwen4 vocabulary");
-    for id in BASE..VOCAB {
-        let named = config["added_tokens_decoder"][id.to_string()]["content"].as_str();
-        tokens.push(named.map_or_else(|| format!("[PAD{id}]"), str::to_owned));
-        types.push(if named.is_some() { CONTROL } else { UNUSED });
+    vocabulary(tokens, |id| config["added_tokens_decoder"][id.to_string()]["content"].as_str().map(str::to_owned))
+}
+
+/// The vocabulary and merges of a tokenizer.json.
+pub(crate) fn json_vocabulary(raw: &[u8]) -> Result<(Vocabulary, Vec<String>)> {
+    let root: Value = serde_json::from_slice(raw)?;
+    // hf2q splits text with the Qwen4 rule and merges in the order of the token numbers.
+    let mut steps = vec![&root["pre_tokenizer"]];
+    while let Some(step) = steps.pop() {
+        steps.extend(step["pretokenizers"].as_array().into_iter().flatten());
+        ensure!(match step["type"].as_str() {
+            Some("Split") => step["pattern"]["Regex"] == SPLIT,
+            kind => matches!(kind, None | Some("Sequence" | "ByteLevel")),
+        },
+            "hf2q does not implement this tokenizer's rule for splitting text");
     }
-    Ok((tokens, types))
+    let mut names = std::collections::BTreeMap::new();
+    for (text, id) in root["model"]["vocab"].as_object().context("no BPE vocabulary")? {
+        names.insert(id.as_u64().context("a token has no number")?, text.clone());
+    }
+    for token in root["added_tokens"].as_array().into_iter().flatten() {
+        let text = token["content"].as_str().context("an added token has no text")?;
+        names.insert(token["id"].as_u64().context("an added token has no number")?, text.into());
+    }
+    ensure!(names.keys().all(|&id| id < u64::from(VOCAB)), "Qwen4 has {VOCAB} tokens, but this tokenizer has more");
+    let tokens = (0..u64::from(BASE)).map_while(|id| names.get(&id).cloned()).collect();
+    let merges: Vec<String> = root["model"]["merges"].as_array().context("no BPE merges")?.iter()
+        .map(|merge| match merge {
+            Value::String(text) => Some(text.clone()),
+            pair => Some(format!("{} {}", pair[0].as_str()?, pair[1].as_str()?)),
+        })
+        .collect::<Option<_>>().context("invalid BPE merge")?;
+    let vocab = &root["model"]["vocab"];
+    let mut last = 0;
+    for merge in &merges {
+        let id = vocab[merge.replacen(' ', "", 1)].as_u64().with_context(|| format!("BPE merge {merge:?} makes no token"))?;
+        ensure!(id > last, "the BPE merges of this tokenizer are not in the order of its tokens, which hf2q does not implement");
+        last = id;
+    }
+    Ok((vocabulary(tokens, |id| names.get(&u64::from(id)).cloned())?, merges))
 }

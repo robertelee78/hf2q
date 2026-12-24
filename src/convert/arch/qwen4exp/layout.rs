@@ -1,4 +1,4 @@
-//! Canonical Qwen4 split layout. All shapes here are from the locked catalog,
+//! Canonical Qwen4 split layout. All shapes here are from the catalog,
 //! never dimensions or counts supplied by a GGUF reader.
 use std::io::{Cursor, Seek, Write};
 
@@ -102,8 +102,8 @@ pub(super) struct Layout<'a> {
     pub vision: Option<Member<'a>>,
 }
 
-fn fields(catalog: &Catalog, quant: Quant, generation: &str, producer: &str, vision: bool) -> Fields {
-    let mut fields = gguf::metadata(catalog, vision);
+fn fields(catalog: &Catalog, name: &str, quant: Quant, generation: &str, producer: &str, vision: bool) -> Fields {
+    let mut fields = gguf::metadata(catalog, name, vision);
     fields.extend([
         (PROFILE, M::String(format!("{}-{}", catalog.profile.name(), quant.name()))),
         (KEY_PRODUCER_VERSION, M::String(producer.into())),
@@ -129,20 +129,21 @@ fn outputs(mappings: &[Mapping]) -> impl Iterator<Item = Destination<'_>> {
 impl<'a> Layout<'a> {
     pub fn new(
         catalog: &'a Catalog,
+        name: &str,
         quant: Quant,
         generation: &str,
         producer: &str,
         tokenizer: Fields,
-        projector: Option<&str>,
+        projector: bool,
     ) -> Result<Self> {
-        let vision = projector.map(|_| Member {
+        let vision = projector.then(|| Member {
             name: PROJECTOR.into(),
-            fields: fields(catalog, Quant::Bf16, generation, producer, true),
+            fields: fields(catalog, name, Quant::Bf16, generation, producer, true),
             outputs: outputs(&catalog.vision).collect(),
         });
-        let mut metadata = fields(catalog, quant, generation, producer, false);
-        if let Some(digest) = projector {
-            metadata.push((KEY_MMPROJ_SHA256.into(), M::String(digest.into())));
+        let mut metadata = fields(catalog, name, quant, generation, producer, false);
+        if projector {
+            metadata.push((KEY_MMPROJ_SHA256.into(), M::String(gguf::UNKNOWN.into())));
         }
         metadata.extend(tokenizer);
         // Keep the PLE table alone in the final member. The fixed B1/B2
@@ -192,17 +193,20 @@ impl<'a> Layout<'a> {
         self.text.iter().chain(&self.vision)
     }
 
+    /// Fill in a digest wherever its key is.
     pub fn bind(&mut self, key: &str, value: &str) -> Result<()> {
-        let (_, field) = self.text[0]
-            .fields
-            .iter_mut()
-            .find(|(k, _)| k == key)
-            .with_context(|| format!("missing Qwen4 binding {key}"))?;
-        ensure!(
-            matches!(field, M::String(s) if s.len() == value.len()),
-            "binding width mismatch for {key}"
-        );
-        *field = M::String(value.into());
+        let mut found = false;
+        for (_, field) in self.text.iter_mut().chain(&mut self.vision)
+            .flat_map(|member| &mut member.fields).filter(|(k, _)| k == key)
+        {
+            ensure!(
+                matches!(field, M::String(s) if s.len() == value.len()),
+                "binding width mismatch for {key}"
+            );
+            *field = M::String(value.into());
+            found = true;
+        }
+        ensure!(found, "missing Qwen4 binding {key}");
         Ok(())
     }
 }

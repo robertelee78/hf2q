@@ -17,7 +17,7 @@ mod tokenizer;
 mod tools;
 
 pub use parser::{Assistant, ToolCall};
-pub(crate) use tokenizer::{gguf_vocabulary, CALL, END_CALL, END_THINK, THINK};
+pub(crate) use tokenizer::{gguf_vocabulary, json_vocabulary, CALL, END_CALL, END_THINK, THINK};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
 
 use crate::core::written::{self, Written};

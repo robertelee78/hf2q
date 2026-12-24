@@ -1,5 +1,4 @@
-//! Process-level ADR-069 C1 refusals. Full sparse catalogs and B1 digest
-//! checks live alongside the inspector in convert::arch::qwen4exp::tests.
+//! Process-level ADR-069 C1 refusals.
 
 use assert_cmd::Command;
 use predicates::str::contains;
@@ -44,9 +43,9 @@ fn qwen4_conversion_requires_explicit_local_source_precision_and_acknowledgement
         cmd
     };
     command().env_remove("HF2Q_UNSAFE_EXPERIMENTS").args(["--quant", "bf16"])
-        .assert().code(3).stderr(contains("requires HF2Q_UNSAFE_EXPERIMENTS=1"));
+        .assert().code(3).stderr(contains("Qwen4 conversion is experimental; set HF2Q_UNSAFE_EXPERIMENTS=1"));
     command().env("HF2Q_UNSAFE_EXPERIMENTS", "1").args(["--quant", "f16"])
-        .assert().code(3).stderr(contains("requires --quant bf16"));
+        .assert().code(3).stderr(contains("Qwen4 converts to --quant bf16"));
     for args in [vec![], vec!["--quant", "bf16", "--mmproj"],
         vec!["--quant", "bf16", "--imatrix", "x"],
         vec!["--quant", "bf16", "--experimental-catalog", "qwen4exp"]]
