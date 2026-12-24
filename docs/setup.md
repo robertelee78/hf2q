@@ -118,7 +118,8 @@ An explicit value above a model's GGUF maximum fails before tensor loading.
 `kv_cache_budget` is instead an aggregate physical-residency ceiling shared by
 the slots; a bare byte count or a checked SI/IEC value such as `8GB` or `8GiB`
 is accepted.
-`kv_persist_budget` caps bytes written beneath `serve --kv-persist PATH`; it is
+`kv_persist_budget` caps bytes written beneath `serve --kv-persist PATH`.
+Without it the limit is 64 GiB, or less on a small disk; `0` means no limit. It is
 independent of the active-slot residency budget. CLI
 `--kv-persist-budget <SIZE>` overrides the config value and requires
 `--kv-persist PATH` in that invocation, so a command-line ceiling can never be
