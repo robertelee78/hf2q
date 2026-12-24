@@ -274,8 +274,8 @@ impl Family {
                 Index::Physical => self.visits.iter().any(|visit| visit.physical == key),
             };
             fits(declared, || match coords.index {
-                Index::Visit => format!("it steers layer pass {key}, this model has {} from 0", self.visits.len()),
-                _ => format!("it steers layer {key}, this model has {} layers from 0", self.layers),
+                Index::Visit => format!("it steers layer pass {key}, this model has passes 0 to {}", self.visits.len() - 1),
+                _ => format!("it steers layer {key}, this model has layers 0 to {}", self.layers - 1),
             })?;
         }
         ensure!(vector.alpha_default.is_finite() && vector.alpha_default >= 0.0, "invalid GLP default dose");
