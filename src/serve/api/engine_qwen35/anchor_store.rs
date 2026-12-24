@@ -372,6 +372,8 @@ pub(in crate::serve::api) struct Qwen35AnchorStore {
     poisoned: bool,
     committed: Vec<Qwen35Anchor>,
     pending: Option<Qwen35Anchor>,
+    /// Shorter prefixes of the pending prompt, taken while it was read.
+    passed: Vec<Qwen35Anchor>,
     transaction: Option<(AnchorTransaction, AnchorTicket)>,
     restore_rank: Option<usize>,
     next_operation: u64,
@@ -390,7 +392,7 @@ impl Qwen35AnchorStore {
     pub(crate) fn include_carry_owners(
         &self, owners: &mut crate::inference::models::qwen35::carry_memory::CarryOwners,
     ) {
-        for anchor in self.committed.iter().chain(self.pending.iter()) {
+        for anchor in self.committed.iter().chain(&self.passed).chain(self.pending.iter()) {
             if let Some(spec) = anchor.spec.as_ref() {
                 owners.include(&spec.pending_target_hidden);
             }
@@ -431,6 +433,7 @@ impl Qwen35AnchorStore {
             poisoned: false,
             committed: Vec::new(),
             pending: None,
+            passed: Vec::new(),
             transaction: None,
             restore_rank: None,
             next_operation: 1,
@@ -464,7 +467,12 @@ impl Qwen35AnchorStore {
 
     pub fn quota_headroom(&self) -> Option<usize> {
         self.quota_bytes
-            .map(|quota| quota.saturating_sub(self.committed_owned().total()))
+            .map(|quota| quota.saturating_sub(self.kept_bytes()))
+    }
+
+    /// What stays when a further checkpoint is staged.
+    fn kept_bytes(&self) -> usize {
+        if self.keep > 1 { self.owned_bytes() } else { self.committed_owned().total() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -555,6 +563,22 @@ impl Qwen35AnchorStore {
             .max_by_key(|anchor| anchor.prompt_tokens.len())
     }
 
+    /// [`Self::deepest_prefix_of`] for the slot of this store. A request waits
+    /// for a busy slot only if it continues that slot's newest checkpoint, not
+    /// for a system prompt the two share.
+    pub fn prefix_in_slot(
+        &self, prompt: &[u32], pictures: &PromptPictures, busy: bool,
+    ) -> Option<&Qwen35Anchor> {
+        let newest = self.deepest().map_or(0, |anchor| anchor.prompt_tokens.len());
+        self.deepest_prefix_of(prompt, pictures)
+            .filter(|anchor| !busy || anchor.prompt_tokens.len() == newest)
+    }
+
+    /// Deeper than one checkpoint, so prompt reads leave some on their way.
+    pub fn keeps_earlier(&self) -> bool {
+        self.keep > 1
+    }
+
     pub fn anchor(&self, id: u64) -> Option<&Qwen35Anchor> {
         self.committed.iter().find(|anchor| anchor.id == id)
     }
@@ -601,8 +625,7 @@ impl Qwen35AnchorStore {
             }
         }
         let projected = self
-            .committed_owned()
-            .total()
+            .kept_bytes()
             .checked_add(incremental_owned(&anchor, &self.committed).total())
             .ok_or_else(|| anyhow!("Qwen anchor owned-byte quota arithmetic overflow"))?;
         if self.quota_bytes.is_some_and(|quota| projected > quota) {
@@ -620,7 +643,13 @@ impl Qwen35AnchorStore {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Qwen anchor id overflow"))?;
         let id = anchor.id;
+        if let Some(shorter) = self.pending.take().filter(|old| {
+            self.keep > 1 && old.prompt_tokens.len() < anchor.prompt_tokens.len()
+        }) {
+            self.passed.push(shorter);
+        }
         self.pending = Some(anchor);
+        self.trim();
         self.changed();
         ANCHOR_TELEMETRY
             .captures_staged
@@ -631,6 +660,23 @@ impl Qwen35AnchorStore {
             self.pending.as_ref().expect("staged anchor exists").prompt_tokens.len(),
         );
         Ok(id)
+    }
+
+    /// Bring the checkpoints down to `keep`, the pending one not counted.
+    fn trim(&mut self) {
+        while self.committed.len() + self.passed.len() > self.keep {
+            // `passed` was read after the committed ones, so this ascends.
+            let lengths: Vec<_> = self.committed.iter().chain(&self.passed).chain(&self.pending)
+                .map(|anchor| anchor.prompt_tokens.len()).collect();
+            let Some(index) = crate::serve::api::engine::restart_points::least_useful(&lengths)
+            else { break };
+            if index < self.committed.len() {
+                self.committed.remove(index);
+            } else {
+                self.passed.remove(index - self.committed.len());
+            }
+            ANCHOR_TELEMETRY.evicted.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Return whether this completion published a new checkpoint.
@@ -653,19 +699,15 @@ impl Qwen35AnchorStore {
             self.changed();
             return Ok(false);
         }
-        let depth = anchor.prompt_tokens.len();
-        self.committed
-            .retain(|old| old.prompt_tokens.len() != depth);
-        self.committed.push(anchor);
+        for anchor in std::mem::take(&mut self.passed).into_iter().chain([anchor]) {
+            let depth = anchor.prompt_tokens.len();
+            self.committed
+                .retain(|old| old.prompt_tokens.len() != depth);
+            self.committed.push(anchor);
+        }
         self.committed
             .sort_by_key(|anchor| anchor.prompt_tokens.len());
-        if self.committed.len() > self.keep {
-            let evict = self.committed.len() - self.keep;
-            self.committed.drain(..evict);
-            ANCHOR_TELEMETRY
-                .evicted
-                .fetch_add(evict as u64, Ordering::Relaxed);
-        }
+        self.trim();
         ANCHOR_TELEMETRY.committed.fetch_add(1, Ordering::Relaxed);
         self.changed();
         Ok(true)
@@ -678,6 +720,7 @@ impl Qwen35AnchorStore {
             .is_some_and(|anchor| anchor.request == request)
         {
             self.pending = None;
+            self.passed.clear();
             self.changed();
             true
         } else {
@@ -698,6 +741,7 @@ impl Qwen35AnchorStore {
         {
             self.pending = None;
         }
+        self.passed.retain(|anchor| anchor.kv.prompt_len() <= cursor);
         let removed = before - (self.committed.len() + usize::from(self.pending.is_some()));
         ANCHOR_TELEMETRY
             .tombstoned_cursor
@@ -755,6 +799,7 @@ impl Qwen35AnchorStore {
         // C2 Phase B discards any unpublished request payload, including an
         // ancestor whose live rows happen not to overlap the ensuing writes.
         let pending = usize::from(self.pending.take().is_some());
+        self.passed.clear();
         self.on_cursor_set(depth);
         if pending != 0 {
             ANCHOR_TELEMETRY.tombstoned_cursor.fetch_add(pending as u64, Ordering::Relaxed);
@@ -778,6 +823,7 @@ impl Qwen35AnchorStore {
     }
     pub fn poison_and_clear(&mut self) {
         self.committed.clear();
+        self.passed.clear();
         self.pending = None;
         self.transaction = None;
         self.restore_rank = None;
@@ -789,6 +835,7 @@ impl Qwen35AnchorStore {
         let removed = self.committed.len() + usize::from(self.pending.is_some());
         ANCHOR_TELEMETRY.tombstoned_cold_reset.fetch_add(removed as u64, Ordering::Relaxed);
         self.committed.clear();
+        self.passed.clear();
         self.pending = None;
         self.poisoned = false;
         self.transaction = None;
@@ -807,8 +854,11 @@ impl Qwen35AnchorStore {
     }
 
     pub fn pending_owned(&self) -> AnchorOwnedBytes {
-        self.pending.as_ref().map_or_else(AnchorOwnedBytes::default,
-            |anchor| incremental_owned(anchor, &self.committed))
+        let mut owned = AnchorOwnedBytes::default();
+        for anchor in self.passed.iter().chain(&self.pending) {
+            owned.add(incremental_owned(anchor, &self.committed));
+        }
+        owned
     }
 
     pub fn owned_bytes(&self) -> usize {
@@ -1010,21 +1060,22 @@ pub(in crate::serve::api) fn recover_cancelled_prefix(
     Ok(AnchorRecovery::Reset)
 }
 
-pub(in crate::serve::api) fn configured_anchor_depth() -> Result<usize> {
+/// The operator's depth; without one it follows from this Mac's memory.
+pub(in crate::serve::api) fn configured_anchor_depth() -> Result<Option<usize>> {
     match std::env::var("HF2Q_QWEN_ANCHOR_DEPTH") {
         Ok(value) => value
             .parse::<usize>()
             .map_err(|_| anyhow!("HF2Q_QWEN_ANCHOR_DEPTH must be an integer in 1..=8"))
             .and_then(|depth| {
                 if (1..=8).contains(&depth) {
-                    Ok(depth)
+                    Ok(Some(depth))
                 } else {
                     Err(anyhow!(
                         "HF2Q_QWEN_ANCHOR_DEPTH must be in 1..=8 (got {depth})"
                     ))
                 }
             }),
-        Err(std::env::VarError::NotPresent) => Ok(1),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(anyhow!("read HF2Q_QWEN_ANCHOR_DEPTH: {error}")),
     }
 }

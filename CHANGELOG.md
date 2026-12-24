@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - When the disk is too small, converting a downloaded DeepSeek V4.1 source stops within seconds. Before, hf2q first read all 510 GB of the source and wrote the vision projector. For every model, the message now says how much space is missing, and it no longer suggests an option that `convert` does not have.
+- When a coding agent rewrites the end of a long conversation, for example to drop a file read that a newer one replaced, Gemma 4 and Qwen 3.5, 3.6 and 3.8 no longer read all or most of it again. They keep up to four earlier states per conversation, fewer on Macs with little free memory, and go on from the last one before the change.
 - GGUF files made with a current llama.cpp load again. It writes every tensor shape with four dimensions, and hf2q refused such Qwen, Gemma 4 and Inkling files with a shape message. For DeepSeek V4.1 it skipped such a drafter.
 - Inkling 2 Mini files that llama.cpp requantized from the NVFP4 release to an ordinary type (Q6_K, Q4_K_M, ...) could load and write nonsense. They now answer correctly. Files converted by hf2q were not affected.
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.

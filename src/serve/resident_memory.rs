@@ -316,7 +316,6 @@ impl Ledger {
     }
 
     /// Sum of every reservation's commitment.
-    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.entries().total()
     }

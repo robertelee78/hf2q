@@ -713,6 +713,7 @@ pub(super) fn capture_boundary_anchor(
         prompt_tokens: lane.prompt[..lane.shape.boundary].to_vec(),
         kv,
         pictures: Default::default(),
+        earlier: Vec::new(),
     }))
 }
 

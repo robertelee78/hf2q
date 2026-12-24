@@ -278,6 +278,7 @@ fn turn_one(guard: &mut Gemma4KvGuard<'_>, ledgers: &mut Ledgers, slot: usize, p
         prompt_tokens: p1.to_vec(),
         kv,
         pictures: Default::default(),
+        earlier: Vec::new(),
     });
 }
 

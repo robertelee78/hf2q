@@ -2089,6 +2089,8 @@ pub(in crate::serve::api) mod qwen35_joint_decode;
 
 #[path = "engine/slot_spill.rs"]
 mod slot_spill;
+#[path = "engine/restart_points.rs"]
+pub(in crate::serve::api) mod restart_points;
 
 #[path = "engine/qwen35_slot_spill.rs"]
 mod qwen35_slot_spill;
@@ -7202,7 +7204,16 @@ impl Gemma4PrefillState {
         let mut rollback_anchor = self.pending_anchor.take();
         self.compute_duration += elapsed;
 
-        if plan.capture_anchor {
+        let boundary = self.progress.stable_boundary.unwrap_or(self.progress.prompt_len);
+        if plan.capture_anchor
+            || (guard.earlier_states > 0
+                && guard.hybrid.is_some()
+                && restart_points::wanted(
+                    plan.end,
+                    boundary,
+                    GEMMA4_SLOT_PREFILL_CHUNK_TOKENS as usize,
+                ))
+        {
             let Some(hybrid) = guard.hybrid.as_ref() else {
                 return Err(Gemma4PrefillFailure {
                     rollback_anchor,
@@ -7222,11 +7233,14 @@ impl Gemma4PrefillState {
             );
             match capture {
                 Ok(Some(kv)) => {
-                    rollback_anchor = Some(Gemma4PromptAnchor {
+                    let anchor = Gemma4PromptAnchor {
                         prompt_tokens: self.prompt_tokens[..plan.end].to_vec(),
                         kv,
                         pictures: self.params.pictures.until(plan.end),
-                    });
+                        earlier: Vec::new(),
+                    };
+                    rollback_anchor =
+                        Some(anchor.after(rollback_anchor.take(), guard.earlier_states));
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -7324,11 +7338,13 @@ impl Gemma4PrefillState {
                 }
             };
             if let Some(kv) = kv {
-                rollback_anchor = Some(Gemma4PromptAnchor {
+                let anchor = Gemma4PromptAnchor {
                     prompt_tokens: self.prompt_tokens.clone(),
                     kv,
                     pictures: self.params.pictures.clone(),
-                });
+                    earlier: Vec::new(),
+                };
+                rollback_anchor = Some(anchor.after(rollback_anchor.take(), guard.earlier_states));
             }
         }
 
@@ -11938,6 +11954,8 @@ struct Gemma4KvGuard<'a> {
     hybrid: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqHybridKvBuffers>>,
     dense: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqDenseKvBuffers>>,
     mlx: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqMlxKvCache>>,
+    /// Earlier states kept per slot ([`restart_points`]).
+    earlier_states: usize,
 }
 
 impl<'a> Gemma4KvGuard<'a> {
@@ -11961,6 +11979,7 @@ impl<'a> Gemma4KvGuard<'a> {
             hybrid,
             dense,
             mlx,
+            earlier_states: 0,
         })
     }
 
@@ -12484,6 +12503,61 @@ struct Gemma4PromptAnchor {
     prompt_tokens: Vec<u32>,
     kv: crate::inference::models::gemma4::kv_cache::GemmaHybridSlotAnchor,
     pictures: PromptPictures,
+    /// States of shorter prefixes of `prompt_tokens`, shortest first.
+    earlier: Vec<crate::inference::models::gemma4::kv_cache::GemmaHybridSlotAnchor>,
+}
+
+impl Gemma4PromptAnchor {
+    /// Keep up to `keep` states of `older`, the anchor this one replaces, if
+    /// it belongs to the same conversation.
+    fn after(mut self, older: Option<Self>, keep: usize) -> Self {
+        let Some(mut older) = older.filter(|older| {
+            keep > 0
+                && self.prompt_tokens.starts_with(&older.prompt_tokens)
+                && older.pictures.same_before(&self.pictures, older.prompt_tokens.len())
+        }) else {
+            return self;
+        };
+        self.earlier = older.earlier;
+        if older.kv.prompt_len() < self.kv.prompt_len() {
+            // The worker's anchor quota is for the newest state.
+            older.kv.release_quota();
+            self.earlier.push(older.kv);
+        }
+        while self.earlier.len() > keep {
+            let lengths: Vec<_> = self.earlier.iter().chain([&self.kv]).map(|kv| kv.prompt_len()).collect();
+            match restart_points::least_useful(&lengths) {
+                Some(index) => drop(self.earlier.remove(index)),
+                None => break,
+            }
+        }
+        self
+    }
+
+    /// The deepest earlier state this prompt can go on from, as its index and
+    /// tokens. `None` if the anchor itself serves the prompt.
+    fn earlier_for(&self, prompt: &[u32], pictures: &PromptPictures) -> Option<(usize, usize)> {
+        let common = common_token_prefix(&self.prompt_tokens, prompt);
+        if common == self.prompt_tokens.len() && self.pictures.same_before(pictures, common) {
+            return None;
+        }
+        let graft = self.kv.prompt_len() - self.prompt_tokens.len();
+        self.earlier
+            .iter()
+            .map(|kv| kv.prompt_len() - graft)
+            .enumerate()
+            .rfind(|&(_, tokens)| tokens <= common && self.pictures.same_before(pictures, tokens))
+    }
+
+    /// Make the state that [`Self::earlier_for`] names the anchor.
+    fn go_back_for(&mut self, prompt: &[u32], pictures: &PromptPictures) {
+        if let Some((index, tokens)) = self.earlier_for(prompt, pictures) {
+            self.earlier.truncate(index + 1);
+            self.kv = self.earlier.pop().expect("the state was just found");
+            self.prompt_tokens.truncate(tokens);
+            self.pictures = self.pictures.until(tokens);
+        }
+    }
 }
 
 /// ADR-040 Phase F M1 (F1) — Gemma 4 SlotAware admit-while-decoding loop.
@@ -12527,6 +12601,14 @@ fn run_slot_aware_gemma4(
         tracing::error!("Gemma4 SlotAware full-input checkpoint activation failed: {error:#}");
         drain_with_startup_error(rx, &format!("Gemma full-input checkpoint: {error:#}"));
         return;
+    }
+    if let Some(hybrid) = guard.hybrid.as_deref() {
+        match crate::inference::models::gemma4::kv_cache::anchor_budget::quota_plan(hybrid, 0) {
+            Ok(plan) => {
+                guard.earlier_states = restart_points::per_slot(plan.per_slot_bytes, n_slots);
+            }
+            Err(error) => tracing::warn!("Gemma4 keeps no earlier states: {error:#}"),
+        }
     }
     scheduler.set_prefill_chunk_tokens(GEMMA4_SLOT_PREFILL_CHUNK_TOKENS);
     let mut slots: Vec<Option<Gemma4Slot>> = (0..n_slots).map(|_| None).collect();
@@ -14291,8 +14373,9 @@ fn admit_gemma4_slot_routed(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let restore_result = (|| -> Result<()> {
             let anchor = prompt_anchors[handle.slot_id.0 as usize]
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Gemma prompt anchor disappeared before restore"))?;
+            anchor.go_back_for(&prompt_tokens, &params.pictures);
             let hybrid = guard.hybrid.as_mut().ok_or_else(|| {
                 anyhow::anyhow!("Gemma prompt anchor requires the production hybrid KV cache")
             })?;
@@ -14558,6 +14641,7 @@ fn admit_gemma4_slot_routed(
             prompt_tokens: prompt_tokens[..boundary].to_vec(),
             kv,
             pictures: params.pictures.until(boundary),
+            earlier: Vec::new(),
         })
     } else if (!params.pictures.is_empty() && guard.hybrid.is_some())
         || gemma_full_input::effective(&params).is_some()
@@ -14590,6 +14674,7 @@ fn admit_gemma4_slot_routed(
                 prompt_tokens: prompt_tokens.clone(),
                 kv,
                 pictures: params.pictures.clone(),
+                earlier: Vec::new(),
             }),
             Ok(None) => None,
             Err(error) => {
@@ -14659,7 +14744,8 @@ fn admit_gemma4_slot_routed(
             anchor_bytes = anchor.kv.total_bytes(),
             "Gemma stable pre-generation checkpoint committed"
         );
-        prompt_anchors[handle.slot_id.0 as usize] = Some(anchor);
+        prompt_anchors[handle.slot_id.0 as usize] =
+            Some(anchor.after(request_rollback_anchor, guard.earlier_states));
     } else {
         prompt_anchors[handle.slot_id.0 as usize] = request_rollback_anchor;
     }
@@ -18851,7 +18937,7 @@ fn active_qwen35_slot_affinity(
             .zip(slots.iter())
             .enumerate()
             .map(|(index, ((retained, anchor), active))| {
-                let anchor = anchor.deepest_prefix_of(prompt_tokens, pictures);
+                let anchor = anchor.prefix_in_slot(prompt_tokens, pictures, active.is_some());
                 let anchor_matches =
                     anchor.is_some() && qwen35_state_fits(&retained.pictures, retained.len(), pictures);
                 let active_matches = active
@@ -19051,6 +19137,7 @@ fn preferred_gemma4_slot_for_request_excluding(
                     retained,
                     anchor.as_ref(),
                     pictures,
+                    active.is_none().then_some(prompt_tokens),
                 );
                 let active_matches = active
                     .as_ref()
@@ -19130,6 +19217,7 @@ fn active_gemma4_slot_affinity(
                     retained,
                     anchor.as_ref(),
                     pictures,
+                    active.is_none().then_some(prompt_tokens),
                 );
                 let active_matches = active
                     .as_ref()
@@ -19210,12 +19298,13 @@ fn take_gemma4_request_rollback_anchor(
     );
     match snapshot {
         Ok(Some(kv)) => {
-            let _ = prompt_anchor.take();
-            Ok(Some(Gemma4PromptAnchor {
+            let anchor = Gemma4PromptAnchor {
                 prompt_tokens: prompt_tokens[..cached_tokens].to_vec(),
                 kv,
                 pictures: pictures.until(cached_tokens),
-            }))
+                earlier: Vec::new(),
+            };
+            Ok(Some(anchor.after(prompt_anchor.take(), guard.earlier_states)))
         }
         // Quota refusal: keep an older compatible checkpoint if present;
         // otherwise a later cancellation fails closed to a cold reset.
@@ -19310,7 +19399,14 @@ fn run_slot_aware_qwen35(
         .map(|_| Qwen35RetainedPrefix::default())
         .collect();
     let mut prompt_caches: Vec<PromptCache> = (0..n_slots).map(|_| PromptCache::new()).collect();
-    let anchor_depth = match configured_anchor_depth() {
+    let anchor_depth = match configured_anchor_depth().and_then(|set| match set {
+        Some(depth) => Ok(depth),
+        None => {
+            let kv = guard.kv.as_ref().expect("kv Some at entry");
+            let state = kv.slot_anchor_image_bytes()? + guard.model.draft_checkpoint_bytes(SlotId(0))?;
+            Ok(1 + restart_points::per_slot(state, n_slots))
+        }
+    }) {
         Ok(depth) => depth,
         Err(error) => {
             drain_with_startup_error(rx, &format!("Qwen anchor depth: {error}"));
@@ -20191,9 +20287,10 @@ fn admit_qwen35_slot(
             .zip(slots.iter())
             .enumerate()
             .map(|(index, ((retained, anchor), active))| {
-                let deepest = anchor.deepest_prefix_of(
+                let deepest = anchor.prefix_in_slot(
                     &prompt_tokens,
                     &request_pictures,
+                    active.is_some(),
                 );
                 let (retained, anchor) = qwen35_slot_spill::qwen35_resume_candidate(
                     retained,
@@ -20649,6 +20746,9 @@ fn admit_qwen35_slot(
         ).map(|mut state| {
             state.initialize_route_evidence(guard.model.dflash2.is_some());
             state.set_preserve_committed_parent(reclaim.preserve_committed_parent);
+            if prompt_anchors[handle.slot_id.0 as usize].keeps_earlier() {
+                state.keep_earlier_states(qwen35_slot_prefill_chunk_tokens(slots.len()) as usize);
+            }
             state.set_draft_prefix(if cached_tokens > 0 { cached_draft_prefix }
                 else if guard.model.dflash2.is_some() {
                     super::engine_qwen35::Qwen35DraftPrefix::Maintained

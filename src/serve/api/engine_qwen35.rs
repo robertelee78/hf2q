@@ -4858,12 +4858,18 @@ pub(crate) struct Qwen35PrefillState {
     prefill_started: Instant,
     /// Keep the existing K1 ancestor; child captures are discard-only.
     preserve_committed_parent: bool,
+    /// The chunk size if the slot keeps earlier states, else zero.
+    earlier_states_block: usize,
     route_evidence: Option<DecodeRouteEvidence>,
     draft_prefix: Qwen35DraftPrefix,
     request_exclusion: Option<DFlash2Refusal>,
 }
 
 impl Qwen35PrefillState {
+    pub(in crate::serve::api) fn keep_earlier_states(&mut self, block: usize) {
+        self.earlier_states_block = block;
+    }
+
     pub(in crate::serve::api) fn set_preserve_committed_parent(&mut self, preserve: bool) {
         self.preserve_committed_parent = preserve;
     }
@@ -5066,6 +5072,7 @@ impl Qwen35PrefillState {
             speculation_unavailable: false,
             prefill_started: Instant::now(),
             preserve_committed_parent: false,
+            earlier_states_block: 0,
             route_evidence: None,
             draft_prefix: Qwen35DraftPrefix::Maintained,
             request_exclusion: None,
@@ -5717,7 +5724,15 @@ impl Qwen35PrefillState {
                     None
                 }
             }
-        } else if self.stable_prompt_prefix_tokens == Some(end) {
+        } else if self.stable_prompt_prefix_tokens == Some(end)
+            // A chunk may end inside a picture.
+            || (self.vision.is_none()
+                && super::engine::restart_points::wanted(
+                    end,
+                    self.stable_prompt_prefix_tokens.unwrap_or(self.prompt_tokens.len()),
+                    self.earlier_states_block,
+                ))
+        {
             let spec = self
                 .mtp_pending_hidden
                 .as_ref()

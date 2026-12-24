@@ -28,25 +28,33 @@
 > generic hot-swap spiller substrate. The rest of this runbook remains accurate
 > for the Gemma-4 spiller substrate it was written against.
 
-## Qwen SlotAware multi-depth anchors (v0.1.30)
+## Earlier conversation states (Qwen and Gemma 4)
 
-`HF2Q_QWEN_ANCHOR_DEPTH` bounds committed anchors per physical slot to 1–8.
-The default remains `1`. A successful request that reuses the entire previous
+Agent clients rewrite the last few thousand tokens of a conversation, for
+example to drop a file read that a newer one replaced. Recurrent state (Qwen)
+and sliding-window rings (Gemma 4) cannot go back on their own, so each slot
+keeps up to four earlier states beside its newest one and goes on from the
+deepest one before the change. The states come from the end of each prompt and,
+during a long read, from one, two and four chunks before that end. When there
+are too many, the one whose loss costs least is dropped, so they are dense near
+the end. A state is about 0.16 GB on Gemma 4 26B-A4B. Together the
+states of all slots take at most a quarter of what the loaded models and the
+8 GiB reserve leave of the Mac's memory; with less memory hf2q keeps fewer.
+On Gemma 4 a request takes an earlier state only if at least half of the
+conversation stays. States of a spilled conversation count toward
+`--slot-spill-budget`.
+
+## Qwen SlotAware multi-depth anchors
+
+`HF2Q_QWEN_ANCHOR_DEPTH` sets the committed anchors per physical slot to 1-8,
+instead of the number that follows from the memory. At `1`, a successful request that reuses the entire previous
 live prefix keeps the existing rollback checkpoint rather than replacing it
 with its pending capture. An auxiliary prediction can therefore append to live
 KV without evicting the checkpoint needed by the next divergent real turn.
-Cold or ancestor-resumed completion promotes its new checkpoint.
+Cold or ancestor-resumed completion promotes its new checkpoint. Above `1`
+every completion adds its checkpoints and the rule above picks what to drop.
 
-Ordinary append-only turns still use full live KV. Their rollback checkpoint
-may remain older until a restore or cold request establishes a newer one, so a
-later fork can reprocess a larger suffix. Rewritten/non-live prediction histories
-can still replace the parent. This is not unlimited fork retention or a repair
-for cross-slot generation transplantation. Larger depths keep their existing
-promotion policy; use `4` only with the separate C2 Q5 reservation and
-qualification receipt for the exact artifact and workload.
-
-One committed image plus one pending image may coexist at the default; no
-additional committed-image reservation is introduced. Captures remain pending
+One pending image may coexist with the committed ones. Captures remain pending
 until successful completion, and a preserved-parent completion discards its
 pending image without publishing it. Cancellation and errors also discard
 pending state. Restore selects the deepest committed exact prefix, preflights
