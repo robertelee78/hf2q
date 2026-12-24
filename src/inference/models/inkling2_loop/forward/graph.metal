@@ -7,7 +7,7 @@ using namespace metal;
 // default of a runtime compile lets the compiler assume there are none.
 #pragma METAL fp math_mode(safe)
 
-constant uint IG_W = 2304, IG_KV = 1024, IG_LOCAL = 1024, IG_CHUNK = 1024, IG_PARTS = 128;
+constant uint IG_W = 2304, IG_KV = 1024, IG_LOCAL = 1024, IG_CHUNK = 1024, IG_PARTS = 128, IG_SHARES = 16;
 
 struct InkRows {
     uint rows, capacity, global_mode, mode;
@@ -299,8 +299,49 @@ inline uint ig_keys(constant InkRows &p, uint row) {
     return p.global_mode ? p.start[row] + 1 : min(p.start[row] + 1, IG_LOCAL);
 }
 
-// One head of one row against every parts-th block of 1024 keys. The number
-// of parts follows from this row's own history. A single part is the result;
+// Score of one key. The 32 threads of a SIMD group hold the head's 128 values.
+inline float ig_score(device const bfloat *at, float4 query, float relative,
+                      device const bfloat *table, uint age, uint lane) {
+    float4 x;
+    for (uint c = 0; c < 4; ++c) x[c] = float(at[lane + c * 32]);
+    const float scaled = ig_b(ig_b(simd_sum(dot(query, x))) * 0.08838834764831845f);
+    float bias = 0;
+    if (age < 1024)
+        bias = ig_b(simd_sum(lane < 16 ? relative * float(table[lane * 1024 + age]) : 0.0f));
+    return ig_b(scaled + bias);
+}
+
+// The scores of a local window, for the attention after it. Several groups
+// share the keys of a head, which one group would score one after another.
+kernel void inkling_graph_score(
+        constant InkRows &p [[buffer(0)]],
+        device const bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],
+        device const bfloat *table [[buffer(3)]],
+        device const bfloat *k0 [[buffer(6)]], device const bfloat *k1 [[buffer(7)]],
+        device const bfloat *k2 [[buffer(8)]], device const bfloat *k3 [[buffer(9)]],
+        device float *scratch [[buffer(14)]],
+        uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= p.rows) return;
+    const uint n = ig_keys(p, g.y), share = IG_LOCAL / IG_SHARES;
+    device const bfloat *keys[4] = {k0, k1, k2, k3};
+    device const bfloat *key = keys[g.y] + (g.x / 3) * 128;
+    const uint head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32;
+    device float *scores = scratch + head * IG_LOCAL;
+    const uint end = p.start[g.y] + 1, begin = end - n;
+    float4 query;
+    for (uint c = 0; c < 4; ++c) query[c] = float(q[head * 128 + lane + c * 32]);
+    const float relative = lane < 16 ? float(rel[head * 16 + lane]) : 0;
+    for (uint i = g.z * share + sg; i < min(n, (g.z + 1) * share); i += 8) {
+        const uint pos = begin + i;
+        device const bfloat *at = key + ulong(pos % IG_LOCAL) * IG_KV;
+        const float score = ig_score(at, query, relative, table, end - 1 - pos, lane);
+        if (lane == 0) scores[i] = score;
+    }
+}
+
+// One head of one row against every parts-th block of 1024 keys. The scores
+// of a local window are in `scratch` already. The number of parts of a global
+// one follows from this row's own history. A single part is the result;
 // several leave their peak, sum and blend for the fold.
 kernel void inkling_graph_attention(
         constant InkRows &p [[buffer(0)]],
@@ -331,16 +372,13 @@ kernel void inkling_graph_attention(
     float peak = -INFINITY, total = 0;
     for (uint chunk = g.z; chunk < chunks; chunk += parts) {
         const uint first = begin + chunk * IG_CHUNK, m = min(IG_CHUNK, end - first);
-        for (uint i = sg; i < m; i += 8) {
-            const uint pos = first + i, age = end - 1 - pos;
-            device const bfloat *at = key + ulong(p.global_mode ? pos : pos % IG_LOCAL) * IG_KV;
-            float4 x;
-            for (uint c = 0; c < 4; ++c) x[c] = float(at[lane + c * 32]);
-            const float scaled = ig_b(ig_b(simd_sum(dot(query, x))) * 0.08838834764831845f);
-            float bias = 0;
-            if (age < 1024)
-                bias = ig_b(simd_sum(lane < 16 ? relative * float(table[lane * 1024 + age]) : 0.0f));
-            if (lane == 0) tile[i] = ig_b(scaled + bias);
+        if (!p.global_mode)
+            for (uint i = tid; i < m; i += 256) tile[i] = scratch[head * IG_LOCAL + i];
+        else for (uint i = sg; i < m; i += 8) {
+            const uint pos = first + i;
+            device const bfloat *at = key + ulong(pos) * IG_KV;
+            const float score = ig_score(at, query, relative, table, end - 1 - pos, lane);
+            if (lane == 0) tile[i] = score;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool has_sink = chunk == 0 && tid == 0;
