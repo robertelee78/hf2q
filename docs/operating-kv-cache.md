@@ -38,7 +38,8 @@ deepest one before the change. The states come from the end of each prompt and,
 during a long read, from one, two and four chunks before that end. When there
 are too many, the one whose loss costs least is dropped, so they are dense near
 the end; Qwen keeps the one at the end of the first prompt, for early changes and for other agents with
-the same system prompt. A state is about 0.16 GB on Gemma 4 26B-A4B. Together the
+the same system prompt. A state takes 0.16 GB on Gemma 4 26B-A4B and
+0.20 GB on Qwen3.8 27B. Together the
 states of all slots take at most a quarter of what the loaded models and the
 8 GiB reserve leave of the Mac's memory; with less memory hf2q keeps fewer.
 The count is fixed when the model loads and is part of the memory the model
@@ -47,6 +48,8 @@ and keeps none while less than 8 GiB of memory is available.
 On Gemma 4 a request takes an earlier state only if at least half of the
 conversation stays. States of a spilled conversation count toward
 `--slot-spill-budget`.
+With `--kv-persist`, saved Qwen conversations hold their
+earlier states too, about 0.8 GB more each.
 
 ## Qwen SlotAware multi-depth anchors
 
