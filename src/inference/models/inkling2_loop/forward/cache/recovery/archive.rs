@@ -166,11 +166,46 @@ impl Directory {
         }
     }
 
+    /// Removes files until `bytes` more fit in the budget; keeps the rest.
+    fn make_room(
+        &self,
+        entries: Vec<Entry>,
+        bytes: u64,
+        replacement: Option<u64>,
+        new: Option<&order::Kept>,
+    ) -> Result<Vec<Entry>> {
+        let mut peak = entries
+            .iter()
+            .fold(u128::from(bytes), |n, e| n + u128::from(e.bytes));
+        if peak <= u128::from(self.budget) {
+            return Ok(entries);
+        }
+        let read = |e: &Entry| order::Kept::read(&self.open_entry(&e.name()).ok()?, e.bytes);
+        let kept: Vec<_> = entries.iter().map(read).collect();
+        let mut order: Vec<_> = order::ranks(&kept, new).into_iter().zip(entries).collect();
+        order.sort_by_key(|(rank, e)| (*rank, e.modified));
+        let mut rest = Vec::with_capacity(order.len());
+        for (_, entry) in order {
+            if peak <= u128::from(self.budget) || Some(entry.number) == replacement {
+                rest.push(entry);
+                continue;
+            }
+            unlinkat(&self.root, entry.name(), AtFlags::empty())?;
+            peak -= u128::from(entry.bytes);
+        }
+        self.root.sync_all()?;
+        ensure!(
+            peak <= u128::from(self.budget),
+            "missing eligible Inkling spill eviction"
+        );
+        Ok(rest)
+    }
+
     fn publish(
         &self,
         bytes: u64,
         same_prefix: impl Fn(&File) -> bool,
-        ranks: impl FnOnce(&[Entry]) -> Vec<u8>,
+        new: Option<&order::Kept>,
         emit: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Option<Publication>> {
         let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
@@ -195,32 +230,7 @@ impl Directory {
         if replacement.is_some() && u128::from(bytes) * 2 > u128::from(self.budget) {
             return Ok(None);
         }
-        let mut peak = entries
-            .iter()
-            .fold(u128::from(bytes), |n, e| n + u128::from(e.bytes));
-        let mut evicted = false;
-        if peak > u128::from(self.budget) {
-            let ranks = ranks(&entries);
-            let mut order: Vec<_> = ranks.into_iter().zip(entries).collect();
-            order.sort_by_key(|(rank, e)| (*rank, e.modified));
-            entries = Vec::with_capacity(order.len());
-            for (_, entry) in order {
-                if peak <= u128::from(self.budget) || Some(entry.number) == replacement {
-                    entries.push(entry);
-                    continue;
-                }
-                unlinkat(&self.root, entry.name(), AtFlags::empty())?;
-                peak -= u128::from(entry.bytes);
-                evicted = true;
-            }
-            ensure!(
-                peak <= u128::from(self.budget),
-                "missing eligible Inkling spill eviction"
-            );
-        }
-        if evicted {
-            self.root.sync_all()?;
-        }
+        entries = self.make_room(entries, bytes, replacement, new)?;
         let used: std::collections::HashSet<_> = entries.iter().map(|e| e.number).collect();
         let number = replacement
             .or_else(|| (0..).find(|n| !used.contains(n)))
@@ -454,8 +464,9 @@ impl Archive {
         let root = dir.try_clone()?;
         root.try_lock().context("Inkling archive already in use")?;
         let disk = Directory { root, budget, key };
-        disk.entries()?;
         disk.clear_pending()?;
+        // The limit may be lower than at the last start.
+        disk.make_room(disk.entries()?, 0, None, None)?;
         Ok(Self(Rc::new(disk)))
     }
 
@@ -504,14 +515,7 @@ impl Archive {
         self.0.publish(
             frame.bytes()?,
             |file| frame.same_prefix(file),
-            |entries| {
-                let read = |e: &Entry| {
-                    let file = self.0.open_entry(&e.name()).ok()?;
-                    order::Kept::read(&file, e.bytes, t, identity, t.capacity)
-                };
-                let kept: Vec<_> = entries.iter().map(read).collect();
-                order::ranks(&kept, &order::Kept::of(&frame))
-            },
+            Some(&order::Kept::of(&frame)),
             |file| frame.emit(&self.0.key, file, &views),
         )
     }

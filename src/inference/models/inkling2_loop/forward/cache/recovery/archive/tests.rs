@@ -1,10 +1,6 @@
 use super::*;
 use std::{fs, time::SystemTime};
 
-fn by_age(entries: &[Entry]) -> Vec<u8> {
-    vec![2; entries.len()]
-}
-
 #[test]
 fn authenticates_with_an_independent_key_not_a_payload_checksum() -> Result<()> {
     // RFC 4231 case 1, zero-padded to our fixed key length.
@@ -28,14 +24,14 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(6, |_| false, by_age, |file| Ok(file.write_all(b"parent")?))?
+        .publish(6, |_| false, None, |file| Ok(file.write_all(b"parent")?))?
         .is_some());
     assert!(archive
         .0
         .publish(
             12,
             |_| false,
-            by_age,
+            None,
             |_| panic!("image over budget before payload")
         )
         .is_err());
@@ -44,7 +40,7 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
         .publish(
             5,
             |_| false,
-            by_age,
+            None,
             |file| {
                 file.write_all(b"ab")?;
                 anyhow::bail!("interrupted")
@@ -58,7 +54,7 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
     let archive = Archive::open(root.path(), 11, [1; 32])?;
     assert!(archive
         .0
-        .publish(5, |_| false, by_age, |file| Ok(file.write_all(b"child")?))?
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"child")?))?
         .is_some());
     assert_eq!(fs::read(path.join("0.k1"))?, b"parent");
     assert_eq!(fs::read(path.join("1.k1"))?, b"child");
@@ -67,7 +63,7 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
         .publish(
             6,
             |_| true,
-            by_age,
+            None,
             |_| panic!("protected replacement exceeds write peak")
         )?
         .is_none());
@@ -77,7 +73,7 @@ fn interrupted_and_over_quota_writes_preserve_committed_files() -> Result<()> {
         .set_modified(SystemTime::UNIX_EPOCH)?;
     assert!(archive
         .0
-        .publish(5, |_| false, by_age, |file| Ok(file.write_all(b"newer")?))?
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"newer")?))?
         .is_some());
     assert_eq!(fs::read(path.join("0.k1"))?, b"newer");
     assert_eq!(fs::read(path.join("1.k1"))?, b"child");
@@ -93,7 +89,7 @@ fn live_receipt_expires_on_replacement_damage_or_eviction() -> Result<()> {
     let publish = |archive: &Archive| -> Result<Publication> {
         archive
             .0
-            .publish(5, |_| true, by_age, |file| Ok(file.write_all(b"frame")?))?
+            .publish(5, |_| true, None, |file| Ok(file.write_all(b"frame")?))?
             .context("missing publication")
     };
     let first = publish(&archive)?;
@@ -126,7 +122,7 @@ fn spill_names_do_not_follow_links() -> Result<()> {
     std::os::unix::fs::symlink(&other, root.path().join("inkling2-loop-g3-v1").join("0.k1"))?;
     assert!(archive
         .0
-        .publish(5, |_| false, by_age, |file| Ok(file.write_all(b"child")?))
+        .publish(5, |_| false, None, |file| Ok(file.write_all(b"child")?))
         .is_err());
     assert_eq!(fs::read(other)?, b"intact");
     Ok(())
