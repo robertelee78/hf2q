@@ -97,8 +97,8 @@ impl Shards {
     }
 
     /// The weight files that hold a wanted tensor, whatever their names and
-    /// whether or not an index lists them. A damaged file is named and left out.
-    pub fn holding(root: &Path, wanted: impl Fn(&str) -> bool) -> Result<Option<Self>> {
+    /// whether or not an index lists them; and what is wrong with a damaged one.
+    pub fn holding(root: &Path, wanted: impl Fn(&str) -> bool) -> Result<(Option<Self>, Option<anyhow::Error>)> {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(root)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
@@ -107,16 +107,16 @@ impl Shards {
             }
         }
         names.sort_unstable();
-        let mut found = Self::default();
+        let (mut found, mut damage) = (Self::default(), None);
         for name in names {
             let mut one = Self::default();
             match one.add(root, &name) {
                 Ok(()) if one.names().any(&wanted) => found.add(root, &name)?,
                 Ok(()) => {}
-                Err(error) => eprintln!("hf2q convert: ignoring a weight file: {error:#}"),
+                Err(error) => damage = damage.or(Some(error)),
             }
         }
-        Ok((!found.files.is_empty()).then_some(found))
+        Ok(((!found.files.is_empty()).then_some(found), damage))
     }
 
     /// Read one file's header. Every byte after it must belong to one tensor.

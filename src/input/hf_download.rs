@@ -75,6 +75,8 @@ struct HubMetadataResponse {
     headers: reqwest::header::HeaderMap,
 }
 
+mod drafter;
+pub(crate) use drafter::download_drafter;
 mod gguf_probe;
 mod resolution;
 pub(crate) mod gguf_set;
@@ -317,6 +319,9 @@ pub struct NativeSourcePlan {
     pub output_upper_bound_bytes: u64,
     metadata_records: Vec<ShardIntegrity>,
     weight_records: Vec<ShardIntegrity>,
+    drafter_records: Vec<ShardIntegrity>,
+    /// Why the repository's drafter cannot be used, if that is known.
+    pub(crate) drafter_problem: Option<String>,
 }
 
 impl NativeSourcePlan {
@@ -356,7 +361,7 @@ impl PreparedNativePlanningSource {
 pub(crate) fn prepare_native_planning_source(
     reference: HfModelReference,
 ) -> Result<PreparedNativePlanningSource, DownloadError> {
-    let source_plan = resolve_native_source_plan(reference)?;
+    let mut source_plan = resolve_native_source_plan(reference)?;
     let cache_dir = resolve_hf_cache_dir();
     let workspace = tempfile::Builder::new()
         .prefix("hf2q-native-plan-")
@@ -402,43 +407,14 @@ pub(crate) fn prepare_native_planning_source(
     }
 
     for record in &source_plan.weight_records {
-        let sha256 =
-            record
-                .sha256
-                .as_deref()
-                .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
-                    reason: format!(
-                        "native weight `{}` has no strong LFS SHA-256 identity",
-                        record.filename
-                    ),
-                })?;
-        let identity = AuthenticatedHubFile {
-            repository: &source_plan.repository,
-            revision: &source_plan.revision,
-            filename: &record.filename,
-            bytes: record.bytes,
-            sha256,
-            kind: "safetensors",
-        };
-        let (prefix_length, header, header_end) = fetch_authenticated_safetensors_header(
-            record.bytes,
-            &record.filename,
-            |start, end| fetch_authenticated_file_range(&identity, start, end),
-        )?;
-        let destination = model_dir.join(&record.filename);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(download_failed)?;
-        }
-        let mut sparse = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(download_failed)?;
-        sparse.write_all(&prefix_length).map_err(download_failed)?;
-        sparse.write_all(&header).map_err(download_failed)?;
-        sparse.set_len(record.bytes).map_err(download_failed)?;
-        sparse.sync_all().map_err(download_failed)?;
-        ensure_sparse_planning_file(&destination, header_end, record.bytes)?;
+        write_planning_weight(&source_plan, record, &model_dir)?;
+    }
+    if let Err(error) = source_plan
+        .drafter_records
+        .iter()
+        .try_for_each(|record| write_planning_weight(&source_plan, record, &model_dir))
+    {
+        source_plan.drafter_problem = Some(error.to_string());
     }
 
     let records = source_plan
@@ -457,6 +433,51 @@ pub(crate) fn prepare_native_planning_source(
         source_plan,
         source_bundle_sha256,
     })
+}
+
+/// Fetch one weight file's header and write it as a sparse file of full size.
+fn write_planning_weight(
+    source_plan: &NativeSourcePlan,
+    record: &ShardIntegrity,
+    model_dir: &Path,
+) -> Result<(), DownloadError> {
+    let sha256 =
+        record
+            .sha256
+            .as_deref()
+            .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
+                reason: format!(
+                    "native weight `{}` has no strong LFS SHA-256 identity",
+                    record.filename
+                ),
+            })?;
+    let identity = AuthenticatedHubFile {
+        repository: &source_plan.repository,
+        revision: &source_plan.revision,
+        filename: &record.filename,
+        bytes: record.bytes,
+        sha256,
+        kind: "safetensors",
+    };
+    let (prefix_length, header, header_end) = fetch_authenticated_safetensors_header(
+        record.bytes,
+        &record.filename,
+        |start, end| fetch_authenticated_file_range(&identity, start, end),
+    )?;
+    let destination = model_dir.join(&record.filename);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(download_failed)?;
+    }
+    let mut sparse = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(download_failed)?;
+    sparse.write_all(&prefix_length).map_err(download_failed)?;
+    sparse.write_all(&header).map_err(download_failed)?;
+    sparse.set_len(record.bytes).map_err(download_failed)?;
+    sparse.sync_all().map_err(download_failed)?;
+    ensure_sparse_planning_file(&destination, header_end, record.bytes)
 }
 
 fn authenticated_safetensors_header_end(
@@ -908,23 +929,21 @@ fn resolve_native_source_plan_in(
         |records| stage_native_source_metadata(&repo, &resolved, records),
     )?;
     let config = inspect_repository_config(&api, &repo, &resolved, &inventory)?;
-    // Inkling's drafter lies beside the weights without an entry in the index.
-    let drafter = inventory
-        .iter()
-        .filter(|name| {
-            crate::arch::entries::inkling2_loop::identifies(&config)
-                && name.starts_with("mtp") && name.ends_with(".safetensors") && !name.contains('/')
-        })
-        .cloned();
     let weight_records =
-        resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir, drafter)?.ok_or_else(
+        resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir)?.ok_or_else(
             || DownloadError::InvalidRepositoryInventory {
                 reason: "repository has no supported model.safetensors source inventory".into(),
             },
         )?;
+    let (drafter_records, drafter_problem) =
+        match drafter::records(&api, &repo, &resolved, &inventory, &config, &weight_records, cache_dir) {
+            Ok(records) => (records, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
     let (total_weight_bytes, uncached_weight_bytes) = checked_inventory_extents(
         weight_records
             .iter()
+            .chain(&drafter_records)
             .map(|(_, record, cached)| (record.bytes, *cached)),
         "native source weights",
     )?;
@@ -947,6 +966,11 @@ fn resolve_native_source_plan_in(
             .into_iter()
             .map(|(_, record, _)| record)
             .collect(),
+        drafter_records: drafter_records
+            .into_iter()
+            .map(|(_, record, _)| record)
+            .collect(),
+        drafter_problem,
     })
 }
 
@@ -1046,7 +1070,6 @@ fn resolve_source_weight_records(
     resolved: &ResolvedHfModelReference,
     inventory: &BTreeSet<String>,
     cache_dir: &Path,
-    extra: impl Iterator<Item = String>,
 ) -> Result<Option<Vec<(String, ShardIntegrity, bool)>>, DownloadError> {
     const INDEX: &str = "model.safetensors.index.json";
     const SINGLE: &str = "model.safetensors";
@@ -1068,8 +1091,7 @@ fn resolve_source_weight_records(
     };
 
     let mut records = Vec::new();
-    let extra = extra.filter(|name| !required.contains(name)).collect::<Vec<_>>();
-    for filename in required.into_iter().chain(extra) {
+    for filename in required {
         if !inventory.contains(&filename) {
             return Err(DownloadError::InvalidRepositoryInventory {
                 reason: format!(
@@ -1077,18 +1099,29 @@ fn resolve_source_weight_records(
                 ),
             });
         }
-        let record = fetch_expected_file_metadata(api, repo, resolved, &filename)?;
-        let cached = cached_hub_file_path(
-            cache_dir,
-            resolved.repo_id(),
-            resolved.revision(),
-            &filename,
-            record.bytes,
-        )
-        .is_some();
-        records.push((filename, record, cached));
+        records.push(weight_record(api, repo, resolved, filename, cache_dir)?);
     }
     Ok((!records.is_empty()).then_some(records))
+}
+
+/// What the Hub says about one file, and whether it is already in the cache.
+fn weight_record(
+    api: &HubApi,
+    repo: &HubRepo,
+    resolved: &ResolvedHfModelReference,
+    filename: String,
+    cache_dir: &Path,
+) -> Result<(String, ShardIntegrity, bool), DownloadError> {
+    let record = fetch_expected_file_metadata(api, repo, resolved, &filename)?;
+    let cached = cached_hub_file_path(
+        cache_dir,
+        resolved.repo_id(),
+        resolved.revision(),
+        &filename,
+        record.bytes,
+    )
+    .is_some();
+    Ok((filename, record, cached))
 }
 
 fn inspect_repository_config(
@@ -5446,6 +5479,8 @@ pub(crate) mod tests {
             output_upper_bound_bytes: 22 * 1024 * mib,
             metadata_records: Vec::new(),
             weight_records: Vec::new(),
+            drafter_records: Vec::new(),
+            drafter_problem: None,
         };
         assert_eq!(
             plan.uncached_source_bytes().unwrap(),

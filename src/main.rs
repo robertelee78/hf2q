@@ -481,6 +481,8 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         source,
                         &quant,
                         output,
+                        None,
+                        None,
                         args.text_only,
                         args.dry_run,
                     ).map(drop).map_err(AppError::Input);
@@ -545,7 +547,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         &source.canonicalize().map_err(|error| AppError::Input(error.into()))?, Some(output), quant, ConversionOutputKind::Single, None,
                     ).map_err(AppError::Input)?,
                 };
-                return family.convert(source, quant, &output, claimed.as_deref(), args.text_only, args.dry_run)
+                // Inkling names its origin only to repeat a download.
+                let origin = claimed.as_deref().filter(|_| family == OwnConverter::Qwen4);
+                return family.convert(source, quant, &output, origin, None, args.text_only, args.dry_run)
                     .map(drop)
                     .map_err(AppError::Input);
             }
@@ -599,12 +603,13 @@ impl OwnConverter {
         quant: &str,
         output: &std::path::Path,
         origin: Option<&str>,
+        drafter_problem: Option<&str>,
         text_only: bool,
         dry_run: bool,
     ) -> anyhow::Result<u64> {
         match self {
             Self::Qwen4 => convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, origin, text_only, dry_run),
-            Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, text_only, dry_run),
+            Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, origin, drafter_problem, text_only, dry_run),
         }
     }
 }
@@ -629,11 +634,11 @@ fn convert_own_download(
         .and_then(|root| crate::model_spec::default_convert_output(&root, &plan.repository, &plan.revision, quant))
         .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, kind, None))
         .map_err(AppError::Input)?;
-    let convert = |root: &std::path::Path, dry_run| {
-        family.convert(root, quant, output, Some(&origin), args.text_only, dry_run)
+    let convert = |root: &std::path::Path, drafter_problem: Option<&str>, dry_run| {
+        family.convert(root, quant, output, Some(&origin), drafter_problem, args.text_only, dry_run)
             .map_err(AppError::Input)
     };
-    let bytes = convert(prepared.path(), true)?;
+    let bytes = convert(prepared.path(), plan.drafter_problem.as_deref(), true)?;
     let missing = plan.uncached_source_bytes().map_err(|error| AppError::Conversion(error.into()))?;
     if missing == 0 {
         eprintln!("hf2q convert: every source file is already downloaded");
@@ -663,7 +668,12 @@ fn convert_own_download(
     ).map_err(failed)?.into_parts();
     crate::input::hf_download::check_snapshot_links(&path)
         .map_err(|error| AppError::Conversion(error.into()))?;
-    convert(&path, false).map(drop)
+    // The drafter is an extra: the model is converted whatever happens to it.
+    let problem = match &plan.drafter_problem {
+        Some(problem) => Some(problem.clone()),
+        None => crate::input::hf_download::download_drafter(plan).err().map(|error| error.to_string()),
+    };
+    convert(&path, problem.as_deref(), false).map(drop)
 }
 
 fn cmd_catalog(

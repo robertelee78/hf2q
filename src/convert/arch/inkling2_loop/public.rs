@@ -175,6 +175,8 @@ pub(crate) fn convert_public(
     root: &Path,
     quant: &str,
     output: &Path,
+    origin: Option<&str>,
+    drafter_problem: Option<&str>,
     text_only: bool,
     dry_run: bool,
 ) -> Result<u64> {
@@ -211,11 +213,29 @@ pub(crate) fn convert_public(
         )
         .map(Some)
     };
-    match drafter() {
-        Ok(Some(member)) => members.push(member),
-        Ok(None) => eprintln!("hf2q convert: no usable drafter in the source; converting the model without one"),
-        Err(error) => eprintln!("hf2q convert: the drafter is left out: {error:#}"),
+    let mut problem = drafter_problem.map(str::to_owned);
+    let mut no_drafter = false;
+    if problem.is_none() {
+        match drafter() {
+            Ok(Some(member)) => members.push(member),
+            Ok(None) => no_drafter = true,
+            Err(error) => problem = Some(format!("{error:#}")),
+        }
     }
+    // Said last, where it is seen.
+    let report = |problem: Option<String>| {
+        let tense = if dry_run { "will be" } else { "was" };
+        if let Some(problem) = problem {
+            let problem = problem.split_whitespace().collect::<Vec<_>>().join(" ");
+            eprintln!(
+                "hf2q convert: no drafter {tense} written: {}. The model works without it, but slower. To try again: {}",
+                problem.trim_end_matches('.'),
+                again(root, origin, quant, output, text_only)
+            );
+        } else if no_drafter {
+            eprintln!("hf2q convert: no drafter {tense} written: the source has none");
+        }
+    };
     members.push(Member::new(
         output.to_owned(),
         metadata(root, profile)?,
@@ -246,6 +266,7 @@ pub(crate) fn convert_public(
         eprintln!("hf2q convert: the source has no vision tensors; the model will not read pictures");
     }
     if dry_run {
+        report(problem);
         return Ok(bytes);
     }
     check_conversion_output_preflight(crate::arch::entries::inkling2_loop::REPO, output, bytes)?;
@@ -260,7 +281,7 @@ pub(crate) fn convert_public(
         match member.write(parent, &source) {
             Ok(file) => staged.push((file, member)),
             Err(error) if member.drafter.is_some() => {
-                eprintln!("hf2q convert: the drafter is left out: {error:#}")
+                problem = Some(format!("{error:#}"))
             }
             Err(error) => return Err(error),
         }
@@ -271,13 +292,41 @@ pub(crate) fn convert_public(
         match file.persist_noclobber(&member.path) {
             Ok(_) => eprintln!("published {path}"),
             Err(error) if member.drafter.is_some() => {
-                eprintln!("hf2q convert: the drafter is left out: publishing {path}: {}", error.error)
+                problem = Some(format!("publishing {path}: {}", error.error))
             }
             Err(error) => return Err(error.error).with_context(|| format!("publishing {path}")),
         }
     }
     File::open(parent)?.sync_all()?;
+    report(problem);
     Ok(bytes)
+}
+
+/// The command that converts the same source again, to names that are free.
+fn again(root: &Path, origin: Option<&str>, quant: &str, output: &Path, text_only: bool) -> String {
+    let quote = |text: String| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+=:".contains(c);
+        if text.chars().all(plain) {
+            text
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    };
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let free = (2..)
+        .map(|n| format!("{stem}-{n}"))
+        .find(|name| {
+            [format!("{name}.gguf"), format!("{name}-mmproj.gguf"), format!("dspark-{name}.gguf")]
+                .iter()
+                .all(|file| std::fs::symlink_metadata(output.with_file_name(file)).is_err())
+        })
+        .unwrap_or_default();
+    format!(
+        "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert {} --quant {quant} -o {}{}",
+        quote(origin.map_or_else(|| root.display().to_string(), str::to_owned)),
+        quote(output.with_file_name(format!("{free}.gguf")).display().to_string()),
+        if text_only { " --text-only" } else { "" },
+    )
 }
 
 /// One GGUF file of the conversion.

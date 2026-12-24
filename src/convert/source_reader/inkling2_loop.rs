@@ -404,17 +404,20 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
 /// in the index, so they are found by the tensors they hold.
 pub(crate) fn open_drafter(root: &Path, catalog: &Catalog) -> Result<Option<Shards>> {
     let tensors = catalog.iter().filter(|(_, spec)| spec.component == Component::Mtp);
-    let Some(shards) = Shards::holding(root, |name| {
+    let (shards, damage) = Shards::holding(root, |name| {
         catalog.get(name).is_some_and(|spec| spec.component == Component::Mtp)
-    })? else {
-        return Ok(None);
+    })?;
+    let Some(shards) = shards else {
+        return damage.map_or(Ok(None), Err);
     };
     let (config, _) = read_json(root, "config.json", 1 << 20)?;
     let expected = serde_json::from_str::<Value>(&schema::configuration().to_string())?;
     require(&config, &expected, "mtp_config")?;
     for (name, spec) in tensors {
         let shape = spec.shape.iter().map(|&n| n as usize).collect::<Vec<_>>();
-        shards.check(name, spec.dtype.name(), &shape, spec.byte_len())?;
+        if let Err(error) = shards.check(name, spec.dtype.name(), &shape, spec.byte_len()) {
+            return Err(damage.unwrap_or(error));
+        }
     }
     Ok(Some(shards))
 }
