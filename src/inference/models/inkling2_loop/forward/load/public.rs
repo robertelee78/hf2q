@@ -17,6 +17,7 @@ use mlx_native::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 pub(in super::super) struct Matrix {
     blocks: MlxBuffer,
@@ -341,6 +342,7 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
     }
     // Validate every required name, layout and readable role before identity()
     // streams the full weight bank. This pass reads only the parsed directory.
+    let mut used = HashSet::new();
     for spec in catalog()
         .values()
         .filter(|t| t.component == Component::Text && matches!(t.storage, Storage::Dense))
@@ -393,9 +395,10 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
         } else {
             decoded_geometry(file, &name)?;
         }
+        used.insert(name);
     }
     for physical in 0..24 {
-        experts::public::Layer::validate_directory(file, physical)?;
+        used.extend(experts::public::Layer::validate_directory(file, physical)?);
         if (6..18).contains(&physical) {
             let name = format!("blk.{physical}.loop_msg_query.weight");
             let info = file
@@ -406,7 +409,18 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
                 "{name}: unsupported message query shape"
             );
             decoded_geometry(file, &name)?;
+            used.insert(name);
         }
+    }
+    // A tensor nobody reads could change what the file means, for example the
+    // factor of another tensor. Never skip one in silence.
+    let unused = file
+        .tensor_names()
+        .into_iter()
+        .filter(|&name| !used.contains(name))
+        .min();
+    if let Some(name) = unused {
+        anyhow::bail!("{name}: hf2q does not know this Inkling tensor and cannot tell whether the model needs it");
     }
     Ok(())
 }

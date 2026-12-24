@@ -379,20 +379,32 @@ pub struct Layer {
 
 impl Layer {
     /// Complete expert directory preflight; never reads tensor payloads or scales.
-    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<()> {
+    /// Returns the names of the tensors that [`Self::load`] uses.
+    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<Vec<String>> {
         ensure!(physical < 24, "invalid public expert physical layer");
         let routing = mlx_native::ggml_routing_policy_from_environment();
         let name = |suffix| format!("blk.{physical}.{suffix}");
         let joined = name("ffn_gate_up_exps.weight");
-        if file.tensor_info(&joined).is_some() {
+        let down = name("ffn_down_exps.weight");
+        let mut banks = if file.tensor_info(&joined).is_some() {
             Bank::directory(file, &joined, 2 * H, K, true, routing)?;
+            vec![joined]
         } else {
-            Bank::directory(file, &name("ffn_gate_exps.weight"), H, K, false, routing)?;
-            Bank::directory(file, &name("ffn_up_exps.weight"), H, K, false, routing)?;
-        }
-        Bank::directory(file, &name("ffn_down_exps.weight"), K, H, false, routing)?;
+            let banks = vec![name("ffn_gate_exps.weight"), name("ffn_up_exps.weight")];
+            for bank in &banks {
+                Bank::directory(file, bank, H, K, false, routing)?;
+            }
+            banks
+        };
+        Bank::directory(file, &down, K, H, false, routing)?;
+        banks.push(down);
         Self::router_directory(file, physical, routing)?;
-        Ok(())
+        let mut used = vec![name("ffn_gate_inp.weight"), name("exp_probs_b.bias")];
+        for bank in banks {
+            used.push(scale_name(&bank)?);
+            used.push(bank);
+        }
+        Ok(used)
     }
 
     fn router_directory(
