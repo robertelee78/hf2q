@@ -70,14 +70,13 @@ exclude = [
     "docs/perf-traces/",
     "docs/phase0-*.json",
     "docs/research/**",
-    # Runtime authorities for ADR-066 split sets and ADR-069/070 native sources.
+    # Runtime authorities for ADR-066 split sets and ADR-070 native sources.
     "!docs/research/adr066-reference-inventory.json",
     # Compile-time authority for the native Flash-1214 importance matrix.
     "!docs/research/ADR-066-c7b-1214-results.json",
     # Gate-time identity of the Flash-1214 reference host and split publication.
     "!docs/research/ADR-066-q1-m5ultra-results.json",
     "!docs/research/ADR-066-c9a-1214-lossless-results.json",
-    "!docs/research/adr069-hub-lock.json",
     "!docs/research/adr070-hub-lock.json",
     "archive/",
     "docs/reference-lock.md",

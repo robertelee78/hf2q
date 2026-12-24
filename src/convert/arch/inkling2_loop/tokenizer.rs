@@ -28,7 +28,7 @@ impl InklingTokenizer {
         use serde_json::Value;
         let read = |name: &str| -> Result<Vec<u8>> {
             crate::core::bounded_file::read_bounded_regular_nofollow(
-                &crate::convert::source_reader::inkling2_loop::real(&root.join(name)), 128 << 20,
+                &crate::convert::source_reader::shards::real(&root.join(name)), 128 << 20,
             )?.with_context(|| format!("missing Inkling export input {name}"))
         };
         let tokenizer: Value = serde_json::from_slice(&read("tokenizer.json")?)?;

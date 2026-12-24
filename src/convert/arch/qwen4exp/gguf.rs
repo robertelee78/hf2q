@@ -7,10 +7,8 @@ use crate::input::config_parser::qwen4::{self, Layer, IMAGE_ID, PLE_LAYER, ROTAR
 
 use super::catalog::{Catalog, Control, Mapping};
 
-// B1 native LFS manifest (33 shards and tiktoken.model) under the canonical
-// hf2q.source_sha256 convention. This checks a declaration, not its payload.
-const SOURCE: &str = "e6dc033c6bae2388896a9103536eee91105e48eedba87f72e836b601bf40b560";
-const B2_SOURCE: &str = "5a716616eef35d9b51ea74da539b221df644e2e01ad906c02f9e3ae43475fa81";
+/// Holds the place of a digest that is not known yet.
+pub(super) const UNKNOWN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 // Exact ordinal-zero controls from the pinned Qwen4-MoE hash definition
 // (seed 1234, vocabulary 248320). B2 media witnesses exercise both orders.
@@ -34,14 +32,14 @@ impl Control {
     }
 }
 
-pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)> {
+pub(super) fn metadata(catalog: &Catalog, name: &str, vision: bool) -> Vec<(&'static str, M)> {
     let p = catalog.profile;
     let mut fields = vec![
         ("general.architecture", M::String(if vision { "clip" } else { ENTRY.arch }.into())),
         ("general.type", M::String(if vision { "mmproj" } else { "model" }.into())),
-        ("general.name", M::String("Qwen4-35B-A3B".into())),
+        ("general.name", M::String(name.into())),
         ("general.quantization_version", M::U32(2)),
-        (KEY_SOURCE_SHA256, M::String(p.pick(SOURCE, B2_SOURCE).into())),
+        (KEY_SOURCE_SHA256, M::String(UNKNOWN.into())),
     ];
     if vision {
         fields.extend([
@@ -65,12 +63,13 @@ pub(super) fn metadata(catalog: &Catalog, vision: bool) -> Vec<(&'static str, M)
         return fields;
     }
     let plan = qwen4::plan();
-    let layers = || plan[..p.layers()].iter().chain(&plan[qwen4::LAYERS..]);
+    let draft = usize::from(catalog.draft);
+    let layers = || plan[..p.layers()].iter().chain(&plan[qwen4::LAYERS..][..draft]);
     let ratios = layers().map(|l| if *l == Layer::Qsa { 4 } else { 0 }).collect();
     let recurrent = layers().map(|l| *l != Layer::Qsa).collect();
     fields.extend([
-        ("qwen4exp.block_count", M::U32(p.layers() as u32 + 1)),
-        ("qwen4exp.nextn_predict_layers", M::U32(1)),
+        ("qwen4exp.block_count", M::U32((p.layers() + draft) as u32)),
+        ("qwen4exp.nextn_predict_layers", M::U32(draft as u32)),
         ("qwen4exp.context_length", M::U32(1048576)),
         ("qwen4exp.embedding_length", M::U32(p.hidden())),
         ("qwen4exp.vocab_size", M::U32(248320)),

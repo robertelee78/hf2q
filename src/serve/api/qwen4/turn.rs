@@ -127,7 +127,14 @@ impl Turn {
         tally.all += usize::from(accepted == proposed);
     }
 
-    pub fn end(self, done: Option<GenerationEvent>) {
+    pub fn end(mut self, done: Option<GenerationEvent>) {
+        // Before the client can send the next request.
+        let req = &mut self.decoder.req;
+        let from = req.prompt.len();
+        req.prompt.extend_from_slice(&self.decoder.generated);
+        let mut rows = Vec::new();
+        req.media.tokens(0, &req.prompt, &mut rows);
+        self.vocab.learn(&rows, from);
         if let Some(decode) = self.decode {
             tracing::info!(
                 "Qwen4 answer: {} tokens in {:.2} s; drafted: {}; copied: {}",
