@@ -641,7 +641,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             self.media.iter().any(|s| s.start == self.target.cursor),
             "wrong Inkling image boundary"
         );
-        self.keep_position()
+        self.keep(1)
     }
 
     /// Where to keep a position before the last message of `prompt`, so that
@@ -655,15 +655,21 @@ impl<'a, 'd> Turn<'a, 'd> {
         })
     }
 
-    /// Capture the settled position of a new prompt, if it is the first.
+    /// Capture the settled position of a new prompt, if it is the first. The
+    /// end of the prompt and its journals must still fit beside it.
     pub(crate) fn keep_position(&mut self) -> Result<()> {
+        self.keep(3)
+    }
+
+    fn keep(&mut self, share: usize) -> Result<()> {
         if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
             return Ok(());
         }
         let t = &*self.target;
         t.state.check(&t.slots, t.cursor)?;
         ensure!(self.pending.is_none(), "Inkling position after the prompt");
-        self.anchor = Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
+        let quota = self.owner.payload_quota(t, self.media.capacity());
+        self.anchor = Anchor::capture(t, quota / share)?;
         Ok(())
     }
 
