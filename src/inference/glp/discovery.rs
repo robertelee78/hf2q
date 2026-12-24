@@ -269,8 +269,12 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
         Ok(warning) => warning.or(other_revision).filter(|_| !is_tested(bytes, finding)),
         Err(error) => {
             let named = [model_name(&made_for[0])];
-            problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
-            private.push(error.to_string());
+            let public = finding.admit(&named).err().map(|p| p.to_string());
+            let detail = error.to_string();
+            if public.as_ref() != Some(&detail) {
+                private.push(detail);
+            }
+            problems.extend(public);
             None
         }
     };
@@ -563,3 +567,4 @@ fn resolve_pinned(name: &str, default: &checkpoint::Default, hub: &mut LiveHub) 
     }
     Ok(glp)
 }
+
