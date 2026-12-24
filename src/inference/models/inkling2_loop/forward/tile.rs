@@ -187,20 +187,7 @@ impl Tile {
         match result {
             Ok(slice) => {
                 if slice.result.is_ready() {
-                    let live = if self.emit {
-                        &self.space.write.live
-                    } else {
-                        &self.space.write.result
-                    };
-                    let remembered = if self.conditioned {
-                        draft::cache::check_tile(t)
-                    } else {
-                        // A CPU-steered final writer must finish before its
-                        // values can condition the optional graph.
-                        let sources = self.blocks.iter().chain([live]).collect::<Vec<_>>();
-                        draft::cache::remember_tile(t, &sources, live.shape()[0])
-                    };
-                    if let Err(error) = remembered {
+                    if let Err(error) = draft::cache::check_tile(t) {
                         t.disable_drafts(&error);
                     }
                     let mut space = self.space;

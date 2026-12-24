@@ -266,9 +266,7 @@ impl Half<'_> {
                 o.scratch.status(),
             )?;
         }
-        if self.steering.is_none() {
-            finish(o, &mut e, write);
-        }
+        finish(o, &mut e, write);
         e.commit_and_wait()?;
         // Consume just bit one. Revisit failed values on the CPU in original
         // diagnostic order, including any simultaneous attention failure.
@@ -290,7 +288,7 @@ impl Half<'_> {
             follow.check_mix()?;
         }
         moe::check_tile(experts, &follow.gate, w)?;
-        self.finish_planes(&mut write.result, &follow.residual, verified)?;
+        self.finish_planes(&write.result, verified)?;
         mixes.check(verified)?;
         ensure!(!failed, "Inkling prompt validation disagrees with host");
         Ok(true)
@@ -310,7 +308,7 @@ impl Half<'_> {
         } else {
             (w.taps("attn_sconv.weight")?, 2)
         };
-        let expose_ffn = ffn && self.steering.as_ref().is_some_and(steering::Site::writer);
+        let expose_ffn = ffn && self.steering.as_ref().is_some_and(|site| site.writer());
         let boundary = expose_ffn || (!ffn && w.physical() % 6 == 0);
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
@@ -357,6 +355,9 @@ impl Half<'_> {
                 self.row.raw.each_ref(),
                 &[shape[0] as u32],
             )?;
+            if let Some(site) = &self.steering {
+                site.encode_tile(e, &data.result, live);
+            }
         }
 
         Ok(())
