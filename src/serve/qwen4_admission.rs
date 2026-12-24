@@ -24,8 +24,16 @@ use plan::{Profile, Terms, Weights};
 use serde::Serialize;
 use std::{path::Path, sync::Arc};
 
-/// Left for the system and other programs.
-const RESERVE: u64 = 16 << 30;
+/// Left free for the system and other programs.
+fn reserve(physical: u64) -> u64 {
+    (physical / 8).min(16 << 30)
+}
+/// The least context hf2q chooses, and the least that images and a draft may
+/// leave: a coding agent needs the room more than either.
+const LEAST: usize = 8192;
+const ENOUGH: usize = 65_536;
+/// Start of the line that tells why there are no images.
+const IMAGES_OFF: &str = "Images and video: off; ";
 const WITHHELD: &str =
     "Qwen4 cannot share a server with other models yet; start it on its own with `hf2q serve --model <file>`";
 
@@ -101,10 +109,11 @@ impl Limits {
     fn new(live: ple::Capacity, other: u64, pool: Option<u64>, kv_ceiling: Option<u64>) -> Self {
         // The process ledger includes promises not yet materialized. As for
         // other families, do not guess how much overlaps the live readings.
+        let reserve = reserve(live.physical_bytes);
         let host_remaining = live
             .physical_bytes
             .min(live.available_bytes)
-            .saturating_sub(RESERVE)
+            .saturating_sub(reserve)
             .saturating_sub(other);
         let working_set_remaining = live
             .recommended_bytes
@@ -114,7 +123,7 @@ impl Limits {
             pool.unwrap_or_else(|| LoadedPool::configured_budget(live.physical_bytes));
         Self {
             live,
-            reserve: RESERVE,
+            reserve,
             other_process_commitments: other,
             pool_remaining,
             host_remaining,
@@ -180,6 +189,27 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+impl Refused {
+    fn over_kv_budget(&self) -> bool {
+        self.decision.limits.kv_ceiling.is_some_and(|cap| self.decision.bytes.all_slots_committed > cap)
+    }
+
+    fn without_images(&self) -> String {
+        let (limits, peak) = (&self.decision.limits, self.decision.bytes.peak);
+        let limit = limits.effective_peak_limit;
+        // Rounded up, so that this much is enough.
+        let more = (peak.saturating_sub(limit) as f64 / GIB * 10.0).ceil() / 10.0;
+        let what = if limit == limits.host_remaining {
+            "more free memory"
+        } else if limit == limits.working_set_remaining {
+            "more than macOS lets the GPU use"
+        } else {
+            "more than the memory budget for models"
+        };
+        format!("the projector does not fit in memory beside this model; images need {more:.1} GiB {what}, with a context of {} tokens", self.decision.context_per_slot)
+    }
+}
 
 struct Candidate<'a> {
     profile: Profile<'a>,
@@ -264,11 +294,10 @@ struct Fixed {
 
 /// Contexts and slot counts to try, best first. Coding agents need long
 /// contexts more than parallel ones, so slots are given up before 128K is.
-fn attempts(context: usize, slots: u32, fixed: Fixed) -> Vec<(usize, u32)> {
+fn attempts(context: usize, slots: u32, fixed: Fixed, shortest: usize) -> Vec<(usize, u32)> {
     const AMPLE: usize = 131_072;
-    const LEAST: usize = 8192;
     let contexts: Vec<_> = std::iter::successors(Some(context), |&n| {
-        (!fixed.context && n / 2 >= LEAST).then_some(n / 2)
+        (!fixed.context && n > shortest).then_some((n / 2).max(shortest))
     })
     .collect();
     let least = if fixed.slots { slots } else { 1 };
@@ -291,6 +320,7 @@ fn admit(
     config: &EngineConfig,
     fixed: Fixed,
     pool: Option<u64>,
+    shortest: usize,
 ) -> Result<(Decision, Reservation)> {
     validate_options(config)?;
     let context = operator_settings::resolve_context_for_gguf(files.text(), config.requested_context)
@@ -315,6 +345,7 @@ fn admit(
         context.effective_tokens as usize,
         requested_slots(config),
         fixed,
+        shortest,
     ) {
         let candidate = Candidate {
             profile: Profile {
@@ -341,30 +372,85 @@ fn admit(
     Err(last.context("no Qwen4 slot requested")?)
 }
 
-/// A draft in a file of its own must not stop a model that fits without it.
+/// A draft in a file of its own, or a projector that hf2q found by itself,
+/// must not stop a model that fits without it.
 fn fit(
     files: Files,
     path: &Path,
     config: &EngineConfig,
     fixed: Fixed,
+    images_asked_for: bool,
     notes: &mut Vec<String>,
 ) -> Result<(Arc<Files>, Decision, Reservation)> {
-    let files = Arc::new(files);
-    let error = match admit(&files, path, config, fixed, None) {
-        Ok((decision, reservation)) => return Ok((files, decision, reservation)),
-        Err(error) => error,
-    };
-    let Some(mut files) = Arc::into_inner(files) else {
-        return Err(error);
-    };
-    if !files.drop_draft() {
-        return Err(error);
+    let fitted = fit_any(files, path, config, fixed, images_asked_for, notes)?;
+    if images_asked_for && fitted.0.projector().is_none() {
+        let i = notes.iter().position(|note| note.starts_with(IMAGES_OFF)).context("no reason for images")?;
+        let reason = notes.remove(i);
+        anyhow::bail!("{}; without --mmproj the model starts", &reason[IMAGES_OFF.len()..]);
     }
-    let files = Arc::new(files);
-    let (decision, reservation) = admit(&files, path, config, fixed, None)?;
-    notes.retain(|note| !note.starts_with("Drafting:"));
-    notes.push("Drafting: off; the draft (MTP) block does not fit in memory with the model".into());
-    Ok((files, decision, reservation))
+    Ok(fitted)
+}
+
+fn fit_any(
+    mut files: Files,
+    path: &Path,
+    config: &EngineConfig,
+    fixed: Fixed,
+    images_asked_for: bool,
+    notes: &mut Vec<String>,
+) -> Result<(Arc<Files>, Decision, Reservation)> {
+    let own = |files: Arc<Files>| Arc::into_inner(files).context("Qwen4 files are in use");
+    // Whoever limits the KV cache wants a short context whatever else runs.
+    let enough = config.kv_cache_budget_bytes.filter(|n| *n != 0).map_or(ENOUGH, |_| LEAST);
+    let mut shortest = if files.projector().is_some() && !images_asked_for { enough } else { LEAST };
+    let mut asked = None;
+    loop {
+        let mut draft = files.drop_draft();
+        let mut tight = None;
+        if let Some(file) = draft.take() {
+            let shared = Arc::new(files.with_draft(file)?);
+            match admit(&shared, path, config, fixed, None, enough) {
+                Ok((decision, reservation)) => return Ok((shared, decision, reservation)),
+                Err(error) => tight = Some(error.downcast::<Refused>()?),
+            }
+            files = own(shared)?;
+            draft = files.drop_draft();
+        }
+        let shared = Arc::new(files);
+        let refused = match admit(&shared, path, config, fixed, None, shortest) {
+            Ok((decision, reservation)) => {
+                if let Some(tight) = tight {
+                    notes.retain(|note| !note.starts_with("Drafting:"));
+                    notes.push(format!(
+                        "Drafting: off; the draft (MTP) block does not fit in {} with {} tokens of context; without it the context is {} tokens",
+                        if tight.over_kv_budget() { "the KV cache budget" } else { "memory" },
+                        tight.decision.context_per_slot,
+                        decision.context_per_slot
+                    ));
+                }
+                return Ok((shared, decision, reservation));
+            }
+            Err(error) => error.downcast::<Refused>()?,
+        };
+        files = own(shared)?;
+        // Only a lack of memory can be helped by leaving the images out.
+        if files.projector().is_none()
+            || refused.decision.bytes.peak <= refused.decision.limits.effective_peak_limit
+            || refused.over_kv_budget()
+        {
+            // With --mmproj, name what the images need too.
+            return Err(asked.unwrap_or(refused).into());
+        }
+        let reason = refused.without_images();
+        asked = Some(refused).filter(|_| images_asked_for);
+        notes.retain(|note| !note.starts_with("Images and video:"));
+        notes.insert(0, format!("{IMAGES_OFF}{reason}"));
+        files = files.with_projector(None);
+        if let Some(draft) = draft {
+            files = files.with_draft(draft)?;
+        }
+        shortest = LEAST;
+    }
 }
 
 fn resolve(
@@ -373,8 +459,12 @@ fn resolve(
     lcp: Option<&str>,
 ) -> Result<(EngineConfig, Fixed)> {
     let settings =
-        operator_settings::resolve_kv_persist_budget(args.kv_persist_budget.as_deref(), defaults)
-            .map_err(anyhow::Error::msg)?;
+        operator_settings::resolve_kv_persist_budget(
+            args.kv_persist_budget.as_deref(),
+            defaults,
+            args.kv_persist_path.as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(args.kv_persist_path.as_deref(), settings)
         .map_err(anyhow::Error::msg)?;
     let fixed = Fixed {
@@ -470,6 +560,18 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         args.validate_experimental_modifiers()?;
         let companions::Found { files, mut notes } = open(&args.model, args.mmproj.as_deref())?;
         println!("{}", describe(&files));
+        if let Some(directory) = &args.planning.kv_persist_path {
+            let budget = operator_settings::resolve_kv_persist_budget(
+                args.planning.kv_persist_budget.as_deref(),
+                defaults,
+                Some(directory),
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "{}",
+                operator_settings::describe_kv_persist(directory, budget)
+            );
+        }
         let (mut config, fixed) =
             resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
         fit_slots(&mut config, false);
@@ -478,7 +580,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         if let Some(glp) = check_glp(&files, &mut config)? {
             notes.push(format!("GLP: {glp} runs on this model"));
         }
-        let fitted = fit(files, &args.model, &config, fixed, &mut notes);
+        let fitted = fit(files, &args.model, &config, fixed, args.mmproj.is_some(), &mut notes);
         for note in notes {
             println!("{note}");
         }
@@ -557,7 +659,7 @@ pub(super) fn activate(
         Some(reference) => Some(steering(&glp::admit(reference, files.text())?, &files, config)?),
         None => None,
     };
-    let (decision, reservation) = admit(&files, path, config, fixed, Some(pool))?;
+    let (decision, reservation) = admit(&files, path, config, fixed, Some(pool), LEAST)?;
     let mut runtime = runtime(decision, reservation, files)?;
     runtime.glp = glp;
     if let Some(root) = &config.kv_persist_dir {

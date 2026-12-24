@@ -3,6 +3,7 @@ use crate::core::inkling_encoding::{
     Channel, Event, InklingTokenizer, Output, Parser, ASSISTANT, CALL, END, EOS, ORDINARY, TEXT,
     THINK, TOKENS,
 };
+use crate::core::token_noise::Dice;
 use crate::serve::{
     api::{
         grammar::{
@@ -12,7 +13,7 @@ use crate::serve::{
         },
         sse::{DeltaKind, GenerationEvent},
     },
-    sampler_pure::{sample_token, SAMPLING_EPS},
+    sampler_pure::{self, sample_token, SAMPLING_EPS},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, sync::Arc};
@@ -283,6 +284,7 @@ impl<'a> Decode<'a> {
             logits[index] = score;
         }
         let p = &req.sampling;
+        let shared = self.noise(req);
         if let Some(grammar) = &self.active {
             for &id in &self.vocab.nul {
                 logits[id] = f32::NEG_INFINITY;
@@ -305,7 +307,7 @@ impl<'a> Decode<'a> {
                 );
                 return Ok(id);
             }
-            if !self.lookahead.apply(logits) {
+            if !shared && !self.lookahead.apply(logits) {
                 mask::mask_invalid_tokens_with_eog(grammar, &self.vocab.bytes, &[END], logits);
             }
         } else if ordinary {
@@ -320,9 +322,60 @@ impl<'a> Decode<'a> {
             logits.iter().any(|v| v.is_finite()),
             "empty Inkling support"
         );
-        let id = sample_token(logits, p, &self.generated);
+        let id = if shared {
+            self.draw(p, logits)?
+        } else {
+            sample_token(logits, p, &self.generated)
+        };
         ensure!(logits[id as usize].is_finite(), "masked Inkling token");
         Ok(id)
+    }
+
+    /// Whether draws add noise instead of ordering the whole vocabulary. Low
+    /// temperatures and unbounded penalties make scores too large to add noise
+    /// to exactly; in a grammar that names tokens the mask refuses more than a
+    /// single probe does; and the log of removed probability needs the mask.
+    fn noise(&self, req: &Request) -> bool {
+        let p = &req.sampling;
+        p.temperature >= 0.05
+            && (p.repetition_penalty, req.frequency, req.presence) == (1., 0., 0.)
+            && sampler_pure::temperature_only(p, TOKENS as usize)
+            && mask::zt_log_path().is_none()
+            && !self.active.as_ref().is_some_and(|runtime| {
+                let mut elements = runtime.grammar.rules.iter().flatten();
+                elements.any(|e| {
+                    matches!(
+                        e.ty,
+                        GretType::Token
+                            | GretType::TokenNot
+                            | GretType::TokenAny
+                            | GretType::TokenNotSet
+                    )
+                })
+            })
+    }
+
+    /// The largest score plus noise is a draw from the softmax of whatever
+    /// is allowed, so the grammar is asked about the best tokens alone.
+    fn draw(&self, p: &sampler_pure::SamplingParams, logits: &[f32]) -> Result<u32> {
+        let dice = Dice {
+            seed: p.seed.context("unseeded Inkling draw")?,
+            index: self.generated.len(),
+            temperature: p.temperature as f32,
+        };
+        let mut scores = logits.to_vec();
+        sampler_pure::perturb(&mut scores, p.temperature, &dice.row(0, logits.len()));
+        Ok(match &self.active {
+            Some(grammar) => mask::sample_greedy_valid_token(
+                &mut scores,
+                &self.generated,
+                1.,
+                grammar,
+                &self.vocab.bytes,
+                &[END],
+            ),
+            None => sampler_pure::sample_greedy(&scores),
+        })
     }
 
     pub fn step(

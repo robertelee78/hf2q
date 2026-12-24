@@ -800,6 +800,31 @@ fn reject_candidates_for_stack(
     rejects
 }
 
+/// Whether a token that begins with this byte can pass `reject_candidates`,
+/// which would refuse it at its first character. True where that depends on
+/// more than the byte. A byte from 0x80 stands for every character it begins.
+pub(super) fn may_start(grammar: &GrammarRuntime, byte: u8) -> bool {
+    if grammar.partial_utf8.n_remain != 0 {
+        return true;
+    }
+    let mut whole = Vec::new();
+    let Some(begun) = decode_candidate_utf8(&[byte], PartialUtf8::default(), &mut whole) else {
+        return false;
+    };
+    let rules = &grammar.grammar;
+    grammar.stacks.iter().filter_map(|stack| stack.last()).any(|&top| {
+        at(rules, top).is_some_and(|e| match (e.ty, whole.first()) {
+            (GretType::Char | GretType::CharNot | GretType::CharAny, Some(&c)) => {
+                match_char(rules, top, c).0
+            }
+            (GretType::Char | GretType::CharNot | GretType::CharAny, None) => {
+                match_partial_char(rules, top, begun)
+            }
+            (other, _) => is_token_terminal(other),
+        })
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Grammar runtime state
 // ---------------------------------------------------------------------------

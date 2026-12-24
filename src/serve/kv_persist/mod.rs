@@ -60,6 +60,7 @@ pub use recovery::{
 pub use registry::KvPersistRegistry;
 #[allow(unused_imports)]
 pub use spiller::{BlockPrefixCacheSpiller, KvCacheSpill, StubGemma4Spill};
+pub(crate) use writer::SaveWarning;
 #[allow(unused_imports)]
 pub use writer::{AsyncWriterHandle, DEFAULT_CHANNEL_CAPACITY};
 

@@ -165,6 +165,23 @@ impl Controls {
     }
 }
 
+/// Agents send one set of template settings to every model. The Inkling format
+/// always keeps earlier thinking, and reads no setting that is not handled
+/// elsewhere. Refuse only what would ask for a different prompt.
+fn template_setting(field: &str, value: &RawValue) -> Result<(), ApiError> {
+    let param = format!("chat_template_kwargs.{field}");
+    if crate::serve::api::engine::RESERVED_TEMPLATE_KWARGS.contains(&field) {
+        return Err(invalid(&param, "this name belongs to the request itself"));
+    }
+    if field == "preserve_thinking" && !matches!(value.get(), "true" | "null") {
+        return Err(invalid(
+            &param,
+            "Inkling always keeps earlier thinking in the prompt; send true or omit this setting",
+        ));
+    }
+    Ok(())
+}
+
 // Keep messages on S1's raw, duplicate-checking path (including object arguments
 // and integers wider than u64). Do not round-trip history through Value.
 fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiError> {
@@ -200,10 +217,13 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiEr
                                 | "thinking_token_budget"
                         )
                     };
-                    if !known {
+                    if known {
+                        controls.set(&field, value)?;
+                    } else if key == "chat_template_kwargs" {
+                        template_setting(&field, value)?;
+                    } else {
                         return Err(unsupported(&format!("{key}.{field}")));
                     }
-                    controls.set(&field, value)?;
                 }
             }
             _ => {

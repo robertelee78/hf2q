@@ -217,6 +217,27 @@ fn worker_loop(
     }
 }
 
+/// Reports a failed save once, then again only after a save has worked.
+pub(crate) struct SaveWarning(std::sync::atomic::AtomicBool);
+
+impl SaveWarning {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub(crate) fn saved(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn failed(&self, error: &dyn std::fmt::Display) {
+        if !self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                "conversation not saved to disk: {error}; continuing in memory, and silent about it until a save works again"
+            );
+        }
+    }
+}
+
 /// Write a single job. Errors are logged + reported via the
 /// completion callback (if any); they NEVER panic the worker.
 fn process_job(store: &DiskBlockStore, job: WriteJob, pending: &Arc<AtomicUsize>) {
@@ -226,13 +247,10 @@ fn process_job(store: &DiskBlockStore, job: WriteJob, pending: &Arc<AtomicUsize>
         completion_tx,
     } = job;
     let result = store.write_block_sync(&header, &body).map(|_| ());
-    if let Err(ref e) = result {
-        tracing::warn!(
-            target: "hf2q::kv_persist::writer",
-            error = %e,
-            block_hash = %header.block_hash,
-            "kv_persist writer: write_block_sync failed; continuing"
-        );
+    static WARNING: SaveWarning = SaveWarning::new();
+    match &result {
+        Ok(()) => WARNING.saved(),
+        Err(error) => WARNING.failed(error),
     }
     if let Some(tx) = completion_tx {
         // The completion channel is best-effort: if the receiver is

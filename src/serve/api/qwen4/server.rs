@@ -31,6 +31,8 @@ pub(in crate::serve) struct Model {
     /// Holds the open files, so a replaced file cannot change the model.
     pub files: Arc<Files>,
     pub quant: String,
+    /// Why this server takes no images.
+    pub images_off: Option<String>,
     pub context: usize,
     pub peak: u64,
 }
@@ -194,7 +196,7 @@ async fn deferred(
             source.catalog[index].files.projector().map(|p| {
                 let memory = source.state.hardware.total_memory_bytes;
                 (p.identity(), crate::inference::vision::qwen4::largest_picture(memory))
-            }),
+            }).ok_or(source.catalog[index].images_off.as_deref()),
             &caller,
         )?;
         Ok::<_, ApiError>((index, req))
