@@ -37,7 +37,7 @@ if [[ -n ${GLP:-} ]]; then args+=(--glp "$GLP"); fi
 while (( $# )); do
     case $1 in
         --gcd|--gcd-schema-locked|--quiet) args+=("$1") ;;
-        --state-root|--gcd-schema|--queue-capacity|--kv-cache-budget|--default-thinking-token-budget|--default-tool-thinking-token-budget|--default-repetition-penalty|--glp-alpha|--auth-token)
+        --state-root|--kv-persist|--gcd-schema|--queue-capacity|--kv-cache-budget|--default-thinking-token-budget|--default-tool-thinking-token-budget|--default-repetition-penalty|--glp-alpha|--auth-token)
             (( $# >= 2 )) || fail "$1 requires a value"
             args+=("$1" "$2"); shift ;;
         *) fail "unsupported option: $1" ;;

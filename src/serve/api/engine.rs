@@ -4766,6 +4766,13 @@ impl Engine {
                         cause: e.to_string(),
                     });
                 }
+                // Only the serial engine reads or writes this store.
+                if q.disk_persistor.take().is_some() {
+                    tracing::warn!(
+                        "--kv-persist saves nothing for this model yet: conversations stay in \
+                         memory and are read again after a restart"
+                    );
+                }
                 let loaded = LoadedModel::Qwen35(q);
                 let engine = Self::spawn_inner_with_slot_aware(
                     loaded,
@@ -20069,6 +20076,9 @@ fn admit_qwen35_slot(
         guard.model.dflash2.is_some(), vision.is_some() || !params.pictures.is_empty(), graft_bound)
         .or_else(|| (!dflash2_configured).then_some(
             super::engine_qwen35::decode_route_evidence::DFlash2Refusal::NoJointConfiguration));
+    if matches!(request_exclusion, Some(super::engine_qwen35::decode_route_evidence::DFlash2Refusal::Vision)) {
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting is off for this conversation: it contains a picture");
+    }
     let require_paired = request_exclusion.is_none();
     let preferred = preferred_qwen35_slot(
         retained_tokens

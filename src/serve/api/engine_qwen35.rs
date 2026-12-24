@@ -718,8 +718,7 @@ impl Qwen35LoadedModel {
                         tracing::info!(
                             cache_dir = %cache_dir.display(),
                             budget_bytes = budget_bytes,
-                            "ADR-027 iter-6b.2 + 23d-γ: Qwen35DiskPersistor constructed; \
-                             cold-process LCP resume enabled"
+                            "Qwen conversation store opened"
                         );
                         Some(std::sync::Arc::new(p))
                     }
