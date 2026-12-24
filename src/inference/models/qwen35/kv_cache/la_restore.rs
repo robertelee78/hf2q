@@ -62,6 +62,28 @@ struct LaAnchorLayer {
 }
 
 impl LaAnchorImage {
+    pub(super) fn storage(&self) -> &MlxBuffer {
+        &self.storage
+    }
+
+    /// Each layer's convolution and recurrent state, in the layout of a slot.
+    pub(super) fn slot_regions(&self) -> Result<Vec<[Vec<u8>; 2]>> {
+        let words = self.storage.as_slice::<u32>().context("map anchor image")?;
+        let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        let regions = self.layers.iter().map(|layer| {
+            let image = &words[layer.conv_offset..layer.conv_offset + layer.conv_elements];
+            let mut conv = vec![0; layer.conv_elements];
+            for k in 0..layer.k_minus_one {
+                for channel in 0..layer.channels {
+                    conv[channel * layer.k_minus_one + k] = image[k * layer.channels + channel];
+                }
+            }
+            let recurrent = layer.recurrent_offset..layer.recurrent_offset + layer.recurrent_elements;
+            [bytes(&conv), bytes(&words[recurrent])]
+        });
+        Ok(regions.collect())
+    }
+
     pub(crate) fn total_bytes(&self) -> usize {
         self.storage.data_byte_len()
     }
@@ -368,6 +390,15 @@ impl HybridKvCache {
             image.is_right_sized(),
             "anchor image owner is not right-sized"
         );
+        Ok(image)
+    }
+
+    /// The image whose [`LaAnchorImage::storage`] held `bytes`.
+    pub(super) fn anchor_image_from(&self, bytes: &[u8]) -> Result<LaAnchorImage> {
+        let mut image = self.allocate_anchor_image()?;
+        let storage = image.storage.as_mut_slice::<u8>().context("map anchor image")?;
+        anyhow::ensure!(storage.len() == bytes.len(), "the saved state has another size");
+        storage.copy_from_slice(bytes);
         Ok(image)
     }
 

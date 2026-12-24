@@ -41,8 +41,10 @@ use crate::serve::api::engine_qwen35::{
         Qwen35Anchor as Qwen35PromptAnchor, Qwen35AnchorStore},
     Qwen35SpecPrefixBoundary,
 };
-use crate::inference::spec_decode::dflash2::runtime::DFlash2LaneCheckpoint;
+use crate::inference::spec_decode::dflash2::runtime::{DFlash2LaneCheckpoint, DFlash2Runtime};
 use crate::inference::vision::PromptPictures;
+use super::qwen35_saved::Qwen35Saver;
+use mlx_native::MlxDevice;
 use std::sync::Arc;
 
 const LOG_TARGET: &str = "hf2q::serve::api::engine_qwen35::slot_spill";
@@ -59,11 +61,11 @@ impl ResumePreference for Qwen35SlotPreference {
 
 /// One reclaimed conversation: its slot's cache state and its resume ledger.
 pub(super) struct Qwen35SlotSpill {
-    source_slot: u32,
-    kv: HybridKvSlotSpill,
-    retained: Qwen35RetainedPrefix,
-    anchor: Qwen35AnchorStore,
-    live_draft: Option<Arc<DFlash2LaneCheckpoint>>,
+    pub(super) source_slot: u32,
+    pub(super) kv: HybridKvSlotSpill,
+    pub(super) retained: Qwen35RetainedPrefix,
+    pub(super) anchor: Qwen35AnchorStore,
+    pub(super) live_draft: Option<Arc<DFlash2LaneCheckpoint>>,
 }
 
 pub(super) type Qwen35SlotSpillStore = SlotSpillStore<Qwen35SlotSpill>;
@@ -376,6 +378,45 @@ pub(super) fn spill_reclaimed_qwen35_slot(
 ) -> anyhow::Result<()> {
     if !retained.is_empty() || !anchor.is_empty() {
         spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Move, draft)?;
+    }
+    Ok(())
+}
+
+/// With `--kv-persist`, before [`reclaim_qwen35_slot`]: save the conversation
+/// that is about to leave `slot`, and put the one that the request continues
+/// among the spills if the disk has more of it than memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exchange_with_disk(
+    saver: &Qwen35Saver,
+    kv: &mut HybridKvCache,
+    store: &mut Qwen35SlotSpillStore,
+    slot: SlotId,
+    retained: &mut [Qwen35RetainedPrefix],
+    anchor: &Qwen35AnchorStore,
+    in_place: Option<Qwen35SlotPreference>,
+    prompt_tokens: &[u32],
+    request_pictures: &PromptPictures,
+    device: &MlxDevice,
+    mut runtime: Option<&mut DFlash2Runtime>,
+    require_paired: bool,
+) -> anyhow::Result<()> {
+    let own = &mut retained[slot.0 as usize];
+    if !prompt_beside_retained(own, prompt_tokens, request_pictures).starts_with(&own.tokens) {
+        saver.finish(kv, slot, own, anchor, runtime.as_mut().map(|r| (device, &mut **r)))?;
+    }
+    let in_place = in_place_for_route(slot, own, anchor, prompt_tokens, request_pictures,
+        in_place, require_paired);
+    let spilled = best_spill_match(store, prompt_tokens, request_pictures, require_paired);
+    let cached = in_place.into_iter().chain(spilled.map(|(_, preference)| preference))
+        .map(|preference| preference.cached_tokens).max().unwrap_or(0);
+    let held: Vec<u64> = retained.iter().map(|r| r.saved.id())
+        .chain(store.newest_first().map(|(_, entry)| entry.payload.retained.saved.id()))
+        .collect();
+    let found = saver.load(kv, prompt_tokens, request_pictures, cached, require_paired, &held,
+        anchor, device, runtime.as_deref());
+    if let Some(spill) = found {
+        let bytes = spill.kv.total_bytes() + ledger_bytes(&spill.retained, &spill.anchor);
+        store.lend(bytes as u64, spill);
     }
     Ok(())
 }

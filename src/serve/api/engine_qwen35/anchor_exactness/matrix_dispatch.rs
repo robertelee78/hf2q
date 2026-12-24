@@ -77,7 +77,8 @@ impl Driver {
         spec: Option<&Qwen35SpecPrefixBoundary>) {
         self.retained[slot.0 as usize] = Qwen35RetainedPrefix {
             pictures: Default::default(),
-            tokens: tokens.to_vec(), spec: spec.cloned(), draft_prefix: Default::default() };
+            tokens: tokens.to_vec(), spec: spec.cloned(), draft_prefix: Default::default(),
+            saved: Default::default() };
     }
     pub(super) fn active(&self, slot: SlotId) -> bool { self.slots[slot.0 as usize].is_some() }
     pub(super) fn cancel(&mut self, slot: SlotId) {
@@ -129,7 +130,7 @@ impl Driver {
         }
         std::mem::swap(store, &mut self.anchors[SLOT.0 as usize]);
         let previous_model_cache = qwen.persistent_kv_cache.take();
-        let mut guard = Qwen35KvGuard { model: qwen, kv: cache.0.take() };
+        let mut guard = Qwen35KvGuard { model: qwen, kv: cache.0.take(), saver: None };
         let result = (|| -> Result<Outcome> {
             let seeded = !seeds.is_empty();
             let seed_step = if seeded { Some(trace::acquire::begin_step(super::super::registration::StepWork::StateOnly)?) }

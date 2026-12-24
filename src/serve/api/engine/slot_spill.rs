@@ -93,6 +93,13 @@ impl<T> SlotSpillStore<T> {
         SpillInsert::Stored { stamp, evicted }
     }
 
+    /// Hold an entry that this admission takes back, whatever its size.
+    pub(super) fn lend(&mut self, bytes: u64, payload: T) {
+        self.entries.push(SlotSpillEntry { stamp: self.next_stamp, bytes, payload });
+        self.next_stamp += 1;
+        self.resident_bytes += bytes;
+    }
+
     /// Entries with their store index, newest stamp first.
     pub(super) fn newest_first(&self) -> impl Iterator<Item = (usize, &SlotSpillEntry<T>)> {
         self.entries.iter().enumerate().rev()

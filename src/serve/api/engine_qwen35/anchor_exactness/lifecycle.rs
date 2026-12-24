@@ -128,7 +128,8 @@ fn prefill_transaction(fixture: &mut Fixture, lane: &mut Lane, prompt: &[u32], c
     let params = SamplingParams { max_tokens: limit, ..SamplingParams::default() };
     let retained = crate::serve::api::engine::Qwen35RetainedPrefix {
         pictures: Default::default(),
-        tokens: lane.retained.clone(), spec: lane.spec.clone(), draft_prefix: Default::default() };
+        tokens: lane.retained.clone(), spec: lane.spec.clone(), draft_prefix: Default::default(),
+        saved: Default::default() };
     let preference = crate::serve::api::engine::Qwen35TestSlotPreference {
         cached_tokens: cached, anchor_id: None, restore_prompt_anchor: false,
         use_prefill_logits: cached == prompt.len() };

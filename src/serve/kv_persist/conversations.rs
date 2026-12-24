@@ -57,8 +57,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Cut {
     pub tokens: usize,
-    /// The drafter's state is there too.
-    pub drafter: bool,
+    /// The drafter whose state is there too.
+    pub drafter: Option<Hash>,
 }
 
 /// What a conversation is, without its state.
@@ -147,28 +147,41 @@ impl Conversations {
             rustix::fs::fchmod(&dir, Mode::RWXU)
                 .context("cannot make the saved conversations private")?;
         }
-        dir.try_lock().context("another server saves its conversations there")?;
-        let store = Arc::new(Store { dir, budget, saved: Mutex::default(), stopped: Mutex::default() });
+        dir.try_lock()
+            .context("another server saves its conversations there")?;
+        let store = Arc::new(Store {
+            dir,
+            budget,
+            saved: Mutex::default(),
+            stopped: Mutex::default(),
+        });
         store.index()?;
         store.make_room(&mut Files::new(), None, 0, None)?;
         let (jobs, queue) = channel::<Job>();
         let waiting = Arc::<AtomicU64>::default();
-        let writer = std::thread::Builder::new().name("conversations".into()).spawn({
-            let (store, waiting) = (store.clone(), waiting.clone());
-            move || {
-                let mut files = HashMap::new();
-                for job in queue {
-                    let bytes = job.bytes();
-                    match store.write(&mut files, job) {
-                        Ok(true) => WARNING.saved(),
-                        Ok(false) => {}
-                        Err(error) => WARNING.failed(&format!("{error:#}")),
+        let writer = std::thread::Builder::new()
+            .name("conversations".into())
+            .spawn({
+                let (store, waiting) = (store.clone(), waiting.clone());
+                move || {
+                    let mut files = HashMap::new();
+                    for job in queue {
+                        let bytes = job.bytes();
+                        match store.write(&mut files, job) {
+                            Ok(true) => WARNING.saved(),
+                            Ok(false) => {}
+                            Err(error) => WARNING.failed(&format!("{error:#}")),
+                        }
+                        waiting.fetch_sub(bytes, Relaxed);
                     }
-                    waiting.fetch_sub(bytes, Relaxed);
                 }
-            }
-        })?;
-        Ok(Self { store, jobs: Some(jobs), waiting, writer: Some(writer) })
+            })?;
+        Ok(Self {
+            store,
+            jobs: Some(jobs),
+            waiting,
+            writer: Some(writer),
+        })
     }
 
     pub(crate) fn waiting(&self) -> u64 {
@@ -191,29 +204,35 @@ impl Conversations {
     /// tokens one would save, if any.
     pub(crate) fn find(&self, score: impl Fn(&Ledger) -> Option<usize>) -> Option<(u64, usize)> {
         let saved = lock(&self.store.saved);
-        let scores = saved.iter().filter_map(|(&id, s)| Some((id, score(&s.head.ledger)?)));
+        let scores = saved
+            .iter()
+            .filter_map(|(&id, s)| Some((id, score(&s.head.ledger)?)));
         scores.max_by_key(|&(id, tokens)| (tokens, id))
     }
 
-    /// Read a conversation: each chunk of rows in turn, then the body.
-    /// A damaged one is removed.
-    pub(crate) fn load(
+    /// Read a conversation: `start` gets the body, then `rows` each chunk of
+    /// rows in turn. One that cannot be used is removed.
+    pub(crate) fn load<T>(
         &self,
         id: u64,
-        rows: impl FnMut(Range<usize>, &[u8]) -> Result<()>,
-    ) -> Result<(Ledger, Vec<u8>)> {
+        start: impl FnOnce(&Ledger, &[u8]) -> Result<T>,
+        rows: impl FnMut(&mut T, Range<usize>, &[u8]) -> Result<()>,
+    ) -> Result<T> {
         let head = lock(&self.store.saved).get(&id).map(|s| s.head.clone());
         let head = head.context("no longer on disk")?;
-        let result = self.store.read(id, &head, rows).and_then(|body| {
+        let result = self.store.read(id, &head, start, rows).and_then(|state| {
             // The caller goes on writing where this conversation ends.
             let now = lock(&self.store.saved).get(&id).map(|s| s.head.clone());
-            ensure!(now.is_some_and(|now| Arc::ptr_eq(&now, &head)), "replaced while it was read");
-            Ok(body)
+            ensure!(
+                now.is_some_and(|now| Arc::ptr_eq(&now, &head)),
+                "replaced while it was read"
+            );
+            Ok(state)
         });
         if result.is_err() {
             self.store.forget(id, Some(&head));
         }
-        Ok((head.ledger.clone(), result?))
+        result
     }
 }
 
@@ -281,7 +300,9 @@ impl Store {
         for entry in Dir::read_from(&self.dir)? {
             let entry = entry?;
             let file = entry.file_name().to_str().unwrap_or_default();
-            let id = file.split_once('.').and_then(|(id, _)| u64::from_str_radix(id, 16).ok());
+            let id = file
+                .split_once('.')
+                .and_then(|(id, _)| u64::from_str_radix(id, 16).ok());
             ids.extend(id.filter(|&id| [name(id, "rows"), name(id, "end")].contains(&file.into())));
         }
         for id in ids {
@@ -304,34 +325,60 @@ impl Store {
         file.read_exact(&mut json)?;
         let mut hash = Hash::default();
         file.read_exact(&mut hash)?;
-        let digest = Sha256::new().chain_update(start).chain_update(&json).finalize();
+        let digest = Sha256::new()
+            .chain_update(start)
+            .chain_update(&json)
+            .finalize();
         ensure!(<Hash>::from(digest) == hash, "damaged");
         let head: Head = serde_json::from_slice(&json)?;
         let meta = file.metadata()?;
-        ensure!(head.body > 0 && meta.len() == file.stream_position()? + head.body, "incomplete");
-        let rows = self.open(&name(id, "rows"), OFlags::RDONLY)?.metadata()?.len();
+        ensure!(
+            head.body > 0 && meta.len() == file.stream_position()? + head.body,
+            "incomplete"
+        );
+        let rows = self
+            .open(&name(id, "rows"), OFlags::RDONLY)?
+            .metadata()?
+            .len();
         ensure!(rows >= size(&head.chunks), "incomplete");
-        Ok(Saved { head: Arc::new(head), bytes: meta.len() + rows, modified: meta.modified()? })
+        Ok(Saved {
+            head: Arc::new(head),
+            bytes: meta.len() + rows,
+            modified: meta.modified()?,
+        })
     }
 
-    fn read(
+    fn read<T>(
         &self,
         id: u64,
         head: &Head,
-        mut rows: impl FnMut(Range<usize>, &[u8]) -> Result<()>,
-    ) -> Result<Vec<u8>> {
+        begin: impl FnOnce(&Ledger, &[u8]) -> Result<T>,
+        mut rows: impl FnMut(&mut T, Range<usize>, &[u8]) -> Result<()>,
+    ) -> Result<T> {
         // The end file may have been replaced since; its hash tells.
         let mut end = self.open(&name(id, "end"), OFlags::RDONLY)?;
         let mut file = self.open(&name(id, "rows"), OFlags::RDONLY)?;
+        let at = end
+            .metadata()?
+            .len()
+            .checked_sub(head.body)
+            .context("incomplete")?;
+        end.seek(SeekFrom::Start(at))?;
+        let mut state = begin(
+            &head.ledger,
+            &read_exact(&mut end, head.body, &head.body_hash)?,
+        )?;
         let mut start = 0;
         for chunk in &head.chunks {
             ensure!(chunk.end > start, "damaged");
-            rows(start..chunk.end, &read_exact(&mut file, chunk.bytes, &chunk.hash)?)?;
+            rows(
+                &mut state,
+                start..chunk.end,
+                &read_exact(&mut file, chunk.bytes, &chunk.hash)?,
+            )?;
             start = chunk.end;
         }
-        let at = end.metadata()?.len().checked_sub(head.body).context("incomplete")?;
-        end.seek(SeekFrom::Start(at))?;
-        read_exact(&mut end, head.body, &head.body_hash)
+        Ok(state)
     }
 
     /// Remove a conversation; if `head` is given, only while it is that one.
@@ -372,7 +419,9 @@ impl Store {
         let id = job.id;
         let new: usize = job.rows.iter().map(|(_, bytes)| bytes.len()).sum();
         let mut chunks = files.remove(&id).unwrap_or_else(|| {
-            lock(&self.saved).get(&id).map_or_else(Vec::new, |s| s.head.chunks.clone())
+            lock(&self.saved)
+                .get(&id)
+                .map_or_else(Vec::new, |s| s.head.chunks.clone())
         });
         ensure!(job.keep <= chunks.len(), "rows are missing");
         if job.keep < chunks.len() {
@@ -398,7 +447,11 @@ impl Store {
             file.write_all(&bytes)?;
             let hash = Sha256::digest(&bytes).into();
             at += bytes.len() as u64;
-            chunks.push(Chunk { end: rows.end, bytes: bytes.len() as u64, hash });
+            chunks.push(Chunk {
+                end: rows.end,
+                bytes: bytes.len() as u64,
+                hash,
+            });
         }
         let Some((ledger, body)) = job.end else {
             files.insert(id, chunks);
@@ -429,9 +482,19 @@ impl Store {
         let older = self.older(id, &head.ledger);
         // One step for readers: the file and what is known of it.
         let mut saved = lock(&self.saved);
-        ensure!(file.metadata()?.nlink() == 1, "removed while it was written");
+        ensure!(
+            file.metadata()?.nlink() == 1,
+            "removed while it was written"
+        );
         renameat(&self.dir, PENDING, &self.dir, name(id, "end").as_str())?;
-        saved.insert(id, Saved { head: Arc::new(head), bytes, modified: SystemTime::now() });
+        saved.insert(
+            id,
+            Saved {
+                head: Arc::new(head),
+                bytes,
+                modified: SystemTime::now(),
+            },
+        );
         drop(saved);
         self.dir.sync_all()?;
         files.insert(id, chunks);
@@ -447,7 +510,9 @@ impl Store {
                 && new.pictures.starts_with(&old.pictures)
         };
         let saved = lock(&self.saved);
-        let older = saved.iter().filter(|&(&old, s)| old != id && continued(&s.head.ledger));
+        let older = saved
+            .iter()
+            .filter(|&(&old, s)| old != id && continued(&s.head.ledger));
         older.map(|(&old, _)| old).collect()
     }
 
@@ -474,7 +539,9 @@ impl Store {
             "it needs {bytes} bytes and --kv-persist-budget is {}",
             self.budget
         );
-        let older = id.zip(new).map_or_else(Vec::new, |(id, new)| self.older(id, new));
+        let older = id
+            .zip(new)
+            .map_or_else(Vec::new, |(id, new)| self.older(id, new));
         loop {
             let next = {
                 let saved = lock(&self.saved);
@@ -483,7 +550,8 @@ impl Store {
                 // Rows that no end file names yet take room too.
                 let begun = files.iter().filter(|&(&other, _)| Some(other) != id);
                 let begun = begun.map(|(other, chunks)| {
-                    size(chunks).saturating_sub(saved.get(other).map_or(0, |s| size(&s.head.chunks)))
+                    size(chunks)
+                        .saturating_sub(saved.get(other).map_or(0, |s| size(&s.head.chunks)))
                 });
                 if ends + begun.sum::<u64>() + bytes <= self.budget {
                     return Ok(());

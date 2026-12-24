@@ -1817,8 +1817,7 @@ pub struct ServePlanningArgs {
 
     /// Directory for persistent KV recovery and writeback. Serve creates and
     /// scans it before model load; info only previews the path. Omit this flag
-    /// to disable disk persistence. Qwen 3.5, 3.6 and 3.8 do not save yet with
-    /// the default scheduler.
+    /// to disable disk persistence.
     #[arg(long = "kv-persist", value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
     pub kv_persist_path: Option<PathBuf>,
 
