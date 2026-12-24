@@ -91,6 +91,12 @@ impl Turn {
     }
 
     pub fn consume(&mut self, row: &mut [f32]) -> Result<(u32, Option<GenerationEvent>)> {
+        let (proposals, copied, seen) = &self.checks;
+        if *seen == 0 && !proposals.is_empty() {
+            let tally = if *copied { &mut self.copied } else { &mut self.drafted };
+            tally.windows += 1;
+            tally.proposed += proposals.len();
+        }
         ensure!(!self.cancelled(), "cancelled Qwen4 generation");
         let decode = *self.decode.get_or_insert_with(Instant::now);
         let (id, finish) = self.decoder.step(&self.vocab, row, |event| {
@@ -143,10 +149,6 @@ impl Turn {
             return;
         }
         let tally = if *copied { &mut self.copied } else { &mut self.drafted };
-        if *seen == 0 {
-            tally.windows += 1;
-            tally.proposed += proposals.len();
-        }
         match proposals.get(*seen) {
             Some(&p) if p == id => {
                 tally.accepted += 1;
