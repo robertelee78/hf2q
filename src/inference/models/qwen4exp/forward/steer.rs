@@ -10,11 +10,14 @@ use crate::inference::glp::{
     standard::{Hook, Stream as Reduction},
 };
 
+/// The values of a row's four streams, stream 0 first.
+const WIDE: usize = 4 * 2048;
+
 pub(super) struct Steering {
     bound: BoundStandard,
     hook: Hook,
-    /// Each stream loses its own component, not that of the streams' mean.
-    per_stream: bool,
+    /// How the residual hook reads the four streams of a row.
+    streams: Reduction,
     pub rank: usize,
 }
 
@@ -24,7 +27,12 @@ impl Steering {
         Ok(Self {
             bound: BoundStandard::bind(glp, device)?,
             hook: file.hook,
-            per_stream: file.stream_convention == Some(Reduction::PerStream),
+            // Directions four streams wide act on all of them as one state.
+            streams: if file.width == WIDE {
+                Reduction::Concat
+            } else {
+                file.stream_convention.unwrap_or(Reduction::Mean)
+            },
             rank: file.rank as usize,
         })
     }
@@ -36,12 +44,12 @@ impl Run<'_, '_, '_> {
     /// not speak of recurrent layers; steering their output too, since it is
     /// written to the streams in the same place, is hf2q's interpretation.
     pub fn steer_mixer(&mut self, layer: usize) -> Result<()> {
-        self.steer(layer, Hook::HcFoldPreEngram, "branch", self.rows, 1)
+        self.steer(layer, Hook::HcFoldPreEngram, "branch", self.rows, 2048, 1)
     }
 
     /// The output of a layer's experts, before it is written to the streams.
     pub fn steer_experts(&mut self, layer: usize) -> Result<()> {
-        self.steer(layer, Hook::FfnOutPreResidual, "branch", self.rows, 1)
+        self.steer(layer, Hook::FfnOutPreResidual, "branch", self.rows, 2048, 1)
     }
 
     /// What a file with the residual hook and the mean of the streams acts on.
@@ -69,8 +77,13 @@ impl Run<'_, '_, '_> {
             return Ok(());
         }
         self.settle(x, None)?;
-        let (rows, streams) = if glp.per_stream { (4 * self.rows, 1) } else { (self.rows, 4) };
-        self.steer(layer, glp.hook, x.at, rows, streams)
+        let (rows, width, streams) = match glp.streams {
+            Reduction::Concat => (self.rows, WIDE, 1),
+            // Each stream loses its own component, not that of their mean.
+            Reduction::PerStream => (4 * self.rows, 2048, 1),
+            _ => (self.rows, 2048, 4),
+        };
+        self.steer(layer, glp.hook, x.at, rows, width, streams)
     }
 
     fn steer(
@@ -79,6 +92,7 @@ impl Run<'_, '_, '_> {
         hook: Hook,
         plane: &'static str,
         rows: usize,
+        width: usize,
         streams: usize,
     ) -> Result<()> {
         let Some(glp) = self.glp.filter(|g| g.hook == hook) else {
@@ -89,7 +103,7 @@ impl Run<'_, '_, '_> {
         };
         let (state, coefficients) = (&self.s.b[plane], &self.s.b["steer"]);
         let probes = bank.probes.as_ref().unwrap_or(&bank.directions);
-        let params = [rows, 2048, streams, glp.rank, usize::from(glp.bound.relu)];
+        let params = [rows, width, streams, glp.rank, usize::from(glp.bound.relu)];
         // `settle` ends with a barrier and whoever reads the result starts
         // with one.
         if plane == "branch" {
@@ -117,7 +131,7 @@ impl Run<'_, '_, '_> {
                 (3, &bank.strengths, 0),
                 (4, coefficients, 0),
             ],
-            Size::Groups(2048 / 256, rows, 256),
+            Size::Groups(width / 256, rows, 256),
         )
     }
 }
