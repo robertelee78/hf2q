@@ -382,13 +382,15 @@ pub(super) fn spill_reclaimed_qwen35_slot(
     Ok(())
 }
 
-/// With `--kv-persist`: save the conversation that is about to leave `slot`.
+/// With `--kv-persist`: save the conversation that is about to leave `slot`,
+/// or that goes on in it and was not saved for long.
 pub(super) fn save_leaving(
     saver: &Qwen35Saver, kv: &mut HybridKvCache, slot: SlotId,
     retained: &mut Qwen35RetainedPrefix, anchor: &Qwen35AnchorStore,
     prompt_tokens: &[u32], request_pictures: &PromptPictures, draft: DraftRestore<'_>,
 ) -> anyhow::Result<()> {
-    if prompt_beside_retained(retained, prompt_tokens, request_pictures).starts_with(&retained.tokens) {
+    if prompt_beside_retained(retained, prompt_tokens, request_pictures).starts_with(&retained.tokens)
+        && !saver.overdue(retained) {
         return Ok(());
     }
     saver.finish(kv, slot, retained, anchor, draft)

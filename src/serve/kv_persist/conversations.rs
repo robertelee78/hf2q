@@ -18,11 +18,12 @@
 //! named are overwritten.
 use super::SaveWarning;
 use crate::core::bounded_file::StableDirectory;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{hash_map::Entry, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -101,6 +102,8 @@ struct Saved {
     /// Of both files.
     bytes: u64,
     modified: SystemTime,
+    /// This server cannot take it; another setting may.
+    refused: bool,
 }
 
 /// Rows for the disk, and the end that makes them count.
@@ -115,10 +118,11 @@ pub(crate) struct Job {
 /// What became of a conversation that can not be continued on disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Stopped {
-    /// It was removed to make room: save it again from its first row.
-    Removed,
-    /// It does not fit or could not be written: leave it.
-    Failed,
+    /// It made room for another or could not be written. If it goes on, it is
+    /// saved again from its first row, under another id.
+    Gone,
+    /// It alone is over the limit: leave it.
+    TooLarge,
 }
 
 struct Store {
@@ -233,18 +237,27 @@ impl Conversations {
         let saved = lock(&self.store.saved);
         let scores = saved
             .iter()
+            .filter(|(_, s)| !s.refused)
             .filter_map(|(&id, s)| Some((id, score(&s.head.ledger)?)));
         scores.max_by_key(|&(id, tokens)| (tokens, id))
     }
 
     /// Read a conversation: `start` gets the body, then `rows` each chunk of
-    /// rows in turn. One that cannot be used is removed.
+    /// rows in turn. A damaged one is removed; one that these two refuse is
+    /// left for a server with other settings.
     pub(crate) fn load<T>(
         &self,
         id: u64,
         start: impl FnOnce(&Ledger, &[u8]) -> Result<T>,
-        rows: impl FnMut(&mut T, Range<usize>, &[u8]) -> Result<()>,
+        mut rows: impl FnMut(&mut T, Range<usize>, &[u8]) -> Result<()>,
     ) -> Result<T> {
+        let refused = Cell::new(false);
+        let start = |ledger: &Ledger, body: &[u8]| {
+            start(ledger, body).inspect_err(|_| refused.set(true))
+        };
+        let rows = |state: &mut T, range: Range<usize>, bytes: &[u8]| {
+            rows(state, range, bytes).inspect_err(|_| refused.set(true))
+        };
         let head = lock(&self.store.saved).get(&id).map(|s| s.head.clone());
         let head = head.context("no longer on disk")?;
         let result = self.store.read(id, &head, start, rows).and_then(|state| {
@@ -256,7 +269,11 @@ impl Conversations {
             );
             Ok(state)
         });
-        if result.is_err() {
+        if refused.get() {
+            if let Some(saved) = lock(&self.store.saved).get_mut(&id) {
+                saved.refused = true;
+            }
+        } else if result.is_err() {
             self.store.forget(id, Some(&head));
         }
         result
@@ -378,6 +395,7 @@ impl Store {
             head: Arc::new(head),
             bytes: meta.len() + rows,
             modified: meta.modified()?,
+            refused: false,
         }))
     }
 
@@ -433,7 +451,7 @@ impl Store {
         let result = self.append(files, job);
         if result.is_err() {
             files.remove(&id);
-            lock(&self.stopped).insert(id, Stopped::Failed);
+            lock(&self.stopped).entry(id).or_insert(Stopped::Gone);
             self.remove(PENDING);
             // What was saved before is still good.
             match lock(&self.saved).get(&id).map(|s| size(&s.head.chunks)) {
@@ -468,8 +486,12 @@ impl Store {
             chunks.truncate(job.keep);
         }
         let mut at = size(&chunks);
+        // It stays until the new end takes its place.
+        let old_end = lock(&self.saved)
+            .get(&id)
+            .map_or(0, |s| s.bytes.saturating_sub(size(&s.head.chunks)));
         let ledger = job.end.as_ref().map(|(ledger, _)| ledger);
-        self.make_room(files, Some(id), at + new as u64, ledger)?;
+        self.make_room(files, Some(id), at + new as u64 + old_end, ledger)?;
         let mut file = self.open(&name(id, "rows"), OFlags::WRONLY | OFlags::CREATE)?;
         ensure!(file.metadata()?.len() >= at, "rows are missing");
         file.set_len(at)?;
@@ -505,7 +527,7 @@ impl Store {
         let mut start = [MAGIC.as_slice(), &(json.len() as u64).to_le_bytes(), &json].concat();
         start.extend(<Hash>::from(Sha256::digest(&start)));
         let bytes = at + start.len() as u64 + head.body;
-        self.make_room(files, Some(id), bytes, Some(&head.ledger))?;
+        self.make_room(files, Some(id), bytes + old_end, Some(&head.ledger))?;
         let mut end = self.open(PENDING, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC)?;
         end.write_all(&start)?;
         for part in &body {
@@ -526,6 +548,7 @@ impl Store {
                 head: Arc::new(head),
                 bytes,
                 modified: SystemTime::now(),
+                refused: false,
             },
         );
         drop(saved);
@@ -551,7 +574,7 @@ impl Store {
 
     fn evict(&self, files: &mut Files, id: u64) {
         files.remove(&id);
-        lock(&self.stopped).insert(id, Stopped::Removed);
+        lock(&self.stopped).insert(id, Stopped::Gone);
         self.forget(id, None);
         self.unlink(id);
     }
@@ -568,11 +591,15 @@ impl Store {
         if self.budget == 0 {
             return Ok(());
         }
-        ensure!(
-            bytes <= self.budget,
-            "it needs {bytes} bytes and --kv-persist-budget is {}",
-            self.budget
-        );
+        if bytes > self.budget {
+            if let Some(id) = id {
+                lock(&self.stopped).insert(id, Stopped::TooLarge);
+            }
+            bail!(
+                "it needs {bytes} bytes and --kv-persist-budget is {}",
+                self.budget
+            );
+        }
         let older = id
             .zip(new)
             .map_or_else(Vec::new, |(id, new)| self.older(id, new));

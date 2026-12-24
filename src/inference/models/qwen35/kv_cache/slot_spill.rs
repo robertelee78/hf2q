@@ -339,7 +339,8 @@ impl HybridKvCache {
                 out.extend(format!("{:?} {row};", buffer.dtype()).into_bytes());
             }
         }
-        out.extend(format!("{} {}", self.mtp_slot.is_some(), self.slot_anchor_image_bytes()?).into_bytes());
+        out.extend(format!("{} {} {}", self.mtp_slot.is_some(), self.slot_anchor_image_bytes()?,
+            crate::debug::INVESTIGATION_ENV.tq_codebook_bits).into_bytes());
         Ok(out)
     }
 

@@ -79,6 +79,11 @@ impl SavedRows {
         *self = Self::default();
     }
 
+    fn overdue(&self) -> bool {
+        self.written
+            .is_some_and(|written| written.elapsed() > BUSY)
+    }
+
     fn rows(&self) -> usize {
         self.chunks.last().copied().unwrap_or(0)
     }
@@ -197,9 +202,7 @@ impl Qwen35Saver {
             kv.sequence_len_for_slot(slot)? as usize == total,
             "the slot moved on"
         );
-        let overdue = saved
-            .written
-            .is_some_and(|written| written.elapsed() > BUSY);
+        let overdue = saved.overdue();
         if saved.rows() < total {
             let rows = saved.rows()..total.min(saved.rows() + CHUNK);
             let bytes = kv.copy_slot_rows(slot, rows.clone())?;
@@ -234,6 +237,12 @@ impl Qwen35Saver {
         Ok(Save::Done)
     }
 
+    /// Whether a slot that goes on at once should be saved before that.
+    pub(super) fn overdue(&self, retained: &mut Qwen35RetainedPrefix) -> bool {
+        self.follow(retained);
+        retained.saved.overdue()
+    }
+
     /// Whether so much waits for the disk that memory would run short.
     pub(super) fn full(&self) -> bool {
         self.files.waiting() > WAITING
@@ -266,8 +275,7 @@ impl Qwen35Saver {
         if saved.tokens == retained.tokens && saved.pictures == retained.pictures {
             return;
         }
-        // One that made room for another is not worth it until it goes on.
-        if saved.id == 0 || self.files.stopped(saved.id) == Some(Stopped::Removed) {
+        if saved.id == 0 || self.files.stopped(saved.id) == Some(Stopped::Gone) {
             let id = rand::random::<u64>().max(1);
             *saved = SavedRows {
                 id,
