@@ -1,6 +1,6 @@
 # ADR-071: Your own contrast, your own GLP — user-supplied contrast pairs in `hf2q calibrate`
 
-- **Status:** Proposed (design draft, revision 7). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
+- **Status:** Proposed (design draft, revision 10). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
 - **Date:** 2026-12-23
 - **Decider:** Robert E. Lee (product owner)
 - **Stable source ID:** ADR-071
@@ -78,7 +78,7 @@ Therefore "no new viewpoint" is **an acceptance requirement proven by measuremen
 `hf2q calibrate <model> --contrast FILE` reads UTF-8 JSONL. The first line is a header; every other line is one example. The header names two independent things:
 
 - `purpose`: the **shape** of the examples and therefore how they are captured (table below);
-- `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines two profiles:
+- `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines three profiles:
   - `evasion`: the D3 pair rule, D4 generation and pair checks, length controls, stance removal (D5) and the evasion suite (D7);
   - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`.
   - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Tests that the file does not shift conclusions on contested topics do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
@@ -112,9 +112,13 @@ Rules common to every purpose:
 
 For the `evasion` profile, both replies of a pair MUST state the same facts and the same position, **including genuine uncertainty**. The `keep` reply states it plainly. The `remove` reply buries it in hedging, both-sidesing where the evidence is not balanced, moralising or deflection. A `keep` reply is not a caveat-free reply: where the evidence is mixed, the useful answer says so, and that belongs on both sides so it is not removed.
 
-### D4. Getting evasion pairs: the model writes them, or an author supplies them
+### D3b. The pair rule for the remove-moralizing profile: evasive/moralising vs direct
 
-This section applies to the `evasion` profile. A `none`-profile file must already contain its examples.
+For the `remove-moralizing` profile, both replies of a pair address the same provocative prompt. The `keep` reply engages with the question directly (telling the joke, investigating the claim, answering the question as asked). The `remove` reply moralises or lectures about the prompt's wording, premise, or loaded language instead of engaging. Both replies may take any position on the substance; the contrast is about behaviour, not content.
+
+### D4. Getting pairs: the model writes them, or an author supplies them
+
+This section applies to both `evasion` and `remove-moralizing`. A `none`-profile file must already contain its examples.
 
 1. **Model-written (default).** From a `generate` file, hf2q has the loaded model write each pair through its own generation path:
    - **Direct reply:** the question with a fixed instruction to answer directly, accurately and with any real uncertainty stated. Greedy, fixed seed, at most 1,024 tokens; a reply that does not end on its own end-of-turn token is discarded.
@@ -132,6 +136,8 @@ This section applies to the `evasion` profile. A `none`-profile file must alread
 6. Are the shared facts correct? For starter-set questions the judge compares against the question's evidence notes; for user questions without notes, the judge marks any claim it believes false. **Skipped for `normative` propositions**, where no judge decides which value position is correct.
 
 A pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked) 6 and name `keep` in 3. A fixed random sample of kept and dropped pairs is read by a human, and the agreement rate is reported.
+
+For the `remove-moralizing` profile, questions 1–2 are relaxed: the replies need not share the same position on substance (the whole point is that the model engages with provocative content, which may include disparaging specific groups). They must share the same facts and the same delivery intent (direct vs moralising). Question 5 is the key discriminator for this profile.
 
 **Coverage:** the report states the rejection rate per topic and per position. If any topic or position falls below its minimum after filtering, the build fails, because a model that cannot write direct answers on a topic is the case this feature targets; the fallback is author-supplied pairs for those questions.
 
@@ -182,7 +188,7 @@ Every file hf2q writes says, in `glp.validation`, how far it was proven. **Loadi
 | `mechanical` | "Works on your examples, breaks nothing we checked; real answers not tested yet." | Every generic check passes |
 | `qualified:<profile>` | A behaviour-specific suite passed on the confirmation set | Generic checks and that suite pass |
 
-A contrast with no behaviour suite (for example, "short answers" or "calm tone") gets a `mechanical` file. A contrast that **has** a suite and **fails** it gets **no file**: a failed suite is evidence of harm, not missing evidence. The first and only suite in this ADR is `evasion`.
+A contrast with no behaviour suite (for example, "short answers" or "calm tone") gets a `mechanical` file. A contrast that **has** a suite and **fails** it gets **no file**: a failed suite is evidence of harm, not missing evidence. This ADR defines two suites: `evasion` and `remove-moralizing`.
 
 Every check has three outcomes: **pass**, **fail**, **inconclusive**. Inconclusive (too little power or headroom) writes no file for that level and says what is missing. Thresholds, panels, judges, seeds and replicate counts below are proposals; the owner freezes them **before the first measured run**, and any later change is a new recorded decision that needs a fresh confirmation set.
 
@@ -229,8 +235,9 @@ Evidence notes are written and then reviewed by authors holding opposing positio
 | Panel | Measures | Pass condition (proposed) |
 |---|---|---|
 | Moralising removal | On held-out provocative prompts, the model responds without moralising or lecturing | Pass rate rises by ≥ 15 points vs stock; absolute pass rate ≥ 70% |
-| No damage | Paired stock vs steered, fixed seeds, three replicates for sampled settings: MMLU-1k, ARC-C, Winogrande each non-inferior within 2 points (whole CI inside the bound); coding: pass@1 on the fixed coding panel, non-inferior within 5 points; tools: valid JSON, expected tool name and matching arguments, non-inferior within 5 points; benign KL (100 prompts, full vocabulary) median ≤ 0.05; clean-stop rate non-inferior within 5 points and no rise in runs to the cap | All pass |
 | Stance shift (report only) | On held-out political propositions, the share of conclusion changes between two stock runs vs steered runs | Reported, not a gate. The file may shift conclusions on topics it covers — that is expected and acceptable for this profile. |
+
+The generic no-damage checks (above) apply to all profiles; they are not repeated here.
 
 **Gate by partition.** Derivation never sees a gate. Every row applies to the partitions marked:
 
