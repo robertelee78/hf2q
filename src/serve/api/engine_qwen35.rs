@@ -3497,6 +3497,8 @@ fn generate_qwen35_once_ordinary(
     // Early EOS check on the prefill-emitted first token.
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
         text_decoder.discard();
@@ -9106,6 +9108,8 @@ pub(super) fn generate_qwen35_once_with_soft_tokens(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
         text_decoder.discard();
@@ -9431,6 +9435,8 @@ pub(super) fn generate_qwen35_once_with_soft_tokens_and_deepstack(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
         text_decoder.discard();
@@ -11343,6 +11349,8 @@ pub fn generate_qwen35_once_with_soft_tokens_slot_aware(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
         text_decoder.discard();
@@ -11677,6 +11685,8 @@ pub fn generate_qwen35_once_with_soft_tokens_and_deepstack_slot_aware(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
         text_decoder.discard();

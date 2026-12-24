@@ -7966,6 +7966,8 @@ impl Gemma4DecodeState {
         // simply does not push it); divergent from qwen35 which pops+clears.
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
+            decoded_text.clear();
+            text_decoder.discard();
         } else if super::token_text::visible_until_stop(
             &mut decoded_text,
             &mut sent_text,
@@ -26437,6 +26439,8 @@ fn generate_once_with_soft_tokens(
     // Early EOS check on the prefill-emitted first token.
     if loaded.is_generation_stop_token(next_token) {
         finish_reason = "stop";
+        decoded_text.clear();
+        text_decoder.discard();
     } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
     } else {
@@ -27291,6 +27295,8 @@ fn generate_gemma4_once_slot_aware(
         // token (mirror of generate_once at engine.rs:7728-7732).
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
+            decoded_text.clear();
+            text_decoder.discard();
         } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
             finish_reason = "stop";
         } else {
@@ -28201,7 +28207,11 @@ fn generate_stream_gemma4_once_slot_aware(
             let mut text_decoder = super::token_text::TokenTextDecoder::default();
 
             let first_fragment = text_decoder.push(&loaded.tokenizer, next_token);
-            decoded_running.push_str(&first_fragment);
+            if loaded.is_generation_stop_token(next_token) {
+                text_decoder.discard();
+            } else {
+                decoded_running.push_str(&first_fragment);
+            }
             let (first_fragment, stopped) = super::token_text::visible_until_stop(
                 &mut decoded_running,
                 &mut sent_text,
@@ -29186,6 +29196,8 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
 
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
+            decoded_text.clear();
+            text_decoder.discard();
         } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
             finish_reason = "stop";
         } else {
