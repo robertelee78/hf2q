@@ -129,6 +129,8 @@ pub enum Source {
     Predecessor,
     Ancestor,
     Disk,
+    /// From another lane, which keeps its conversation.
+    Copy,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -160,6 +162,8 @@ struct Ledger {
     publication: Option<(usize, archive::Publication)>,
     anchor_publication: Option<archive::Publication>,
     anchor: Option<Anchor>,
+    /// The length of the prompt that `anchor` was kept in.
+    opening: usize,
     trail: Vec<Anchor>,
     prompt_undo: Option<PromptUndo>,
     canonical_cue: bool,
@@ -430,7 +434,7 @@ impl Recovery {
         session: Option<&str>,
         ids: &[u32],
     ) -> Result<Turn<'a, 'd>> {
-        self.resume_media(t, session, ids, &[])
+        self.resume_media(t, session, ids, &[], &[])
     }
 
     pub(crate) fn resume_media<'a, 'd>(
@@ -439,6 +443,7 @@ impl Recovery {
         session: Option<&str>,
         ids: &[u32],
         images: &[ImageSpan],
+        others: &[(&Target<'d>, &Recovery)],
     ) -> Result<Turn<'a, 'd>> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(
@@ -453,11 +458,24 @@ impl Recovery {
             session.is_none_or(|s| !s.is_empty()),
             "empty Inkling session"
         );
-        let session = self.session_key(t, session, images.len());
+        let name = session;
+        let session = self.session_key(t, name, images.len());
         let (expected, media) = media::prepare(self.origin, ids, images, session.is_some())?;
         let input = Prefix { ids, media: &media };
         let (mut source, lcp, parent, held) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
+        // No lane was free for another conversation, so it takes this one.
+        if self
+            .shared(t, session, ids, |i, stamp| media.get(i) == Some(stamp))
+            .is_some()
+        {
+            if self.deferred {
+                self.flush(t)?;
+            }
+            if let Some(ledger) = &mut self.committed {
+                ledger.opening = ids.len();
+            }
+        }
         // Direct Recovery retains its immediate divergent-branch policy.
         // The native worker only writes here on actual slot displacement,
         // never ahead of a same-conversation append or ancestor rewind.
@@ -496,8 +514,22 @@ impl Recovery {
                 // Neither the old global history nor its rings are reusable.
                 // Release that grant *before* attempting a disk allocation.
                 self.committed = None;
+                let shared = others.iter().filter_map(|(lane, recovery)| {
+                    let same = |i, stamp: &Stamp| media.get(i) == Some(stamp);
+                    let session = recovery.session_key(lane, name, images.len());
+                    Some((lane, recovery.shared(lane, session, ids, same)?))
+                });
+                let mut held = 0;
+                if let Some((lane, anchor)) = shared.max_by_key(|(_, a)| a.position()) {
+                    held = anchor.position();
+                    let prefix = input.through(held).context("partial Inkling copy")?;
+                    let start = std::time::Instant::now();
+                    anchor.copy(lane, t, prefix)?;
+                    tracing::debug!(held, elapsed = ?start.elapsed(), "Inkling lane copy");
+                    source = Source::Copy;
+                }
                 if let Some(session) = session.filter(|_| self.archive.is_some()) {
-                    if self.disk(t, session, input, 0)? {
+                    if self.disk(t, session, input, held)? {
                         source = Source::Disk;
                     }
                 }
@@ -505,7 +537,7 @@ impl Recovery {
                     t.reset()?;
                 }
             }
-            Source::Disk => unreachable!(),
+            Source::Disk | Source::Copy => unreachable!(),
         }
         // Keep the validated position *installed* as the fallback. Its ledger
         // stays too, unless the candidate only fits in the room it takes.
@@ -819,6 +851,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                 }
             }
             let mut trail = Vec::new();
+            let mut opening = self.receipt.prompt;
             if self.receipt.preserved {
                 if let Some(old) = self.owner.committed.take() {
                     let parent = old.parent();
@@ -828,6 +861,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                         .map(|(_, saved)| saved);
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
+                    opening = old.opening;
                     trail = old.trail;
                 }
             }
@@ -847,6 +881,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                 ids: pending.ids,
                 media: std::mem::take(&mut self.media),
                 anchor: self.anchor.take(),
+                opening,
                 trail,
                 lineage: Rc::clone(&t.state.lineage),
                 live: t.prefix_key(),

@@ -307,6 +307,42 @@ impl Anchor {
         Ok(())
     }
 
+    /// Bring another lane to this position. `from` keeps all it has.
+    pub(super) fn copy(
+        &self,
+        from: &Target<'_>,
+        t: &mut Target<'_>,
+        input: Prefix<'_>,
+    ) -> Result<()> {
+        let mut views = self.spill(from, input)?;
+        let undo = views.pop().context("missing Inkling journal")?;
+        let mut dest = Vec::with_capacity(views.len());
+        for slot in &mut t.slots {
+            slot.destinations(self.layout.position, false, &mut dest)?;
+        }
+        ensure!(
+            dest.iter()
+                .map(|d| d.len())
+                .eq(views.iter().map(|v| v.len())),
+            "wrong Inkling copy layout"
+        );
+        dest.into_par_iter()
+            .zip(views)
+            .flat_map(|(dest, view)| dest.par_chunks_mut(1 << 20).zip(view.par_chunks(1 << 20)))
+            .for_each(|(dest, view)| dest.copy_from_slice(view));
+        let (before, prefix) = input.keys(t.state.origin);
+        t.state.undo.clear();
+        t.state.undo.extend_from_slice(undo);
+        t.state.previous = Some(before);
+        t.state.prefix = prefix;
+        t.state.lineage = Rc::new(());
+        t.cursor = self.layout.position;
+        for slot in &mut t.slots {
+            slot.settle(t.cursor);
+        }
+        Ok(())
+    }
+
     /// Assemble a complete, portable image from the saved rings and only
     /// the unmodified global rows below this prompt. Views, not another image.
     pub(super) fn spill<'a>(

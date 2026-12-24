@@ -92,9 +92,11 @@ impl Turn<'_, '_> {
             return Ok(());
         };
         let old = self.owner.committed.take();
-        let (anchor, mut trail, anchor_publication) = match old {
-            Some(old) if self.receipt.preserved => (old.anchor, old.trail, old.anchor_publication),
-            _ => (self.anchor.take(), Vec::new(), None),
+        let (anchor, opening, mut trail, anchor_publication) = match old {
+            Some(old) if self.receipt.preserved => {
+                (old.anchor, old.opening, old.trail, old.anchor_publication)
+            }
+            _ => (self.anchor.take(), self.receipt.prompt, Vec::new(), None),
         };
         trail.extend(pending.mark);
         if anchor.is_some() {
@@ -107,6 +109,7 @@ impl Turn<'_, '_> {
                 publication: None,
                 anchor_publication,
                 anchor,
+                opening,
                 trail,
                 prompt_undo: None,
                 canonical_cue: false,
