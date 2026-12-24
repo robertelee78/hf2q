@@ -347,6 +347,10 @@ fn same(a: &Value, b: &Value) -> bool {
 /// Every field that is present must describe the graph hf2q has. Tools that
 /// save a model leave out fields with the default value.
 fn require(config: &Value, expected: &Value, section: &str) -> Result<()> {
+    ensure!(
+        config[section].is_object(),
+        "config.json has no {section}, which says how the model computes"
+    );
     let mut missing = Vec::new();
     for (key, value) in expected[section].as_object().into_iter().flatten() {
         // The tensors themselves say how they are stored.
@@ -377,10 +381,6 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
                 .is_some_and(|names| names.iter().any(|name| name == ENTRY.hf_architecture)),
         "config.json states architecture {} / {}; expected {} / {}",
         config["architectures"], config["model_type"], ENTRY.hf_architecture, ENTRY.model_type
-    );
-    ensure!(
-        config["text_config"].is_object(),
-        "config.json has no text_config, which says how the model computes"
     );
     require(&config, &expected, "text_config")?;
     let shards = Shards::open(root)?;

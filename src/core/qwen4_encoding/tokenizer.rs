@@ -191,8 +191,10 @@ pub(crate) fn json_vocabulary(raw: &[u8]) -> Result<(Vocabulary, Vec<String>)> {
     let mut steps = vec![&root["pre_tokenizer"]];
     while let Some(step) = steps.pop() {
         steps.extend(step["pretokenizers"].as_array().into_iter().flatten());
-        let rule = step["pattern"]["Regex"].as_str();
-        ensure!(rule.is_none_or(|rule| rule == SPLIT) && (rule.is_some() || step["type"] != "Split"),
+        ensure!(match step["type"].as_str() {
+            Some("Split") => step["pattern"]["Regex"] == SPLIT,
+            kind => matches!(kind, None | Some("Sequence" | "ByteLevel")),
+        },
             "hf2q does not implement this tokenizer's rule for splitting text");
     }
     let mut names = std::collections::BTreeMap::new();
