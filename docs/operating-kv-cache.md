@@ -100,8 +100,14 @@ The start line shows the limit in force:
 Saved conversations: /var/cache/hf2q/kv-persist, up to 64.0 GiB (default; change it with --kv-persist-budget)
 ```
 
-Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
-For the others the limit counts per model family. Older conversations go first; one that
+Gemma 4 saves nothing yet with the default scheduler.
+Qwen 3.5, 3.6 and 3.8 save a conversation once it has been quiet for 2 seconds,
+about every ten minutes when it never is, and at a normal stop. If hf2q is
+killed, what came after the last save is read again; after going back to an
+earlier message, the whole conversation is, until the next save. A stop waits up
+to 30 seconds for the disk and says when that was not enough. Another fine-tune,
+GLP file or dose starts cold.
+The limit counts per model family. Older conversations go first; one that
 alone exceeds the limit cannot be fully continued after a restart. Qwen4 never
 removes a conversation that still has a slot; when these alone fill the limit, a
 new one is not saved and the log says so. When a save fails, for example on a

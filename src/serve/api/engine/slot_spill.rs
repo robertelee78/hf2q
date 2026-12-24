@@ -93,6 +93,20 @@ impl<T> SlotSpillStore<T> {
         SpillInsert::Stored { stamp, evicted }
     }
 
+    /// Drop a lent entry that the admission did not take back after all.
+    pub(super) fn end_loan(&mut self) {
+        while self.entries.len() > self.max_entries || self.resident_bytes > self.budget_bytes {
+            self.take(self.entries.len() - 1);
+        }
+    }
+
+    /// Hold an entry that this admission takes back, whatever its size.
+    pub(super) fn lend(&mut self, bytes: u64, payload: T) {
+        self.entries.push(SlotSpillEntry { stamp: self.next_stamp, bytes, payload });
+        self.next_stamp += 1;
+        self.resident_bytes += bytes;
+    }
+
     /// Entries with their store index, newest stamp first.
     pub(super) fn newest_first(&self) -> impl Iterator<Item = (usize, &SlotSpillEntry<T>)> {
         self.entries.iter().enumerate().rev()
