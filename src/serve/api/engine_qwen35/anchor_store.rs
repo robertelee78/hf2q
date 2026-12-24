@@ -1201,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_is_invisible_and_commit_keeps_deepest_bound() {
+    fn pending_is_invisible_and_commit_keeps_first_and_newest() {
         let mut store = Qwen35AnchorStore::new(2).unwrap();
         for (request, depth) in [(1, 2), (2, 4), (3, 6)] {
             store.stage(request, anchor(depth, request, 7)).unwrap();
@@ -1216,7 +1216,7 @@ mod tests {
                 .iter()
                 .map(|anchor| anchor.prompt_tokens.len())
                 .collect::<Vec<_>>(),
-            vec![4, 6]
+            vec![2, 6]
         );
     }
 
