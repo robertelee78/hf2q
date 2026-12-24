@@ -4766,6 +4766,14 @@ impl Engine {
                         cause: e.to_string(),
                     });
                 }
+                // Only the serial engine reads or writes this store.
+                if q.disk_persistor.take().is_some() {
+                    tracing::warn!(
+                        "--kv-persist saves nothing for this model yet: conversations stay in \
+                         memory and are read again after a restart. `--scheduler fifo-serial` \
+                         saves them, but serves one conversation at a time"
+                    );
+                }
                 let loaded = LoadedModel::Qwen35(q);
                 let engine = Self::spawn_inner_with_slot_aware(
                     loaded,
