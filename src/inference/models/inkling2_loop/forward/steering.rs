@@ -1,8 +1,13 @@
 //! ADR-070 I1. Resolve against logical execution order once at placement.
 //! An inactive visit stays on the ordinary fused path, including at dose zero.
+//! Steering is part of the GPU command of its visit, in the writing graph and
+//! in prompt tiles alike; `ig_steer` in graph.metal is its only arithmetic.
 use super::*;
-use crate::inference::glp::{
-    apply_layer_add, apply_layer_project, envelope::Envelope, GlpHookPoint, GlpMode,
+use crate::inference::glp::{envelope::Envelope, GlpHookPoint, GlpMode};
+use mlx_native::{
+    metal::{ComputePipelineState, MTLSize},
+    ops::encode_helpers::{as_bytes, KernelArg},
+    CommandEncoder,
 };
 
 pub(super) struct Plan {
@@ -41,82 +46,85 @@ impl Plan {
         })
     }
 
-    pub(super) fn attach(&self, slots: &mut [Slot]) {
-        for (logical, visit) in VisitPlan::reference().0.iter().enumerate() {
-            if self.mask & (1 << logical) != 0 {
-                slots[visit.cache_slot as usize].steering = Some(Site {
-                    envelope: Rc::clone(&self.envelope),
-                    logical: logical as u32,
-                });
-            }
-        }
-    }
-
-    /// What the writing graph applies after each logical visit.
-    pub(super) fn directions(&self) -> Result<Vec<Option<Direction<'_>>>> {
+    /// The control vector of each logical visit that has one, on the GPU.
+    pub(super) fn sites(
+        &self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+    ) -> Result<Vec<Option<Rc<Site>>>> {
+        const TILE: &str = "inkling_tile_steer";
+        r.try_register_source(TILE, graph::SHADER)?;
+        let tile = r.get_pipeline(TILE, d.metal_device())?;
+        ensure!(
+            tile.thread_execution_width() == 32 && tile.max_total_threads_per_threadgroup() >= 256,
+            "{TILE} does not fit this GPU"
+        );
         let vector = self.envelope.vector();
         (0..VisitPlan::reference().0.len())
             .map(|logical| {
                 if self.mask & (1 << logical) == 0 {
                     return Ok(None);
                 }
-                let values = self
+                let direction = self
                     .envelope
                     .direction(logical as u32, 0)
                     .context("missing bound Inkling GLP direction")?;
-                Ok(Some(Direction {
-                    values,
-                    alpha: self.envelope.alpha(),
-                    project: vector.mode == GlpMode::Project,
-                    writer: vector.hook_point == GlpHookPoint::FfnOutPreResidual,
-                }))
+                Ok(Some(Rc::new(Site {
+                    dose: Dose {
+                        alpha: self.envelope.alpha(),
+                        norm: direction.iter().map(|x| x * x).sum(),
+                        project: (vector.mode == GlpMode::Project).into(),
+                        writer: (vector.hook_point == GlpHookPoint::FfnOutPreResidual).into(),
+                    },
+                    direction: upload(d, DType::F32, &[WIDTH], direction)?,
+                    tile: tile.clone(),
+                })))
             })
             .collect()
     }
 }
 
-/// The control vector of one visit.
-pub(super) struct Direction<'a> {
-    pub(super) values: &'a [f32],
-    pub(super) alpha: f32,
-    /// Remove the component along it, or else add it.
-    pub(super) project: bool,
+/// `InkDose` of the shader.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct Dose {
+    alpha: f32,
+    norm: f32,
+    /// Remove the component along the direction, or else add it.
+    project: u32,
     /// Steer the experts' contribution before the residual is added.
-    pub(super) writer: bool,
+    writer: u32,
 }
 
+/// The control vector of one visit, shared by all conversations.
 pub(super) struct Site {
-    envelope: Rc<Envelope>,
-    logical: u32,
+    pub(super) dose: Dose,
+    pub(super) direction: MlxBuffer,
+    tile: ComputePipelineState,
 }
 
 impl Site {
     pub(super) fn writer(&self) -> bool {
-        self.envelope.vector().hook_point == GlpHookPoint::FfnOutPreResidual
+        self.dose.writer != 0
     }
 
-    /// The writer kernel has fenced. The raw convolution rings already contain
-    /// unmodified values, still provisional under the lane's rollback journal.
-    pub(super) fn apply(&self, result: &mut [f32], residual: &[f32]) -> Result<()> {
-        let direction = self
-            .envelope
-            .direction(self.logical, 0)
-            .context("missing bound Inkling GLP direction")?;
-        let apply = match self.envelope.vector().mode {
-            GlpMode::Project => apply_layer_project,
-            GlpMode::Add => apply_layer_add,
-        };
-        for row in result.chunks_mut(WIDTH) {
-            apply(row, direction, self.envelope.alpha())?;
-        }
-        for x in result.iter_mut() {
-            *x = bf(*x);
-        }
-        if self.writer() {
-            for (x, &incoming) in result.iter_mut().zip(residual) {
-                *x = bf(incoming + *x);
-            }
-        }
-        Ok(())
+    /// Steer the output of a prompt tile where it is, after its last writer.
+    /// The convolution rings keep the values from before.
+    pub(super) fn encode_tile(&self, e: &mut CommandEncoder, result: &MlxBuffer, live: &MlxBuffer) {
+        let args = [
+            (0, KernelArg::Bytes(as_bytes(&self.dose))),
+            (1, KernelArg::Buffer(result)),
+            (2, KernelArg::Buffer(live)),
+            (3, KernelArg::Buffer(&self.direction)),
+        ];
+        let rows = result.shape()[0] as u64;
+        e.memory_barrier();
+        e.encode_threadgroups_with_args(
+            &self.tile,
+            &args,
+            MTLSize::new(rows, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        e.memory_barrier();
     }
 }

@@ -142,7 +142,7 @@ fn gemma_ledger_match_binds_the_retained_prefix_to_its_anchor_identity() {
 
     // Without an anchor (or with another vision identity) the retained
     // prefix is not offered, exactly as for an idle slot.
-    let (retained, anchor) = gemma4_resume_candidate(&prompt[..12], None, &Default::default());
+    let (retained, anchor) = gemma4_resume_candidate(&prompt[..12], None, &Default::default(), None);
     assert!(retained.is_empty() && anchor.is_none());
 }
 
@@ -255,6 +255,7 @@ fn seat(
         prompt_tokens: tokens[..anchor_len].to_vec(),
         kv: anchor,
         pictures: Default::default(),
+        earlier: Vec::new(),
     });
 }
 

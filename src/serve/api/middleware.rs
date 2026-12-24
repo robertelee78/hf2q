@@ -15,11 +15,12 @@
 //! The layers are composed in `router.rs`. Each is independently testable and
 //! has no shared state beyond `AppState`.
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
+use futures::StreamExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use super::cancellation::CancellationSignal;
@@ -63,6 +64,19 @@ pub async fn request_cancellation_layer(
     let response = next.run(req).await;
     guard.armed = false;
     response
+}
+
+/// A request whose body never arrives completely must not hold up a server
+/// that was asked to stop: five seconds later its body ends where it is.
+pub async fn unfinished_body_layer(req: Request<Body>, next: Next) -> axum::response::Response {
+    if req.body().is_end_stream() {
+        return next.run(req).await;
+    }
+    let cut = Box::pin(async {
+        crate::serve::asked_to_stop().await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    });
+    next.run(req.map(|body| Body::from_stream(body.into_data_stream().take_until(cut)))).await
 }
 
 // ---------------------------------------------------------------------------

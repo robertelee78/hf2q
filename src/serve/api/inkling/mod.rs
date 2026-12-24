@@ -298,6 +298,7 @@ fn activate(
         .fallback(super::middleware::fallback)
         .layer(DefaultBodyLimit::max(super::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(app.clone(), bearer_auth))
+        .layer(from_fn(super::middleware::unfinished_body_layer))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&app.config.cors_allowed_origins))
         .with_state(endpoint);

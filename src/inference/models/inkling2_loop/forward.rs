@@ -265,9 +265,7 @@ impl<'a> Target<'a> {
             );
             slots.push(Slot::new(worker.device, width, visit, capacity)?);
         }
-        if let Some(plan) = &bank.glp {
-            plan.attach(&mut slots);
-        }
+        bank.graph.borrow().attach(&mut slots);
         // Admission allowed for the tiles of the wide kernels, or for the
         // narrow ones where the kernels cannot run.
         let plan = pool.plan();

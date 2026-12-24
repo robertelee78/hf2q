@@ -23,7 +23,7 @@ pub(super) use step::Ahead;
 use step::Pass;
 pub(crate) use step::{step, Outcome};
 
-const SHADER: &str = include_str!("graph.metal");
+pub(super) const SHADER: &str = include_str!("graph.metal");
 /// Conversations of one window.
 pub(crate) const LANES: usize = 4;
 /// Rows of one window.
@@ -126,10 +126,7 @@ struct Depth {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Steer {
     rows: Rows,
-    alpha: f32,
-    norm: f32,
-    project: u32,
-    writer: u32,
+    dose: steering::Dose,
 }
 
 #[repr(C)]
@@ -184,7 +181,7 @@ pub(super) struct Graph {
     /// Rows of the last window that are in `fresh`.
     fresh_rows: usize,
     /// The control vector of each logical visit that has one.
-    steering: Vec<Option<(Steer, MlxBuffer)>>,
+    steering: Vec<Option<Rc<steering::Site>>>,
 }
 
 /// The window ends early, after the last writer of a visit, for calibration.
@@ -279,27 +276,17 @@ impl Graph {
             window: 0,
             fresh_rows: 0,
             steering: match glp {
-                Some(plan) => plan
-                    .directions()?
-                    .into_iter()
-                    .map(|site| {
-                        site.map(|site| {
-                            let steer = Steer {
-                                rows: bytemuck::Zeroable::zeroed(),
-                                alpha: site.alpha,
-                                norm: site.values.iter().map(|x| x * x).sum(),
-                                project: site.project.into(),
-                                writer: site.writer.into(),
-                            };
-                            let values = upload(d, DType::F32, &[WIDTH], site.values)?;
-                            Ok((steer, values))
-                        })
-                        .transpose()
-                    })
-                    .collect::<Result<_>>()?,
+                Some(plan) => plan.sites(d, r)?,
                 None => Vec::new(),
             },
         })
+    }
+
+    /// Give the caches of a conversation the control vectors for its tiles.
+    pub(super) fn attach(&self, slots: &mut [Slot]) {
+        for (site, visit) in self.steering.iter().zip(VisitPlan::reference().0) {
+            slots[visit.cache_slot as usize].steering = site.clone();
+        }
     }
 
     fn run<P: bytemuck::Pod>(
@@ -496,7 +483,7 @@ impl Graph {
         finish: Finish,
         live: usize,
         result: usize,
-        steer: Option<&(Steer, MlxBuffer)>,
+        steer: Option<&steering::Site>,
     ) -> Result<()> {
         let (taps, history) = match finish {
             Finish::Experts => ("ffn_sconv.weight", 3),
@@ -521,10 +508,13 @@ impl Graph {
             fresh,
         ];
         let n = rows.len();
-        if let Some((steer, direction)) = steer {
-            buffers[8] = direction;
+        if let Some(site) = steer {
+            buffers[8] = &site.direction;
             buffers[9] = &self.status;
-            let params = Steer { rows, ..*steer };
+            let params = Steer {
+                rows,
+                dose: site.dose,
+            };
             self.run(e, Kernel::Steer, &params, &buffers, [n, 1, 1]);
         } else {
             self.run(
@@ -706,7 +696,7 @@ impl Graph {
             let raw = experts.rows(e, r, d, w, &input, &self.status)?;
             e.memory_barrier();
             live = free.pop().context("no free Inkling plane")?;
-            let steer = self.steering.get(logical).and_then(Option::as_ref);
+            let steer = self.steering.get(logical).and_then(Option::as_deref);
             let ends = stop.is_some_and(|stop| stop.writer && logical + 1 == visits);
             if ends {
                 // The convolution alone, which the control vector acts on.

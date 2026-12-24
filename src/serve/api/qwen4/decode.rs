@@ -13,8 +13,9 @@ use std::collections::HashMap;
 
 /// Delay only an incomplete UTF-8 tail or a possible stop prefix. A marker
 /// split across arbitrary BPE boundaries must never have reached the client.
+/// The number counts the bytes that a stop dropped.
 #[derive(Default)]
-struct Text(Vec<u8>);
+struct Text(Vec<u8>, usize);
 
 impl Text {
     fn push(&mut self, piece: &[u8], stops: &[String], flush: bool) -> (Option<String>, bool) {
@@ -48,6 +49,7 @@ impl Text {
         };
         let text = (n != 0).then(|| String::from_utf8_lossy(&self.0[..n]).into_owned());
         if hit.is_some() {
+            self.1 = self.0.len() - n;
             self.0.clear();
         } else {
             self.0.drain(..n);
@@ -99,6 +101,20 @@ impl Decode {
             generated: Vec::new(),
             reasoning: 0,
         }
+    }
+
+    /// Tokens whose output has gone out whole: not those that a stop dropped,
+    /// nor those of a call that was cut, although its name may be out.
+    pub fn delivered(&self, vocab: &Vocabulary) -> usize {
+        let cut = self.call.is_some();
+        let mut lost = if cut { self.body.len() } else { self.text.0.len() + self.text.1 };
+        let mut n = self.generated.len();
+        while lost > 0 && n > 0 {
+            n -= 1;
+            lost = lost.saturating_sub(vocab.bytes[self.generated[n] as usize].len());
+        }
+        // The token that opened the call.
+        n - usize::from(cut)
     }
 
     /// One target row. Mask the ID protocol as well as the byte grammar

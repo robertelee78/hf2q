@@ -26,6 +26,11 @@ impl ImageSpan {
 }
 
 impl Stamp {
+    /// Whether `position` is after the image's first row but not after its END.
+    pub(super) fn cuts(&self, position: usize) -> bool {
+        self.start < position && position <= self.end
+    }
+
     pub(super) fn matches(&self, span: &ImageSpan) -> bool {
         self.start == span.start && self.binding == span.binding()
     }
@@ -195,7 +200,7 @@ impl Recovery {
         )
     }
 
-    /// The kept position before the point where a prompt leaves the first
+    /// The last kept position before the point where a prompt leaves the first
     /// prompt of this lane. It is then another conversation with the same
     /// beginning, such as the system prompt, and both may go on.
     pub(super) fn shared(
@@ -207,12 +212,12 @@ impl Recovery {
     ) -> Option<&Anchor> {
         let (source, _, _, held) = self.lookup(t, session, ids, matches);
         let ledger = self.committed.as_ref()?;
-        let anchor = ledger.anchor.as_ref()?;
+        let kept = ledger.nearest(held)?;
         (source == Source::Ancestor
-            && held == anchor.position()
-            && !anchor.pre_marker
+            && held == kept.position()
+            && !kept.pre_marker
             && ledger.input().common(ids, matches) < ledger.opening)
-            .then_some(anchor)
+            .then_some(kept)
     }
 
     pub(super) fn lookup(
@@ -234,7 +239,9 @@ impl Recovery {
         {
             parent = common;
         }
-        let reach = old.map_or(parent, |l| l.reach(common).max(parent));
+        // Positions inside the first read may come before the anchor.
+        let marked = old.map_or(0, |l| l.reach(common));
+        let reach = marked.max(if common >= parent { parent } else { 0 });
         // Every chat begins with the same few tokens. That alone does not make a
         // long one the conversation of this lane, or this lane's worth giving up.
         let longer = old.map_or(0, |l| l.ids.len()).max(ids.len());
@@ -250,10 +257,10 @@ impl Recovery {
             && t.state.previous.is_some()
         {
             Source::Predecessor
-        } else if parent > 0
+        } else if reach > 0
             && related
-            && common >= parent
-            && (ids.len() > parent
+            && (reach != parent
+                || ids.len() > parent
                 || old
                     .and_then(|l| l.anchor.as_ref())
                     .is_some_and(|a| !a.pre_marker))

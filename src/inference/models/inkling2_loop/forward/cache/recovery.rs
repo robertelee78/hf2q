@@ -25,7 +25,7 @@ mod trail;
 
 pub use archive::Archive;
 use archive::Snapshot;
-use image::{Anchor, Layout};
+use image::{Anchor, Fresh, Layout};
 use media::{Prefix, Stamp};
 pub(super) use trail::TRAIL;
 
@@ -341,7 +341,8 @@ impl Recovery {
         // The lane of a cancelled or cut turn holds rows that nobody kept. The
         // append-only global prefix of a saved position is still resident, so
         // publish the newest of those, never an image of the lane itself.
-        let mark = ledger.trail.last().filter(|m| m.position() <= t.cursor);
+        let new = ledger.parent() + 1..=t.cursor;
+        let mark = ledger.trail.last().filter(|m| new.contains(&m.position()));
         if !live && mark.is_none() {
             return Ok(false);
         }
@@ -558,14 +559,17 @@ impl Recovery {
         if let Some(ledger) = self.committed.as_mut().filter(|l| !l.current(t)) {
             ledger.prompt_undo = None;
         }
-        let preserved = parent > 0
-            && self.committed.is_some()
-            && t.cursor >= parent
-            && !spilled
+        let resident = !spilled
             && matches!(
                 source,
                 Source::Live | Source::Ancestor | Source::Predecessor
             );
+        let preserved = parent > 0 && self.committed.is_some() && t.cursor >= parent && resident;
+        // Positions after it borrow global rows this lane is about to replace.
+        if let Some(ledger) = &mut self.committed {
+            ledger.trail.retain(|a| a.position() <= t.cursor);
+        }
+        let mut points = Vec::new();
         if preserved {
             let l = self.committed.as_mut().context("missing Inkling parent")?;
             if parent < l.parent() {
@@ -575,12 +579,8 @@ impl Recovery {
                     .keep_before_marker(t)?;
             }
             l.lineage = Rc::clone(&t.state.lineage);
-            let mark = self.mark(t)?;
-            if let Some(ledger) = &mut self.committed {
-                ledger.trail.extend(mark);
-            }
-        } else {
-            self.committed = None;
+        } else if let Some(ledger) = self.committed.take().filter(|_| resident) {
+            points = ledger.trail;
         }
         let receipt = Receipt {
             source,
@@ -592,7 +592,7 @@ impl Recovery {
             spilled,
             decoder: "serial-target",
         };
-        Ok(Turn {
+        let mut turn = Turn {
             owner: self,
             target: t,
             receipt,
@@ -601,10 +601,19 @@ impl Recovery {
             controls: Sha256::digest(bytemuck::cast_slice(ids)).into(),
             media,
             anchor: None,
+            points,
+            fresh: None,
             displaces,
             last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
-        })
+        };
+        if preserved {
+            let mark = turn.mark(trail::STEP)?;
+            if let Some(ledger) = &mut turn.owner.committed {
+                ledger.trail.extend(mark);
+            }
+        }
+        Ok(turn)
     }
 }
 
@@ -626,6 +635,9 @@ pub struct Turn<'a, 'd> {
     controls: Hash,
     media: Vec<Stamp>,
     anchor: Option<Anchor>,
+    /// Positions inside this prompt. A failed or cancelled read drops them.
+    points: Vec<Anchor>,
+    fresh: Option<Fresh>,
     /// Another conversation, which had this lane, ends with this turn.
     displaces: bool,
     last_message: Option<usize>,
@@ -679,16 +691,20 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// Keep the last window border before the last message of a new prompt, so
     /// that this message can be changed. The end of the prompt and its journals
     /// must still fit beside it. An earlier turn has left such a position
-    /// already, unless much of the conversation is read new.
+    /// already, unless much of the conversation is read new. A long read keeps
+    /// more borders on its way.
     pub(crate) fn before_text(&mut self) -> Result<()> {
         let at = self.target.cursor;
-        let near = at..at + self.target.prefill_rows();
-        if at < self.receipt.cached + trail::STEP
-            || !self.last_message.is_some_and(|start| near.contains(&start))
-        {
+        if self.media.iter().any(|image| image.cuts(at)) {
             return Ok(());
         }
-        self.keep(3)
+        let near = at..at + self.target.prefill_rows();
+        if at >= self.receipt.cached + trail::STEP
+            && self.last_message.is_some_and(|start| near.contains(&start))
+        {
+            self.keep(3)?;
+        }
+        self.mark_inside()
     }
 
     /// Capture the settled position of a new prompt, if it is the first.
@@ -700,7 +716,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(self.pending.is_none(), "Inkling position after the prompt");
         let quota = self.owner.payload_quota(t, self.media.capacity());
-        self.anchor = Anchor::capture(t, quota / share)?;
+        self.anchor = Anchor::capture(t, quota / share, self.fresh.take())?;
         Ok(())
     }
 
@@ -727,14 +743,15 @@ impl<'a, 'd> Turn<'a, 'd> {
             ids.try_reserve_exact(t.capacity)?;
             ids.extend_from_slice(prompt);
             if self.receipt.preserved {
-                mark = self.owner.mark(t)?;
+                mark = self.mark(trail::STEP)?;
             } else if self.anchor.is_some() {
-                mark = self.mark()?;
+                mark = self.mark(0)?;
             } else {
-                self.anchor =
-                    Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
+                let quota = self.owner.payload_quota(t, self.media.capacity());
+                self.anchor = Anchor::capture(t, quota, self.fresh.take())?;
             }
         }
+        self.fresh = None;
         self.pending = Some(Pending {
             ids,
             cue: None,
@@ -865,6 +882,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                     trail = old.trail;
                 }
             }
+            trail.append(&mut self.points);
             trail.extend(pending.mark.take());
             let prompt_undo = pending
                 .prompt_undo

@@ -98,7 +98,7 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("ngram", F32, 2048),
     ("pair", F32, 10240),
     ("opened", F32, 8192),
-    ("normalized", BF16, 8192),
+    ("normalized", F32, 8192),
     ("fused", F32, 4 * 4096),
 ];
 
@@ -131,7 +131,7 @@ impl Scratch {
                     decay: Self::plane(device, F32, SMALL * 32)?,
                     beta: Self::plane(device, F32, SMALL * 32)?,
                 });
-                self.tails.push(Self::plane(device, BF16, SMALL * 32768)?);
+                self.tails.push(Self::plane(device, F32, SMALL * 32768)?);
             }
         }
         while self.b.get("conv").is_none_or(|b| b.element_count() < rows * 8192) && rows > SMALL {
