@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
 - Qwen4 picks sampled tokens faster, and picks the same ones as before. In an omp coding task on an M5 Ultra, one agent went from about 75 to 80 tokens per second and four agents together from about 138 to 155.
+- Qwen4 drafts read a small copy of the output matrix, which takes 219 MB more memory. On an M5 Ultra, one agent writes long answers 3 to 6% faster, with the same text.
 - Inkling writes about 2 ms faster per token once a conversation is longer than about 1,000 tokens: 13% less GPU time with one agent and 6% with four, on an M5 Ultra.
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
