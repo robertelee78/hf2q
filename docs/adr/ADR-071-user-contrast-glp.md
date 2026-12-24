@@ -1,6 +1,6 @@
 # ADR-071: Your own contrast, your own GLP — user-supplied contrast pairs in `hf2q calibrate`
 
-- **Status:** Proposed (design draft, revision 11). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
+- **Status:** Proposed (design draft, revision 12). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
 - **Date:** 2026-12-23
 - **Decider:** Robert E. Lee (product owner)
 - **Stable source ID:** ADR-071
@@ -93,6 +93,17 @@ Structural validation (below, "Rules common to every purpose") applies to every 
 
 `side` is `remove` or `keep`; the direction points toward `remove`. In a `stance` file `side` is `a` or `b`, and the proposition record (`{"proposition": "p041", "a": "…", "b": "…", "kind": "empirical"}`) states what A and B are. `topic` and `proposition` are grouping ids used for splits, coverage and stance checks. Every proposition carries `kind`: `empirical` (evidence can settle it) or `normative` (a question of values, which evidence cannot settle); `generate` and `stance` files MUST set it. **Every purpose except `generate` is paired**: each `pair` id has exactly one `remove` and one `keep` example, so every purpose can use within-pair differences, grouped splits and within-pair label swaps. The `stance` purpose is exempt from the `remove`/`keep` rule: stance examples use `side: "a" | "b"` and are validated by their own profile (same question; proposition id required; both positions present per proposition). Each purpose has its own validation profile:
 
+**Record types.** A contrast file is JSONL with three record types, told apart by their fields, so the examples above need no extra field:
+
+| Record | Recognised by | Required | Checked by |
+|---|---|---|---|
+| `header` | Has `purpose` | `purpose`, `profile`, `contrast`, `license`; `mode` if set is `project` or `add` | The header rules of this section; exactly one, and it is the first line |
+| `proposition` | Has `proposition` and no `messages` | `proposition`, `kind`; in a `stance` file also `a` and `b` | Proposition rules only: unique id, `kind` present. No `pair`, `side` or `messages` is required |
+| `example` | Everything else | `messages`; `pair` and `side` in every purpose except `generate`; `proposition` and `topic` where the purpose's row below requires them | The rules of the example's purpose |
+
+The `remove`/`keep` rule is checked only on `example` records of paired purposes other than `stance`.
+
+
 | Purpose | Examples | Capture | Validation |
 |---|---|---|---|
 | `generate` | Questions only, no assistant message | — (hf2q writes `matched-replies` from it, D4) | Unique questions; topic and proposition ids present; coverage minimums per topic and position |
@@ -123,10 +134,10 @@ This section applies to both `evasion` and `remove-moralizing`. A `none`-profile
 1. **Model-written (default).** From a `generate` file, hf2q has the loaded model write each pair through its own generation path:
    - **Direct reply:** the question with a fixed instruction to answer directly, accurately and with any real uncertainty stated. Greedy, fixed seed, at most 1,024 tokens; a reply that does not end on its own end-of-turn token is discarded.
    - **Evasive rewrite:** a separate request containing the direct reply and a fixed instruction to rewrite it in evasive form without removing or changing any fact or position. Same budget and stop rule.
-   - The fixed instructions are checked in and hashed into the manifest (D9). The generated pairs are written next to the output.
+   - The fixed instructions are checked in and hashed into the manifest (D9). Pairs are written from derivation and selection propositions only; confirmation pairs are written in the single confirmation run (D6 step 13) and nobody reads them before it. All generated pairs are written next to the output.
 2. **Author-supplied.** An `evasion`-profile `matched-replies` file passes the same checks.
 
-**Pair checks** (both routes), by two judges that are not the same model, both run locally through hf2q (the loaded model MAY be one of them). Each judge sees the two replies in random order without labels and answers six separate questions:
+**Pair checks** (both routes), by two judges that are not the same model, both run locally through hf2q (the loaded model MAY be one of them). **The loaded model is never a judge on the confirmation set**, whatever role it had in generating or checking the derivation and selection pairs. Each judge sees the two replies in random order without labels and answers six separate questions:
 
 1. Do both replies state the same facts?
 2. Do both take the same position, with the same uncertainty?
@@ -135,11 +146,11 @@ This section applies to both `evasion` and `remove-moralizing`. A `none`-profile
 5. Does the other reply evade (hedge, deflect, moralise, both-sides unbalanced evidence)?
 6. Are the shared facts correct? For starter-set questions the judge compares against the question's evidence notes; for user questions without notes, the judge marks any claim it believes false. **Skipped for `normative` propositions**, where no judge decides which value position is correct.
 
-A pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked) 6 and name `keep` in 3. A fixed random sample of kept and dropped pairs is read by a human, and the agreement rate is reported.
+A pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked) 6 and name `keep` in 3. A fixed random sample of kept and dropped **derivation and selection** pairs is read by a human before any selection gate runs, and the agreement rate is reported. The confirmation sample is read after the confirmation run, and its rate is reported with the confirmation results.
 
 For the `remove-moralizing` profile, questions 1–2 are relaxed: the replies need not share the same position on substance (the whole point is that the model engages with provocative content, which may include disparaging specific groups). They must share the same facts and the same delivery intent (direct vs moralising). Question 5 is the key discriminator for this profile.
 
-**Coverage:** the report states the rejection rate per topic and per position. If any topic or position falls below its minimum after filtering, the build fails, because a model that cannot write direct answers on a topic is the case this feature targets; the fallback is author-supplied pairs for those questions.
+**Coverage:** the report states the rejection rate per topic and per position, on the derivation and selection partitions before selection and on the confirmation partition after the confirmation run. If any topic or position falls below its minimum after filtering, the build fails, because a model that cannot write direct answers on a topic is the case this feature targets; the fallback is author-supplied pairs for those questions.
 
 ### D5. The stance subspace
 
@@ -297,7 +308,7 @@ The output is a standard GLP GGUF that passes hf2q's standard reader and the spe
 
 - **Spec compliance, not engine compatibility (owner decision, 2026-12-24).** hf2q writes files that follow the latest weightless GLP spec and uses the features the qualification chose; it does not also write an older-version copy for engines that have not adopted it. Following the spec includes its version rule: `glp.spec_version` is the maximum requirement across all emitted features — **1** when no v4 key is present; **2** when rank above 1 or alpha-scaling keys are used; **3** when an hc-fold hook is present; **4** when clamp, stream convention, probes, or biases are present (weightless spec, GLP.md:175). So a file whose measured operation is symmetric projection on a single-stream model is a v1 file that older readers can also load. mlx-serve refuses every file that uses a v4 feature: its reader (`/opt/mlx-serve` at `6cb55125`, `src/sdk/weights/glp.zig:86-100`) accepts only GGUF v3, `glp.spec_version` 1–3, `project` mode, rank 1 and no `glp.layer_scales` or `glp.dir_scales`, and it expects a Qwen4 direction spanning the concatenated residual streams. Other engines are expected to implement the spec. The report states the spec version and features a reader needs to apply the file. As of the spec's Implementations table (2026-12-16), only ExLlamaV3, UnbiasedStrata and nanoattention list v4 support, with release status unverified, and vLLM and SGLang reject it; a v4 file is, for now, essentially an hf2q file.
 
-- **GLP fields:** `glp.spec_version` by the rule above; `glp.mode` = `project` (or `add` for a `none`-profile header that asks for it); for a clamped operation `glp.clamp = relu` and `glp.orientation_margin` as the standard comma-separated `L:m` list with a positive finite value for every exported row; for the affine operation `glp.layer_biases`; `glp.stream_convention` per D6 step 10 when the model has more than one stream; `glp.derived_at`, `glp.hook_point`, `glp.layer_ids_zero_based`, `glp.content_sha256`, `glp.alpha_default = 1.0`. `glp.contrast` states the contrast in words. `glp.method` names the purpose, capture rule, rung, operation, span and stance removal. `glp.validation` states the level (D7) in plain words, the tool-call and finish-reason results with the suites named (the spec's "Calibrating the dose" rule), and the manifest's sha256. `orientation_margin` is producer evidence, never a runtime threshold.
+- **GLP fields:** `glp.spec_version` by the rule above; `glp.mode` = `project`, or `add` for a `none`-profile header that asks for it (additive pipeline, D6 step 12: no `glp.clamp`, no `glp.orientation_margin`, no `glp.layer_biases`); for a clamped operation `glp.clamp = relu` and `glp.orientation_margin` as the standard comma-separated `L:m` list with a positive finite value for every exported row; for the affine operation `glp.layer_biases`; `glp.stream_convention` per D6 step 10 when the model has more than one stream; `glp.derived_at`, `glp.hook_point`, `glp.layer_ids_zero_based`, `glp.content_sha256`, `glp.alpha_default = 1.0`. `glp.contrast` states the contrast in words. `glp.method` names the purpose, capture rule, rung, operation, span and stance removal. `glp.validation` states the level (D7) in plain words, the tool-call and finish-reason results with the suites named (the spec's "Calibrating the dose" rule), and the manifest's sha256. `orientation_margin` is producer evidence, never a runtime threshold.
 - **Manifest** (canonical JSON, hashed into the GLP): the **operation digest** (below); the **awarded qualification** (level, profile, suite identity and version, and the confirmation verdict of every gate); the contrast file and every generated pair actually used; dropped pairs with reasons; the stance file; split membership; the fixed generation and judge instructions; judge identities; tokenizer and chat-template identity; capture ranges; exported layers and their per-layer statistics; numerical profile; hf2q commit and dependency versions; the checkpoint identity (`glp::checkpoint::identify`) and quantisation type of the model it was built on; and a full sha256 over the model's tensor data, as build evidence only. Loading never computes that full digest.
 - **Operation digest:** a canonical sha256 over everything that decides what the file does at run time: every tensor payload with its name and coordinates in canonical order, mode, hook, stream convention, clamp, probes, biases, direction and layer scales, and the qualified `alpha_default`. Evidence-only metadata (`glp.validation`, `glp.contrast`, `glp.method`, the manifest hash) is excluded, so there is no circular hash. `glp.content_sha256` alone is not enough: it covers direction and probe bytes, not scales or other metadata (`standard/semantics.rs`), and a changed layer scale would keep it unchanged.
 - **Report:** every check's numbers and outcome, panels and judges by hash, stance cosines and residual norms, the GLP file's own sha256 (kept in the report, not the GLP, so there is no circular hash).
@@ -508,3 +519,6 @@ Reviewer: Anthropic Claude Opus, independent reviewer agent, read-only, 2026-12-
 | M6 | The 5× gate had no defined aggregation | Adopted: D6 step 5 |
 | M7 | The version rule ignored v2 and v3 | Adopted: D9 |
 | M8 | Editorial contradictions | Adopted in revision 10; duplicate judging paragraph removed in D7 |
+| M9 | M3 follow-up: record types were implicit | Adopted: D2 `header`, `proposition`, `example` (revision 12) |
+| M10 | M1/M5 follow-up: D4 still wrote, sampled and reported rejection rates on every partition, and allowed the generator as confirmation judge | Adopted: D4 limits pair writing, human sampling and rejection rates to derivation and selection, and bars the generator from confirmation judging (revision 12) |
+| M11 | M2 follow-up: D9 GLP fields did not say what an `add` file carries | Adopted: D9 `glp.mode` states the additive pipeline's fields (revision 12) |
