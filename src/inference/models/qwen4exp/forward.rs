@@ -607,7 +607,7 @@ impl Graph<'_> {
                 list.push(id);
                 l.id = id;
                 l.sure *= likely;
-                l.depth = if l.sure < SURE { 0 } else { l.depth - 1 };
+                l.depth = if l.sure >= SURE { l.depth - 1 } else { 0 };
                 l.row.prefix += 1;
                 l.token.rope = [l.next_rope + step; 3];
                 l.hidden.copy_from_slice(&hidden[row * 8192..][..8192]);
