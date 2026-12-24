@@ -66,3 +66,4 @@ pub(crate) mod split_artifact;
 pub(crate) mod token_noise;
 pub mod tokenizer_adapter;
 pub mod traits;
+pub(crate) mod written;

@@ -162,7 +162,7 @@ enum Phase {
 }
 
 pub(super) struct Decode<'a> {
-    vocab: &'a Vocabulary,
+    pub vocab: &'a Vocabulary,
     parser: Parser<'a>,
     phase: Phase,
     author: Vec<u32>,
