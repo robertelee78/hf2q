@@ -115,7 +115,9 @@ pub(super) fn validate_catalog(
             .ok_or_else(|| DsparkLoadError::MissingTensor {
                 name: spec.name.clone(),
             })?;
-        if info.shape != spec.shape {
+        // llama.cpp's quantizer writes a one-row matrix as a vector.
+        let one_row = spec.shape.first() == Some(&1) && info.shape == spec.shape[1..];
+        if info.shape != spec.shape && !one_row {
             return Err(DsparkLoadError::TensorShape {
                 name: spec.name.clone(),
                 expected: spec.shape.clone(),

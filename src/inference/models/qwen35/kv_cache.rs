@@ -57,6 +57,7 @@ mod la_restore;
 pub(crate) mod q1_capture_layout;
 mod slot_spill;
 mod demand_backing;
+pub(crate) use demand_backing::KvBudgetExceeded;
 mod source_teacher;
 use allocation_plan::{
     ensure_capture_with, CaptureAllocationPlan, CaptureRole, ExistingCapture,

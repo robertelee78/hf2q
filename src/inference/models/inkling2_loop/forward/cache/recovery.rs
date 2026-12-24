@@ -92,7 +92,7 @@ fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
             "schema":"hf2q.inkling2_loop.recovery.v1", "model":t.identity(),
             "arithmetic":"inkling2-public-gguf-v1", "origin":hex::encode(t.state.origin),
             "tokenizer":tokenizer, "renderer":"inkling2-native-s1-v1",
-            "capacity":t.capacity, "visits":visits.as_slice(),
+            "visits":visits.as_slice(),
             "kv":"bf16-le/physical/8x128/global-full/local-1024",
             "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
             "head":"stored-ggml/f32-softcap30/200058",
@@ -109,7 +109,7 @@ fn identity(t: &Target<'_>) -> Result<Vec<u8>> {
         "tokenizer":[asset_lock("tokenizer.json")["sha256"],
             asset_lock("tokenizer_config.json")["sha256"], asset_lock("tiktoken/tokenizer.model")["sha256"]],
         "renderer":"inkling2-native-s1-v1", "template":asset_lock("chat_template.jinja")["sha256"],
-        "capacity":t.capacity, "visits":visits.as_slice(),
+        "visits":visits.as_slice(),
         "kv":"bf16-le/physical/8x128/global-full/local-1024",
         "conv":"bf16-le/4-raw-rings/4x[1024,1024,2304,2304]",
         "head":"T-eager-bf16-projection/f32-softcap30/200058",
@@ -129,6 +129,8 @@ pub enum Source {
     Predecessor,
     Ancestor,
     Disk,
+    /// From another lane, which keeps its conversation.
+    Copy,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -160,6 +162,8 @@ struct Ledger {
     publication: Option<(usize, archive::Publication)>,
     anchor_publication: Option<archive::Publication>,
     anchor: Option<Anchor>,
+    /// The length of the prompt that `anchor` was kept in.
+    opening: usize,
     trail: Vec<Anchor>,
     prompt_undo: Option<PromptUndo>,
     canonical_cue: bool,
@@ -430,7 +434,7 @@ impl Recovery {
         session: Option<&str>,
         ids: &[u32],
     ) -> Result<Turn<'a, 'd>> {
-        self.resume_media(t, session, ids, &[])
+        self.resume_media(t, session, ids, &[], &[])
     }
 
     pub(crate) fn resume_media<'a, 'd>(
@@ -439,6 +443,7 @@ impl Recovery {
         session: Option<&str>,
         ids: &[u32],
         images: &[ImageSpan],
+        others: &[(&Target<'d>, &Recovery)],
     ) -> Result<Turn<'a, 'd>> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(
@@ -453,11 +458,19 @@ impl Recovery {
             session.is_none_or(|s| !s.is_empty()),
             "empty Inkling session"
         );
-        let session = self.session_key(t, session, images.len());
+        let name = session;
+        let session = self.session_key(t, name, images.len());
         let (expected, media) = media::prepare(self.origin, ids, images, session.is_some())?;
         let input = Prefix { ids, media: &media };
         let (mut source, lcp, parent, held) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
+        // No lane was free for another conversation, so it takes this one.
+        let displaces = self
+            .shared(t, session, ids, |i, stamp| media.get(i) == Some(stamp))
+            .is_some();
+        if displaces && self.deferred {
+            self.flush(t)?;
+        }
         // Direct Recovery retains its immediate divergent-branch policy.
         // The native worker only writes here on actual slot displacement,
         // never ahead of a same-conversation append or ancestor rewind.
@@ -496,8 +509,22 @@ impl Recovery {
                 // Neither the old global history nor its rings are reusable.
                 // Release that grant *before* attempting a disk allocation.
                 self.committed = None;
+                let shared = others.iter().filter_map(|(lane, recovery)| {
+                    let same = |i, stamp: &Stamp| media.get(i) == Some(stamp);
+                    let session = recovery.session_key(lane, name, images.len());
+                    Some((lane, recovery.shared(lane, session, ids, same)?))
+                });
+                let mut held = 0;
+                if let Some((lane, anchor)) = shared.max_by_key(|(_, a)| a.position()) {
+                    held = anchor.position();
+                    let prefix = input.through(held).context("partial Inkling copy")?;
+                    let start = std::time::Instant::now();
+                    anchor.copy(lane, t, prefix)?;
+                    tracing::debug!(held, elapsed = ?start.elapsed(), "Inkling lane copy");
+                    source = Source::Copy;
+                }
                 if let Some(session) = session.filter(|_| self.archive.is_some()) {
-                    if self.disk(t, session, input, 0)? {
+                    if self.disk(t, session, input, held)? {
                         source = Source::Disk;
                     }
                 }
@@ -505,7 +532,7 @@ impl Recovery {
                     t.reset()?;
                 }
             }
-            Source::Disk => unreachable!(),
+            Source::Disk | Source::Copy => unreachable!(),
         }
         // Keep the validated position *installed* as the fallback. Its ledger
         // stays too, unless the candidate only fits in the room it takes.
@@ -574,6 +601,8 @@ impl Recovery {
             controls: Sha256::digest(bytemuck::cast_slice(ids)).into(),
             media,
             anchor: None,
+            displaces,
+            last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
         })
     }
@@ -597,6 +626,9 @@ pub struct Turn<'a, 'd> {
     controls: Hash,
     media: Vec<Stamp>,
     anchor: Option<Anchor>,
+    /// Another conversation, which had this lane, ends with this turn.
+    displaces: bool,
+    last_message: Option<usize>,
     pending: Option<Pending>,
 }
 
@@ -637,16 +669,38 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// Capture the first available text boundary, including the IMAGE marker
     /// but no patch. Keep this private until the entire turn commits.
     pub(crate) fn before_image(&mut self) -> Result<()> {
+        ensure!(
+            self.media.iter().any(|s| s.start == self.target.cursor),
+            "wrong Inkling image boundary"
+        );
+        self.keep(1)
+    }
+
+    /// Keep the last window border before the last message of a new prompt, so
+    /// that this message can be changed. The end of the prompt and its journals
+    /// must still fit beside it. An earlier turn has left such a position
+    /// already, unless much of the conversation is read new.
+    pub(crate) fn before_text(&mut self) -> Result<()> {
+        let at = self.target.cursor;
+        let near = at..at + self.target.prefill_rows();
+        if at < self.receipt.cached + trail::STEP
+            || !self.last_message.is_some_and(|start| near.contains(&start))
+        {
+            return Ok(());
+        }
+        self.keep(3)
+    }
+
+    /// Capture the settled position of a new prompt, if it is the first.
+    fn keep(&mut self, share: usize) -> Result<()> {
         if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
             return Ok(());
         }
         let t = &*self.target;
         t.state.check(&t.slots, t.cursor)?;
-        ensure!(
-            self.pending.is_none() && self.media.iter().any(|s| s.start == t.cursor),
-            "wrong Inkling image boundary"
-        );
-        self.anchor = Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
+        ensure!(self.pending.is_none(), "Inkling position after the prompt");
+        let quota = self.owner.payload_quota(t, self.media.capacity());
+        self.anchor = Anchor::capture(t, quota / share)?;
         Ok(())
     }
 
@@ -795,6 +849,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                 }
             }
             let mut trail = Vec::new();
+            let mut opening = self.receipt.prompt;
             if self.receipt.preserved {
                 if let Some(old) = self.owner.committed.take() {
                     let parent = old.parent();
@@ -804,6 +859,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                         .map(|(_, saved)| saved);
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
+                    if !self.displaces {
+                        opening = old.opening;
+                    }
                     trail = old.trail;
                 }
             }
@@ -823,6 +881,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                 ids: pending.ids,
                 media: std::mem::take(&mut self.media),
                 anchor: self.anchor.take(),
+                opening,
                 trail,
                 lineage: Rc::clone(&t.state.lineage),
                 live: t.prefix_key(),

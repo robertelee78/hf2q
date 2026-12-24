@@ -11689,8 +11689,18 @@ fn slot_emit_token(reply: &mut SlotReply, tick: &TickOutcome) -> bool {
 /// `GenerationResult` over its oneshot; stream sends a `Done` event (unless
 /// the client already dropped). `gr` carries the final counts/finish_reason.
 fn slot_fire_done(reply: SlotReply, gr: Result<GenerationResult>, client_dropped: bool) {
+    // The client can act on this one, so it gets no internal names. Sending
+    // the request again does not help.
+    let over_budget = gr.as_ref().err().and_then(|error| {
+        error.downcast_ref::<crate::inference::models::qwen35::kv_cache::KvBudgetExceeded>()
+    });
+    let over_budget = over_budget.map(ToString::to_string);
     match reply {
         SlotReply::Unary(tx) => {
+            let gr = match over_budget {
+                Some(message) => Err(EngineRequestError::invalid_request(message).into_anyhow()),
+                None => gr,
+            };
             let _ = tx.send(gr);
         }
         SlotReply::Stream {
@@ -11743,6 +11753,7 @@ fn slot_fire_done(reply: SlotReply, gr: Result<GenerationResult>, client_dropped
                     });
                 }
                 Err(e) => {
+                    let e = over_budget.map_or(e, anyhow::Error::msg);
                     if let Some(tx) = admission {
                         let _ = tx.send(Err(e));
                         return;

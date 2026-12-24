@@ -202,6 +202,8 @@ impl DsparkWeights {
                 } else {
                     mapped.load_tensor(&spec.name)
                 })
+                    // A one-row matrix may be stored as a vector.
+                    .and_then(|buffer| buffer.with_shape(spec.shape.clone()))
                     .map_err(|source| DsparkLoadError::Load {
                         role: ArtifactRole::Drafter,
                         name: spec.name.clone(),
