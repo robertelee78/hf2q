@@ -41,6 +41,13 @@ fn row_bytes(kind: GgmlType, k: usize) -> Result<u64> {
     }
 }
 
+fn scale_name(weight: &str) -> Result<String> {
+    let base = weight
+        .strip_suffix(".weight")
+        .context("expert weight suffix")?;
+    Ok(format!("{base}.scale"))
+}
+
 fn scalar_params(rows: u32, n: usize, k: usize, slots: u32, stride: u64) -> DenseMatmulIdParams {
     DenseMatmulIdParams {
         m: rows,
@@ -135,17 +142,6 @@ impl Bank {
                 required <= info.byte_len as u64,
                 "short NVFP4 expert {name}"
             );
-            let scale = format!(
-                "{}.scale",
-                name.strip_suffix(".weight")
-                    .context("expert weight suffix")?
-            );
-            if let Some(info) = file.tensor_info(&scale) {
-                ensure!(
-                    info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
-                    "{scale}: public NVFP4 scale requires F32 [128]"
-                );
-            }
         } else {
             let cap = ggml_capability(request(
                 info.ggml_type,
@@ -160,6 +156,13 @@ impl Bank {
                 cap.executable,
                 "unsupported public expert {name}: {}",
                 cap.diagnostic
+            );
+        }
+        let scale = scale_name(name)?;
+        if let Some(info) = file.tensor_info(&scale) {
+            ensure!(
+                info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
+                "{scale}: expert scale requires F32 [128]"
             );
         }
         Ok(stride)
@@ -185,11 +188,7 @@ impl Bank {
             outer: if info.ggml_type == GgmlType::NVFP4 {
                 // This validates the public association, including finite direct multipliers.
                 let factors = file.nvfp4_scale(name)?;
-                let scale = format!(
-                    "{}.scale",
-                    name.strip_suffix(".weight")
-                        .context("expert weight suffix")?
-                );
+                let scale = scale_name(name)?;
                 Some(if file.tensor_info(&scale).is_some() {
                     mapped.load_tensor(&scale)?
                 } else {
@@ -199,7 +198,19 @@ impl Bank {
                     outer
                 })
             } else {
-                None
+                // Requantizing an NVFP4 file keeps its factors beside the new weights.
+                let scale = scale_name(name)?;
+                if file.tensor_info(&scale).is_some() {
+                    ensure!(
+                        file.read_tensor_f32_host(&scale)?
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        "{scale}: damaged nonfinite expert scale"
+                    );
+                    Some(mapped.load_tensor(&scale)?)
+                } else {
+                    None
+                }
             },
             kind: info.ggml_type,
             stride,
@@ -288,6 +299,7 @@ impl Bank {
         rows: u32,
         slots: u32,
         routing: GgmlRoutingPolicy,
+        scale: &metal::ComputePipelineStateRef,
     ) -> Result<()> {
         if scalar(self.kind).is_some() {
             dense_matmul_id(
@@ -311,7 +323,7 @@ impl Bank {
                 expert_stride: self.stride,
                 ggml_type: self.kind,
             };
-            if let Some(outer) = &self.outer {
+            if let (GgmlType::NVFP4, Some(outer)) = (self.kind, &self.outer) {
                 quantized_matmul_id_nvfp4_pooled(
                     e,
                     r,
@@ -340,6 +352,24 @@ impl Bank {
                 )?;
             }
         }
+        // The NVFP4 kernel applies the factors itself.
+        if let Some(outer) = self.outer.as_ref().filter(|_| self.kind != GgmlType::NVFP4) {
+            let count = rows as usize * slots as usize * self.n;
+            let width = self.n as u32;
+            e.memory_barrier();
+            e.encode_threadgroups_with_args(
+                scale,
+                &[
+                    (0, KernelArg::Bytes(as_bytes(&width))),
+                    (1, KernelArg::Buffer(ids)),
+                    (2, KernelArg::Buffer(outer)),
+                    (3, KernelArg::Buffer(output)),
+                ],
+                metal::MTLSize::new(count.div_ceil(128) as u64, 1, 1),
+                metal::MTLSize::new(128, 1, 1),
+            );
+            e.memory_barrier();
+        }
         Ok(())
     }
 }
@@ -357,20 +387,32 @@ pub struct Layer {
 
 impl Layer {
     /// Complete expert directory preflight; never reads tensor payloads or scales.
-    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<()> {
+    /// Returns the names of the tensors that [`Self::load`] uses.
+    pub(crate) fn validate_directory(file: &GgufFile, physical: usize) -> Result<Vec<String>> {
         ensure!(physical < 24, "invalid public expert physical layer");
         let routing = mlx_native::ggml_routing_policy_from_environment();
         let name = |suffix| format!("blk.{physical}.{suffix}");
         let joined = name("ffn_gate_up_exps.weight");
-        if file.tensor_info(&joined).is_some() {
+        let down = name("ffn_down_exps.weight");
+        let mut banks = if file.tensor_info(&joined).is_some() {
             Bank::directory(file, &joined, 2 * H, K, true, routing)?;
+            vec![joined]
         } else {
-            Bank::directory(file, &name("ffn_gate_exps.weight"), H, K, false, routing)?;
-            Bank::directory(file, &name("ffn_up_exps.weight"), H, K, false, routing)?;
-        }
-        Bank::directory(file, &name("ffn_down_exps.weight"), K, H, false, routing)?;
+            let banks = vec![name("ffn_gate_exps.weight"), name("ffn_up_exps.weight")];
+            for bank in &banks {
+                Bank::directory(file, bank, H, K, false, routing)?;
+            }
+            banks
+        };
+        Bank::directory(file, &down, K, H, false, routing)?;
+        banks.push(down);
         Self::router_directory(file, physical, routing)?;
-        Ok(())
+        let mut used = vec![name("ffn_gate_inp.weight"), name("exp_probs_b.bias")];
+        for bank in banks {
+            used.push(scale_name(&bank)?);
+            used.push(bank);
+        }
+        Ok(used)
     }
 
     fn router_directory(
@@ -570,6 +612,7 @@ struct Kernels {
     top8: metal::ComputePipelineState,
     activation: metal::ComputePipelineState,
     reduce: metal::ComputePipelineState,
+    scale: metal::ComputePipelineState,
 }
 
 impl Kernels {
@@ -584,6 +627,7 @@ impl Kernels {
             top8: pipeline("inkling_public_top8")?,
             activation: pipeline("inkling_public_activation")?,
             reduce: pipeline("inkling_public_reduce")?,
+            scale: pipeline("inkling_public_scale")?,
         })
     }
 }
@@ -738,6 +782,7 @@ impl Workspace {
             self.rows as u32,
             S as u32,
             layer.routing,
+            &kernels.scale,
         )?;
         layer.up.encode(
             e,
@@ -750,6 +795,7 @@ impl Workspace {
             self.rows as u32,
             S as u32,
             layer.routing,
+            &kernels.scale,
         )?;
         dispatch(
             e,
@@ -770,6 +816,7 @@ impl Workspace {
             (self.rows * S) as u32,
             1,
             layer.routing,
+            &kernels.scale,
         )?;
         dispatch(
             e,
