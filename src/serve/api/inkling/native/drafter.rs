@@ -5,7 +5,7 @@ use mlx_native::GgufFile;
 use std::path::{Path, PathBuf};
 
 pub(super) struct Found {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     file: GgufFile,
     required: bool,
 }

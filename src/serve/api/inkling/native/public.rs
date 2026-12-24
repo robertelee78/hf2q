@@ -234,11 +234,11 @@ pub(crate) fn info_public(
         automatic_projector,
     )?;
     report_geometry(&geometry, context);
-    if let Some((path, _)) = found_drafter {
+    if let Some(found) = found_drafter {
         if let Some(reason) = &geometry.drafter_constraint {
             println!("Drafting: unavailable; {reason}");
         } else {
-            println!("Drafting: available; {}", path.display());
+            println!("Drafting: available; {}", found.path.display());
         }
     }
     if let Some(path) =
