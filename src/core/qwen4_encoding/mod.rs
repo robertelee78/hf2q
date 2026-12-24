@@ -15,10 +15,12 @@ mod parser;
 mod tests;
 mod tokenizer;
 mod tools;
+mod written;
 
 pub use parser::{Assistant, ToolCall};
 pub(crate) use tokenizer::{gguf_vocabulary, CALL, END_CALL, END_THINK};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
+pub(crate) use written::Written;
 
 use anyhow::{bail, ensure, Context, Result};
 pub use json::Json;
@@ -134,6 +136,8 @@ struct Prompt<'a> {
     layouts: &'a [Layout<'a>],
     spans: Vec<Span>,
     turns: Vec<usize>,
+    written: Option<&'a Written>,
+    before: written::Before,
 }
 
 pub(crate) struct Rendered {
@@ -149,6 +153,22 @@ impl Prompt<'_> {
             self.ids.extend(self.tok.ordinary(s)?);
         }
         Ok(())
+    }
+
+    /// What an answer wrote since `start` gets the tokens it was written with.
+    fn answered(&mut self, start: usize) {
+        let Some(written) = self.written else { return };
+        let from = self.before.end;
+        let mut rows = self.ids[from..start].to_vec();
+        for span in self.spans.iter().rev().take_while(|s| s.pads.start >= from) {
+            let id = self.layouts[span.source].id;
+            span.pads.clone().for_each(|row| rows[row - from] = span.mark(id, row));
+        }
+        let piece = &self.ids[start..];
+        if let Some(ids) = written.find(self.tok, &mut self.before, &rows, piece) {
+            self.ids.truncate(start);
+            self.ids.extend_from_slice(&ids);
+        }
     }
 
     fn content(&mut self, value: &Json, assistant: bool) -> Result<()> {
@@ -207,13 +227,14 @@ impl Prompt<'_> {
 
 impl Qwen4Tokenizer {
     pub fn render(&self, chat: &Chat) -> Result<Vec<u32>> {
-        Ok(self.render_media(chat, &[])?.ids)
+        Ok(self.render_media(chat, &[], None)?.ids)
     }
 
     pub(crate) fn render_media(
         &self,
         chat: &Chat,
         layouts: &[Layout<'_>],
+        written: Option<&Written>,
     ) -> Result<Rendered> {
         let effort = chat.effort()?;
         let mut prompt = Prompt {
@@ -222,6 +243,8 @@ impl Qwen4Tokenizer {
             layouts,
             spans: Vec::new(),
             turns: Vec::new(),
+            written,
+            before: written::Before::default(),
         };
         prompt.start("system")?;
         prompt.data(match effort {
@@ -262,14 +285,18 @@ impl Qwen4Tokenizer {
             prompt.start(role)?;
             if role == "assistant" {
                 prompt.ids.push(THINK);
+                let start = prompt.ids.len();
                 if index >= retain_from {
                     let r = m
                         .get("reasoning_content")
                         .unwrap_or_else(|| field(m, "reasoning"));
                     prompt.data(reasoning(r)?.trim_matches(space))?;
                 }
+                prompt.answered(start);
                 prompt.ids.push(END_THINK);
+                let start = prompt.ids.len();
                 prompt.content(field(m, "content"), true)?;
+                prompt.answered(start);
                 last_calls = match field(m, "tool_calls") {
                     Json::Null => &[],
                     Json::Array(calls) => calls,

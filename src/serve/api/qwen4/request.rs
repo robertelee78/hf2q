@@ -279,7 +279,7 @@ pub(super) fn prepare(
     let mut media = Media::open(&wire.parts, projector, caller)?;
     let rendered = vocab
         .tokenizer
-        .render_media(&chat, &media.layouts())
+        .render_media(&chat, &media.layouts(), Some(&vocab.written))
         .map_err(|e| invalid("messages", e))?;
     let prompt = rendered.ids;
     media.spans = rendered.spans;
