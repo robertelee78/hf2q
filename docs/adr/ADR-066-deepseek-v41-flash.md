@@ -3872,7 +3872,7 @@ Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to
 
 Qwen4 has no default yet: access to its candidate repository is gated.
 
-Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. The publisher adds the vector after the experts' output joins the residual, as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
+Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
 | Check, thinking off | Plain | `--glp` |
 |---|---|---|
@@ -3887,10 +3887,10 @@ Three-turn omp coding tasks on the ggml-org NVFP4 file with bare `--glp`:
 
 | Thinking | 1 agent | 4 agents |
 |---|---|---|
-| on (low) | pass twice, 46 and 46 s | 4 of 4, 96 s |
-| off | pass twice, 62 and 58 s | 4 of 4, 97 s |
+| on (low) | pass, 46 s | 4 of 4, 96 s |
+| off | pass, 58 s | 4 of 4, 97 s |
 
-Every agent finished with working files. The request details of the first one-agent runs were lost, so both were repeated. In the four-agent runs and the repeats every follow-up reused the prefix, no answer was cut, and the three tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
+Every agent finished with working files. The one-agent rows are repeats: the first runs (46 and 62 s) also left working files, but their request details were lost, so they do not count as passes. In all runs shown every follow-up reused the prefix, no answer was cut, and the three tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
 
 Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as the first plain start on both files. Without any GLP, a prompt that continues saved state gave different text than one read fresh, three of three on Q4_K_M; that is traced separately. Restored from disk after a restart it gave exactly the text of the one kept in memory, three of three. On NVFP4, one long conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
 

@@ -33,10 +33,11 @@ struct Published {
 }
 
 const PUBLISHED: &[Published] = &[
-    // grenforcer/Kintsugi-Inkling-2-Mini-control-vector (Apache-2.0). Engine
-    // v1.0.2 de9d7a669, src/models/inkling2.cpp: `il` counts every pass from 0,
-    // and `build_cvec(cur, il)` goes right before `cb(cur, "l_out", il)`, after
-    // the experts' output joined the residual. `--cvec-mode project` at the
+    // grenforcer/Kintsugi-Inkling-2-Mini-control-vector (Apache-2.0). In its
+    // engine (v1.0.2 de9d7a669, src/models/inkling2.cpp) `il` counts every pass
+    // from 0. That release never applies a vector to Inkling; the model card has
+    // the user add `cur = build_cvec(cur, il)` right before `cb(cur, "l_out", il)`,
+    // after the experts' output joined the residual. `--cvec-mode project` at the
     // card's 0.6 is `h -= 0.6 (h.v) v`; the directions have length 1.
     Published {
         sha256: "025f862925385fefeefc9cf6e1dbc48d04f5405bfa9d10f98ca6d7c4c47fd1cb",
