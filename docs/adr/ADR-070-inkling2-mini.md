@@ -517,6 +517,26 @@ The quality rule for this kernel, fixed before the measurement, was missed. It a
 
 The previous kernel misses the 1% too. One prose position carries the prose result: its KL goes from 0.012 to 0.938; without it the means are 0.00348 and 0.00335. A replay of that position and 20 others with both kernels, both histories and exact F64 arithmetic showed no fault in the kernel: 0.028% (previous) and 0.038% (tensor units) of its output values differ from the exact ones, by at most 0.0004 and 0.0005 of a visit's result. At that position the outcome follows the history written before it, not the kernel that reads it: small differences there change which experts are picked. The kernel was accepted on this evidence, not on the rule.
 
+Attention and blends while reading: the kernels for tiles of up to 1,024 rows keep queries, scores, weights and sums in the registers of the tensor units instead of threadgroup memory. One SIMD group takes 16 rows by 32 keys. Global and local attention are separate kernels, and the number of blended sources is fixed when a kernel is built. Apple does not promise which elements of a cooperative tensor a SIMD lane holds, so a small kernel checks it on the GPU at start; if it differs, prompts are read with the narrow tiles. In a stand-alone test global attention at 87K went from 32.5 to 11.5 ms per visit and local attention from 0.49 to 0.40 ms.
+
+| Seconds to first token, M5 Ultra, single reads, no cache | before | now | mlx-serve 26.12.6 |
+|---|---:|---:|---:|
+| about 1,150 tokens | 0.49 | 0.49 | 0.23 |
+| about 10,000 tokens | 3.17 | 3.11 | 1.29 to 1.31 (9,657 and 9,771 tokens) |
+| 62,382 to 63,543 tokens | not measured | 19.4 to 19.8 | 10.0 to 10.2 |
+| 86,626 to 88,524 tokens | 35.4 | 28.2 to 28.9 | 15.2 to 15.6 |
+
+Reading is still slower than mlx-serve at every length.
+
+Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand-alone outputs kept their bits, and the largest difference from exact F64 values stayed the same (0.010 to 0.023). The down projection of the message gate changes by at most 1.3e-6 relative. The other blends keep their bits. Against llama.cpp with 512-token batches on the texts above, 512 positions each of code and prose:
+
+| | mean KL before | now | 95% interval of the change | different top token |
+|---|---:|---:|---:|---:|
+| 24K context | 0.00336 | 0.00302 | -0.00078 to 0.00010 | 19, now 13 of 1,024 |
+| 2K context | 0.00422 | 0.00373 | -0.00100 to 0.00001 | 33, now 34 of 1,024 |
+
+No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.

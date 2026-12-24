@@ -11,77 +11,160 @@ using namespace mpp::tensor_ops;
 #pragma METAL fp math_mode(safe)
 
 struct InkTile {
-    uint start, rows, capacity, global_mode;
+    uint start, rows, capacity;
 };
-constant int ITA_Q = 32, ITA_C = 64, ITA_D = 128, ITA_W = 1024;
-constant int ITA_AGES = ITA_Q + ITA_C; // one spare column keeps it even
+constant int ITA_Q = 16, ITA_C = 32, ITA_D = 128, ITA_W = 1024;
+constant float ITA_NEVER = -FLT_MAX; // below every BF16 score, so its weight is zero
 #define ITA_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
 inline float ita_b(float x) { return float(bfloat(x)); }
 // On the bits, so that no compile option can remove the test.
 inline bool ita_bad(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u; }
 
-// One head of 32 consecutive queries against 64 keys per step.
-// q, k and v are allocated in whole blocks: a last partial block reads
+// Attention of one head for 16 consecutive queries, read 32 keys at a time by
+// one SIMD group that keeps queries, scores and weights in its registers.
+//
+// Every lane holds the same part of a 16-row tile: rows `ita_row` and
+// `ita_row + 8`, and of every 16 columns the four from `ita_column` on. Element
+// i lies in the second row when i & 4 is set. inkling_tile_layout tests this.
+inline short ita_row(ushort lane) { return ((lane >> 2) & 4) | ((lane >> 1) & 3); }
+inline short ita_column(ushort lane) { return (((lane >> 2) & 2) | (lane & 1)) * 4; }
+inline short ita_column(ushort lane, int i) { return (i / 8) * 16 + ita_column(lane) + i % 4; }
+inline float ita_row_max(float x) {
+    x = max(x, simd_shuffle_xor(x, 1));
+    return max(x, simd_shuffle_xor(x, 8));
+}
+inline float ita_row_sum(float x) {
+    x += simd_shuffle_xor(x, 1);
+    return x + simd_shuffle_xor(x, 8);
+}
+
+typedef matmul2d<matmul2d_descriptor(ITA_Q, ITA_C, ITA_D, false, true, false,
+    matmul2d_descriptor::mode::multiply), execution_simdgroup> ita_dots;
+typedef matmul2d<matmul2d_descriptor(ITA_Q, ITA_D, ITA_C, false, false, false,
+    matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> ita_blend;
+typedef dextents<int32_t, 2> ita_shape;
+typedef tensor<device bfloat, ita_shape, tensor_inline> ita_plane;
+
+struct ita_rows {
+    int row[2];
+    bool filled[2];
+    float peak[2], total[2];
+    float4 states[2][4];
+};
+// Keys base..base + 32, of which those before `at` were read already.
+// Position 0 of the buffer is position `origin` of the history.
+struct ita_block {
+    int base, at, origin;
+    bool ring, own;
+};
+
+// The functions that take registers of the tensor units must be inlined: as a
+// call, the compiler of macOS 27.2 gave wrong values.
+//
+// One block for both rows of the lane. FAR: a full block past the last learned
+// distance, which needs no mask and no bias.
+template <bool FAR, bool GLOBAL, typename Query, typename Sum>
+METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread Query &query,
+        thread Sum &acc, thread ita_rows &rows, device bfloat *k, device bfloat *v,
+        device const bfloat *table, const ita_block b, const int start, const ushort lane) {
+    const array<int, 2> across = {1, 1024};
+    ita_plane keys(k + b.base * 1024, ita_shape(ITA_D, ITA_C), across);
+    ita_plane values(v + b.base * 1024, ita_shape(ITA_D, ITA_C), across);
+    auto score = dots.template get_destination_cooperative_tensor<Query, ita_plane, float>();
+    dots.run(query, keys, score);
+    float top[2] = {ITA_NEVER, ITA_NEVER}, shrink[2], sum[2] = {0, 0};
+    ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) {
+        const int r = (i >> 2) & 1;
+        float x = ita_b(ita_b(score[i]) * 0.08838834764831845f);
+        if (!FAR) {
+            const int c = b.base + ita_column(lane, i), pos = start + rows.row[r];
+            int age = pos - (b.origin + c);
+            bool live = rows.filled[r] && c >= b.at;
+            if (b.ring) {
+                age &= ITA_W - 1;
+                live = live && pos - age < start && pos - age >= 0;
+            } else {
+                live = live && age >= 0 && (b.own || c < start) && (GLOBAL || age < ITA_W);
+            }
+            if (live && age < ITA_W) {
+                float bias = 0;
+                ITA_UNROLL (int j = 0; j < 16; ++j)
+                    bias += rows.states[r][j / 4][j % 4] * float(table[j * ITA_W + age]);
+                x = ita_b(x + ita_b(bias));
+            }
+            x = live ? x : ITA_NEVER;
+        }
+        score[i] = x;
+        top[r] = max(top[r], x);
+    }
+    ITA_UNROLL (int r = 0; r < 2; ++r) {
+        top[r] = ita_row_max(top[r]);
+        const bool moved = top[r] > rows.peak[r] + 16.0f;
+        shrink[r] = moved ? fast::exp(rows.peak[r] - top[r]) : 1.0f;
+        rows.peak[r] = moved ? top[r] : rows.peak[r];
+    }
+    auto weight = dots.template get_destination_cooperative_tensor<Query, ita_plane, bfloat>();
+    ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) {
+        const int r = (i >> 2) & 1;
+        const float e = fast::exp(score[i] - rows.peak[r]);
+        weight[i] = bfloat(e);
+        sum[r] += e;
+    }
+    ITA_UNROLL (int r = 0; r < 2; ++r)
+        rows.total[r] = rows.total[r] * shrink[r] + ita_row_sum(sum[r]);
+    ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) acc[i] *= shrink[(i >> 2) & 1];
+    auto left = blend.template get_left_input_cooperative_tensor<bfloat, bfloat, float>(weight);
+    blend.run(left, values, acc);
+}
+
+// q, rel, k and v are allocated in whole blocks: a last partial block reads
 // finite padding, which the position mask gives weight zero. A rollback
 // zeroes what it leaves behind the end of the history for that reason.
-kernel void inkling_tile_attention(
-        constant InkTile &p [[buffer(0)]],
-        device bfloat *q [[buffer(1)]], device bfloat *rel [[buffer(2)]],
-        device const bfloat *table [[buffer(3)]],
-        device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],
-        device bfloat *prior_k [[buffer(6)]], device bfloat *prior_v [[buffer(7)]],
-        device bfloat *k [[buffer(8)]], device bfloat *v [[buffer(9)]],
-        device float *out [[buffer(10)]],
-        uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int per = ITA_Q / 8;
-    const int head = g.x, first = g.y * ITA_Q, rows = p.rows, start = p.start;
-    const int tid = sg * 32 + lane;
-    const bool global = p.global_mode != 0;
-    threadgroup float store[ITA_Q * ITA_D]; // scores in the loop, then the result
-    threadgroup bfloat probability[ITA_Q * ITA_C];
-    threadgroup bfloat profile[16 * ITA_AGES];
-    threadgroup bfloat bias[ITA_Q * ITA_AGES];
-    threadgroup float scale[ITA_Q];
-    threadgroup int moved[8]; // last step that rescaled, by SIMD group
+template <bool GLOBAL>
+METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const bfloat *rel,
+        device const bfloat *table, device const float *sink, device const float *gate,
+        device bfloat *prior_k, device bfloat *prior_v, device bfloat *k, device bfloat *v,
+        device float *out, const int head, const int first, const ushort lane) {
+    const int count = p.rows, start = p.start;
+    if (first >= count) return;
+    ita_dots dots;
+    ita_blend blend;
+    auto query = dots.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    query.load(ita_plane(q + (first * 24 + head) * ITA_D, ita_shape(ITA_D, ITA_Q),
+        array<int, 2>({1, 24 * ITA_D})));
+    typedef remove_addrspace_t<decltype(query)> Query;
+    typedef remove_addrspace_t<decltype(blend.template get_left_input_cooperative_tensor<
+        bfloat, bfloat, float>(declval<thread decltype(dots.template
+            get_destination_cooperative_tensor<Query, ita_plane, bfloat>()) &>()))> Left;
+    auto acc = blend.template get_destination_cooperative_tensor<Left, ita_plane, float>();
+    ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) acc[i] = 0.0f;
 
-    q += (first * 24 + head) * ITA_D;
-    rel += (first * 24 + head) * 16;
-    const int kv = (head / 3) * ITA_D;
-    float peak[per], total[per];
-    ITA_UNROLL (int j = 0; j < per; ++j) {
-        const int row = first + j * 8 + sg;
-        peak[j] = row < rows ? ita_b(sink[row * 24 + head]) : 0.0f;
-        total[j] = 1.0f; // the sink's own term
+    ita_rows rows;
+    ITA_UNROLL (int r = 0; r < 2; ++r) {
+        rows.row[r] = first + ita_row(lane) + r * 8;
+        rows.filled[r] = rows.row[r] < count;
+        const int at = (rows.filled[r] ? rows.row[r] : first) * 24 + head;
+        rows.peak[r] = ita_b(sink[at]);
+        rows.total[r] = 1.0f; // the sink's own term
+        ITA_UNROLL (int i = 0; i < 4; ++i)
+            rows.states[r][i] = float4(((device const bfloat4 *)(rel + at * 16))[i]);
     }
 
-    auto tq = tensor(q, dextents<int32_t, 2>(ITA_D, ITA_Q), array<int, 2>({1, 24 * ITA_D}));
-    auto tr = tensor(rel, dextents<int32_t, 2>(16, ITA_Q), array<int, 2>({1, 24 * 16}));
-    auto tt = tensor(profile, dextents<int32_t, 2>(ITA_AGES, 16));
-    auto tb = tensor(bias, dextents<int32_t, 2>(ITA_AGES, ITA_Q));
-    auto ts = tensor(store, dextents<int32_t, 2>(ITA_C, ITA_Q));
-    auto tp = tensor(probability, dextents<int32_t, 2>(ITA_C, ITA_Q));
-    matmul2d<matmul2d_descriptor(ITA_Q, ITA_C, ITA_D, false, true, false,
-        matmul2d_descriptor::mode::multiply), execution_simdgroups<8>> dots;
-    matmul2d<matmul2d_descriptor(ITA_Q, ITA_AGES, 16, false, false, false,
-        matmul2d_descriptor::mode::multiply), execution_simdgroups<8>> profiles;
-    matmul2d<matmul2d_descriptor(ITA_Q, ITA_D, ITA_C, false, false, false,
-        matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<8>> blend;
-    auto tv0 = tensor(v, dextents<int32_t, 2>(ITA_D, ITA_C), array<int, 2>({1, 1024}));
-    auto acc = blend.template get_destination_cooperative_tensor<decltype(tp), decltype(tv0), float>();
-    ITA_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
-        if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    if (lane == 0) moved[sg] = -1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const int low = start + first, high = start + min(first + ITA_Q, rows) - 1;
-    int step = 0;
-    for (int part = 0; part < 2; ++part) {
+    const int kv = (head / 3) * ITA_D;
+    const int low = start + first, high = start + min(first + ITA_Q, count) - 1;
+    int at = 0;
+    if (GLOBAL) {
+        const int far = min(start, low - ITA_W + 1);
+        for (; at + ITA_C <= far; at += ITA_C)
+            ita_step<true, true>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv, table,
+                {at, at, 0, false, false}, start, lane);
+    }
+    for (int part = 0; part < 2; ++part, at = 0) {
         // The ring's slots stay in slot order; age comes from the slot.
-        const bool ring = part == 0 && !global;
-        const int length = part ? high - start + 1 : (global ? start : min(start, ITA_W));
-        for (int at = 0; at < length; at += ITA_C, ++step) {
+        const bool ring = part == 0 && !GLOBAL;
+        const int length = part ? high - start + 1 : (GLOBAL ? start : min(start, ITA_W));
+        for (; at < length; at += ITA_C) {
             // Never read past the end of a history that is not whole blocks.
             const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
             const int origin = part ? start : 0;
@@ -90,145 +173,142 @@ kernel void inkling_tile_attention(
                 const int back = last >= base && last < base + ITA_C ? 0
                     : (last - (base + ITA_C - 1)) & (ITA_W - 1);
                 if (low - (start - 1 - back) >= ITA_W) continue;
-            } else if (!global && low - (origin + base + ITA_C - 1) >= ITA_W) {
+            } else if (!GLOBAL && low - (origin + base + ITA_C - 1) >= ITA_W) {
                 continue;
             }
-            // Column c of the profile is the age `youngest + c`.
-            const int youngest = low - (origin + base + ITA_C - 1);
-            const bool near = ring || youngest < ITA_W;
-            if (near) {
-                for (int i = tid; i < 16 * ITA_AGES; i += 256) {
-                    const int age = youngest + i % ITA_AGES;
-                    const bool inside = ring || (age >= 0 && age < ITA_W);
-                    profile[i] = inside ? table[(i / ITA_AGES) * ITA_W + (age & (ITA_W - 1))] : bfloat(0);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                profiles.run(tr, tt, tb);
-            }
-            auto tk = tensor((part ? k : prior_k) + base * 1024 + kv,
-                dextents<int32_t, 2>(ITA_D, ITA_C), array<int, 2>({1, 1024}));
-            dots.run(tq, tk, ts);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            ITA_UNROLL (int j = 0; j < per; ++j) {
-                const int local = j * 8 + sg, row = first + local, pos = start + row;
-                float s[2];
-                float m = -INFINITY;
-                ITA_UNROLL (int i = 0; i < 2; ++i) {
-                    const int c = i * 32 + lane;
-                    int age = pos - (origin + base + c);
-                    bool live = row < rows && c + base >= at;
-                    if (ring) {
-                        age &= ITA_W - 1;
-                        live = live && pos - age < start && pos - age >= 0;
-                    } else {
-                        live = live && age >= 0 && (part || base + c < start) && (global || age < ITA_W);
-                    }
-                    float x = ita_b(ita_b(store[local * ITA_C + c]) * 0.08838834764831845f);
-                    if (near) x += float(bias[local * ITA_AGES + local + ITA_C - 1 - c]);
-                    s[i] = live ? ita_b(x) : -INFINITY;
-                    m = max(m, s[i]);
-                }
-                m = simd_max(m);
-                float shrink = 1.0f;
-                if (m > peak[j] + 16.0f) {
-                    shrink = precise::exp(peak[j] - m);
-                    peak[j] = m;
-                    if (lane == 0) moved[sg] = step;
-                }
-                float sum = 0;
-                ITA_UNROLL (int i = 0; i < 2; ++i) {
-                    const float e = precise::exp(s[i] - peak[j]);
-                    probability[local * ITA_C + i * 32 + lane] = bfloat(e);
-                    sum += e;
-                }
-                total[j] = total[j] * shrink + simd_sum(sum);
-                if (lane == 0) scale[local] = shrink;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_any(moved[lane & 7] == step)) {
-                ITA_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
-                    if (acc.is_valid_element(i)) acc[i] *= scale[acc.get_multidimensional_index(i)[1]];
-            }
-            auto tv = tensor((part ? v : prior_v) + base * 1024 + kv,
-                dextents<int32_t, 2>(ITA_D, ITA_C), array<int, 2>({1, 1024}));
-            blend.run(tp, tv, acc);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
+                (part ? v : prior_v) + kv, table, {base, at, origin, ring, part == 1}, start, lane);
         }
     }
 
-    ITA_UNROLL (int j = 0; j < per; ++j)
-        if (lane == 0) scale[j * 8 + sg] = 1.0f / total[j];
-    auto result = tensor(store, dextents<int32_t, 2>(ITA_D, ITA_Q));
-    acc.store(result);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = tid; i < ITA_Q * ITA_D; i += 256) {
-        const int local = i / ITA_D, row = first + local;
-        if (row >= rows) break;
-        const uint to = (row * 24 + head) * ITA_D + i % ITA_D;
+    const float scale[2] = {1.0f / rows.total[0], 1.0f / rows.total[1]};
+    ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) {
+        const int r = (i >> 2) & 1;
+        if (!rows.filled[r]) continue;
+        const int to = (rows.row[r] * 24 + head) * ITA_D + ita_column(lane, i);
         const float sigmoid = 1.0f / (1.0f + precise::exp(-ita_b(gate[to])));
-        out[to] = ita_b(ita_b(store[i] * scale[local]) * sigmoid);
+        out[to] = ita_b(ita_b(acc[i] * scale[r]) * sigmoid);
     }
+}
+
+// Four SIMD groups take 64 rows of one head. One kernel with both cases takes
+// twice as long.
+#define ITA_KERNEL(NAME, GLOBAL)                                                                   \
+kernel void NAME(                                                                                  \
+        constant InkTile &p [[buffer(0)]],                                                         \
+        device bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],                    \
+        device const bfloat *table [[buffer(3)]],                                                  \
+        device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],            \
+        device bfloat *prior_k [[buffer(6)]], device bfloat *prior_v [[buffer(7)]],                \
+        device bfloat *k [[buffer(8)]], device bfloat *v [[buffer(9)]],                            \
+        device float *out [[buffer(10)]],                                                          \
+        uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],       \
+        ushort sg [[simdgroup_index_in_threadgroup]]) {                                            \
+    ita_attend<GLOBAL>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,                  \
+        g.x, int(g.y) * 64 + sg * ITA_Q, lane);                                                    \
+}
+ITA_KERNEL(inkling_tile_global, true)
+ITA_KERNEL(inkling_tile_local, false)
+
+// How many elements of the attention's tiles a lane does not find where
+// ita_row and ita_column say.
+kernel void inkling_tile_layout(
+        device atomic_uint *wrong [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]]) {
+    ita_dots dots;
+    ita_blend blend;
+    auto score = dots.template get_destination_cooperative_tensor<ita_plane, ita_plane, float>();
+    auto value = blend.template get_destination_cooperative_tensor<ita_plane, ita_plane, float>();
+    // The layout may depend on the type of the elements.
+    auto weight = dots.template get_destination_cooperative_tensor<ita_plane, ita_plane, bfloat>();
+    uint count = score.get_capacity() != ITA_C / 2 || value.get_capacity() != ITA_D / 2
+        || weight.get_capacity() != ITA_C / 2;
+    for (int i = 0; i < ITA_D / 2; ++i) {
+        const int column = ita_column(lane, i), row = ita_row(lane) + ((i >> 2) & 1) * 8;
+        const auto a = value.get_multidimensional_index(i);
+        count += a[0] != column || a[1] != row;
+        if (i >= ITA_C / 2) continue;
+        const auto b = score.get_multidimensional_index(i);
+        const auto c = weight.get_multidimensional_index(i);
+        count += b[0] != column || b[1] != row || c[0] != column || c[1] != row;
+    }
+    atomic_fetch_add_explicit(wrong, count, memory_order_relaxed);
 }
 
 constant uint ITW = 2304;
 struct InkRows {
-    uint rows, sources, queries, width, columns;
+    uint rows, sources, query, width, columns;
 };
 
-inline float ita_group(float x, threadgroup float *t, uint tid) {
-    x = simd_sum(x);
-    if (tid % 32 == 0) t[tid / 32] = x;
+// Sums over the threadgroup's 256 lanes, all N at once.
+template <int N>
+METAL_FUNC void ita_group(thread float (&x)[N], threadgroup float *t, uint tid) {
+    ITA_UNROLL (int i = 0; i < N; ++i) {
+        x[i] = simd_sum(x[i]);
+        if (tid % 32 == 0) t[i * 8 + tid / 32] = x[i];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float y = simd_sum(tid % 32 < 8 ? t[tid % 32] : 0.0f);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return y;
+    ITA_UNROLL (int i = 0; i < N; ++i)
+        x[i] = simd_sum(tid % 32 < 8 ? t[i * 8 + tid % 32] : 0.0f);
 }
-inline float ita_scale(float squares, threadgroup float *t, uint tid) {
-    return precise::rsqrt(ita_group(squares, t, tid) / float(ITW) + 1e-6f);
-}
+inline float ita_scale(float squares) { return precise::rsqrt(squares / float(ITW) + 1e-6f); }
 
-// Softmax blend of the RMS-normalized sources of one row, for each query.
-kernel void inkling_tile_mix(
-        constant InkRows &p [[buffer(0)]],
-        device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],
-        device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],
-        device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],
-        device float2 *stats [[buffer(7)]], device float *dest [[buffer(8)]],
-        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    if (row >= p.rows || p.sources > 5) return;
-    threadgroup float t[8];
-    device const float *planes[5] = {a, b, c, d, e};
-    float x[5][9], scale[5];
-    for (uint j = 0; j < p.sources; ++j) {
-        float squares = 0;
-        for (uint i = 0; i < 9; ++i) {
+// Softmax blend of the RMS-normalized sources of one row for query `p.query`.
+// The number of sources is fixed when the kernel is built: with a count read at
+// run time the same work takes twice as long.
+template <int N>
+METAL_FUNC void ita_mix(constant InkRows &p, thread device const float *(&planes)[5],
+        device const float *query, device float2 *stats, device float *dest, uint row, uint tid,
+        threadgroup float *t) {
+    float x[N][9], scale[N], score[N];
+    ITA_UNROLL (int j = 0; j < N; ++j) {
+        scale[j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
             x[j][i] = planes[j][row * ITW + i * 256 + tid];
-            squares += x[j][i] * x[j][i];
+            scale[j] += x[j][i] * x[j][i];
         }
-        scale[j] = ita_scale(squares, t, tid);
     }
-    for (uint q = 0; q < p.queries; ++q) {
-        const uint to = q * p.rows + row;
-        float score[5], peak = -INFINITY, sum = 0;
-        for (uint j = 0; j < p.sources; ++j) {
-            float dot = 0;
-            for (uint i = 0; i < 9; ++i) dot += query[q * ITW + i * 256 + tid] * (x[j][i] * scale[j]);
-            score[j] = ita_group(dot, t, tid);
-            if (tid == 0) stats[to * p.sources + j] = float2(scale[j], score[j]);
-            peak = max(peak, score[j]);
-        }
-        for (uint j = 0; j < p.sources; ++j) {
-            score[j] = precise::exp((score[j] - peak) * (1.0f / 48.0f));
-            sum += score[j];
-        }
-        for (uint i = 0; i < 9; ++i) {
-            float y = 0;
-            for (uint j = 0; j < p.sources; ++j) y = fma(score[j] / sum, x[j][i] * scale[j], y);
-            dest[to * ITW + i * 256 + tid] = y;
-        }
+    ita_group(scale, t, tid);
+    ITA_UNROLL (int j = 0; j < N; ++j) {
+        scale[j] = ita_scale(scale[j]);
+        score[j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i)
+            score[j] += query[p.query * ITW + i * 256 + tid] * (x[j][i] * scale[j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ita_group(score, t, tid);
+    const uint to = p.query * p.rows + row;
+    float peak = -INFINITY, sum = 0;
+    ITA_UNROLL (int j = 0; j < N; ++j) {
+        if (tid == 0) stats[to * N + j] = float2(scale[j], score[j]);
+        peak = max(peak, score[j]);
+    }
+    ITA_UNROLL (int j = 0; j < N; ++j) {
+        score[j] = precise::exp((score[j] - peak) * (1.0f / 48.0f));
+        sum += score[j];
+    }
+    ITA_UNROLL (uint i = 0; i < 9; ++i) {
+        float y = 0;
+        ITA_UNROLL (int j = 0; j < N; ++j) y = fma(score[j] / sum, x[j][i] * scale[j], y);
+        dest[to * ITW + i * 256 + tid] = y;
     }
 }
+#define ITA_MIX(NAME, N)                                                                           \
+kernel void NAME(                                                                                  \
+        constant InkRows &p [[buffer(0)]],                                                         \
+        device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],                  \
+        device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],                  \
+        device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],              \
+        device float2 *stats [[buffer(7)]], device float *dest [[buffer(8)]],                      \
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
+    threadgroup float t[8 * N];                                                                    \
+    device const float *planes[5] = {a, b, c, d, e};                                               \
+    ita_mix<N>(p, planes, query, stats, dest, row, tid, t);                                        \
+}
+ITA_MIX(inkling_tile_mix_1, 1)
+ITA_MIX(inkling_tile_mix_2, 2)
+ITA_MIX(inkling_tile_mix_3, 3)
+ITA_MIX(inkling_tile_mix_4, 4)
+ITA_MIX(inkling_tile_mix_5, 5)
 
 // Normalized state and message side by side, the input of the message gate.
 kernel void inkling_tile_pair(
@@ -236,40 +316,80 @@ kernel void inkling_tile_pair(
         device const float *state [[buffer(1)]], device const float *message [[buffer(2)]],
         device float *pair [[buffer(3)]],
         uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    if (g >= 2 * p.rows) return;
-    threadgroup float t[8];
-    device const float *x = (g & 1 ? message : state) + (g / 2) * ITW;
-    float squares = 0;
-    for (uint i = tid; i < ITW; i += 256) squares += x[i] * x[i];
-    const float scale = ita_scale(squares, t, tid);
-    for (uint i = tid; i < ITW; i += 256) pair[g * ITW + i] = x[i] * scale;
+    if (g >= p.rows) return;
+    threadgroup float t[16];
+    float x[2][9], scale[2] = {0};
+    ITA_UNROLL (uint j = 0; j < 2; ++j) {
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
+            x[j][i] = (j ? message : state)[g * ITW + i * 256 + tid];
+            scale[j] += x[j][i] * x[j][i];
+        }
+    }
+    ita_group(scale, t, tid);
+    ITA_UNROLL (uint j = 0; j < 2; ++j) {
+        const float by = ita_scale(scale[j]);
+        ITA_UNROLL (uint i = 0; i < 9; ++i)
+            pair[(g * 2 + j) * ITW + i * 256 + tid] = x[j][i] * by;
+    }
 }
+
+typedef matmul2d<matmul2d_descriptor(16, 32, 64, false, true, false,
+    matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> ita_product;
+typedef tensor<device float, ita_shape, tensor_inline> ita_floats;
 
 // F32 [rows,width] by BF16 [columns,width] to F32 [rows,columns], without
 // rounding. Both widths are multiples of 64; x is allocated in blocks of 64.
-kernel void inkling_tile_project(
+// `sum` receives 16 rows of 32 columns over blocks `at` to `end` of the width.
+template <typename Sum>
+METAL_FUNC void ita_project(thread ita_product &mm, thread Sum &sum, device float *x,
+        device bfloat *w, const int k, int at, const int end) {
+    ITA_UNROLL (ushort i = 0; i < sum.get_capacity(); ++i)
+        if (sum.is_valid_element(i)) sum[i] = 0.0f;
+    for (; at < end; ++at) {
+        ita_floats tx(x + at * 64, ita_shape(64, 16), array<int, 2>({1, k}));
+        ita_plane tw(w + at * 64, ita_shape(64, 32), array<int, 2>({1, k}));
+        mm.run(tx, tw, sum);
+    }
+}
+
+// Many columns: each of the four SIMD groups makes a tile.
+kernel void inkling_tile_up(
         constant InkRows &p [[buffer(0)]],
         device float *x [[buffer(1)]], device bfloat *w [[buffer(2)]], device float *y [[buffer(3)]],
-        uint group [[threadgroup_position_in_grid]]) {
-    const int across = p.columns / 64;
-    const int first = (group / across) * 32, column = (group % across) * 64;
-    const int k = p.width, n = p.columns;
+        uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const int k = p.width, n = p.columns, tile = group * 4 + sg;
+    const int first = tile / (n / 32) * 16, column = tile % (n / 32) * 32;
     if (first >= int(p.rows)) return;
-    matmul2d<matmul2d_descriptor(32, 64, 64, false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<8>> mm;
-    auto x0 = tensor(x, dextents<int32_t, 2>(64, 32), array<int, 2>({1, k}));
-    auto w0 = tensor(w, dextents<int32_t, 2>(64, 64), array<int, 2>({1, k}));
-    auto acc = mm.template get_destination_cooperative_tensor<decltype(x0), decltype(w0), float>();
-    ITA_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
-        if (acc.is_valid_element(i)) acc[i] = 0.0f;
-    for (int at = 0; at < k; at += 64) {
-        auto tx = tensor(x + first * k + at, dextents<int32_t, 2>(64, 32), array<int, 2>({1, k}));
-        auto tw = tensor(w + column * k + at, dextents<int32_t, 2>(64, 64), array<int, 2>({1, k}));
-        mm.run(tx, tw, acc);
+    ita_product mm;
+    auto sum = mm.template get_destination_cooperative_tensor<ita_floats, ita_plane, float>();
+    ita_project(mm, sum, x + first * k, w + column * k, k, 0, k / 64);
+    ita_floats out(y + first * n + column, ita_shape(32, min(16, int(p.rows) - first)),
+        array<int, 2>({1, n}));
+    sum.store(out);
+}
+
+// Few columns of a wide row would leave most of the GPU idle: eight SIMD
+// groups share the width of a tile and add their parts.
+kernel void inkling_tile_down(
+        constant InkRows &p [[buffer(0)]],
+        device float *x [[buffer(1)]], device bfloat *w [[buffer(2)]], device float *y [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const int k = p.width, n = p.columns, blocks = k / 64;
+    const int first = int(group) / (n / 32) * 16, column = int(group) % (n / 32) * 32;
+    if (first >= int(p.rows)) return;
+    threadgroup float parts[8][16 * 32];
+    ita_product mm;
+    auto sum = mm.template get_destination_cooperative_tensor<ita_floats, ita_plane, float>();
+    ita_project(mm, sum, x + first * k, w + column * k, k, blocks * sg / 8, blocks * (sg + 1) / 8);
+    auto part = tensor(parts[sg], ita_shape(32, 16));
+    sum.store(part);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int row = sg; row < 16 && first + row < int(p.rows); row += 8) {
+        float total = 0;
+        ITA_UNROLL (int i = 0; i < 8; ++i) total += parts[i][row * 32 + lane];
+        y[(first + row) * n + column + lane] = total;
     }
-    auto ty = tensor(y + first * n + column,
-        dextents<int32_t, 2>(64, min(32, int(p.rows) - first)), array<int, 2>({1, n}));
-    acc.store(ty);
 }
 
 // The learned RMS norm, after the message gate when there is a message.
@@ -282,9 +402,9 @@ kernel void inkling_tile_norm(
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (row >= p.rows) return;
     threadgroup float t[8];
-    float x[9], squares = 0;
+    float x[9], squares[1] = {0};
     bool bad = false;
-    for (uint i = 0; i < 9; ++i) {
+    ITA_UNROLL (uint i = 0; i < 9; ++i) {
         const uint at = row * ITW + i * 256 + tid;
         x[i] = state[at];
         if (p.sources == 2) {
@@ -293,10 +413,11 @@ kernel void inkling_tile_norm(
             bad |= ita_bad(f) || ita_bad(g);
             x[i] = (1.0f - precise::tanh(f)) * x[i] + precise::tanh(g) * message[at];
         }
-        squares += x[i] * x[i];
+        squares[0] += x[i] * x[i];
     }
-    const float scale = ita_scale(squares, t, tid);
-    for (uint i = 0; i < 9; ++i) {
+    ita_group(squares, t, tid);
+    const float scale = ita_scale(squares[0]);
+    ITA_UNROLL (uint i = 0; i < 9; ++i) {
         const float y = ita_b((x[i] * scale) * float(gamma[i * 256 + tid]));
         bad |= ita_bad(y);
         dest[row * ITW + i * 256 + tid] = bfloat(y);

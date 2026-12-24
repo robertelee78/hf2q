@@ -12,13 +12,22 @@ const SHADER: &str = include_str!("wide.metal");
 /// Tensor operands are read in whole blocks of rows.
 pub(super) const BLOCK: usize = 64;
 
-const KERNELS: [&str; 5] = [
-    "inkling_tile_attention",
-    "inkling_tile_mix",
+const ATTENTION: [&str; 2] = ["inkling_tile_local", "inkling_tile_global"];
+/// By the number of sources, from one on.
+const MIX: [&str; 5] = [
+    "inkling_tile_mix_1",
+    "inkling_tile_mix_2",
+    "inkling_tile_mix_3",
+    "inkling_tile_mix_4",
+    "inkling_tile_mix_5",
+];
+const GATE: [&str; 4] = [
     "inkling_tile_pair",
-    "inkling_tile_project",
+    "inkling_tile_down",
+    "inkling_tile_up",
     "inkling_tile_norm",
 ];
+const LAYOUT: &str = "inkling_tile_layout";
 
 /// Whether this host can run the kernels. The probe covers both a compiler
 /// without the tensor headers and a GPU outside the Metal 4 family. The
@@ -28,7 +37,8 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
     if !flash_attn_prefill_tensor_available(r, d, 256)? {
         return Ok(false);
     }
-    let built = KERNELS.iter().try_for_each(|&name| -> Result<()> {
+    let mut kernels = ATTENTION.iter().chain(&MIX).chain(&GATE).chain([&LAYOUT]);
+    let built = kernels.try_for_each(|&name| -> Result<()> {
         r.try_register_source(name, SHADER)?;
         let pipeline = r.get_pipeline(name, d.metal_device())?;
         ensure!(
@@ -40,12 +50,32 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
         );
         Ok(())
     });
+    let built = built.and_then(|()| layout(r, d));
     if let Err(error) = &built {
         eprintln!(
             "Inkling: long prompts are read slowly here, the fast kernels do not build: {error:#}"
         );
     }
     Ok(built.is_ok())
+}
+
+/// The attention keeps its tiles in registers and has to know which elements
+/// a SIMD lane holds. Metal does not promise that, so the GPU is asked.
+fn layout(r: &mut KernelRegistry, d: &MlxDevice) -> Result<()> {
+    let wrong = alloc(d, DType::U32, &[1])?;
+    let mut e = d.command_encoder()?;
+    e.encode_threadgroups_with_args(
+        r.get_pipeline(LAYOUT, d.metal_device())?,
+        &[(0, KernelArg::Buffer(&wrong))],
+        MTLSize::new(1, 1, 1),
+        MTLSize::new(32, 1, 1),
+    );
+    e.commit_and_wait()?;
+    ensure!(
+        wrong.as_slice::<u32>()?[0] == 0,
+        "this GPU orders the registers of its tensor units in another way"
+    );
+    Ok(())
 }
 
 /// A zeroed plane whose storage, but not its shape, is padded to a block.
@@ -58,6 +88,7 @@ pub(super) fn padded(d: &MlxDevice, ty: DType, shape: &[usize]) -> Result<MlxBuf
 }
 
 // The caller orders the dispatch against others with barriers.
+#[allow(clippy::too_many_arguments)]
 fn encode<P: bytemuck::Pod>(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
@@ -66,6 +97,7 @@ fn encode<P: bytemuck::Pod>(
     params: &P,
     buffers: &[&MlxBuffer],
     groups: [usize; 2],
+    threads: u64,
 ) -> Result<()> {
     r.try_register_source(name, SHADER)?;
     let pipeline = r.get_pipeline(name, d.metal_device())?;
@@ -75,7 +107,7 @@ fn encode<P: bytemuck::Pod>(
         pipeline,
         &args,
         MTLSize::new(groups[0] as u64, groups[1] as u64, 1),
-        MTLSize::new(256, 1, 1),
+        MTLSize::new(threads, 1, 1),
     );
     Ok(())
 }
@@ -86,7 +118,6 @@ pub(super) struct History {
     pub(super) start: u32,
     pub(super) rows: u32,
     pub(super) capacity: u32,
-    pub(super) global: u32,
 }
 
 /// Buffers in kernel order: query, relative, profile table, sink, gate, prior
@@ -96,15 +127,17 @@ pub(super) fn attention(
     r: &mut KernelRegistry,
     d: &MlxDevice,
     history: History,
+    global: bool,
     buffers: &[&MlxBuffer; 10],
 ) -> Result<()> {
     ensure!(
         history.capacity as usize >= BLOCK,
         "history shorter than one block"
     );
-    let groups = [24, (history.rows as usize).div_ceil(32)];
+    let groups = [24, (history.rows as usize).div_ceil(64)];
+    let name = ATTENTION[usize::from(global)];
     e.memory_barrier();
-    encode(e, r, d, "inkling_tile_attention", &history, buffers, groups)?;
+    encode(e, r, d, name, &history, buffers, groups, 128)?;
     e.memory_barrier();
     Ok(())
 }
@@ -114,7 +147,7 @@ pub(super) fn attention(
 struct Rows {
     rows: u32,
     sources: u32,
-    queries: u32,
+    query: u32,
     width: u32,
     columns: u32,
 }
@@ -124,7 +157,7 @@ impl Rows {
         Self {
             rows: rows as u32,
             sources: sources as u32,
-            queries: 1,
+            query: 0,
             width: 0,
             columns: 0,
         }
@@ -146,11 +179,14 @@ pub(super) fn mix(
     let mut buffers = [sources[0]; 8];
     buffers[..sources.len()].copy_from_slice(sources);
     buffers[5..].copy_from_slice(&[query, stats, dest]);
-    let params = Rows {
-        queries: (query.element_count() / WIDTH) as u32,
-        ..Rows::new(rows, sources.len())
-    };
-    encode(e, r, d, "inkling_tile_mix", &params, &buffers, [rows, 1])?;
+    let name = MIX[sources.len() - 1];
+    for query in 0..(query.element_count() / WIDTH) as u32 {
+        let params = Rows {
+            query,
+            ..Rows::new(rows, sources.len())
+        };
+        encode(e, r, d, name, &params, &buffers, [rows, 1], 256)?;
+    }
     e.memory_barrier();
     Ok(())
 }
@@ -175,6 +211,7 @@ pub(super) fn norm(
         &Rows::new(rows, 1),
         &buffers,
         [rows, 1],
+        256,
     )?;
     e.memory_barrier();
     Ok(())
@@ -205,15 +242,8 @@ pub(super) fn gate(
     let rows = x.shape()[0];
     let params = Rows::new(rows, 2);
     let buffers = [x, message, g.pair];
-    encode(
-        e,
-        r,
-        d,
-        "inkling_tile_pair",
-        &params,
-        &buffers,
-        [2 * rows, 1],
-    )?;
+    let pair = "inkling_tile_pair";
+    encode(e, r, d, pair, &params, &buffers, [rows, 1], 256)?;
     e.memory_barrier();
     let mut project = |e: &mut CommandEncoder, x: &MlxBuffer, w: &MlxBuffer, y: &MlxBuffer| {
         let &[columns, width] = w.shape() else {
@@ -224,8 +254,14 @@ pub(super) fn gate(
             columns: columns as u32,
             ..params
         };
-        let groups = [rows.div_ceil(32) * (columns / 64), 1];
-        encode(e, r, d, "inkling_tile_project", &params, &[x, w, y], groups)
+        let tiles = rows.div_ceil(16) * (columns / 32);
+        let (name, groups, threads) = if width > columns {
+            ("inkling_tile_down", tiles, 256)
+        } else {
+            ("inkling_tile_up", tiles.div_ceil(4), 128)
+        };
+        let buffers = [x, w, y];
+        encode(e, r, d, name, &params, &buffers, [groups, 1], threads)
     };
     project(e, g.pair, g.weights[0], g.mid)?;
     e.memory_barrier();
@@ -233,7 +269,8 @@ pub(super) fn gate(
     project(e, g.mid, g.weights[2], g.gain)?;
     e.memory_barrier();
     let buffers = [x, gamma, dest, status, message, g.forget, g.gain];
-    encode(e, r, d, "inkling_tile_norm", &params, &buffers, [rows, 1])?;
+    let norm = "inkling_tile_norm";
+    encode(e, r, d, norm, &params, &buffers, [rows, 1], 256)?;
     e.memory_barrier();
     Ok(())
 }
