@@ -18,7 +18,8 @@ static inline float group_sum(float part, threadgroup float *cells, uint tid) {
     return s;
 }
 
-// a & 1: first add the pending branch to the streams. a & 2: normalize.
+// a & 1: first add the pending branch to the streams. a & 2: normalize. The
+// normalized rows are in the order of the streams, for q4_low.
 kernel void q4_streams(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -39,24 +40,27 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
     if (!(p.a & 2)) return;
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j)
-        norm[at + j * 256] = v[j] * inv * w[g.x * 2048 + tid + j * 256];
+        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = v[j] * inv * w[g.x * 2048 + tid + j * 256];
 }
 
-// a: 260 with the four injection rows, 256 without.
+// Add the products of the four streams. a: 260 with the four injection rows,
+// 256 without.
 kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *low [[buffer(2)]], device float *coeff [[buffer(3)]],
                    uint2 i [[thread_position_in_grid]]) {
-    float z = x[i.y * p.a + i.x] * 0.25f;
+    float z = 0;
+    for (uint s = 0; s < 4; ++s) z += x[(s * p.rows + i.y) * p.a + i.x];
+    z *= 0.25f;
     if (i.x < 256) low[i.y * 256 + i.x] = silu(z);
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
-kernel void q4_mix(device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
+kernel void q4_mix(constant Params &p [[buffer(0)]],
+                   device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
                    device float *out [[buffer(3)]], uint2 i [[thread_position_in_grid]]) {
     float sum = 0;
     for (uint s = 0; s < 4; ++s) {
-        uint j = (i.y * 4 + s) * 2048 + i.x;
-        sum += logistic(up[j]) * norm[j];
+        sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * norm[(s * p.rows + i.y) * 2048 + i.x];
     }
     out[i.y * 2048 + i.x] = sum * 0.25f;
 }

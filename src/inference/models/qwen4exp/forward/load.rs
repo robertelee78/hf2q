@@ -39,6 +39,13 @@ impl Lin {
         decode_ggml_to_f32(&self.data.as_slice()?[row * n..][..n], self.ty, out)?;
         Ok(())
     }
+
+    /// The columns of one residual stream; see `by_stream`.
+    pub fn stream(&self, stream: usize) -> Self {
+        let size = bytes(self.ty, self.rows, self.width);
+        let n = size / self.data.dtype().size_of();
+        Self { data: self.data.slice_view((stream * size) as u64, n), ..*self }
+    }
 }
 
 /// One projection of every expert.
@@ -210,6 +217,23 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
     })
 }
 
+/// A matrix that reads all residual streams, as four matrices of one stream
+/// each. It takes the place of the stored one.
+fn by_stream(device: &MlxDevice, full: Lin) -> Result<Lin> {
+    let width = full.width / 4;
+    let part = bytes(full.ty, 1, width);
+    let size = 4 * full.rows * part;
+    let kind = full.data.dtype();
+    let mut data = device.alloc_buffer(size, kind, vec![size / kind.size_of()])?;
+    let from: &[u8] = full.data.as_slice()?;
+    let to = data.as_mut_slice::<u8>()?;
+    for (i, part) in from[..size].chunks_exact(part).enumerate() {
+        let at = (i % 4 * full.rows + i / 4) * part.len();
+        to[at..][..part.len()].copy_from_slice(part);
+    }
+    Ok(Lin { data, width, ..full })
+}
+
 const SKETCH: GgmlType = GgmlType::Q3_K;
 
 /// A small copy of the output matrix. A draft reads it instead of the full
@@ -326,7 +350,12 @@ impl Source {
                     matrices: part
                         .matrices
                         .iter()
-                        .map(|m| Ok((m.key, matrix(part.file, device, m)?)))
+                        .map(|m| {
+                            let lin = matrix(part.file, device, m)?;
+                            // No other matrix is that wide, only vectors.
+                            let all = m.rows > 1 && m.width == 4 * 2048;
+                            Ok((m.key, if all { by_stream(device, lin)? } else { lin }))
+                        })
                         .collect::<Result<_>>()?,
                     experts: part
                         .experts
