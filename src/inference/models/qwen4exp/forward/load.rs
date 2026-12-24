@@ -280,7 +280,7 @@ impl Source {
     }
 
     /// What `load` holds on top of `weight_bytes` when the limit has room for
-    /// it: the small output matrix. 0 when nothing drafts, or when the full
+    /// it: the small output matrix. 0 without a draft block, or when the full
     /// one is no larger.
     pub(crate) fn sketch_bytes(&self) -> Result<usize> {
         let body = layout::body(&self.files)?;
