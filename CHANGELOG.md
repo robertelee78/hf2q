@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Gemma 4 files whose output matrix is not stored in Q6_K, such as Unsloth's UD-IQ2_XXS, answer about 5% faster with one agent and 9% faster with four. The output step no longer needs its own GPU command. The text is the same.
+- Gemma 4 files whose output matrix is not stored in Q6_K, such as Unsloth's UD-IQ2_XXS, answer about 5% faster with one agent and 9% faster with four. The output step no longer needs its own GPU command.
 - Qwen 3.6 mixture-of-experts files that keep small matrices in F32, such as Unsloth's UD-IQ2_M and bartowski's IQ1_M, answer 45-50% faster with one agent and about twice as fast with four, before drafting. hf2q converted those matrices to BF16 for every token; it now uses them as stored, which is also more exact, so text can differ from earlier versions.
 - One agent on a Qwen3.8 27B file decodes faster. A conversation that decodes alone no longer computes padding rows, and a lone drafting conversation checks its draft in 8 rows instead of 32. Text can differ at near-ties when another agent joins or leaves.
 - Qwen3.8 files that mix weight formats, as the common Q4_K_M and Unsloth files do, write faster with the drafter. On an M5 Ultra, one agent on the ggml-org Q4_K_M file went from 117 to 171 tokens per second.
