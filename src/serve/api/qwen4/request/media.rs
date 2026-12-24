@@ -254,13 +254,13 @@ pub(crate) struct Media {
 impl Media {
     pub(super) fn open(
         parts: &[Part<'_>],
-        projector: Option<Projection>,
+        projector: Result<Projection, Option<&str>>,
         caller: &Caller,
     ) -> Result<Self, ApiError> {
         if parts.is_empty() {
             return Ok(Self::default());
         }
-        let projector = projector.ok_or_else(ApiError::no_mmproj_loaded)?;
+        let projector = projector.map_err(ApiError::images_off)?;
         let sources = parts
             .iter()
             .map(|part| {
