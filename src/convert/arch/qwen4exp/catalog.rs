@@ -1,5 +1,4 @@
-//! Source names and outermost-first shapes: Qwen/Qwen4-35B-A3B@c93e56b8
-//! index + all 33 headers (ADR-069 B1). Names, joins, head order and value
+//! Source names and outermost-first shapes of this architecture. GGUF names, joins, head order and value
 //! forms follow the shared qwen4exp layout (llama.cpp 5c9cd370,
 //! conversion/qwen4exp.py), so other engines read hf2q's files and hf2q
 //! reads theirs. `inference::models::qwen4exp::layout` is the inverse.
@@ -16,8 +15,10 @@ use crate::quantize::ggml_quants::{GgmlType, GgufFtype};
 
 type Shape = &'static [usize];
 
-/// The proof checkpoint has its own pinned lock and profile. It shares
-/// every mapping and transform, not admission to the production geometry.
+const DRAFT: &str = "mtp.";
+
+/// The full model, or the small proof model of the ADR-069 oracle, which is
+/// only converted on request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Profile {
     B1,
@@ -244,6 +245,8 @@ impl Mapping {
 
 pub(super) struct Catalog {
     pub profile: Profile,
+    /// Whether the source has the draft (MTP) block.
+    pub draft: bool,
     pub text: Vec<Mapping>,
     pub vision: Vec<Mapping>,
 }
@@ -279,12 +282,26 @@ impl Catalog {
             axis: 1,
             output: Tensor::new(format!("{mtp}.eh_proj.weight"), p.shape(&[2048, 4096], &[16, 32])),
         });
-        let mut catalog = Self { profile: p, text, vision: vision(p)? };
+        let mut catalog = Self { profile: p, draft: true, text, vision: vision(p)? };
         for mapping in catalog.text.iter_mut().chain(&mut catalog.vision) {
             mapping.outputs_mut().iter_mut().for_each(Tensor::choose_store);
             mapping.check_layout()?;
         }
         Ok(catalog)
+    }
+
+    /// The draft block and the vision tower are extras: a source can come
+    /// without either. A part of one is a damaged source.
+    pub fn drop_absent(&mut self, present: impl Fn(&str) -> bool) {
+        let absent = |list: &[Mapping], prefix: &str| !list.iter().flat_map(Mapping::sources)
+            .any(|t| t.name.starts_with(prefix) && present(&t.name));
+        if absent(&self.text, DRAFT) {
+            self.draft = false;
+            self.text.retain(|mapping| !mapping.sources()[0].name.starts_with(DRAFT));
+        }
+        if absent(&self.vision, "") {
+            self.vision.clear();
+        }
     }
 
     /// Choose the types of a quantized file. The projector stays as it is.

@@ -1,189 +1,94 @@
-//! Bounded C1 inspection and retained descriptors for C2. Only conversion
-//! hashes payloads. Exact source profiles share one header/extent validator.
+//! A Qwen4 checkpoint directory. What it is follows from its config, tensor
+//! names, shapes and types; who published it, its file names and its hashes
+//! play no part.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
-use serde::Deserialize;
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::core::bounded_file::{read_bounded_regular_nofollow, StableRegularFile};
-use crate::input::config_parser::qwen4;
 use crate::backends::gguf::types::MetaValue as M;
-use crate::core::qwen4_encoding::{gguf_vocabulary, EOS};
+use crate::convert::source_reader::shards::{real, Shards, INDEX};
+use crate::core::bounded_file::{read_bounded_regular_nofollow, StableRegularFile};
+use crate::core::provenance::source_shard::{compute_source_bundle_sha256, SourceShard};
+use crate::core::qwen4_encoding::{gguf_vocabulary, json_vocabulary, EOS};
 use crate::core::split_artifact::BundleFileRecord;
-use crate::input::hf_download::qwen4::{LOCK, NATIVE_METADATA, REPOSITORY, REVISION};
+use crate::input::config_parser::qwen4;
 
 use super::catalog::{Catalog, Profile};
 use super::layout::Fields;
 
-#[derive(Deserialize)]
-struct Lock {
-    target: Target,
+/// The small files that were used, with their hashes for the receipt.
+struct Small<'a> {
+    root: &'a Path,
+    records: Vec<BundleFileRecord>,
 }
 
-#[derive(Deserialize)]
-struct Target {
-    repo: String,
-    revision: String,
-    files: BTreeMap<String, Member>,
-    headers: BTreeMap<String, Header>,
-}
-
-#[derive(Deserialize)]
-struct Member {
-    size: u64,
-    sha256: Option<String>,
-    lfs_sha256: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Header {
-    header_bytes: usize,
-    header_sha256: String,
-    tensor_bytes: u64,
-}
-
-#[derive(Deserialize)]
-struct Index {
-    weight_map: BTreeMap<String, String>,
-    metadata: IndexMetadata,
-}
-
-#[derive(Deserialize)]
-struct IndexMetadata {
-    // This checkpoint writes an integral byte count as a JSON float.
-    total_size: f64,
-}
-
-#[derive(Deserialize)]
-struct TensorInfo {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [u64; 2],
-}
-
-#[derive(Deserialize)]
-struct Directory {
-    #[serde(default, rename = "__metadata__")]
-    metadata: BTreeMap<String, String>,
-    #[serde(flatten)]
-    tensors: BTreeMap<String, TensorInfo>,
-}
-
-fn check_hash(bytes: &[u8], expected: &str, name: &str) -> Result<()> {
-    ensure!(format!("{:x}", Sha256::digest(bytes)) == expected, "{name}: ADR-069 B1 SHA-256 mismatch");
-    Ok(())
-}
-
-/// Downloads in the Hugging Face cache are links to the files. What a link
-/// leads to is checked by hash like any other source file.
-fn real(root: &Path, name: &str) -> std::path::PathBuf {
-    let path = root.join(name);
-    path.canonicalize().unwrap_or(path)
-}
-
-fn metadata<T>(root: &Path, target: &Target, name: &str, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
-    let member = &target.files[name];
-    let bytes = read_bounded_regular_nofollow(&real(root, name), member.size * 2)?
-        .with_context(|| format!("missing, oversized or unstable {name}"))?;
-    let value = parse(&bytes)?;
-    check_hash(&bytes, member.sha256.as_deref().context("missing B1 metadata hash")?, name)?;
-    Ok(value)
-}
-
-const B2_METADATA: &[&str] = &[
-    "LICENSE", "config.json", "model.safetensors.index.json", "generation_config.json",
-    "tiktoken.model", "tokenizer_config.json", "processor_config.json",
-    "preprocessor_config.json", "video_preprocessor_config.json",
-];
-
-fn target(p: Profile) -> Result<Target> {
-    let mut target = serde_json::from_str::<Lock>(LOCK)?.target;
-    ensure!(target.repo == REPOSITORY && target.revision == REVISION && target.headers.len() == 33,
-        "wrong Qwen4 B1 target or shard inventory");
-    if p == Profile::B2 {
-        // scripts/adr069_oracle, verified second capture. Never infer this
-        // profile from a small shape, file name, or user-supplied manifest.
-        target.files.retain(|name, _| B2_METADATA.contains(&name.as_str()));
-        for (name, size, hash) in [
-            ("config.json", 3004, "7b0390e4c4ae219d4cac210102544703d1eaefd0646fdc0e06e58d6521c00c15"),
-            ("model.safetensors.index.json", 13381, "3c5cb607ed79b6558286fc56fa37b051cbb263fd818fe851ea59fcfbc6b8af71"),
-        ] {
-            target.files.insert(name.into(), Member { size, sha256: Some(hash.into()), lfs_sha256: None });
+impl Small<'_> {
+    fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = real(&self.root.join(name));
+        if !path.try_exists()? {
+            return Ok(None);
         }
-        target.files.insert("model.safetensors".into(), Member {
-            size: 16_108_976,
-            lfs_sha256: Some("476f4d9a9c532ec61590822cc17b42803b2157b937d6a7fb5adacc334141e2c9".into()),
-            sha256: None,
+        let bytes = read_bounded_regular_nofollow(&path, 128 << 20)?
+            .with_context(|| format!("{name} is not a regular file of at most 128 MiB"))?;
+        self.records.push(BundleFileRecord {
+            name: name.into(),
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&bytes)),
         });
-        target.headers = BTreeMap::from([("model.safetensors".into(), Header {
-            header_bytes: 20752,
-            header_sha256: "7bc8fa1bb95590d3fb7cb650dbf5f7021bc5b96f752dbde1a4ba41d758d3bf21".into(),
-            tensor_bytes: 16_088_216,
-        })]);
+        Ok(Some(bytes))
     }
-    Ok(target)
-}
 
-pub(super) fn pins(p: Profile) -> Result<Vec<BundleFileRecord>> {
-    let target = target(p)?;
-    let mut files = Vec::new();
-    for name in p.pick(NATIVE_METADATA, B2_METADATA).iter().copied()
-        .chain(target.headers.keys().map(String::as_str))
-    {
-        let file = &target.files[name];
-        files.push(BundleFileRecord {
-            name: name.into(), bytes: file.size,
-            sha256: file.lfs_sha256.as_ref().or(file.sha256.as_ref())
-                .context("missing source digest")?.clone(),
-        });
+    fn need(&mut self, name: &str) -> Result<Vec<u8>> {
+        self.read(name)?.with_context(|| format!("{name} is missing in {}", self.root.display()))
     }
-    Ok(files)
 }
 
 pub(super) struct Source {
     pub catalog: Catalog,
-    pub shards: BTreeMap<String, StableRegularFile>,
-    pub tensors: BTreeMap<String, (usize, u64)>,
-    pub files: Vec<std::fs::File>,
+    pub tokenizer: Fields,
+    pub shards: Shards,
+    pub small: Vec<BundleFileRecord>,
 }
 
-pub(super) fn verify_shards(
-    shards: &mut BTreeMap<String, StableRegularFile>, records: &[BundleFileRecord],
-) -> Result<()> {
-    for (name, file) in shards {
-        let record = records.iter().find(|record| record.name == *name)
-            .with_context(|| format!("missing source identity for {name}"))?;
-        ensure!(file.sha256()?.as_deref() == Some(record.sha256.as_str()),
-            "{name}: Qwen4 source SHA-256 mismatch or source changed");
+/// Hash the weights. Returns the record of every file that was used and the
+/// digest over the weights and the vocabulary that hf2q files carry.
+pub(super) fn hash(
+    shards: &mut BTreeMap<String, StableRegularFile>, small: &[BundleFileRecord],
+) -> Result<(Vec<BundleFileRecord>, String)> {
+    let mut records = small.to_vec();
+    for (name, file) in &mut *shards {
+        let bytes = file.identity().length();
+        let sha256 = file.sha256()?.with_context(|| format!("{name} changed while it was read"))?;
+        records.push(BundleFileRecord { name: name.clone(), bytes, sha256 });
     }
-    Ok(())
+    let weights = records.iter()
+        .filter(|r| shards.contains_key(&r.name) || matches!(r.name.as_str(), "tiktoken.model" | "tokenizer.json"))
+        .map(|r| SourceShard {
+            filename: r.name.clone(), bytes: r.bytes, sha256: Some(r.sha256.clone()),
+            hf_etag: r.sha256.clone(), is_lfs: true, verified_at_secs: 0,
+        })
+        .collect::<Vec<_>>();
+    let digest = compute_source_bundle_sha256(&weights).context("no source digest")?;
+    Ok((records, digest))
 }
 
-impl Source {
-    pub fn check_stable(&self) -> Result<()> {
-        for (name, file) in &self.shards {
-            ensure!(file.is_stable()?, "Qwen4 shard changed during conversion: {name}");
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
-    let target = target(p)?;
-    let mut files = BTreeMap::new();
-    for &name in p.pick(NATIVE_METADATA, B2_METADATA) {
-        let member = &target.files[name];
-        let bytes = read_bounded_regular_nofollow(&real(root, name), member.size)?
-            .with_context(|| format!("missing, oversized or unstable {name}"))?;
-        check_hash(&bytes, member.sha256.as_deref().context("missing metadata hash")?, name)?;
-        files.insert(name, bytes);
-    }
-    let text = |name: &str| Ok::<_, anyhow::Error>(std::str::from_utf8(&files[name])?);
-    let (tokens, types) = gguf_vocabulary(text("tiktoken.model")?, &files["tokenizer_config.json"])?;
+fn tokenizer(small: &mut Small) -> Result<Fields> {
+    let text = |bytes: Vec<u8>| Ok::<_, anyhow::Error>(String::from_utf8(bytes)?);
+    let config = small.read("tokenizer_config.json")?;
+    let ((tokens, types), merges) = if let Some(ranks) = small.read("tiktoken.model")? {
+        let config = config.as_deref().context("tokenizer_config.json is missing; it names the special tokens")?;
+        let merges = small.read("tokenizer-compat/merges.txt")?.map(text).transpose()?
+            .map(|merges| merges.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect());
+        (gguf_vocabulary(&text(ranks)?, config)?, merges)
+    } else {
+        let raw = small.read("tokenizer.json")?
+            .context("the source has no tokenizer: neither tiktoken.model nor tokenizer.json")?;
+        let (vocabulary, merges) = json_vocabulary(&raw).context("tokenizer.json")?;
+        (vocabulary, Some(merges))
+    };
     let string = |s: &str| M::String(s.into());
     let mut fields = vec![
         ("tokenizer.ggml.model", string("gpt2")),
@@ -195,90 +100,47 @@ pub(super) fn tokenizer(root: &Path, p: Profile) -> Result<Fields> {
         ("tokenizer.ggml.add_bos_token", M::Bool(false)),
         ("tokenizer.ggml.add_eos_token", M::Bool(false)),
     ];
-    if p == Profile::B1 {
-        // Other engines read these two from the file; hf2q needs neither.
-        let merges = text("tokenizer-compat/merges.txt")?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        fields.push(("tokenizer.ggml.merges", M::ArrayString(merges)));
-        fields.push(("tokenizer.chat_template", string(text("tokenizer-compat/chat_template.jinja")?)));
+    // Other engines read these two from the file; hf2q needs neither.
+    match merges {
+        Some(merges) => fields.push(("tokenizer.ggml.merges", M::ArrayString(merges))),
+        None => eprintln!("hf2q convert: the source has no merges.txt; hf2q does not need it, but other engines cannot open the result"),
+    }
+    let mut template = small.read("chat_template.jinja")?.map(text).transpose()?;
+    if template.is_none() {
+        let config = config.map(|raw| serde_json::from_slice::<serde_json::Value>(&raw)).transpose()?;
+        template = config.and_then(|config| config["chat_template"].as_str().map(str::to_owned));
+    }
+    if template.is_none() {
+        template = small.read("tokenizer-compat/chat_template.jinja")?.map(text).transpose()?;
+    }
+    if let Some(template) = template {
+        fields.push(("tokenizer.chat_template", M::String(template)));
     }
     Ok(fields.into_iter().map(|(key, value)| (key.into(), value)).collect())
 }
 
-pub(super) fn inspect(root: &Path) -> Result<Catalog> {
-    Ok(load(root, Profile::B1)?.catalog)
-}
-
-pub(super) fn load(root: &Path, p: Profile) -> Result<Source> {
-    let target = target(p)?;
-    let plan = metadata(root, &target, "config.json", |bytes| match p {
-        Profile::B1 => qwen4::parse(bytes),
-        Profile::B2 => Ok(qwen4::plan()), // exact B2 config digest checked by metadata()
-    })?;
-    let catalog = Catalog::for_profile(&plan, p)?;
-    let mut shards = BTreeMap::new();
-    let mut tensors = BTreeMap::new();
-    let mut files = Vec::with_capacity(target.headers.len());
-    let mut expected = catalog.sources()?;
-    let mut index: Index = metadata(root, &target, "model.safetensors.index.json", |bytes| {
-        serde_json::from_slice(bytes).context("Qwen4 safetensors index")
-    })?;
-    let total_size = p.pick(113_646_523_896u64, 16_088_216);
-    ensure!(index.metadata.total_size == total_size as f64 && index.weight_map.len() == expected.len(),
-        "Qwen4 index: wrong total_size or tensor count");
-    for item in std::fs::read_dir(root)? {
-        let name = item?.file_name();
-        if name.as_encoded_bytes().ends_with(b".safetensors") {
-            ensure!(name.to_str().is_some_and(|s| target.headers.contains_key(s)), "unexpected Qwen4 shard {name:?}");
+pub(super) fn load(root: &Path, p: Profile, vision: bool) -> Result<Source> {
+    let mut small = Small { root, records: Vec::new() };
+    let config = small.need("config.json")?;
+    if p == Profile::B1 {
+        let missing = qwen4::check(&config, vision)?;
+        if !missing.is_empty() {
+            eprintln!("hf2q convert: config.json does not state {}; using the values of the Qwen4 architecture", missing.join(", "));
         }
     }
-    let mut bytes = Vec::new();
-    let mut total = 0;
-    for (name, header) in &target.headers {
-        let source = StableRegularFile::open_exact(&real(root, name), target.files[name].size)?
-            .with_context(|| format!("{name}: missing, non-regular or wrong safetensors file extent"))?;
-        let mut file = source.try_clone()?;
-        let mut prefix = [0; 8];
-        file.read_exact(&mut prefix).with_context(|| format!("{name} header length"))?;
-        ensure!(u64::from_le_bytes(prefix) == header.header_bytes as u64,
-            "{name}: wrong safetensors header length");
-        ensure!(target.files[name].size == 8 + header.header_bytes as u64 + header.tensor_bytes,
-            "{name}: wrong safetensors file extent");
-        bytes.resize(header.header_bytes, 0);
-        file.read_exact(&mut bytes)?;
-        ensure!(source.is_stable()?, "{name}: source changed during inspection");
-        check_hash(&bytes, &header.header_sha256, name)?;
-        let dir: Directory = serde_json::from_slice(&bytes).with_context(|| format!("{name} header"))?;
-        let format_ok = match p {
-            Profile::B1 => dir.metadata.get("format").is_some_and(|v| v == "pt"),
-            Profile::B2 => dir.metadata.is_empty(),
-        };
-        ensure!(format_ok, "{name}: unexpected safetensors metadata");
-        let mut ranges = Vec::with_capacity(dir.tensors.len());
-        for (key, info) in dir.tensors {
-            ensure!(index.weight_map.remove(&key).as_ref() == Some(name), "{name}: index mismatch for {key}");
-            let (shape, dtype) = expected.remove(key.as_str())
-                .with_context(|| format!("unexpected or duplicate Qwen4 tensor {key}"))?;
-            ensure!(info.dtype == dtype && info.shape == shape,
-                "{key}: expected {dtype} {shape:?}, got {} {:?}", info.dtype, info.shape);
-            let [start, end] = info.data_offsets;
-            let size = shape.iter().product::<usize>() as u64 * if dtype == "I64" { 8 } else { 2 };
-            ensure!(end.checked_sub(start) == Some(size), "{key}: wrong byte extent");
-            ranges.push((start, end));
-            tensors.insert(key, (files.len(), 8 + header.header_bytes as u64 + start));
-        }
-        ranges.sort_unstable();
-        let mut cursor = 0;
-        for (start, end) in ranges {
-            ensure!(start == cursor, "{name}: tensor gap or overlap at {cursor}");
-            cursor = end;
-        }
-        ensure!(cursor == header.tensor_bytes, "{name}: tensor data length mismatch");
-        total += cursor;
-        shards.insert(name.clone(), source);
-        files.push(file);
+    small.read(INDEX)?;
+    let shards = Shards::open(root)?;
+    let mut catalog = Catalog::for_profile(&qwen4::plan(), p)?;
+    catalog.drop_absent(|name| shards.has(name));
+    let sources = catalog.sources()?;
+    for (key, (shape, dtype)) in &sources {
+        let size = shape.iter().product::<usize>() as u64 * if *dtype == "I64" { 8 } else { 2 };
+        shards.check(key, dtype, shape, size)?;
     }
-    ensure!(total == total_size && index.weight_map.is_empty() && expected.is_empty(),
-        "incomplete Qwen4 checkpoint; first missing tensor: {:?}", expected.keys().next());
-    drop(expected);
-    Ok(Source { catalog, shards, tensors, files })
+    if let Some(extra) = shards.names().find(|name| !sources.contains_key(name)) {
+        anyhow::bail!("tensor {extra} is not part of the Qwen4 architecture that hf2q implements");
+    }
+    drop(sources);
+    let tokenizer = tokenizer(&mut small)?;
+    Ok(Source { catalog, tokenizer, shards, small: small.records })
 }

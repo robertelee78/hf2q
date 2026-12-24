@@ -319,12 +319,17 @@ counts per model family, so two families in one directory can each reach it.
 Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
 The directory holds your conversations unencrypted.
 
-To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
-local directory and a new output name:
+To convert Qwen4 weights yourself, give `hf2q convert` a repository name or a
+local directory, and a new output name:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert Qwen/Qwen4-35B-A3B --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
 ```
+
+Fine-tunes and re-uploads convert too, whatever their name and however their
+weights are split into files. hf2q checks the config and every tensor's name,
+shape and type, and names what is damaged, missing or not Qwen4. A source without
+the draft block or the vision tower converts without it.
 
 | `--quant` | Size | Experts | N-gram table | Other matrices |
 |---|---:|---|---|---|
@@ -337,15 +342,14 @@ mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
 the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
 projector; `--text-only` leaves it out. No calibration file is used.
 
-For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
+For a header check of a Qwen4 source without converting it, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
 on that directory. For a GGUF, use plain `hf2q info`.
 These commands check structure only: no download,
 weight conversion, output artifact, payload verification or serving admission.
-For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop`
-with the local HF directory to check the main, vision and bundled draft
-headers together. `info` also accepts its metadata-only catalog GGUF.
+For Inkling 2 Mini, use `--experimental-catalog inkling2_loop`
+with the local HF directory. `info` also accepts its metadata-only catalog GGUF.
 
 Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
@@ -357,6 +361,7 @@ MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
 A local copy of the source works too: `hf2q convert "$SOURCE" --quant q4_k_m -o inkling.gguf`.
+Its weights may be split into any number of files.
 The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
 and those of layers 20-23 in 8 bits.
 
