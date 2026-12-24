@@ -159,6 +159,9 @@ impl Active<'_> {
             self.next = Some(next);
             return Ok(Sample::Continue);
         };
+        // Before the client can send the next request.
+        let answered = [&job.req.prompt[..], &decoder.generated].concat();
+        decoder.vocab.tokenizer.learn(&answered, prompt_tokens);
         let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
@@ -583,6 +586,9 @@ pub(super) fn run(
             Ok((target, recovery))
         })
         .collect::<Result<Vec<_>>>()?;
+    if let (Some(archive), Some((_, recovery))) = (&archive, owners.first()) {
+        archive.conversations(recovery, |ids| vocab.tokenizer.learn(ids, 0));
+    }
     let owner = Owner::new(
         &mut owners,
         tower.into().map(Pictures::new),

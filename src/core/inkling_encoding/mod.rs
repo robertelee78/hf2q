@@ -13,6 +13,7 @@ pub(crate) use render::parse_effort;
 pub use render::{Chat, ImageSize, Message, Prompt};
 
 use crate::core::bounded_file::read_bounded_regular_nofollow;
+use crate::core::written::{Spelling, Written};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
@@ -84,6 +85,15 @@ enum Encoding {
 pub struct InklingTokenizer {
     encoding: Encoding,
     identity: String,
+    /// The tokens of the answers so far.
+    written: Written,
+}
+
+impl Spelling for InklingTokenizer {
+    const CONTROLS: u32 = ORDINARY;
+    fn decode(&self, ids: &[u32]) -> Result<Vec<u8>> {
+        self.decode_bytes(ids)
+    }
 }
 
 impl InklingTokenizer {
@@ -130,6 +140,7 @@ impl InklingTokenizer {
         Ok(Self {
             encoding: Encoding::Source(CoreBPE::new(ranks, reserved, regex)?),
             identity: hex::encode(identity.finalize()),
+            written: Default::default(),
         })
     }
 
@@ -147,6 +158,18 @@ impl InklingTokenizer {
                 .map_err(|error| anyhow::anyhow!("Inkling BPE: {error}")),
         }
     }
+    /// Remember the answers in `ids` that start at `from` or later.
+    pub(crate) fn learn(&self, ids: &[u32], from: usize) {
+        let mut role = 0;
+        let opens = |id| {
+            if matches!(id, USER | ASSISTANT | SYSTEM | TOOL) {
+                role = id;
+            }
+            role == ASSISTANT && matches!(id, THINK | TEXT | CALL)
+        };
+        self.written.learn(self, opens, ids, ids, from);
+    }
+
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         ensure!(
             ids.iter().all(|&id| id < TOKENS),
