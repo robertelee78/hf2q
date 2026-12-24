@@ -14,6 +14,7 @@
 //! that wires `KvSpiller<E>` (ADR-005 Phase 4 iter-212) into the
 //! HotSwapManager.
 
+pub(crate) mod conversations;
 pub mod block_store;
 pub mod cache_ops;
 pub mod families;

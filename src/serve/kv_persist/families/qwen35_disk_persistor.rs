@@ -102,6 +102,7 @@ impl Qwen35AsyncWriter {
             .name("hf2q-qwen35-kv-writer".to_string())
             .spawn(move || {
                 let sync_target = Qwen35DiskPersistor {
+                    source: Default::default(),
                     cache_dir,
                     budget_bytes,
                     async_writer: None,
@@ -295,6 +296,8 @@ pub struct Qwen35DiskPersistor {
     /// session wrote ~105 GB of chunk snapshots unbudgeted (measured
     /// live 2026-08-03), which is an operational disk-exhaustion hazard.
     budget_bytes: u64,
+    /// `--kv-persist` and the identity of the weights.
+    source: (PathBuf, [u8; 32]),
     /// Latest-wins, single-pending-slot writer. `None` only inside the
     /// background thread's synchronous target to avoid recursive workers.
     async_writer: Option<Qwen35AsyncWriter>,
@@ -316,10 +319,23 @@ impl Qwen35DiskPersistor {
             .with_context(|| format!("Qwen35DiskPersistor: mkdir {}", cache_dir.display()))?;
         let async_writer = Qwen35AsyncWriter::spawn(cache_dir.clone(), budget_bytes)?;
         Ok(Self {
+            source: (cache_dir.clone(), [0; 32]),
             cache_dir,
             budget_bytes,
             async_writer: Some(async_writer),
         })
+    }
+
+    /// A store below `root` that only the model with these weights uses.
+    pub fn for_weights(root: &Path, weights: [u8; 32], budget_bytes: u64) -> Result<Self> {
+        let cache_dir = root.join(hex::encode(&weights[..16]));
+        let store = Self::new_with_budget(cache_dir, budget_bytes)?;
+        Ok(Self { source: (root.to_path_buf(), weights), ..store })
+    }
+
+    /// `--kv-persist`, the identity of the weights and the budget.
+    pub(crate) fn settings(&self) -> (&Path, [u8; 32], u64) {
+        (&self.source.0, self.source.1, self.budget_bytes)
     }
 
     /// ADR-027 sub-iter 23d-γ — enforce `budget_bytes` within one
@@ -691,7 +707,7 @@ fn compute_config_fingerprint_hex(cfg: &Qwen35HybridConfig) -> String {
 /// empty tag reproduces their fingerprint, so they live in a different
 /// directory and are never read. Change this tag whenever the stored K's
 /// rotation changes.
-const QWEN35_ROPE_CONVENTION: &[u8] = b"rope:imrope-pairs-within-rotary-block";
+pub(crate) const QWEN35_ROPE_CONVENTION: &[u8] = b"rope:imrope-pairs-within-rotary-block";
 
 fn config_fingerprint_hex_with_rope_tag(cfg: &Qwen35HybridConfig, rope_tag: &[u8]) -> String {
     use sha2::{Digest, Sha256};

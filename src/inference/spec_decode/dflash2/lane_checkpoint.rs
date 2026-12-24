@@ -127,6 +127,11 @@ impl DFlash2LaneCheckpoint {
         self.logical_tokens
     }
 
+    /// For the disk: the rings, and what a drafter must be to use them.
+    pub(crate) fn saved_parts(&self) -> (MlxBuffer, [u8; 32]) {
+        (self.rings.clone(), self.geometry.identity)
+    }
+
     pub(crate) fn matches_tokens(&self, tokens: &[u32]) -> bool {
         matches_binding(self.logical_tokens, &self.hasher, tokens)
     }
@@ -223,6 +228,36 @@ impl DFlash2Runtime {
         let image = DFlash2LaneCheckpoint {
             geometry, rings, logical_tokens: binding.tokens,
             hasher: binding.hasher.clone(), rewind_tokens, owned_bytes,
+        };
+        image.validate(geometry)?;
+        Ok(image)
+    }
+
+    /// What a saved image must name for this drafter to use it.
+    pub(crate) fn checkpoint_identity(&self) -> Result<[u8; 32]> {
+        Ok(self.checkpoint_geometry(0)?.identity)
+    }
+
+    pub(crate) fn lane_image_bytes(&self) -> Result<usize> {
+        Ok(self.checkpoint_geometry(0)?.elements()? * DType::BF16.size_of())
+    }
+
+    /// The image after `tokens` whose rings held `bytes`.
+    pub(crate) fn saved_lane_checkpoint(
+        &self, device: &MlxDevice, tokens: &[u32], bytes: &[u8],
+    ) -> Result<DFlash2LaneCheckpoint> {
+        let geometry = self.checkpoint_geometry(0)?;
+        ensure!(bytes.len() == self.lane_image_bytes()?, "the saved drafter state has another size");
+        let mut rings = device.alloc_buffer(bytes.len(), DType::BF16, geometry.shape()?.to_vec())
+            .context("allocate a saved DFlash2 lane")?;
+        rings.as_mut_slice::<u8>()?.copy_from_slice(bytes);
+        let mut binding = DFlash2LaneBinding::new(geometry.window.min(tokens.len()));
+        binding.append(tokens, geometry.window);
+        let rewind_tokens = binding.rewind_tokens.map(Vec::into_boxed_slice);
+        let owned_bytes = geometry.owned_bytes(rewind_tokens.as_deref().map_or(0, <[u32]>::len))?;
+        let image = DFlash2LaneCheckpoint {
+            geometry, rings, logical_tokens: binding.tokens, hasher: binding.hasher,
+            rewind_tokens, owned_bytes,
         };
         image.validate(geometry)?;
         Ok(image)
