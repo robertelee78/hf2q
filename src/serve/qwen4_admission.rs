@@ -6,6 +6,7 @@ mod plan;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
+pub(crate) use launch::calibrate;
 pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;

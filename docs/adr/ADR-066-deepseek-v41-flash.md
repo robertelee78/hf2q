@@ -1640,7 +1640,7 @@ verdict. Neither this replay nor the observer measures throughput.
 
 ```sh
 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
-  HF2Q_DEEPSEEK41_SPECULATION=dspark HF2Q_DEEPSEEK41_VISION=on \
+  HF2Q_DEEPSEEK41_SPECULATION=dspark \
   HF2Q_DEEPSEEK_PREFILL_WINDOWS=64 MODEL="$MODEL" \
   HF2Q_G7_LEDGER="$ROOT/teacher.json" HF2Q_G7_SHA256="$SHA256" HF2Q_G7_OUTPUT="$OUT" \
   cargo test --release --locked --bin hf2q trained_served_logits -- --ignored --test-threads=1
@@ -2096,8 +2096,7 @@ Acceptance:
 - Collected from `deepseek41-mxfp4-lossless` after Q2a qualified it; per-expert statistics; receipt with corpus identity. Q2a qualifies C9a, not the reduced C9d profile.
 
 Run `hf2q imatrix <1214-lossless.hf2q.json> --out <new.imatrix.gguf>`
-with `HF2Q_UNSAFE_EXPERIMENTS=1`, `HF2Q_DEEPSEEK41_EXECUTION=served`,
-`HF2Q_DEEPSEEK41_SPECULATION=off` and `HF2Q_DEEPSEEK41_VISION=off`.
+with `HF2Q_UNSAFE_EXPERIMENTS=1`. It leaves drafter and projector out by itself.
 The collector uses the audited 1214 text shards and the pinned, baked `cdv3`
 corpus, without chat framing or added BOS. Each cold window contains
 128–256 corpus tokens plus one uncounted recovery EOS. Rebalance a short
@@ -2600,8 +2599,10 @@ Acceptance:
 - Synthetic parity for mixed text/image prompts; image-bearing prefixes never collide with text-only prefixes.
 - The reference's single-chunk image prefill constraint (`model.py:1258`) is either preserved or lifted with its own parity proof.
 
-Execution policy: the lossless experimental server opts into its generation's
-projector with `VISION_MODE=on`. Images may cross prefill chunks. The mixed
+Execution policy: `serve` uses the projector next to the model or in its
+repository without a flag. Context, slots and drafting are settled first; the
+projector, with the memory for encoding, is added only if it still fits.
+`--mmproj` names another one. Images may cross prefill chunks. The mixed
 oracle (`scripts/adr066_replay/mixed.py`) compares one-shot, serial and
 3/2/3-token appends, splitting before the image end, with flash attention
 both off and on for matrix and chunked runs. Prefix reuse is memory-only
@@ -3870,6 +3871,18 @@ Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded 
 Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
 
 Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
+
+Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
+
+| Model file | Thinking | 1 agent | 4 agents |
+|---|---|---|---|
+| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | off | pass, 196 s | 4 of 4, 675 s |
+| same | on | pass, 156 s | 4 of 4, 618 s |
+| ggml-org Q4_K_M, steering at full speed (PR #1442) | on | pass, 63 s | 4 of 4, 116 s |
+
+GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the last row had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
+
+Decode speed on Q4_K_M, three prompts: 88, 92 and 48 tokens/s without `--glp`, and 87, 84 and 41 with it. One draft round takes the same time in both; the steered answers accept fewer drafts.
 
 Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5`, run on a renamed Unsloth UD-IQ2_XXS file with three-turn omp coding tasks, one run per cell.
 

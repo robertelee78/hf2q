@@ -649,8 +649,6 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
             req,
             session: None,
             delivery,
-            projected: Vec::new(),
-            image_validation: None,
         })
         .map_err(|_| anyhow::anyhow!("Inkling CLI queue admission failed"))?;
         receivers.push(rx);

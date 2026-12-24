@@ -302,9 +302,6 @@ impl Qwen35Model {
         if dump_bisect::is_enabled() || dump_layer_n().is_some() {
             return Err("layer-dump diagnostics require the serial graph".into());
         }
-        if self.glp.is_some() {
-            return Err("GLP steering requires the serial graph".into());
-        }
         let policy = JointRoutingPolicy::from_ggml(&self.ggml_routing_policy);
         let mode = select_joint_route_mode(policy, self.cfg.moe.is_some())?;
         check_mode_policy(mode, policy)?;
@@ -440,10 +437,6 @@ impl Qwen35Model {
         ensure!(
             !dump_bisect::is_enabled() && dump_layer_n().is_none(),
             "Qwen joint decode unavailable: layer-dump diagnostics require the serial graph"
-        );
-        ensure!(
-            self.glp.is_none(),
-            "Qwen joint decode unavailable: GLP steering requires the serial graph"
         );
         check_mode_policy(
             mode,
@@ -836,6 +829,9 @@ impl Qwen35Model {
                         "attention_tile":packing.attention_tile,
                         "projection":format!("{:?}",options.projection)}))?;
             }
+            // Steering at the FFN output needs that output without the residual.
+            let glp_writer_site = self.glp.as_ref().is_some_and(|glp| glp.steers_ffn_output());
+            let fold = !glp_writer_site;
             enc.memory_barrier();
             let output = match ffn {
                 FfnWeightsGpu::DenseQ(weights) => build_dense_ffn_layer_gpu_q_into_with_gate_up(
@@ -844,7 +840,7 @@ impl Qwen35Model {
                     registry,
                     &ffn_input,
                     weights,
-                    Some(&ffn_residual),
+                    fold.then_some(&ffn_residual),
                     match dense_ffn {
                         JointDenseFfnRoute::SerialBuilder => DenseGateUpDispatch::PreferFused,
                         JointDenseFfnRoute::SharedWeights => DenseGateUpDispatch::Separate,
@@ -906,7 +902,7 @@ impl Qwen35Model {
                             &ffn_input,
                             weights,
                             shape,
-                            Some(&ffn_residual),
+                            fold.then_some(&ffn_residual),
                             &mut output,
                             moe_rows,
                             layer_idx,
@@ -928,7 +924,7 @@ impl Qwen35Model {
                                     &row_view(&ffn_input, row, vec![1, h])?,
                                     weights,
                                     shape,
-                                    Some(&row_view(&ffn_residual, row, vec![1, h])?),
+                                    fold.then_some(&row_view(&ffn_residual, row, vec![1, h])?),
                                     layer_idx,
                                 )
                                 .with_context(|| {
@@ -961,6 +957,17 @@ impl Qwen35Model {
                     bail!("Qwen joint layer {layer_idx} has no admitted FFN arm")
                 }
             };
+            // Padding rows need no steering: nothing reads them.
+            self.steer_layer(
+                enc,
+                device,
+                registry,
+                layer_idx,
+                &output,
+                glp_writer_site.then_some(&ffn_residual),
+                rows.len() as u32,
+                hidden_size,
+            )?;
             #[cfg(test)]
             super::super::c23_layer_capture::snapshot(enc, &output, layer_idx,
                 crate::adr063_invariance::receipt::Stage::LayerOutput,

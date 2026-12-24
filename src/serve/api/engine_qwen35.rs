@@ -718,8 +718,7 @@ impl Qwen35LoadedModel {
                         tracing::info!(
                             cache_dir = %cache_dir.display(),
                             budget_bytes = budget_bytes,
-                            "ADR-027 iter-6b.2 + 23d-γ: Qwen35DiskPersistor constructed; \
-                             cold-process LCP resume enabled"
+                            "Qwen conversation store opened"
                         );
                         Some(std::sync::Arc::new(p))
                     }
@@ -2654,6 +2653,37 @@ fn qwen35_strip_trailing_stop(text: &mut String, stops: &[String]) {
             return;
         }
     }
+}
+
+/// The part of `text` behind `sent` that may be shown now, and whether a stop
+/// string ends the answer. `text` is cut before the earliest stop; an ending
+/// that could still become one is held back until the next call.
+fn qwen35_visible_until_stop(
+    text: &mut String,
+    sent: &mut usize,
+    stops: &[String],
+) -> (String, bool) {
+    let stops = || stops.iter().filter(|stop| !stop.is_empty());
+    let hit = stops().filter_map(|stop| text[*sent..].find(stop.as_str())).min();
+    if let Some(at) = hit {
+        text.truncate(*sent + at);
+    }
+    let held = if hit.is_some() {
+        0
+    } else {
+        stops()
+            .filter_map(|stop| {
+                (1..stop.len()).rev().find(|&n| {
+                    stop.is_char_boundary(n) && text[*sent..].ends_with(&stop[..n])
+                })
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let end = text.len() - held;
+    let visible = text[*sent..end].to_owned();
+    *sent = end;
+    (visible, hit.is_some())
 }
 
 /// Reasoning token count: rerun the splitter token-by-token over the same
@@ -5971,6 +6001,9 @@ pub(crate) struct Qwen35DecodeState {
     /// completion ledger.
     sampling_history: Vec<u32>,
     decoded_text: String,
+    /// Bytes of `decoded_text` already handed out; an ending that may still
+    /// become a stop string is not.
+    sent_text: usize,
     /// Holds back an incomplete UTF-8 sequence spread over byte-level
     /// tokens so neither `decoded_text` nor SSE fragments split a
     /// character (#553). Flushed by `complete_tick` / `finish`.
@@ -5997,6 +6030,8 @@ pub(crate) struct Qwen35DecodeState {
     /// all proposers so no new proposal can overtake an already verified SSE
     /// token.
     pending_speculation_output: VecDeque<u32>,
+    /// Log-prob records of the queued DFlash2 output, in its order.
+    pending_logprobs: VecDeque<TokenLogprobRecord>,
     terminal_after_pending: bool,
     /// MTP is admitted only after this generation has an ordinary target
     /// timing baseline and remains enabled only while equivalent output cost
@@ -6412,6 +6447,8 @@ struct Qwen35SpecSemanticState {
     tool_splitter: Option<ToolCallSplitter>,
     text_decoder: super::token_text::TokenTextDecoder,
     thinking_budget: Option<Qwen35ThinkingBudgetState>,
+    /// One record per observed token of a request that asked for log-probs.
+    logprobs: Vec<TokenLogprobRecord>,
 }
 
 impl Qwen35SpecSemanticState {
@@ -6425,6 +6462,7 @@ impl Qwen35SpecSemanticState {
             tool_splitter: state.tool_splitter.clone(),
             text_decoder: state.text_decoder.clone(),
             thinking_budget: state.thinking_budget.clone(),
+            logprobs: Vec::new(),
         }
     }
 
@@ -6455,9 +6493,17 @@ impl Qwen35SpecSemanticState {
             .as_mut()
             .and_then(Qwen35ThinkingBudgetState::next_forced_token)
             .map(|(token, _)| token);
-        let token = match (forced, source) {
-            (Some(forced), _) => forced,
-            (None, Qwen35DecisionSource::Argmax(token)) => token,
+        let (token, logprob) = match (forced, source) {
+            // Not sampled: the record the ordinary path gives it.
+            (Some(forced), _) => (
+                forced,
+                params.logprobs.then(|| TokenLogprobRecord {
+                    token_id: forced,
+                    logprob: 0.0,
+                    top: Vec::new(),
+                }),
+            ),
+            (None, Qwen35DecisionSource::Argmax(token)) => (token, None),
             (None, Qwen35DecisionSource::Logits(logits)) => {
                 sample_logits_qwen35_constrained(
                     logits,
@@ -6465,9 +6511,8 @@ impl Qwen35SpecSemanticState {
                     &self.sampling_history,
                     self.grammar_runtime.as_ref(),
                     &qwen.eos_token_ids,
-                    false,
+                    params.logprobs,
                 )?
-                .0
             }
         };
         #[cfg(test)]
@@ -6494,6 +6539,7 @@ impl Qwen35SpecSemanticState {
             return Ok(Qwen35CanonicalDecision { token, terminal });
         }
 
+        self.logprobs.extend(logprob);
         self.generated_tokens.push(token);
         qwen35_observe_sampling_history(&mut self.sampling_history, token);
         let fragment = self.text_decoder.push(&qwen.tokenizer, token);
@@ -6720,6 +6766,7 @@ impl Qwen35DecodeState {
             }
         }
         let stop_strings = params.stop_strings.clone();
+        let mut sent_text = 0;
         let mut finish_reason = "length";
         if qwen.eos_token_ids.contains(&next_token)
             || qwen35_grammar_terminal_token(grammar_runtime.as_ref(), &params, next_token)
@@ -6731,8 +6778,7 @@ impl Qwen35DecodeState {
             decoded_text.clear();
             text_decoder.discard();
             finish_reason = "stop";
-        } else if qwen35_hit_stop_string(&decoded_text, &stop_strings) {
-            qwen35_strip_trailing_stop(&mut decoded_text, &stop_strings);
+        } else if qwen35_visible_until_stop(&mut decoded_text, &mut sent_text, &stop_strings).1 {
             text_decoder.discard();
             finish_reason = "stop";
         }
@@ -6800,6 +6846,7 @@ impl Qwen35DecodeState {
             generated_tokens,
             sampling_history,
             decoded_text,
+            sent_text,
             text_decoder,
             stop_strings,
             finish_reason,
@@ -6812,6 +6859,7 @@ impl Qwen35DecodeState {
             history_lookup,
             shadow_draft,
             pending_speculation_output: VecDeque::new(),
+            pending_logprobs: VecDeque::new(),
             terminal_after_pending: false,
             mtp_cost: cost_model.map_or_else(SpeculationCostController::new, |model| {
                 SpeculationCostController::modelled(model.mtp_round)
@@ -6853,7 +6901,7 @@ impl Qwen35DecodeState {
     /// seed. On first-token EOS this is empty (the serial ref pops + clears
     /// decoded_text); on a stop-string hit it is the stop-stripped prefix.
     pub(crate) fn seed_fragment(&self) -> String {
-        self.decoded_text.clone()
+        self.decoded_text[..self.sent_text].to_owned()
     }
 
     /// Flush any incomplete UTF-8 tail the decoder holds back into the
@@ -6864,7 +6912,8 @@ impl Qwen35DecodeState {
         if tick.finished {
             let tail = self.text_decoder.finish();
             self.decoded_text.push_str(&tail);
-            tick.fragment.push_str(&tail);
+            tick.fragment.push_str(&self.decoded_text[self.sent_text..]);
+            self.sent_text = self.decoded_text.len();
             #[cfg(test)]
             anchor_exactness_tests::fullw_http::finished(self);
         }
@@ -6878,6 +6927,7 @@ impl Qwen35DecodeState {
         self.prompt_tokens
             .iter()
             .chain(self.generated_tokens.iter())
+            .chain(self.pending_speculation_output.iter())
             .copied()
             .take(valid_tokens)
             .collect()
@@ -7316,8 +7366,12 @@ impl Qwen35DecodeState {
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.observe_generated(&self.generated_tokens, tool_opened);
         }
-        if qwen35_hit_stop_string(&self.decoded_text, &self.stop_strings) {
-            qwen35_strip_trailing_stop(&mut self.decoded_text, &self.stop_strings);
+        let (frag, stopped) = qwen35_visible_until_stop(
+            &mut self.decoded_text,
+            &mut self.sent_text,
+            &self.stop_strings,
+        );
+        if stopped {
             self.text_decoder.discard();
             self.shadow_flush_censored();
             self.finish_reason = "stop";
@@ -8030,6 +8084,11 @@ impl Qwen35DecodeState {
             });
         }
         self.generated_tokens.push(token);
+        if let (Some(values), Some(record)) =
+            (self.logprobs_vec.as_mut(), self.pending_logprobs.pop_front())
+        {
+            values.push(record);
+        }
         qwen35_observe_sampling_history(&mut self.sampling_history, token);
         self.next_token = token;
         let fragment = self.text_decoder.push(&qwen.tokenizer, token);
@@ -8048,6 +8107,23 @@ impl Qwen35DecodeState {
         }
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.observe_generated(&self.generated_tokens, tool_opened);
+        }
+        // The rest of the verified window is behind the stop and not emitted;
+        // `retained_prefix` still counts it, because the cache holds it.
+        let (fragment, stopped) = qwen35_visible_until_stop(
+            &mut self.decoded_text,
+            &mut self.sent_text,
+            &self.stop_strings,
+        );
+        if stopped {
+            self.text_decoder.discard();
+            self.shadow_flush_censored();
+            self.finish_reason = "stop";
+            return Ok(Qwen35TickOutcome {
+                fragment,
+                is_reasoning: false,
+                finished: true,
+            });
         }
         self.step = self.step.saturating_add(1);
         let terminal = self.terminal_after_pending && self.pending_speculation_output.is_empty();
@@ -8108,6 +8184,10 @@ impl Qwen35DecodeState {
         );
         let decode_duration = self.decode_start.elapsed();
         let completion_tokens=self.generated_tokens.len();
+        // The token that ended the answer is not part of it.
+        if let Some(records) = self.logprobs_vec.as_mut() {
+            records.truncate(completion_tokens);
+        }
         #[cfg(test)]
         if anchor_exactness_tests::fresh_http::enabled() {
             anchor_exactness_tests::fresh_http::published(&self,completion_tokens)?;

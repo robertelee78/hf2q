@@ -13,7 +13,7 @@ use std::{cell::RefCell, rc::Rc, task::Poll, time::Instant};
 pub mod admission;
 mod cache;
 mod calibration;
-pub use cache::{recovery, Checkpoint};
+pub use cache::recovery;
 pub(crate) use calibration::Calibration;
 
 mod depth;
@@ -302,8 +302,7 @@ impl<'a> Target<'a> {
     }
 
     /// The paired projector supplies an already normalized embedding.
-    pub(crate) fn begin_image_row(&mut self, row: &[f32], emit: bool) -> Result<()> {
-        use sha2::{Digest, Sha256};
+    pub(crate) fn begin_image_row(&mut self, key: [u8; 32], row: &[f32], emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
         ensure!(
@@ -313,8 +312,7 @@ impl<'a> Target<'a> {
                     .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0),
             "expected one projected Inkling BF16 row"
         );
-        let hash = Sha256::digest(bytemuck::cast_slice(row));
-        self.begin_input(InputKey::Image(hash.into()), row.to_vec(), emit)
+        self.begin_input(InputKey::Image(key), row.to_vec(), emit)
     }
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
@@ -322,6 +320,15 @@ impl<'a> Target<'a> {
         self.state.begin(&self.slots, self.cursor)?;
         self.pending = Some(Pending { input, emit, live });
         Ok(())
+    }
+
+    /// Whether a failed row or tile was put back, and only its values were at
+    /// fault. The lane can go on then; an error of the GPU ends the worker.
+    pub(crate) fn recovered(&self, error: &anyhow::Error) -> bool {
+        self.tile.is_none()
+            && self.pending.is_none()
+            && self.state.check(&self.slots, self.cursor).is_ok()
+            && !error.chain().any(|e| e.is::<mlx_native::MlxError>())
     }
 
     pub fn cancel_row(&mut self) -> Result<()> {

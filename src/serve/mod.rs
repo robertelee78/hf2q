@@ -4712,7 +4712,7 @@ pub fn cmd_serve(
     let mut family_mmproj = None;
     if flash1017 {
         // The family loader reads the projector; generic discovery must not.
-        family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
+        family_mmproj = named_projector(args.mmproj.take())?;
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
@@ -4969,22 +4969,15 @@ pub fn cmd_serve(
                 Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
-        // Images. DeepSeek V4.1 plans its memory with the projector, so there
-        // the user names it.
         let sees = if flash1017 {
-            api::engine_deepseek41::offers_images(&header)
+            api::engine_deepseek41::takes_images(&header)
         } else {
             managed_artifacts::text_gguf_requires_projector(&header)
         };
         if sees && args.mmproj.is_none() && resolved.mmproj_path.is_none() {
-            use managed_artifacts::repository_projector::{local, resolve};
+            use managed_artifacts::repository_projector::resolve;
             let (repository, revision) = (&resolved.repository, &resolved.revision);
-            let projector = if flash1017 {
-                let found = local(&resolved.gguf_path, &header, repository, revision);
-                Err(images_need_flag(found))
-            } else {
-                resolve(&resolved.gguf_path, &header, repository, revision, &mut report)
-            };
+            let projector = resolve(&resolved.gguf_path, &header, repository, revision, &mut report);
             // One line says why there are no images, and it is this one.
             resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
             match projector {
@@ -5031,7 +5024,9 @@ pub fn cmd_serve(
         startup_mmproj_sha256 = resolved.mmproj_sha256.take();
         startup_mmproj_authority = resolved.mmproj_activation_authority.take();
         if flash1017 {
-            family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
+            use api::engine_deepseek41::ProjectorPath::{Found, Missing};
+            family_mmproj = named_projector(args.mmproj.take())?
+                .or_else(|| Some(resolved.mmproj_path.take().map_or(Missing, Found)));
         } else if args.mmproj.is_none() {
             automatic_mmproj = resolved.mmproj_path.is_some();
             args.mmproj = resolved.mmproj_path;
@@ -5066,16 +5061,6 @@ pub fn cmd_serve(
                         startup_progress::TextOnlyReason::ProjectorUnavailable,
                     ));
                 }
-            }
-        }
-    }
-
-    if flash1017 && repository_spec.is_none() && family_mmproj.is_none() {
-        if let Some(model) = args.model.as_deref() {
-            let text = crate::inference::gguf_storage::open(model)?;
-            if api::engine_deepseek41::offers_images(&text) {
-                let found = crate::inference::vision::beside::choose(model, &text);
-                tracing::warn!("Images: off; {:#}", images_need_flag(found));
             }
         }
     }
@@ -6640,13 +6625,15 @@ fn emit_startup_event(
     }
 }
 
-/// Why a model that takes its projector only from `--mmproj` has no images.
-fn images_need_flag(found: Result<Option<PathBuf>>) -> anyhow::Error {
-    match found {
-        Ok(Some(path)) => anyhow::anyhow!("add --mmproj {} to turn them on", path.display()),
-        Ok(None) => anyhow::anyhow!("add --mmproj <file> to turn them on"),
-        Err(error) => error,
+/// `--mmproj` of a family whose loader reads the projector. It travels with
+/// this model's configuration: a reload keeps it, no other model receives it.
+fn named_projector(
+    named: Option<PathBuf>,
+) -> Result<Option<api::engine_deepseek41::ProjectorPath>> {
+    if let Some(path) = &named {
+        anyhow::ensure!(path.is_file(), "mmproj not found: {}", path.display());
     }
+    Ok(named.map(api::engine_deepseek41::ProjectorPath::Named))
 }
 
 fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {
