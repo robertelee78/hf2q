@@ -2142,9 +2142,13 @@ where
         // think but has no levels and no budget: there an effort level means
         // thinking on. An explicit budget, or thinking on a model without
         // it, can never be satisfied and stays a 400 (ADR-062 D5).
-        let switch_only = template_supports_thinking && reasoning_controls.budget.is_none();
-        if !switch_only && !reasoning_controls.requested_thinking_off() {
-            let (param, need) = if template_supports_thinking {
+        let can_think = !reasoning_controls.requested_thinking_off()
+            && engine.registration().is_some_and(|reg| reg.reasoning_open.is_some())
+            && crate::serve::template_switches_thinking(engine.chat_template());
+        if !reasoning_controls.requested_thinking_off()
+            && !(can_think && reasoning_controls.budget.is_none())
+        {
+            let (param, need) = if can_think {
                 (reasoning_controls.budget_param, "thinking budgets")
             } else {
                 (reasoning_controls.first_d5_param(), "a thinking channel")
