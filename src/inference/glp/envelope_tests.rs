@@ -356,7 +356,7 @@ fn extension_cannot_downgrade_or_skip_an_identity_check() {
         assert!(read_loop(&bytes, None).is_err());
     };
     for key in ["hf2q.glp.envelope", "glp.mode", "glp.derived_at", "glp.content_sha256", "glp.alpha_default",
-        "general.base_model.0.repo_url", "general.base_model.0.version"] {
+        "general.base_model.0.repo_url"] {
         let mut missing = meta.clone();
         missing.retain(|&(k, _)| k != key);
         check(&missing);

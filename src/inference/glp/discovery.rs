@@ -220,9 +220,13 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
     // Written by `hf2q calibrate`; only the engine's own reader knows the format.
     let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
     let mut private = Vec::new();
+    let mut unstated = None;
     let (mut problems, made_for) = if native {
         match super::flash1017::read_native(bytes, None) {
-            Ok(envelope) => (Vec::new(), envelope.checkpoint().names()),
+            Ok(envelope) => {
+                unstated = envelope.revision_warning();
+                (Vec::new(), envelope.checkpoint().names())
+            }
             Err(error) => {
                 let reason = match error.downcast_ref::<super::envelope::Unfit>() {
                     Some(unfit) => unfit.to_string(),
@@ -238,7 +242,7 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
         (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
     };
     let warning = match finding.admit(&made_for) {
-        Ok(warning) => warning,
+        Ok(warning) => warning.or(unstated),
         Err(error) => {
             let named = [model_name(&made_for[0])];
             problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
@@ -336,7 +340,7 @@ pub(crate) fn load_inkling_glp(
     let glp = resolve(reference, &finding)?;
     let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
-    announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?);
+    announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?.or(envelope.revision_warning()));
     Ok(envelope)
 }
 

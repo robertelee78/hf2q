@@ -221,11 +221,10 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         fits(
-            // A file calibrated on weights hf2q could not identify says so by
-            // naming no checkpoint; admission warns about it.
-            *checkpoint == CheckpointIdentity::default()
-                || checkpoint.repository.as_deref() == Some(self.repository)
-                    && checkpoint.revision.as_deref() == Some(self.revision),
+            // Only a stated origin that differs shows another model. What the
+            // file does not state gets a warning at admission.
+            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository))
+                && checkpoint.revision.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.revision)),
             || self.other_checkpoint().0,
         )?;
         self.validate_coordinates(target, vector, coords)
@@ -467,6 +466,13 @@ impl Envelope {
 
     /// Mix into target, draft, snapshot and recovery fingerprints alongside
     /// the model content/profile. Not a replacement for model identity.
+    /// The warning for a file that names its model but not the revision.
+    pub(super) fn revision_warning(&self) -> Option<String> {
+        self.checkpoint().revision.is_none().then(|| {
+            "the file does not say which revision of the model it was made for, so its fit is unverified".into()
+        })
+    }
+
     pub fn cache_identity(&self) -> &[u8; 32] {
         &self.cache_identity
     }
