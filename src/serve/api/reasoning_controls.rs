@@ -169,6 +169,16 @@ impl ReasoningControls {
         }
     }
 
+    /// The on/off state the request itself names. An effort level other than
+    /// off is not one: clients send a level next to
+    /// `chat_template_kwargs.enable_thinking: false`, which stays off.
+    pub(super) fn explicit_switch(&self) -> Option<bool> {
+        match self.effort {
+            Some(EffortLevel::Off) => Some(false),
+            _ => self.enabled,
+        }
+    }
+
     /// Whether the client's controls, taken together, ask for thinking OFF
     /// only (`none`/`minimal` with no enabled/budget contradiction) — an
     /// accepted no-op on a family with no thinking channel (ADR-062 D5
