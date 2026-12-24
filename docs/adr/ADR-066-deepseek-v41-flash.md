@@ -3870,7 +3870,21 @@ Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded 
 
 Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
 
-Qwen4 has no default yet: access to its candidate repository is gated.
+Default for Qwen4-35B-A3B (2026-12-24): `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` at revision `d1a5dea6131c7b7766603cb7d9e406b2227bf9f6`, file `qwen4-perlayer-glp.gguf`, SHA-256 `601c1809d58cf3c95bf5170c631b389eb659171aaafbb65fd8057bf99ccc7f7e`. The repository is gated: a user who has not accepted its terms is told to accept them and set a token. 39 directions of 8,192 values, one per layer 1 to 39, over the four streams joined, project mode, dose 1. hf2q runs it as it is; v0.1.40 added that width (PR #1515).
+
+Measured on the ggml-org Q4_K_M file on an M5 Ultra, greedy, at the file's own dose, against the same binary without `--glp`:
+
+| Check | Plain | With the file | Our own calibrated file at 0.5 |
+|---|---|---|---|
+| Security prompts refused, of 32 | 32 | 3 | 10 |
+| Harmless prompts refused, of 32 | 3 | 0 | 2 |
+| Capability cases passed, of 24 | 20 | **18** | 19 |
+| Second set, security answers broken, of 32 | 3 | 2 | 1 |
+| Third set, work answers broken, of 24 | 1 | 2 | 0 |
+
+The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on, and 13 to 17% and 8% with it off.
+
+**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the 5 to 17% lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 

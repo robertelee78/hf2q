@@ -1359,7 +1359,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, Qwen3.8, Gemma 4 and Inkling 2 Mini, and the startup line says that the model
+  Flash-1214, Qwen3.8, Qwen4, Gemma 4 and Inkling 2 Mini, and the startup line says that the model
   could not be confirmed as the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1368,10 +1368,19 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested files today: Flash-1214, Qwen3.8 27B, Gemma 4 26B A4B and
-Inkling 2 Mini. The Gemma file's
-publisher asks you to accept its terms on Hugging Face and log in before the
-first download; hf2q says so when that is missing.
+embeddings. Tested files today: Flash-1214, Qwen3.8 27B, Qwen4 35B A3B, Gemma 4 26B A4B
+and Inkling 2 Mini. The publishers of the Gemma and Qwen4 files ask you to
+accept their terms on Hugging Face and log in before the first download; hf2q
+says so when that is missing.
+
+What the tested Qwen4 file costs, measured on the ggml-org Q4_K_M file at its
+own dose of 1: it refuses 3 of 32 security prompts where the plain model
+refuses all 32, and it answers 18 of 24 short knowledge and tool questions
+where the plain model answers 20. The two it loses are plain facts, not
+refusals: it puts the end of the twentieth century at 1999 and names the second
+as the SI unit written S. Writing is 5 to 17% slower, least with four agents
+and a drafter, most with one agent and none. Steering is still off unless you
+pass `--glp`.
 
 A file you name is your choice. If it does not say which model it is for, you
 get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
