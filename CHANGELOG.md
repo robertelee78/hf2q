@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
 - `--glp` works on downloaded Inkling 2 Mini files. Bare `--glp` uses a public control vector by grenforcer (Kintsugi, Apache-2.0) at strength 0.6. On an M5 Ultra, one agent is about 5% slower with it.
 - While a model starts, hf2q shows the stage and what it knows, and no longer prints "work unknown; ETA unknown".
+- Gemma 4 takes `reasoning_effort` from `low` to `max`, and it turns thinking on. Clients such as omp got HTTP 400 before. Gemma has no levels, so all of them do the same; without the field it still answers without thinking.
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
 - A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
 - DeepSeek V4.1 files with another n-gram token map load now. They were refused before.
