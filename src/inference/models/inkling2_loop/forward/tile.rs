@@ -152,6 +152,9 @@ impl Target<'_> {
         keys: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
         emit: bool,
     ) -> Result<()> {
+        for slot in &mut self.slots {
+            slot.pad(self.cursor)?;
+        }
         let saved = std::mem::take(&mut space.saved);
         let span = cache::span::Span::begin(self, keys, saved)?;
         self.tile = Some(Box::new(Tile {

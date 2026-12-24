@@ -38,6 +38,15 @@ impl Slot {
         Ok(())
     }
 
+    /// The same for the rest of the block that a tile at `at` starts in. It may
+    /// hold anything: the room for a context is not filled when it is made.
+    pub(in super::super) fn pad(&mut self, at: usize) -> Result<()> {
+        if self.owner.global {
+            self.clear(at, at.next_multiple_of(wide::BLOCK))?;
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn overwritten(&self, at: usize, until: usize) -> [[Range<usize>; 2]; 6] {
         let k = KV;
         let kv = overwritten(self.capacity(), k, at, until);

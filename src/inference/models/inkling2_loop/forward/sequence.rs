@@ -191,6 +191,18 @@ fn check_projection(name: &str, values: &[f32]) -> Result<()> {
     check_magnitude(name, values, 0x7f7f_8000)
 }
 
+/// Room for a whole context takes memory only as it is written. The rows after
+/// the end of a history are unspecified: see `Slot::pad`.
+fn plane(d: &MlxDevice, global: bool, shape: &[usize]) -> Result<MlxBuffer> {
+    if !global {
+        return alloc(d, DType::BF16, shape);
+    }
+    let bytes = shape.iter().product::<usize>() * DType::BF16.size_of();
+    // SAFETY: every read stays below the end of the history, except the last
+    // block of the wide attention, which `pad` writes before each tile.
+    Ok(unsafe { d.alloc_buffer_for_overwrite(bytes, DType::BF16, shape.to_vec())? })
+}
+
 impl Slot {
     pub(super) fn new(d: &MlxDevice, width: usize, owner: Visit, capacity: usize) -> Result<Self> {
         let global = owner.global;
@@ -214,8 +226,8 @@ impl Slot {
             steering: None,
             mode,
             cursor: 0,
-            keys: b(&[1, slots, kv, dim])?,
-            values: b(&[1, slots, kv, dim])?,
+            keys: plane(d, global, &[1, slots, kv, dim])?,
+            values: plane(d, global, &[1, slots, kv, dim])?,
             history: [
                 b(&[1, 4, k])?,
                 b(&[1, 4, k])?,
