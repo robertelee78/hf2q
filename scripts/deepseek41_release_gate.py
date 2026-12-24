@@ -189,7 +189,7 @@ def main():
     ids = identity(os.environ)
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'USER', 'TMPDIR', 'HF2Q_BIN') if k in os.environ}
     env.update(MODEL=os.environ['DEEPSEEK41_MODEL_PATH'], LC_ALL='C', LOG_FILTER='hf2q=info',
-               HF2Q_DEEPSEEK41_EXECUTION='served', VISION_MODE='on',
+               HF2Q_DEEPSEEK41_EXECUTION='served',
                HF2Q_UNSAFE_EXPERIMENTS='1')
     version = sp.check_output([env['HF2Q_BIN'], '--version'], env=env, timeout=20, text=True).strip()
     require(version == 'hf2q ' + ids[1], 'candidate version mismatch')

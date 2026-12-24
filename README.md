@@ -718,15 +718,15 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
-# DeepSeek-V4.1-Flash-1214: audited lossless split set, text by default.
+# DeepSeek-V4.1-Flash-1214: audited lossless split set.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
 # On an Apple M5 with macOS 26, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
 # full forward; changing execution can change outputs and invalidates prefixes.
-# Add VISION_MODE=on for OpenAI image_url parts (PNG or JPEG). Requires
-# mmproj.gguf in this exact split generation.
+# Images (OpenAI image_url parts, PNG or JPEG) work when a projector lies next
+# to the model and fits in memory beside it. MMPROJ=<file> names another one.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
@@ -1442,8 +1442,7 @@ one 5,120-component projection, or `residual` for four independently
 normalized streams. The exported layer is zero-based (1 through 39).
 
 ```bash
-HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
-HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK41_VISION=off \
+HF2Q_UNSAFE_EXPERIMENTS=1 \
   hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
   --hook-point writer --capture-site writer
 ```
