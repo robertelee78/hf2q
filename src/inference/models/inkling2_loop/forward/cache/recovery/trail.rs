@@ -1,10 +1,17 @@
-//! The anchor stays at a conversation's first prompt. A few newer positions
-//! follow the conversation, so that a cancelled turn or a changed last message
-//! goes on near the end instead of reading everything since that prompt again.
+//! The anchor stays at a conversation's first prompt. A few other positions
+//! follow the conversation, so that a changed last message, a cancelled turn or
+//! an earlier tool result that the client shortens goes on near the change
+//! instead of reading everything since that prompt again.
 use super::*;
 
-/// The end of the last turn and the end of the last long prompt.
-pub(in super::super) const TRAIL: usize = 2;
+/// The end of the last turn, the end of the last long prompt, and positions
+/// before them, denser towards the end.
+pub(in super::super) const TRAIL: usize = 6;
+/// From here on every position takes the same memory.
+const RINGS: usize = 1024;
+/// Before the end of a long read. A client that shortens an earlier tool result
+/// does so near the end, where little of its own cache is lost.
+const INSIDE: [usize; 4] = [8192, 4096, 2048, 1024];
 /// Reading fewer tokens again costs less than another copy of the rings.
 pub(super) const STEP: usize = 512;
 
@@ -25,52 +32,93 @@ impl Ledger {
     }
 }
 
-impl Recovery {
-    /// Save the settled position `t` is at, unless one just before it exists.
-    /// Leaves room for the cue and prompt journals of the turn.
-    /// Positions after it borrow global rows this lane is about to replace.
-    /// The caller adds the result once `ids` of the ledger reach that far.
-    pub(super) fn mark(&mut self, t: &Target<'_>) -> Result<Option<Anchor>> {
-        let free = self.payload_quota(t, 0);
-        let Some(ledger) = &mut self.committed else {
-            return Ok(None);
-        };
-        ledger.trail.retain(|a| a.position() <= t.cursor);
-        let Some(anchor) = &ledger.anchor else {
-            return Ok(None);
-        };
-        let last = ledger.trail.last().unwrap_or(anchor).position();
-        if t.cursor < last + STEP {
-            return Ok(None);
-        }
-        // The oldest position goes only if the new one will take its place.
-        let full = ledger.trail.len() == TRAIL;
-        let oldest = ledger.trail.first().filter(|_| full);
-        let kept = ledger.trail_bytes() - oldest.map_or(0, Anchor::bytes);
-        let free = free.saturating_sub(2 * anchor.bytes() + kept);
-        if t.state.previous.is_none() || Anchor::charge(t)? > free {
-            return Ok(None);
-        }
-        if full {
-            ledger.trail.remove(0);
-        }
-        Anchor::capture(t, free)
-    }
-}
-
 impl Turn<'_, '_> {
-    /// The end of a new prompt whose own anchor is before its last message or
-    /// its first image. The same prompt may come again.
-    pub(super) fn mark(&self) -> Result<Option<Anchor>> {
-        let t = &*self.target;
-        let Some(anchor) = &self.anchor else {
-            return Ok(None);
+    /// How many positions beside the anchor fit, with room for the journals of
+    /// the turn.
+    fn room(&self) -> Result<usize> {
+        let free = self.owner.payload_quota(self.target, self.media.capacity());
+        let fit = free / Anchor::charge(self.target)?;
+        Ok(fit.saturating_sub(2).min(TRAIL))
+    }
+
+    fn parent(&self) -> Option<usize> {
+        let ledger = self.owner.committed.as_ref();
+        let anchor = self.anchor.as_ref();
+        let anchor = anchor.or_else(|| ledger?.anchor.as_ref());
+        anchor.map(Anchor::position)
+    }
+
+    /// Everything kept beside the anchor, in order.
+    fn marks(&self) -> Vec<usize> {
+        let trail = self.owner.committed.iter().flat_map(|l| &l.trail);
+        trail.chain(&self.points).map(Anchor::position).collect()
+    }
+
+    /// Drop the position whose loss costs least: what is then read again,
+    /// against what is read again anyway for a change just after it. Never the
+    /// newest, which a changed last message needs.
+    fn thin(&mut self) -> bool {
+        let marks = self.marks();
+        let Some((_, older)) = marks.split_last() else {
+            return false;
         };
-        if t.state.previous.is_none() {
+        let cost = |p: usize| {
+            let kept = marks.iter().copied().chain(self.parent());
+            let before = kept.filter(|&q| q < p).max().unwrap_or(0);
+            (p - before) as f64 / (self.target.cursor - p).max(1) as f64
+        };
+        let least = |a: &&usize, b: &&usize| cost(**a).total_cmp(&cost(**b));
+        let Some(&spare) = older.iter().min_by(least) else {
+            return false;
+        };
+        if let Some(ledger) = &mut self.owner.committed {
+            ledger.trail.retain(|a| a.position() != spare);
+        }
+        self.points.retain(|a| a.position() != spare);
+        true
+    }
+
+    /// Save the settled position, unless one less than `step` before it exists.
+    pub(super) fn mark(&mut self, step: usize) -> Result<Option<Anchor>> {
+        let at = self.target.cursor;
+        let last = self.marks().last().copied().max(self.parent());
+        if self.session.is_none()
+            || self.target.state.previous.is_none()
+            || last.is_some_and(|last| at < last + step)
+        {
             return Ok(None);
         }
-        let free = self.owner.payload_quota(t, self.media.capacity());
-        Anchor::capture(t, free.saturating_sub(2 * anchor.bytes()))
+        let room = self.room()?;
+        while self.marks().len() >= room {
+            if room == 0 || !self.thin() {
+                return Ok(None);
+            }
+        }
+        Anchor::capture(self.target, usize::MAX, self.fresh.take())
+    }
+
+    /// Keep the last borders of a long read before the distances `INSIDE`.
+    /// They count only when the turn does. The rings must be full, so that no
+    /// later position takes more, and the end of the prompt needs a place too.
+    pub(super) fn mark_inside(&mut self) -> Result<()> {
+        let (at, end) = (self.target.cursor, self.receipt.prompt);
+        let next = at + self.target.prefill_rows();
+        let wanted = |at: usize, next: usize| {
+            let passed = INSIDE.iter().filter_map(|d| end.checked_sub(*d));
+            at >= RINGS && passed.into_iter().any(|p| (at..next).contains(&p))
+        };
+        if at > self.receipt.cached && wanted(at, next) && self.room()? > 1 {
+            let point = self.mark(STEP)?;
+            self.points.extend(point);
+        }
+        // The end of a long read is kept as well.
+        let long = end >= self.receipt.cached + STEP && end >= RINGS;
+        let soon = wanted(next, next + self.target.prefill_rows()) || (next >= end && long);
+        if self.session.is_some() && soon {
+            let bytes = Anchor::extent(self.target, next.min(end))?;
+            self.fresh.get_or_insert_with(|| Fresh::start(bytes));
+        }
+        Ok(())
     }
 
     /// Give up the oldest optional position for the journals of this turn.
@@ -80,6 +128,10 @@ impl Turn<'_, '_> {
                 ledger.trail.remove(0);
                 return true;
             }
+        }
+        if !self.points.is_empty() {
+            self.points.remove(0);
+            return true;
         }
         self.pending
             .as_mut()
@@ -100,6 +152,7 @@ impl Turn<'_, '_> {
             }
             _ => (self.anchor.take(), self.receipt.prompt, Vec::new(), None),
         };
+        trail.append(&mut self.points);
         trail.extend(pending.mark);
         if anchor.is_some() {
             self.owner.committed = Some(Ledger {
