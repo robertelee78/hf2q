@@ -7,6 +7,13 @@ use mlx_native::metal::foreign_types::ForeignType;
 pub(super) const INITIAL_ROWS: u32 = 16_384;
 pub(super) fn initial_rows(logical: u32) -> u32 { logical.min(INITIAL_ROWS) }
 
+/// What a client is told when `--kv-cache-budget` stops a conversation.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("this conversation needs {} GiB of K/V cache and --kv-cache-budget allows {:.1} GiB; \
+    raise it, lower --max-slots, or start a new conversation",
+    .needed.div_ceil(1 << 30), *.budget as f64 / (1u64 << 30) as f64)]
+pub(crate) struct KvBudgetExceeded { needed: usize, budget: usize }
+
 #[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -189,8 +196,7 @@ impl HybridKvCache {
         let overlap_charge = self.fa_allocation_charge.checked_add(new_bytes)
             .context("FA growth lifetime allocation charge overflow")?;
         if let Some(budget) = self.fa_allocation_budget {
-            anyhow::ensure!(overlap_charge <= budget,
-                "FA growth lifetime requested charge {overlap_charge} exceeds unchanged KV grant {budget}");
+            anyhow::ensure!(overlap_charge <= budget, KvBudgetExceeded { needed: overlap_charge, budget });
         }
         let mut replacements = Vec::new();
         replacements.try_reserve_exact(plans.len())?;
