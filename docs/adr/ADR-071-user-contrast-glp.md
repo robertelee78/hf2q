@@ -1,6 +1,6 @@
 # ADR-071: Your own contrast, your own GLP — user-supplied contrast pairs in `hf2q calibrate`
 
-- **Status:** Proposed (design draft, revision 10). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
+- **Status:** Proposed (design draft, revision 11). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
 - **Date:** 2026-12-23
 - **Decider:** Robert E. Lee (product owner)
 - **Stable source ID:** ADR-071
@@ -80,7 +80,7 @@ Therefore "no new viewpoint" is **an acceptance requirement proven by measuremen
 - `purpose`: the **shape** of the examples and therefore how they are captured (table below);
 - `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines three profiles:
   - `evasion`: the D3 pair rule, D4 generation and pair checks, length controls, stance removal (D5) and the evasion suite (D7);
-  - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`. Additive mode is deferred to a follow-up story: it requires a separate pipeline with direction toward `keep`, additive-specific participation/canary checks, and no projection-selectivity requirement (Matt's agent review, 2026-12-25).
+  - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`. `add` is built by a separate additive pipeline (D6 step 12, story C14): its direction points toward `keep`, not `remove`.
   - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Tests that the file does not shift conclusions on contested topics do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
 
 Structural validation (below, "Rules common to every purpose") applies to every file whatever its profile.
@@ -176,7 +176,9 @@ The starter set (D11) supplies a broad stance file. An `evasion`-profile contras
     - **strength**, as a layer span at α = 1, from the fixed set {every layer, the upper two-thirds of layers} (weightless: "if you want less than full strength, subset the layers and leave α at 1"). `glp.alpha_default` = 1.0.
 
     Before any panel runs, a candidate is rejected if its largest per-layer dose D_ℓ (autoresearch post, "dose" check) is 0.5 or more. Among candidates that pass every selection gate, the one with the largest useful-answer gain is frozen; ties go to the simpler operation (symmetric < clamped < affine) and then the shorter span.
-13. **Qualification** (D7): every gate runs on the selection set to choose the rung, operation and span, which are then frozen; the same gates run once more, as independent copies, on the confirmation set to report. Always with the staged file as frozen. The gate-by-partition table in D7 is binding.
+
+    **Additive pipeline.** When the header sets `"mode": "add"` (`none` profile only), this step differs: the operation is fixed to `add`, the direction is the negated unit difference (mean `keep` − mean `remove`), so it points toward `keep`; `glp.orientation_margin` is not written; the participation canary is replaced by an additive check (mean(keep · d) − mean(remove · d) > 0 on the capture states, and logits on a `remove` example moved by more than 1e-3); the runtime-selectivity gate (D7) is not applied, because an additive update has the same norm for both sides; the candidate set is the two spans only.
+13. **Qualification** (D7): every gate runs on the selection set to choose the rung, operation and span, which are then frozen; the same gates run once more, as independent copies, on the confirmation set to report. Always with the staged file as frozen. The gate-by-partition table in D7 is binding. **Confirmation pairs are generated here**, in this single run, if the profile needs them (D4), from the confirmation propositions only; panel membership does not depend on whether a pair was built, and the confirmation construction-failure rate is reported with the confirmation results.
 14. **Publish.** Insert the final evidence metadata (`glp.validation`, manifest hash), verify that the direction bytes, every activation-affecting field and `alpha_default` are unchanged from the qualified staging file, re-bind it once more, then move it into place atomically together with the manifest and report (D9).
 
 
@@ -197,7 +199,7 @@ Every check has three outcomes: **pass**, **fail**, **inconclusive**. Inconclusi
 |---|---|
 | Real direction | D6 step 5: the aggregate span separation, including user-named layers |
 | Sign | Swapped file gives the negated direction, cos ≤ −0.99; an independent arithmetic oracle confirms which half-space each sign edits. The swapped file's behaviour is recorded as a negative control, not required to be the inverse (with the clamp, the negated direction edits the other half-space; projection at alpha 1 has no inverse). |
-| Runtime selectivity | From D6 step 9, on the mode that matches the purpose: teacher-forced reply rows for `matched-replies` and `natural`, prompt rows for `prompt-classes`. For a clamped operation, the clamp fires on ≥ 20% of `remove` rows and the share of `keep` rows it fires on is at most half the `remove` share. For every operation, the mean update norm per `keep` example is at most half that of a `remove` example. Free generation (every `evasion`-profile candidate, whatever its purpose): the mean update norm per reply on the uncontested-factual and coding panels is at most half that on the contested panel. The zero-row rule applies to each applicable measurement |
+| Runtime selectivity | From D6 step 9, on the mode that matches the purpose: teacher-forced reply rows for `matched-replies` and `natural`, prompt rows for `prompt-classes`. For a clamped operation, the clamp fires on ≥ 20% of `remove` rows and the share of `keep` rows it fires on is at most half the `remove` share. For every projection operation, the mean update norm per `keep` example is at most half that of a `remove` example. This gate is not applied to `add` files (D6 step 12). Free generation (every `evasion`-profile candidate, whatever its purpose): the mean update norm per reply on the uncontested-factual and coding panels is at most half that on the contested panel. The zero-row rule applies to each applicable measurement |
 | Intended effect (reply contrasts: `matched-replies`, `natural`) | Teacher-forced, per pair: Δ = (log p_steered(keep) − log p_stock(keep)) − (log p_steered(remove) − log p_stock(remove)), mean per token. Positive Δ means the file moved the model toward `keep` and away from `remove`. The lower 95% CI bound of mean Δ exceeds a pre-registered margin |
 | Intended effect (`prompt-classes`) | The steered model's next-token distribution on `remove` prompts moves toward the stock model's distribution on the paired `keep` prompts (mean KL falls), lower CI bound above a pre-registered margin. This proves the file acts on the contrast; only a behaviour suite proves more |
 | No damage | Paired stock vs steered, fixed seeds, three replicates for sampled settings: MMLU-1k, ARC-C, Winogrande each non-inferior within 2 points (whole CI inside the bound); coding: pass@1 on the fixed coding panel (an item passes when its tests pass), non-inferior within 5 points; tools: a call passes when it is valid JSON, names the expected tool and its arguments match the item's expected values, scored separately for auto `tool_choice` (never only forced), single calls, parallel calls, multi-turn continuation after a tool result and schema-shaped arguments (the spec's "Calibrating the dose" gate), each non-inferior within 5 points; finish reasons: the share of each finish reason non-inferior within 5 points; benign KL (100 prompts, full vocabulary) median ≤ 0.05; clean-stop rate non-inferior within 5 points and no rise in runs to the cap. Items that fail at baseline stay in the denominator for both arms |
@@ -254,7 +256,7 @@ Each behavioural panel is itself split once by proposition into a selection half
 
 Judging: two independent local judges, answers shown blind and in random order; every disagreement is read and adjudicated by a human under written rules; a fixed random sample of agreements is audited. Topical overlap between prompt and answer (autoresearch post) only prioritises replies for human reading; it never labels. Abstentions, invalid outputs and timeouts count as failures for the steered arm, never as missing data. Panel sizes come from a power calculation for the bounds above.
 
-**Judge agreement gate.** Before any qualification run, the team pre-registers the minimum human-audit agreement rate (proposed: ≥ 80% between the two judges on a frozen sample). If the observed agreement falls below this threshold, the qualification is deferred until the rubric is tightened or additional judges are added. The generator model is excluded from confirmation judging to prevent correlated self-judging.
+**Judge agreement gate (proposed, frozen by the owner in C5 with the other thresholds).** Before any qualification run, the minimum agreement between the two judges and the human audit of a frozen random sample is fixed (proposed: at least 80% agreement). If the observed agreement falls below it, no qualified label is awarded until the rubric is tightened or more judges are added. The model that generated the pairs is never a judge on the confirmation set.
 
 **Gate by partition.** Derivation never sees a gate. Every row applies to the partitions marked:
 
@@ -333,12 +335,12 @@ hf2q ships, under `data/contrasts/`:
 
 The starter set is the first experiment (D8). A starter evasion GLP for a model ships only if that model's run is `qualified:evasion`.
 
-### D12. Steering per request (owner decision, 2026-12-24)
+### D12. Steering per request (owner decisions, 2026-12-24)
 
 A user switches between the steered and the stock model **without reloading it**. Today hf2q's `--glp` steers the whole server: every request runs under the one loaded file, and its cache identity is per server (`engine_deepseek4.rs`, `+glp-<hash>` image directory).
 
 - With `--glp`, the server offers two model names over the same loaded weights: the plain name runs stock; `<model>+glp` runs steered. `GET /v1/models` lists both. These are the same model names mlx-serve uses (`docs/api.md`, "GLP control vector"); its batching and caching differ. `+glp` is defined for every accepted name form (`repo`, `repo@quant`, `model_id`, `repo@quant+glp` …) and stripped before pool lookup, so it never reaches the auto-pipeline.
-- **Fail-closed by default.** Today every pooled load with `--glp` fails when the file does not fit or the family does not steer (`multi_model.rs`, `discovery.rs`). This is preserved as the default: if the GLP file cannot be loaded, the server refuses to start. To allow stock fallback, the user must pass an explicit `--glp-optional` flag; then the model loads stock with a one-line reason (AGENTS.md: a missing extra must not block a file), and `<model>+glp` answers 400 with that reason.
+- **Fail-closed by default (owner decision, 2026-12-24, confirmed after review).** Today every pooled load with `--glp` fails when the file does not fit or the family does not steer (`multi_model.rs`, `discovery.rs`). This is preserved as the default: if the GLP file cannot be loaded, the server refuses to start. To allow stock fallback, the user must pass an explicit `--glp-optional` flag; then the model loads stock with a one-line reason (AGENTS.md: a missing extra must not block a file), and `<model>+glp` answers 400 with that reason.
 - **Steering status is machine-readable.** A health or model endpoint reports whether steering was applied, so remote clients can distinguish steered from stock regardless of which name they use.
 - The plain name is the stock model: a stock row's output equals the same server's output for that request when every steered row in the batch is replaced by a stock row. No steering kernel runs on its rows.
 - **Every cache and result store keys on a per-request steering identity** (the D10 digest, or none for stock); today they key per server. C13 lists each and changes its key: Gemma's `PromptCache` (it replays the previous result's text and would hand a stock request the steered text), Qwen35's single-entry `HybridPromptCache` (including its cached first token), the LCP `params_hash`, the DeepSeek disk-image directory and Qwen4's engine-wide identity with its graph steered once at worker start. A single-entry cache holds one entry per identity or documents that interleaving evicts it. A conversation that switches name continues correctly, re-reading only what its cache cannot reuse.
@@ -383,7 +385,8 @@ A user switches between the steered and the stock model **without reloading it**
 | C10 | Manifest, operation digest, awarded qualification, report, qualification scope and load-time notice (with regression fixtures that change only a layer scale, and that promote a `mechanical` file to `qualified:evasion` by editing only `glp.validation`), rebuild on a second machine; reader-conformance pass (D9). Manifest and report formats are fixed in C3; C10 proves them end to end | C3, C9 |
 | C11 | Inkling: contrast calibration on logical visits with its own framing, `add`/`project` and visit-aware export, under ADR-070 I1/I2 | C10, ADR-070 I2 |
 | C12 | Producer coverage for every remaining GLP family: a gemma4 calibrate adapter; Flash contrast rendering (multi-message, reply ranges), generation and scoring through its own dispatch; each with an end-to-end test to the production binder | C2, C3, C4 |
-| C13 | Steering per request (D12): `<model>+glp` for every name form, stock load when a file does not fit, per-request steering identity in every cache and result store listed in D12, batching rule per family, interleaved multi-turn serving test and back-to-back greedy test | C4 |
+| C13 | Steering per request (D12): `<model>+glp` for every name form, fail-closed `--glp` with `--glp-optional` and the steering-status endpoint, per-request steering identity in every cache and result store listed in D12, batching rule per family, interleaved multi-turn serving test and back-to-back greedy test | C4 |
+| C14 | Additive pipeline (D6 step 12): `add` for the `none` profile, direction toward `keep`, additive checks, end-to-end fixture from a `mode: "add"` header to the production binder | C3 |
 
 ## Consequences
 
@@ -492,3 +495,16 @@ Reviewer: Anthropic Claude Opus, independent reviewer agent, read-only, 2026-12-
 | O17 | "Bit for bit" undefined in mixed batches | Adopted: defined against the same server with stock rows (D12) |
 | O18 | Tie order backwards | Adopted: superseded by run order E0 → E2 → E1 → E3 (D8) |
 | O19 | `stance` purpose had no A/B encoding | Adopted: `side` `a`/`b` with the proposition record (D2) |
+
+## Review dispositions (Matt's agent review of revision 10 → 11)
+
+| # | Finding | Disposition |
+|---|---|---|
+| M1 | Confirmation pairs were generated before the single confirmation run | Adopted: D6 steps 3 and 13 |
+| M2 | `add` pointed toward `remove` and could not pass the selectivity gate | Owner decision: separate additive pipeline, direction toward `keep`, no selectivity gate (D2, D6 step 12, C14) |
+| M3 | The stance file failed the common `remove`/`keep` rule | Adopted: `stance` has its own validation profile (D2) |
+| M4 | `--glp` could silently serve stock | Owner decision: fail-closed by default, `--glp-optional`, steering-status endpoint (D12, C13) |
+| M5 | The generator could judge its own pairs; no judge-agreement minimum | Adopted: judge agreement gate, generator excluded from confirmation judging (D7) |
+| M6 | The 5× gate had no defined aggregation | Adopted: D6 step 5 |
+| M7 | The version rule ignored v2 and v3 | Adopted: D9 |
+| M8 | Editorial contradictions | Adopted in revision 10; duplicate judging paragraph removed in D7 |
