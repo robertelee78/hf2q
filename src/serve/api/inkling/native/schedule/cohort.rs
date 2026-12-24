@@ -3,11 +3,10 @@
 use super::*;
 
 fn width(writing: usize) -> usize {
-    if writing == 1 {
-        2
-    } else {
-        0
-    }
+    // TRIAL
+    static W: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let w = W.get_or_init(|| { let v: Vec<usize> = std::env::var("INK_WIDTH").unwrap_or("2 0".into()).split(' ').map(|x| x.parse().unwrap()).collect(); (v[0], v[1]) });
+    if writing == 1 { w.0 } else { w.1 }
 }
 
 impl<'a, 'd> Owner<'a, 'd, '_, '_> {

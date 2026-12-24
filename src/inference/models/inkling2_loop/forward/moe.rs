@@ -88,6 +88,10 @@ impl Scratch {
         input: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<&MlxBuffer> {
+        if self.rows > graph::LANES {
+            let n = self.rows as u32;
+            return Ok(self.encode(e, r, d, w, n, &[n], input, status)?);
+        }
         let lanes = &[1; graph::LANES][..self.rows];
         Ok(self.encode(e, r, d, w, 1, lanes, input, status)?)
     }

@@ -16,9 +16,9 @@ constant uint IG_W = 2304, IG_KV = 1024, IG_LOCAL = 1024, IG_CHUNK = 1024, IG_PA
 struct InkRows {
     uint rows, capacity, global_mode, mode;
     uint fresh;    // rows of the fresh buffer; 0 writes into the caches
-    uint start[4]; // position of each row in its conversation
-    uint lane[4];  // whose caches the row uses
-    uint back[4];  // rows of its conversation before it in this window
+    uint start[8]; // position of each row in its conversation
+    uint lane[8];  // whose caches the row uses
+    uint back[8];  // rows of its conversation before it in this window
 };
 // Fresh planes, one after the other: K, V, both inputs, both writers.
 constant uint IG_FRESH[6] = {0, 1024, 2048, 3072, 4096, 6400};

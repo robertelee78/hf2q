@@ -815,7 +815,7 @@ impl Workspace {
             &mut self.scratch,
             (self.rows * S) as u32,
             1,
-            layer.routing,
+            GgmlRoutingPolicy { expert_mm_threshold: if self.rows <= 8 { 64 } else { layer.routing.expert_mm_threshold }, ..layer.routing },
             &kernels.scale,
         )?;
         dispatch(

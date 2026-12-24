@@ -27,7 +27,7 @@ pub(super) const SHADER: &str = include_str!("graph.metal");
 /// Conversations of one window.
 pub(crate) const LANES: usize = 4;
 /// Rows of one window.
-pub(crate) const ROWS: usize = 4;
+pub(crate) const ROWS: usize = 8;
 /// BF16 values of a new row in one visit: K, V, both inputs, both writers.
 const FRESH: usize = 4 * KV + 2 * WIDTH;
 /// Four blocks, the two message planes, a half visit's input and output, and
