@@ -5,9 +5,9 @@
 //! `thinking_token_budget` on every family, resolves them into the loaded
 //! family's native thinking channel (Qwen thinking budget, DeepSeek-V4
 //! effort tier), and enforces thinking budgets through one shared policy on
-//! `inflight-batched` — including Gemma 4, whose template has no thinking
-//! channel and therefore rejects every reasoning control with one 400
-//! instead of accepting-and-ignoring it. A server-side default budget never
+//! `inflight-batched`. Gemma 4 can only switch thinking on or off: an effort
+//! level means on, and an explicit budget is a 400 instead of being
+//! accepted and ignored. A server-side default budget never
 //! causes a 4xx: under `fifo-serial` only an explicit client budget is
 //! rejected, identically on every family.
 //!
@@ -139,8 +139,8 @@ impl Default for ReasoningControls {
 impl ReasoningControls {
     /// Whether the client sent any D5-named reasoning control
     /// (`reasoning_effort`, `reasoning.{effort,enabled,max_tokens}`, or
-    /// `thinking_token_budget`). A family with no thinking channel rejects
-    /// exactly these with one 400 (ADR-062 D5 bullet 4).
+    /// `thinking_token_budget`). A family that cannot satisfy one of these
+    /// rejects it with a 400 (ADR-062 D5 bullet 4).
     pub(super) fn d5_control_present(&self) -> bool {
         self.effort.is_some() || self.budget.is_some() || self.enabled_is_d5_alias
     }
@@ -387,9 +387,9 @@ fn parse_effort(
 /// The loaded family's native thinking channel for reasoning controls
 /// (ADR-062 D5): Qwen bounds its seeded reasoning span with a token budget,
 /// DeepSeek-V4 maps effort levels onto its native tiers, and every other
-/// family (Gemma 4, Qwen3-VL, unregistered models) has no channel and
-/// rejects reasoning controls with one 400 instead of
-/// accepting-and-ignoring them.
+/// family (Gemma 4, Qwen3-VL, unregistered models) has no channel for levels
+/// or budgets. An effort level there means thinking on when the template
+/// supports it; everything else is a 400.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ReasoningChannel {
     QwenBudget,

@@ -134,6 +134,13 @@ Raising the bound requires a hands-on qualification at the new width. Docs and
 - A reasoning control on a family whose template has no thinking channel
   MUST be 400 (OpenAI behavior), identically on every family — never
   accepted-and-ignored.
+- Changed 2026-12-24: Gemma 4 counted as a family without thinking, but its
+  template switches thinking on and off, and hf2q thinks by default. A client
+  that sent `low` got a 400, so omp could not use it. When the loaded template
+  supports thinking, an effort from `low` to `max`, or `reasoning.enabled:
+  true`, now means on, as `none` already meant off. Gemma 4 has no levels, so
+  they all do the same. An explicit token budget there, and any effort on a
+  model that cannot think, stay a 400.
 
 ### Verification
 Each decision is verified by hand on Qwen3.8, DeepSeek-V4, and Gemma 4 through

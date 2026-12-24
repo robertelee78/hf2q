@@ -2117,9 +2117,8 @@ where
     // `reasoning.{effort,enabled,max_tokens}` aliases through one effort
     // table (none/minimal off; low 512; medium 2048; high 8192; xhigh/max
     // no ceiling; DeepSeek native tiers mapped with medium -> high).
-    // Contradictory combinations are a 400, and a family whose template has
-    // no thinking channel rejects every reasoning control instead of
-    // accepting-and-ignoring it.
+    // Contradictory combinations are a 400, and a control the family cannot
+    // satisfy is rejected instead of accepted-and-ignored.
     let v41 = engine.registration().is_some_and(|reg| reg.family == "deepseek41");
     if v41 {
         // Protect developer instructions as system messages when shrinking
@@ -2139,14 +2138,19 @@ where
         // `none`/`minimal` means thinking OFF — trivially satisfied on a
         // family with no thinking channel, so it is an accepted no-op
         // (stock OpenCode sends `reasoning_effort: "none"` unconditionally;
-        // 400ing it would break every stock request on Gemma 4). Any
-        // positive effort level, `enabled`, or an explicit budget is a
-        // control the family can never satisfy and stays a 400
-        // (ADR-062 D5 bullet 4).
-        if !reasoning_controls.requested_thinking_off() {
-            let param = reasoning_controls.first_d5_param();
+        // 400ing it would break every stock request on Gemma 4). Gemma 4 can
+        // think but has no levels and no budget: there an effort level means
+        // thinking on. An explicit budget, or thinking on a model without
+        // it, can never be satisfied and stays a 400 (ADR-062 D5).
+        let switch_only = template_supports_thinking && reasoning_controls.budget.is_none();
+        if !switch_only && !reasoning_controls.requested_thinking_off() {
+            let (param, need) = if template_supports_thinking {
+                (reasoning_controls.budget_param, "thinking budgets")
+            } else {
+                (reasoning_controls.first_d5_param(), "a thinking channel")
+            };
             return Err(ApiError::invalid_request(
-                format!("{param} requires a model with a thinking channel"),
+                format!("{param} requires a model with {need}"),
                 Some(param.into()),
             )
             .into_response());
