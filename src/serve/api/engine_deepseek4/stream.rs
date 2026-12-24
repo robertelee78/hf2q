@@ -398,6 +398,9 @@ impl StreamRouter {
         events: &mpsc::Sender<GenerationEvent>,
     ) -> Result<()> {
         trigger_tool_grammar_on_raw_marker(decoded_running, runtime, registration)?;
+        if fragment.is_empty() {
+            return Ok(());
+        }
         route_stream_fragment(
             fragment,
             &mut self.reasoning,
@@ -539,6 +542,7 @@ pub(in crate::serve::api) fn generate_stream(
         progress.start_decode();
         let mut generated = Vec::with_capacity(max_tokens);
         let mut decoded_running = String::new();
+        let mut sent_text = 0;
         let mut finish_reason = "length";
 
         let tokenizer = loaded.tokenizer.clone();
@@ -565,21 +569,24 @@ pub(in crate::serve::api) fn generate_stream(
                 break;
             }
             generated.push(token);
+            let mut stopped = false;
             if let Some(fragment) = decoder
                 .step(token)
                 .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
             {
                 decoded_running.push_str(&fragment);
-                router.push(&fragment, &decoded_running, &mut runtime, registration, events)?;
+                let (visible, hit) = crate::serve::api::token_text::visible_until_stop(
+                    &mut decoded_running,
+                    &mut sent_text,
+                    &params.stop_strings,
+                );
+                stopped = hit;
+                router.push(&visible, &decoded_running, &mut runtime, registration, events)?;
                 if let Some(ttft) = router.first_visible_at() {
                     progress.first_semantic_token(ttft);
                 }
             }
-            if params
-                .stop_strings
-                .iter()
-                .any(|stop| !stop.is_empty() && decoded_running.contains(stop))
-            {
+            if stopped {
                 finish_reason = "stop";
                 break;
             }
@@ -595,6 +602,13 @@ pub(in crate::serve::api) fn generate_stream(
             progress.advance_decode(generated.len());
         }
 
+        router.push(
+            &decoded_running[sent_text..],
+            &decoded_running,
+            &mut runtime,
+            registration,
+            events,
+        )?;
         if router.finish(&mut runtime, registration, events)? {
             finish_reason = "tool_calls";
         }
