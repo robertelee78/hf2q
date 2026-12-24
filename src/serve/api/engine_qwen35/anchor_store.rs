@@ -574,9 +574,16 @@ impl Qwen35AnchorStore {
             .filter(|anchor| !busy || anchor.prompt_tokens.len() == newest)
     }
 
-    /// Deeper than one checkpoint, so prompt reads leave some on their way.
-    pub fn keeps_earlier(&self) -> bool {
-        self.keep > 1
+    pub fn depth(&self) -> usize {
+        self.keep
+    }
+
+    pub fn set_depth(&mut self, depth: usize) {
+        if depth != self.keep {
+            self.keep = depth;
+            self.trim();
+            self.changed();
+        }
     }
 
     pub fn anchor(&self, id: u64) -> Option<&Qwen35Anchor> {

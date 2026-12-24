@@ -2090,7 +2090,7 @@ pub(in crate::serve::api) mod qwen35_joint_decode;
 #[path = "engine/slot_spill.rs"]
 mod slot_spill;
 #[path = "engine/restart_points.rs"]
-pub(in crate::serve::api) mod restart_points;
+pub(in crate::serve) mod restart_points;
 
 #[path = "engine/qwen35_slot_spill.rs"]
 mod qwen35_slot_spill;
@@ -2106,6 +2106,9 @@ pub(super) enum Request {
         nonce: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    /// Another model is about to load ([`restart_points::Load`]). It only
+    /// wakes a sleeping worker.
+    RoomForLoad,
     Warmup {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -5076,11 +5079,15 @@ impl Engine {
         let worker_kv_fixed_bytes_per_slot = initial_kv_fixed_bytes_per_slot_cached;
         let supervisor = EngineSupervisor::new();
         let model_devices = loaded.owned_devices();
+        let requests = tx.downgrade();
         let worker_handle = spawn_supervised_worker(
             "hf2q-engine-slotaware",
             supervisor.clone(),
             model_worker_teardown(memory, model_devices),
             move |worker_supervisor| {
+                if matches!(loaded, LoadedModel::Gemma(_) | LoadedModel::Qwen35(_)) {
+                    restart_points::enter_worker(requests);
+                }
                 worker_run(
                     loaded,
                     rx,
@@ -9465,6 +9472,7 @@ fn run_slot_aware_deepseek4(
                 cached_wave = true;
             }
             match request {
+                Request::RoomForLoad => {}
                 Request::Generate {
                     prompt_tokens,
                     params,
@@ -11954,8 +11962,9 @@ struct Gemma4KvGuard<'a> {
     hybrid: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqHybridKvBuffers>>,
     dense: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqDenseKvBuffers>>,
     mlx: Option<Vec<crate::inference::models::gemma4::kv_cache::MultiSeqMlxKvCache>>,
-    /// Earlier states kept per slot ([`restart_points`]).
+    /// Earlier states kept per slot ([`restart_points`]), and what one takes.
     earlier_states: usize,
+    earlier_state_bytes: Option<usize>,
 }
 
 impl<'a> Gemma4KvGuard<'a> {
@@ -11980,7 +11989,18 @@ impl<'a> Gemma4KvGuard<'a> {
             dense,
             mlx,
             earlier_states: 0,
+            earlier_state_bytes: None,
         })
+    }
+
+    /// Adjust the earlier states of all slots to the memory there is now.
+    fn fit_earlier_states(&mut self, prompt_anchors: &mut [Option<Gemma4PromptAnchor>]) {
+        self.earlier_states = self
+            .earlier_state_bytes
+            .map_or(0, |bytes| restart_points::per_slot(bytes, prompt_anchors.len()));
+        for anchor in prompt_anchors.iter_mut().flatten() {
+            anchor.keep_earlier(self.earlier_states);
+        }
     }
 
     /// #727: the per-slot KV scaffolds the reclaimed-slot spill copies.
@@ -12524,6 +12544,11 @@ impl Gemma4PromptAnchor {
             older.kv.release_quota();
             self.earlier.push(older.kv);
         }
+        self.keep_earlier(keep);
+        self
+    }
+
+    fn keep_earlier(&mut self, keep: usize) {
         while self.earlier.len() > keep {
             let lengths: Vec<_> = self.earlier.iter().chain([&self.kv]).map(|kv| kv.prompt_len()).collect();
             match restart_points::least_useful(&lengths) {
@@ -12531,7 +12556,6 @@ impl Gemma4PromptAnchor {
                 None => break,
             }
         }
-        self
     }
 
     /// The deepest earlier state this prompt can go on from, as its index and
@@ -12604,9 +12628,7 @@ fn run_slot_aware_gemma4(
     }
     if let Some(hybrid) = guard.hybrid.as_deref() {
         match crate::inference::models::gemma4::kv_cache::anchor_budget::quota_plan(hybrid, 0) {
-            Ok(plan) => {
-                guard.earlier_states = restart_points::per_slot(plan.per_slot_bytes, n_slots);
-            }
+            Ok(plan) => guard.earlier_state_bytes = Some(plan.per_slot_bytes),
             Err(error) => tracing::warn!("Gemma4 keeps no earlier states: {error:#}"),
         }
     }
@@ -12681,6 +12703,10 @@ fn run_slot_aware_gemma4(
 
     'worker: loop {
         let _hp_iter = std::time::Instant::now();
+        if restart_points::asked_to_drop() {
+            guard.fit_earlier_states(&mut prompt_anchors);
+            restart_points::dropped();
+        }
         // ── ADMIT ────────────────────────────────────────────────────
         // Fill free slots without blocking. The first iteration may carry
         // a `pending` request that unparked us.
@@ -12944,6 +12970,7 @@ fn run_slot_aware_gemma4(
                         };
                     }
                     match req {
+                        Request::RoomForLoad => {}
                         Request::Generate {
                             prompt_tokens,
                             params,
@@ -13433,6 +13460,7 @@ fn run_slot_aware_gemma4(
                     .expect("Gemma4 ready index came from pending dispositions");
                 let yield_after_inline_gpu = gemma4_request_runs_inline_gpu(&req);
                 match req {
+                    Request::RoomForLoad => {}
                     Request::Generate {
                         prompt_tokens,
                         params,
@@ -14180,6 +14208,7 @@ fn admit_gemma4_slot_routed(
             embeddings: &d.embeddings,
         })
         .collect();
+    guard.fit_earlier_states(prompt_anchors);
     let preferred = preferred_gemma4_slot_for_request(
         retained_tokens,
         prompt_anchors,
@@ -17819,6 +17848,7 @@ fn drain_with_startup_error(mut rx: mpsc::Receiver<Request>, why: &str) {
 fn fail_slotaware_buffered_request(request: Request, message: &str) {
     let error = || anyhow::anyhow!(message.to_string());
     match request {
+        Request::RoomForLoad => {}
         Request::ArmNativeObservation { nonce, reply } => {
             let _ = &nonce;
             let _ = reply.send(Err(error()));
@@ -17984,6 +18014,9 @@ pub(in crate::serve::api) struct Qwen35KvGuard<'a> {
     pub(in crate::serve::api) kv: Option<crate::inference::models::qwen35::kv_cache::HybridKvCache>,
     /// `--kv-persist`.
     pub(in crate::serve::api) saver: Option<qwen35_saved::Qwen35Saver>,
+    /// What an earlier state takes ([`restart_points`]), unless the operator
+    /// set how many a slot keeps.
+    earlier_state_bytes: Option<usize>,
 }
 
 impl<'a> Qwen35KvGuard<'a> {
@@ -18009,7 +18042,20 @@ impl<'a> Qwen35KvGuard<'a> {
             model,
             kv: Some(kv),
             saver,
+            earlier_state_bytes: None,
         })
+    }
+
+    /// Adjust the earlier states of all slots to the memory there is now.
+    fn fit_earlier_states(&self, slots: &[Option<Qwen35Slot>], anchors: &mut [Qwen35AnchorStore]) {
+        let Some(bytes) = self.earlier_state_bytes else { return };
+        let depth = 1 + restart_points::per_slot(bytes, slots.len());
+        for (slot, anchors) in slots.iter().zip(anchors) {
+            // A running request relies on the rule it started with.
+            if slot.is_none() || depth < anchors.depth() {
+                anchors.set_depth(depth);
+            }
+        }
     }
 
     /// Save a little of the idle slots; with `all`, without waiting for quiet.
@@ -18750,6 +18796,7 @@ fn qwen35_pending_disposition(
         | Request::Embed { .. }
         | Request::Warmup { .. } => true,
         Request::Shutdown
+        | Request::RoomForLoad
         | Request::ArmNativeObservation { .. }
         | Request::KvSnapshot { .. }
         | Request::KvRestore { .. }
@@ -18797,6 +18844,9 @@ fn enqueue_slotaware_pending(
     // account those requests before capacity/displacement decisions so a dead
     // active-prefix waiter cannot receive a misleading server_busy terminal.
     prune_closed_slotaware_pending(family, pending);
+    if matches!(request, Request::RoomForLoad) {
+        return;
+    }
     if matches!(request, Request::Shutdown) {
         if !pending
             .iter()
@@ -19399,13 +19449,13 @@ fn run_slot_aware_qwen35(
         .map(|_| Qwen35RetainedPrefix::default())
         .collect();
     let mut prompt_caches: Vec<PromptCache> = (0..n_slots).map(|_| PromptCache::new()).collect();
-    let anchor_depth = match configured_anchor_depth().and_then(|set| match set {
-        Some(depth) => Ok(depth),
-        None => {
+    let anchor_depth = match configured_anchor_depth().and_then(|depth| {
+        if depth.is_none() {
             let kv = guard.kv.as_ref().expect("kv Some at entry");
-            let state = kv.slot_anchor_image_bytes()? + guard.model.draft_checkpoint_bytes(SlotId(0))?;
-            Ok(1 + restart_points::per_slot(state, n_slots))
+            let draft = guard.model.draft_checkpoint_bytes(SlotId(0))?;
+            guard.earlier_state_bytes = Some(kv.slot_anchor_image_bytes()? + draft);
         }
+        Ok(depth.unwrap_or(1))
     }) {
         Ok(depth) => depth,
         Err(error) => {
@@ -19501,6 +19551,10 @@ fn run_slot_aware_qwen35(
     let mut shutdown_requested = false;
 
     'worker: loop {
+        if restart_points::asked_to_drop() {
+            guard.fit_earlier_states(&slots, &mut prompt_anchors);
+            restart_points::dropped();
+        }
         // ── ADMIT ────────────────────────────────────────────────────
         'admit: loop {
             if shutdown_requested {
@@ -19590,6 +19644,7 @@ fn run_slot_aware_qwen35(
                 .expect("Qwen35 ready index came from pending dispositions");
             let yield_after_inline_admission = qwen35_yields_after_inline_admission(&req);
             match req {
+                Request::RoomForLoad => {}
                 Request::Generate {
                     prompt_tokens,
                     params,
@@ -20280,6 +20335,7 @@ fn admit_qwen35_slot(
         tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting is off for this conversation: it contains a picture");
     }
     let require_paired = request_exclusion.is_none();
+    guard.fit_earlier_states(slots, prompt_anchors);
     let preferred = preferred_qwen35_slot(
         retained_tokens
             .iter()
@@ -20746,7 +20802,7 @@ fn admit_qwen35_slot(
         ).map(|mut state| {
             state.initialize_route_evidence(guard.model.dflash2.is_some());
             state.set_preserve_committed_parent(reclaim.preserve_committed_parent);
-            if prompt_anchors[handle.slot_id.0 as usize].keeps_earlier() {
+            if prompt_anchors[handle.slot_id.0 as usize].depth() > 1 {
                 state.keep_earlier_states(qwen35_slot_prefill_chunk_tokens(slots.len()) as usize);
             }
             state.set_draft_prefix(if cached_tokens > 0 { cached_draft_prefix }
@@ -22516,6 +22572,7 @@ fn worker_run(
 
     while let Some(req) = rx.blocking_recv() {
         match req {
+            Request::RoomForLoad => {}
             Request::ArmNativeObservation { nonce, reply } => {
                 let _ = &nonce;
                 let _ = reply.send(Err(anyhow::anyhow!(
