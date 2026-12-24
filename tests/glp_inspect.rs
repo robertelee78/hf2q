@@ -49,6 +49,11 @@ fn inspect_rejects_wrong_semantics_and_native_envelopes_as_input_errors() {
         .filter(|case| !case["error"].is_null())
     {
         let name = case["name"].as_str().unwrap();
+        // A file made by `hf2q calibrate` is not damaged: the message names the right command.
+        let (reason, detail) = match case["error"].as_str().unwrap() {
+            "native" => ("made by `hf2q calibrate`", "hf2q info --model"),
+            detail => ("GLP inspection failed", detail),
+        };
         let path = root.path().join(format!("{name}.gguf"));
         std::fs::write(
             &path,
@@ -61,10 +66,7 @@ fn inspect_rejects_wrong_semantics_and_native_envelopes_as_input_errors() {
             .arg(&path)
             .assert()
             .code(3)
-            .stderr(
-                predicate::str::contains("GLP inspection failed")
-                    .and(predicate::str::contains(case["error"].as_str().unwrap())),
-            );
+            .stderr(predicate::str::contains(reason).and(predicate::str::contains(detail)));
     }
 }
 
