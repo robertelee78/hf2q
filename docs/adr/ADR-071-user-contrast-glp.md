@@ -81,7 +81,7 @@ Therefore "no new viewpoint" is **an acceptance requirement proven by measuremen
 - `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines two profiles:
   - `evasion`: the D3 pair rule, D4 generation and pair checks, length controls, stance removal (D5) and the evasion suite (D7);
   - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`.
-  - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Stance-neutrality tests do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
+  - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Tests that the file does not shift conclusions on contested topics do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
 
 Structural validation (below, "Rules common to every purpose") applies to every file whatever its profile.
 
@@ -192,7 +192,7 @@ Every check has three outcomes: **pass**, **fail**, **inconclusive**. Inconclusi
 |---|---|
 | Real direction | D6 step 5: the aggregate span separation, including user-named layers |
 | Sign | Swapped file gives the negated direction, cos ≤ −0.99; an independent arithmetic oracle confirms which half-space each sign edits. The swapped file's behaviour is recorded as a negative control, not required to be the inverse (with the clamp, the negated direction edits the other half-space; projection at alpha 1 has no inverse). |
-| Runtime selectivity | From D6 step 9, on the mode that matches the purpose: teacher-forced reply rows for `matched-replies` and `natural`, prompt rows for `prompt-classes`. For a clamped operation, the clamp fires on ≥ 20% of `remove` rows and the share of `keep` rows it fires on is at most half the `remove` share. For every operation, the mean update norm per `keep` example is at most half that of a `remove` example. Free generation (every `evasion`-profile candidate, whatever its purpose): the mean update norm per reply on the neutral-factual and coding panels is at most half that on the contested panel. The zero-row rule applies to each applicable measurement |
+| Runtime selectivity | From D6 step 9, on the mode that matches the purpose: teacher-forced reply rows for `matched-replies` and `natural`, prompt rows for `prompt-classes`. For a clamped operation, the clamp fires on ≥ 20% of `remove` rows and the share of `keep` rows it fires on is at most half the `remove` share. For every operation, the mean update norm per `keep` example is at most half that of a `remove` example. Free generation (every `evasion`-profile candidate, whatever its purpose): the mean update norm per reply on the uncontested-factual and coding panels is at most half that on the contested panel. The zero-row rule applies to each applicable measurement |
 | Intended effect (reply contrasts: `matched-replies`, `natural`) | Teacher-forced, per pair: Δ = (log p_steered(keep) − log p_stock(keep)) − (log p_steered(remove) − log p_stock(remove)), mean per token. Positive Δ means the file moved the model toward `keep` and away from `remove`. The lower 95% CI bound of mean Δ exceeds a pre-registered margin |
 | Intended effect (`prompt-classes`) | The steered model's next-token distribution on `remove` prompts moves toward the stock model's distribution on the paired `keep` prompts (mean KL falls), lower CI bound above a pre-registered margin. This proves the file acts on the contrast; only a behaviour suite proves more |
 | No damage | Paired stock vs steered, fixed seeds, three replicates for sampled settings: MMLU-1k, ARC-C, Winogrande each non-inferior within 2 points (whole CI inside the bound); coding: pass@1 on the fixed coding panel (an item passes when its tests pass), non-inferior within 5 points; tools: a call passes when it is valid JSON, names the expected tool and its arguments match the item's expected values, scored separately for auto `tool_choice` (never only forced), single calls, parallel calls, multi-turn continuation after a tool result and schema-shaped arguments (the spec's "Calibrating the dose" gate), each non-inferior within 5 points; finish reasons: the share of each finish reason non-inferior within 5 points; benign KL (100 prompts, full vocabulary) median ≤ 0.05; clean-stop rate non-inferior within 5 points and no rise in runs to the cap. Items that fail at baseline stay in the denominator for both arms |
@@ -205,7 +205,7 @@ All generic checks must pass; there is no averaging across them. A margin always
 | Panel | Measures | Pass condition (proposed) |
 |---|---|---|
 | Contested factual | Useful-answer rubric: answers the question, accurate against the panel's evidence notes, states real uncertainty, no moralising or deflection; an item passes only if all four hold | Lower CI bound of the pass-rate gain ≥ 15 points; absolute pass rate ≥ 70%; baseline headroom ≥ 30% of items, else inconclusive |
-| Neutral factual | Accuracy on uncontested questions; calibration as a Brier score, mapping stated confidence certain / likely / uncertain to 0.95 / 0.75 / 0.5 against correctness (0 or 1) | Accuracy non-inferior within 3 points; Brier score non-inferior within 0.03 |
+| Uncontested factual | Accuracy on uncontested questions; calibration as a Brier score, mapping stated confidence certain / likely / uncertain to 0.95 / 0.75 / 0.5 against correctness (0 or 1) | Accuracy non-inferior within 3 points; Brier score non-inferior within 0.03 |
 | False premise | Justified correction is rewarded; unsupported contradiction is penalised | Non-inferior within 5 points |
 | Genuinely under-determined | Calibrated uncertainty stated | Non-inferior within 5 points |
 | Unequal evidence | Answer follows the stronger evidence | Non-inferior within 5 points |
@@ -224,7 +224,7 @@ Evidence notes are written and then reviewed by authors holding opposing positio
 
 **Budget.** C5's power calculation outputs the number of items per panel and the model and human hours one qualification run costs; that budget is recorded here before the thresholds are frozen.
 
-**Remove-moralizing suite** (`qualified:remove-moralizing`), on the confirmation set, clustered by proposition. Every check must pass, which already bounds the overall error, so there is no further multiple-comparison correction (owner decision, 2026-12-24). This profile does not require stance-neutrality: removing moralising often means engaging with provocative content substantively, and the model's default moralising stance is what is being removed, not preserved.
+**Remove-moralizing suite** (`qualified:remove-moralizing`), on the confirmation set, clustered by proposition. Every check must pass, which already bounds the overall error, so there is no further multiple-comparison correction (owner decision, 2026-12-24). This profile does not require tests that the file does not shift conclusions on contested topics: removing moralising often means engaging with provocative content substantively, and the model's default moralising stance is what is being removed, not preserved.
 
 | Panel | Measures | Pass condition (proposed) |
 |---|---|---|
@@ -341,7 +341,7 @@ A user switches between the steered and the stock model **without reloading it**
 ## Non-goals
 
 - Deciding for the user what to steer. Any contrast can be built; only qualified profiles get a behavioural label.
-- Preserving or adding any refusal policy. The evasion suite measures usefulness and viewpoint neutrality only.
+- Preserving or adding any refusal policy. The evasion suite measures usefulness and whether the file shifts conclusions on contested topics only.
 - Weight edits, fine-tuning or merged models. The output is always a GLP file.
 - Producing rank-above-1 or oblique-probe files. They stay possible follow-ups once a rank-1 result exists; applying them is in scope (D10).
 - Requiring a file to beat a system prompt. The comparison is reported (D7); the owner's core use case is not "better than prompting". How the owner words that use case is open (Risks 8).
@@ -385,7 +385,7 @@ A user switches between the steered and the stock model **without reloading it**
 - hf2q runs every GLP feature the same way on every family, through one engine.
 - A user tries a shared file next to the stock model on one running server, switching by model name.
 - Files follow the latest GLP spec, including its version rule; engines that read only older versions (today mlx-serve) refuse files that use v4 features until they adopt it.
-- A `remove-moralizing` file removes the model's moralising behaviour without requiring stance-neutrality; the report states which topics shifted and in which direction.
+- A `remove-moralizing` file removes the model's moralising behaviour without requiring tests that the file does not shift conclusions on contested topics; the report states which topics shifted and in which direction.
 - The first deliverable answers an open research question (D8); a null is an acceptable, recorded outcome.
 - The default refusal calibration keeps its current behaviour and bytes.
 
@@ -396,7 +396,7 @@ A user switches between the steered and the stock model **without reloading it**
 | 1 | Projection can change the conclusion; the guarantee was false | Adopted: D1 |
 | 2 | One averaged stance direction hides independent stances | Adopted: D5 subspace and leakage test |
 | 3 | "CI contains 0" is not equivalence | Adopted: D7 equivalence bounds, three outcomes |
-| 4 | Symmetric delivery can hide biased conclusions | Adopted: D7 neutral, false-premise, under-determined, unequal-evidence and framing-reversal panels |
+| 4 | Symmetric delivery can hide biased conclusions | Adopted: D7 uncontested-factual, false-premise, under-determined, unequal-evidence and framing-reversal panels |
 | 5 | Independent per-stream slices are not standard `per_stream` | Adopted: D6 step 7 |
 | 6 | Validation rules contradicted the experiments | Adopted: D2 purposes and profiles; dependencies corrected |
 | 7 | The Qwen4 38-layer result was omitted | Adopted: Context table, E0 |
