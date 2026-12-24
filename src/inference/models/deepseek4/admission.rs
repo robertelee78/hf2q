@@ -62,7 +62,7 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
         "incompatible Flash-1214 KV, index, candidate or Engram source schedule"
     );
     // The token map, multipliers, buckets and pad ID are the file's own; the
-    // parser has checked their sizes and ranges, and the catalog the table.
+    // parser has checked their sizes and ranges; the catalog checks the table.
     ensure!(
         extra.engram.ngram_size() == 4
             && extra.engram.heads_per_ngram() == 8

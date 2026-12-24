@@ -432,11 +432,11 @@ pub(super) fn inspect(
         "DeepSeek-V4.1 serving context {context} must be in {}..={}",
         cfg.sliding_window, cfg.max_position_embeddings
     );
-    validate_geometry(&cfg)?;
     if cfg.num_hidden_layers == 40 {
         // The rule a Hub file meets before its download, on the same contents.
         crate::inference::models::deepseek4::admission::validate(gguf)?;
     }
+    validate_geometry(&cfg)?;
     validate_weights(gguf, &cfg)?;
     // The contents above decide whether the model runs. A generation only adds
     // the companions and tuned reservations that hf2q measured for it.
