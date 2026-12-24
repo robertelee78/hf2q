@@ -479,7 +479,28 @@ Restart positions: beside the anchor, a conversation keeps up to six saved posit
 
 Few-row products: the Q8_0 projections and the output head compute 2 to 8 rows with one kernel that reads the weights once for up to four rows. It keeps the arithmetic and the order of the one-row kernel, so every row has the bits it has alone; that keeps answers equal with drafting on and off. The GPU's tensor units are not used here because they round differently. Measured on an M5 Ultra at 1K context (public NVFP4 file, medians): a step of four rows went from 22.4 to 19.4 ms for one conversation and from 22.9 to 19.8 ms for four; one row stays at 14.1 ms. From nine rows the matrix kernels serve as before.
 
-Draft width: one conversation that writes alone checks three guesses beside its next token; several check none. Measured with 13 recorded coding requests at 77K to 86K context and the kernel above (public NVFP4 file, matched drafter, greedy, writing time only), without a guess, with two and with three: 54.3, 77.3 and 79.3 tokens per second on an M5 Ultra, against 70.2 with two guesses and the earlier kernels; 56.1, 83.5 and 89.6 on an M5 Max with shorter prompts. Four agents with one guess each: 11 to 23% slower in all 13 answers on the M5 Ultra at 77K to 81K; on the M5 Max 28.0 against 27.0 tokens per second each, and the whole job took as long. The answers were the same at every width. At long context the limit is the arithmetic of global attention, about 5 ms for each row at 87K.
+Draft width: one conversation that writes alone checks three guesses beside its next token; several check none. Measured with 13 recorded coding requests at 77K to 86K context and the kernel above (public NVFP4 file, matched drafter, greedy, writing time only), without a guess, with two and with three: 54.3, 77.3 and 79.3 tokens per second on an M5 Ultra, against 70.2 with two guesses and the earlier kernels; 56.1, 83.5 and 89.6 on an M5 Max with shorter prompts. Four agents with one guess each: 11 to 23% slower in all 13 answers on the M5 Ultra at 77K to 81K; on the M5 Max 28.0 against 27.0 tokens per second each, and the whole job took as long. The answers were the same at every width. At long context the limit was the arithmetic of global attention, about 5 ms for each row at 87K; the next paragraph removes it.
+
+Global attention while writing: on a GPU with the Metal tensor API, one group reads a part of a conversation's history once for all its rows and for the three heads that share keys. It works in blocks of 8 rows by 32 keys. The blocks lie at the same places whatever the window holds; unfilled rows get no weight, and blocks that reach the window's own rows are put together first. So a row gets the bits it gets alone: equal in 4,080 stand-alone cases with every fill, every place and ten history lengths from 3 to 139,000. The weights stay F32; rounding them to BF16 made the kernel's result differ from the previous kernel by 0.27% instead of 0.02% at 87K. The way of the blocks follows mlx-serve's published kernel; the tensor calls follow Apple's header `MPPTensorOpsMatMul2d.h`, and the layout of cooperative tensors is only read through its accessors. A Mac without the tensor API, or where the kernel does not build, keeps the previous kernel. Reading prompts is unchanged. Last bits differ from the previous kernel, so texts can differ from earlier builds.
+
+| Whole step, M5 Ultra, median ms | rows | before | tensor units |
+|---|---:|---:|---:|
+| 1K context | 1 | 14.1 | 13.7 |
+| 1K context | 4 | 19.4 | 19.0 |
+| 87K context | 1 | 18.7 | 17.8 |
+| 87K context | 4 | 40.6 | 23.4 |
+
+These steps were measured with BF16 weights; F32 adds about 0.2 ms at 87K in the stand-alone test. On the 13 recorded requests above, with F32 weights, one agent went from 79.3 to 119.7 tokens per second, and to 56.8 without a drafter. Text, thinking and tool calls were equal with drafting on and off in all 13. Four agents at 77K to 82K wrote the same six answers as one agent did.
+
+The quality rule for this kernel, fixed before the measurement, was missed. It asked for a mean divergence from llama.cpp (512-token batches) of at most 0.005 on each text and a different top token in at most 1% of the positions. Measured at 24K context on 512 positions of code and 512 of prose:
+
+| Against llama.cpp | previous kernel | tensor units | limit |
+|---|---:|---:|---:|
+| Code, mean KL | 0.00297 | 0.00363 | 0.005 |
+| Prose, mean KL | 0.00350 | 0.00518 | 0.005 |
+| Different top token | 16 of 1,024 (1.56%) | 17 of 1,024 (1.66%) | 1% |
+
+The previous kernel misses the 1% too. One prose position carries the prose result: its KL goes from 0.012 to 0.938; without it the means are 0.00348 and 0.00335. A replay of that position and 20 others with both kernels, both histories and exact F64 arithmetic showed no fault in the kernel: 0.028% (previous) and 0.038% (tensor units) of its output values differ from the exact ones, by at most 0.0004 and 0.0005 of a visit's result. At that position the outcome follows the history written before it, not the kernel that reads it: small differences there change which experts are picked. The kernel was accepted on this evidence, not on the rule.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
@@ -665,7 +686,7 @@ Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output p
 
 Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
 
-Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing and no prompt is being read. Until then, while any prompt is being read, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
+Default bundled-drafter policy: after the first semantic streamed text, propose three tokens only while exactly one conversation is writing and no prompt is being read. Until then, while any prompt is being read, and with two or more writers, propose nothing (tokens proposed just before are still verified), and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
 
 Memory for the drafter: it is counted while the context is chosen. It may shorten an implicit context, but not below 131,072 tokens, and never costs a slot, the prompt tile or an explicit `--ctx`. If it still does not fit, the start names the shortfall and the model writes without it. At a 128 GiB Mac's budget (116 GiB available) the public NVFP4 file gets 4 slots of 282,624 tokens with drafting, instead of 304,128 without.
 
