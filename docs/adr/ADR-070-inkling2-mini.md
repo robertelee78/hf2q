@@ -443,6 +443,7 @@ Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
 - A prompt tile or a row whose values fail a check ends only its own request, with an error. An error of the GPU while a prompt is read still ends the worker.
 - A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of 64 keys, and a weight of zero does not hide a NaN beyond the end of the history.
 - A conversation keeps up to two positions in memory besides the end of its first prompt: they follow its newest turns. After a cancel or a changed last message it goes on from the furthest of them that still matches. A turn that is cancelled, or that ends at its token limit, keeps the prompt it read. With `--kv-persist`, a longer matching copy on disk is used when memory holds less.
+- The byte limit alone bounds the copies on disk, not a number of files. At the limit a conversation's older copies go first, then its two newest marks and its first prompt, and the newest copy of every conversation last. A damaged file, or one that can never fit, goes before all others. A lower limit applies at the next start.
 - A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel.
 - The source bundle uses the same graph. It never drafted in serving and still does not; only the weight mapping and the arithmetic of its draft block remain, for D3.
 - Saved conversations of the earlier kernels do not resume: the arithmetic label in their key has changed.
