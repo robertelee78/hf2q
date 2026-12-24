@@ -23,7 +23,8 @@ inline bool ita_bad(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f80
 
 // One head of 32 consecutive queries against 64 keys per step.
 // q, k and v are allocated in whole blocks: a last partial block reads
-// finite padding, which the position mask gives weight zero.
+// finite padding, which the position mask gives weight zero. A rollback
+// zeroes what it leaves behind the end of the history for that reason.
 kernel void inkling_tile_attention(
         constant InkTile &p [[buffer(0)]],
         device bfloat *q [[buffer(1)]], device bfloat *rel [[buffer(2)]],

@@ -50,11 +50,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 graph::Outcome::Done(row) => Poll::Ready(row),
                 graph::Outcome::Dropped => Poll::Pending,
                 graph::Outcome::Failed(error) => {
-                    eprintln!("Inkling generation failed: {error:#}");
-                    a.job.delivery.ui_outcome = "failed";
-                    let _ = a.job.delivery.tx.try_send(GenerationEvent::Error(
-                        "Inkling could not compute the next token".into(),
-                    ));
+                    a.fail("Inkling could not write the next token", &error);
                     service.failed = true;
                     Poll::Pending
                 }

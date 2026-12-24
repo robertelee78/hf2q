@@ -8,7 +8,10 @@ use super::{
 };
 use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+use std::{
+    sync::atomic::{AtomicBool, Ordering::Acquire},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 struct Waiting {
@@ -32,8 +35,9 @@ struct Schedule<'a, 'd> {
     waiting: Vec<Waiting>,
     /// In order of arrival.
     active: Vec<Active>,
-    /// Prompt windows read so far.
+    /// Windows without answers so far, and with answers since the last of them.
     windows: usize,
+    answered: usize,
 }
 
 impl Schedule<'_, '_> {
@@ -79,7 +83,7 @@ impl Schedule<'_, '_> {
         let slot = self.lane.conversations.slot(place.slot);
         slot.finish();
         turn.end(done);
-        slot.save();
+        slot.save(false);
     }
 
     /// Free the slots of clients that have gone.
@@ -94,10 +98,9 @@ impl Schedule<'_, '_> {
     /// The prompt that is read before all others in this window, if it is not
     /// the shortest. A small question need not wait for a long one, but the
     /// long one must get on too.
-    fn reader(&mut self) -> Option<usize> {
+    fn reader(&self) -> Option<usize> {
         let first = self.active.iter().position(|a| a.left() > 0)?;
-        self.windows += 1;
-        (self.windows % 4 == 0).then_some(first)
+        (self.windows % 4 == 3).then_some(first)
     }
 
     /// One window with rows of every request that can go on. An error here
@@ -115,9 +118,15 @@ impl Schedule<'_, '_> {
                 ),
             })
             .collect();
-        let mut grants = allot(&demand, first, lane.table.charge().envelope.tokens)?;
-        // Proposals would be dropped while a prompt still has to be read.
-        let reading = self.active.iter().zip(&grants).any(|(a, &n)| a.left() > n);
+        let mut grants = allot(&demand, first, self.answered, lane.table.charge().envelope.tokens)?;
+        let answers = demand.iter().zip(&grants);
+        if answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0) {
+            self.answered += 1;
+        } else {
+            // Also when a picture has to be encoded first: the answers go on.
+            self.answered = 0;
+            self.windows += 1;
+        }
 
         for i in 0..self.active.len() {
             let Active { turn, place } = &mut self.active[i];
@@ -190,11 +199,7 @@ impl Schedule<'_, '_> {
                         (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
-                draft: if reading {
-                    0
-                } else {
-                    place.depth.min(far).min(turn.left().saturating_sub(2))
-                },
+                draft: place.depth.min(far).min(turn.left().saturating_sub(2)),
             };
             // Only this request ends; the others run in the next window.
             if let Err(error) = lane.graph.validate(&next) {
@@ -216,7 +221,7 @@ impl Schedule<'_, '_> {
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some(id),
+                    Ok((id, None)) => Some((id, turn.follow())),
                     Ok((_, done)) => {
                         *end = Some(done);
                         None
@@ -235,13 +240,19 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
-            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 {
+            if matches!(demand[i], Demand::Decode(_)) && grants[i] > 1 {
+                turn.checked(place.copied, grants[i] - 1, kept.rows - 1);
+            }
+            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
             }
-            place.proposals = kept.proposals;
+            // A copy may be as long as a draft, and longer once one held.
+            let held = place.copied && grants[i] > 1 && kept.rows == grants[i];
+            let most = if held { PROPOSALS } else { far };
+            (place.proposals, place.copied) = (kept.proposals, kept.copied);
             // More than the answer may have would not fit into the context.
-            place.proposals.truncate(turn.left().saturating_sub(1));
+            place.proposals.truncate(most.min(turn.left().saturating_sub(1)));
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {
@@ -258,7 +269,12 @@ impl Schedule<'_, '_> {
         shutdown: &AtomicBool,
     ) -> Result<()> {
         while !shutdown.load(Acquire) {
+            let saved = self.lane.conversations.save(false);
             if self.active.is_empty() && self.waiting.is_empty() {
+                if !saved && jobs.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let Some(job) = jobs.blocking_recv() else {
                     return Ok(());
                 };
@@ -288,6 +304,7 @@ pub(super) fn run(
         waiting: Vec::new(),
         active: Vec::new(),
         windows: 0,
+        answered: 0,
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();

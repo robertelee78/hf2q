@@ -25,6 +25,7 @@ use load::Block;
 pub use load::{Refusal, Source};
 use mlx_native::{DType, MlxBuffer as B, MlxDevice};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -66,6 +67,9 @@ pub struct Graph<'d> {
     head: Block,
     draft: Option<Block>,
     glp: Option<steer::Steering>,
+    /// The mean of the streams after each layer from layer 1 on, at the last
+    /// row of a window, while `hf2q calibrate` looks.
+    seen: Option<RefCell<Vec<Vec<f32>>>>,
     /// Token rows in the file's own storage type, widened per lookup.
     embedding: Stored,
     table: memmap2::Mmap,
@@ -99,6 +103,8 @@ pub struct Kept {
     pub rows: usize,
     /// Proposals to follow the last sampled token.
     pub proposals: Vec<u32>,
+    /// They came from `sample`.
+    pub copied: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,10 +126,17 @@ fn best(logits: &[f32]) -> u32 {
 }
 
 impl Graph<'_> {
-    /// Steer every window from now on.
-    pub(crate) fn steer(&mut self, glp: &AdmittedStandard) -> Result<()> {
-        self.glp = Some(steer::Steering::new(glp, self.gpu.device)?);
+    /// Steer every window from now on, or none.
+    pub(crate) fn steer(&mut self, glp: Option<&AdmittedStandard>) -> Result<()> {
+        self.glp = glp.map(|glp| steer::Steering::new(glp, self.gpu.device)).transpose()?;
         Ok(())
+    }
+
+    /// Start or stop looking at the layers; returns what was seen until now.
+    pub(crate) fn observe(&mut self, on: bool) -> Vec<Vec<f32>> {
+        std::mem::replace(&mut self.seen, on.then(RefCell::default))
+            .map(RefCell::into_inner)
+            .unwrap_or_default()
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -187,15 +200,15 @@ impl Graph<'_> {
     }
 
     /// Run one window for every lane and keep what `sample` agrees with. It
-    /// gets the logits of one row and returns the token that follows, or None
-    /// when this lane has ended. Nothing is published before all lanes are
-    /// ready, and nothing at all after an error.
+    /// gets the logits of one row and returns the token that follows and any
+    /// proposals after it, or None when this lane has ended. Nothing is
+    /// published before all lanes are ready, and nothing at all after an error.
     pub fn step(
         &mut self,
         lanes: &mut [Lane<'_>],
         table: &mut ple::Reader<'_>,
         stop: &AtomicBool,
-        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<u32>>,
+        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<(u32, Vec<u32>)>>,
     ) -> Result<Vec<Kept>> {
         check(stop)?;
         ensure!((1..=4).contains(&lanes.len()), Refusal::History);
@@ -283,7 +296,7 @@ impl Graph<'_> {
         let batches = {
             let s = &self.scratch;
             table.gather_lanes(&inputs, stop, || {
-                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() }
+                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
                     .layer(&blocks[0], 0, &mut x)?;
                 pass.send()
             })?
@@ -294,7 +307,7 @@ impl Graph<'_> {
         }
         self.scratch.write("ngram", 0, &ngrams)?;
         let s = &self.scratch;
-        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() };
+        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().skip(1) {
             if layer == PLE_LAYER {
                 run.ngrams(block, &mut x)?;
@@ -370,9 +383,12 @@ impl Graph<'_> {
             let mut last = None;
             let mut n = lane.tokens.len() - range.len();
             let mut open = true;
+            let mut proposals = Vec::new();
             for row in logits.by_ref().take(range.len()) {
                 if open {
-                    last = sample(i, row)?;
+                    let next = sample(i, row)?;
+                    last = next.as_ref().map(|n| n.0);
+                    proposals = next.map_or_else(Vec::new, |n| n.1);
                     n += 1;
                     open = last.is_some() && lane.tokens.get(n).map(|t| t.id) == last;
                 }
@@ -380,7 +396,8 @@ impl Graph<'_> {
             next.push(last);
             kept.push(Kept {
                 rows: if range.is_empty() { lane.tokens.len() } else { n },
-                proposals: Vec::new(),
+                copied: !proposals.is_empty(),
+                proposals,
             });
         }
         drop(logits);
@@ -413,7 +430,8 @@ impl Graph<'_> {
         let mut lead = Vec::new();
         for (i, (lane, span)) in lanes.iter().zip(&spans).enumerate() {
             let end = span.prefix + kept[i].rows;
-            let depth = lane.draft.min(PROPOSALS).min(lane.slot.capacity() - end);
+            let draft = if kept[i].copied { 0 } else { lane.draft };
+            let depth = draft.min(PROPOSALS).min(lane.slot.capacity() - end);
             if let (Some(id), Some(t), 1..) = (next[i], trail.get(i), depth) {
                 let mut cursor = lane.slot.progress().target;
                 for &token in &lane.tokens[..kept[i].rows] {
@@ -513,7 +531,7 @@ impl Graph<'_> {
             let s = &self.scratch;
             let rows = lead.len();
             let mut pass = self.gpu.pass()?;
-            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref() };
+            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }
