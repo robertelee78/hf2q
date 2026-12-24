@@ -70,7 +70,7 @@ impl Defaults {
             "thinking_token_budget":field(self.thinking_token_budget.map(f64::from),None),
             "tool_thinking_token_budget":field(self.tool_thinking_token_budget.map(f64::from),None),
             "reasoning_effort":field(None,Some(0.9)),
-            "reasoning_policy":"[0,.99]; none=0, minimal=.1. At or below .1 no reasoning content is generated. One empty native thinking frame can consume completion tokens. Minimum native effort alone does not disable reasoning or any loop pass.",
+            "reasoning_policy":"[0,.99]; none=0, minimal=.1. At or below .1, or with thinking disabled, the model still writes a short thought of at most 512 tokens. Unless the request sets thinking_token_budget, it is also at most half of max_tokens, and there is none when max_tokens is below 256. thinking_token_budget=0 allows none; one empty native thinking frame can still consume completion tokens.",
         })
     }
 }
@@ -82,6 +82,9 @@ fn merge<T: PartialEq>(slot: &mut Option<T>, value: T, param: &str) -> Result<()
     *slot = Some(value);
     Ok(())
 }
+
+/// With thinking off, a request for fewer tokens gets them all as its answer.
+const SMALL_ANSWER: usize = 256;
 
 #[derive(Default)]
 struct Controls {
@@ -128,13 +131,10 @@ impl Controls {
                 "effort contradicts the visible thinking setting",
             ));
         }
-        if self.budget.is_some_and(|b| !visible || b == 0) {
-            return Err(invalid(
-                "thinking_token_budget",
-                "a positive budget requires visible thinking",
-            ));
-        }
-        if !visible {
+        // Without its short thought the model often ignores a clear tool
+        // request. It must not use up a small answer, and 0 is a hard off.
+        let small = !visible && max < SMALL_ANSWER && self.budget.is_none();
+        if self.budget == Some(0) || small {
             return Ok((effort, 0));
         }
         let ceiling = match effort {
@@ -153,7 +153,11 @@ impl Controls {
         .filter(|v| *v != 0)
         .map(|v| v as usize);
         // ASSISTANT THINK <data> END ASSISTANT TEXT <answer> END EOS.
-        let room = max.saturating_sub(8);
+        let room = if visible || self.budget.is_some() {
+            max.saturating_sub(8)
+        } else {
+            max.saturating_sub(8).min(max / 2)
+        };
         let limit = self.budget.or(operator).into_iter().chain(ceiling).min();
         if self.budget.is_some() && limit.is_some_and(|n| n > room) {
             return Err(invalid(
@@ -477,7 +481,14 @@ mod tests {
         let off = controls(r#""chat_template_kwargs":{"thinking":false}"#).unwrap();
         assert_eq!(
             off.resolve(&Defaults::default(), false, 4096).unwrap(),
-            (0., 0)
+            (0., 512)
+        );
+        assert_eq!(off.resolve(&Defaults::default(), true, 256).unwrap().1, 128);
+        assert_eq!(off.resolve(&Defaults::default(), false, 64).unwrap().1, 0);
+        let hard = controls(r#""reasoning_effort":"high","thinking_token_budget":0"#).unwrap();
+        assert_eq!(
+            hard.resolve(&Defaults::default(), false, 4096).unwrap().1,
+            0
         );
     }
 

@@ -87,6 +87,10 @@ pub(crate) fn synthetic_catalog() -> Catalog {
     expected
 }
 
+fn inkling_catalog(root: &Path) -> Result<Catalog> {
+    Ok(open_checkpoint(root)?.0)
+}
+
 #[test]
 fn complete_inventory_still_requires_exact_shards() {
     let dir = files(&catalog());

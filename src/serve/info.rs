@@ -97,18 +97,6 @@ pub fn cmd_info(
                     "explicit projector differs from the selected immutable split generation",
                 );
             }
-            if let Some(explicit) = args.dspark.as_deref() {
-                use crate::core::split_artifact::SplitCompanionRole;
-                if let Some(drafter) = snapshot.manifest().companions.iter()
-                    .find(|entry| entry.role == SplitCompanionRole::DsparkDrafter)
-                {
-                    let member = snapshot.generation_dir().join(&drafter.file.name);
-                    anyhow::ensure!(
-                        std::fs::canonicalize(explicit)? == std::fs::canonicalize(member)?,
-                        "explicit DSpark differs from the selected immutable split generation"
-                    );
-                }
-            }
             args.model = snapshot.first_shard_path().to_owned();
             // The 1017 preflight checks the immutable generation's companions
             // as data. Their presence must not request vision execution.
@@ -282,8 +270,7 @@ fn inspect(
         anyhow::ensure!(path.is_file(), "DSpark GGUF not found: {}", path.display());
         let drafter = dspark::open_header(path, dspark::ArtifactRole::Drafter)
             .with_context(|| format!("open DSpark GGUF {}", path.display()))?;
-        // Both validators bind the token map and geometry to the same fixed
-        // 1017 contract. Neither constructs a device or maps a tensor.
+        // Both validators check the same fixed 1017 geometry. Neither constructs a device or maps a tensor.
         dspark::inspect_drafter(&drafter)?;
         dspark::inspect_target(&gguf)?;
     }

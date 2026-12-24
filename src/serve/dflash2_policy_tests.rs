@@ -672,10 +672,6 @@ fn a_target_that_differs_in_one_shape_keeps_the_route_set_of_main() {
             "attention_kv_heads 8 != pinned 4",
         ),
         (
-            reshaped(&|g| g.tokenizer_sha256 = "0".repeat(64).into(), qwen38()),
-            "tokenizer_sha256",
-        ),
-        (
             reshaped(&|g| g.head_shape = [248_320, 4_096], qwen38()),
             "head_shape",
         ),
@@ -788,7 +784,7 @@ fn a_checkpoint_the_adapter_check_does_not_bind_is_not_used() {
     let auto = decided(&qwen38(), &[], &store).expect("auto never fails");
     assert_prior_route(&auto, &[]);
     assert!(
-        auto.reason.contains("does not bind to this target"),
+        auto.reason.contains("does not fit this model"),
         "{}",
         auto.reason
     );

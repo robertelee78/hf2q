@@ -3,23 +3,12 @@ use super::*;
 use crate::convert::arch::inkling2_loop::catalog::Dtype;
 use crate::quantize::ggml_quants::{q4_k, q8_0};
 use mlx_native::gguf::inkling::ExpertCodec;
-use std::os::unix::fs::FileExt;
 
 const BATCH: usize = 32;
 
-struct Reader<'a> {
-    file: &'a File,
-    offsets: &'a std::collections::BTreeMap<String, u64>,
-}
+struct Reader<'a>(&'a Shards);
 
 impl Reader<'_> {
-    fn start(&self, name: &str) -> Result<u64> {
-        self.offsets
-            .get(name)
-            .copied()
-            .with_context(|| format!("missing source {name}"))
-    }
-
     fn values(
         &self,
         name: &str,
@@ -30,15 +19,11 @@ impl Reader<'_> {
     ) -> Result<()> {
         match dtype {
             Dtype::F32 => {
-                self.file.read_exact_at(
-                    bytemuck::cast_slice_mut(values),
-                    self.start(name)? + (first * 4) as u64,
-                )?;
+                self.0.read(name, (first * 4) as u64, bytemuck::cast_slice_mut(values))?;
             }
             Dtype::BF16 => {
                 let raw = &mut raw[..2 * values.len()];
-                self.file
-                    .read_exact_at(raw, self.start(name)? + (first * 2) as u64)?;
+                self.0.read(name, (first * 2) as u64, raw)?;
                 for (bytes, value) in raw.chunks_exact(2).zip(values.iter_mut()) {
                     *value = half::bf16::from_le_bytes(bytes.try_into()?).to_f32();
                 }
@@ -54,13 +39,9 @@ impl Reader<'_> {
 
     fn factors(&self, name: &str, experts: usize) -> Result<Vec<ExpertCodec>> {
         let mut raw = vec![0; experts * 4];
-        self.file
-            .read_exact_at(&mut raw, self.start(&format!("{name}_amax"))?)?;
+        self.0.read(&format!("{name}_amax"), 0, &mut raw)?;
         let mut divisor = [0; 4];
-        self.file.read_exact_at(
-            &mut divisor,
-            self.start(&format!("{name}_outer_scale_denominator"))?,
-        )?;
+        self.0.read(&format!("{name}_outer_scale_denominator"), 0, &mut divisor)?;
         let divisor = f32::from_le_bytes(divisor);
         raw.chunks_exact(4)
             .map(|v| {
@@ -108,14 +89,10 @@ fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
 
 pub(super) fn stream(
     entries: &[Entry<'_>],
-    shard: &crate::convert::source_reader::inkling2_loop::Shard,
+    shards: &Shards,
     writer: &mut GgufWriter<File>,
 ) -> Result<()> {
-    let file = shard.file.try_clone()?;
-    let reader = Reader {
-        file: &file,
-        offsets: &shard.offsets,
-    };
+    let reader = Reader(shards);
     for (index, entry) in entries.iter().enumerate() {
         eprintln!("hf2q convert: {} {:?}", entry.name, entry.kind);
         writer.begin_tensor_payload(index)?;
@@ -264,21 +241,14 @@ fn expert(
     } else {
         vec![ExpertCodec::MXFP8; experts]
     };
-    let code_start = reader.start(name)?;
-    let scale_start = reader.start(&format!("{name}_scale"))?;
+    let scale = format!("{name}_scale");
     for (expert, codec) in factors.into_iter().enumerate() {
         for first in (0..plane).step_by(BATCH) {
             let n = BATCH.min(plane - first);
             let physical_rows = n * step;
             let source_row = expert * rows + first * step;
-            reader.file.read_exact_at(
-                &mut codes[..physical_rows * code_bytes],
-                code_start + (source_row * code_bytes) as u64,
-            )?;
-            reader.file.read_exact_at(
-                &mut scales[..physical_rows * scale_bytes],
-                scale_start + (source_row * scale_bytes) as u64,
-            )?;
+            reader.0.read(name, (source_row * code_bytes) as u64, &mut codes[..physical_rows * code_bytes])?;
+            reader.0.read(&scale, (source_row * scale_bytes) as u64, &mut scales[..physical_rows * scale_bytes])?;
             // Both operands follow the same physical W13 interleave. The public
             // bank is [all gate rows | all up rows] within each expert.
             for row in 0..physical_rows {

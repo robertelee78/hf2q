@@ -4,7 +4,7 @@ use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backends::gguf::{types::MetaValue as M, writer::GgufWriter};
-use crate::convert::source_reader::inkling2_loop::{open_text_checkpoint, Shard};
+use crate::convert::source_reader::{inkling2_loop::open_text_checkpoint, shards::Shards};
 use crate::core::inkling_encoding::InklingTokenizer;
 use crate::input::hf_download::check_conversion_output_preflight;
 use crate::quantize::ggml_quants::GgmlType;
@@ -233,10 +233,7 @@ pub(crate) fn convert_public(
     for member in &members {
         staged.push((member.write(parent, &source)?, &member.path));
     }
-    ensure!(
-        source.file.is_stable()?,
-        "Inkling source changed while streaming"
-    );
+    source.check_stable()?;
     for (file, path) in staged {
         file.persist_noclobber(path)
             .map_err(|error| error.error)
@@ -270,7 +267,7 @@ impl<'a> Member<'a> {
         })
     }
 
-    fn write(&self, parent: &Path, source: &Shard) -> Result<tempfile::NamedTempFile> {
+    fn write(&self, parent: &Path, source: &Shards) -> Result<tempfile::NamedTempFile> {
         let staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = writer(staged.as_file().try_clone()?, &self.fields, &self.entries)?;
         stream::stream(&self.entries, source, &mut writer)?;

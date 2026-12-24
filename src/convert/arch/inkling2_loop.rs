@@ -1,20 +1,18 @@
 //! ADR-070: inspect, convert a source-preserved bundle or write a calibrated
 //! overlay against it. None of these operations admits an inference graph.
 
-use std::io::Cursor;
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits, MetadataValue};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::arch::entries::inkling2_loop::{
     VisitPlan, ENTRY, EXPERT_ENCODING, GLOBAL, REPO, REVISION, TAPS,
 };
-use crate::backends::gguf::{types::MetaValue, writer::GgufWriter};
+use crate::backends::gguf::types::MetaValue;
 use crate::convert::source_reader::inkling2_loop::{
-    inkling_catalog, CONFIG_SHA, GROUPS_SHA, INDEX_SHA, MAIN, MTP, PROCESSOR_SHA,
+    open_text_checkpoint, CONFIG_SHA, GROUPS_SHA, INDEX_SHA, MAIN, MTP, PROCESSOR_SHA,
 };
 use crate::core::bounded_file::StableRegularFile;
 
@@ -137,8 +135,9 @@ fn metadata(catalog: &Catalog, visits: &VisitPlan) -> Result<Metadata> {
     Ok(kv)
 }
 
+#[cfg(test)]
 fn emit(kv: &Metadata) -> Result<Vec<u8>> {
-    let mut writer = GgufWriter::new(Cursor::new(Vec::new()));
+    let mut writer = crate::backends::gguf::writer::GgufWriter::new(std::io::Cursor::new(Vec::new()));
     writer.write_header(0, kv.len() as u64)?;
     for (key, value) in kv {
         writer.write_metadata_kv(key, value)?;
@@ -206,20 +205,23 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     if !source && crate::core::split_artifact::is_split_document_path(path) {
         return publication::inspect(path);
     }
-    let tensors = if source {
-        inkling_catalog(path)?
-    } else {
-        catalog()
-    };
+    if source {
+        let (tensors, shards, vision) = open_text_checkpoint(path, true)?;
+        let count = |kind| tensors.values().filter(|t| t.component == kind).count();
+        return Ok(format!(
+            "Inkling 2 Mini source, experimental\n\
+             Checked: config and the headers of {} weight file(s); {} text tensors, vision {}\n\
+             `hf2q convert` with --quant q8_0, q4_k_m or nvfp4 writes a GGUF to run",
+            shards.files.len(),
+            count(Component::Text),
+            if vision { "included" } else { "not in this source" },
+        ));
+    }
+    let tensors = catalog();
     let visits = VisitPlan::reference();
     let kv = metadata(&tensors, &visits)?;
-    let evidence = if source {
-        let digest = hex::encode(Sha256::digest(emit(&kv)?));
-        format!("Pinned HF metadata and both headers; in-memory GGUF catalog SHA-256: {digest}")
-    } else {
-        load(path, &kv)?;
-        "GGUF metadata catalog only; source files not inspected".to_owned()
-    };
+    load(path, &kv)?;
+    let evidence = "GGUF metadata catalog only; source files not inspected";
     let count = |kind| tensors.values().filter(|t| t.component == kind).count();
     let (text, vision, mtp) = (
         count(Component::Text),

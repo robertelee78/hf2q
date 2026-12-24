@@ -24,7 +24,7 @@
 - Original audited baseline: hf2q `188c277e` (2026-11-01), mlx-native `=0.15.15` (`9c67e1f`). The original implementation-audit line references below describe that snapshot, not current capabilities.
 - Current source audit: hf2q `05c25c4c514c809a582bdb1d49a74e871e098df9`, published mlx-native `=0.24.0` (crate SHA-256 `522f97e41655e16367e57116e7f18fa2132ab933d3c6db390bd8a34e8d7900a6`).
 - Official target: `deepseek-ai/DeepSeek-V4.1-Flash-1214` at `1589ebaad349c28fa53ee02584ff0b48c1728522`. The 1017 checkpoint is historical only. All 48 weight identities changed, including native DSpark. Keep the shared V4.1 topology and tokenizer; use the 1214 template, encoding and tool-result boundaries. Neither a prior qualification nor a draft, GLP, prefix or cache bound to the earlier weights carries over. B2 review is required for any subsequent change.
-- Conversion and serving judge a 40-layer source by architecture, geometry, tensor shapes and a complete catalog (R10). The 48 source shard SHA-256 values from B2 only decide the "official" label and guard the native imatrix. Local conversion records a local snapshot, not a Hub identity. The DSpark companion must declare version `1214` and belong to the same generation. This source check does not replace independent tensor-value auditing or GLP qualification.
+- Conversion and serving judge a 40-layer source by architecture, geometry, tensor shapes and a complete catalog (R10). The 48 source shard SHA-256 values from B2 only decide the "official" label and guard the native imatrix. Local conversion records a local snapshot, not a Hub identity. A DSpark drafter is judged by its tensors, vocabulary size and mask token, also in a split set; one that does not fit is left out with one line. This source check does not replace independent tensor-value auditing or GLP qualification.
 - Third-party references: `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` at `d84dcdef7b153330554f89c54070152486b12b8f`; the peer `3c809f443` (V4.1 merge #31086, `74bca3950`); the Unsloth fork for type tables; ds4 `c97964b`; official Rust `deepseek-recipe` `935817c`.
 - Primary served reference: mlx-serve `83e69b6f65749c5e677364985e0c1334648226ad` and `ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless` snapshot `460273ee9ae2d5744f580006950c7d5e2581a707`. B2 binds the actual running binary and effective settings separately from the source checkout.
 
@@ -3350,7 +3350,7 @@ Delivery boundary: Descriptor, actual reproducible developer-only producer/expor
 
 Use GGUF v3 `graft.spec_version=2`, `splice_regions`, `prefill_kv`, family
 `deepseek41_flash1214`, version 1. Bind the official B2 Flash-1214 revision,
-B2 inventory and B3 oracle digests, the `deepseek41-mxfp4-lossless` lane and
+the `deepseek41-mxfp4-lossless` lane and
 `bf16_kvfp4_post_rope_served_f16_ced_v1`. The position/config digest is
 SHA-256 of compact recursively key-sorted JSON of B2's official `files`
 entries for `chat_template.jinja`, `config.json`, `inference/config.json`,
@@ -3737,7 +3737,7 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: Flash-1214 files from any publisher download and run if hf2q can read them.
 
-Requirement: The Hub check MUST apply the same rules as a local load. An Engram table published as a file of its own, such as ISTA-DASLab's IQ4_NL table, is found by its contents, downloaded with the model and used by the same rule in both places. `embedding_length_out`, `engram.vocab_size` and `engram.compressed_vocab_size` are optional and checked when present. Any shard placement, including one file, is accepted. Add Q1_0 (type 41) and IQ1_M (type 29) expert support, which the 128 GB build in section M needs. Add Engram row readers for Q4_K, Q3_K, Q2_K, IQ4_XS, Q4_0, IQ2_XXS, F16 and MXFP4; the table type is the most common local refusal, over 25 sets in the audit. Accept trailing dimensions of 1 and signed or unsigned metadata, still range-checked. Judge a separate vision file by its tensors, whatever its name or publisher.
+Requirement: The Hub check MUST apply the same rules as a local load. An Engram table published as a file of its own, such as ISTA-DASLab's IQ4_NL table, is found by its contents, downloaded with the model and used by the same rule in both places. `embedding_length_out` and `engram.compressed_vocab_size` are optional and checked when present. The Engram token map, multipliers, buckets and pad ID are the file's own: a fine-tune may change them, and hf2q checks sizes and ranges, not a fingerprint. Any shard placement, including one file, is accepted. Add Q1_0 (type 41) and IQ1_M (type 29) expert support, which the 128 GB build in section M needs. Add Engram row readers for Q4_K, Q3_K, Q2_K, IQ4_XS, Q4_0, IQ2_XXS, F16 and MXFP4; the table type is the most common local refusal, over 25 sets in the audit. Accept trailing dimensions of 1 and signed or unsigned metadata, still range-checked. Judge a separate vision file by its tensors, whatever its name or publisher.
 
 Acceptance:
 

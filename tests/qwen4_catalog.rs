@@ -1,5 +1,4 @@
-//! Process-level ADR-069 C1 refusals. Full sparse catalogs and B1 digest
-//! checks live alongside the inspector in convert::arch::qwen4exp::tests.
+//! Process-level ADR-069 C1 refusals.
 
 use assert_cmd::Command;
 use predicates::str::contains;
