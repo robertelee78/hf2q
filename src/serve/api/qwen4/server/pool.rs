@@ -187,13 +187,14 @@ impl Pool {
         let files = model.files.clone();
         let path = model.path.clone();
         let shutdown = service.shutdown.clone();
+        let vocab = service.vocab.clone();
         let (queue, jobs) = mpsc::channel(config.queue_capacity);
         let (send, recv) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
                 let runtime = qwen4_admission::activate(files, &path, &config, budget)?;
-                worker::run(runtime, jobs, send, shutdown)
+                worker::run(runtime, &vocab, jobs, send, shutdown)
             })?;
         let Ok(peak) = recv.recv() else {
             join(thread)?;
