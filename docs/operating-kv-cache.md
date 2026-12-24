@@ -91,8 +91,21 @@ hf2q serve --model <gguf-or-repo> --kv-persist /var/cache/hf2q/kv-persist
 
 `--kv-persist PATH` is the typed serve authority. Without it, serving does not
 construct a persistent store, and no environment variable overrides an
-explicit path. The disk ceiling is the typed
-`--kv-persist-budget` / `[serve] kv_persist_budget` control. The former
+explicit path. The disk limit is `--kv-persist-budget` /
+`[serve] kv_persist_budget`. When neither is set it is 64 GiB, or half of the
+free space plus what `PATH` already holds if that is less; `0` means no limit.
+The start line shows the limit in force:
+
+```text
+Saved conversations: /var/cache/hf2q/kv-persist, up to 64.0 GiB (default; change it with --kv-persist-budget)
+```
+
+Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
+For the others the limit counts per model family. Older conversations go first; one that
+alone exceeds the limit cannot be fully continued after a restart. Qwen4 never
+removes a conversation that still has a slot; when these alone fill the limit, a
+new one is not saved and the log says so. When a save fails, for example on a
+full disk, serving continues in memory with one warning. The former
 `HF2Q_KV_PERSIST_BUDGET_BYTES` production readers are removed.
 
 ---
@@ -106,7 +119,7 @@ When `--kv-persist=PATH` is set, `cmd_serve`:
   (`src/serve/mod.rs:1743`; impl `src/serve/kv_persist/recovery.rs:110`)
   rebuilding the in-memory `BlockIndex`.
 - Builds `DiskBlockStore` with the resolved `--kv-persist-budget` /
-  `[serve] kv_persist_budget` value (`0` means unlimited)
+  `[serve] kv_persist_budget` value (`0` means no limit)
   (`src/serve/mod.rs:1764`, `block_store.rs:90-93`).
 - Spawns `AsyncWriterHandle` with `DEFAULT_CHANNEL_CAPACITY = 8`
   (`writer.rs:218`, `mod.rs:1779`).
@@ -319,7 +332,7 @@ emit sites in `src/`): `hf2q_kv_cache_bytes_on_disk{model_fingerprint}`,
 | (default) | `ADR-017 C.1: registered StubGemma4Spill for operator --model` | `src/serve/mod.rs:1820-1824` | the C.1 stub is registered (functionally inert until factory substitutes) |
 | (default) | `ADR-017 B-dense.2: registered Gemma4DenseSpillFactory ...` | `src/serve/mod.rs:1870-1875` | the lazy factory is registered; substitution happens at first load |
 | (default) | `ADR-017 C.1: kv-persist spiller substrate wired into HotSwapManager` | `src/serve/mod.rs:1914-1917` | substrate replaced AppState's NoopKvSpiller-backed manager |
-| `hf2q::kv_persist::writer` | `kv_persist writer: write_block_sync failed; continuing` | `src/serve/kv_persist/writer.rs:187-192` | a single block write failed; fields: `error`, `block_hash`. Writer continues with next job. |
+| `hf2q::kv_persist::writer` | `conversation not saved to disk: ...` | `src/serve/kv_persist/writer.rs` | a save failed; said once until a save works again. Serving continues in memory. |
 
 There are no `tracing` emissions from `loader_wrapper.rs`, `registry.rs`,
 or `families/gemma4_dense.rs` at this commit (verified by grep).
@@ -379,7 +392,7 @@ inference path is never blocked by disk back-pressure.
 The original 2026-05-01 implementation had no on-disk byte budget. That gap
 has since landed and been promoted: `--kv-persist-budget <SIZE>` (or
 `[serve] kv_persist_budget`) is wired to both persistent stores and enforced
-with post-write LRU eviction. Unset or `0` means unlimited. A malformed value
+with post-write LRU eviction. Unset means the default of section 1, `0` no limit. A malformed value
 fails before serving; setup also exposes `--serve-kv-persist-budget`. The CLI
 budget requires `--kv-persist PATH`; a configured budget remains dormant on
 serve invocations that do not enable a persistent store.
@@ -417,7 +430,7 @@ Operator-visible behavior after a crash:
 ## 8. Sizing guidance
 
 The persistent-store budget is `--kv-persist-budget <SIZE>` or
-`[serve] kv_persist_budget` (unset or `0` is uncapped). It is enforced after
+`[serve] kv_persist_budget` (unset: the default of section 1; `0`: no limit). It is enforced after
 successful writes through LRU eviction. It must not be confused with
 `serve --kv-cache-budget`, which sizes shared in-memory KV residency for active
 conversations.
@@ -555,7 +568,7 @@ Each entry cites the ADR section. None are wired in source at commit
 2. **On-disk byte budget** (§R-F5). **LANDED** —
    `--kv-persist-budget` / `[serve] kv_persist_budget` reaches
    `DiskBlockStore` and the Qwen-family disk persistor, and successful writes
-   enforce the limit with LRU eviction. `0` / unset remains unlimited and
+   enforce the limit with LRU eviction. `0` means no limit, unset the default of section 1, and
    malformed explicit values fail. This is not the in-memory
    `--kv-cache-budget` control.
 3. **Writer-capacity knob** (`HF2Q_KV_WRITER_CAPACITY`, doc-comment at

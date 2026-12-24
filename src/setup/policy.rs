@@ -141,10 +141,10 @@ pub(super) fn resolve_preferences<R: BufRead, W: Write>(
             .serve
             .kv_persist_budget
             .as_deref()
-            .unwrap_or("0 (unlimited)");
+            .unwrap_or("at most 64GiB");
         write!(
             output,
-            "Persistent KV disk budget, for example 32GiB [{current}]: "
+            "Persistent KV disk limit, for example 32GiB; 0 for no limit [{current}]: "
         )?;
         output.flush()?;
         let Some(answer) = read_prompt_line(input)? else {
