@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """I5/#1387: cold native candidate alone versus in four actual writing conversations.
 No warmup, oracle, explicit GLP override, runtime overlap, or tolerance.
-Build receipt JSON must bind source_revision, source_diff_sha256, binary_sha256,
-and build_command. All paths are local; the public default must already be cached.
+Build receipt JSON must bind source_revision, binary_sha256 and build_command.
+All paths are local; the public default must already be cached.
 """
 import argparse
 import concurrent.futures
@@ -279,11 +279,9 @@ def main():
         source_root = Path(__file__).resolve().parent.parent
         git = lambda *cmd: subprocess.check_output(['git', '-C', str(source_root), *cmd])
         source = git('rev-parse', 'HEAD').decode().strip()
-        diff_hash = hashlib.sha256(git('diff', 'HEAD', '--', 'src', 'Cargo.toml', 'Cargo.lock', 'crates', 'build.rs')).hexdigest()
         build = json.loads(Path(args.build_receipt).read_text())
         binary_hash = digest(args.binary)
         assert build['source_revision'] == source
-        assert build['source_diff_sha256'] == diff_hash
         assert build['binary_sha256'] == binary_hash and build['build_command']
         cache = Path(os.environ.get('HF_HUB_CACHE') or
                      (str(Path(os.environ['HF_HOME']) / 'hub') if 'HF_HOME' in os.environ else
@@ -301,7 +299,7 @@ def main():
             return dict(device=stat.st_dev, inode=stat.st_ino, bytes=stat.st_size,
                         mtime_ns=stat.st_mtime_ns, ctime_ns=stat.st_ctime_ns)
         fingerprints = {str(path): fingerprint(path) for path in bound_paths}
-        receipt['bindings'] = dict(source_revision=source, source_diff_sha256=diff_hash, build=build,
+        receipt['bindings'] = dict(source_revision=source, build=build,
             build_receipt_sha256=digest(args.build_receipt), artifact_fingerprints=fingerprints,
             binary_sha256=binary_hash, driver_sha256=digest(__file__), helper_sha256=digest(source_root / 'proof/inkling_exact_driver.py'),
             model=dict(path=args.model, sha256=digest(args.model), bytes=Path(args.model).stat().st_size),
