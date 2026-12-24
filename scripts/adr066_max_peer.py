@@ -99,6 +99,8 @@ def inspect_host(root, pack):
                 os=command('sw_vers', '-productVersion'), build=command('sw_vers', '-buildVersion'),
                 metal_compiler=[line for line in compiler if not line.startswith('InstalledDir:')],
                 free_disk_bytes=shutil.disk_usage(root).free, missing_or_wrong_size=missing,
+                unexpected_gguf_members=sorted(p.name for p in root.glob('*.gguf')
+                                               if not p.name.startswith('._') and p.name not in pack['files']),
                 missing_bytes=sum(pack['files'][name]['size'] for name in missing),
                 payload_bytes=sum(v['size'] for v in pack['files'].values()))
     return host
@@ -506,7 +508,7 @@ def main():
     reserve(claim, args.session, args.room, time.time_ns() // 10**6)
     save(args.output / 'reservation.json', claim)
     require_quiet_host()
-    require({p.name for p in root.glob('*.gguf')} == set(pack['files']), 'unexpected ISTA body or Engram set')
+    require(not host['unexpected_gguf_members'], 'unexpected ISTA body or Engram set')
     with capture_lock(args.claim), monitor(args.output, claim, args.session, args.room, receipt['state']) as guard:
         checked = verify_local(pack, root, allow_large=True)
         guard()
