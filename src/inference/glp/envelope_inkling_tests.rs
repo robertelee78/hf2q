@@ -141,8 +141,6 @@ fn refuses_wrong_pass_sharing_site_width_and_checkpoint_even_at_zero_dose() {
         &checkpoint,
     );
     for (field, value) in [
-        ("source_sha256", json!("0".repeat(64))),
-        ("oracle_sha256", json!("0".repeat(64))),
         ("streams", json!(2)),
         ("layout", json!("shared")),
     ] {

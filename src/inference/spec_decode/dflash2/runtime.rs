@@ -313,8 +313,8 @@ impl DFlash2Runtime {
         })
     }
 
-    /// Verify the immutable checkpoint identity before uploading any tensor.
-    pub fn load_verified<T: DFlash2TargetFamily>(
+    /// Check the checkpoint's sizes and tensors before uploading any of them.
+    pub fn load<T: DFlash2TargetFamily>(
         device: &MlxDevice,
         descriptor: &'static DFlash2CheckpointDescriptor,
         config_path: impl AsRef<Path>,
@@ -341,16 +341,14 @@ impl DFlash2Runtime {
             .with_context(|| format!("read DFlash2 config {}", config_path.as_ref().display()))?;
         let config = descriptor
             .parse_config(&config_bytes)
-            .context("validate DFlash2 config identity")?;
+            .context("validate DFlash2 config")?;
         target
             .validate(&config)
             .context("bind DFlash2 checkpoint to target")?;
-        let weights_file = DFlash2WeightsFile::open_verified(weights_path.as_ref(), descriptor)
-            .with_context(|| {
-                format!("verify DFlash2 weights {}", weights_path.as_ref().display())
-            })?;
+        let weights_file = DFlash2WeightsFile::open(weights_path.as_ref())
+            .with_context(|| format!("open DFlash2 weights {}", weights_path.as_ref().display()))?;
         let weights = weights_file
-            .load_verified(&config, descriptor)
+            .load(&config)
             .context("validate DFlash2 tensor manifest")?;
         let tensors = DFlash2ModelTensors::upload(device, &config, &weights)
             .context("upload DFlash2 tensors")?;
@@ -1632,7 +1630,7 @@ mod tests {
                 let config_bytes = std::fs::read(&config_path)?;
                 let config = QWEN36_DFLASH2.parse_config(&config_bytes)?;
                 let adapter = QwenDFlash2Adapter::new(&model, &config)?;
-                let mut runtime = DFlash2Runtime::load_verified(
+                let mut runtime = DFlash2Runtime::load(
                     device,
                     &QWEN36_DFLASH2,
                     &config_path,
@@ -1788,7 +1786,7 @@ mod tests {
                 let mut chunks = CHUNKS.to_vec();
                 chunks.push(config.sliding_window + 13 - prefix.min(config.sliding_window));
                 for lanes in 1..=4_usize {
-                    let mut runtime = DFlash2Runtime::load_verified(
+                    let mut runtime = DFlash2Runtime::load(
                         device,
                         descriptor,
                         &config_path,

@@ -179,7 +179,7 @@ pub(crate) struct TargetFacts {
     pub(crate) kv_rows: Option<usize>,
     pub(crate) model_file_bytes: u64,
     pub(crate) tensors: Vec<TensorFact>,
-    /// Architecture, dimensions, bound tensor shapes and tokenizer identity;
+    /// Architecture, dimensions and bound tensor shapes;
     /// `None` when the header does not describe a Qwen target.
     pub(crate) geometry: Option<QwenTargetGeometry>,
     /// Parsed once from the target header; scratch bounds use the loader's
@@ -239,9 +239,6 @@ fn read_geometry(
         embedding_shape: shape("token_embd.weight")?,
         // A target without `output.weight` ties its head to the embedding.
         head_shape: shape("output.weight").or_else(|| shape("token_embd.weight"))?,
-        tokenizer_sha256: crate::inference::models::qwen35::tokenizer::tokenizer_identity(gguf)
-            .ok()?
-            .into(),
     })
 }
 
@@ -383,8 +380,7 @@ impl DrafterStore for HubDrafterStore {
         };
         let config = file(CONFIG_FILE)?;
         let weights = file(WEIGHTS_FILE)?;
-        // A partial or foreign file is not a cache hit: the cheap checks run
-        // here, the weight digest where the checkpoint is opened.
+        // A partial file is not a cache hit. The load checks every tensor.
         let config_bytes = std::fs::read(&config).ok()?;
         descriptor.parse_config(&config_bytes).ok()?;
         let weights_bytes = std::fs::metadata(&weights).ok()?.len();
@@ -1750,13 +1746,9 @@ fn decide_route(
                     descriptor.id
                 );
             }
-            return Ok(withdrawn(
-                format!(
-                    "DFlash2 checkpoint {} does not bind to this target: {reason}",
-                    descriptor.id
-                ),
-                warnings,
-            ));
+            let reason = format!("the DFlash2 drafter does not fit this model: {reason}");
+            warnings.push(format!("{reason}; the model runs without it"));
+            return Ok(withdrawn(reason, warnings));
         }
     }
 

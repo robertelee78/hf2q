@@ -22,14 +22,11 @@ use crate::input::hf_reference::HfModelReference;
 
 pub const SPEC_VERSION: u32 = 2;
 
-/// Family decision pinned outside the artifact. `source_sha256` and
-/// `oracle_sha256` identify the source lock and independent reference;
-/// `position_config_sha256` binds tokenizer and position/RoPE configuration.
+/// Family decision pinned outside the artifact. `position_config_sha256` names
+/// the tokenizer and position/RoPE configuration that the rows were made with.
 pub struct Contract<'a> {
     pub family: &'a str,
     pub family_version: u32,
-    pub source_sha256: &'a str,
-    pub oracle_sha256: &'a str,
     pub position_config_sha256: &'a str,
     pub repo_url: &'a str,
     pub revision: &'a str,
@@ -122,17 +119,11 @@ impl Fields {
         self.number("graft.family_version", contract.family_version)?;
         self.text("graft.quant_lane", contract.quant_lane)?;
         self.text("graft.numeric_mode", contract.numeric_mode)?;
-        for (key, digest) in [
-            ("graft.source_sha256", contract.source_sha256),
-            ("graft.oracle_sha256", contract.oracle_sha256),
-            ("graft.position_config_sha256", contract.position_config_sha256),
-        ] {
-            ensure!(
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid {key}"
-            );
-            self.text(key, digest)?;
-        }
+        // Constants of the family's reference files. They say nothing about
+        // the user's weights, so a graft may state any or none.
+        self.0.remove("graft.source_sha256");
+        self.0.remove("graft.oracle_sha256");
+        self.text("graft.position_config_sha256", contract.position_config_sha256)?;
         ensure!(!contract.regions.is_empty(), "empty graft region catalog");
         self.number("graft.region_count", u32::try_from(contract.regions.len())?)
     }

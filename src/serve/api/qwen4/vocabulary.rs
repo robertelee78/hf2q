@@ -1,4 +1,5 @@
-use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, Written, BASE, VOCAB};
+use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, BASE, CALL, END_THINK, THINK, VOCAB};
+use crate::core::written::Written;
 use crate::inference::models::qwen4exp::cache::Token;
 use crate::input::config_parser::qwen4::{IMAGE_ID, VIDEO_ID};
 use crate::serve::api::grammar::{
@@ -51,7 +52,8 @@ impl Vocabulary {
         let ids: Vec<_> = rows.iter().map(|t| t.id).collect();
         let row = |t: &Token| if matches!(t.id, IMAGE_ID | VIDEO_ID) { t.media } else { t.id };
         let rows: Vec<_> = rows.iter().map(row).collect();
-        self.written.learn(&self.tokenizer, &ids, &rows, from);
+        let opens = |id| matches!(id, THINK | END_THINK | CALL);
+        self.written.learn(&self.tokenizer, opens, &ids, &rows, from);
     }
 }
 

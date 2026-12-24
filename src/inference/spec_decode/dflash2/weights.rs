@@ -39,8 +39,6 @@ pub enum DFlash2WeightsError {
     },
     #[error(transparent)]
     Schema(#[from] DFlash2SchemaError),
-    #[error("DFlash2 checkpoint has {actual} tensors, expected {expected}")]
-    TensorCount { actual: usize, expected: usize },
 }
 
 pub fn expected_manifest(cfg: &DFlash2Config) -> Vec<DFlash2ExpectedTensor> {
@@ -149,29 +147,25 @@ pub struct DFlash2WeightsFile {
 }
 
 impl DFlash2WeightsFile {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DFlash2WeightsError> {
+        let file = std::fs::File::open(path)?;
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        Ok(Self { mmap })
+    }
+
+    /// Check a download of the pinned file.
     pub fn open_verified(
         path: impl AsRef<Path>,
         descriptor: &DFlash2CheckpointDescriptor,
     ) -> Result<Self, DFlash2WeightsError> {
-        let file = std::fs::File::open(path)?;
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
-        descriptor.verify_weights_bytes(&mmap)?;
-        Ok(Self { mmap })
+        let file = Self::open(path)?;
+        descriptor.verify_weights_bytes(&file.mmap)?;
+        Ok(file)
     }
 
-    pub fn load_verified<'a>(
-        &'a self,
-        cfg: &DFlash2Config,
-        descriptor: &DFlash2CheckpointDescriptor,
-    ) -> Result<DFlash2Weights<'a>, DFlash2WeightsError> {
-        let weights = DFlash2Weights::load(&self.mmap, cfg)?;
-        if weights.manifest.len() != descriptor.tensor_count {
-            return Err(DFlash2WeightsError::TensorCount {
-                actual: weights.manifest.len(),
-                expected: descriptor.tensor_count,
-            });
-        }
-        Ok(weights)
+    /// Every tensor that `cfg` calls for, with its shape and type, and no other.
+    pub fn load(&self, cfg: &DFlash2Config) -> Result<DFlash2Weights<'_>, DFlash2WeightsError> {
+        DFlash2Weights::load(&self.mmap, cfg)
     }
 }
 
@@ -350,7 +344,7 @@ mod tests {
             .unwrap();
         let file =
             DFlash2WeightsFile::open_verified(root.join("model.safetensors"), descriptor).unwrap();
-        let weights = file.load_verified(&cfg, descriptor).unwrap();
+        let weights = file.load(&cfg).unwrap();
         assert_eq!(weights.manifest.len(), 81);
         assert_eq!(weights.total_data_bytes(), 3_848_808_960);
     }
@@ -367,7 +361,7 @@ mod tests {
             .unwrap();
         let file =
             DFlash2WeightsFile::open_verified(root.join("model.safetensors"), descriptor).unwrap();
-        let weights = file.load_verified(&cfg, descriptor).unwrap();
+        let weights = file.load(&cfg).unwrap();
         assert_eq!(weights.manifest.len(), 96);
     }
 }

@@ -55,8 +55,6 @@ const REGIONS: [Region<'static>; 4] = [
 const CONTRACT: Contract<'static> = Contract {
     family: "synthetic",
     family_version: 7,
-    source_sha256: fixture::SOURCE,
-    oracle_sha256: fixture::ORACLE,
     position_config_sha256: fixture::POSITION,
     repo_url: "https://huggingface.co/test/synthetic",
     revision: fixture::REV,
@@ -176,8 +174,6 @@ fn region_schema_is_closed_typed_and_pinned() {
         ("graft.kind", Text("softprompt_kv")),
         ("general.base_model.0.version", Text("main")),
         ("general.base_model.0.repo_url", Text("https://huggingface.co/test/other")),
-        ("graft.source_sha256", Text(fixture::ORACLE)),
-        ("graft.oracle_sha256", Text(fixture::SOURCE)),
         ("graft.position_config_sha256", Text(fixture::SOURCE)),
         ("graft.quant_lane", Text("bf16")),
         ("graft.numeric_mode", Text("other")),
@@ -199,7 +195,7 @@ fn region_schema_is_closed_typed_and_pinned() {
         let err = read(&file.bytes(true), &CONTRACT).unwrap_err();
         assert!(err.to_string().contains(key), "{key}: {err}");
     }
-    for key in ["graft.region.0.positions", "graft.region.1.owner", "graft.oracle_sha256"] {
+    for key in ["graft.region.0.positions", "graft.region.1.owner", "graft.position_config_sha256"] {
         let mut file = synthetic();
         file.meta.retain(|(name, _)| name != key);
         assert!(read(&file.bytes(true), &CONTRACT).is_err(), "{key}");

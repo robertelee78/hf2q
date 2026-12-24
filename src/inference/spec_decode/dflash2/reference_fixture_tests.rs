@@ -105,7 +105,7 @@
                     );
                     let lanes = target_shape[0];
                     let target = float_values(target_view);
-                    let mut runtime = DFlash2Runtime::load_verified(
+                    let mut runtime = DFlash2Runtime::load(
                         device,
                         descriptor,
                         &config_path,
