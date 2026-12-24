@@ -17882,7 +17882,7 @@ impl<'a> Qwen35KvGuard<'a> {
         })
     }
 
-    /// Save a little of the idle slots, or with `all` everything.
+    /// Save a little of the idle slots; with `all`, without waiting for quiet.
     fn save(
         &mut self,
         slots: &[Option<Qwen35Slot>],
@@ -17902,11 +17902,7 @@ impl<'a> Qwen35KvGuard<'a> {
             let result = supervised_gpu_call(supervisor, "Qwen35 conversation save", || {
                 qwen.model.with_gpu_cache_mut(|device, _| {
                     let draft = qwen.dflash2.as_mut().map(|runtime| (device, runtime));
-                    if all {
-                        saver.finish(kv, slot, &mut retained[i], &anchors[i], draft)?;
-                        return Ok(Save::Done);
-                    }
-                    saver.step(kv, slot, &mut retained[i], &anchors[i], draft, false)
+                    saver.step(kv, slot, &mut retained[i], &anchors[i], draft, all)
                 })
             });
             match result {
@@ -20044,8 +20040,13 @@ fn run_slot_aware_qwen35(
         }
     }
 
-    if supervisor.is_healthy() {
-        guard.save(&slots, &mut retained_tokens, &prompt_anchors, &supervisor, true);
+    while supervisor.is_healthy()
+        && guard.save(&slots, &mut retained_tokens, &prompt_anchors, &supervisor, true)
+            == qwen35_saved::Save::More
+    {
+        while guard.saver.as_ref().is_some_and(qwen35_saved::Qwen35Saver::full) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     drop(guard);
     tracing::info!("Qwen35 SlotAware worker thread exited");
@@ -20324,6 +20325,7 @@ fn admit_qwen35_slot(
             return None;
         }
     };
+    slot_spills.end_loan();
     let selected_preference = reclaim.preference;
     let anchor_hit = selected_preference.is_some_and(|preference| preference.restore_prompt_anchor);
     let cached_tokens = selected_preference

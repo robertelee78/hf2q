@@ -715,8 +715,7 @@ impl Qwen35LoadedModel {
                 let budget_bytes = opts.kv_persist_budget_bytes;
                 // Two fine-tunes can share a name and a shape. A directory
                 // per weights keeps one from reading the other's state.
-                match crate::inference::models::qwen4exp::files::Gguf::again(&gguf)
-                    .and_then(|file| file.weights_identity())
+                match crate::inference::models::qwen4exp::files::weights_identity(&gguf)
                     .and_then(|weights| crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor::for_weights(
                         cache_dir, weights, budget_bytes)) {
                     Ok(p) => {

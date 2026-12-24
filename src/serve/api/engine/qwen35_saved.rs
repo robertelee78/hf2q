@@ -139,6 +139,8 @@ impl Qwen35Saver {
         key.update(QWEN35_ROPE_CONVENTION);
         key.update(kv.slot_layout()?);
         let files = Conversations::open(root, "qwen3", budget)?;
+        // The serial engine's own, if it never saved there.
+        let _ = std::fs::remove_dir(root.join(hex::encode(&weights[..16])));
         Ok(Self {
             files,
             key: key.finalize().into(),
@@ -179,7 +181,7 @@ impl Qwen35Saver {
         if saved.ended || self.files.stopped(saved.id).is_some() {
             return Ok(Save::Done);
         }
-        if !now && self.files.waiting() > WAITING {
+        if !now && self.full() {
             return Ok(Save::Later);
         }
         let total = saved.tokens.len();
@@ -216,7 +218,13 @@ impl Qwen35Saver {
         Ok(Save::Done)
     }
 
-    /// Save all of a slot now.
+    /// Whether so much waits for the disk that memory would run short.
+    pub(super) fn full(&self) -> bool {
+        self.files.waiting() > WAITING
+    }
+
+    /// Save all of a slot now. It never waits for the disk: other
+    /// conversations are waiting for the worker.
     pub(super) fn finish(
         &self,
         kv: &mut HybridKvCache,
@@ -232,24 +240,22 @@ impl Qwen35Saver {
             if self.step(kv, slot, retained, anchors, draft, true)? == Save::Done {
                 return Ok(());
             }
-            while self.files.waiting() > WAITING {
-                std::thread::sleep(Duration::from_millis(1));
-            }
         }
     }
 
     /// Let `retained.saved` stand for the tokens the slot holds now.
     fn follow(&self, retained: &mut Qwen35RetainedPrefix) {
         let saved = &mut retained.saved;
+        if saved.tokens == retained.tokens && saved.pictures == retained.pictures {
+            return;
+        }
+        // One that made room for another is not worth it until it goes on.
         if saved.id == 0 || self.files.stopped(saved.id) == Some(Stopped::Removed) {
             let id = rand::random::<u64>().max(1);
             *saved = SavedRows {
                 id,
                 ..SavedRows::default()
             };
-        }
-        if saved.tokens == retained.tokens && saved.pictures == retained.pictures {
-            return;
         }
         let same = saved
             .tokens
@@ -374,9 +380,12 @@ impl Qwen35Saver {
                     && qwen35_state_fits(&held.until(cut.tokens), cut.tokens, pictures)
                     && (!require_paired || cut.drafter.is_some() && cut.drafter == drafter)
             };
-            let longest = ledger
-                .cuts
+            // Where the slot stood there are no scores to go on from.
+            let (live, anchors) = ledger.cuts.split_last()?;
+            let live = Some(live).filter(|live| live.tokens < prompt.len());
+            let longest = anchors
                 .iter()
+                .chain(live)
                 .filter(usable)
                 .map(|cut| cut.tokens)
                 .max()?;
@@ -386,6 +395,7 @@ impl Qwen35Saver {
         for _ in 0..4 {
             let (id, tokens) = self.files.find(score)?;
             let started = Instant::now();
+            let shared = held.contains(&id) || self.files.queued(id);
             match self.read(kv, id, empty, device, runtime, drafter) {
                 Ok(mut spill) => {
                     tracing::info!(
@@ -393,7 +403,8 @@ impl Qwen35Saver {
                         ms = started.elapsed().as_millis() as u64,
                         "conversation read from disk"
                     );
-                    if held.contains(&id) {
+                    // Two that go on from here must not write the same files.
+                    if shared {
                         spill.retained.saved = SavedRows::default();
                     }
                     return Some(spill);

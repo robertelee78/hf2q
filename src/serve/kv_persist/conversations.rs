@@ -23,7 +23,7 @@ use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
@@ -126,6 +126,8 @@ pub(crate) struct Conversations {
     jobs: Option<Sender<Job>>,
     /// Bytes that wait for the disk.
     waiting: Arc<AtomicU64>,
+    /// Jobs that wait, by conversation.
+    queued: Arc<Mutex<HashMap<u64, usize>>>,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -159,20 +161,28 @@ impl Conversations {
         store.make_room(&mut Files::new(), None, 0, None)?;
         let (jobs, queue) = channel::<Job>();
         let waiting = Arc::<AtomicU64>::default();
+        let queued = Arc::<Mutex<HashMap<u64, usize>>>::default();
         let writer = std::thread::Builder::new()
             .name("conversations".into())
             .spawn({
-                let (store, waiting) = (store.clone(), waiting.clone());
+                let (store, waiting, queued) = (store.clone(), waiting.clone(), queued.clone());
                 move || {
                     let mut files = HashMap::new();
                     for job in queue {
-                        let bytes = job.bytes();
+                        let (id, bytes) = (job.id, job.bytes());
                         match store.write(&mut files, job) {
                             Ok(true) => WARNING.saved(),
                             Ok(false) => {}
                             Err(error) => WARNING.failed(&format!("{error:#}")),
                         }
                         waiting.fetch_sub(bytes, Relaxed);
+                        let mut queued = lock(&queued);
+                        if let Entry::Occupied(mut jobs) = queued.entry(id) {
+                            *jobs.get_mut() -= 1;
+                            if *jobs.get() == 0 {
+                                jobs.remove();
+                            }
+                        }
                     }
                 }
             })?;
@@ -180,12 +190,18 @@ impl Conversations {
             store,
             jobs: Some(jobs),
             waiting,
+            queued,
             writer: Some(writer),
         })
     }
 
     pub(crate) fn waiting(&self) -> u64 {
         self.waiting.load(Relaxed)
+    }
+
+    /// Whether something of this conversation is still to be written.
+    pub(crate) fn queued(&self, id: u64) -> bool {
+        lock(&self.queued).contains_key(&id)
     }
 
     /// Why this conversation can not be continued on disk, if it can not.
@@ -195,6 +211,7 @@ impl Conversations {
 
     pub(crate) fn save(&self, job: Job) {
         self.waiting.fetch_add(job.bytes(), Relaxed);
+        *lock(&self.queued).entry(job.id).or_default() += 1;
         if let Some(jobs) = &self.jobs {
             let _ = jobs.send(job);
         }

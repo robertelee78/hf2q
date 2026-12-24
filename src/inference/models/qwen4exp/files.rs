@@ -17,6 +17,43 @@ pub(crate) struct Gguf {
     shards: Vec<Arc<File>>,
 }
 
+/// Identify weights by the tensor inventory, samples of every payload and
+/// the n-gram lookup. Reading everything would delay each start, so a file
+/// that was edited in place is told apart by its size, inode and time. A
+/// renamed file keeps its identity; a copy only misses the saved caches.
+pub(crate) fn weights_identity(gguf: &GgufFile) -> Result<[u8; 32]> {
+    const SAMPLE: usize = 4096;
+    let shards = (0..gguf.shard_count())
+        .map(|i| Ok(gguf.try_clone_shard_file(i)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut names = gguf.tensor_names();
+    names.sort_unstable();
+    let mut hash = Sha256::new();
+    for shard in &shards {
+        let m = shard.metadata()?;
+        hash.update(format!("{} {} {}.{};", m.len(), m.ino(), m.mtime(), m.mtime_nsec()));
+    }
+    for key in super::ple::CONTROLS {
+        hash.update(format!("{:?};", gguf.metadata(key)));
+    }
+    let mut sample = [0; SAMPLE];
+    for name in names {
+        let info = gguf.tensor_info(name).context("GGUF directory")?;
+        let range = gguf.tensor_source(name)?.range();
+        hash.update(name);
+        hash.update(format!("{:?}{:?}", info.shape, info.ggml_type));
+        let n = SAMPLE.min(info.byte_len);
+        let last = range.end - n as u64;
+        for at in [range.start, range.start + (last - range.start) / 2, last] {
+            shards[info.shard_index]
+                .read_exact_at(&mut sample[..n], at)
+                .with_context(|| format!("{name} cannot be read"))?;
+            hash.update(&sample[..n]);
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
 impl std::ops::Deref for Gguf {
     type Target = GgufFile;
     fn deref(&self) -> &GgufFile {
@@ -33,7 +70,7 @@ impl Gguf {
     }
 
     /// Read an open header a second time.
-    pub(crate) fn again(gguf: &GgufFile) -> Result<Self> {
+    fn again(gguf: &GgufFile) -> Result<Self> {
         Self::new(match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
             Some(path) => GgufFile::open(path)?,
             None => GgufFile::from_file(gguf.try_clone_shard_file(0)?)?,
@@ -47,38 +84,8 @@ impl Gguf {
         Ok(Self { header, shards })
     }
 
-    /// Identify weights by the tensor inventory, samples of every payload and
-    /// the n-gram lookup. Reading everything would delay each start, so a file
-    /// that was edited in place is told apart by its size, inode and time. A
-    /// renamed file keeps its identity; a copy only misses the saved caches.
     pub fn weights_identity(&self) -> Result<[u8; 32]> {
-        const SAMPLE: usize = 4096;
-        let mut names = self.tensor_names();
-        names.sort_unstable();
-        let mut hash = Sha256::new();
-        for shard in &self.shards {
-            let m = shard.metadata()?;
-            hash.update(format!("{} {} {}.{};", m.len(), m.ino(), m.mtime(), m.mtime_nsec()));
-        }
-        for key in super::ple::CONTROLS {
-            hash.update(format!("{:?};", self.metadata(key)));
-        }
-        let mut sample = [0; SAMPLE];
-        for name in names {
-            let info = self.tensor_info(name).context("GGUF directory")?;
-            let range = self.tensor_source(name)?.range();
-            hash.update(name);
-            hash.update(format!("{:?}{:?}", info.shape, info.ggml_type));
-            let n = SAMPLE.min(info.byte_len);
-            let last = range.end - n as u64;
-            for at in [range.start, range.start + (last - range.start) / 2, last] {
-                self.shards[info.shard_index]
-                    .read_exact_at(&mut sample[..n], at)
-                    .with_context(|| format!("{name} cannot be read"))?;
-                hash.update(&sample[..n]);
-            }
-        }
-        Ok(hash.finalize().into())
+        weights_identity(&self.header)
     }
 
     /// Rows of one stored tensor. `rows` and `width` are what the model
