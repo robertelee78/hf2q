@@ -13,8 +13,8 @@ use std::{
     path::Path,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc::{channel, Sender},
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{channel, Receiver, Sender, TryRecvError},
         Arc, Mutex, MutexGuard, PoisonError,
     },
     thread::JoinHandle,
@@ -79,7 +79,6 @@ impl Archive {
         let pages = self.store.pages();
         let failed = Arc::<AtomicBool>::default();
         Journal {
-            pages: pages.clone(),
             failed: failed.clone(),
             lineage: Arc::new(Mutex::new(Lineage {
                 store: self.store.clone(),
@@ -90,7 +89,7 @@ impl Archive {
             })),
             archive: self.clone(),
             sent: 0,
-            saved: Arc::default(),
+            saved: None,
             limit: 0,
         }
     }
@@ -113,12 +112,11 @@ struct Lineage {
 pub(crate) struct Journal {
     archive: Archive,
     lineage: Arc<Mutex<Lineage>>,
-    pages: Arc<Mutex<Vec<Hash>>>,
     failed: Arc<AtomicBool>,
     /// Pages handed to the writer.
     sent: usize,
-    /// Pages that were on disk before this request; the writer finds out.
-    saved: Arc<AtomicUsize>,
+    /// Where the writer tells how many pages are on disk before this request.
+    saved: Option<Receiver<usize>>,
     /// Pages that `reserve` asked room for.
     limit: usize,
 }
@@ -288,13 +286,13 @@ impl Journal {
 
     pub(crate) fn reset(&mut self) {
         (self.sent, self.limit) = (0, 0);
-        self.saved = Arc::default();
+        self.saved = None;
         self.send(self.task(Lineage::reset));
     }
 
     pub(crate) fn retain(&mut self, n: usize) {
         self.sent = self.sent.min(n / PAGE);
-        self.saved = Arc::default();
+        self.saved = None;
         self.send(self.task(move |lineage| lock(&lineage.pages).truncate(n / PAGE)));
     }
 
@@ -383,22 +381,18 @@ impl Journal {
     /// Make room for the prompt `want` before the rows after `cached` are read.
     pub(crate) fn reserve(&mut self, plan: &Plan, want: &[u8], cached: usize) -> Result<()> {
         image::check_plan(plan)?;
-        // A new request tries again what failed before it, also when the
-        // writer has not come to that yet.
-        if self.failed.load(Relaxed) {
-            self.sent = self.sent.min(lock(&self.pages).len());
-        }
+        // A new request tries again what failed before it.
         self.send(self.task(|lineage| lineage.failed.store(false, Relaxed)));
         self.limit = want.len() / Token::BYTES / PAGE;
         let (full, page) = (self.limit, Part::page(plan, 1).bytes(plan));
         let (plan, known) = (plan.fingerprint(), want[..cached * Token::BYTES].to_vec());
-        self.saved = Arc::default();
-        let saved = self.saved.clone();
+        let (tell, saved) = channel();
+        self.saved = Some(saved);
         self.send(self.attempt(move |lineage| {
             if lineage.slot.is_none() {
                 lineage.reclaim(plan, &known)?;
             }
-            saved.store(lock(&lineage.pages).len(), Relaxed);
+            let _ = tell.send(lock(&lineage.pages).len());
             lineage.reserve(full, page, 0)
         }));
         Ok(())
@@ -413,11 +407,31 @@ impl Journal {
         }))
     }
 
+    /// Go on from the pages that are on disk, once the writer has told. False
+    /// before that, unless this may `wait`.
+    fn sync(&mut self, wait: bool) -> bool {
+        let Some(saved) = &self.saved else { return true };
+        let told = match wait {
+            true => saved.recv().map_err(|_| TryRecvError::Disconnected),
+            false => saved.try_recv(),
+        };
+        match told {
+            Ok(pages) => self.sent = pages,
+            Err(TryRecvError::Empty) => return false,
+            // The writer has given up on this conversation.
+            Err(TryRecvError::Disconnected) => (),
+        }
+        self.saved = None;
+        true
+    }
+
     /// Hand over the pages a prompt has filled so far, as many as the disk
     /// keeps up with. A long prompt is so on disk when its turn ends.
     pub(crate) fn grow(&mut self, cache: &Cache) -> Result<()> {
+        if !self.sync(false) {
+            return Ok(());
+        }
         let full = self.limit.min(cache.progress.target.physical / PAGE);
-        self.sent = self.sent.max(self.saved.load(Relaxed));
         while self.sent < full && !self.failed.load(Relaxed) && !self.busy() {
             self.send(self.page(cache, self.sent)?);
             self.sent += 1;
@@ -429,15 +443,24 @@ impl Journal {
         Arc::strong_count(&self.archive.writer.waiting) > QUEUE
     }
 
-    /// Memory for what the disk has not taken yet is limited.
-    fn wait(&self) {
-        while self.busy() {
+    /// Memory for what the disk has not taken yet is limited. False when that
+    /// much is waiting, unless this may `wait`.
+    fn free(&self, wait: bool) -> bool {
+        while wait && self.busy() {
             std::thread::sleep(Duration::from_millis(1));
         }
+        !self.busy()
     }
 
-    /// Save the rows added since the last time, the end and two marks.
-    pub(crate) fn save(&mut self, cache: &Cache, marks: [Option<&Mark>; 2]) -> Result<()> {
+    /// Save the rows added since the last time, the end and two marks. False
+    /// when the disk is too far behind; the next call goes on from there. With
+    /// `wait` it always finishes.
+    pub(crate) fn save(
+        &mut self,
+        cache: &Cache,
+        marks: [Option<&Mark>; 2],
+        wait: bool,
+    ) -> Result<bool> {
         let plan = &cache.plan;
         image::check_plan(plan)?;
         let n = cache.progress.target.physical;
@@ -445,8 +468,11 @@ impl Journal {
             n > 0 && cache.progress.target.valid == n,
             "invalid Qwen4 archive cursor"
         );
+        if !self.sync(wait) || !self.free(wait) {
+            return Ok(false);
+        }
         if self.failed.load(Relaxed) {
-            return Ok(());
+            return Ok(true);
         }
         let [a, b] = marks.map(|m| m.map_or(0, Mark::rows));
         let cuts = [n, a, b];
@@ -461,13 +487,16 @@ impl Journal {
         let (full, page) = (n / PAGE, Part::page(plan, 1).bytes(plan));
         let more = Index::bytes(n) + index.tail_bytes(plan);
         self.send(self.attempt(move |lineage| lineage.reserve(full, page, more)));
-        self.sent = self.sent.max(self.saved.load(Relaxed));
         while self.sent < full {
-            self.wait();
+            if !self.free(wait) {
+                return Ok(false);
+            }
             self.send(self.page(cache, self.sent)?);
             self.sent += 1;
         }
-        self.wait();
+        if !self.free(wait) {
+            return Ok(false);
+        }
         let mut parts = vec![Arc::new(Part::tail(plan, n).copy(cache)?)];
         parts.extend(marks.into_iter().flatten().map(|m| m.bytes.clone()));
         let waiting = self.archive.writer.waiting.clone();
@@ -475,6 +504,6 @@ impl Journal {
             let _waiting = waiting;
             lineage.publish(index, &parts)
         }));
-        Ok(())
+        Ok(true)
     }
 }

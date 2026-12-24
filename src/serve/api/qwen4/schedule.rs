@@ -8,7 +8,10 @@ use super::{
 };
 use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
 use anyhow::{Context, Result};
-use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+use std::{
+    sync::atomic::{AtomicBool, Ordering::Acquire},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 struct Waiting {
@@ -80,7 +83,7 @@ impl Schedule<'_, '_> {
         let slot = self.lane.conversations.slot(place.slot);
         slot.finish();
         turn.end(done);
-        slot.save();
+        slot.save(false);
     }
 
     /// Free the slots of clients that have gone.
@@ -218,7 +221,7 @@ impl Schedule<'_, '_> {
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some(id),
+                    Ok((id, None)) => Some((id, turn.follow())),
                     Ok((_, done)) => {
                         *end = Some(done);
                         None
@@ -237,13 +240,19 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
-            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 {
+            if matches!(demand[i], Demand::Decode(_)) && grants[i] > 1 {
+                turn.checked(place.copied, grants[i] - 1, kept.rows - 1);
+            }
+            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
                 // Try one more than what just worked.
                 place.depth = kept.rows.min(PROPOSALS);
             }
-            place.proposals = kept.proposals;
+            // A copy may be as long as a draft, and longer once one held.
+            let held = place.copied && grants[i] > 1 && kept.rows == grants[i];
+            let most = if held { PROPOSALS } else { far };
+            (place.proposals, place.copied) = (kept.proposals, kept.copied);
             // More than the answer may have would not fit into the context.
-            place.proposals.truncate(turn.left().saturating_sub(1));
+            place.proposals.truncate(most.min(turn.left().saturating_sub(1)));
             let slot = self.active[i].place.slot;
             self.lane.conversations.slot(slot).grow();
             if let Some(done) = end {
@@ -260,7 +269,12 @@ impl Schedule<'_, '_> {
         shutdown: &AtomicBool,
     ) -> Result<()> {
         while !shutdown.load(Acquire) {
+            let saved = self.lane.conversations.save(false);
             if self.active.is_empty() && self.waiting.is_empty() {
+                if !saved && jobs.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let Some(job) = jobs.blocking_recv() else {
                     return Ok(());
                 };

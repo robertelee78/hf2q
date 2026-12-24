@@ -57,17 +57,6 @@ pub(super) fn publish_verifier_cohort_after_gate(
 }
 
 impl Deepseek4Model {
-    /// Execute four independent one-row attention/FFN graphs in one retained
-    /// command-buffer chain, then pack only their final states.
-    #[cfg(test)]
-    pub(super) fn forward_verifier_decode_cohort(
-        &mut self,
-        token_ids: [u32; 4],
-        caches: &mut [&mut Deepseek4Cache; 4],
-    ) -> Result<MlxBuffer> {
-        self.forward_verifier_decode_cohort_with_commit_gate(token_ids, caches, || Ok(()))
-    }
-
     pub(crate) fn forward_verifier_decode_cohort_with_commit_gate(
         &mut self,
         token_ids: [u32; 4],

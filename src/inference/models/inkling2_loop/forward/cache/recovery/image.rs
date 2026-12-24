@@ -3,8 +3,8 @@
 //! corresponding conv inputs. Disk images include the global rows as well.
 use super::*;
 
-/// An anonymous staging or retained owner consumes the very same grant as
-/// Target::checkpoint. A short read, cancellation or preflight error unmaps it.
+/// An anonymous staging or retained image. A short read, cancellation or
+/// preflight error unmaps it.
 pub(super) struct Storage {
     pub(super) data: MmapMut,
     charge: usize,
@@ -172,6 +172,12 @@ fn anchor_digest(bytes: &[u8]) -> Hash {
 }
 
 impl Anchor {
+    /// The size `capture` would take now.
+    pub(super) fn charge(t: &Target<'_>) -> Result<usize> {
+        let layout = Layout::at(t, t.cursor)?;
+        charge(t, layout.rings + layout.journal)
+    }
+
     pub(super) fn capture(t: &Target<'_>, quota: usize) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor)?;
         ensure!(

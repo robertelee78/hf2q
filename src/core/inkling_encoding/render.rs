@@ -34,11 +34,11 @@ impl Chat {
 
     /// `None` denotes an unsupported modality or role. Unlike an offline
     /// bridge, every HTTP image must include a source, not just a placeholder.
-    pub(crate) fn image_urls(&self, limit: usize) -> Result<Option<Vec<&str>>> {
+    pub(crate) fn image_urls(&self) -> Option<Vec<&str>> {
         let mut urls = Vec::new();
         for message in &self.messages {
             if message.unsupported_media.is_some() {
-                return Ok(None);
+                return None;
             }
             let Some(Content::Parts(parts)) = &message.content else {
                 continue;
@@ -46,19 +46,18 @@ impl Chat {
             for part in parts {
                 match part {
                     Part::String(_) | Part::Typed(Typed::Text { .. }) => (),
-                    Part::Typed(Typed::Image { image_url, .. })
-                        if matches!(message.role, Role::User | Role::Tool) =>
-                    {
-                        ensure!(urls.len() < limit, "at most {limit} images per request");
-                        let source = image_url.as_ref().context("missing image data URI")?;
+                    Part::Typed(Typed::Image {
+                        image_url: Some(source),
+                        ..
+                    }) if matches!(message.role, Role::User | Role::Tool) => {
                         let (ImageUrl::String(url) | ImageUrl::Object { url, .. }) = source;
                         urls.push(url.as_str());
                     }
-                    _ => return Ok(None),
+                    _ => return None,
                 }
             }
         }
-        Ok(Some(urls))
+        Some(urls)
     }
 
     /// Unlike a bridge fragment, a completion must have every prior result.

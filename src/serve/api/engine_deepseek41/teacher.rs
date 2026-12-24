@@ -61,7 +61,7 @@ impl Case {
             "teacher image position or grid changed"
         );
         let mut spans = Vec::new();
-        images.encode(encoder.as_mut(), &super::super::engine_supervisor::EngineSupervisor::new(), 0..self.prompt, &mut spans)?;
+        images.encode(encoder.as_mut(), &super::super::engine_supervisor::EngineSupervisor::new(), 0..self.prompt, &mut { usize::MAX }, &mut spans)?;
         Ok(Some((images.pictures, spans)))
     }
 }
