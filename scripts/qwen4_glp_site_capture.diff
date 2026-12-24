@@ -1,0 +1,184 @@
+diff --git a/src/inference/models/qwen4exp/forward.rs b/src/inference/models/qwen4exp/forward.rs
+index feae32158..1586bdf56 100644
+--- a/src/inference/models/qwen4exp/forward.rs
++++ b/src/inference/models/qwen4exp/forward.rs
+@@ -389,9 +389,12 @@ impl Graph<'_> {
+                 phase: rows,
+                 ..run
+             };
++            // PROOF ONLY (#1037): the draft block must apply nothing.
++            let draft_before = steer::APPLIED.load(std::sync::atomic::Ordering::Relaxed);
+             run.read(w, ATTN, &mut x)?;
+             run.heads(w, LAYERS)?;
+             run.pass.send()?;
++            steer::draft_record(trailing, draft_before);
+         }
+         // The caller samples while the draft block catches up.
+         pass.wait(target)?;
+diff --git a/src/inference/models/qwen4exp/forward/steer.rs b/src/inference/models/qwen4exp/forward/steer.rs
+index 9942c6e08..04260e4f7 100644
+--- a/src/inference/models/qwen4exp/forward/steer.rs
++++ b/src/inference/models/qwen4exp/forward/steer.rs
+@@ -30,7 +30,70 @@ impl Steering {
+     }
+ }
+ 
++/// PROOF ONLY (#1037 site capture, never committed). Counts of applications,
++/// so that a window with no bank and the draft block can be shown to apply
++/// nothing at all.
++pub(super) static APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// PROOF ONLY. One record per steering call: the parameters, the bank, and the
++/// state just before and just after the two kernels of the same pass.
++fn record(parts: &[&[u8]]) {
++    use std::io::Write;
++    let Some(p) = std::env::var_os("Q4SITE") else { return };
++    let mut f = std::fs::OpenOptions::new().append(true).create(true).open(p).unwrap();
++    let mut out = Vec::new();
++    for part in parts {
++        out.extend_from_slice(part);
++    }
++    f.write_all(&out).unwrap();
++}
++
++/// PROOF ONLY. One record per draft-block window: its rows, and the
++/// application count before and after it.
++pub(super) fn draft_record(rows: usize, before: u64) {
++    if std::env::var_os("Q4SITE").is_none() {
++        return;
++    }
++    let after = APPLIED.load(std::sync::atomic::Ordering::Relaxed);
++    record(&[&words(&[0xD0, rows as u32, before as u32, after as u32])]);
++}
++
++/// PROOF ONLY. Which rows of a window are captured: all of them up to the
++/// limit, otherwise the first two and the last two.
++fn sampled(rows: usize) -> Vec<usize> {
++    let limit: usize = std::env::var("Q4SITEROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
++    if rows <= limit {
++        (0..rows).collect()
++    } else {
++        vec![0, 1, rows - 2, rows - 1]
++    }
++}
++
++fn words(v: &[u32]) -> Vec<u8> {
++    v.iter().flat_map(|x| x.to_le_bytes()).collect()
++}
++
++fn floats(v: &[f32]) -> Vec<u8> {
++    v.iter().flat_map(|x| x.to_le_bytes()).collect()
++}
++
+ impl Run<'_, '_, '_> {
++    /// PROOF ONLY. A window that steers nothing, recorded positively.
++    pub(super) fn record_absent(&self, layer: usize, hook: u32, why: u32) {
++        if std::env::var_os("Q4SITE").is_none() {
++            return;
++        }
++        record(&[&words(&[
++            0xA0,
++            layer as u32,
++            hook,
++            why,
++            self.rows as u32,
++            self.phase as u32,
++            APPLIED.load(std::sync::atomic::Ordering::Relaxed) as u32,
++        ])]);
++    }
++
+     /// The output of a layer's attention or recurrence. The format defines the
+     /// fold hook together with the attention output of the same layer. It does
+     /// not speak of recurrent layers; steering their output too, since it is
+@@ -63,9 +126,12 @@ impl Run<'_, '_, '_> {
+     pub fn steer_streams(&mut self, layer: usize, x: &mut Streams) -> Result<()> {
+         self.observe(layer, x)?;
+         let Some(glp) = self.glp.filter(|g| g.bound.bank(layer as u32).is_some()) else {
++            // PROOF ONLY (#1037): this layer has no residual bank, recorded.
++            self.record_absent(layer, Hook::ResidualStreamPostLayer as u32, 3);
+             return Ok(());
+         };
+         if glp.hook == Hook::FfnOutPreResidual {
++            self.record_absent(layer, Hook::ResidualStreamPostLayer as u32, 4);
+             return Ok(());
+         }
+         self.settle(x, None)?;
+@@ -82,14 +148,28 @@ impl Run<'_, '_, '_> {
+         streams: usize,
+     ) -> Result<()> {
+         let Some(glp) = self.glp.filter(|g| g.hook == hook) else {
++            self.record_absent(layer, hook as u32, 1);
+             return Ok(());
+         };
+         let Some(bank) = glp.bound.bank(layer as u32) else {
++            self.record_absent(layer, hook as u32, 2);
+             return Ok(());
+         };
+         let (state, coefficients) = (&self.s.b[plane], &self.s.b["steer"]);
+         let probes = bank.probes.as_ref().unwrap_or(&bank.directions);
+         let params = [rows, 2048, streams, glp.rank, usize::from(glp.bound.relu)];
++        // PROOF ONLY (#1037): the state of the sampled rows just before the
++        // two kernels of this very pass.
++        let proof = std::env::var_os("Q4SITE").is_some();
++        let (take, mut before) = (sampled(rows), Vec::new());
++        if proof {
++            self.pass.send()?;
++            self.pass.wait(usize::MAX)?;
++            let x = state.as_logical_slice::<f32>()?;
++            for &r in &take {
++                before.extend_from_slice(&x[r * streams * 2048..][..streams * 2048]);
++            }
++        }
+         // `settle` ends with a barrier and whoever reads the result starts
+         // with one.
+         if plane == "branch" {
+@@ -118,6 +198,48 @@ impl Run<'_, '_, '_> {
+                 (4, coefficients, 0),
+             ],
+             Size::Groups(2048 / 256, rows, 256),
+-        )
++        )?;
++        APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        // PROOF ONLY (#1037): the state of the same rows just after the two
++        // kernels, in the same pass, with the bank that produced it.
++        if proof {
++            self.pass.barrier();
++            self.pass.send()?;
++            self.pass.wait(usize::MAX)?;
++            let x = state.as_logical_slice::<f32>()?;
++            let mut after = Vec::new();
++            for &r in &take {
++                after.extend_from_slice(&x[r * streams * 2048..][..streams * 2048]);
++            }
++            let spans: Vec<u32> = self
++                .spans
++                .iter()
++                .flat_map(|s| [s.lane as u32, s.start as u32, s.rows as u32, s.prefix as u32])
++                .collect();
++            record(&[
++                &words(&[
++                    0x51,
++                    layer as u32,
++                    hook as u32,
++                    rows as u32,
++                    streams as u32,
++                    glp.rank as u32,
++                    u32::from(glp.bound.relu),
++                    self.phase as u32,
++                    self.rows as u32,
++                    self.spans.len() as u32,
++                    take.len() as u32,
++                ]),
++                &floats(bank.strengths.as_logical_slice::<f32>()?),
++                &floats(bank.biases.as_logical_slice::<f32>()?),
++                &floats(&probes.as_logical_slice::<f32>()?[..glp.rank * 2048]),
++                &floats(&bank.directions.as_logical_slice::<f32>()?[..glp.rank * 2048]),
++                &words(&spans),
++                &words(&take.iter().map(|&r| r as u32).collect::<Vec<_>>()),
++                &floats(&before),
++                &floats(&after),
++            ]);
++        }
++        Ok(())
+     }
+ }
