@@ -6,6 +6,26 @@ fn invalid(detail: impl Into<String>) -> ConvertError {
     ConvertError::Source(SourceError::InvalidDeepseek41(detail.into()))
 }
 
+/// Refuse a disk that is too small before the source, about 510 GB, is hashed.
+pub(super) fn check_space(args: &ConvertArgs) -> Result<(), ConvertError> {
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(args.hf_dir.join("config.json"))?)
+            .map_err(|error| ConvertError::Source(SourceError::ConfigParse(error)))?;
+    if detect_arch(&config)? != ArchName::Deepseek41 {
+        return Ok(());
+    }
+    let mut plan = args.clone();
+    plan.dry_run = true;
+    plan.imatrix_out = None;
+    let bytes = run_convert_internal(plan, None, PairBinding::default(), false)?.planned_output_bytes;
+    crate::input::hf_download::check_conversion_output_preflight(
+        "DeepSeek-V4.1",
+        &args.output,
+        bytes,
+    )
+    .map_err(ConvertError::HfDownload)
+}
+
 /// Decide from the config, tensor names, types and shapes whether this source
 /// converts, before anything is hashed or written. Returns its receipt, whose
 /// hashes only label the source and guard the native imatrix.
@@ -22,7 +42,8 @@ pub(super) fn admit_source(
         require_converter_git_commit()?;
     }
     let receipt = match receipt {
-        None if args.imatrix.is_some() || !args.dry_run => {
+        // A silent dry run only measures the output.
+        None if (args.imatrix.is_some() && announce) || !args.dry_run => {
             if announce {
                 eprintln!("hf2q convert: hashing the source files for the receipt; this takes minutes");
             }
