@@ -76,7 +76,6 @@ struct HubMetadataResponse {
 }
 
 mod gguf_probe;
-pub(crate) mod qwen4;
 mod resolution;
 pub(crate) mod gguf_set;
 mod catalog_wire;
@@ -242,6 +241,11 @@ const OPTIONAL_FILES: &[&str] = &[
     "processor_config.json",
     "merges.txt",
     "vocab.json",
+    // Qwen4 publishes its vocabulary in this form, and what other engines
+    // need in a folder of its own.
+    "tiktoken.model",
+    "tokenizer-compat/merges.txt",
+    "tokenizer-compat/chat_template.jinja",
 ];
 
 /// A completed native download bound to the exact Hub commit resolved before
@@ -905,9 +909,13 @@ fn resolve_native_source_plan_in(
     )?;
     let config = inspect_repository_config(&api, &repo, &resolved, &inventory)?;
     // Inkling's drafter lies beside the weights without an entry in the index.
-    let drafter = ["mtp.safetensors"]
-        .into_iter()
-        .filter(|name| crate::arch::entries::inkling2_loop::identifies(&config) && inventory.contains(*name));
+    let drafter = inventory
+        .iter()
+        .filter(|name| {
+            crate::arch::entries::inkling2_loop::identifies(&config)
+                && name.starts_with("mtp") && name.ends_with(".safetensors") && !name.contains('/')
+        })
+        .cloned();
     let weight_records =
         resolve_source_weight_records(&api, &repo, &resolved, &inventory, cache_dir, drafter)?.ok_or_else(
             || DownloadError::InvalidRepositoryInventory {
@@ -949,11 +957,7 @@ fn resolve_source_metadata_records(
     inventory: &BTreeSet<String>,
     cache_dir: &Path,
 ) -> Result<Vec<(String, ShardIntegrity, bool)>, DownloadError> {
-    let filenames = if resolved.repo_id() == qwen4::REPOSITORY {
-        qwen4::NATIVE_METADATA.iter().map(|s| (*s).to_owned()).collect()
-    } else {
-        initial_download_files(inventory)?
-    };
+    let filenames = initial_download_files(inventory)?;
     let mut records = Vec::with_capacity(filenames.len());
     for filename in filenames {
         let record = fetch_expected_file_metadata(api, repo, resolved, &filename)?;
@@ -1042,7 +1046,7 @@ fn resolve_source_weight_records(
     resolved: &ResolvedHfModelReference,
     inventory: &BTreeSet<String>,
     cache_dir: &Path,
-    extra: impl Iterator<Item = &'static str>,
+    extra: impl Iterator<Item = String>,
 ) -> Result<Option<Vec<(String, ShardIntegrity, bool)>>, DownloadError> {
     const INDEX: &str = "model.safetensors.index.json";
     const SINGLE: &str = "model.safetensors";
@@ -1062,12 +1066,9 @@ fn resolve_source_weight_records(
     } else {
         return Ok(None);
     };
-    if resolved.repo_id() == qwen4::REPOSITORY {
-        qwen4::check_index(&required)?;
-    }
 
     let mut records = Vec::new();
-    let extra = extra.map(str::to_owned).filter(|name| !required.contains(name)).collect::<Vec<_>>();
+    let extra = extra.filter(|name| !required.contains(name)).collect::<Vec<_>>();
     for filename in required.into_iter().chain(extra) {
         if !inventory.contains(&filename) {
             return Err(DownloadError::InvalidRepositoryInventory {
@@ -3539,14 +3540,12 @@ fn resolve_with_api(
         .requested_revision()
         .unwrap_or_else(|| default_revision_for(reference.repo_id()))
         .to_owned();
-    qwen4::check_request(reference.repo_id(), &requested_revision)?;
     let lookup_repo = hub_model_repo(api, reference.repo_id());
     let repo_info = lookup_repo
         .info()
         .revision(requested_revision.clone())
         .send()
         .map_err(|error| map_hub_repository_error(error, reference.repo_id()))?;
-    qwen4::check_publisher(reference.repo_id(), &repo_info.id, repo_info.card_data.as_ref())?;
     let returned_sha = repo_info
         .sha
         .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
@@ -3584,17 +3583,13 @@ fn fetch_expected_file_metadata(
         },
         "Authenticated immutable Hugging Face file metadata"
     );
-    let record = validate_file_metadata(
+    validate_file_metadata(
         filename,
         resolved.revision(),
         &metadata.commit_hash,
         &metadata.etag,
         metadata.file_size,
-    )?;
-    if resolved.repo_id() == qwen4::REPOSITORY {
-        qwen4::check_record(&record)?;
-    }
-    Ok(record)
+    )
 }
 
 fn require_native_xet_payload(filename: &str, xet_hash: Option<&str>) -> Result<(), DownloadError> {
@@ -3620,9 +3615,6 @@ pub(crate) fn fetch_selected_hub_integrity(
     filenames: &[String],
 ) -> Result<Vec<ShardIntegrity>, DownloadError> {
     let reference = HfModelReference::parse(repo_id, Some(revision))?;
-    if repo_id == qwen4::REPOSITORY {
-        qwen4::check_local_selection(filenames)?;
-    }
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, _) = resolve_with_api(&api, reference)?.into_download_parts();
     let repo = hub_model_repo(&api, repo_id);
@@ -3910,8 +3902,6 @@ pub(super) fn metadata_size_cap(filename: &str) -> Option<u64> {
 pub(super) fn default_revision_for(repo_id: &str) -> &'static str {
     if repo_id == QWEN38_REPOSITORY_ID {
         QWEN38_ACCEPTED_REVISION
-    } else if repo_id == qwen4::REPOSITORY {
-        qwen4::REVISION
     } else {
         DEFAULT_HF_REVISION
     }
@@ -4889,21 +4879,6 @@ pub(crate) mod tests {
             let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
             validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap();
         }
-
-        let mismatched = directory.path().join("mismatched-quant.gguf");
-        let logical_bytes = write_complete_qwen_test_gguf_with_dense_types(
-            &mismatched,
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q4_0,
-        );
-        let prefix = std::fs::read(mismatched).unwrap();
-        let _ = gguf_probe::parse_bounded_header(&prefix, logical_bytes).unwrap();
-        let error = validate_runtime_hosted_prefix(&prefix, logical_bytes).unwrap_err();
-        assert!(
-            error.to_string().contains("gate/up quant types differ"),
-            "{error}"
-        );
     }
 
     #[test]

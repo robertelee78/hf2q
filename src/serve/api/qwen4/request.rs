@@ -193,7 +193,7 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-    projector: Option<media::Projection>,
+    projector: Result<media::Projection, Option<&str>>,
     caller: &Caller,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;
@@ -279,7 +279,7 @@ pub(super) fn prepare(
     let mut media = Media::open(&wire.parts, projector, caller)?;
     let rendered = vocab
         .tokenizer
-        .render_media(&chat, &media.layouts())
+        .render_media(&chat, &media.layouts(), Some(&vocab.written))
         .map_err(|e| invalid("messages", e))?;
     let prompt = rendered.ids;
     media.spans = rendered.spans;

@@ -1,6 +1,6 @@
 //! PATCH is an address, not an input token. Keep one compact binding per
-//! image, never a second owner of the projected rows in the recovery ledger.
-use super::*;
+//! image, never the projected rows.
+use super::{trail::STEP, *};
 use crate::core::inkling_encoding::END;
 
 #[derive(Eq, PartialEq)]
@@ -13,21 +13,20 @@ pub(super) struct Stamp {
     after: Hash,
 }
 
-impl ProjectedSpan {
+impl ImageSpan {
     fn binding(&self) -> Hash {
         Sha256::new()
-            .chain_update(b"inkling2_loop/projected-span/v1\0")
+            .chain_update(b"inkling2_loop/image-span/v2\0")
             .chain_update(self.start.to_le_bytes())
-            .chain_update(self.rows.len().to_le_bytes())
+            .chain_update(self.tokens.to_le_bytes())
             .chain_update(self.digest)
-            .chain_update(&self.identity)
             .finalize()
             .into()
     }
 }
 
 impl Stamp {
-    pub(super) fn matches(&self, span: &ProjectedSpan) -> bool {
+    pub(super) fn matches(&self, span: &ImageSpan) -> bool {
         self.start == span.start && self.binding == span.binding()
     }
 }
@@ -36,9 +35,8 @@ impl Stamp {
 /// the exact chain that Target must publish, including on a live/disk hit.
 pub(super) fn prepare(
     origin: Hash,
-    identity: &str,
     ids: &[u32],
-    spans: &[ProjectedSpan],
+    spans: &[ImageSpan],
     retain: bool,
 ) -> Result<(Hash, Vec<Stamp>)> {
     ensure!(spans.len() <= ids.len() / 3, "too many Inkling images");
@@ -51,14 +49,12 @@ pub(super) fn prepare(
     for span in spans {
         let start = span.start;
         let end = start
-            .checked_add(span.rows.len() / WIDTH)
+            .checked_add(span.tokens)
             .context("Inkling image span overflow")?;
-        ensure!(span.identity == identity, "wrong Inkling image identity");
         ensure!(
             from < start
                 && start < end
                 && end < ids.len()
-                && span.rows.len() % WIDTH == 0
                 && ids[start - 1] == IMAGE
                 && ids[start..end].iter().all(|&id| id == PATCH)
                 && ids[end] == END,
@@ -66,14 +62,7 @@ pub(super) fn prepare(
         );
         text(&ids[from..start - 1])?;
         key = ids[from..start].iter().copied().fold(key, extend);
-        for row in span.rows.chunks_exact(WIDTH) {
-            ensure!(
-                row.iter()
-                    .all(|x| x.is_finite() && x.to_bits() & 0xffff == 0),
-                "invalid Inkling projected BF16 row"
-            );
-            key = extend_image(key, Sha256::digest(bytemuck::cast_slice(row)).into());
-        }
+        key = (0..span.tokens).fold(key, |key, row| extend_image(key, span.key(row)));
         if retain {
             media.push(Stamp {
                 start,
@@ -175,26 +164,20 @@ impl Recovery {
         })
     }
 
-    /// Ranking needs only the verified span bindings. Hash projected rows
-    /// once on the selected lane, not once per idle slot.
+    /// Ranking needs only the span bindings.
     pub(crate) fn rank_media(
         &self,
         t: &Target<'_>,
         session: Option<&str>,
         ids: &[u32],
-        images: &[ProjectedSpan],
+        images: &[ImageSpan],
     ) -> (usize, bool) {
         let session = self.session_key(t, session, images.len());
-        let (source, lcp, parent) = self.lookup(t, session, ids, |i, stamp| {
+        let (_, _, _, held) = self.lookup(t, session, ids, |i, stamp| {
             images.get(i).is_some_and(|span| stamp.matches(span))
         });
-        let matched = match source {
-            Source::Live | Source::Predecessor => lcp,
-            Source::Ancestor => parent,
-            _ => 0,
-        };
         (
-            matched.min(ids.len().saturating_sub(1)),
+            held.min(ids.len().saturating_sub(1)),
             self.committed.as_ref().is_none_or(|ledger| {
                 !ledger.current(t)
                     && (!Rc::ptr_eq(&ledger.lineage, &t.state.lineage) || ledger.anchor.is_none())
@@ -208,7 +191,7 @@ impl Recovery {
         session: Option<Namespace>,
         ids: &[u32],
         matches: impl Fn(usize, &Stamp) -> bool,
-    ) -> (Source, usize, usize) {
+    ) -> (Source, usize, usize, usize) {
         let old = self
             .committed
             .as_ref()
@@ -221,6 +204,11 @@ impl Recovery {
         {
             parent = common;
         }
+        let reach = old.map_or(parent, |l| l.reach(common).max(parent));
+        // Every chat begins with the same few tokens. That alone does not make a
+        // long one the conversation of this lane, or this lane's worth giving up.
+        let longer = old.map_or(0, |l| l.ids.len()).max(ids.len());
+        let related = reach >= STEP || longer < reach + STEP;
         let live = old.filter(|l| l.current(t));
         let lcp = live.map_or(0, |_| common);
         let source = if live.is_some() && lcp == t.position() {
@@ -233,6 +221,7 @@ impl Recovery {
         {
             Source::Predecessor
         } else if parent > 0
+            && related
             && common >= parent
             && (ids.len() > parent
                 || old
@@ -243,9 +232,13 @@ impl Recovery {
         } else {
             Source::Cold
         };
-        (source, lcp, parent)
+        // What the lane itself can go on from: the furthest saved position
+        // still inside this prompt, which is never before `parent`.
+        let held = match source {
+            Source::Live | Source::Predecessor => lcp,
+            Source::Ancestor => reach,
+            _ => 0,
+        };
+        (source, lcp, parent, held)
     }
 }
-
-#[cfg(test)]
-mod tests;

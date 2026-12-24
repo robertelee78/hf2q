@@ -113,7 +113,7 @@ pub(super) fn start(
             effort,
             params.reasoning_forced_open,
             &params.v41_options,
-            params.vision_fingerprint
+            &params.pictures
         )
     );
     Ok(Some(Arc::new(Witness {

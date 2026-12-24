@@ -439,7 +439,11 @@ Acceptance: Every adopted fusion preserves required GLP/capture sites and canoni
 Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
 
 - Prompts: on GPUs with the Metal tensor API, a prompt is read in tiles of up to 1,024 tokens. Attention and the expert projections of a tile use tensor kernels. Admission takes the largest tile that fits (1,024, 512, 256 or 128 rows). Other Macs, and contexts under 64 tokens, keep the 128-row kernels and their speed; M1 to M4 were not measured.
-- Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
+- Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. An infinite value that a norm, a softmax or a sigmoid would hide becomes NaN there, so that it reaches the check. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
+- A prompt tile or a row whose values fail a check ends only its own request, with an error. An error of the GPU while a prompt is read still ends the worker.
+- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of 64 keys, and a weight of zero does not hide a NaN beyond the end of the history.
+- A conversation keeps up to two positions in memory besides the end of its first prompt: they follow its newest turns. After a cancel or a changed last message it goes on from the furthest of them that still matches. A turn that is cancelled, or that ends at its token limit, keeps the prompt it read. With `--kv-persist`, a longer matching copy on disk is used when memory holds less.
+- The byte limit alone bounds the copies on disk, not a number of files. At the limit a conversation's older copies go first, then its two newest marks and its first prompt, and the newest copy of every conversation last. A damaged file, or one that can never fit, goes before all others. A lower limit applies at the next start.
 - A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel.
 - The source bundle uses the same graph. It never drafted in serving and still does not; only the weight mapping and the arithmetic of its draft block remain, for D3.
 - Saved conversations of the earlier kernels do not resume: the arithmetic label in their key has changed.
@@ -449,7 +453,8 @@ Speed, one run each, 60 to 200 tokens written, tokens/s per conversation:
 | Case | main before | now | mlx-serve 26.12.2, same GGUF through its llama.cpp |
 |---|---:|---:|---:|
 | First token, 8.5K prompt | 13.3 s | 2.8 s | 11.1 s |
-| First token, 56K prompt | 292 s | 21.5 s | 108.7 s (32K prompt) |
+| First token, 32K prompt | not measured | 11.1 s | 108.7 s |
+| First token, 56K prompt | 292 s | 21.5 s | not measured |
 | Writing, one conversation, 6K prompt | 46.3 | 57.2 | 45.0 |
 | Writing, four conversations, 6K prompts, each | 8.7 | 37.4 | 15.9 |
 
@@ -526,6 +531,8 @@ Validation: Ordinary public r2c conformance and semantic tool consumers on exact
 
 Ownership: hf2q grammar/sampling owner.
 
+Sampled draws: with temperature alone (the default), each draw adds seeded noise to the scores and takes the best token that the rules allow, as Flash does. The distribution is the one after masking and ordering the whole vocabulary; the text for a given seed is another. No mask is prepared for these draws. In real omp tasks on an M5 Ultra the prepared mask was always ready in time; ordering 200,000 scores was the cost, 2.7 ms per token on average against 0.3 ms now. Requests with top-k, top-p, min-p, a penalty, a temperature below 0.05 or a grammar that names tokens keep the mask prepared during the model step.
+
 Predecessors: S2, G5.
 
 Priority: High.
@@ -579,6 +586,8 @@ Requirement: Port source RGB/alpha checkerboard, input-scale padding, normalizat
 Acceptance: Odd/small/large/multiple images, transparency and tool-returned images match B2; class and patch positions cannot bleed between images. Enforce decoded-pixel/token/memory limits before expensive work; update text relative positions/log scaling by actual soft-token count. First image after cached text and changed-image forks preserve valid prefix only. Vision and speculation/interventions coexist through explicit adapter state, not disabling either silently.
 
 Validation: Real unary/SSE visual/OCR/spatial task consumers, cached text→image→tool→text continuation, four-lane isolation and image cancellation under B3 quality/fairness/memory limits. Reject placeholder/grid mismatch, corrupt media and context overflow with typed4xx.
+
+Implementation note (2026-12-23): Every turn of a conversation sends all its pictures again, so limits apply to one picture, never to the conversation; the context limits their sum. A picture over 4,096 tokens is scaled down; only damaged files, unknown types and pictures over 48 megapixels are refused, before inference. Cache keys name the decoded pixels, the grid, the projector's weights and the tower's arithmetic, so a picture inside a reused prefix is neither decoded for the tower nor computed. The tower runs as part of prompt reading, a layer at a time, for one picture at once. Ordinary projectors run their layers on the GPU in F32 with F16 attention; the converted bundle keeps the exact B2 arithmetic.
 
 Ownership: hf2q image/serving owner.
 

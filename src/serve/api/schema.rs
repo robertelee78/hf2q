@@ -392,7 +392,7 @@ impl ApiError {
     }
 
     /// No mmproj configured (HTTP 400) — the request contains `image_url`
-    /// content parts but the server was started without `--mmproj`.
+    /// content parts but the server has no projector loaded.
     /// Lands in the 400 class (not 501) because the request is malformed
     /// against THIS server configuration: the client needs to either omit
     /// images or use a server instance that has a mmproj loaded.
@@ -400,8 +400,23 @@ impl ApiError {
         Self::bare(
             StatusCode::BAD_REQUEST,
             "Request includes image_url content parts but this server \
-             was started without a multimodal projector. Start with \
+             runs the model without a multimodal projector. The line \
+             `Images: off` at its start says why. Start with \
              `--mmproj <path>` or send a text-only request.",
+            "invalid_request_error",
+            Some("no_mmproj_loaded"),
+            Some("messages".into()),
+        )
+    }
+
+    /// The same for a server that knows why it takes no images.
+    pub fn images_off(reason: Option<&str>) -> Self {
+        let Some(reason) = reason else {
+            return Self::no_mmproj_loaded();
+        };
+        Self::bare(
+            StatusCode::BAD_REQUEST,
+            format!("This server runs without images and video: {reason}. Send a text-only request."),
             "invalid_request_error",
             Some("no_mmproj_loaded"),
             Some("messages".into()),

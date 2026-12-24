@@ -1,24 +1,31 @@
 //! Resolve only E1's structured image records, in *rendered* order (tool
 //! results may have moved). GPU encoding stays on the owning slot worker.
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
+use super::super::{engine::supervised_gpu_call, engine_supervisor::EngineSupervisor};
 use crate::core::deepseek_v41_encoding::OrderedValue;
 use crate::inference::models::deepseek4::flash1017::ImageSpan;
 use crate::inference::vision::{
     deepseek41::{prepare, PreparedImage, VisionEncoder, MAX_IMAGE_TOKENS},
     load_image_bytes, parse_image_url,
     preprocess::decode_rgb,
+    PromptPictures,
 };
 
-pub(crate) const MAX_IMAGES: usize = 4;
+/// Images per slot that admission reserves memory for. A conversation may hold
+/// more: the pixels of the others are made again from the file when needed.
+pub(crate) const RESERVED_IMAGES: usize = 4;
 const IMAGE_ID: u32 = 129_264;
 
+#[derive(Clone)]
 pub(crate) struct PromptImages {
-    spans: Vec<(usize, PreparedImage)>,
-    pub fingerprint: [u8; 32],
+    /// First row, the image, and the file it came from.
+    spans: Vec<(usize, PreparedImage, Vec<u8>)>,
+    pub pictures: PromptPictures,
 }
 
 impl std::fmt::Debug for PromptImages {
@@ -34,29 +41,25 @@ impl PromptImages {
         self.spans.len()
     }
     pub fn tokens(&self) -> usize {
-        self.spans.iter().map(|(_, image)| image.types.len()).sum()
+        self.spans.iter().map(|(_, image, _)| image.types.len()).sum()
     }
 
+    /// A prompt that outgrows `context` ends early, without its last images:
+    /// the caller refuses it by its length.
     pub fn expand(
         tokens: &[u32],
         records: &[OrderedValue],
+        context: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<(Vec<u32>, Self)> {
-        ensure!(
-            (1..=MAX_IMAGES).contains(&records.len()),
-            "expected 1 to {MAX_IMAGES} images"
-        );
         ensure!(
             tokens.iter().filter(|&&id| id == IMAGE_ID).count() == records.len(),
             "image placeholder count does not match structured inputs"
         );
         let mut spans = Vec::with_capacity(records.len());
         let mut expanded =
-            Vec::with_capacity(tokens.len() + records.len() * (MAX_IMAGE_TOKENS as usize - 1));
-        // The session owns one immutable projector. Bind decoded content, not
-        // a URL, compressed file, grid size, or the repeated placeholder IDs.
-        let mut digest = Sha256::new();
-        digest.update(b"hf2q-deepseek41v-rgb8-v1\0");
+            Vec::with_capacity(tokens.len() + records.len().min(16) * (MAX_IMAGE_TOKENS as usize - 1));
+        let mut pictures = Vec::with_capacity(records.len());
         let mut from = 0;
         for (index, record) in records.iter().enumerate() {
             ensure!(
@@ -73,9 +76,10 @@ impl PromptImages {
                 _ => None,
             }
             .context("expected image_url")?;
-            let rgb = (|| -> Result<_> {
+            let (file, rgb) = (|| -> Result<_> {
                 let bytes = load_image_bytes(&parse_image_url(url)?)?;
-                decode_rgb(&bytes)
+                let rgb = decode_rgb(&bytes)?;
+                Ok((bytes, rgb))
             })()
             .with_context(|| {
                 format!(
@@ -92,41 +96,80 @@ impl PromptImages {
             expanded.extend_from_slice(&tokens[from..position]);
             from = position + 1;
             let start = expanded.len();
-            digest.update((start as u64).to_le_bytes());
+            // The session owns one immutable projector. Bind decoded content,
+            // not a URL, compressed file, or the repeated placeholder IDs.
+            let mut digest = Sha256::new();
+            digest.update(b"hf2q-deepseek41v-rgb8-v1\0");
             digest.update(rgb.width().to_le_bytes());
             digest.update(rgb.height().to_le_bytes());
             digest.update(rgb.as_raw());
-            digest.update((image.types.len() as u32).to_le_bytes());
             digest.update(&image.types);
+            pictures.push((start, digest.finalize().into()));
             expanded.resize(start + image.types.len(), IMAGE_ID);
-            spans.push((start, image));
+            spans.push((start, image, file));
+            // New images are usually the last ones; the cache holds the others.
+            if let Some(early) = spans.len().checked_sub(RESERVED_IMAGES + 1) {
+                spans[early].1.patches = Vec::new();
+            }
+            if expanded.len() >= context {
+                break;
+            }
         }
         expanded.extend_from_slice(&tokens[from..]);
         Ok((
             expanded,
             Self {
                 spans,
-                fingerprint: digest.finalize().into(),
+                pictures: PromptPictures::new(pictures),
             },
         ))
     }
 
-    pub fn encode(
+    /// Make `encoded` hold the images that the prompt rows `rows` need, but
+    /// compute at most `most` more. Whether it holds them all.
+    pub(in crate::serve::api) fn encode(
         &self,
         encoder: Option<&mut VisionEncoder>,
-        cached: usize,
-    ) -> Result<Vec<ImageSpan>> {
-        let encoder = encoder.context("DeepSeek-V4.1 vision is not enabled")?;
-        self.spans
-            .iter()
-            .filter(|(start, image)| start + image.types.len() > cached)
-            .map(|(start, image)| {
-                Ok(ImageSpan {
-                    start: *start,
-                    embeddings: encoder.encode(image)?,
-                })
-            })
-            .collect()
+        supervisor: &EngineSupervisor,
+        rows: Range<usize>,
+        most: &mut usize,
+        encoded: &mut Vec<ImageSpan>,
+    ) -> Result<bool> {
+        let needed = self.spans.iter().filter(|(start, image, _)| {
+            *start < rows.end && start + image.types.len() > rows.start
+        });
+        encoded.retain(|span| needed.clone().any(|(start, ..)| *start == span.start));
+        let Some(encoder) = encoder else {
+            ensure!(needed.count() == 0, "DeepSeek-V4.1 vision is not enabled");
+            return Ok(true);
+        };
+        for (start, image, file) in needed {
+            if encoded.iter().all(|span| span.start != *start) {
+                if *most == 0 {
+                    return Ok(false);
+                }
+                *most -= 1;
+                let begun = std::time::Instant::now();
+                let embeddings = supervised_gpu_call(supervisor, "deepseek41_vision", || {
+                    if image.patches.is_empty() {
+                        encoder.encode(&prepare(&decode_rgb(file)?)?)
+                    } else {
+                        encoder.encode(image)
+                    }
+                })?;
+                tracing::debug!(
+                    row = start, from_file = image.patches.is_empty(), ms = begun.elapsed().as_millis() as u64,
+                    "V4.1 picture encoded"
+                );
+                encoded.push(ImageSpan { start: *start, embeddings });
+            }
+        }
+        Ok(true)
+    }
+
+    /// Free the images that end before `row`; the cache holds them.
+    pub fn release(&mut self, row: usize) {
+        self.spans.retain(|(start, image, _)| start + image.types.len() > row);
     }
 }
 
@@ -150,22 +193,22 @@ mod tests {
         let red = record([255, 0, 0]);
         let blue = record([0, 0, 255]);
         let ids = [5, IMAGE_ID, 8, IMAGE_ID, 6];
-        let (tokens, a) = PromptImages::expand(&ids, &[red.clone(), blue.clone()], None)?;
-        let (other, b) = PromptImages::expand(&ids, &[blue.clone(), red.clone()], None)?;
+        let (tokens, a) = PromptImages::expand(&ids, &[red.clone(), blue.clone()], usize::MAX, None)?;
+        let (other, b) = PromptImages::expand(&ids, &[blue.clone(), red.clone()], usize::MAX, None)?;
         assert_eq!(tokens, other);
-        assert_ne!(a.fingerprint, b.fingerprint);
+        assert_ne!(a.pictures, b.pictures);
         assert_eq!(
-            a.fingerprint,
-            PromptImages::expand(&ids, &[red, blue], None)?
+            a.pictures,
+            PromptImages::expand(&ids, &[red, blue], usize::MAX, None)?
                 .1
-                .fingerprint
+                .pictures
         );
         let n = a.spans[0].1.types.len();
         assert_eq!(a.spans[0].0, 1);
         assert_eq!(a.spans[1].0, n + 2);
         assert_eq!(tokens.len(), 2 * n + 3);
         assert_eq!(tokens[n + 1], 8);
-        for (start, image) in &a.spans {
+        for (start, image, _) in &a.spans {
             assert!(tokens[*start..*start + n].iter().all(|&id| id == IMAGE_ID));
             assert_eq!(image.types[0], 0);
             assert_eq!(image.types[n - 1], 3);
@@ -177,23 +220,15 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn reject_ambiguous_or_excess_images_before_decode() {
+    fn reject_ambiguous_images_before_decode() {
         let image = record([1, 2, 3]);
         for ids in [&[7][..], &[IMAGE_ID, IMAGE_ID]] {
             assert!(
-                PromptImages::expand(ids, std::slice::from_ref(&image), None)
+                PromptImages::expand(ids, std::slice::from_ref(&image), usize::MAX, None)
                     .unwrap_err()
                     .to_string()
                     .contains("placeholder")
             );
         }
-        assert!(PromptImages::expand(
-            &[IMAGE_ID; MAX_IMAGES + 1],
-            &vec![image; MAX_IMAGES + 1],
-            None
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("1 to 4"));
     }
 }

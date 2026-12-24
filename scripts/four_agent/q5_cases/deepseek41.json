@@ -49,7 +49,6 @@
       "HF2Q_DEEPSEEK41_EXECUTION": "served",
       "HF2Q_DEEPSEEK_PREFILL_WINDOWS": "16",
       "HF2Q_DEEPSEEK41_SPECULATION": "off",
-      "VISION_MODE": "off",
       "LOG_FILTER": "hf2q=info"
     }
   },

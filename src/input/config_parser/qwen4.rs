@@ -1,10 +1,9 @@
-//! ADR-069 C1. No defaults, inferred intervals or alias normalization. The
-//! pinned config has exactly one valid plan, shared by both header readers.
+//! The one Qwen4 graph hf2q has, and the check that a config describes it.
 
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
-use crate::arch::{entries::qwen4exp::ENTRY, ArchRegistry};
+use crate::arch::entries::qwen4exp::ENTRY;
 
 pub(crate) const LAYERS: usize = 40;
 pub(crate) const PLE_LAYER: usize = 1;
@@ -35,9 +34,8 @@ pub(crate) fn plan() -> Plan {
     })
 }
 
-/// The complete pinned config. Comparing each object (including key sets)
-/// distinguishes absent fields from explicit nulls and empty arrays.
-pub(crate) fn contract() -> Value {
+/// The config of the published checkpoint.
+fn contract() -> Value {
     let mut root = json!({
         "architectures": [ENTRY.hf_architecture], "model_type": ENTRY.model_type,
         "transformers_version": "5.26.0.dev0",
@@ -95,26 +93,67 @@ pub(crate) fn contract() -> Value {
     root
 }
 
-fn compare(scope: &str, actual: &Value, expected: &Value) -> Result<()> {
-    if let (Value::Object(actual), Value::Object(expected)) = (actual, expected) {
-        for (key, value) in expected {
-            let field = actual.get(key).with_context(|| format!("missing {scope}.{key}"))?;
-            compare(&format!("{scope}.{key}"), field, value)?;
+/// Fields of the published config that do not change what is computed, or
+/// that the tensors and the tokenizer settle.
+const NOT_CHECKED: [&str; 12] = [
+    "transformers_version", "language_model_only", "initializer_range", "router_aux_loss_coef",
+    "use_cache", "output_router_logits", "attention_dropout", "dtype", "mamba_ssm_dtype",
+    "bos_token_id", "pad_token_id", "vision_config",
+];
+
+/// JSON may spell the same number as 4 or 4.0.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        _ => a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if a == b),
+    }
+}
+
+/// Every field that is present must describe the graph hf2q has. Tools that
+/// save a model leave out fields with the default value; those are listed in
+/// `missing`. Fields hf2q does not know are ignored.
+fn compare(scope: &str, actual: &Value, expected: &Value, missing: &mut Vec<String>) -> Result<()> {
+    let (Value::Object(actual), Value::Object(expected)) = (actual, expected) else {
+        ensure!(same(actual, expected), "hf2q implements Qwen4 with {scope} = {expected}, but config.json has {actual}");
+        return Ok(());
+    };
+    for (key, value) in expected.iter().filter(|(key, _)| !NOT_CHECKED.contains(&key.as_str())) {
+        let name = if scope.is_empty() { key.clone() } else { format!("{scope}.{key}") };
+        match actual.get(key) {
+            Some(field) => compare(&name, field, value, missing)?,
+            None => missing.push(name),
         }
-        ensure!(actual.len() == expected.len(), "unexpected field in {scope}");
-    } else {
-        ensure!(actual == expected, "invalid {scope}: expected {expected}");
     }
     Ok(())
 }
 
-pub(crate) fn parse(raw: &[u8]) -> Result<Plan> {
+/// Check that a config names this architecture.
+pub(crate) fn identify(raw: &[u8]) -> Result<Value> {
     let root: Value = serde_json::from_slice(raw).context("Qwen4 config.json")?;
-    let arch = root["architectures"].as_array().filter(|a| a.len() == 1)
-        .and_then(|a| a[0].as_str()).context("Qwen4 requires exactly one architecture")?;
-    let model_type = root["model_type"].as_str().context("missing Qwen4 model_type")?;
-    ensure!(ArchRegistry::global().catalog_by_hf(arch, model_type).is_some_and(|e| e.arch == ENTRY.arch),
-        "expected {} / {}, got {arch} / {model_type}", ENTRY.hf_architecture, ENTRY.model_type);
-    compare("config", &root, &contract())?;
-    Ok(plan())
+    let model_type = root["model_type"].as_str().unwrap_or("missing");
+    let names = root["architectures"].as_array().map(Vec::as_slice).unwrap_or_default();
+    ensure!(model_type == ENTRY.model_type && names.iter().any(|name| name == ENTRY.hf_architecture),
+        "expected {} / {}, got {} / {model_type}", ENTRY.hf_architecture, ENTRY.model_type, root["architectures"]);
+    Ok(root)
+}
+
+/// Check that a config describes this architecture. Returns the fields it
+/// leaves out. The draft and vision parts count only when they are converted.
+pub(crate) fn check(raw: &[u8], draft: bool, vision: bool) -> Result<Vec<String>> {
+    let root = identify(raw)?;
+    let mut contract = contract();
+    let mut missing = Vec::new();
+    if vision {
+        let part = contract["vision_config"].take();
+        compare("vision_config", &root["vision_config"], &part, &mut missing)
+            .context("--text-only converts the text model alone")?;
+    }
+    // The RoPE base and other settings show in no tensor.
+    ensure!(root["text_config"].is_object(), "config.json has no text_config, which says how the model computes");
+    if let (false, Some(text)) = (draft, contract["text_config"].as_object_mut()) {
+        text.retain(|key, _| !key.starts_with("mtp"));
+    }
+    contract["architectures"] = root["architectures"].clone();
+    compare("", &root, &contract, &mut missing)?;
+    Ok(missing)
 }

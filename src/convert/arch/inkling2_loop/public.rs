@@ -4,7 +4,9 @@ use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backends::gguf::{types::MetaValue as M, writer::GgufWriter};
-use crate::convert::source_reader::inkling2_loop::{open_drafter, open_text_checkpoint, Shard};
+use crate::convert::source_reader::{
+    inkling2_loop::{open_drafter, open_text_checkpoint}, shards::Shards,
+};
 use crate::core::inkling_encoding::InklingTokenizer;
 use crate::input::hf_download::check_conversion_output_preflight;
 use crate::quantize::ggml_quants::GgmlType;
@@ -198,14 +200,14 @@ pub(crate) fn convert_public(
         )?);
     }
     let drafter = || -> Result<Option<Member<'_>>> {
-        let Some(shard) = open_drafter(root, &catalog)? else {
+        let Some(shards) = open_drafter(root, &catalog)? else {
             return Ok(None);
         };
         Member::new(
             output.with_file_name(format!("dspark-{stem}.gguf")),
             drafter::metadata(root)?,
             drafter::plan(&catalog)?,
-            Some(shard),
+            Some(shards),
         )
         .map(Some)
     };
@@ -263,10 +265,7 @@ pub(crate) fn convert_public(
             Err(error) => return Err(error),
         }
     }
-    ensure!(
-        source.file.is_stable()?,
-        "Inkling source changed while streaming"
-    );
+    source.check_stable()?;
     for (file, member) in staged {
         let path = member.path.display();
         match file.persist_noclobber(&member.path) {
@@ -288,11 +287,11 @@ struct Member<'a> {
     entries: Vec<plan::Entry<'a>>,
     bytes: u64,
     /// Where the tensors of the drafter come from; the others are the model's.
-    drafter: Option<Shard>,
+    drafter: Option<Shards>,
 }
 
 impl<'a> Member<'a> {
-    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>, drafter: Option<Shard>) -> Result<Self> {
+    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>, drafter: Option<Shards>) -> Result<Self> {
         let header = writer(Cursor::new(Vec::new()), &fields, &entries)?.planned_header()?;
         let payload = entries
             .iter()
@@ -307,12 +306,12 @@ impl<'a> Member<'a> {
         })
     }
 
-    fn write(&self, parent: &Path, source: &Shard) -> Result<tempfile::NamedTempFile> {
+    fn write(&self, parent: &Path, source: &Shards) -> Result<tempfile::NamedTempFile> {
         let staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = writer(staged.as_file().try_clone()?, &self.fields, &self.entries)?;
-        let shard = self.drafter.as_ref().unwrap_or(source);
-        stream::stream(&self.entries, shard, source, &mut writer)?;
-        ensure!(shard.file.is_stable()?, "the source changed while streaming");
+        let shards = self.drafter.as_ref().unwrap_or(source);
+        stream::stream(&self.entries, shards, source, &mut writer)?;
+        shards.check_stable()?;
         writer.finalize()?;
         let file = writer.into_inner();
         file.sync_all()?;

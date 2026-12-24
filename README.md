@@ -297,9 +297,14 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
+snapshot, turns images and video on; `--mmproj` chooses one. When memory is
+short, hf2q first shortens the context to 64K tokens and then starts without
+images, says how much memory they need, and refuses requests that hold one; with
+`--mmproj` it does not start without them. The model's draft
 (MTP) block makes answers faster when it is in the model or in a file next to
-it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
+it; without one, or when a separate one would leave less than 64K tokens of
+context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
+both stay down to 8K. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
@@ -311,15 +316,25 @@ Every request continues from the longest beginning it shares with an earlier
 one, whoever sent it: no session header or client id is needed. Conversations
 that no longer fit in the running slots stay in memory within
 `--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
-`--kv-persist-budget SIZE` limits the disk space. The directory holds your
-conversations unencrypted.
+hf2q then uses at most 64 GiB of disk, and never more than half of the free
+space plus what the directory already holds; `--kv-persist-budget SIZE` sets
+your own limit. The start line shows it. Older conversations go first; one
+that alone exceeds the limit cannot be fully continued after a restart. The limit
+counts per model family, so two families in one directory can each reach it.
+Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
+The directory holds your conversations unencrypted.
 
-To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
-local directory and a new output name:
+To convert Qwen4 weights yourself, give `hf2q convert` a repository name or a
+local directory, and a new output name:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert "$SOURCE" --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert Qwen/Qwen4-35B-A3B --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
 ```
+
+Fine-tunes and re-uploads convert too, whatever their name and however their
+weights are split into files. hf2q checks the config and every tensor's name,
+shape and type, and names what is damaged, missing or not Qwen4. A source without
+the draft block or the vision tower converts without it.
 
 | `--quant` | Size | Experts | N-gram table | Other matrices |
 |---|---:|---|---|---|
@@ -332,15 +347,14 @@ mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
 the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
 projector; `--text-only` leaves it out. No calibration file is used.
 
-For an experimental header check of `Qwen/Qwen4-35B-A3B`, set
+For a header check of a Qwen4 source without converting it, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
 on that directory. For a GGUF, use plain `hf2q info`.
 These commands check structure only: no download,
 weight conversion, output artifact, payload verification or serving admission.
-For `thinkingmachines/Inkling-2-Mini`, use `--experimental-catalog inkling2_loop`
-with the local HF directory to check the main, vision and bundled draft
-headers together. `info` also accepts its metadata-only catalog GGUF.
+For Inkling 2 Mini, use `--experimental-catalog inkling2_loop`
+with the local HF directory. `info` also accepts its metadata-only catalog GGUF.
 
 Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
@@ -352,6 +366,7 @@ MODEL=inkling.gguf PORT=8080 scripts/serve_inkling_opencode.sh
 ```
 
 A local copy of the source works too: `hf2q convert "$SOURCE" --quant q4_k_m -o inkling.gguf`.
+Its weights may be split into any number of files.
 The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
 and those of layers 20-23 in 8 bits.
 
@@ -368,7 +383,11 @@ there automatically; `--text-only` leaves it out. The source's own drafter
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.
-An explicitly requested unusable projector fails with the reason. Public
+An explicitly requested unusable projector fails with the reason. With a
+projector, users and tools can send PNG, JPEG, WebP and GIF pictures (the first
+frame) as `image_url` data URLs, as many as the context holds. A very large
+picture is scaled down, a phone photo is turned upright as the file says, and a
+damaged file is refused with the reason. Public
 drafters are not loaded while public speculation is unavailable.
 
 Without context settings, ordinary `serve --model FILE` selects the largest
@@ -387,8 +406,8 @@ session header. Changed messages, images or inference/GLP policy cannot reuse
 incompatible state. `--kv-persist PATH` also enables native restart recovery.
 hf2q creates and reuses its private cache key automatically; keep its state
 directory for restarts. If persistence is unavailable, serving continues with
-in-memory reuse and a warning. Use `--kv-persist-budget` to bound disk use;
-a zero or omitted budget retains the ordinary unbounded-budget meaning.
+in-memory reuse and a warning. `--kv-persist-budget` sets the disk limit; `0`
+means no limit.
 Cache writes are best effort: a crash can cost the last turn's reuse and
 require that turn to be read again; conversation history is not lost.
 
@@ -715,15 +734,15 @@ QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
-# DeepSeek-V4.1-Flash-1214: audited lossless split set, text by default.
+# DeepSeek-V4.1-Flash-1214: audited lossless split set.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
 # On an Apple M5 with macOS 26, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
 # full forward; changing execution can change outputs and invalidates prefixes.
-# Add VISION_MODE=on for OpenAI image_url parts (up to four PNG/JPEG images
-# per chat request). Requires mmproj.gguf in this exact split generation.
+# Images (OpenAI image_url parts, PNG or JPEG) work when a projector lies next
+# to the model and fits in memory beside it. MMPROJ=<file> names another one.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.
 MODEL=./out/DeepSeek-V4.1-Flash-1214.hf2q.json \
@@ -827,7 +846,8 @@ model's GGUF maximum for DeepSeek, Gemma, and Qwen alike.
 leaves out the KV cache, prompt scratch and a 2 GiB runtime reserve, so hf2q
 uses more memory than this number.
 `--kv-persist-budget <SIZE>` caps the separate on-disk persistent-KV store
-selected by `--kv-persist PATH`; it is also available as
+selected by `--kv-persist PATH` (default: 64 GiB, less on a small disk; `0` is no
+limit); it is also available as
 `[serve] kv_persist_budget` and through `hf2q setup`.
 `--lcp-resume-budget <SIZE>` (or `[serve] lcp_resume_budget`) sizes the
 in-memory LCP resume registry; it defaults to a host-independent 8GiB.
@@ -929,12 +949,12 @@ they never fall back to unconstrained decoding. A non-empty `stop` value is
 currently rejected when an output constraint is active because stripping the
 stop suffix could invalidate otherwise accepted output.
 
-Release qualification covers every enabled text-generation GGUF architecture
-(`gemma4`, `qwen35`, `qwen35moe`, and `deepseek4`) with an exact-artifact r2c
-conformance receipt. Each receipt establishes its recorded checks on the
-pinned qualification artifact and settings; it does not validate every
-supported checkpoint or establish model-specific answer quality. hf2q does
-not link to or invoke r2c—the r2c schemas are revision-bound release test vectors.
+Model qualification covers `gemma4`, `qwen35`, `qwen35moe` and `deepseek41`
+(Flash-1214) with an exact-artifact r2c conformance receipt. Each receipt
+establishes its recorded checks on the pinned qualification artifact and
+settings; it does not validate every supported checkpoint or establish
+model-specific answer quality. hf2q does not link to or invoke r2c—the r2c
+schemas are revision-bound release test vectors.
 
 The structural-tag implementation covers the pinned XGrammar format-node
 vocabulary, including tokenizer-bound token terminals and the exact relaxed
@@ -1019,23 +1039,6 @@ path. This is a candidate prefill optimization until the exact packed hf2q
 hardware gates below prove end-to-end quality and latency; the native
 primitive's focused benchmark is not a substitute.
 
-The calibrated DeepSeek release envelope measures macOS thermal state through
-the four atomic cold receipts, which is the phase that exercises large
-prefill. It does not pause or reorder the agents: cached requests may still
-overlap the cold tail exactly as in the frozen workload. The same live server
-then completes cached unary/SSE, automatic tool choice, and tool-result
-continuation under their unchanged latency and semantic limits. Receipt names
-and hashes bind the thermal boundary; any non-Nominal sample before all four
-cold receipts still fails closed.
-
-`scripts/test_deepseek4_cached_suffix.sh` is the focused Apple-Silicon gate for
-that contract. It overlaps a three-transaction cached tool-result suffix with
-a live SSE decoder, then disconnects a separate cached suffix at transaction
-three and requires bounded stop, one cancellation count, no terminal Done,
-post-cancellation prefix reuse, readiness, and a clean fatal-log delta. Its
-focused receipt complements rather than replaces the unchanged four-agent
-agentic gate.
-
 `scripts/run_deepseek4_matched_peer.sh` is the developer-only same-input
 peer discriminator for the frozen four-agent cold workload. It starts a
 fresh pinned peer for each wave, disables prompt caching, binds binary/model/
@@ -1071,10 +1074,6 @@ resolving published `mlx-native 0.11.2`:
   the long stream at a transaction boundary, and proves exact slot reuse.
 - `scripts/test_qwen36_watchdog_harness_contract.sh` is the model-free negative
   test for the receipt parser.
-- `scripts/test_deepseek4_interactive_overlap.sh` pairs a short decoder with
-  the public 347-tool cold prompt, requires an eight-token interactive quantum
-  before a legacy 2,048-token turn can monopolize the worker, and validates
-  the complete long tool/SSE result under an uninterrupted AC-power window.
 - `scripts/test_agentic_cache_lifecycle.sh` is the unchanged cross-family
   cache gate. Against a fresh Qwen, Gemma, or DeepSeek process it creates a
   long tool conversation, queues an exact retry while the strongest retained
@@ -1086,20 +1085,21 @@ resolving published `mlx-native 0.11.2`:
   used by the explicitly dispatched `Cache lifecycle` workflow. Model
   qualification is separate from publication: neither ordinary CI nor the
   Release workflow depends on this gate (see [Releasing](docs/RELEASING.md)).
-  It consumes the exact signed
-  standalone candidate, runs DeepSeek, Gemma, Qwen, and the Qwen3.8 short/long
-  decode discriminator sequentially under continuous AC and
-  `caffeinate` guards, verifies each GGUF against a protected SHA-256, and
-  emits a source/crate/binary/model-bound qualification manifest for independent
-  verification. Its calibrated four-slot Gemma waves run
-  before the long overlap/lifecycle soak, retain the default latency limits,
-  and bind continuous Nominal/Fair thermal telemetry across every cold, cached,
-  automatic-tool, and tool-result turn; Serious/Critical and invalid telemetry
-  remain outside qualification.
+  It consumes the exact signed standalone candidate and uses it as a user
+  does: Gemma and Qwen3.6 with four agents, cached follow-ups, a restart,
+  cancellation and structured outputs; Qwen3.8 with structured outputs; and
+  Qwen4 and Inkling with one picture, a six-turn omp coding task alone and
+  with four agents, and a restart (`scripts/omp_release_check.py`). It runs
+  them one after another on AC power or in High Power Mode, under `caffeinate`
+  and with the thermal state sampled throughout, verifies each GGUF against a
+  protected SHA-256, and emits a source/crate/binary/model-bound qualification
+  manifest.
   Invoke it with `run` and an executable `CACHE_RELEASE_HOSTQ` queue adapter;
   the workflow reads that adapter from the same-named repository variable.
-  Five separate build tickets precede an immutable plan and twenty-one serial
-  model phases. Every build, model phase, and finalization uses a hostq lease
+  Qwen4 and Inkling need `QWEN4_MODEL` and `INKLING_MODEL`, each with its
+  `_SHA256`, and `OMP_BIN`. A local run skips them when these are unset; the
+  workflow requires them. Three separate build tickets precede an immutable plan
+  and seven serial model phases. Every build, model phase, and finalization uses a hostq lease
   with one 540-second clock started before path resolution or authorization.
   An independent guardian owns preflight (including signature/hash/inventory
   checks), canonical work, cleanup, and evidence sealing; authorization never
@@ -1109,6 +1109,8 @@ resolving published `mlx-native 0.11.2`:
   failed or interrupted attempts cannot be replayed into a passing manifest.
   Schema 3 qualification includes the hidden `.cache-release` ledger and raw
   snapshots. Bounded execution alone does not establish that a workload fits.
+  The same workflow then qualifies DeepSeek with Flash-1214 through
+  `scripts/deepseek41_release_gate.py`.
   An unavailable process/listener inspection or an unkillable owned process
   cannot justify releasing a lease: the guardian reports `STRANDED / FAIL-CLOSED`
   and retains hostq and the driver lock until absence is proven. This exceptional
@@ -1325,8 +1327,8 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214 and Gemma 4, and the startup line says that the model could not be confirmed as
-  the original release. Families whose other releases look the same at low bits
+  Flash-1214, Qwen3.8 and Gemma 4, and the startup line says that the model
+  could not be confirmed as the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
   too little of the file.
@@ -1334,7 +1336,7 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested files today: Flash-1214 and Gemma 4 26B A4B. The Gemma file's
+embeddings. Tested files today: Flash-1214, Qwen3.8 27B and Gemma 4 26B A4B. The Gemma file's
 publisher asks you to accept its terms on Hugging Face and log in before the
 first download; hf2q says so when that is missing.
 
@@ -1439,8 +1441,7 @@ one 5,120-component projection, or `residual` for four independently
 normalized streams. The exported layer is zero-based (1 through 39).
 
 ```bash
-HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
-HF2Q_DEEPSEEK41_SPECULATION=off HF2Q_DEEPSEEK41_VISION=off \
+HF2Q_UNSAFE_EXPERIMENTS=1 \
   hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
   --hook-point writer --capture-site writer
 ```

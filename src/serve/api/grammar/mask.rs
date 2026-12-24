@@ -31,7 +31,9 @@
 //!   tokens are handled by `GrammarRuntime::accept_token`'s incremental
 //!   UTF-8 decoder).
 
-use super::sampler::{decode_candidate_utf8, reject_candidates, GrammarCandidate, GrammarRuntime};
+use super::sampler::{
+    decode_candidate_utf8, may_start, reject_candidates, GrammarCandidate, GrammarRuntime,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -231,6 +233,50 @@ pub fn sample_greedy_valid_token(
     crate::serve::sampler_pure::sample_greedy(logits)
 }
 
+/// Mask for a sampler that starts with top-k on these very logits, with any
+/// bias or penalty already in them. The exhaustive mask runs on the best
+/// candidates alone; when more than `k` of them are allowed, the best `k` stay,
+/// so the draw is the one after masking the whole vocabulary, for a small part
+/// of the cost. Where fewer are allowed, or equal logits would leave the choice
+/// or its order open, the whole vocabulary is masked.
+pub fn mask_to_top_k(
+    grammar: &GrammarRuntime,
+    token_bytes: &[Vec<u8>],
+    eog_token_ids: &[u32],
+    logits: &mut [f32],
+    k: usize,
+) {
+    if grammar.is_awaiting_trigger() {
+        return;
+    }
+    let mut best: Vec<_> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, logit)| logit.is_finite())
+        .collect();
+    let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    // One more than needed shows whether the last place is a tie.
+    let probes = k + 1 + 16;
+    // The log of removed probability needs the whole vocabulary.
+    if best.len() > probes && zt_log_path().is_none() {
+        best.select_nth_unstable_by(probes, order);
+        best.truncate(probes);
+        best.sort_unstable_by(order);
+        let mut few = vec![f32::NEG_INFINITY; logits.len()];
+        best.iter().for_each(|&(token, logit)| few[token] = logit);
+        mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, &mut few);
+        best.retain(|&(token, _)| few[token].is_finite());
+        best.truncate(k + 1);
+        if best.len() > k && best.windows(2).all(|pair| pair[0].1 != pair[1].1) {
+            logits.fill(f32::NEG_INFINITY);
+            best[..k].iter().for_each(|&(token, logit)| logits[token] = logit);
+            return;
+        }
+    }
+    mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
+}
+
 /// The first candidate of the probe order: the finite logit that is largest
 /// under [`f32::total_cmp`] (so `0.0` ranks above `-0.0`), lowest index among
 /// equal values; `None` when no logit is finite. Two vectorizable passes over
@@ -331,25 +377,31 @@ pub fn mask_invalid_tokens_with_eog(
     let mut code_points = Vec::with_capacity(n.saturating_mul(2));
     let mut candidates = Vec::with_capacity(n);
     let mut masked = 0usize;
+    // Fixed text allows a few characters next. Most tokens begin with another
+    // one, so they go before they are decoded.
+    let starts: [bool; 256] = std::array::from_fn(|byte| may_start(grammar, byte as u8));
 
     for i in 0..n {
+        if !logits[i].is_finite() {
+            // Already masked (e.g. by logit_bias or a prior pass).
+            continue;
+        }
         let bytes = &token_bytes[i];
         if eog_token_ids.contains(&(i as u32)) {
-            if !grammar.is_terminally_accepted() && logits[i].is_finite() {
+            if !grammar.is_terminally_accepted() {
                 logits[i] = f32::NEG_INFINITY;
                 masked += 1;
             }
             continue;
         }
         if bytes.is_empty() || bytes.first() == Some(&0) {
-            if logits[i].is_finite() {
-                logits[i] = f32::NEG_INFINITY;
-                masked += 1;
-            }
+            logits[i] = f32::NEG_INFINITY;
+            masked += 1;
             continue;
         }
-        if !logits[i].is_finite() {
-            // Already masked (e.g. by logit_bias or a prior pass).
+        if !starts[usize::from(bytes[0])] {
+            logits[i] = f32::NEG_INFINITY;
+            masked += 1;
             continue;
         }
         let start = code_points.len();

@@ -384,6 +384,9 @@ pub(crate) struct Deepseek4SlotState {
     decode_prefix: String,
     decode_prefix_index: usize,
     decoded_running: String,
+    /// Bytes of `decoded_running` already handed out; an ending that may still
+    /// become a stop string is not.
+    sent_text: usize,
     finish_reason: &'static str,
     finished: bool,
     request_started: Instant,
@@ -535,6 +538,7 @@ impl Deepseek4SlotState {
             decode_prefix: String::new(),
             decode_prefix_index: 0,
             decoded_running: String::new(),
+            sent_text: 0,
             finish_reason: "length",
             finished: false,
             request_started,
@@ -613,6 +617,7 @@ impl Deepseek4SlotState {
         if let (Some(values), Some(value)) = (self.logprobs.as_mut(), logprob) {
             values.push(value);
         }
+        let mut stopped = false;
         if let Some(fragment) = tokenizers::tokenizer::step_decode_stream(
             &loaded.tokenizer,
             vec![token],
@@ -624,10 +629,16 @@ impl Deepseek4SlotState {
         .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
         {
             self.decoded_running.push_str(&fragment);
+            let (visible, hit) = super::super::token_text::visible_until_stop(
+                &mut self.decoded_running,
+                &mut self.sent_text,
+                &self.params.stop_strings,
+            );
+            stopped = hit;
             if let Some(router) = self.stream_router.as_mut() {
                 let events = events.context("DeepSeek-V4 slot stream has no event channel")?;
                 router.push(
-                    &fragment,
+                    &visible,
                     &self.decoded_running,
                     &mut self.runtime,
                     registration,
@@ -639,12 +650,7 @@ impl Deepseek4SlotState {
             }
         }
 
-        if self
-            .params
-            .stop_strings
-            .iter()
-            .any(|stop| !stop.is_empty() && self.decoded_running.contains(stop))
-        {
+        if stopped {
             self.finish_reason = "stop";
             self.finished = true;
         } else if self.generated.len() >= self.max_tokens {
@@ -703,6 +709,13 @@ impl Deepseek4SlotState {
     ) -> Result<Deepseek4SlotCompletion> {
         if let Some(router) = self.stream_router.as_mut() {
             let events = events.context("DeepSeek-V4 slot stream has no event channel")?;
+            router.push(
+                &self.decoded_running[self.sent_text..],
+                &self.decoded_running,
+                &mut self.runtime,
+                registration,
+                events,
+            )?;
             if router.finish(&mut self.runtime, registration, events)? {
                 self.finish_reason = "tool_calls";
             }

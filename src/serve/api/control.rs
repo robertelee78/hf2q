@@ -26,8 +26,8 @@ use crate::serve::multi_model::{
 };
 use crate::serve::quant_select::{quant_type_from_gguf, QuantType};
 
-const HF2Q_RUNTIME_SCHEMA: &str = "hf2q.runtime.v1";
-const HF2Q_ACTIVATION_SCHEMA: &str = "hf2q.model-activation.v2";
+pub(crate) const HF2Q_RUNTIME_SCHEMA: &str = "hf2q.runtime.v1";
+pub(crate) const HF2Q_ACTIVATION_SCHEMA: &str = "hf2q.model-activation.v2";
 
 fn reject_inkling_pool_activation(architecture: Option<&str>) -> Result<(), &'static str> {
     if architecture == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {

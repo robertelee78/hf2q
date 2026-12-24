@@ -697,9 +697,10 @@ fn cancellation_mid_verified_drain_publishes_nothing_and_anchor_rewinds_target_a
             "queued verified output published a speculative boundary at {valid}"
         );
     }
-    assert!(
-        lane.state.retained_prefix(cursor).len() < cursor,
-        "the streamed ledger cannot describe the advanced cursor"
+    assert_eq!(
+        lane.state.retained_prefix(cursor).len(),
+        cursor,
+        "an answer that stops here must name every token the cache holds"
     );
 
     let mut cfg = toy_cfg();

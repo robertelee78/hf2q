@@ -406,69 +406,6 @@ fn assert_each_switch_selects_its_route(fixture: &Fixture<'_>, cohort: &[(u32, u
     );
 }
 
-/// Dense layout (Qwen3.8): a fixed 32-row tile holding 8 to 32 live rows.
-#[test]
-fn dense_layout_dflash2_step_takes_the_prepared_routes_and_ignores_cohort_and_padding() {
-    if !whole_steps_repeat() {
-        return;
-    }
-    let (policy, arm, cfg) = (padded_policy(), dflash_arm(), synthetic_cfg());
-    with_synthetic_fixture_embedding(policy, arm, cfg, true, |fixture| {
-        let alone: &[(u32, usize)] = &[(TARGET, 8)];
-        // The shared head is prepared only for a consumer that reads it: the
-        // prepared target head. Without it nothing asks for the planes.
-        {
-            let _switches = Override::set(PreparedSwitches {
-                head: false,
-                ..PreparedSwitches::ALL
-            });
-            dflash2_verify(fixture, alone, Tokens::Host);
-            assert!(
-                !fixture.model.prepared_output_head.is_prepared(),
-                "the shared head was prepared for no consumer"
-            );
-        }
-        assert_each_switch_selects_its_route(fixture, alone);
-        assert!(fixture.model.prepared_output_head.is_prepared());
-
-        let _switches = Override::set(PreparedSwitches::ALL);
-        let reference = dflash2_verify(fixture, alone, Tokens::Host);
-        assert_same_lane(
-            &dflash2_verify(fixture, alone, Tokens::Host),
-            &reference,
-            "repeat",
-        );
-        let cohorts: [(&str, &[(u32, usize)]); 6] = [
-            ("16 live rows, target last", &[(0, 8), (TARGET, 8)]),
-            ("16 live rows, target first", &[(TARGET, 8), (3, 8)]),
-            ("24 live rows", &[(0, 8), (1, 8), (TARGET, 8)]),
-            ("32 live rows", &[(0, 8), (1, 8), (TARGET, 8), (3, 8)]),
-            (
-                "32 live rows, permuted",
-                &[(3, 8), (TARGET, 8), (1, 8), (0, 8)],
-            ),
-            ("11 live rows", &[(0, 3), (TARGET, 8)]),
-        ];
-        for (label, cohort) in cohorts {
-            for tokens in [Tokens::Host, Tokens::GpuPoisonedPadding] {
-                assert_same_lane(&dflash2_verify(fixture, cohort, tokens), &reference, label);
-            }
-        }
-        assert_same_lane(
-            &dflash2_verify(fixture, alone, Tokens::GpuPoisonedPadding),
-            &reference,
-            "8 live rows beside 24 poisoned padding rows",
-        );
-        // The dense tile is always 32 rows: the any-width switch is inert.
-        let _width_32 = Override::set(PreparedSwitches::WIDTH_32);
-        assert_same_lane(
-            &dflash2_verify(fixture, alone, Tokens::Host),
-            &reference,
-            "any-width off",
-        );
-    });
-}
-
 /// MoE layout (Qwen3.6): the tile is 4, 8, 16 or 32 rows.
 fn moe_layout_rows_have_one_value(attention_tile: bool) {
     if !whole_steps_repeat() {

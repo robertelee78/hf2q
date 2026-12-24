@@ -185,7 +185,7 @@ fn execute<P: HostProbe, R: BufRead, W: Write>(
             .serve
             .kv_persist_budget
             .as_deref()
-            .unwrap_or("no explicit ceiling")
+            .unwrap_or("at most 64GiB")
     )?;
     if config.serve.host == "0.0.0.0" {
         writeln!(

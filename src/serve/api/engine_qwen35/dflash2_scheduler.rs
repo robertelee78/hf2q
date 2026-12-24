@@ -202,6 +202,8 @@ struct Qwen35DFlash2Plan {
     fallback_rows: usize,
     grammar_work: Option<super::dflash2_grammar::DFlash2GrammarWork>,
     grammar_ordinary_checked_rows: Option<usize>,
+    /// One record per `plan.output` token when the request asked for them.
+    logprobs: Vec<super::TokenLogprobRecord>,
 }
 
 impl Qwen35DFlash2Plan {
@@ -409,6 +411,7 @@ impl Qwen35DecodeState {
             fallback_rows,
             grammar_work: prepared.as_deref().and_then(PreparedDFlash2Grammar::work),
             grammar_ordinary_checked_rows: ordinary.as_ref().map(|check| check.rows()),
+            logprobs: semantic.logprobs,
         })
     }
 
@@ -467,7 +470,7 @@ impl Qwen35DecodeState {
     }
 
     fn settle_dflash2_window(&mut self, plan: Qwen35DFlash2Plan) {
-        let Qwen35DFlash2Plan { plan, .. } = plan;
+        let Qwen35DFlash2Plan { plan, logprobs, .. } = plan;
         self.route_evidence.record_work(
             super::decode_route_evidence::DecodeWorkRoute::DFlash2,
             plan.valid_input_tokens,
@@ -475,6 +478,7 @@ impl Qwen35DecodeState {
         self.mtp = None;
         self.history_lookup = None;
         self.pending_speculation_output = plan.output;
+        self.pending_logprobs = logprobs.into();
         self.terminal_after_pending = plan.terminal_after_pending;
     }
 }

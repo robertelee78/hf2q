@@ -133,6 +133,12 @@ impl Decode {
         if self.req.thinking {
             if self.req.budget == Some(self.reasoning) {
                 logits[..BASE as usize].fill(f32::NEG_INFINITY);
+            } else if self.req.budget == Some(self.reasoning + 1) {
+                // The template trims the thinking the client sends back, so
+                // a cut after white space would lose the saved state.
+                for &id in &vocab.spaced {
+                    logits[id] = f32::NEG_INFINITY;
+                }
             }
             logits[END_THINK as usize] = end_think;
         } else if let Some(call) = self.call.as_ref() {
@@ -180,7 +186,12 @@ impl Decode {
                 );
                 return Ok(id);
             }
-            mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+            // A repetition penalty changes the order that top-k sees.
+            if (1..=256).contains(&params.top_k) && params.repetition_penalty == 1.0 {
+                mask::mask_to_top_k(runtime, &vocab.bytes, eog, logits, params.top_k);
+            } else {
+                mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+            }
         }
         ensure!(
             logits.iter().any(|v| v.is_finite()),
@@ -313,11 +324,7 @@ impl Decode {
             }
         }
         if finish.is_none() && self.generated.len() == self.req.sampling.max_tokens {
-            ensure!(self.call.is_none(), "truncated Qwen4 function call");
-            ensure!(
-                self.calls != 0 || !self.req.tools.as_ref().is_some_and(|t| t.required),
-                "missing required Qwen4 function call"
-            );
+            // A call that is cut here is dropped; finished ones stay.
             self.text(&[], true, &mut emit)?;
             finish = Some("length");
         }

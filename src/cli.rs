@@ -397,7 +397,8 @@ pub struct SetupArgs {
     pub serve_max_slots: Option<u32>,
 
     /// Default disk ceiling for persistent KV data. Accepts bytes or units
-    /// such as `32GiB`; `0` means no explicit ceiling.
+    /// such as `32GiB`; `0` means no limit. Without it hf2q uses at most
+    /// 64 GiB, less on a small disk.
     #[arg(long, value_name = "SIZE")]
     pub serve_kv_persist_budget: Option<String>,
 
@@ -1378,7 +1379,8 @@ pub struct ChatArgs {
 pub struct CalibrateArgs {
     /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
     /// descriptor, or a deepseek41 Flash-1214 lossless split document
-    /// (served execution, speculation and vision off).
+    /// (served execution, speculation and vision off), or a Qwen4 GGUF
+    /// (one direction per layer that tells the prompts apart).
     /// Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
@@ -1398,7 +1400,8 @@ pub struct CalibrateArgs {
     /// Inkling requires a logical visit 0..47 (direction.visit.N).
     /// Flash-1214 uses graph layers 1..39 (direction.layer.N; default 26).
     /// Other families use graph layers >= 1 (direction.N; deepseek4: 29;
-    /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers).
+    /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers;
+    /// qwen4exp: every layer that qualifies).
     #[arg(long)]
     pub layer: Option<usize>,
 
@@ -1814,14 +1817,17 @@ pub struct ServePlanningArgs {
 
     /// Directory for persistent KV recovery and writeback. Serve creates and
     /// scans it before model load; info only previews the path. Omit this flag
-    /// to disable disk persistence.
+    /// to disable disk persistence. Gemma 4 and Qwen 3.5, 3.6 and 3.8 do not
+    /// save yet with the default scheduler.
     #[arg(long = "kv-persist", value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
     pub kv_persist_path: Option<PathBuf>,
 
     /// Disk ceiling for data written under --kv-persist. Overrides
     /// `[serve] kv_persist_budget` and accepts bytes or units such as `32GiB`.
-    /// `0` or omission means no explicit ceiling. This is independent of the
-    /// in-memory --kv-cache-budget.
+    /// `0` means no limit. Without it hf2q uses at most 64 GiB, and never more
+    /// than half of the free disk space plus what PATH already holds. Older
+    /// conversations go first. This is independent of the in-memory
+    /// --kv-cache-budget.
     #[arg(long, value_name = "SIZE", requires = "kv_persist_path")]
     pub kv_persist_budget: Option<String>,
 

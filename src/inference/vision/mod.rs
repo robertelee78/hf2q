@@ -46,10 +46,11 @@ pub mod deepseek41;
 pub mod image_token_residual_add;
 pub mod mmproj;
 pub mod mmproj_weights;
+mod pictures;
 pub mod pipeline;
 pub mod preprocess;
 pub mod qwen4;
-mod resize_bicubic;
+pub(crate) mod resize_bicubic;
 pub mod vit;
 pub mod vit_dump;
 pub mod vit_gpu;
@@ -59,6 +60,7 @@ pub mod vit_gpu_qwen3vl;
 const MAX_ENCODED_IMAGE_BYTES: usize = (4 * preprocess::MAX_DECODED_IMAGE_PIXELS + (1 << 20)) as usize;
 
 #[allow(unused_imports)]
+pub(crate) use pictures::PromptPictures;
 pub use preprocess::{preprocess_rgb_chw, PreprocessConfig, GEMMA4_VISION_CONFIG};
 
 /// A single preprocessed image ready for the ViT forward pass.

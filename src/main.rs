@@ -489,7 +489,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     convert::arch::inkling2_loop::convert
                 } else {
                     |family: &str, root: &std::path::Path, quant: &str, output: &std::path::Path, text_only, dry_run| {
-                        convert::arch::qwen4exp::convert(family, root, quant, output, text_only, dry_run).map(drop)
+                        convert::arch::qwen4exp::convert(family, root, quant, output, None, text_only, dry_run).map(drop)
                     }
                 };
                 return convert(
@@ -535,9 +535,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     ))),
                     _ => None,
                 };
-                if let Some(claimed) = claimed {
-                    prepare_hub_verified_local_source(&claimed, source)?;
-                }
+                // The commit that was checked, also when a branch was named.
+                let claimed = claimed.map(|claimed| prepare_hub_verified_local_source(&claimed, source)).transpose()?
+                    .map(|source| format!("{}@{}", source.reference().repo_id(), source.reference().revision()));
                 let output = match family {
                     OwnConverter::Qwen4 => output.to_owned(),
                     // The full path has a name even for `.`.
@@ -545,7 +545,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         &source.canonicalize().map_err(|error| AppError::Input(error.into()))?, Some(output), quant, ConversionOutputKind::Single, None,
                     ).map_err(AppError::Input)?,
                 };
-                return family.convert(source, quant, &output, args.text_only, args.dry_run)
+                return family.convert(source, quant, &output, claimed.as_deref(), args.text_only, args.dry_run)
                     .map(drop)
                     .map_err(AppError::Input);
             }
@@ -598,11 +598,12 @@ impl OwnConverter {
         root: &std::path::Path,
         quant: &str,
         output: &std::path::Path,
+        origin: Option<&str>,
         text_only: bool,
         dry_run: bool,
     ) -> anyhow::Result<u64> {
         match self {
-            Self::Qwen4 => convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, text_only, dry_run),
+            Self::Qwen4 => convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, origin, text_only, dry_run),
             Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, text_only, dry_run),
         }
     }
@@ -622,12 +623,14 @@ fn convert_own_download(
         OwnConverter::Inkling => ConversionOutputKind::Single,
     };
     let plan = prepared.source_plan();
+    let origin = format!("{}@{}", plan.repository, plan.revision);
+    eprintln!("hf2q convert: source {origin}");
     let output = &crate::model_spec::managed_model_root()
         .and_then(|root| crate::model_spec::default_convert_output(&root, &plan.repository, &plan.revision, quant))
         .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, kind, None))
         .map_err(AppError::Input)?;
     let convert = |root: &std::path::Path, dry_run| {
-        family.convert(root, quant, output, args.text_only, dry_run)
+        family.convert(root, quant, output, Some(&origin), args.text_only, dry_run)
             .map_err(AppError::Input)
     };
     let bytes = convert(prepared.path(), true)?;

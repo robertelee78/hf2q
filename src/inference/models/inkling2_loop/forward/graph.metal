@@ -20,8 +20,11 @@ inline bool ig_bad(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800
 inline void ig_flag(device atomic_uint *status, uint bit) {
     atomic_fetch_or_explicit(status, bit, memory_order_relaxed);
 }
+// Zero, or NaN for a value that is not finite. Added where an infinite value
+// would vanish in a norm, a softmax or a sigmoid, so that it reaches a flag.
+inline float ig_fault(float x) { return ig_bad(x) ? NAN : 0.0f; }
 inline float ig_clip(float squares, float limit) {
-    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f));
+    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f)) + ig_fault(squares);
 }
 template<bool Maximum>
 inline float ig_group(float x, threadgroup float *t, uint tid) {
@@ -34,13 +37,14 @@ inline float ig_group(float x, threadgroup float *t, uint tid) {
     return z;
 }
 inline float ig_scale(float squares, threadgroup float *t, uint tid) {
-    return precise::rsqrt(ig_group<false>(squares, t, tid) / float(IG_W) + 1e-6f);
+    const float sum = ig_group<false>(squares, t, tid);
+    return precise::rsqrt(sum / float(IG_W) + 1e-6f) + ig_fault(sum);
 }
 
 struct InkDepth {
     uint rows;
     uint sources; // planes to blend; 0 takes the first plane as it is
-    uint gated;   // a message from the previous pass goes through the gate
+    uint gated;   // the first plane is the stage buffer, after its message gate
     uint queries; // distinct state queries; a path beyond them uses the last
     uint message; // message query of the first path
     uint narrow;  // write BF16, not F32
@@ -63,6 +67,7 @@ inline void ig_mix(thread device const float *const *planes, uint n, uint at,
             dot += query[i * 256 + tid] * x[j][i];
         }
         score[j] = ig_group<false>(dot, t, tid);
+        score[j] += ig_fault(score[j]);
         peak = max(peak, score[j]);
     }
     for (uint j = 0; j < n; ++j) {
@@ -75,83 +80,128 @@ inline void ig_mix(thread device const float *const *planes, uint n, uint at,
     }
 }
 
-// The whole input of one path of a half visit: blend of the earlier blocks,
-// blend and gate of the message, learned RMS norm. Outputs are path-major.
-kernel void inkling_graph_depth(
+// The message gate in three dispatches, so that many thread groups share the
+// controller. The stage buffer holds the state of each path and row, then for
+// each of them the message, both scales and the 64 controller outputs.
+constant uint IG_SCALES = IG_W, IG_MIDDLE = IG_W + 8, IG_SIDE = IG_W + 72;
+template<typename T> inline T ig_side(T stage, uint rows, uint path, uint row) {
+    return stage + 3 * rows * IG_W + (path * rows + row) * IG_SIDE;
+}
+
+// Blend of the earlier blocks and blend of the message, with their scales.
+kernel void inkling_graph_message(
         constant InkDepth &p [[buffer(0)]],
         device const float *s0 [[buffer(1)]], device const float *s1 [[buffer(2)]],
         device const float *s2 [[buffer(3)]], device const float *s3 [[buffer(4)]],
         device const float *s4 [[buffer(5)]],
         device const float *m0 [[buffer(6)]], device const float *m1 [[buffer(7)]],
         device const float *query [[buffer(8)]], device const float *message_query [[buffer(9)]],
-        device const bfloat *n0 [[buffer(10)]], device const bfloat *n1 [[buffer(11)]],
-        device const bfloat *n2 [[buffer(12)]],
-        device const bfloat *d0 [[buffer(13)]], device const bfloat *d1 [[buffer(14)]],
-        device const bfloat *d2 [[buffer(15)]],
-        device const bfloat *f0 [[buffer(16)]], device const bfloat *f1 [[buffer(17)]],
-        device const bfloat *f2 [[buffer(18)]],
-        device const bfloat *g0 [[buffer(19)]], device const bfloat *g1 [[buffer(20)]],
-        device const bfloat *g2 [[buffer(21)]],
-        device uchar *dest [[buffer(22)]], device atomic_uint *status [[buffer(23)]],
+        device float *stage [[buffer(10)]],
         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
-    const uint path = g.x, at = g.y * IG_W, sg = tid / 32, lane = tid % 32;
+    const uint path = g.x, at = g.y * IG_W;
     threadgroup float t[8];
-    threadgroup float partial[8 * 64];
-    threadgroup float middle[64];
+    float x[9], m[9];
+    device const float *planes[5] = {s0, s1, s2, s3, s4};
+    ig_mix(planes, p.sources, at, query + min(path, p.queries - 1) * IG_W, t, tid, x);
+    device const float *messages[5] = {m0, m1, m0, m0, m0};
+    ig_mix(messages, 2, at, message_query + (p.message + path) * IG_W, t, tid, m);
+    float a = 0, b = 0;
+    for (uint i = 0; i < 9; ++i) { a += x[i] * x[i]; b += m[i] * m[i]; }
+    const float sx = ig_scale(a, t, tid), sm = ig_scale(b, t, tid);
+    device float *state = stage + (path * p.rows + g.y) * IG_W;
+    device float *side = ig_side(stage, p.rows, path, g.y);
+    for (uint i = 0; i < 9; ++i) {
+        state[i * 256 + tid] = x[i];
+        side[i * 256 + tid] = m[i];
+    }
+    if (tid == 0) { side[IG_SCALES] = sx; side[IG_SCALES + 1] = sm; }
+}
+
+// Four of the 64 controller outputs per thread group.
+kernel void inkling_graph_control(
+        constant InkDepth &p [[buffer(0)]],
+        device const bfloat *d0 [[buffer(1)]], device const bfloat *d1 [[buffer(2)]],
+        device const bfloat *d2 [[buffer(3)]], device float *stage [[buffer(4)]],
+        uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.z >= p.rows) return;
+    const uint path = g.y, sg = tid / 32, lane = tid % 32;
+    threadgroup float partial[8 * 4];
+    device const float *x = stage + (path * p.rows + g.z) * IG_W + tid;
+    device float *side = ig_side(stage, p.rows, path, g.z);
+    device const float *m = side + tid;
+    const float sx = side[IG_SCALES], sm = side[IG_SCALES + 1];
+    device const bfloat *down = path == 0 ? d0 : path == 1 ? d1 : d2;
+    for (uint k = 0; k < 4; ++k) {
+        device const bfloat *w = down + (g.x * 4 + k) * 2 * IG_W + tid;
+        float sum = 0;
+        for (uint i = 0; i < 9; ++i) sum = fma(float(w[i * 256]), x[i * 256] * sx, sum);
+        for (uint i = 0; i < 9; ++i) sum = fma(float(w[IG_W + i * 256]), m[i * 256] * sm, sum);
+        sum = simd_sum(sum);
+        if (lane == 0) partial[sg * 4 + k] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 4) {
+        float sum = 0;
+        for (uint i = 0; i < 8; ++i) sum += partial[i * 4 + tid];
+        side[IG_MIDDLE + g.x * 4 + tid] = sum;
+    }
+}
+
+// Forget and gain of 256 channels per thread group, on the state in place.
+kernel void inkling_graph_forget(
+        constant InkDepth &p [[buffer(0)]],
+        device const bfloat *f0 [[buffer(1)]], device const bfloat *f1 [[buffer(2)]],
+        device const bfloat *f2 [[buffer(3)]],
+        device const bfloat *g0 [[buffer(4)]], device const bfloat *g1 [[buffer(5)]],
+        device const bfloat *g2 [[buffer(6)]],
+        device float *stage [[buffer(7)]], device atomic_uint *status [[buffer(8)]],
+        uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.z >= p.rows) return;
+    const uint path = g.y, c = g.x * 256 + tid;
+    device float *state = stage + (path * p.rows + g.z) * IG_W;
+    device const float *side = ig_side(stage, p.rows, path, g.z);
+    device const float4 *middle = (device const float4 *)(side + IG_MIDDLE);
+    device const bfloat4 *f = (device const bfloat4 *)((path == 0 ? f0 : path == 1 ? f1 : f2) + c * 64);
+    device const bfloat4 *h = (device const bfloat4 *)((path == 0 ? g0 : path == 1 ? g1 : g2) + c * 64);
+    float4 u = 0, v = 0;
+    for (uint k = 0; k < 16; ++k) {
+        const float4 y = middle[k];
+        u = fma(float4(f[k]), y, u);
+        v = fma(float4(h[k]), y, v);
+    }
+    const float drop = (u.x + u.y) + (u.z + u.w), add = (v.x + v.y) + (v.z + v.w);
+    state[c] = (1.0f - precise::tanh(drop)) * state[c] + precise::tanh(add) * side[c];
+    // tanh would turn an infinite projection into a finite gate.
+    if (ig_bad(drop) || ig_bad(add)) ig_flag(status, 1u << 8);
+}
+
+// The input of one path of a half visit: blend of the earlier blocks, or the
+// gated state, then the learned RMS norm. Outputs are path-major.
+kernel void inkling_graph_depth(
+        constant InkDepth &p [[buffer(0)]],
+        device const float *s0 [[buffer(1)]], device const float *s1 [[buffer(2)]],
+        device const float *s2 [[buffer(3)]], device const float *s3 [[buffer(4)]],
+        device const float *s4 [[buffer(5)]], device const float *query [[buffer(6)]],
+        device const bfloat *n0 [[buffer(7)]], device const bfloat *n1 [[buffer(8)]],
+        device const bfloat *n2 [[buffer(9)]],
+        device uchar *dest [[buffer(10)]], device atomic_uint *status [[buffer(11)]],
+        uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= p.rows) return;
+    const uint path = g.x, at = g.y * IG_W, to = (path * p.rows + g.y) * IG_W;
+    threadgroup float t[8];
     float x[9];
-    if (p.sources) {
+    if (p.sources && !p.gated) {
         device const float *planes[5] = {s0, s1, s2, s3, s4};
         ig_mix(planes, p.sources, at, query + min(path, p.queries - 1) * IG_W, t, tid, x);
     } else {
-        for (uint i = 0; i < 9; ++i) x[i] = s0[at + i * 256 + tid];
+        for (uint i = 0; i < 9; ++i) x[i] = s0[(p.gated ? to : at) + i * 256 + tid];
     }
     bool bad = false;
-    if (p.gated) {
-        float m[9];
-        device const float *planes[5] = {m0, m1, m0, m0, m0};
-        ig_mix(planes, 2, at, message_query + (p.message + path) * IG_W, t, tid, m);
-        float a = 0, b = 0;
-        for (uint i = 0; i < 9; ++i) { a += x[i] * x[i]; b += m[i] * m[i]; }
-        const float sx = ig_scale(a, t, tid), sm = ig_scale(b, t, tid);
-        device const bfloat *down = path == 0 ? d0 : path == 1 ? d1 : d2;
-        device const bfloat *forget = path == 0 ? f0 : path == 1 ? f1 : f2;
-        device const bfloat *gain = path == 0 ? g0 : path == 1 ? g1 : g2;
-        for (uint k = 0; k < 64; ++k) {
-            device const bfloat *w = down + k * 2 * IG_W + tid;
-            float sum = 0;
-            for (uint i = 0; i < 9; ++i) sum = fma(float(w[i * 256]), x[i] * sx, sum);
-            for (uint i = 0; i < 9; ++i) sum = fma(float(w[IG_W + i * 256]), m[i] * sm, sum);
-            sum = simd_sum(sum);
-            if (lane == 0) partial[sg * 64 + k] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 64) {
-            float sum = 0;
-            for (uint i = 0; i < 8; ++i) sum += partial[i * 64 + tid];
-            middle[tid] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = 0; i < 9; ++i) {
-            device const bfloat4 *f = (device const bfloat4 *)(forget + (i * 256 + tid) * 64);
-            device const bfloat4 *h = (device const bfloat4 *)(gain + (i * 256 + tid) * 64);
-            float4 u = 0, v = 0;
-            for (uint k = 0; k < 16; ++k) {
-                const float4 y = ((threadgroup const float4 *)middle)[k];
-                u = fma(float4(f[k]), y, u);
-                v = fma(float4(h[k]), y, v);
-            }
-            const float drop = (u.x + u.y) + (u.z + u.w), add = (v.x + v.y) + (v.z + v.w);
-            // tanh would turn an infinite projection into a finite gate.
-            bad |= ig_bad(drop) || ig_bad(add);
-            x[i] = (1.0f - precise::tanh(drop)) * x[i] + precise::tanh(add) * m[i];
-        }
-    }
     float squares = 0;
     for (uint i = 0; i < 9; ++i) squares += x[i] * x[i];
     const float scale = ig_scale(squares, t, tid);
     device const bfloat *norm = path == 0 ? n0 : path == 1 ? n1 : n2;
-    const uint to = (path * p.rows + g.y) * IG_W;
     for (uint i = 0; i < 9; ++i) {
         const uint c = i * 256 + tid;
         const float y = ig_b((x[i] * scale) * float(norm[c]));
@@ -236,13 +286,14 @@ kernel void inkling_graph_kv(
     }
     squares = simd_sum(squares);
     const float gain = is_key ? ig_clip(squares, 22.62741699797f) :
-        precise::rsqrt(squares / 128.0f + 1e-6f);
+        precise::rsqrt(squares / 128.0f + 1e-6f) + ig_fault(squares);
     const ulong slot = p.global_mode ? pos : pos % IG_LOCAL;
     for (uint i = 0; i < 4; ++i) cache[slot * IG_KV + base + 32 * i] = bfloat(x[i] * gain);
 }
 
 inline float ig_gate(float pv, float gate) {
-    return ig_b(ig_b(pv) * (1.0f / (1.0f + precise::exp(-ig_b(gate)))));
+    const float x = ig_b(gate);
+    return ig_b(ig_b(pv) * (1.0f / (1.0f + precise::exp(-x)) + ig_fault(x)));
 }
 inline uint ig_keys(constant InkRows &p, uint row) {
     return p.global_mode ? p.start[row] + 1 : min(p.start[row] + 1, IG_LOCAL);
@@ -293,7 +344,7 @@ kernel void inkling_graph_attention(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool has_sink = chunk == 0 && tid == 0;
-        const float s = has_sink ? ig_b(sink[head]) : -INFINITY;
+        const float s = has_sink ? ig_b(sink[head]) + ig_fault(ig_b(sink[head])) : -INFINITY;
         float top = max(peak, s);
         for (uint i = tid; i < m; i += 256) top = max(top, tile[i]);
         top = ig_group<true>(top, t, tid);
@@ -355,7 +406,7 @@ kernel void inkling_graph_writer(
         device const float *live [[buffer(3)]], device float *result [[buffer(4)]],
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
-        uint2 g [[thread_position_in_grid]]) {
+        device atomic_uint *status [[buffer(9)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= IG_W || g.y >= p.rows) return;
     device bfloat *rings[4] = {h0, h1, h2, h3};
     device bfloat *ring = rings[g.y];
@@ -363,7 +414,10 @@ kernel void inkling_graph_writer(
     const float now = ig_b(raw[i]);
     const float y = ig_conv(pos, g.x, IG_W, now, ring, taps, nullptr);
     ring[(pos & 3) * IG_W + g.x] = bfloat(now);
-    result[i] = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
+    const float z = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
+    // Nothing reads the last visit of a row without scores.
+    if (ig_bad(z)) ig_flag(status, 1u << 10);
+    result[i] = z;
 }
 
 struct InkSteer {
@@ -380,7 +434,7 @@ kernel void inkling_graph_steer(
         device const float *live [[buffer(3)]], device float *result [[buffer(4)]],
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
-        device const float *direction [[buffer(9)]],
+        device const float *direction [[buffer(9)]], device atomic_uint *status [[buffer(10)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constant InkRows &p = s.rows;
     if (row >= p.rows) return;
@@ -402,6 +456,7 @@ kernel void inkling_graph_steer(
         const uint at = row * IG_W + i * 256 + tid;
         const float z = ig_b(y[i] + scale * direction[i * 256 + tid]);
         result[at] = s.writer ? ig_b(live[at] + z) : z;
+        if (ig_bad(result[at])) ig_flag(status, 1u << 10);
     }
 }
 

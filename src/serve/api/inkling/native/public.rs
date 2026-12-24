@@ -524,6 +524,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
     ] {
         ensure!(!set, "Inkling public generation does not support {name}");
     }
+    crate::inference::models::inkling2_loop::forward::validate_public(&file)?;
     crate::serve::inkling_public::validate_config(args.config.as_deref(), &file)?;
     let vocab = vocabulary(&file, args.tokenizer.as_deref())?;
     let maximum = file
@@ -651,8 +652,6 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
             req,
             session: None,
             delivery,
-            projected: Vec::new(),
-            image_validation: None,
         })
         .map_err(|_| anyhow::anyhow!("Inkling CLI queue admission failed"))?;
         receivers.push(rx);

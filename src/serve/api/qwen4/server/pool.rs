@@ -76,6 +76,35 @@ impl Pool {
         })
     }
 
+    /// The shared diagnostic runtime shape (ADR-047), so `hf2q chat` and any
+    /// other control-plane consumer needs no Qwen4 special case. The numbers
+    /// are this pool's, named as the shared schema spells them.
+    pub(super) fn runtime(&self) -> Value {
+        let status = self.status();
+        json!({
+            "schema_version": crate::serve::api::control::HF2Q_RUNTIME_SCHEMA,
+            "backend": "mlx-native",
+            "capabilities": {
+                "model_activation": crate::serve::api::control::HF2Q_ACTIVATION_SCHEMA,
+                "non_evicting_load": true,
+                "diagnostic_no_evict_header": {
+                    "name": crate::serve::api::DIAGNOSTIC_NO_EVICT_HEADER,
+                    "value": crate::serve::api::DIAGNOSTIC_NO_EVICT_VALUE,
+                },
+                "explicit_revision_bound_switch": true,
+            },
+            "pool": {
+                "revision": self.entries.revision(),
+                "loaded_count": self.entries.iter().count(),
+                "capacity_models": 1,
+                "total_resident_bytes": self.entries.total_resident_bytes(),
+                "memory_budget_bytes": self.entries.memory_budget_bytes(),
+                "resident": status["residents"],
+            },
+            "qwen4exp": status,
+        })
+    }
+
     pub(super) fn stop(&mut self) -> Result<()> {
         if let Some(owner) = self.owner.take() {
             drop(owner.queue);
@@ -158,13 +187,14 @@ impl Pool {
         let files = model.files.clone();
         let path = model.path.clone();
         let shutdown = service.shutdown.clone();
+        let vocab = service.vocab.clone();
         let (queue, jobs) = mpsc::channel(config.queue_capacity);
         let (send, recv) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
                 let runtime = qwen4_admission::activate(files, &path, &config, budget)?;
-                worker::run(runtime, jobs, send, shutdown)
+                worker::run(runtime, &vocab, jobs, send, shutdown)
             })?;
         let Ok(peak) = recv.recv() else {
             join(thread)?;

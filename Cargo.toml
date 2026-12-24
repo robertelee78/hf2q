@@ -70,14 +70,13 @@ exclude = [
     "docs/perf-traces/",
     "docs/phase0-*.json",
     "docs/research/**",
-    # Runtime authorities for ADR-066 split sets and ADR-069/070 native sources.
+    # Runtime authorities for ADR-066 split sets and ADR-070 native sources.
     "!docs/research/adr066-reference-inventory.json",
     # Compile-time authority for the native Flash-1214 importance matrix.
     "!docs/research/ADR-066-c7b-1214-results.json",
     # Gate-time identity of the Flash-1214 reference host and split publication.
     "!docs/research/ADR-066-q1-m5ultra-results.json",
     "!docs/research/ADR-066-c9a-1214-lossless-results.json",
-    "!docs/research/adr069-hub-lock.json",
     "!docs/research/adr070-hub-lock.json",
     "archive/",
     "docs/reference-lock.md",
@@ -280,10 +279,9 @@ ctrlc = { version = "3.4", features = ["termination"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# Phase 2c vision preprocessing (ADR-005 iter 22+). Keep features minimal
-# — PNG + JPEG cover OpenAI's `image_url` data-URI cases and the fixture
-# shapes we use in tests.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Phase 2c vision preprocessing (ADR-005 iter 22+). The four types that
+# OpenAI's `image_url` data URIs may carry.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 # Inkling needs strict scan decoding, which image's JPEG wrapper disables.
 zune-core = "=0.5.1"
 zune-jpeg = "=0.5.15"

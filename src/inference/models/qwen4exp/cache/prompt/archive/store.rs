@@ -4,7 +4,9 @@ use super::{
     image::{CUTS, PAGE},
     lock,
 };
-use crate::core::bounded_file::StableDirectory;
+use crate::{
+    core::bounded_file::StableDirectory, inference::models::qwen4exp::cache::Token,
+};
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{fchmod, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -278,8 +280,9 @@ impl Store {
         let pending = pending + *lock(&self.ahead);
         let full = |bytes: u64| {
             format!(
-                "it needs {bytes} bytes of disk and --kv-persist-budget is {}",
-                self.budget
+                "with the conversations still open it needs {} MiB of disk and the limit is {} MiB; raise --kv-persist-budget",
+                bytes.div_ceil(1 << 20),
+                self.budget >> 20
             )
         };
         ensure!(pending <= self.budget, full(pending));
@@ -356,6 +359,22 @@ impl Store {
         verify(&mut file, bytes, hash, load).inspect_err(|_| {
             let _ = unlinkat(&self.dir, name(&hash), AtFlags::empty());
         })
+    }
+
+    /// The token rows of a conversation. They are the first thing in every page
+    /// and in the tail.
+    pub fn ledger(&self, root: &mut Root) -> Result<Vec<u8>> {
+        let mut rows = Vec::new();
+        let mut take = |file: &mut File, n: usize| {
+            let start = rows.len();
+            rows.resize(start + n * Token::BYTES, 0);
+            file.read_exact(&mut rows[start..])
+        };
+        for hash in &root.index.pages {
+            take(&mut self.open_entry(&name(hash))?, PAGE)?;
+        }
+        take(&mut root.file, root.index.cuts[0] % PAGE)?;
+        Ok(rows)
     }
 
     fn stage(&self, len: usize, emit: impl FnOnce(&mut File) -> Result<String>) -> Result<()> {

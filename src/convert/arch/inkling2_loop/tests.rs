@@ -199,6 +199,6 @@ fn catalog_dispatch_cannot_authorize_weight_or_runtime_fallbacks() {
         assert!(inspect(&path, None)
             .unwrap_err()
             .to_string()
-            .contains("architecture/model_type conflict"));
+            .contains("config.json states architecture"));
     }
 }
