@@ -841,19 +841,34 @@ mod tests {
         std::fs::write(&blank, "Error: token=hf_secret\n\n").unwrap();
         assert_eq!(server_error_line(&blank), None);
 
-        // A last line longer than the bounded tail read is absent, never a
-        // fragment — including when the window itself starts on "Error: ".
-        let long = directory.path().join("long.log");
+        // A fragment that happens to start the window on "Error: " is not a
+        // line: the byte before the window is not a newline.
+        const WINDOW: usize = 64 * 1024;
+        let suffix = |head: &str| {
+            let mut line = String::from(head);
+            line.push_str(&"x".repeat(WINDOW - head.len() - 1));
+            line.push('\n');
+            assert_eq!(line.len(), WINDOW);
+            line
+        };
+        let fragment = directory.path().join("fragment.log");
         std::fs::write(
-            &long,
-            format!(
-                "prelude {}\nError: token=hf_secret {}\n",
-                "y".repeat(8 * 1024),
-                "x".repeat(70 * 1024)
-            ),
+            &fragment,
+            format!("prelude Z{}", suffix("Error: token=hf_secret ")),
         )
         .unwrap();
-        assert_eq!(server_error_line(&long), None);
+        assert_eq!(server_error_line(&fragment), None);
+
+        // The same suffix preceded by a newline is a complete last line.
+        let exact = directory.path().join("exact.log");
+        std::fs::write(
+            &exact,
+            format!("prelude\n{}", suffix("Error: the model file ends early ")),
+        )
+        .unwrap();
+        let reason = server_error_line(&exact).expect("a complete last line");
+        assert!(reason.starts_with("the model file ends early"));
+        assert!(reason.chars().count() <= 257, "bounded: {}", reason.len());
 
         // Invalid UTF-8 earlier in the log must not hide a valid last line.
         let mixed = directory.path().join("mixed.log");
