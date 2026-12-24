@@ -193,7 +193,7 @@ pub(super) fn prepare(
     context: usize,
     config: &ServerConfig,
     vocab: &Vocabulary,
-    projector: Option<media::Projection>,
+    projector: Result<media::Projection, Option<&str>>,
     caller: &Caller,
 ) -> Result<Request, ApiError> {
     let wire = wire::scan(body)?;

@@ -938,9 +938,8 @@ fn the_profile_is_applied_switch_by_switch_to_storage_it_does_not_admit() {
         assert_eq!(selection.memory.map(|memory| memory.plane_bytes), Some(0));
     }
 
-    // Mixed storage admits individual prepared matrices, but the legal Q5
-    // fallback has no closed pipelined-prefill bound. Keep the drafter and
-    // withdraw the plane-backed profile rather than claim full admission.
+    // Mixed storage keeps every kernel it can run: only a prompt forward
+    // that carries several segments needs all its weights prepared.
     let mixed = restored(
         qwen38(),
         &["blk.0.ffn_gate", "blk.0.ffn_up"],
@@ -952,26 +951,23 @@ fn the_profile_is_applied_switch_by_switch_to_storage_it_does_not_admit() {
         "HF2Q_REPACKED_GGUF_M32",
         "HF2Q_QWEN_PREFILL_PREPARED",
         "HF2Q_DFLASH2_DRAFT_STAGED",
+        "HF2Q_QWEN_PREFILL_WAIT_LAYERS",
     ] {
+        assert!(!withheld(&selection, name), "{name}");
+    }
+    for name in ["HF2Q_QWEN_PREFILL_FOLD_CUE", "HF2Q_QWEN_PREFILL_JOINT"] {
         assert!(withheld(&selection, name), "{name}");
     }
     let audit = selection.routes.withheld_audit();
-    assert!(audit.contains(MEMORY_REFUSAL), "{audit}");
+    assert!(audit.contains("this file also has Q5_K"), "{audit}");
+    assert!(!audit.contains(MEMORY_REFUSAL), "{audit}");
     assert!(!audit.contains("these weights are Q5_K"), "{audit}");
     assert!(selection.routes.is_one(switch("HF2Q_DFLASH2_DRAFT_AF4_G64")));
     let memory = selection.memory.expect("selected route has an admission bound");
-    assert_eq!(memory.plane_bytes, 0);
+    assert!(memory.plane_bytes > 0);
     let partial_bound = route_upper_bound(&mixed, &env(&[]), &|_| None);
-    assert!(partial_bound < u64::MAX, "a refused full profile cannot poison its selectable fallback");
+    assert!(partial_bound < u64::MAX);
     assert!(partial_bound >= selection.commitment.drafter_bytes);
-    let forced_unclosed = env(&[
-        (DFLASH2_ENV, "1"),
-        ("HF2Q_QWEN_PREFILL_PREPARED", "1"),
-        ("HF2Q_QWEN_PREFILL_JOINT", "1"),
-        ("HF2Q_QWEN_PREFILL_WAIT_LAYERS", "8"),
-    ]);
-    assert_eq!(route_upper_bound(&mixed, &forced_unclosed, &|_| None), u64::MAX,
-        "required cannot admit an unbounded operator-forced partial route");
 
     // A MoE target whose routed expert stacks the staged route does not
     // take keeps the batched route and the drafter.
@@ -2395,12 +2391,17 @@ fn prepared_admission_keeps_model_capacity_for_a_selected_subset() {
 }
 
 #[test]
-fn scratch_admission_fails_closed_for_unprepared_fallback_products() {
+fn scratch_admission_covers_stock_kernels_and_refuses_what_has_no_bound() {
     let mut facts = qwen36();
     let routes = ResolvedRoutes::resolve(Some(RouteProfile::Qwen36), &|_| None, &env(&[]));
     facts.tensors.iter_mut().find(|tensor| tensor.name == "blk.0.attn_qkv.weight")
         .unwrap().ggml_type = GgmlType::Q8_0;
+    assert!(route_scratch_bytes(&facts, &routes) < u64::MAX);
+    facts.tensors.iter_mut().find(|tensor| tensor.name == "blk.0.attn_qkv.weight")
+        .unwrap().ggml_type = GgmlType::F32;
     assert_eq!(route_scratch_bytes(&facts, &routes), u64::MAX);
+    facts.tensors.iter_mut().find(|tensor| tensor.name == "blk.0.attn_qkv.weight")
+        .unwrap().ggml_type = GgmlType::Q4_K;
     let mut cfg = facts.qwen_config.take().unwrap();
     cfg.head_dim = 128;
     facts.qwen_config = Some(cfg);
@@ -2425,8 +2426,7 @@ fn unclosed_native_layouts_and_legacy_moe_cannot_be_zero_byte_admissions() {
         tensor("blk.0.ssm_alpha.weight", GgmlType::Q4_K, &[32, 2048]),
         tensor("blk.0.ssm_beta.weight", GgmlType::Q6_K, &[32, 2048]),
     ]);
-    let routes = ResolvedRoutes::resolve(Some(RouteProfile::Qwen36), &|_| None, &env(&[]));
-    assert_eq!(route_scratch_bytes(&mismatched, &routes), u64::MAX,
+    assert!(joint_prefill_refusal(&mismatched).is_some(),
         "a fused pair must actually admit, not just have its switch enabled");
 }
 

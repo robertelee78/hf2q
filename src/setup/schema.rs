@@ -45,7 +45,7 @@ pub(crate) struct ServeDefaultsV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kv_cache_budget: Option<String>,
     /// Optional on-disk ceiling for persistent KV data. Human-readable units
-    /// such as `32GiB` are accepted; omission/zero means no explicit ceiling.
+    /// such as `32GiB` are accepted; omission means at most 64 GiB, zero no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kv_persist_budget: Option<String>,
     /// Optional in-memory LCP resume registry byte budget. Human-readable

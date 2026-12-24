@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qualified DeepSeek-V4.1-Flash-1214, lossless text by default. Supply MODEL
+# Qualified DeepSeek-V4.1-Flash-1214, lossless. Supply MODEL
 # (local GGUF, first shard or split document). Native info owns profile admission.
 # CHECK_ONLY=1 runs the same host/header checks without loading the model.
 # Default: SCHEDULER=inflight-batched with four independent slots at the model's
@@ -9,8 +9,8 @@
 # Flash-1214 profiles. HF2Q_DEEPSEEK41_SPECULATION=off keeps target acceleration;
 # dspark requires the bound drafter and sufficient capacity. DSPARK alone inspects.
 # HF2Q_DEEPSEEK41_EXECUTION=diagnostic keeps full forward. Joint DSpark needs served.
-# VISION_MODE=on loads only this generation's deepseek41v projector.
-# MMPROJ or --mmproj may assert its path but never enable image serving.
+# Images work with the projector next to the model when it fits in memory.
+# MMPROJ or --mmproj names another one.
 # GLP=auto or bare --glp uses the GLP file hf2q tested for Flash-1214; a path,
 # OWNER/REPO or Hugging Face file URL overrides it. GLP_ALPHA or --glp-alpha
 # overrides its dose. CHECK_ONLY validates the same binding without activation.
@@ -107,18 +107,6 @@ case "$SCHEDULER" in
             fail 3 'capability_unsupported: --scheduler fifo-serial requires --max-slots 1' ;;
     *) fail 3 '--scheduler must be inflight-batched or fifo-serial' ;;
 esac
-VISION_MODE=${VISION_MODE-${HF2Q_DEEPSEEK41_VISION-off}}
-case "$VISION_MODE" in
-    on|off) ;;
-    *) fail 3 'VISION_MODE must be on or off' ;;
-esac
-case "${HF2Q_DEEPSEEK41_VISION-$VISION_MODE}" in
-    on|off) ;;
-    *) fail 3 'HF2Q_DEEPSEEK41_VISION must be on or off' ;;
-esac
-[[ ${HF2Q_DEEPSEEK41_VISION-$VISION_MODE} == "$VISION_MODE" ]] ||
-    fail 3 'VISION_MODE and HF2Q_DEEPSEEK41_VISION disagree'
-export HF2Q_DEEPSEEK41_VISION=$VISION_MODE
 [[ -n ${MODEL:-} && -f $MODEL && -r $MODEL ]] || fail 3 'MODEL must name a readable local GGUF or split document'
 [[ -f $HF2Q_BIN && -x $HF2Q_BIN ]] || fail 3 "hf2q binary not executable: $HF2Q_BIN"
 
@@ -132,7 +120,6 @@ if [[ -n ${KV_CACHE_BUDGET_BYTES:-} ]]; then
 fi
 if [[ -n ${MMPROJ:-} ]]; then
     [[ -f $MMPROJ && -r $MMPROJ ]] || fail 3 "mmproj GGUF not readable: $MMPROJ"
-    [[ $VISION_MODE == on ]] || fail 3 'MMPROJ requires VISION_MODE=on'
     PLAN+=(--mmproj "$MMPROJ")
 fi
 if [[ ${GLP+x} ]]; then

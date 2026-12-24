@@ -350,9 +350,9 @@ impl Files {
     }
 
     /// Go on without a draft block that has a file of its own.
-    pub fn drop_draft(&mut self) -> bool {
+    pub fn drop_draft(&mut self) -> Option<Gguf> {
         self.descriptor.draft = has_draft(&self.text).then_some(self.descriptor.model_set);
-        self.draft.take().is_some()
+        self.draft.take()
     }
 
     /// Check a file of its own before `with_draft`.

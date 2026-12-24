@@ -4702,7 +4702,7 @@ pub fn cmd_serve(
     let mut family_mmproj = None;
     if flash1017 {
         // The family loader reads the projector; generic discovery must not.
-        family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
+        family_mmproj = named_projector(args.mmproj.take())?;
     }
     // ADR-062 D1 — provenance of the effective scheduler/slot values,
     // reported by `/hf2q/v1/runtime` alongside the engine mode.
@@ -4720,6 +4720,7 @@ pub fn cmd_serve(
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
+        args.planning.kv_persist_path.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(
@@ -4728,6 +4729,14 @@ pub fn cmd_serve(
     )
     .map_err(anyhow::Error::msg)?;
     let kv_persist_budget_bytes = kv_persist_budget.bytes.unwrap_or(0);
+    if let Some(directory) = &args.planning.kv_persist_path {
+        eprintln!(
+            "{}",
+            operator_settings::describe_kv_persist(directory, kv_persist_budget)
+        );
+        // Qwen4 reads the arguments again; free space may have changed by then.
+        args.planning.kv_persist_budget = Some(kv_persist_budget_bytes.to_string());
+    }
     let slot_spill_budget = operator_settings::resolve_slot_spill_budget(
         args.planning.slot_spill_budget.as_deref(),
         operator_defaults,
@@ -4801,7 +4810,7 @@ pub fn cmd_serve(
         gcd_schema_locked: args.gcd_schema_locked,
     };
     if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
-        return qwen4_admission::serve(&args, config, operator_defaults);
+        return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some());
     }
     anyhow::ensure!(
         !args.experimental_qwen4_preflight,
@@ -4959,22 +4968,15 @@ pub fn cmd_serve(
                 Err(error) => tracing::warn!("the repository's DSpark drafter was not downloaded: {error}"),
             }
         }
-        // Images. DeepSeek V4.1 plans its memory with the projector, so there
-        // the user names it.
         let sees = if flash1017 {
-            api::engine_deepseek41::offers_images(&header)
+            api::engine_deepseek41::takes_images(&header)
         } else {
             managed_artifacts::text_gguf_requires_projector(&header)
         };
         if sees && args.mmproj.is_none() && resolved.mmproj_path.is_none() {
-            use managed_artifacts::repository_projector::{local, resolve};
+            use managed_artifacts::repository_projector::resolve;
             let (repository, revision) = (&resolved.repository, &resolved.revision);
-            let projector = if flash1017 {
-                let found = local(&resolved.gguf_path, &header, repository, revision);
-                Err(images_need_flag(found))
-            } else {
-                resolve(&resolved.gguf_path, &header, repository, revision, &mut report)
-            };
+            let projector = resolve(&resolved.gguf_path, &header, repository, revision, &mut report);
             // One line says why there are no images, and it is this one.
             resolved.warnings.retain(|warning| text_only_reason(warning).is_none());
             match projector {
@@ -5021,7 +5023,9 @@ pub fn cmd_serve(
         startup_mmproj_sha256 = resolved.mmproj_sha256.take();
         startup_mmproj_authority = resolved.mmproj_activation_authority.take();
         if flash1017 {
-            family_mmproj = api::engine_deepseek41::check_projector(args.mmproj.take())?;
+            use api::engine_deepseek41::ProjectorPath::{Found, Missing};
+            family_mmproj = named_projector(args.mmproj.take())?
+                .or_else(|| Some(resolved.mmproj_path.take().map_or(Missing, Found)));
         } else if args.mmproj.is_none() {
             automatic_mmproj = resolved.mmproj_path.is_some();
             args.mmproj = resolved.mmproj_path;
@@ -5038,7 +5042,7 @@ pub fn cmd_serve(
             drop(load_progress_observer);
             drop(direct_startup_ui);
             drop(startup_log_capture);
-            return qwen4_admission::serve(&args, config, operator_defaults);
+            return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some() && !automatic_mmproj);
         }
     }
 
@@ -5056,16 +5060,6 @@ pub fn cmd_serve(
                         startup_progress::TextOnlyReason::ProjectorUnavailable,
                     ));
                 }
-            }
-        }
-    }
-
-    if flash1017 && repository_spec.is_none() && family_mmproj.is_none() {
-        if let Some(model) = args.model.as_deref() {
-            let text = crate::inference::gguf_storage::open(model)?;
-            if api::engine_deepseek41::offers_images(&text) {
-                let found = crate::inference::vision::beside::choose(model, &text);
-                tracing::warn!("Images: off; {:#}", images_need_flag(found));
             }
         }
     }
@@ -5144,6 +5138,15 @@ pub fn cmd_serve(
                 direct_startup_ui,
                 startup_log_capture,
                 log_format,
+            );
+        }
+        // Its store is written only when a running server unloads the model.
+        if args.planning.kv_persist_path.is_some()
+            && file.metadata_string("general.architecture") == Some("gemma4")
+        {
+            tracing::warn!(
+                "--kv-persist saves nothing for this model yet: conversations stay in memory and \
+                 are read again after a restart"
             );
         }
     }
@@ -5235,14 +5238,7 @@ pub fn cmd_serve(
         // 3. DiskBlockStore — owns the read-path file I/O.
         //
         //    ADR-017 P1-3 (adversarial review fix): wire the on-disk
-        //    LRU budget from typed CLI/config. Default `0` = unlimited.
-        //    Per
-        //    ADR-017 §R7 the intended future default is "10% of
-        //    unified RAM" (~12.8 GiB on a 128-GiB M5 Max); that
-        //    requires a `mlx_native::sysinfo::physical_ram_bytes()`
-        //    helper which does not yet exist, and per the standing
-        //    directive we do NOT add a new mlx-native dep just for
-        //    this.
+        //    LRU budget resolved above; `0` = the user asked for no limit.
         //
         //    Construct via `new_with_index` (kept at 0 for
         //    source-compat with existing callers), then override
@@ -6630,13 +6626,15 @@ fn emit_startup_event(
     }
 }
 
-/// Why a model that takes its projector only from `--mmproj` has no images.
-fn images_need_flag(found: Result<Option<PathBuf>>) -> anyhow::Error {
-    match found {
-        Ok(Some(path)) => anyhow::anyhow!("add --mmproj {} to turn them on", path.display()),
-        Ok(None) => anyhow::anyhow!("add --mmproj <file> to turn them on"),
-        Err(error) => error,
+/// `--mmproj` of a family whose loader reads the projector. It travels with
+/// this model's configuration: a reload keeps it, no other model receives it.
+fn named_projector(
+    named: Option<PathBuf>,
+) -> Result<Option<api::engine_deepseek41::ProjectorPath>> {
+    if let Some(path) = &named {
+        anyhow::ensure!(path.is_file(), "mmproj not found: {}", path.display());
     }
+    Ok(named.map(api::engine_deepseek41::ProjectorPath::Named))
 }
 
 fn text_only_reason(warning: &str) -> Option<startup_progress::TextOnlyReason> {

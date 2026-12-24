@@ -3373,7 +3373,7 @@ pub struct LoadOptions {
     pub kv_graft_path: Option<PathBuf>,
     /// The projector `--mmproj` names for this one model, when its family
     /// loader reads it (DeepSeek-V4.1). Other families load theirs beside it.
-    pub mmproj_path: Option<PathBuf>,
+    pub mmproj_path: Option<super::engine_deepseek41::ProjectorPath>,
     /// In-memory LCP resume registry byte budget, resolved once by `serve`
     /// (`--lcp-resume-budget` > `[serve] lcp_resume_budget` > 8 GiB).
     pub lcp_resume_budget: crate::serve::kv_persist::lcp_registry::LcpResumeBudget,
@@ -4765,6 +4765,13 @@ impl Engine {
                         max_slots,
                         cause: e.to_string(),
                     });
+                }
+                // Only the serial engine reads or writes this store.
+                if q.disk_persistor.take().is_some() {
+                    tracing::warn!(
+                        "--kv-persist saves nothing for this model yet: conversations stay in \
+                         memory and are read again after a restart"
+                    );
                 }
                 let loaded = LoadedModel::Qwen35(q);
                 let engine = Self::spawn_inner_with_slot_aware(
@@ -20069,6 +20076,9 @@ fn admit_qwen35_slot(
         guard.model.dflash2.is_some(), vision.is_some() || !params.pictures.is_empty(), graft_bound)
         .or_else(|| (!dflash2_configured).then_some(
             super::engine_qwen35::decode_route_evidence::DFlash2Refusal::NoJointConfiguration));
+    if matches!(request_exclusion, Some(super::engine_qwen35::decode_route_evidence::DFlash2Refusal::Vision)) {
+        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Drafting is off for this conversation: it contains a picture");
+    }
     let require_paired = request_exclusion.is_none();
     let preferred = preferred_qwen35_slot(
         retained_tokens
@@ -32313,7 +32323,7 @@ pub fn render_chat_prompt(
 /// Decision 4). `enable_thinking` is deliberately absent: kwargs may
 /// override it (peer parity) — the merge order below makes kwargs
 /// win every collision that survives this validation.
-const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
+pub(super) const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
     "messages",
     "tools",
     "add_generation_prompt",

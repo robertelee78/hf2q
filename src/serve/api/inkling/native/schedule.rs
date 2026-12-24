@@ -9,10 +9,12 @@ use crate::inference::models::inkling2_loop::{
 use crate::serve::scheduler::{
     AdmitRequest, InflightBatchedScheduler, Scheduler, SchedulerStep, SlotHandle, SlotId,
 };
+use mlx_native::MlxBuffer;
+use pictures::{Pictures, Step};
 use std::{io::Write, task::Poll};
 
 mod cohort;
-mod projection;
+mod pictures;
 
 // Of a prompt piece, attention, FFN and head count as separate stages even when
 // submitted together. The clock limits new work, not GPU completion time.
@@ -24,7 +26,6 @@ type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
 struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
     active: Option<(Active<'v>, Turn<'a, 'd>)>,
-    retained: Option<(String, Vec<ProjectedSpan>)>,
     completed: u64,
     masks: decode::MaskWorker,
 }
@@ -32,6 +33,9 @@ struct Lane<'a, 'd, 'v> {
 struct Active<'v> {
     handle: SlotHandle,
     job: Job,
+    images: Vec<ImageSpan>,
+    /// Of the picture that is being read, by its index.
+    rows: Option<(usize, MlxBuffer)>,
     decoder: decode::Decode<'v>,
     headers: Vec<HeaderChoice>,
     cached: usize,
@@ -189,6 +193,7 @@ impl Active<'_> {
 struct Owner<'a, 'd, 'v, 'f> {
     scheduler: InflightBatchedScheduler,
     lanes: Vec<Lane<'a, 'd, 'v>>,
+    pictures: Option<Pictures>,
     vocab: &'v Vocabulary,
     stopping: &'f AtomicBool,
     trace: &'f mut Option<File>,
@@ -202,6 +207,8 @@ struct Service {
     before: usize,
     prefill: bool,
     is_image: bool,
+    /// The vision tower ran, or had to be waited for.
+    vision: bool,
     stages: usize,
     cap: usize,
     /// Conversations in the same window of the writing graph.
@@ -216,6 +223,7 @@ impl Service {
             before,
             prefill: false,
             is_image: false,
+            vision: false,
             stages: 0,
             cap: 0,
             lanes,
@@ -227,6 +235,7 @@ impl Service {
 impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
     fn new(
         owners: &'a mut [(Target<'d>, Recovery)],
+        pictures: Option<Pictures>,
         capacity: usize,
         vocab: &'v Vocabulary,
         stopping: &'f AtomicBool,
@@ -252,7 +261,6 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .map(|(target, recovery)| Lane {
                 idle: Some((target, recovery)),
                 active: None,
-                retained: None,
                 completed: 0,
                 masks: Default::default(),
             })
@@ -260,6 +268,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         Ok(Self {
             scheduler,
             lanes,
+            pictures,
             vocab,
             stopping,
             trace,
@@ -270,6 +279,10 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
     }
 
     fn admit(&mut self, job: Job) -> Result<()> {
+        let images = self
+            .pictures
+            .as_ref()
+            .map_or(Vec::new(), |p| p.spans(&job.req.images));
         let preferred_slot = self
             .lanes
             .iter()
@@ -279,12 +292,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             // while another lane has no reusable state.
             .max_by_key(|(i, completed, (target, recovery))| {
                 (
-                    recovery.rank_media(
-                        target,
-                        job.session.as_deref(),
-                        &job.req.prompt,
-                        &job.projected,
-                    ),
+                    recovery.rank_media(target, job.session.as_deref(), &job.req.prompt, &images),
                     std::cmp::Reverse(*completed),
                     std::cmp::Reverse(*i),
                 )
@@ -302,12 +310,8 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let handle = slot.handle.context("no free Inkling slot")?;
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let (target, recovery) = lane.idle.take().context("Inkling occupied slot")?;
-        let execution = recovery.resume_media(
-            target,
-            job.session.as_deref(),
-            &job.req.prompt,
-            &job.projected,
-        )?;
+        let execution =
+            recovery.resume_media(target, job.session.as_deref(), &job.req.prompt, &images)?;
         let cached = execution.cached();
         if let Some(ui) = &job.delivery.ui {
             ui.assign_slot(handle.slot_id.0);
@@ -327,22 +331,19 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             recovery: Some(execution.receipt()),
         }
         .record(self.trace)?;
-        let prefill = if job.projected.is_empty() {
-            Instant::now()
-        } else {
-            job.delivery.start
-        };
         lane.active = Some((
             Active {
                 handle,
                 decoder: decode::Decode::new(&job.req, self.vocab),
                 job,
+                images,
+                rows: None,
                 headers: Vec::new(),
                 cached,
                 publish: false,
                 pending: false,
                 next: None,
-                prefill,
+                prefill: Instant::now(),
                 decode: None,
                 first: None,
             },
@@ -360,23 +361,50 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             "stale Inkling turn"
         );
         let before = execution.target().position();
-        let span = a
-            .job
-            .projected
-            .iter()
-            .find(|s| before < s.start + s.rows.len() / 2304);
-        let is_image = span.is_some_and(|s| before >= s.start);
+        let next = a.images.iter().position(|s| before < s.start + s.tokens);
+        let span = next.map(|i| a.images[i]);
+        let picture = next.filter(|&i| before >= a.images[i].start);
+        let is_image = picture.is_some();
         let mut failed = false;
-        let (stages, row) = if a.job.delivery.cancelled() || self.stopping.load(Relaxed) {
-            (0, Poll::Pending)
+        let mut vision = false;
+        let mut stages = 0;
+        let mut ready = !a.job.delivery.cancelled() && !self.stopping.load(Relaxed);
+        a.rows.take_if(|(i, _)| Some(*i) != picture);
+        if let Some(i) = picture.filter(|_| ready && a.rows.is_none()) {
+            ready = false;
+            vision = true;
+            let pictures = self.pictures.as_mut().context("missing projector")?;
+            while stages < cap && Instant::now() < end {
+                match pictures.step(handle, &a.job.req.images[i]) {
+                    Step::Wait => break,
+                    Step::Layer => stages += 1,
+                    Step::Rows(rows) => {
+                        a.rows = Some((i, rows));
+                        stages += 1;
+                        break;
+                    }
+                    Step::Failed(reason) => {
+                        a.job.delivery.ui_outcome = "failed";
+                        let _ = a.job.delivery.tx.try_send(GenerationEvent::Error(reason));
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let row = if !ready {
+            Poll::Pending
         } else {
             if !a.pending {
-                if let Some(s) = span.filter(|s| before >= s.start) {
+                if let Some((i, rows)) = &a.rows {
+                    let s = a.images[*i];
                     if before == s.start {
                         execution.before_image()?;
                     }
                     let offset = (before - s.start) * 2304;
-                    execution.target().begin_image_prefill(&s.rows[offset..])?;
+                    execution
+                        .target()
+                        .begin_image_prefill(&s, &rows.as_slice::<f32>()?[offset..])?;
                 } else {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.
@@ -389,12 +417,15 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 a.pending = true;
             }
             match execution.target().resume_row(cap, end) {
-                Ok(slice) => (slice.stages, slice.result),
+                Ok(slice) => {
+                    stages = slice.stages;
+                    slice.result
+                }
                 Err(error) if execution.target().recovered(&error) => {
                     a.fail("Inkling could not read this prompt", &error);
                     a.pending = false;
                     failed = true;
-                    (0, Poll::Pending)
+                    Poll::Pending
                 }
                 Err(error) => return Err(error),
             }
@@ -408,6 +439,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 before,
                 prefill: true,
                 is_image,
+                vision,
                 stages,
                 cap,
                 lanes: 0,
@@ -429,6 +461,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             before,
             prefill,
             is_image,
+            vision,
             stages,
             cap,
             lanes,
@@ -490,7 +523,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 file,
                 "{}",
                 json!({"round":self.round,"id":a.job.id,"slot":handle.slot_id.0,"generation":handle.generation,
-                "phase":if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
+                "phase":if vision {"vision"} else if prefill {"prefill"} else {"decode"},"before":before,"after":execution.target().position(),"pending":a.pending,
                 "image":is_image,"lanes":lanes,"mask_start_end_applied_s":a.decoder.take_mask_interval(),
                 "stages":stages,"cap":cap,"elapsed_ns":start.elapsed().as_nanos(),"job_ns":a.job.delivery.start.elapsed().as_nanos(),
                 "cancelled":cancelled,"finished":finished,"generated":a.decoder.generated.len(),"cached":a.cached})
@@ -503,11 +536,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             if a.publish {
                 self.completed += 1;
                 lane.completed = self.completed;
-                lane.retained = a
-                    .job
-                    .session
-                    .filter(|_| !a.job.projected.is_empty())
-                    .map(|session| (session, a.job.projected));
+            }
+            if let Some(pictures) = &mut self.pictures {
+                pictures.cancel(handle);
             }
             self.scheduler.release(handle);
         } else {
@@ -543,13 +574,14 @@ pub(super) fn run(
         .collect::<Result<Vec<_>>>()?;
     let owner = Owner::new(
         &mut owners,
+        tower.into().map(Pictures::new),
         jobs.max_capacity(),
         vocab,
         stopping,
         trace,
         schedule,
     )?;
-    drive(owner, tower.into(), jobs)?;
+    drive(owner, jobs)?;
     // Dropping the scheduler releases every Turn before clean shutdown
     // persistence. A failed worker must not publish potentially unsettled rows.
     owners
@@ -557,22 +589,16 @@ pub(super) fn run(
         .try_for_each(|(target, recovery)| recovery.flush(target).map(|_| ()))
 }
 
-fn drive(
-    mut owner: Owner<'_, '_, '_, '_>,
-    mut tower: Option<vision::Tower>,
-    jobs: &mut mpsc::Receiver<Job>,
-) -> Result<()> {
+fn drive(mut owner: Owner<'_, '_, '_, '_>, jobs: &mut mpsc::Receiver<Job>) -> Result<()> {
     let slots = owner.lanes.len();
-    let mut projection = projection::Queue::default();
     loop {
-        projection.reap_waiters(owner.stopping.load(Relaxed));
         let active = owner.lanes.iter().filter(|l| l.active.is_some()).count();
-        for n in active + projection.len()..slots {
+        for n in active..slots {
             let job = if n == 0 {
                 match jobs.try_recv() {
                     Ok(job) => Some(job),
                     Err(mpsc::error::TryRecvError::Empty) => {
-                        // No active lane, projection or queued arrival. Stop
+                        // No active lane or queued arrival. Stop
                         // between lanes if an arrival appears during a write.
                         for lane in &mut owner.lanes {
                             if !jobs.is_empty() {
@@ -591,29 +617,19 @@ fn drive(
             };
             let Some(job) = job else {
                 if n == 0 {
-                    return tower.map_or(Ok(()), vision::Tower::settle);
+                    return owner.pictures.map_or(Ok(()), |p| p.tower.settle());
                 }
                 break;
             };
             if job.delivery.cancelled() || owner.stopping.load(Relaxed) {
                 job.delivery.cancel();
-            } else if job.req.images.is_empty() {
+            } else if job.req.images.is_empty() || owner.pictures.is_some() {
                 owner.admit(job)?;
-            } else if tower.is_some() {
-                projection.enqueue(job)?;
             } else {
                 let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "Inkling image input unavailable: no projector loaded".into(),
                 ));
             }
-        }
-        // A projection owns at most one layer before returning to ready
-        // streams. Do not block on arrivals while a projection is pending.
-        if projection.len() != 0 {
-            projection.step(
-                tower.as_mut().context("missing admitted projector")?,
-                &mut owner,
-            )?;
         }
         let step = owner
             .scheduler
@@ -647,6 +663,10 @@ fn drive(
                 }
                 let cap = if width > 1 { 1 } else { left };
                 left -= owner.prefill(h, cap, end)?;
+            }
+            if left == STAGES && !writing {
+                // Only a picture file that is being decoded.
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }

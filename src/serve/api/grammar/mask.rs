@@ -31,7 +31,9 @@
 //!   tokens are handled by `GrammarRuntime::accept_token`'s incremental
 //!   UTF-8 decoder).
 
-use super::sampler::{decode_candidate_utf8, reject_candidates, GrammarCandidate, GrammarRuntime};
+use super::sampler::{
+    decode_candidate_utf8, may_start, reject_candidates, GrammarCandidate, GrammarRuntime,
+};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -375,6 +377,9 @@ pub fn mask_invalid_tokens_with_eog(
     let mut code_points = Vec::with_capacity(n.saturating_mul(2));
     let mut candidates = Vec::with_capacity(n);
     let mut masked = 0usize;
+    // Fixed text allows a few characters next. Most tokens begin with another
+    // one, so they go before they are decoded.
+    let starts: [bool; 256] = std::array::from_fn(|byte| may_start(grammar, byte as u8));
 
     for i in 0..n {
         if !logits[i].is_finite() {
@@ -390,6 +395,11 @@ pub fn mask_invalid_tokens_with_eog(
             continue;
         }
         if bytes.is_empty() || bytes.first() == Some(&0) {
+            logits[i] = f32::NEG_INFINITY;
+            masked += 1;
+            continue;
+        }
+        if !starts[usize::from(bytes[0])] {
             logits[i] = f32::NEG_INFINITY;
             masked += 1;
             continue;

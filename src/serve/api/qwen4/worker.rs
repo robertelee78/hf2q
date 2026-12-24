@@ -164,7 +164,7 @@ pub(in crate::serve) fn generate(
         runtime.context,
         &ServerConfig::default(),
         &vocab,
-        None,
+        Err(None),
         &Default::default(),
     )
     .map_err(|e| anyhow::anyhow!("invalid Qwen4 generation request: {:?}", e.error))?;

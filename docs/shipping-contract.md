@@ -119,10 +119,11 @@ inherit the plain route's wide-solo allocation profile.
 `HF2Q_DEEPSEEK41_SPECULATION=off` disables drafting only. The exhaustive
 composition matrix and DFlash2 are deferred, not passed.
 
-Vision is optional. `--mmproj PATH` names any projector file for this model:
-its tensors are checked, not its name or publisher, and its weights may be
-BF16, F16, F32 or Q8_0. `HF2Q_DEEPSEEK41_VISION=on` (`VISION_MODE=on` in the
-launcher) instead uses the projector an hf2q generation binds. A text model
+The projector next to the model, or in its repository, is used without a flag.
+It never lowers context, slots or drafting: when it does not fit beside them,
+images are off and one line says so. `--mmproj PATH` names another projector,
+which is then planned as part of the model. Its tensors are checked, not its
+name or publisher, and its weights may be BF16, F16, F32 or Q8_0. A text model
 published without its image routing weights cannot answer image questions, and
 the load says so. Drafting stays on with vision. When memory admission has to
 drop the drafter, startup prints the reason. Image spans count against context

@@ -242,7 +242,7 @@ fn inkling_vision_capture() -> Result<()> {
         anyhow::bail!("no verified Inkling projector");
     };
     ensure!(
-        tower.identity() == binding.manifest().text.identity_sha256,
+        tower.identity == binding.manifest().text.identity_sha256,
         "C2 identity changed"
     );
     for (i, &image) in batch.images.iter().enumerate() {
@@ -260,7 +260,7 @@ fn inkling_vision_capture() -> Result<()> {
         );
     }
     let receipt = json!({
-        "identity":tower.identity(), "manifest":binding.manifest(), "explicit":explicit.is_some(),
+        "identity":tower.identity, "manifest":binding.manifest(), "explicit":explicit.is_some(),
         "pipeline_device":tower.ctx.device.metal_device().name(), "registry":tower.ctx.device.registry_id(),
         "pipelines":pipelines, "inputs":inputs, "payload_bytes":batch.payload_bytes,
         "soft_tokens":batch.tokens, "sites":capture.sites,

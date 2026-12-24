@@ -6,6 +6,7 @@ mod store;
 use mlx_native::MlxDevice;
 use super::{whole, Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{Plan, Token};
+use crate::serve::kv_persist::SaveWarning;
 use anyhow::{ensure, Result};
 use image::{Part, CUTS, PAGE};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,8 @@ use std::{
     time::Duration,
 };
 use store::{Hash, Index, Store};
+
+static WARNING: SaveWarning = SaveWarning::new();
 
 type Task = Box<dyn FnOnce() + Send>;
 
@@ -265,6 +268,7 @@ impl Lineage {
             None => self.store.available(&self.store.roots()?)?,
         };
         self.store.publish(slot, &mut index, parts)?;
+        WARNING.saved();
         // Only claim a fresh root after success, so a refused first save
         // cannot pin an unrelated conversation.
         if self.slot.is_none() {
@@ -281,14 +285,14 @@ impl Journal {
         Box::new(move || run(&mut lock(&lineage)))
     }
 
-    /// Does nothing after a failure, which is reported once.
+    /// Does nothing more for this conversation after a failure.
     fn attempt(&self, run: impl FnOnce(&mut Lineage) -> Result<()> + Send + 'static) -> Task {
         self.task(move |lineage| {
             if lineage.failed.load(Relaxed) {
                 return;
             }
             if let Err(error) = run(lineage) {
-                tracing::warn!("Qwen4 conversation not saved to disk: {error:#}");
+                WARNING.failed(&format_args!("{error:#}"));
                 lineage.promise(0);
                 lineage.failed.store(true, Relaxed);
             }

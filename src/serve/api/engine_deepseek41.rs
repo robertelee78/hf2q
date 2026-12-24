@@ -13,7 +13,9 @@ mod vision_admission;
 
 pub(super) use generate::{generate_once, generate_stream, Block, Decode, solo_dice, JointSpec, RequestActivity};
 pub(in crate::serve) use artifact::Request;
-pub(in crate::serve) use vision_admission::{check_projector, offers_images};
+pub(crate) use vision_admission::ProjectorPath;
+use vision_admission::Request as Images;
+pub(in crate::serve) use vision_admission::takes_images;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -32,6 +34,7 @@ use crate::inference::models::deepseek4::{
     resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
+use crate::serve::kv_persist::SaveWarning;
 use crate::serve::{
     deepseek_encoding::DeepseekEncoding,
     gpu::GpuContext,
@@ -91,8 +94,10 @@ pub(super) fn save_prompt(
     save: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     supervisor.run("deepseek41_prompt_save", PROMPT_IO_TIMEOUT, || {
-        if let Err(error) = save() {
-            tracing::warn!(%error, "DeepSeek-V4.1 prompt checkpoint not saved");
+        static WARNING: SaveWarning = SaveWarning::new();
+        match save() {
+            Ok(()) => WARNING.saved(),
+            Err(error) => WARNING.failed(&format_args!("{error:#}")),
         }
         Ok(())
     })
@@ -127,9 +132,9 @@ pub(crate) fn preflight(
     gguf: &GgufFile,
     path: &Path,
     context: u32,
-    mmproj: Option<&Path>,
+    mmproj: Option<&ProjectorPath>,
 ) -> Result<artifact::Prepared> {
-    artifact::inspect(gguf, path, Some(context), mmproj, g6::Gpu::expected())
+    artifact::inspect(gguf, path, Some(context), Images::new(mmproj), g6::Gpu::expected())
 }
 
 /// Weights a load of `path` will hold, for the pool that shares memory between
@@ -144,7 +149,7 @@ pub(crate) fn resident_weight_bytes(
         &gguf, config.requested_context,
     ).map_err(anyhow::Error::msg)?;
     let mut prepared = artifact::inspect(
-        &gguf, path, Some(context.effective_tokens), config.mmproj_path.as_deref(), g6::Gpu::expected(),
+        &gguf, path, Some(context.effective_tokens), Images::new(config.mmproj_path.as_ref()), g6::Gpu::expected(),
     )?.with_graft(config.kv_graft_path.as_deref(), &gguf)?;
     let glp = config.glp_reference.as_deref().map(|reference| {
         let glp = crate::inference::glp::check(reference, &gguf)?;
@@ -190,7 +195,7 @@ impl Deepseek41LoadedModel {
             None => Default::default(),
         };
         let prepared = artifact::inspect(
-            &gguf, &opts.model_path, effective_context, opts.mmproj_path.as_deref(), gpu,
+            &gguf, &opts.model_path, effective_context, Images::new(opts.mmproj_path.as_ref()), gpu,
         )?.with_graft(opts.kv_graft_path.as_deref(), &gguf)?;
         let glp = opts.glp_path.as_deref()
             .map(|reference| -> Result<_> {
@@ -220,10 +225,16 @@ impl Deepseek41LoadedModel {
         gguf: GgufFile,
     ) -> Result<Self> {
         let started = Instant::now();
-        let prepared = artifact::inspect(&gguf, path, Some(4096), None, Default::default())?;
-        ensure!(prepared.routes.execution.value == Execution::Served && prepared.draft.is_none() && prepared.vision.is_none(),
-            "Flash-1214 calibration needs HF2Q_DEEPSEEK41_EXECUTION=served, speculation off and vision off");
-        let ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
+        let mut ctx = GpuContext::new().context("DeepSeek-V4.1 Metal initialization")?;
+        let gpu = g6::Gpu::probe(&mut ctx)?;
+        let mut prepared = artifact::inspect(&gguf, path, Some(4096), Images::Off, gpu)?;
+        ensure!(
+            prepared.routes.execution.value == Execution::Served,
+            "calibrating DeepSeek V4.1 needs its fast graph, which this Mac's GPU cannot run"
+        );
+        if prepared.draft.is_some() {
+            prepared.without_draft("calibration")?;
+        }
         Self::load_prepared(path, gguf, prepared, None, 1, None, ctx, started)
     }
 
@@ -278,6 +289,9 @@ impl Deepseek41LoadedModel {
         if let Some(lowered) = &fit.lowered {
             tracing::warn!("{lowered}");
         }
+        if let Some(reason) = &prepared.images_off {
+            tracing::warn!("Images: off; {reason}");
+        }
         if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
@@ -317,9 +331,16 @@ impl Deepseek41LoadedModel {
             prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
         )
         .context("load DeepSeek-V4.1 Flash-1017 verifier")?;
-        let (vision, vision_projector) = match prepared.vision {
-            Some(projector) => {
-                let (mut encoder, metadata) = projector.load()?;
+        let found = prepared.vision.as_ref().is_some_and(|projector| projector.found);
+        let vision = match prepared.vision.map(vision_admission::Projector::load).transpose() {
+            Err(error) if found => {
+                tracing::warn!("Images: off; {error:#}");
+                None
+            }
+            vision => vision?,
+        };
+        let (vision, vision_projector) = match vision {
+            Some((mut encoder, metadata)) => {
                 if execution == Execution::Served {
                     encoder.enable_served();
                 }

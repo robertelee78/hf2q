@@ -1915,19 +1915,40 @@ fn project_attention_inputs_into_arena(
             // WAR: deinterleave must finish before RMSNorm overwrites this root.
             encoder.memory_barrier();
         }
-        _ => apply_q_gate_projection_f32_into(
-            encoder,
-            registry,
-            device,
-            &arena.x_norm_buf,
-            &weights.q_gate,
-            &mut arena.q_proj_buf,
-            &mut arena.gate_proj_buf,
-            seq_len,
-            n_heads,
-            head_dim,
-            hidden_size,
-        )?,
+        // The stock kernel writes the fused product into the same arena root:
+        // a forward that skips host waits would otherwise hold one plain
+        // buffer per layer.
+        _ => match &weights.q_gate {
+            FullAttnQGateWeightsGpu::Fused { weight, ggml_type } if seq_len > 1 => {
+                let mut fused = arena.q_helpers_buf
+                    .slice_view(0, seq_len as usize * 2 * q_total as usize)
+                    .with_shape(vec![seq_len as usize, 2 * q_total as usize])
+                    .context("shape arena stock Q/gate output")?;
+                encoder.memory_barrier();
+                apply_linear_projection_f32_into_with_ggml_type(
+                    encoder, registry, device, &arena.x_norm_buf, weight, *ggml_type,
+                    &mut fused, seq_len, hidden_size, 2 * q_total,
+                )?;
+                deinterleave_q_gate_f32_into(
+                    encoder, registry, device, fused, &arena.q_proj_buf, &arena.gate_proj_buf,
+                    seq_len, n_heads, head_dim,
+                )?;
+                encoder.memory_barrier();
+            }
+            _ => apply_q_gate_projection_f32_into(
+                encoder,
+                registry,
+                device,
+                &arena.x_norm_buf,
+                &weights.q_gate,
+                &mut arena.q_proj_buf,
+                &mut arena.gate_proj_buf,
+                seq_len,
+                n_heads,
+                head_dim,
+                hidden_size,
+            )?,
+        },
     }
     match x_bf16.as_ref().filter(|_| k_prepared) {
         Some(x_bf16) => prepared_projection::project_into(
@@ -2009,6 +2030,22 @@ fn project_attention_output(
         q_total,
         hidden_size,
     ) {
+        // A prompt forward that skips host waits, or joins several segments,
+        // owns this product through its scratch, as on the prepared kernel.
+        if seq_len > 1 && prefill_prepared::route_in_scope() {
+            let mut out = super::decode_pool::pooled_alloc_buffer(
+                device,
+                (seq_len * hidden_size) as usize * 4,
+                DType::F32,
+                vec![seq_len as usize, hidden_size as usize],
+            )
+            .map_err(|e| anyhow!("alloc attention output (pooled): {e}"))?;
+            apply_linear_projection_f32_into_with_ggml_type(
+                encoder, registry, device, gated, &weights.wo, weights.wo_ggml_type,
+                &mut out, seq_len, q_total, hidden_size,
+            )?;
+            return Ok(out);
+        }
         return apply_linear_projection_f32_pooled_with_ggml_type(
             encoder,
             registry,

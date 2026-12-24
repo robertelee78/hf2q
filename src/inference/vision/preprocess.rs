@@ -94,7 +94,9 @@ fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
 
 /// The decoder of a picture of an accepted size, and how to turn its pixels
 /// upright: phones store the turn beside them.
-fn open_image(bytes: &[u8]) -> Result<(impl image::ImageDecoder + '_, Orientation)> {
+pub(crate) fn open_image(
+    bytes: &[u8],
+) -> Result<(impl image::ImageDecoder + '_, Orientation)> {
     let mut decoder = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| anyhow!("inspect image header: {error}"))?
