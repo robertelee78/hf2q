@@ -23,7 +23,9 @@ use mlx_native::{
     metal, CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice,
 };
 
-const SHADER: &str = include_str!("public.metal");
+const SHADER: &str = concat!(include_str!("public.metal"), include_str!("step.metal"));
+/// Rows that take the two joined NVFP4 launches; prompts keep the matrix kernels.
+const STEP_ROWS: usize = 8;
 
 fn scalar(kind: GgmlType) -> Option<DType> {
     match kind {
@@ -523,6 +525,16 @@ impl Layer {
         })
     }
 
+    /// The factors of the three banks, if all of them are NVFP4.
+    fn packed(&self) -> Option<[&MlxBuffer; 3]> {
+        let banks = [&self.gate, &self.up, &self.down];
+        if banks.iter().any(|bank| bank.kind != GgmlType::NVFP4) {
+            return None;
+        }
+        let [gate, up, down] = banks.map(|bank| bank.outer.as_ref());
+        Some([gate?, up?, down?])
+    }
+
     /// Logical immutable mapped bytes; joined half views are counted only once.
     /// The model's shared mapped-set plan, not this sum, owns page rounding.
     pub fn mapped_bytes(&self) -> usize {
@@ -542,7 +554,6 @@ struct Params {
     stride: u32,
     lanes: u32,
     input_kind: u32,
-    router_kind: u32,
     valid: [u32; 4],
 }
 
@@ -608,11 +619,13 @@ fn schedule_bytes(rows: usize) -> Result<usize> {
 
 struct Kernels {
     input: metal::ComputePipelineState,
-    router: metal::ComputePipelineState,
+    routers: [metal::ComputePipelineState; 3],
     top8: metal::ComputePipelineState,
     activation: metal::ComputePipelineState,
     reduce: metal::ComputePipelineState,
     scale: metal::ComputePipelineState,
+    /// The two joined launches, on a GPU that takes their groups.
+    joined: Option<[metal::ComputePipelineState; 2]>,
 }
 
 impl Kernels {
@@ -623,11 +636,25 @@ impl Kernels {
         };
         Ok(Self {
             input: pipeline("inkling_public_input")?,
-            router: pipeline("inkling_public_router")?,
+            // In the order of `kind`.
+            routers: [
+                pipeline("inkling_step_router_float")?,
+                pipeline("inkling_step_router_half")?,
+                pipeline("inkling_step_router_bfloat")?,
+            ],
             top8: pipeline("inkling_public_top8")?,
             activation: pipeline("inkling_public_activation")?,
             reduce: pipeline("inkling_public_reduce")?,
             scale: pipeline("inkling_public_scale")?,
+            joined: Some([
+                pipeline("inkling_step_ups")?,
+                pipeline("inkling_step_downs")?,
+            ])
+            .filter(|kernels| {
+                kernels
+                    .iter()
+                    .all(|k| k.max_total_threads_per_threadgroup() >= S as u64 * 32)
+            }),
         })
     }
 }
@@ -708,10 +735,6 @@ impl Workspace {
             stride,
             lanes: valid.len() as u32,
             input_kind: kind(input.dtype())?,
-            router_kind: scalar(layer.router_type)
-                .map(kind)
-                .transpose()?
-                .unwrap_or(0),
             valid: [0; 4],
         };
         p.valid[..valid.len()].copy_from_slice(valid);
@@ -737,15 +760,21 @@ impl Workspace {
             input
         };
         self.trace_input = Some(input.clone());
-        if scalar(layer.router_type).is_some() {
-            dispatch(
-                e,
-                &kernels.router,
-                &p,
-                &[input, &layer.router, &self.logits, status],
-                self.rows * E * 32,
-                32,
-            )?;
+        if let Some(dtype) = scalar(layer.router_type) {
+            e.memory_barrier();
+            e.encode_threadgroups_with_args(
+                &kernels.routers[kind(dtype)? as usize],
+                &[
+                    (0, KernelArg::Bytes(as_bytes(&p.rows))),
+                    (1, KernelArg::Buffer(input)),
+                    (2, KernelArg::Buffer(&layer.router)),
+                    (3, KernelArg::Buffer(&self.logits)),
+                    (4, KernelArg::Buffer(status)),
+                ],
+                metal::MTLSize::new(E as u64 / 4, self.rows as u64, 1),
+                metal::MTLSize::new(4 * 32, 1, 1),
+            );
+            e.memory_barrier();
         } else {
             quantized_matmul_ggml_with_policy(
                 e,
@@ -762,6 +791,15 @@ impl Workspace {
                 },
                 &layer.routing,
             )?;
+        }
+        let full = valid.iter().all(|&n| n == stride);
+        if let (true, Some(joined), Some(factors)) = (
+            full && self.rows <= STEP_ROWS,
+            &kernels.joined,
+            layer.packed(),
+        ) {
+            self.joined(e, joined, layer, factors, input, status);
+            return Ok(());
         }
         dispatch(
             e,
@@ -827,6 +865,60 @@ impl Workspace {
             128,
         )?;
         Ok(())
+    }
+
+    /// The experts of NVFP4 banks in two launches: picks, gate, up and
+    /// activation, then down and the weighted sum. Same bits as one by one.
+    fn joined(
+        &self,
+        e: &mut CommandEncoder,
+        [ups, downs]: &[metal::ComputePipelineState; 2],
+        layer: &Layer,
+        [gate, up, down]: [&MlxBuffer; 3],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) {
+        let rows = self.rows as u32;
+        e.memory_barrier(); // a quantized router leaves none behind it
+        let stride = [layer.gate.stride, layer.up.stride];
+        e.encode_threadgroups_with_args(
+            ups,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&rows))),
+                (1, KernelArg::Buffer(input)),
+                (2, KernelArg::Buffer(&self.ids)),
+                (3, KernelArg::Buffer(&layer.gate.weights)),
+                (4, KernelArg::Buffer(&layer.up.weights)),
+                (5, KernelArg::Buffer(gate)),
+                (6, KernelArg::Buffer(up)),
+                (7, KernelArg::Buffer(&self.mid)),
+                (8, KernelArg::Buffer(status)),
+                (9, KernelArg::Bytes(as_bytes(&stride))),
+                (10, KernelArg::Buffer(&self.logits)),
+                (11, KernelArg::Buffer(&layer.bias)),
+                (12, KernelArg::Buffer(&self.weights)),
+            ],
+            metal::MTLSize::new(H as u64 / 4, (self.rows * S) as u64, 1),
+            metal::MTLSize::new(4 * 32, 1, 1),
+        );
+        e.memory_barrier();
+        e.encode_threadgroups_with_args(
+            downs,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&rows))),
+                (1, KernelArg::Buffer(&self.mid)),
+                (2, KernelArg::Buffer(&self.ids)),
+                (3, KernelArg::Buffer(&self.weights)),
+                (4, KernelArg::Buffer(&layer.down.weights)),
+                (5, KernelArg::Buffer(down)),
+                (6, KernelArg::Buffer(&self.accumulated)),
+                (7, KernelArg::Buffer(status)),
+                (8, KernelArg::Bytes(as_bytes(&layer.down.stride))),
+            ],
+            metal::MTLSize::new(K as u64 / 4, self.rows as u64, 1),
+            metal::MTLSize::new(S as u64 * 32, 1, 1),
+        );
+        e.memory_barrier();
     }
 }
 

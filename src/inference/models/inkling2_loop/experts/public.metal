@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct InklingPublic {
-    uint rows, stride, lanes, input_kind, router_kind;
+    uint rows, stride, lanes, input_kind;
     uint valid[4];
 };
 constant uint IP_K = 2304, IP_H = 1152, IP_E = 128, IP_S = 8;
@@ -63,57 +63,32 @@ kernel void inkling_public_input(constant InklingPublic &p [[buffer(0)]],
     out[i] = x;
 }
 
-kernel void inkling_public_router(constant InklingPublic &p [[buffer(0)]],
-        device const float *input [[buffer(1)]], device const uchar *router [[buffer(2)]],
-        device float *logits [[buffer(3)]], device atomic_uint *status [[buffer(4)]],
-        uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
-    const uint row = group / IP_E, expert = group % IP_E;
-    if (row >= p.rows) return;
-    float sum = 0;
-    if (ip_live(p, row)) {
-        for (uint k = lane; k < IP_K; k += 32) {
-            const float x = input[row * IP_K + k];
-            const float w = ip_scalar(router, expert * IP_K + k, p.router_kind);
-            sum = fma(x, w, sum);
-        }
-        sum = simd_sum(sum);
-    }
-    if (!lane) {
-        if (!isfinite(sum)) { ip_error(status); sum = 0; }
-        logits[row * IP_E + expert] = sum;
-    }
-}
-
 inline uint ip_order(float x) {
     const uint bits = x == 0.0f ? 0u : as_type<uint>(x);
     return bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
 }
-kernel void inkling_public_top8(constant InklingPublic &p [[buffer(0)]],
-        device const float *logits [[buffer(1)]], device const float *bias [[buffer(2)]],
-        device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]],
-        device atomic_uint *status [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_threadgroup]]) {
-    if (row >= p.rows) return;
-    // Padding must still supply distinct in-range IDs to generic MM's map0.
-    if (!ip_live(p, row)) {
-        if (lane < IP_S) { ids[row * IP_S + lane] = lane; weights[row * IP_S + lane] = 0; }
-        return;
-    }
+// The eight picks of one row, for the 32 lanes of a SIMD group: every lane
+// gets the id of `wanted`, and lane i the weight of pick i.
+struct ip_picks { uint wanted, own; float weight; bool bad; };
+inline ip_picks ip_top8(device const float *logits, device const float *bias, uint lane, uint wanted) {
+    ip_picks picks = {0, 0, 0, false};
     float scores[4];
     uint keys[4];
     bool bad = false;
     for (uint i = 0; i < 4; ++i) {
         const uint id = i * 32 + lane;
-        const float x = logits[row * IP_E + id];
+        const float x = logits[id];
         scores[i] = ip_sigmoid(x);
         const float rank = scores[i] + bias[id];
         bad |= !isfinite(x) || !isfinite(rank);
         keys[i] = ip_order(rank);
     }
     if (simd_any(bad)) {
-        if (!lane) ip_error(status);
-        if (lane < IP_S) { ids[row * IP_S + lane] = lane; weights[row * IP_S + lane] = 0; }
-        return;
+        // Distinct ids in range, for the kernels that follow.
+        picks.wanted = wanted;
+        picks.own = lane;
+        picks.bad = true;
+        return picks;
     }
     float total = 0, selected = 0;
     for (uint slot = 0; slot < IP_S; ++slot) {
@@ -123,14 +98,27 @@ kernel void inkling_public_top8(constant InklingPublic &p [[buffer(0)]],
         const uint id = simd_min(keys[index] == best ? index * 32 + lane : IP_E);
         const float score = simd_shuffle(scores[index], ushort(id & 31));
         if ((id & 31) == lane) keys[index] = 0;
-        if (lane == slot) { ids[row * IP_S + slot] = id; selected = score; }
+        if (lane == slot) { picks.own = id; selected = score; }
+        if (wanted == slot) picks.wanted = id;
         total += score;
     }
     if (lane < IP_S) {
-        const float weight = precise::divide(selected, total + 1e-20f) * 8.0f;
-        if (!isfinite(weight)) ip_error(status);
-        weights[row * IP_S + lane] = weight;
+        picks.weight = precise::divide(selected, total + 1e-20f) * 8.0f;
+        picks.bad = !isfinite(picks.weight);
     }
+    return picks;
+}
+kernel void inkling_public_top8(constant InklingPublic &p [[buffer(0)]],
+        device const float *logits [[buffer(1)]], device const float *bias [[buffer(2)]],
+        device uint *ids [[buffer(3)]], device float *weights [[buffer(4)]],
+        device atomic_uint *status [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    // Padding must still supply distinct in-range IDs to generic MM's map0.
+    ip_picks picks = {0, lane, 0, false};
+    if (ip_live(p, row)) picks = ip_top8(logits + row * IP_E, bias, lane, 0);
+    if (picks.bad) ip_error(status);
+    if (lane < IP_S) { ids[row * IP_S + lane] = picks.own; weights[row * IP_S + lane] = picks.weight; }
 }
 
 kernel void inkling_public_activation(constant InklingPublic &p [[buffer(0)]],
