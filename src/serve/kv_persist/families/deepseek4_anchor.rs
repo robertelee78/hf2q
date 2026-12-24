@@ -66,7 +66,7 @@ use crate::inference::models::deepseek4::cache::{
 };
 use crate::inference::models::deepseek4::Deepseek4Config;
 use crate::serve::kv_persist::format::BLOCK_TOKENS;
-use crate::serve::kv_persist::{EngineBindable, KvCacheSpill};
+use crate::serve::kv_persist::{EngineBindable, KvCacheSpill, SaveWarning};
 use crate::serve::multi_model::SpillErrorKind;
 
 /// Images below this token count are never written or hydrated: the
@@ -265,6 +265,10 @@ impl Deepseek4DiskPersistor {
         })?;
         let index = Arc::new(Mutex::new(Vec::new()));
         scan_model_dir(&model_dir, &index);
+        {
+            let mut index = index.lock().unwrap_or_else(|p| p.into_inner());
+            enforce_budget(&model_dir, budget_bytes, None, &mut index);
+        }
         let writer = AsyncWriter::spawn(model_dir.clone(), budget_bytes, Arc::clone(&index));
         Ok(Self {
             model_dir,
@@ -427,6 +431,16 @@ fn write_job(
     index: &Arc<Mutex<Vec<ImageEntry>>>,
     job: WriteJob,
 ) {
+    static WARNING: SaveWarning = SaveWarning::new();
+    let size = job.bytes.len() as u64;
+    if budget_bytes != 0 && size > budget_bytes {
+        WARNING.failed(&format_args!(
+            "it takes {} MiB and the limit is {} MiB (--kv-persist-budget)",
+            size.div_ceil(1 << 20),
+            budget_bytes >> 20
+        ));
+        return;
+    }
     let final_path = model_dir.join(format!("{}.dsimg", job.key_hex));
     let tmp_path = model_dir.join(format!("{}.dsimg.tmp", job.key_hex));
     let write = (|| -> Result<()> {
@@ -450,14 +464,10 @@ fn write_job(
     })();
     if let Err(error) = write {
         let _ = fs::remove_file(&tmp_path);
-        tracing::warn!(
-            target: "hf2q::serve::api::engine_deepseek4::persist",
-            key = %job.key_hex,
-            error = %format!("{error:#}"),
-            "ADR-062 D4: anchor image write failed; continuing"
-        );
+        WARNING.failed(&format_args!("{error:#}"));
         return;
     }
+    WARNING.saved();
     let mut index = index.lock().unwrap_or_else(|p| p.into_inner());
     // One image per conversation: this write replaces any prior image
     // at the same key, and supersedes this conversation's older,
@@ -483,26 +493,28 @@ fn write_job(
     for key_hex in superseded {
         let _ = fs::remove_file(model_dir.join(format!("{key_hex}.dsimg")));
     }
-    enforce_budget(model_dir, budget_bytes, &final_path, &mut index);
+    enforce_budget(model_dir, budget_bytes, Some(&final_path), &mut index);
 }
 
 /// LRU-by-mtime budget enforcement over `.dsimg` files (0 = unlimited).
-/// The just-written file is never evicted. Index entries whose files
-/// were evicted are dropped.
+/// The limit covers every DeepSeek-V4 model saved under the same
+/// `--kv-persist` directory. The just-written file, which fits, is never
+/// evicted. Index entries whose files were evicted are dropped.
 fn enforce_budget(
     model_dir: &Path,
     budget_bytes: u64,
-    keep: &Path,
+    keep: Option<&Path>,
     index: &mut Vec<ImageEntry>,
 ) {
     if budget_bytes == 0 {
         return;
     }
-    let entries = match fs::read_dir(model_dir) {
-        Ok(entries) => entries,
+    let root = model_dir.parent().unwrap_or(model_dir);
+    let models = match fs::read_dir(root) {
+        Ok(models) => models,
         Err(error) => {
             tracing::warn!(
-                dir = %model_dir.display(),
+                dir = %root.display(),
                 error = %error,
                 "ADR-062 D4: anchor image budget scan failed; skipping eviction"
             );
@@ -510,7 +522,12 @@ fn enforce_budget(
         }
     };
     let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-    for entry in entries.flatten() {
+    let entries = models
+        .flatten()
+        .filter(|model| model.file_name().to_string_lossy().starts_with("ds4-"))
+        .filter_map(|model| fs::read_dir(model.path()).ok())
+        .flat_map(|files| files.flatten());
+    for entry in entries {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("dsimg") {
             continue;
@@ -530,12 +547,13 @@ fn enforce_budget(
         if total <= budget_bytes {
             break;
         }
-        if path == keep {
+        if Some(path.as_path()) == keep {
             continue;
         }
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(size);
-            if let Some(key_hex) = path.file_stem().and_then(|s| s.to_str()) {
+            let own = path.parent() == Some(model_dir);
+            if let Some(key_hex) = path.file_stem().and_then(|s| s.to_str()).filter(|_| own) {
                 index.retain(|entry| entry.key_hex != key_hex);
             }
         }

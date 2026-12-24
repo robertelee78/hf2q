@@ -397,7 +397,8 @@ pub struct SetupArgs {
     pub serve_max_slots: Option<u32>,
 
     /// Default disk ceiling for persistent KV data. Accepts bytes or units
-    /// such as `32GiB`; `0` means no explicit ceiling.
+    /// such as `32GiB`; `0` means no limit. Without it hf2q uses at most
+    /// 64 GiB, and never more than half of the free disk space.
     #[arg(long, value_name = "SIZE")]
     pub serve_kv_persist_budget: Option<String>,
 
@@ -1822,8 +1823,10 @@ pub struct ServePlanningArgs {
 
     /// Disk ceiling for data written under --kv-persist. Overrides
     /// `[serve] kv_persist_budget` and accepts bytes or units such as `32GiB`.
-    /// `0` or omission means no explicit ceiling. This is independent of the
-    /// in-memory --kv-cache-budget.
+    /// `0` means no limit. Without it hf2q uses at most 64 GiB, and never more
+    /// than half of the free disk space plus what PATH already holds. The
+    /// oldest conversations go first. This is independent of the in-memory
+    /// --kv-cache-budget.
     #[arg(long, value_name = "SIZE", requires = "kv_persist_path")]
     pub kv_persist_budget: Option<String>,
 

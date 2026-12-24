@@ -5,6 +5,7 @@ use super::{
     elements, extend, extend_image, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB,
     WIDTH,
 };
+use crate::serve::kv_persist::SaveWarning;
 use crate::{
     arch::entries::inkling2_loop::{REPO, REVISION},
     core::{
@@ -368,10 +369,16 @@ impl Recovery {
         let Some(archive) = &self.archive else {
             return Ok(None);
         };
+        static WARNING: SaveWarning = SaveWarning::new();
         match archive.save(t, &self.identity, session, input, snapshot) {
-            Ok(saved) => Ok(saved),
+            Ok(saved) => {
+                if saved.is_some() {
+                    WARNING.saved();
+                }
+                Ok(saved)
+            }
             Err(err) => {
-                tracing::warn!(%err, "Inkling archive unavailable; retaining in memory only");
+                WARNING.failed(&format_args!("{err:#}"));
                 Ok(None)
             }
         }

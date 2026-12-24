@@ -4720,6 +4720,7 @@ pub fn cmd_serve(
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
+        args.planning.kv_persist_path.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(
@@ -4728,6 +4729,12 @@ pub fn cmd_serve(
     )
     .map_err(anyhow::Error::msg)?;
     let kv_persist_budget_bytes = kv_persist_budget.bytes.unwrap_or(0);
+    if let Some(directory) = &args.planning.kv_persist_path {
+        eprintln!(
+            "{}",
+            operator_settings::describe_kv_persist(directory, kv_persist_budget)
+        );
+    }
     let slot_spill_budget = operator_settings::resolve_slot_spill_budget(
         args.planning.slot_spill_budget.as_deref(),
         operator_defaults,
@@ -5220,14 +5227,7 @@ pub fn cmd_serve(
         // 3. DiskBlockStore — owns the read-path file I/O.
         //
         //    ADR-017 P1-3 (adversarial review fix): wire the on-disk
-        //    LRU budget from typed CLI/config. Default `0` = unlimited.
-        //    Per
-        //    ADR-017 §R7 the intended future default is "10% of
-        //    unified RAM" (~12.8 GiB on a 128-GiB M5 Max); that
-        //    requires a `mlx_native::sysinfo::physical_ram_bytes()`
-        //    helper which does not yet exist, and per the standing
-        //    directive we do NOT add a new mlx-native dep just for
-        //    this.
+        //    LRU budget resolved above; `0` = the user asked for no limit.
         //
         //    Construct via `new_with_index` (kept at 0 for
         //    source-compat with existing callers), then override
