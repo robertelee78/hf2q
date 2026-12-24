@@ -384,6 +384,8 @@ Acceptance: Exact live append, echoed/omitted reasoning bridges, prediction/real
 
 Implementation note (2026-12-23): The model can write a text with other tokens than the tokenizer picks for it. A client sends back the text, so the whole answer was read again. The tokenizer therefore remembers the tokens of such an answer by all tokens before them and by their text, up to 16 MiB, and learns them again from the saved conversations at start. Two cases still read the last answer again: a client that drops the thought, and a call whose arguments come back in another order.
 
+Implementation note (2026-12-23): The key of a saved conversation no longer holds the context size. The size follows the free memory of each start, and a file holds only the rows it used, so a conversation is found again whenever its tokens fit. A new prompt also keeps a position before its last user message, about 172 MB, so that this message can be changed without reading the conversation again. It is kept only when at least 512 tokens before that message are read new, and when no picture comes earlier in them.
+
 Validation: Real cached-turn HTTP/omp consumers compare continuation against equivalent cold/reference state at matching partitions, report cached tokens, and reject forged model/mode/image/GLP/graft/draft identities. Interrupted persistence and over-budget snapshots neither poison another conversation nor silently enlarge retention.
 
 Ownership: hf2q prefix/recovery owner.
