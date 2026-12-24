@@ -285,15 +285,21 @@ fn parse_gguf(
     let mut tensors = Vec::with_capacity(tensor_count as usize);
     for _ in 0..tensor_count {
         let name = reader.string()?;
-        let n_dims = reader.u32()?;
+        let mut n_dims = reader.u32()?;
         if n_dims == 0 || n_dims > 4 {
             return Err(GlpError::Malformed(format!(
                 "tensor {name}: dim count {n_dims} outside 1..=4"
             )));
         }
+        let padded = n_dims == 4;
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
             dims.push(reader.u64()?);
+        }
+        // Current llama.cpp pads every shape to four dimensions with ones.
+        while padded && dims.len() > 1 && dims.last() == Some(&1) {
+            dims.pop();
+            n_dims -= 1;
         }
         let ggml_type = reader.u32()?;
         let offset = reader.u64()?;

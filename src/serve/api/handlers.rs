@@ -3712,11 +3712,12 @@ async fn apply_summarize(
             (text, result.completion_tokens)
         }
         Err(e) => {
-            // Engine refused the request (e.g. queue full). Surface as
-            // an internal error — the user asked for summarize and we
-            // could not deliver. Don't silently fall through, that hides
-            // overload from the operator.
+            // The user asked for summarize and we could not deliver. Say so:
+            // falling through would hide it, also from the operator.
             tracing::warn!(error = %e, "summarize engine.generate failed");
+            if let Some(refused) = common_engine_error_response(None, &e) {
+                return Err(refused);
+            }
             return Err(
                 ApiError::generation_error(format!("summarize forward pass failed: {e}"))
                     .into_response(),

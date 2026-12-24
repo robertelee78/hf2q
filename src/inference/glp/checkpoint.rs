@@ -323,7 +323,7 @@ pub(crate) fn identify(gguf: &GgufFile) -> Result<Finding> {
     let close = |why: String| {
         (
             Identity::Close(checkpoint),
-            format!("the model is close to {name} but could not be confirmed as the original release: {why}"),
+            format!("the model is close to {name} but could not be confirmed as the original release: {why} (experts, norms and embeddings not compared)"),
         )
     };
     let matches = |how: &str| {

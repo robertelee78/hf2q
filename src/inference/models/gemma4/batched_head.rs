@@ -247,9 +247,7 @@ impl MlxModelWeights {
     /// this as the final chunk of the body's CB pipeline, then does the single
     /// `commit_and_wait` and reads only `logits_b`. `normed_b` and the third
     /// returned buffer (`softcap_params_b`) are handed back solely so they
-    /// outlive the GPU read; neither crosses the host boundary. The caller
-    /// currently enables this fused command-buffer path only for its qualified
-    /// Q6_K regime.
+    /// outlive the GPU read; neither crosses the host boundary.
     pub(crate) fn encode_lm_head_into(
         &self,
         s: &mut GraphSession,
