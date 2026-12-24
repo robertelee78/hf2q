@@ -4734,6 +4734,8 @@ pub fn cmd_serve(
             "{}",
             operator_settings::describe_kv_persist(directory, kv_persist_budget)
         );
+        // Qwen4 reads the arguments again; free space may have changed by then.
+        args.planning.kv_persist_budget = Some(kv_persist_budget_bytes.to_string());
     }
     let slot_spill_budget = operator_settings::resolve_slot_spill_budget(
         args.planning.slot_spill_budget.as_deref(),
@@ -4808,7 +4810,15 @@ pub fn cmd_serve(
         gcd_schema_locked: args.gcd_schema_locked,
     };
     if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
-        return qwen4_admission::serve(&args, config, operator_defaults);
+        let chat = chat_owned_listener.zip(chat_parent_lifeline);
+        return qwen4_admission::serve(
+            &args,
+            config,
+            operator_defaults,
+            chat,
+            chat_startup_progress,
+            args.mmproj.is_some(),
+        );
     }
     anyhow::ensure!(
         !args.experimental_qwen4_preflight,
@@ -5040,7 +5050,15 @@ pub fn cmd_serve(
             drop(load_progress_observer);
             drop(direct_startup_ui);
             drop(startup_log_capture);
-            return qwen4_admission::serve(&args, config, operator_defaults);
+            let chat = chat_owned_listener.zip(chat_parent_lifeline);
+            return qwen4_admission::serve(
+                &args,
+                config,
+                operator_defaults,
+                chat,
+                chat_startup_progress,
+                args.mmproj.is_some() && !automatic_mmproj,
+            );
         }
     }
 
@@ -5136,6 +5154,15 @@ pub fn cmd_serve(
                 direct_startup_ui,
                 startup_log_capture,
                 log_format,
+            );
+        }
+        // Its store is written only when a running server unloads the model.
+        if args.planning.kv_persist_path.is_some()
+            && file.metadata_string("general.architecture") == Some("gemma4")
+        {
+            tracing::warn!(
+                "--kv-persist saves nothing for this model yet: conversations stay in memory and \
+                 are read again after a restart"
             );
         }
     }

@@ -106,6 +106,47 @@ pub(crate) fn project_f16(
     .context("F16 projection")
 }
 
+/// `[m, k]` F32 rows times an `[n, k]` F32 weight, as stored. Up to 32 rows,
+/// each row is bitwise the row it would be alone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_f32(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    input: &MlxBuffer,
+    weight: &MlxBuffer,
+    output: &MlxBuffer,
+    m: u32,
+    k: u32,
+    n: u32,
+) -> Result<()> {
+    use mlx_native::ops::{dense_matvec_f32_rows as rows, dense_mm_f32_f32 as mm};
+    if m > 32 || k % 4 != 0 {
+        let params = mm::DenseMmF32F32Params { m, n, k, src0_batch: 1, src1_batch: 1 };
+        return mm::dense_matmul_f32_f32_tensor(
+            encoder, registry, device, weight, input, output, &params,
+        )
+        .context("F32 projection");
+    }
+    let whole = m / 8;
+    if whole > 0 {
+        rows::dispatch_dense_matvec_f32_row_blocks(
+            encoder, registry, device, input, weight, output, 8, whole, n, k,
+        )
+        .context("F32 projection blocks")?;
+    }
+    if m % 8 > 0 {
+        let rest = |buffer: &MlxBuffer, width: u32| {
+            buffer.slice_view(u64::from(whole * 8 * width) * 4, (m % 8 * width) as usize)
+        };
+        rows::dispatch_dense_matvec_f32_rows(
+            encoder, registry, device, &rest(input, k), weight, &rest(output, n), m % 8, n, k,
+        )
+        .context("F32 projection rows")?;
+    }
+    Ok(())
+}
+
 /// Gather `token_ids` rows of a `[vocab_size, embed_dim]` table in its stored
 /// format into F32 rows. No table is expanded.
 #[allow(clippy::too_many_arguments)]

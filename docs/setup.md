@@ -124,8 +124,7 @@ independent of the active-slot residency budget. CLI
 `--kv-persist-budget <SIZE>` overrides the config value and requires
 `--kv-persist PATH` in that invocation, so a command-line ceiling can never be
 silently inactive. A config value may remain dormant until an invocation
-enables a store. Zero or omission is unlimited, while malformed explicit
-values fail setup or serve.
+enables a store. Malformed explicit values fail setup or serve.
 `lcp_resume_budget` sizes the in-memory LCP resume registry. Omission means a
 constant 8GiB on every host (never derived from free memory); CLI
 `--lcp-resume-budget <SIZE>` overrides the config value. Zero and malformed

@@ -297,9 +297,14 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
-snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
+snapshot, turns images and video on; `--mmproj` chooses one. When memory is
+short, hf2q first shortens the context to 64K tokens and then starts without
+images, says how much memory they need, and refuses requests that hold one; with
+`--mmproj` it does not start without them. The model's draft
 (MTP) block makes answers faster when it is in the model or in a file next to
-it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
+it; without one, or when a separate one would leave less than 64K tokens of
+context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
+both stay down to 8K. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
@@ -313,10 +318,17 @@ that no longer fit in the running slots stay in memory within
 `--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
 hf2q then uses at most 64 GiB of disk, and never more than half of the free
 space plus what the directory already holds; `--kv-persist-budget SIZE` sets
-your own limit. The start line shows it. The oldest conversations go first, and
-one that alone exceeds the limit is not saved. The limit counts per model
-family, so two families in one directory can each reach it. The directory holds
-your conversations unencrypted.
+your own limit. The start line shows it. Older conversations go first; one
+that alone exceeds the limit cannot be fully continued after a restart. The limit
+counts per model family, so two families in one directory can each reach it.
+Gemma 4 saves nothing yet with the default scheduler.
+Qwen 3.5, 3.6 and 3.8 save a conversation once it has been quiet for 2 seconds,
+about every ten minutes when it never is, and at a normal stop. If hf2q is
+killed, what came after the last save is read again; after going back to an
+earlier message, the whole conversation is, until the next save. A stop waits up
+to 30 seconds for the disk and says when that was not enough. Another fine-tune,
+GLP file or dose starts cold.
+The directory holds your conversations unencrypted.
 
 To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
 local directory and a new output name:

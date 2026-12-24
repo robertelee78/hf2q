@@ -7416,6 +7416,9 @@ struct Gemma4DecodeState {
     next_token: u32,
     generated_tokens: Vec<u32>,
     decoded_text: String,
+    /// Bytes of `decoded_text` already handed out; an ending that may still
+    /// become a stop string is not.
+    sent_text: usize,
     /// Holds back an incomplete UTF-8 sequence spread over byte tokens so
     /// neither `decoded_text` nor SSE fragments split a character (#553).
     text_decoder: super::token_text::TokenTextDecoder,
@@ -7964,20 +7967,30 @@ impl Gemma4DecodeState {
             }
         }
 
+        let mut sent_text = 0;
         let mut finish_reason: &'static str = "length";
         // Early EOS / stop on the prefill-emitted first token (serial ref
         // 9151-9157). NOTE gemma4 does NOT pop the first token on EOS (it
         // simply does not push it); divergent from qwen35 which pops+clears.
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
-        } else if hit_stop_string(&decoded_text, &params.stop_strings) {
+            decoded_text.clear();
+            text_decoder.discard();
+        } else if super::token_text::visible_until_stop(
+            &mut decoded_text,
+            &mut sent_text,
+            &params.stop_strings,
+        )
+        .1
+        {
             finish_reason = "stop";
-            strip_trailing_stop(&mut decoded_text, &params.stop_strings);
+            text_decoder.discard();
         } else {
             generated_tokens.push(next_token);
         }
         if gemma4_seed_finished(finish_reason, generated_tokens.len(), max_decode_tokens) {
             decoded_text.push_str(&text_decoder.finish());
+            sent_text = decoded_text.len();
         }
         // `next_token` stays as the first token; the first decode tick feeds
         // it (pos = prompt_len + generated_tokens.len() - 1, serial ref 9159).
@@ -8009,6 +8022,7 @@ impl Gemma4DecodeState {
             next_token,
             generated_tokens,
             decoded_text,
+            sent_text,
             text_decoder,
             seed_is_reasoning,
             finish_reason,
@@ -8051,10 +8065,17 @@ impl Gemma4DecodeState {
     /// callers must emit it explicitly at admission.
     fn seed_tick(&self) -> TickOutcome {
         TickOutcome {
-            fragment: self.decoded_text.clone(),
+            fragment: self.decoded_text[..self.sent_text].to_owned(),
             is_reasoning: self.seed_is_reasoning,
             finished: self.finished_at_seed(),
         }
+    }
+
+    /// What `visible_until_stop` held back, once no stop can follow.
+    fn unsent_text(&mut self) -> String {
+        let text = self.decoded_text[self.sent_text..].to_owned();
+        self.sent_text = self.decoded_text.len();
+        text
     }
 
     /// Advance this slot by exactly one decode token — mirror of the serial
@@ -8174,7 +8195,7 @@ impl Gemma4DecodeState {
                 }
             }
             return Ok(TickOutcome {
-                fragment,
+                fragment: self.unsent_text(),
                 is_reasoning,
                 finished: true,
             });
@@ -8204,12 +8225,14 @@ impl Gemma4DecodeState {
                 }
             }
         }
-        // stop-string (serial ref 9254-9258): the matched suffix is stripped
-        // from decoded_text; the just-emitted fragment is still surfaced (the
-        // serial ref pushes it before the stop check, identical here).
-        if hit_stop_string(&self.decoded_text, &self.stop_strings) {
+        // Neither a stop string nor an ending that may become one is shown.
+        let (mut fragment, stopped) = super::token_text::visible_until_stop(
+            &mut self.decoded_text,
+            &mut self.sent_text,
+            &self.stop_strings,
+        );
+        if stopped {
             self.finish_reason = "stop";
-            strip_trailing_stop(&mut self.decoded_text, &self.stop_strings);
             self.text_decoder.discard();
             return Ok(TickOutcome {
                 fragment,
@@ -8224,6 +8247,7 @@ impl Gemma4DecodeState {
         // ref behavior is the reference).
         if self.grammar_runtime.as_ref().is_some_and(|rt| rt.is_dead()) {
             self.finish_reason = "stop";
+            fragment.push_str(&self.unsent_text());
             self.generated_tokens.pop();
             self.decoded_text = loaded
                 .tokenizer
@@ -8242,6 +8266,9 @@ impl Gemma4DecodeState {
         // `generated_tokens.len()` tokens total. Finish when we reach the
         // bound so finish_reason stays "length".
         let finished = self.generated_tokens.len() >= self.max_decode_tokens;
+        if finished {
+            fragment.push_str(&self.unsent_text());
+        }
         Ok(TickOutcome {
             fragment,
             is_reasoning,
@@ -26519,7 +26546,9 @@ fn generate_once_with_soft_tokens(
     // Early EOS check on the prefill-emitted first token.
     if loaded.is_generation_stop_token(next_token) {
         finish_reason = "stop";
-    } else if hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
     } else {
         for _ in 1..max_tokens {
@@ -26619,12 +26648,11 @@ fn generate_once_with_soft_tokens(
                     }
                 }
             }
-            if hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
                 // Strip the stop string from the returned text (OpenAI
                 // convention per ADR-005 "Stop-sequence stripping from
                 // returned text").
-                strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }
@@ -27374,9 +27402,10 @@ fn generate_gemma4_once_slot_aware(
         // token (mirror of generate_once at engine.rs:7728-7732).
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
-        } else if hit_stop_string(&decoded_text, &params.stop_strings) {
+            decoded_text.clear();
+            text_decoder.discard();
+        } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
             finish_reason = "stop";
-            strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         } else {
             generated_tokens.push(next_token);
             for _ in 1..max_decode_tokens {
@@ -27477,9 +27506,8 @@ fn generate_gemma4_once_slot_aware(
                         }
                     }
                 }
-                if hit_stop_string(&decoded_text, &params.stop_strings) {
+                if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                     finish_reason = "stop";
-                    strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                     text_decoder.discard();
                     break;
                 }
@@ -28282,10 +28310,20 @@ fn generate_stream_gemma4_once_slot_aware(
             let mut completion_token_count: usize = 0;
             let mut finish_reason: &'static str = "length";
             let mut decoded_running = String::new();
+            let mut sent_text = 0;
             let mut text_decoder = super::token_text::TokenTextDecoder::default();
 
             let first_fragment = text_decoder.push(&loaded.tokenizer, next_token);
-            decoded_running.push_str(&first_fragment);
+            if loaded.is_generation_stop_token(next_token) {
+                text_decoder.discard();
+            } else {
+                decoded_running.push_str(&first_fragment);
+            }
+            let (first_fragment, stopped) = super::token_text::visible_until_stop(
+                &mut decoded_running,
+                &mut sent_text,
+                &params.stop_strings,
+            );
             if emit_fragment(
                 &event_sink,
                 &mut reason_splitter,
@@ -28311,8 +28349,9 @@ fn generate_stream_gemma4_once_slot_aware(
             let mut decode_err: Option<anyhow::Error> = None;
             if loaded.is_generation_stop_token(next_token) {
                 finish_reason = "stop";
-            } else if hit_stop_string(&decoded_running, &params.stop_strings) {
+            } else if stopped {
                 finish_reason = "stop";
+                text_decoder.discard();
             } else {
                 generated_tokens.push(next_token);
                 for _ in 1..max_decode_tokens {
@@ -28419,6 +28458,11 @@ fn generate_stream_gemma4_once_slot_aware(
                     generated_tokens.push(next_token);
                     let fragment = text_decoder.push(&loaded.tokenizer, next_token);
                     decoded_running.push_str(&fragment);
+                    let (fragment, stopped) = super::token_text::visible_until_stop(
+                        &mut decoded_running,
+                        &mut sent_text,
+                        &params.stop_strings,
+                    );
                     if emit_fragment(
                         &event_sink,
                         &mut reason_splitter,
@@ -28443,7 +28487,7 @@ fn generate_stream_gemma4_once_slot_aware(
                     }
                     completion_token_count += 1;
 
-                    if hit_stop_string(&decoded_running, &params.stop_strings) {
+                    if stopped {
                         finish_reason = "stop";
                         text_decoder.discard();
                         break;
@@ -28456,9 +28500,9 @@ fn generate_stream_gemma4_once_slot_aware(
                 }
             }
             // Flush an incomplete UTF-8 tail held back at EOS / max_tokens.
-            let tail = text_decoder.finish();
+            decoded_running.push_str(&text_decoder.finish());
+            let tail = &decoded_running[sent_text..];
             if !tail.is_empty() {
-                decoded_running.push_str(&tail);
                 if emit_fragment(
                     &event_sink,
                     &mut reason_splitter,
@@ -28468,7 +28512,7 @@ fn generate_stream_gemma4_once_slot_aware(
                     &mut saw_tool_call,
                     &mut tool_call_emitter,
                     &mut grammar_runtime,
-                    &tail,
+                    tail,
                     registration,
                 )
                 .is_err()
@@ -29259,9 +29303,10 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
 
         if loaded.is_generation_stop_token(next_token) {
             finish_reason = "stop";
-        } else if hit_stop_string(&decoded_text, &params.stop_strings) {
+            decoded_text.clear();
+            text_decoder.discard();
+        } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
             finish_reason = "stop";
-            strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         } else {
             generated_tokens.push(next_token);
             for _ in 1..max_decode_tokens {
@@ -29360,9 +29405,8 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
                         }
                     }
                 }
-                if hit_stop_string(&decoded_text, &params.stop_strings) {
+                if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                     finish_reason = "stop";
-                    strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                     text_decoder.discard();
                     break;
                 }
@@ -31914,11 +31958,18 @@ fn generate_stream_once(
     let mut physical_decode_writes: usize = 0;
 
     // Emit prefill-produced first token:
+    let mut sent_text = 0;
+    let mut stopped = false;
     let mut text_decoder = super::token_text::TokenTextDecoder::default();
-    let first_text = text_decoder.push(&loaded.tokenizer, next_token);
+    let mut first_text = text_decoder.push(&loaded.tokenizer, next_token);
     let mut is_eos_first = loaded.is_generation_stop_token(next_token);
     if !is_eos_first && !first_text.is_empty() {
         accumulated_text.push_str(&first_text);
+        (first_text, stopped) = super::token_text::visible_until_stop(
+            &mut accumulated_text,
+            &mut sent_text,
+            &params.stop_strings,
+        );
         if emit_fragment(
             &mut splitter,
             &mut tool_splitter,
@@ -31943,9 +31994,10 @@ fn generate_stream_once(
     }
     if is_eos_first {
         finish_reason = "stop";
-    } else if hit_stop_string(&accumulated_text, &params.stop_strings) {
+    } else if stopped {
         finish_reason = "stop";
         is_eos_first = true;
+        text_decoder.discard();
     }
 
     if !is_eos_first {
@@ -32035,6 +32087,11 @@ fn generate_stream_once(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&loaded.tokenizer, next_token);
             accumulated_text.push_str(&fragment);
+            let (fragment, stopped) = super::token_text::visible_until_stop(
+                &mut accumulated_text,
+                &mut sent_text,
+                &params.stop_strings,
+            );
             if emit_fragment(
                 &mut splitter,
                 &mut tool_splitter,
@@ -32055,7 +32112,7 @@ fn generate_stream_once(
             if splitter.as_ref().map(|s| s.in_reasoning()).unwrap_or(false) {
                 reasoning_token_count += 1;
             }
-            if hit_stop_string(&accumulated_text, &params.stop_strings) {
+            if stopped {
                 finish_reason = "stop";
                 text_decoder.discard();
                 break;
@@ -32063,9 +32120,9 @@ fn generate_stream_once(
         }
     }
     // Flush an incomplete UTF-8 tail held back at EOS / max_tokens.
-    let tail = text_decoder.finish();
+    accumulated_text.push_str(&text_decoder.finish());
+    let tail = &accumulated_text[sent_text..];
     if !tail.is_empty() {
-        accumulated_text.push_str(&tail);
         if emit_fragment(
             &mut splitter,
             &mut tool_splitter,
@@ -32075,7 +32132,7 @@ fn generate_stream_once(
             &mut tool_call_emitter,
             &mut grammar_runtime,
             events,
-            &tail,
+            tail,
             registration,
         )
         .is_err()
@@ -32366,25 +32423,6 @@ fn generate_stream_once(
     Ok(SerialStreamEnd::TerminalSent)
 }
 
-fn hit_stop_string(text: &str, stops: &[String]) -> bool {
-    if stops.is_empty() {
-        return false;
-    }
-    stops
-        .iter()
-        .any(|s| !s.is_empty() && text.ends_with(s.as_str()))
-}
-
-fn strip_trailing_stop(text: &mut String, stops: &[String]) {
-    for s in stops {
-        if !s.is_empty() && text.ends_with(s) {
-            let new_len = text.len() - s.len();
-            text.truncate(new_len);
-            return;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tokenizer + chat-template helpers usable from handlers
 // ---------------------------------------------------------------------------
@@ -32420,7 +32458,7 @@ pub fn render_chat_prompt(
 /// Decision 4). `enable_thinking` is deliberately absent: kwargs may
 /// override it (peer parity) — the merge order below makes kwargs
 /// win every collision that survives this validation.
-const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
+pub(super) const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
     "messages",
     "tools",
     "add_generation_prompt",
@@ -34709,11 +34747,6 @@ mod tests {
         assert!(p.stop_strings.is_empty());
     }
 
-    #[test]
-    fn hit_stop_string_empty_stops_is_false() {
-        assert!(!hit_stop_string("anything", &[]));
-    }
-
     // -----------------------------------------------------------------
     // "gemma-hybrid-lcp" (2026-08-03) — build_gemma_lcp_payload
     // -----------------------------------------------------------------
@@ -34820,36 +34853,6 @@ mod tests {
             build_gemma_lcp_payload(dense, Some(hybrid)).is_none(),
             "layer-count mismatch must skip the store (never pair wrong legs)"
         );
-    }
-
-    #[test]
-    fn hit_stop_string_matches_trailing() {
-        let stops = vec!["END".to_string()];
-        assert!(hit_stop_string("blah END", &stops));
-        assert!(!hit_stop_string("END blah", &stops));
-        assert!(!hit_stop_string("blah", &stops));
-    }
-
-    #[test]
-    fn hit_stop_string_ignores_empty_stop() {
-        let stops = vec!["".to_string(), "END".to_string()];
-        // Empty strings should not cause false positives.
-        assert!(!hit_stop_string("blah", &stops));
-        assert!(hit_stop_string("blah END", &stops));
-    }
-
-    #[test]
-    fn strip_trailing_stop_removes_suffix() {
-        let mut s = String::from("hello END");
-        strip_trailing_stop(&mut s, &["END".to_string()]);
-        assert_eq!(s, "hello ");
-    }
-
-    #[test]
-    fn strip_trailing_stop_no_match_leaves_unchanged() {
-        let mut s = String::from("hello");
-        strip_trailing_stop(&mut s, &["END".to_string()]);
-        assert_eq!(s, "hello");
     }
 
     #[test]
@@ -55921,7 +55924,7 @@ mod adr040_phase_b_iter_b4c_kernel_iter2_decode_a_gemma4_tests {
 //                     + `mask_invalid_tokens` + `accept_bytes` calls
 //                     present in body.  Grammar IS applicable to
 //                     Gemma 4 (NOT N/A).
-//   H132 (skip-mode): GenerateStream orchestrator `hit_stop_string` +
+//   H132 (skip-mode): GenerateStream orchestrator `visible_until_stop` +
 //                     stop_strings handling present in body.
 //   H133 (skip-mode): Generate orchestrator `sample_token_with_logprob`
 //                     present in body; GenerationResult.logprobs is
@@ -56021,7 +56024,7 @@ mod adr040_phase_b_iter_b4c_kernel_iter2_decode_c_gemma4_tests {
     }
 
     /// **H132 (skip-mode)** — GenerateStream orchestrator stop_strings
-    /// handling landed.  The streaming arm calls `hit_stop_string`
+    /// handling landed.  The streaming arm calls `visible_until_stop`
     /// against `params.stop_strings` and breaks the decode loop on
     /// match.
     #[test]
@@ -56042,11 +56045,11 @@ mod adr040_phase_b_iter_b4c_kernel_iter2_decode_c_gemma4_tests {
              typed-error label `{old_label}`. iter-2-decode-C did not \
              wire the streaming sampler/stop-strings/grammar surface."
         );
-        // (b) hit_stop_string + params.stop_strings present in body.
+        // (b) visible_until_stop + params.stop_strings present in body.
         assert!(
-            fn_window.contains("hit_stop_string("),
+            fn_window.contains("visible_until_stop("),
             "H132 FALSIFIED: GenerateStream orchestrator body does NOT \
-             call `hit_stop_string`. Stop-string termination broken \
+             call `visible_until_stop`. Stop-string termination broken \
              at SlotId(N>0) — clients setting stop_strings would \
              never see early-stop semantics."
         );

@@ -435,7 +435,7 @@ fn write_job(
     let size = job.bytes.len() as u64;
     if budget_bytes != 0 && size > budget_bytes {
         WARNING.failed(&format_args!(
-            "it takes {} MiB and the limit is {} MiB (--kv-persist-budget)",
+            "it takes {} MiB and the limit is {} MiB; raise --kv-persist-budget",
             size.div_ceil(1 << 20),
             budget_bytes >> 20
         ));
@@ -525,6 +525,11 @@ fn enforce_budget(
     let entries = models
         .flatten()
         .filter(|model| model.file_name().to_string_lossy().starts_with("ds4-"))
+        // Of the other models, none through a symbolic link: it may lead out of
+        // the directory.
+        .filter(|model| {
+            model.path() == model_dir || model.file_type().is_ok_and(|kind| kind.is_dir())
+        })
         .filter_map(|model| fs::read_dir(model.path()).ok())
         .flat_map(|files| files.flatten());
     for entry in entries {

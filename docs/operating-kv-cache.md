@@ -100,8 +100,17 @@ The start line shows the limit in force:
 Saved conversations: /var/cache/hf2q/kv-persist, up to 64.0 GiB (default; change it with --kv-persist-budget)
 ```
 
-The limit counts per model family. The oldest conversations go first, and one
-that alone exceeds the limit is not saved. When a save fails, for example on a
+Gemma 4 saves nothing yet with the default scheduler.
+Qwen 3.5, 3.6 and 3.8 save a conversation once it has been quiet for 2 seconds,
+about every ten minutes when it never is, and at a normal stop. If hf2q is
+killed, what came after the last save is read again; after going back to an
+earlier message, the whole conversation is, until the next save. A stop waits up
+to 30 seconds for the disk and says when that was not enough. Another fine-tune,
+GLP file or dose starts cold.
+The limit counts per model family. Older conversations go first; one that
+alone exceeds the limit cannot be fully continued after a restart. Qwen4 never
+removes a conversation that still has a slot; when these alone fill the limit, a
+new one is not saved and the log says so. When a save fails, for example on a
 full disk, serving continues in memory with one warning. The former
 `HF2Q_KV_PERSIST_BUDGET_BYTES` production readers are removed.
 
@@ -329,7 +338,7 @@ emit sites in `src/`): `hf2q_kv_cache_bytes_on_disk{model_fingerprint}`,
 | (default) | `ADR-017 C.1: registered StubGemma4Spill for operator --model` | `src/serve/mod.rs:1820-1824` | the C.1 stub is registered (functionally inert until factory substitutes) |
 | (default) | `ADR-017 B-dense.2: registered Gemma4DenseSpillFactory ...` | `src/serve/mod.rs:1870-1875` | the lazy factory is registered; substitution happens at first load |
 | (default) | `ADR-017 C.1: kv-persist spiller substrate wired into HotSwapManager` | `src/serve/mod.rs:1914-1917` | substrate replaced AppState's NoopKvSpiller-backed manager |
-| `hf2q::kv_persist::writer` | `kv_persist writer: write_block_sync failed; continuing` | `src/serve/kv_persist/writer.rs:187-192` | a single block write failed; fields: `error`, `block_hash`. Writer continues with next job. |
+| `hf2q::kv_persist::writer` | `conversation not saved to disk: ...` | `src/serve/kv_persist/writer.rs` | a save failed; said once until a save works again. Serving continues in memory. |
 
 There are no `tracing` emissions from `loader_wrapper.rs`, `registry.rs`,
 or `families/gemma4_dense.rs` at this commit (verified by grep).
