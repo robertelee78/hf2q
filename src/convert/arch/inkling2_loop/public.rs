@@ -319,7 +319,7 @@ fn again(root: &Path, origin: Option<&str>, quant: &str, output: &Path, text_onl
         })
         .unwrap_or_default();
     format!(
-        "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert {} --quant {quant} -o {}{}",
+        "hf2q convert {} --quant {quant} -o {}{}",
         quote(origin.map_or_else(|| root.display().to_string(), str::to_owned)),
         quote(output.with_file_name(format!("{free}.gguf")).display().to_string()),
         if text_only { " --text-only" } else { "" },

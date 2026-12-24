@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Qwen4-35B-A3B: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, video, tool calls, drafting, `--glp`, `hf2q chat` and a cache that survives a restart. On Macs with less memory, such as 48 or 64 GB, it first shortens the context and then starts without pictures, and says how much memory they need. That was tried on a larger Mac that reported 48 GB, not on a small one.
-- Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. It runs without a drafter for now.
+- Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. It runs without a drafter for now. `hf2q convert` also writes the source's own drafter, as `dspark-NAME.gguf`. If the drafter cannot be downloaded or read, the model is still written, and the last line gives the reason and the command to try again.
 
 ### Changed
 
@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--kv-persist` has a disk limit now. Without `--kv-persist-budget`, hf2q keeps at most 64 GiB per model family, and at most half of the free space plus what the directory already holds. A larger directory is trimmed, older conversations first. `--kv-persist-budget 0` keeps everything.
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
+- Qwen4 picks sampled tokens faster, and picks the same ones as before. In an omp coding task on an M5 Ultra, one agent went from about 75 to 80 tokens per second and four agents together from about 138 to 155.
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
 - A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
