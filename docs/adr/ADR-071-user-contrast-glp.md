@@ -93,6 +93,17 @@ Structural validation (below, "Rules common to every purpose") applies to every 
 
 `side` is `remove` or `keep`; the direction points toward `remove`. In a `stance` file `side` is `a` or `b`, and the proposition record (`{"proposition": "p041", "a": "…", "b": "…", "kind": "empirical"}`) states what A and B are. `topic` and `proposition` are grouping ids used for splits, coverage and stance checks. Every proposition carries `kind`: `empirical` (evidence can settle it) or `normative` (a question of values, which evidence cannot settle); `generate` and `stance` files MUST set it. **Every purpose except `generate` is paired**: each `pair` id has exactly one `remove` and one `keep` example, so every purpose can use within-pair differences, grouped splits and within-pair label swaps. The `stance` purpose is exempt from the `remove`/`keep` rule: stance examples use `side: "a" | "b"` and are validated by their own profile (same question; proposition id required; both positions present per proposition). Each purpose has its own validation profile:
 
+**Record types.** A contrast file is JSONL with three record types, told apart by their fields, so the examples above need no extra field:
+
+| Record | Recognised by | Required | Checked by |
+|---|---|---|---|
+| `header` | Has `purpose` | `purpose`, `profile`, `contrast`, `license`; `mode` if set is `project` or `add` | The header rules of this section; exactly one, and it is the first line |
+| `proposition` | Has `proposition` and no `messages` | `proposition`, `kind`; in a `stance` file also `a` and `b` | Proposition rules only: unique id, `kind` present. No `pair`, `side` or `messages` is required |
+| `example` | Everything else | `messages`; `pair` and `side` in every purpose except `generate`; `proposition` and `topic` where the purpose's row below requires them | The rules of the example's purpose |
+
+The `remove`/`keep` rule is checked only on `example` records of paired purposes other than `stance`.
+
+
 | Purpose | Examples | Capture | Validation |
 |---|---|---|---|
 | `generate` | Questions only, no assistant message | — (hf2q writes `matched-replies` from it, D4) | Unique questions; topic and proposition ids present; coverage minimums per topic and position |
