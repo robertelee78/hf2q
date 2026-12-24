@@ -56,6 +56,8 @@ pub(crate) fn split_name(filename: &str) -> Option<(&str, usize, usize)> {
             .bytes()
             .chain(count.bytes())
             .all(|b| b.is_ascii_digit())
+        // "-00001-of-00001" is one whole file, not a set.
+        || (ordinal == "00001" && count == "00001")
     {
         return None;
     }

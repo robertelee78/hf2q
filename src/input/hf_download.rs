@@ -3250,13 +3250,7 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
         );
     }
     let stem = basename.strip_suffix(".gguf").unwrap_or(basename);
-    if stem.rsplit_once("-of-").is_some_and(|(left, right)| {
-        left.rsplit('-')
-            .next()
-            .is_some_and(|part| part.len() == 5 && part.bytes().all(|byte| byte.is_ascii_digit()))
-            && right.len() == 5
-            && right.bytes().all(|byte| byte.is_ascii_digit())
-    }) {
+    if gguf_set::split_name(basename).is_some() {
         return (
             "text_model",
             infer_filename_quant(stem),
@@ -3268,6 +3262,7 @@ pub(crate) fn classify_hub_gguf(filename: &str) -> (&'static str, Option<String>
 }
 
 fn infer_filename_quant(stem: &str) -> Option<String> {
+    let stem = stem.strip_suffix("-00001-of-00001").unwrap_or(stem);
     ["q2_k", "q3_k_m", "q4_k_m", "q5_k_m", "q6_k", "q8_0"]
         .into_iter()
         .find(|quant| stem.ends_with(quant))
