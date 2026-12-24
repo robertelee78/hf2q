@@ -1238,7 +1238,7 @@ pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
             }
         };
         let pipeline_out = crate::inference::vision::pipeline::run_vit_forward(
-            std::slice::from_ref(&preprocessed_input),
+            &preprocessed_input,
             mmproj,
             mlx_w.hidden_size,
         )
