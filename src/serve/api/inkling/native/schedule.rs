@@ -14,7 +14,6 @@ use pictures::{Pictures, Step};
 use std::{io::Write, task::Poll};
 
 mod cohort;
-mod drafting;
 mod pictures;
 
 // Of a prompt piece, attention, FFN and head count as separate stages even when
@@ -45,7 +44,8 @@ struct Active<'v> {
     next: Option<u32>,
     /// Guessed tokens after `next`.
     draft: Vec<u32>,
-    drafting: drafting::Speed,
+    draft_accepted: usize,
+    draft_offered: usize,
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
@@ -164,7 +164,13 @@ impl Active<'_> {
         // Before the client can send the next request.
         let answered = [&job.req.prompt[..], &decoder.generated].concat();
         decoder.vocab.tokenizer.learn(&answered, prompt_tokens);
-        self.drafting.report();
+        if self.draft_offered != 0 {
+            tracing::info!(
+                accepted = self.draft_accepted,
+                offered = self.draft_offered,
+                "Inkling draft"
+            );
+        }
         let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
@@ -360,7 +366,8 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 pending: false,
                 next: None,
                 draft: Vec::new(),
-                drafting: Default::default(),
+                draft_accepted: 0,
+                draft_offered: 0,
                 prefill: Instant::now(),
                 decode: None,
                 first: None,

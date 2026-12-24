@@ -47,22 +47,19 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         let lanes = jobs.len();
         let proposals = width(writing);
         for (a, execution, _) in &mut jobs {
-            let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
+            let count = a.draft.len().min(proposals);
             execution.target().propose(&a.draft[..count])?;
-            a.drafting.scheduled(count);
+            a.draft_offered += count;
             a.draft.clear();
         }
         let (mut targets, deliveries): (Vec<_>, Vec<_>) = jobs
             .iter_mut()
             .map(|(a, execution, _)| (execution.target(), &a.job.delivery))
             .unzip();
-        let target_start = Instant::now();
         let outcomes = graph::step(&mut targets, &mut |i| {
             deliveries[i].cancelled() || self.stopping.load(Relaxed)
         })?;
-        let target_elapsed = target_start.elapsed();
         for ((mut a, execution, before), outcome) in jobs.into_iter().zip(outcomes) {
-            a.drafting.target(target_elapsed, lanes);
             let mut service = Service::decode(start, before, lanes);
             let row = match outcome {
                 graph::Outcome::Done(row) => Poll::Ready(row),
@@ -78,11 +75,6 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         for handle in group {
             self.follow(handle)?;
         }
-        for handle in group {
-            if let Some((a, _)) = &mut self.lanes[handle.slot_id.0 as usize].active {
-                a.drafting.finish_window();
-            }
-        }
         self.draft(group, writing)
     }
 
@@ -97,23 +89,17 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         let each = width(writing);
         let mut requests = Vec::with_capacity(active);
-        let mut speeds = Vec::with_capacity(active);
         for lane in &mut self.lanes {
             let Some((a, execution)) = &mut lane.active else { continue; };
             let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else { continue; };
-            let count = a.decoder.draft_limit(
-                &a.job.req,
-                a.drafting.limit(each, active),
-            );
+            let count = a.decoder.draft_limit(&a.job.req, each);
             requests.push(draft::Request {
                 target: execution.target(),
                 anchor,
                 count,
                 tokens: &mut a.draft,
             });
-            speeds.push(&mut a.drafting);
         }
-        let started = Instant::now();
         if let Err(error) = draft::propose(&mut requests) {
             // One encoder may have advanced several private histories before
             // failing. None of them, or their partially read proposals, survive.
@@ -122,10 +108,6 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 request.count = 0;
                 request.target.disable_drafts(&error);
             }
-        }
-        let elapsed = started.elapsed();
-        for (request, speed) in requests.iter().zip(speeds) {
-            speed.drafted(elapsed, request.tokens.len());
         }
         Ok(())
     }
@@ -145,7 +127,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 *active = Some((a, execution));
                 return Ok(());
             };
-            a.drafting.accepted(start.elapsed());
+            a.draft_accepted += 1;
             a.next = None;
             let service = Service::decode(start, before, 0);
             self.complete(a, execution, Poll::Ready(Some(row)), service)?;
