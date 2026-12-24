@@ -49,20 +49,20 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
             .finish(&mut |_| ())?;
         }
         let path = download_file(&repo, &plan.repository, &plan.revision, name, None)?;
-        if verify_shard(&plan.repository, &plan.revision, &path, record).is_err() {
-            // Gone from the cache, or the next try would find it again.
+        if let Err(error) = verify_shard(&plan.repository, &plan.revision, &path, record) {
             let actual = StableRegularFile::open_operator_path_exact(&path, record.bytes)
                 .ok()
                 .flatten()
-                .and_then(|mut file| file.sha256().ok().flatten())
-                .unwrap_or_default();
-            let removed = discard_corrupt_blob(&path, &actual);
-            return Err(DownloadError::DownloadFailed {
-                reason: format!(
-                    "`{name}` does not match the Hub's checksum{}",
-                    if removed { "; the damaged copy was removed from the cache" } else { "" }
-                ),
-            });
+                .and_then(|mut file| file.sha256().ok().flatten());
+            // Gone from the cache, or the next try would find it again.
+            if actual.is_some_and(|actual| discard_corrupt_blob(&path, &actual)) {
+                return Err(DownloadError::DownloadFailed {
+                    reason: format!(
+                        "`{name}` does not match the Hub's checksum; the damaged copy was removed from the cache"
+                    ),
+                });
+            }
+            return Err(error);
         }
         bind_snapshot_parent(&mut folder, &path, name, &plan.revision)?;
     }

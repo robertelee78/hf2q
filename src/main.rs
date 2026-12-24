@@ -639,7 +639,8 @@ fn convert_own_download(
             .map_err(AppError::Input)
     };
     let bytes = convert(prepared.path(), plan.drafter_problem.as_deref(), true)?;
-    let missing = plan.uncached_source_bytes().map_err(|error| AppError::Conversion(error.into()))?;
+    let missing = plan.uncached_source_bytes().map_err(|error| AppError::Conversion(error.into()))?
+        .saturating_add(plan.uncached_drafter_bytes);
     if missing == 0 {
         eprintln!("hf2q convert: every source file is already downloaded");
     } else {

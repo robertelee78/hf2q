@@ -320,6 +320,8 @@ pub struct NativeSourcePlan {
     metadata_records: Vec<ShardIntegrity>,
     weight_records: Vec<ShardIntegrity>,
     drafter_records: Vec<ShardIntegrity>,
+    /// Not part of the bytes that must fit: the drafter is an extra.
+    pub(crate) uncached_drafter_bytes: u64,
     /// Why the repository's drafter cannot be used, if that is known.
     pub(crate) drafter_problem: Option<String>,
 }
@@ -415,6 +417,7 @@ pub(crate) fn prepare_native_planning_source(
         .try_for_each(|record| write_planning_weight(&source_plan, record, &model_dir))
     {
         source_plan.drafter_problem = Some(error.to_string());
+        source_plan.uncached_drafter_bytes = 0;
     }
 
     let records = source_plan
@@ -943,7 +946,6 @@ fn resolve_native_source_plan_in(
     let (total_weight_bytes, uncached_weight_bytes) = checked_inventory_extents(
         weight_records
             .iter()
-            .chain(&drafter_records)
             .map(|(_, record, cached)| (record.bytes, *cached)),
         "native source weights",
     )?;
@@ -966,6 +968,11 @@ fn resolve_native_source_plan_in(
             .into_iter()
             .map(|(_, record, _)| record)
             .collect(),
+        uncached_drafter_bytes: drafter_records
+            .iter()
+            .filter(|(.., cached)| !cached)
+            .map(|(_, record, _)| record.bytes)
+            .sum(),
         drafter_records: drafter_records
             .into_iter()
             .map(|(_, record, _)| record)
@@ -5480,6 +5487,7 @@ pub(crate) mod tests {
             metadata_records: Vec::new(),
             weight_records: Vec::new(),
             drafter_records: Vec::new(),
+            uncached_drafter_bytes: 0,
             drafter_problem: None,
         };
         assert_eq!(
