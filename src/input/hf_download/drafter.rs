@@ -62,7 +62,7 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
                     ),
                 });
             }
-            return Err(error);
+            return Err(error.into());
         }
         bind_snapshot_parent(&mut folder, &path, name, &plan.revision)?;
     }
