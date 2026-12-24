@@ -397,6 +397,7 @@ pub(crate) fn serve_public(
                     _ = stopped => (),
                 }
                 stop_on_signal.store(true, Relaxed);
+                tokio::spawn(crate::serve::quit_when_asked_again());
             })
             .await;
         stop.store(true, Relaxed);
