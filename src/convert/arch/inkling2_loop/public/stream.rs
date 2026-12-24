@@ -37,6 +37,12 @@ impl Reader<'_> {
         Ok(())
     }
 
+    fn bf16(&self, name: &str, first: usize, count: usize) -> Result<Vec<f32>> {
+        let mut values = vec![0.; count];
+        self.values(name, Dtype::BF16, first, &mut vec![0; 2 * count], &mut values)?;
+        Ok(values)
+    }
+
     fn factors(&self, name: &str, experts: usize) -> Result<Vec<ExpertCodec>> {
         let mut raw = vec![0; experts * 4];
         self.0.read(&format!("{name}_amax"), 0, &mut raw)?;
@@ -66,7 +72,7 @@ fn emit_values(
         GgmlType::F32 => {
             writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?
         }
-        // Only for BF16 sources, whose values come back exactly.
+        // Values of a BF16 source come back exactly.
         GgmlType::BF16 => {
             let bytes = values
                 .iter()
@@ -90,12 +96,14 @@ fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
 pub(super) fn stream(
     entries: &[Entry<'_>],
     shards: &Shards,
+    model: &Shards,
     writer: &mut GgufWriter<File>,
 ) -> Result<()> {
     let reader = Reader(shards);
     for (index, entry) in entries.iter().enumerate() {
         eprintln!("hf2q convert: {} {:?}", entry.name, entry.kind);
         writer.begin_tensor_payload(index)?;
+        let model = Reader(model);
         match entry.source {
             Source::Dense {
                 name,
@@ -128,11 +136,76 @@ pub(super) fn stream(
                     .collect::<Vec<_>>();
                 emit_values(writer, index, GgmlType::F32, values.len(), &values)?;
             }
+            Source::Model { name, dtype } => {
+                dense(&model, writer, index, entry, name, dtype, Transform::Identity)?
+            }
+            Source::Repeat { name } => {
+                let width = entry.dims[0] as usize;
+                let row = reader.bf16(name, 0, width)?;
+                let count = entry.dims[1] as usize;
+                emit_values(writer, index, entry.kind, width, &row.repeat(count))?;
+            }
+            Source::Shares { name, row } => {
+                let width = entry.dims[0] as usize;
+                let values = reader.bf16(name, row * width, width)?;
+                let peak = values.iter().copied().fold(f32::MIN, f32::max);
+                let shares = values.iter().map(|value| (value - peak).exp()).collect::<Vec<_>>();
+                let total = shares.iter().sum::<f32>();
+                let shares = shares.iter().map(|share| share / total).collect::<Vec<_>>();
+                emit_values(writer, index, entry.kind, width, &shares)?;
+            }
+            Source::Head { output, projection } => {
+                head(&reader, &model, writer, index, entry, output, projection)?
+            }
             Source::Expert { name, nv, split } => {
                 expert(&reader, writer, index, entry, name, nv, split)?
             }
         }
         writer.finish_tensor_payload(index)?;
+    }
+    Ok(())
+}
+
+/// Folding the two matrices once in F64 saves the drafter a pass over the
+/// model's whole output matrix for every token it proposes.
+fn head(
+    drafter: &Reader<'_>,
+    model: &Reader<'_>,
+    writer: &mut GgufWriter<File>,
+    index: usize,
+    entry: &Entry<'_>,
+    output: &str,
+    projection: &str,
+) -> Result<()> {
+    use rayon::prelude::*;
+    const HIDDEN: usize = 2304;
+    let bias = entry.dims.len() == 1;
+    let (width, rows) = if bias {
+        (1, entry.dims[0] as usize)
+    } else {
+        (entry.dims[0] as usize, entry.dims[1] as usize)
+    };
+    let projection = drafter.bf16(projection, 0, HIDDEN * width)?;
+    let projection = projection.iter().map(|&value| f64::from(value)).collect::<Vec<_>>();
+    for first in (0..rows).step_by(4096) {
+        let count = 4096.min(rows - first);
+        let source = model.bf16(output, first * HIDDEN, count * HIDDEN)?;
+        let mut folded = vec![0.0_f32; count * width];
+        folded
+            .par_chunks_mut(width)
+            .zip(source.par_chunks(HIDDEN))
+            .for_each(|(target, row)| {
+                let mut sums = vec![0.0_f64; width];
+                for (&value, weights) in row.iter().zip(projection.chunks_exact(width)) {
+                    for (sum, weight) in sums.iter_mut().zip(weights) {
+                        *sum += f64::from(value) * weight;
+                    }
+                }
+                for (target, sum) in target.iter_mut().zip(sums) {
+                    *target = sum as f32;
+                }
+            });
+        emit_values(writer, index, entry.kind, width, &folded)?;
     }
     Ok(())
 }

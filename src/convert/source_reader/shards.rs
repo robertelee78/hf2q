@@ -45,6 +45,7 @@ struct Tensor {
     shape: Vec<usize>,
 }
 
+#[derive(Default)]
 pub(crate) struct Shards {
     pub files: BTreeMap<String, StableRegularFile>,
     readers: Vec<File>,
@@ -88,15 +89,34 @@ impl Shards {
             );
             found.into_iter().collect()
         };
-        let mut shards = Self {
-            files: BTreeMap::new(),
-            readers: Vec::new(),
-            tensors: BTreeMap::new(),
-        };
+        let mut shards = Self::default();
         for name in names {
             shards.add(root, &name)?;
         }
         Ok(shards)
+    }
+
+    /// The weight files that hold a wanted tensor, whatever their names and
+    /// whether or not an index lists them; and what is wrong with a damaged one.
+    pub fn holding(root: &Path, wanted: impl Fn(&str) -> bool) -> Result<(Option<Self>, Option<anyhow::Error>)> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".safetensors") {
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        let (mut found, mut damage) = (Self::default(), None);
+        for name in names {
+            let mut one = Self::default();
+            match one.add(root, &name) {
+                Ok(()) if one.names().any(&wanted) => found.add(root, &name)?,
+                Ok(()) => {}
+                Err(error) => damage = damage.or(Some(error)),
+            }
+        }
+        Ok(((!found.files.is_empty()).then_some(found), damage))
     }
 
     /// Read one file's header. Every byte after it must belong to one tensor.
@@ -206,7 +226,11 @@ impl Shards {
         );
         self.readers[tensor.file]
             .read_exact_at(out, tensor.start + offset)
-            .with_context(|| format!("reading {name}"))
+            .with_context(|| {
+                // Files are kept in the order of their names.
+                let file = self.files.keys().nth(tensor.file).map_or("a source file", String::as_str);
+                format!("{file} is cut off or cannot be read ({name})")
+            })
     }
 
     pub fn check_stable(&self) -> Result<()> {
