@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen3.8 files that mix weight formats, as the common Q4_K_M and Unsloth files do, write faster with the drafter. On an M5 Ultra, one agent on the ggml-org Q4_K_M file went from 117 to 171 tokens per second.
 - When a picture turns drafting off for a conversation, hf2q now says so in one line.
 - Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding.
+- Bare `--glp` now works on Qwen3.8 27B files. It uses a pinned file that passed coding tasks with one and four agents.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
