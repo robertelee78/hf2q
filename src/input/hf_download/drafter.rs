@@ -32,12 +32,25 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
     let cache_dir = resolve_hf_cache_dir();
     let api = build_hub_api(&cache_dir, true)?;
     let repo = hub_model_repo(&api, &plan.repository);
-    let names = plan.drafter_records.iter().map(|record| record.filename.clone()).collect::<Vec<_>>();
-    let folder = download_selected_snapshot(
-        &repo, &plan.repository, &plan.revision, &names, &ProgressReporter::new(),
-    )?;
+    let mut folder = None;
     for record in &plan.drafter_records {
-        verify_shard(&plan.repository, &plan.revision, &folder.join(&record.filename), record)?;
+        let (name, sha256) = (record.filename.as_str(), record.sha256.as_deref());
+        // The Hub client alone would wait many minutes for a dead connection.
+        if let Some(sha256) = sha256 {
+            resume::Partial {
+                cache_dir: &cache_dir,
+                repository: &plan.repository,
+                revision: &plan.revision,
+                filename: name,
+                bytes: record.bytes,
+                sha256,
+            }
+            .finish(&mut |_| ())?;
+        }
+        let path = download_file(&repo, &plan.repository, &plan.revision, name, None)?;
+        verify_shard(&plan.repository, &plan.revision, &path, record)?;
+        bind_snapshot_parent(&mut folder, &path, name, &plan.revision)?;
     }
+    let folder = folder.expect("at least one file");
     check_snapshot_links(&folder).map_err(download_failed)
 }
