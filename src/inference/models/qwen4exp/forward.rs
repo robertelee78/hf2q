@@ -38,8 +38,13 @@ pub const EMITTED: usize = SMALL;
 /// Rows a lane can propose at once.
 pub const PROPOSALS: usize = 7;
 
-/// Tokens from the small output matrix that a draft scores exactly.
+/// Likeliest tokens of a draft. Those from the small output matrix are scored
+/// exactly.
 const NEAR: usize = 8;
+
+/// Drafting ends with the token that makes it less likely than this that all
+/// proposals hold.
+const SURE: f32 = 0.85;
 
 const QSA: usize = LAYERS / 4;
 const ATTN: [&str; 3] = [
@@ -99,7 +104,7 @@ pub struct Lane<'a> {
     /// None for prompt rows that nothing is sampled from. Otherwise how many
     /// of the last rows are proposals.
     pub proposed: Option<usize>,
-    /// How many tokens to propose for the next window.
+    /// How many tokens to propose for the next window at most.
     pub draft: usize,
 }
 
@@ -126,24 +131,33 @@ fn bytes_of(b: &B, first: usize, n: usize) -> Result<&[u8]> {
     Ok(bytemuck::cast_slice(&b.as_logical_slice::<f32>()?[first..first + n]))
 }
 
-/// The token of `near` with the largest exact score, the first among equals.
-fn rescore(full: &Lin, x: &[f32], near: &[(usize, f32)]) -> Result<usize> {
-    let mut top = (f32::NEG_INFINITY, 0);
+/// Replace the scores in `near` by exact ones.
+fn rescore(full: &Lin, x: &[f32], near: &mut [(usize, f32)]) -> Result<()> {
     let mut row = vec![0.; full.width];
-    for &(id, _) in near {
-        full.row(id, &mut row)?;
+    for (id, score) in near {
+        full.row(*id, &mut row)?;
         let mut sums = [0_f32; 16];
         for (a, b) in row.chunks_exact(16).zip(x.chunks_exact(16)) {
             for i in 0..16 {
                 sums[i] += a[i] * b[i];
             }
         }
-        let score = sums.iter().sum();
-        if score > top.0 || (score == top.0 && id < top.1) {
-            top = (score, id);
+        *score = sums.iter().sum();
+    }
+    Ok(())
+}
+
+/// The token of `near` with the largest score, the first among equals, and how
+/// likely it is among them.
+fn likeliest(near: &[(usize, f32)]) -> (usize, f32) {
+    let mut top = (0, f32::NEG_INFINITY);
+    for &(id, score) in near {
+        if score > top.1 || (score == top.1 && id < top.0) {
+            top = (id, score);
         }
     }
-    Ok(top.1)
+    let all: f32 = near.iter().map(|n| (n.1 - top.1).exp()).sum();
+    (top.0, 1.0 / all)
 }
 
 impl Graph<'_> {
@@ -462,6 +476,7 @@ impl Graph<'_> {
                     lane: i,
                     id,
                     depth,
+                    sure: 1.0,
                     row: Span { rows: 1, prefix: end - 1, ..*t },
                     token: lane.tokens[kept[i].rows - 1],
                     next_rope: cursor.next_rope,
@@ -573,12 +588,13 @@ impl Graph<'_> {
             let hidden = s.b[x.at].as_logical_slice::<f32>()?;
             for (row, l) in lead.iter_mut().enumerate() {
                 let logits = &logits[row * VOCAB..][..VOCAB];
-                let id = if self.sketch.is_some() {
+                let mut near = best(logits, NEAR);
+                if self.sketch.is_some() {
                     let x = &s.b["mixed"].as_logical_slice::<f32>()?[row * 2048..][..2048];
-                    rescore(self.head.get("output.weight")?, x, &best(logits, NEAR))?
-                } else {
-                    best(logits, 1).first().map_or(0, |b| b.0)
-                } as u32;
+                    rescore(self.head.get("output.weight")?, x, &mut near)?;
+                }
+                let (id, likely) = likeliest(&near);
+                let id = id as u32;
                 if matches!(id, IMAGE_ID | VIDEO_ID) {
                     // A placeholder without a picture is never an answer.
                     l.depth = 0;
@@ -590,7 +606,8 @@ impl Graph<'_> {
                     .context("Qwen4 draft lane")?;
                 list.push(id);
                 l.id = id;
-                l.depth -= 1;
+                l.sure *= likely;
+                l.depth = if l.sure >= SURE { l.depth - 1 } else { 0 };
                 l.row.prefix += 1;
                 l.token.rope = [l.next_rope + step; 3];
                 l.hidden.copy_from_slice(&hidden[row * 8192..][..8192]);
@@ -613,6 +630,8 @@ struct Lead {
     lane: usize,
     id: u32,
     depth: usize,
+    /// How likely all its proposals hold.
+    sure: f32,
     /// The draft row of the last kept token.
     row: Span,
     token: Token,

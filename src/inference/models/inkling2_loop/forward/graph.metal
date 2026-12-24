@@ -456,13 +456,14 @@ kernel void inkling_graph_attention(
     if (parts > 1 && tid == 0) { part[0] = peak; part[1] = total; }
 }
 
+// The mode is the number of keys in a block of the attention before it.
 kernel void inkling_graph_fold(
         constant InkRows &p [[buffer(0)]],
         device const float *scratch [[buffer(1)]], device const float *gate [[buffer(2)]],
         device float *out [[buffer(3)]],
         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
-    const uint parts = min((ig_keys(p, g.y) + IG_CHUNK - 1) / IG_CHUNK, IG_PARTS);
+    const uint parts = min((ig_keys(p, g.y) + p.mode - 1) / p.mode, IG_PARTS);
     if (parts == 1) return;
     const uint head = g.y * 24 + g.x;
     device const float *part = scratch + ulong(head) * IG_PARTS * 130;

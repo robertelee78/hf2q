@@ -20,13 +20,17 @@ mod pictures;
 // submitted together. The clock limits new work, not GPU completion time.
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
+// Beside conversations that write, reading gets this many times the time of
+// their step: a waiting agent has no text at all yet.
+const READING: u32 = 3;
 
 type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
 
 struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
     active: Option<(Active<'v>, Turn<'a, 'd>)>,
-    completed: u64,
+    /// When its last request ended, counted in requests.
+    finished: u64,
     masks: decode::MaskWorker,
 }
 
@@ -213,7 +217,7 @@ struct Owner<'a, 'd, 'v, 'f> {
     trace: &'f mut Option<File>,
     schedule: &'f mut Option<File>,
     round: u64,
-    completed: u64,
+    finished: u64,
 }
 
 struct Service {
@@ -275,7 +279,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .map(|(target, recovery)| Lane {
                 idle: Some((target, recovery)),
                 active: None,
-                completed: 0,
+                finished: 0,
                 masks: Default::default(),
             })
             .collect();
@@ -288,7 +292,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             trace,
             schedule,
             round: 0,
-            completed: 0,
+            finished: 0,
         })
     }
 
@@ -301,13 +305,13 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .lanes
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, l.completed, idle)))
+            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, l.finished, idle)))
             // Cold arrivals shouldn't evict an idle returning conversation
             // while another lane has no reusable state.
-            .max_by_key(|(i, completed, (target, recovery))| {
+            .max_by_key(|(i, finished, (target, recovery))| {
                 (
                     recovery.rank_media(target, job.session.as_deref(), &job.req.prompt, &images),
-                    std::cmp::Reverse(*completed),
+                    std::cmp::Reverse(*finished),
                     std::cmp::Reverse(*i),
                 )
             })
@@ -375,6 +379,36 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             execution,
         ));
         Ok(())
+    }
+
+    /// The waiting prompts, the one to read now first. They are read one after
+    /// the other, so that each answer begins as soon as it can. In every
+    /// second round a prompt that needs at most half as much as the oldest one
+    /// goes first, so a short follow-up does not wait for a long read.
+    /// Cancelled ones come before all: they only free their lane.
+    fn reading_order(&mut self) -> Vec<SlotHandle> {
+        let mut order = Vec::new();
+        let mut cancelled = Vec::new();
+        for handle in self.scheduler.prefill_handles_fifo() {
+            let lane = &mut self.lanes[handle.slot_id.0 as usize];
+            let Some((a, execution)) = &mut lane.active else {
+                continue;
+            };
+            if a.job.delivery.cancelled() {
+                cancelled.push(handle);
+            } else {
+                let left = a.job.req.prompt.len() - execution.target().position();
+                order.push((handle, left));
+            }
+        }
+        if self.round % 2 == 0 {
+            let shortest = (0..order.len()).min_by_key(|&i| order[i].1);
+            if let Some(i) = shortest.filter(|&i| 2 * order[i].1 <= order[0].1) {
+                order[..=i].rotate_right(1);
+            }
+        }
+        cancelled.extend(order.into_iter().map(|(handle, _)| handle));
+        cancelled
     }
 
     fn prefill(&mut self, handle: SlotHandle, cap: usize, end: Instant) -> Result<usize> {
@@ -559,19 +593,15 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             let (target, recovery) =
                 execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
             lane.idle = Some((target, recovery));
-            if a.publish {
-                self.completed += 1;
-                lane.completed = self.completed;
-            }
+            // Also a cancelled or cut answer: its conversation goes on.
+            self.finished += 1;
+            lane.finished = self.finished;
             if let Some(pictures) = &mut self.pictures {
                 pictures.cancel(handle);
             }
             self.scheduler.release(handle);
         } else {
             lane.active = Some((a, execution));
-            if prefill {
-                self.scheduler.yield_prefill_turn(handle);
-            }
         }
         Ok(())
     }
@@ -664,36 +694,28 @@ fn drive(mut owner: Owner<'_, '_, '_, '_>, jobs: &mut mpsc::Receiver<Job>) -> Re
             .scheduler
             .step()
             .map_err(|e| anyhow::anyhow!("Inkling schedule failed: {e:?}"))?;
-        let (decoders, prefill) = match step {
+        let (decoders, reading) = match step {
             SchedulerStep::Idle => continue,
-            SchedulerStep::Prefill { handle, n_tokens } => (Vec::new(), Some((handle, n_tokens))),
-            SchedulerStep::Decode { handles } => (handles, None),
-            SchedulerStep::Mixed {
-                prefill,
-                n_prefill_tokens,
-                decode_handles,
-            } => (decode_handles, Some((prefill, n_prefill_tokens))),
+            SchedulerStep::Prefill { .. } => (Vec::new(), true),
+            SchedulerStep::Decode { handles } => (handles, false),
+            SchedulerStep::Mixed { decode_handles, .. } => (decode_handles, true),
         };
         owner.round += 1;
         let start = Instant::now();
         owner.decode(&decoders)?;
-        if let Some(first) = prefill {
-            let fifo = owner.scheduler.prefill_quanta_fifo();
-            ensure!(fifo.first() == Some(&first), "Inkling prefill order drift");
-            // Beside conversations that write, prompts get as long as the
-            // tokens before them took, so neither waits long for the other.
+        if reading {
             let writing = !decoders.is_empty();
-            let end = Instant::now() + if writing { start.elapsed() } else { QUANTUM };
-            let mut left = STAGES;
-            let width = fifo.len();
-            for (h, _) in fifo {
-                if Instant::now() >= end {
+            let time = if writing { READING * start.elapsed() } else { QUANTUM };
+            let end = Instant::now() + time;
+            let mut read = 0;
+            for handle in owner.reading_order() {
+                read = owner.prefill(handle, STAGES, end)?;
+                // Without a stage it was cancelled or waits for a picture.
+                if read != 0 {
                     break;
                 }
-                let cap = if width > 1 { 1 } else { left };
-                left -= owner.prefill(h, cap, end)?;
             }
-            if left == STAGES && !writing {
+            if read == 0 && !writing {
                 // Only a picture file that is being decoded.
                 std::thread::sleep(Duration::from_millis(1));
             }

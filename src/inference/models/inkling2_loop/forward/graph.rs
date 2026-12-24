@@ -14,7 +14,10 @@ use crate::arch::entries::inkling2_loop::TAPS;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::{
     metal::{ComputePipelineState, MTLSize},
-    ops::encode_helpers::{as_bytes, KernelArg},
+    ops::{
+        encode_helpers::{as_bytes, KernelArg},
+        flash_attn_prefill_tensor::flash_attn_prefill_tensor_available,
+    },
     CommandEncoder,
 };
 
@@ -35,6 +38,11 @@ const FRESH: usize = 4 * KV + 2 * WIDTH;
 const PLANES: usize = 8 + 3;
 /// Parts of a long attention, as in the shader.
 const PARTS: usize = 128;
+/// Keys of a block in that attention, without and with the tensor units.
+const CHUNK: usize = 1024;
+const HISTORY: usize = 256;
+/// Rows of a tensor block. They are read whole, filled or not.
+const BLOCK: usize = 8;
 /// Groups that score the keys of one head in a local window, as in the shader.
 const SHARES: usize = 16;
 const KV: usize = 1024;
@@ -111,6 +119,63 @@ impl Rows {
     }
 }
 
+fn dispatch<P: bytemuck::Pod>(
+    e: &mut CommandEncoder,
+    kernel: &ComputePipelineState,
+    threads: u64,
+    params: &P,
+    buffers: &[&MlxBuffer],
+    groups: [usize; 3],
+) {
+    let mut args: [_; 25] = std::array::from_fn(|_| (0, KernelArg::Bytes(as_bytes(params))));
+    for (i, buffer) in buffers.iter().enumerate() {
+        args[i + 1] = (i as u64 + 1, KernelArg::Buffer(buffer));
+    }
+    let [x, y, z] = groups.map(|n| n as u64);
+    e.encode_threadgroups_with_args(
+        kernel,
+        &args[..=buffers.len()],
+        MTLSize::new(x, y, z),
+        MTLSize::new(threads, 1, 1),
+    );
+}
+
+/// The global attention on the GPU's tensor units, for a host that has them.
+fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Result<Option<ComputePipelineState>> {
+    const NAME: &str = "inkling_graph_history";
+    const HISTORY_SHADER: &str = concat!(
+        "#include <metal_stdlib>\n#include <metal_tensor>\n",
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n",
+        include_str!("graph.metal"),
+        include_str!("history.metal"),
+    );
+    const _: () = assert!(ROWS <= BLOCK);
+    if !flash_attn_prefill_tensor_available(r, d, 256)? {
+        return Ok(None);
+    }
+    let build = |r: &mut KernelRegistry| -> Result<ComputePipelineState> {
+        r.try_register_source(NAME, HISTORY_SHADER)?;
+        let kernel = r.get_pipeline(NAME, d.metal_device())?;
+        ensure!(
+            kernel.thread_execution_width() == 32
+                && kernel.max_total_threads_per_threadgroup() >= 96
+                && kernel.static_threadgroup_memory_length()
+                    <= d.metal_device().max_threadgroup_memory_length(),
+            "{NAME} does not fit this GPU"
+        );
+        Ok(kernel.clone())
+    };
+    match build(r) {
+        Ok(kernel) => Ok(Some(kernel)),
+        Err(error) => {
+            eprintln!(
+                "Inkling: long conversations are written slowly here, the fast kernel does not build: {error:#}"
+            );
+            Ok(None)
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Depth {
@@ -150,6 +215,7 @@ enum Finish {
 pub(super) struct Graph {
     rows: usize,
     kernels: Vec<ComputePipelineState>,
+    history: Option<ComputePipelineState>,
     planes: Vec<MlxBuffer>,
     /// Inputs of the three attention paths, or of the experts.
     inputs: MlxBuffer,
@@ -214,7 +280,8 @@ impl Graph {
             ]
             .map(|n| n * rows),
         );
-        sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 3072 * 2, 24 * 16 * 2].map(|n| n * rows));
+        sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 24 * 16 * 2].map(|n| n * rows));
+        sizes.push((rows + BLOCK) * 3072 * 2);
         // The drafter borrows this one buffer for its eight-row attention.
         sizes.push(8 * 24 * PARTS * 130 * 4);
         sizes.extend([3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
@@ -249,6 +316,7 @@ impl Graph {
         Ok(Self {
             rows,
             kernels,
+            history: history(d, r)?,
             planes: (0..PLANES)
                 .map(|_| f(&[rows, WIDTH]))
                 .collect::<Result<_>>()?,
@@ -261,7 +329,7 @@ impl Graph {
             dynamic: [f(&[rows, 32])?, f(&[rows, 32])?],
             key: f(&[rows, KV])?,
             value: f(&[rows, KV])?,
-            query: b(&[rows, 3072])?,
+            query: b(&[rows + BLOCK, 3072])?,
             relative: b(&[rows, 24 * 16])?,
             // Shared with the drafter's eight-row attention block.
             scratch: f(&[8, 24, PARTS, 130])?,
@@ -297,16 +365,14 @@ impl Graph {
         buffers: &[&MlxBuffer],
         groups: [usize; 3],
     ) {
-        let mut args: [_; 25] = std::array::from_fn(|_| (0, KernelArg::Bytes(as_bytes(params))));
-        for (i, buffer) in buffers.iter().enumerate() {
-            args[i + 1] = (i as u64 + 1, KernelArg::Buffer(buffer));
-        }
-        let [x, y, z] = groups.map(|n| n as u64);
-        e.encode_threadgroups_with_args(
+        let (_, threads) = KERNELS[kernel as usize];
+        dispatch(
+            e,
             &self.kernels[kernel as usize],
-            &args[..=buffers.len()],
-            MTLSize::new(x, y, z),
-            MTLSize::new(KERNELS[kernel as usize].1, 1, 1),
+            threads,
+            params,
+            buffers,
+            groups,
         );
     }
 
@@ -445,7 +511,9 @@ impl Graph {
         }
         buffers[13] = &self.scratch;
         buffers[14] = &self.gated;
-        let parts = |start: u32| (start as usize / 1024 + 1).min(PARTS);
+        let history = self.history.as_ref().filter(|_| global);
+        let chunk = history.map_or(CHUNK, |_| HISTORY);
+        let parts = |start: u32| (start as usize / chunk + 1).min(PARTS);
         let parts = match global {
             true => rows.start[..n].iter().map(|&start| parts(start)).max(),
             false => None,
@@ -455,10 +523,18 @@ impl Graph {
             self.run(e, Kernel::Score, &rows, &buffers, [24, n, SHARES]);
             e.memory_barrier();
         }
-        self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]);
+        match history {
+            // A group serves the three heads that share keys.
+            Some(kernel) => dispatch(e, kernel, 96, &rows, &buffers, [8, n, parts]),
+            None => self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]),
+        }
         e.memory_barrier();
         if parts > 1 {
             let buffers = [&self.scratch, &self.gate, &self.gated];
+            let rows = Rows {
+                mode: chunk as u32,
+                ..rows
+            };
             self.run(e, Kernel::Fold, &rows, &buffers, [24, n, 1]);
             e.memory_barrier();
         }

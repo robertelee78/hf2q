@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """TRIAL, never for main. Tokens per second for draft widths, on text of this repository.
 
-usage: inkling_width.py HF2Q_BINARY MODEL.gguf [PORT]
-Runs one agent with 0, 2 and 3 guesses, then four agents with 0 and 1.
+usage: inkling_width.py HF2Q_BINARY MODEL.gguf [PORT] [CHARACTERS]
+Runs one agent with 0, 2, 3, 5 and 7 guesses, then four agents with 0 and 1.
+CHARACTERS is the length of each agent's text; 200000 is about 60K tokens.
 """
 import hashlib, http.client, json, os, signal, subprocess, sys, tempfile, threading, time
 
 binary, model = sys.argv[1:3]
 port = int(sys.argv[3]) if len(sys.argv) > 3 else 8099
+size = int(sys.argv[4]) if len(sys.argv) > 4 else 24000
 root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 read = lambda p: open(os.path.join(root, p), encoding="utf-8").read()
-source = [read("src/serve/api/inkling/native/schedule.rs"), read("docs/ARCHITECTURE.md"), read("README.md"), read("docs/arch-onboarding.md")]
+starts = ["src/serve/api/inkling/native/schedule.rs", "docs/ARCHITECTURE.md", "README.md", "docs/arch-onboarding.md"]
+adrs = [os.path.join("docs/adr", f) for f in sorted(os.listdir(os.path.join(root, "docs/adr"))) if f.startswith("ADR-") and f.endswith(".md")]
+more = "\n\n".join(read(p) for p in adrs)
+source = [(read(p) + "\n\n" + more[k * len(more) // 4:] + more)[:size] for k, p in enumerate(starts)]
 tasks = ["Review this text and list what it does, step by step.", "Rewrite the first 60 lines with clearer names. Output only the result.",
          "Explain the three most important rules in this text.", "Write a short test plan for what this text describes."]
 
 
 def ask(agent, task):
     body = dict(model=name, temperature=0, max_tokens=400, stream=True, stream_options=dict(include_usage=True), messages=[
-        dict(role="system", content=f"You are agent {agent}."), dict(role="user", content=source[agent][:24000] + "\n\n" + tasks[task])])
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+        dict(role="system", content=f"You are agent {agent}."), dict(role="user", content=source[agent] + "\n\n" + tasks[task])])
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
     c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
     first, text, out = None, "", 0
     for line in c.getresponse():
@@ -36,7 +41,7 @@ def ask(agent, task):
 
 
 texts = {}
-for agents, width in ((1, 0), (1, 2), (1, 3), (4, 0), (4, 1)):
+for agents, width in ((1, 0), (1, 2), (1, 3), (1, 5), (1, 7), (4, 0), (4, 1)):
     env = dict(os.environ, HF2Q_UNSAFE_EXPERIMENTS="1", INK_WIDTH=f"{width} {width}")
     log = tempfile.NamedTemporaryFile("w", suffix=".log", delete=False)
     server = subprocess.Popen([binary, "serve", "--model", model, "--host", "127.0.0.1", "--port", str(port), "--state-root", tempfile.mkdtemp(), "--log-level", "info"], stdout=log, stderr=log, env=env)
@@ -51,7 +56,7 @@ for agents, width in ((1, 0), (1, 2), (1, 3), (4, 0), (4, 1)):
                 break
             except OSError:
                 time.sleep(0.5)
-        for a in range(4):
+        for a in range(agents):
             ask(a, 3)  # reads each text once, so that the turns below begin together
         rows, begin = [], time.time()
 

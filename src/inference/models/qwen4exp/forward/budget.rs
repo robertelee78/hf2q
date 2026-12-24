@@ -2,8 +2,9 @@
 use super::SMALL;
 use anyhow::{ensure, Result};
 
-/// Prompt rows that are read at once while others are being answered.
-const PIECE: usize = 256;
+/// Prompt rows that are read at once while others are being answered. On an M5
+/// Max, 1,024 rows stopped the answers for up to 0.45 seconds, 512 for 0.27.
+const PIECE: usize = 512;
 
 /// Windows for the answers between two such pieces.
 const ANSWERS: usize = 2;
