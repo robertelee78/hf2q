@@ -1004,6 +1004,9 @@ pub(crate) fn switch_refusal(facts: &TargetFacts, row: &SwitchRow) -> Option<Str
         "HF2Q_QWEN_PREFILL_PREPARED" if facts.chunk_scan_prefill => {
             return Some("the chunk-scan prefill investigation route is on".to_owned())
         }
+        "HF2Q_QWEN_PREFILL_FOLD_CUE" | "HF2Q_QWEN_PREFILL_JOINT" => {
+            return joint_prefill_refusal(facts)
+        }
         // The staged draft reads the head's planes only when it has them and
         // runs without them otherwise.
         "HF2Q_DFLASH2_DRAFT_STAGED" => return None,
@@ -1032,6 +1035,68 @@ pub(crate) fn switch_refusal(facts: &TargetFacts, row: &SwitchRow) -> Option<Str
     Some(format!(
         "the prepared kernels take Q4_K and Q6_K; these weights are {}",
         stored.join("/")
+    ))
+}
+
+/// The weights of the target's own layers in `sets`. The MTP block behind
+/// them runs no prompt prefill.
+fn target_weights<'a>(
+    facts: &'a TargetFacts,
+    sets: &'a [PlaneSet],
+) -> impl Iterator<Item = &'a TensorFact> + 'a {
+    let layers = facts.qwen_config.as_ref().map(|config| config.num_hidden_layers);
+    facts.tensors.iter().filter(move |tensor| {
+        let layer = tensor.name.strip_prefix("blk.")
+            .and_then(|name| name.split_once('.'))
+            .and_then(|(index, _)| index.parse::<u32>().ok());
+        plane_set_of(&tensor.name).is_some_and(|set| sets.contains(&set))
+            && !matches!((layers, layer), (Some(count), Some(index)) if index >= count)
+    })
+}
+
+/// Why a prompt forward cannot carry several segments (the cue fold, the
+/// joint prefill), if it cannot: every weight such a forward shares between
+/// its segments must run the prepared kernel, the only one whose output row
+/// does not depend on the rows beside it. Full attention is built per
+/// segment and shares none (`Qwen35Model::prefill_fold_exact`).
+fn joint_prefill_refusal(facts: &TargetFacts) -> Option<String> {
+    let mut stored: Vec<String> = target_weights(facts, &[PlaneSet::DenseFfn, PlaneSet::Projections])
+        .filter(|tensor| {
+            let leaf = tensor.name.rsplit('.').nth(1).unwrap_or_default();
+            if matches!(leaf, "attn_q" | "attn_k" | "attn_v" | "attn_output") {
+                return false;
+            }
+            let [n, k] = tensor.shape.as_slice() else { return true };
+            // Alpha and beta run as one matrix.
+            let partner = match leaf {
+                "ssm_alpha" => Some(tensor.name.replace("ssm_alpha", "ssm_beta")),
+                "ssm_beta" => Some(tensor.name.replace("ssm_beta", "ssm_alpha")),
+                _ => None,
+            };
+            let fits = match partner {
+                Some(partner) => facts.tensors.iter().any(|other| {
+                    other.name == partner
+                        && other.ggml_type == tensor.ggml_type
+                        && other.shape == tensor.shape
+                }),
+                None => *n % 64 == 0,
+            };
+            !(k_quant(tensor.ggml_type) && *k % 256 == 0 && fits)
+        })
+        .map(|tensor| format!("{:?}", tensor.ggml_type))
+        .collect();
+    if stored.is_empty() {
+        return None;
+    }
+    stored.sort();
+    stored.dedup();
+    let has = if stored.iter().all(|ty| ty == "Q4_K" || ty == "Q6_K") {
+        "this file pairs them in a way hf2q cannot join".to_owned()
+    } else {
+        format!("this file also has {}", stored.join("/"))
+    };
+    Some(format!(
+        "prompt parts are read one after another: joining them needs every feed-forward and recurrent weight in Q4_K or Q6_K, and {has}"
     ))
 }
 
@@ -1252,8 +1317,10 @@ pub(crate) fn route_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) 
 
 fn prefill_and_mtp_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) -> u64 {
     let slots = facts.slots.unwrap_or(1).max(1) as usize;
-    let joint = slots > 1 && routes.is_on(switch("HF2Q_QWEN_PREFILL_JOINT"));
-    let fold_cue = routes.is_on(switch("HF2Q_QWEN_PREFILL_FOLD_CUE"));
+    // On such a file the forward runs neither, whatever the switches say.
+    let segments = joint_prefill_refusal(facts).is_none();
+    let joint = segments && slots > 1 && routes.is_on(switch("HF2Q_QWEN_PREFILL_JOINT"));
+    let fold_cue = segments && routes.is_on(switch("HF2Q_QWEN_PREFILL_FOLD_CUE"));
     let Ok(wait_layers) =
         crate::inference::models::qwen35::prefill_prepared::parse_wait_layers(
             routes.value(switch("HF2Q_QWEN_PREFILL_WAIT_LAYERS")),
@@ -1273,9 +1340,10 @@ fn prefill_and_mtp_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) -
         return u64::MAX;
     };
     use crate::inference::models::qwen35::{prefill_memory, resume_attn_fast};
-    // A switch alone does not prove its shape/type gate admits every
-    // projection. Otherwise a valid stock-kernel fallback would be charged
-    // the smaller prepared request bound.
+    // The bound is the scratch of layers whose products are all prepared. A
+    // product on the stock kernel asks for less: it writes into the arenas and
+    // needs no BF16 copy of its input. An F32 weight is the exception: it is
+    // cast into scratch of its own.
     let prepared = routes.is_on(switch("HF2Q_QWEN_PREFILL_PREPARED"))
         && !facts.chunk_scan_prefill && !facts.dwq_overlay
         && crate::inference::models::qwen35::forward_gpu::layer_scratch_resets()
@@ -1285,27 +1353,8 @@ fn prefill_and_mtp_scratch_bytes(facts: &TargetFacts, routes: &ResolvedRoutes) -
             || (routes.is_on(switch("HF2Q_QWEN_MOE_BATCHED"))
                 && moe_batched_refusal(facts).is_none()))
         && config.linear_key_head_dim % 32 == 0 && config.linear_value_head_dim % 32 == 0
-        && facts.tensors.iter().filter(|tensor| {
-            matches!(plane_set_of(&tensor.name), Some(PlaneSet::DenseFfn | PlaneSet::Projections))
-        }).all(|tensor| {
-            let [n, k] = tensor.shape.as_slice() else { return false };
-            let alpha_beta = tensor.name.ends_with(".ssm_alpha.weight")
-                || tensor.name.ends_with(".ssm_beta.weight");
-            if alpha_beta {
-                let (from, to) = if tensor.name.ends_with(".ssm_alpha.weight") {
-                    ("ssm_alpha.weight", "ssm_beta.weight")
-                } else {
-                    ("ssm_beta.weight", "ssm_alpha.weight")
-                };
-                let prefix = tensor.name.strip_suffix(from).unwrap();
-                if !facts.tensors.iter().any(|candidate| candidate.name.strip_suffix(to) == Some(prefix)
-                    && candidate.ggml_type == tensor.ggml_type && candidate.shape == tensor.shape)
-                {
-                    return false;
-                }
-            }
-            k_quant(tensor.ggml_type) && *k % 256 == 0 && (alpha_beta || *n % 64 == 0)
-        });
+        && target_weights(facts, &[PlaneSet::DenseFfn, PlaneSet::Projections])
+            .all(|tensor| tensor.shape.len() == 2 && tensor.ggml_type != GgmlType::F32);
     let route = prefill_memory::PrefillMemoryRoute {
         joint, wait_layers, prepared,
         short_wait_layers: prefill_memory::short_wait_layers(),
@@ -1457,6 +1506,9 @@ fn gib(bytes: u64) -> String {
 }
 
 const MEMORY_REFUSAL: &str = "its prepared planes do not fit in memory";
+/// The fallback for storage whose scratch cannot be bounded before the load.
+const BOUND_REFUSAL: &str =
+    "hf2q cannot tell how much memory its prepared planes need with this file's weights";
 const OUTPUT_MEMORY_REFUSAL: &str =
     "its additional retained verifier-output capacity does not fit in memory";
 const OUTPUT_BOUND_REFUSAL: &str =
@@ -1468,7 +1520,7 @@ fn profile_candidate(
     profile: Option<RouteProfile>,
     refusal: &dyn Fn(&SwitchRow) -> Option<String>,
     env: &dyn Fn(&str) -> Option<String>,
-    drop_planes: bool,
+    drop_planes: Option<&str>,
     fresh_outputs: Option<&str>,
 ) -> ResolvedRoutes {
     ResolvedRoutes::resolve(profile, &|row| {
@@ -1481,7 +1533,7 @@ fn profile_candidate(
                 }
             })
             .or_else(|| {
-                (drop_planes && !row.planes.is_empty()).then(|| MEMORY_REFUSAL.to_owned())
+                drop_planes.filter(|_| !row.planes.is_empty()).map(str::to_owned)
             })
     }, env)
 }
@@ -1717,7 +1769,7 @@ fn decide_route(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let mut admitted = profile_candidate(profile, &refusal, env, false, None);
+    let mut admitted = profile_candidate(profile, &refusal, env, None, None);
     // A static qualification boundary, decided from the artifact's storage
     // before the load: auto qualifies a MoE target only when its batched MoE
     // verification route is admitted. Without it every row of a 32-row
@@ -1757,7 +1809,13 @@ fn decide_route(
             ));
         }
     }
-    let mut dropped = profile_candidate(profile, &refusal, env, true, None);
+    let unpooled = profile_candidate(profile, &refusal, env, None, Some(OUTPUT_MEMORY_REFUSAL));
+    let planes_off = if route_scratch_bytes(facts, &unpooled) == u64::MAX {
+        BOUND_REFUSAL
+    } else {
+        MEMORY_REFUSAL
+    };
+    let mut dropped = profile_candidate(profile, &refusal, env, Some(planes_off), None);
     let plan_memory = |routes: &ResolvedRoutes| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         Ok((
@@ -1794,7 +1852,7 @@ fn decide_route(
     if admitted.is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS"))
         && route_required_bytes(facts, host, &admitted, Some(admitted_drafter)) > headroom.bytes()
     {
-        let fresh = profile_candidate(profile, &refusal, env, false, Some(fresh_reason()));
+        let fresh = profile_candidate(profile, &refusal, env, None, Some(fresh_reason()));
         if route_required_bytes(facts, host, &fresh, Some(admitted_drafter)) <= headroom.bytes() {
             admitted_scratch = route_scratch_bytes(facts, &fresh);
             admitted = fresh;
@@ -1805,7 +1863,7 @@ fn decide_route(
     {
         // Even required DFlash keeps optional pooling fresh when no candidate
         // fits. An explicit ON remains ON by the resolver's usual precedence.
-        dropped = profile_candidate(profile, &refusal, env, true, Some(fresh_reason()));
+        dropped = profile_candidate(profile, &refusal, env, Some(planes_off), Some(fresh_reason()));
         dropped_scratch = route_scratch_bytes(facts, &dropped);
     }
     let (verdict, headroom) = memory_verdict(
@@ -1844,6 +1902,11 @@ fn decide_route(
         plane_bytes,
         scratch_bytes,
     };
+    let no_drafter = if dropped_scratch == u64::MAX {
+        "hf2q cannot tell how much memory drafting needs with this file's weights".to_owned()
+    } else {
+        format!("the drafter ({}) does not fit in memory", gib(dropped_drafter.charge(dropped_scratch)))
+    };
     let (routes, reason, memory) = match verdict {
         MemoryVerdict::Full => (
             admitted,
@@ -1853,8 +1916,7 @@ fn decide_route(
         MemoryVerdict::NoDrafter if !required => {
             let mut selection = withdrawn(
                 format!(
-                    "{qualified}; the drafter ({}) does not fit in memory: {formula}",
-                    gib(dropped_drafter.charge(dropped_scratch))
+                    "{qualified}; {no_drafter}: {formula}"
                 ),
                 warnings,
             );
@@ -1863,17 +1925,14 @@ fn decide_route(
         }
         MemoryVerdict::DropPlanes | MemoryVerdict::NoDrafter => {
             if verdict == MemoryVerdict::NoDrafter {
-                warnings.push(format!(
-                    "{DFLASH2_ENV}=1 keeps the drafter ({}) although it does not fit: {formula}",
-                    gib(dropped_drafter.charge(dropped_scratch))
-                ));
+                warnings.push(format!("{DFLASH2_ENV}=1 keeps the drafter although {no_drafter}: {formula}"));
             }
             (
                 dropped,
                 format!(
-                    "{qualified}; prepared planes ({}) dropped from the profile, drafter {} \
-                     kept: {formula}",
-                    gib(admitted_planes),
+                    "{qualified}; prepared planes ({}) dropped from the profile ({planes_off}), \
+                     drafter {} kept: {formula}",
+                    gib(admitted_planes.saturating_sub(dropped_planes)),
                     gib(dropped_drafter.charge(dropped_scratch))
                 ),
                 estimate(dropped_drafter, dropped_planes, dropped_scratch),
@@ -1984,9 +2043,9 @@ pub(crate) fn route_upper_bound(
             .map(|refusal| refusal.reason)
             .or_else(|| switch_refusal(facts, row))
     };
-    let routes = profile_candidate(profile, &refusal, env, false, None);
-    let dropped = profile_candidate(profile, &refusal, env, true, None);
-    let planned = |routes: &ResolvedRoutes, drop_planes| -> Result<_> {
+    let routes = profile_candidate(profile, &refusal, env, None, None);
+    let dropped = profile_candidate(profile, &refusal, env, Some(MEMORY_REFUSAL), None);
+    let planned = |routes: &ResolvedRoutes, drop_planes: bool| -> Result<_> {
         let drafter = DrafterMemoryBound::required(descriptor, facts, routes)?;
         let bytes = route_bytes(routes, Some(drafter));
         // A finite pooled candidate already bounds its fresh counterpart:
@@ -1998,7 +2057,7 @@ pub(crate) fn route_upper_bound(
             return Ok(None);
         }
         let fresh = profile_candidate(
-            profile, &refusal, env, drop_planes, Some(OUTPUT_MEMORY_REFUSAL),
+            profile, &refusal, env, drop_planes.then_some(MEMORY_REFUSAL), Some(OUTPUT_MEMORY_REFUSAL),
         );
         let bytes = route_bytes(&fresh, Some(drafter));
         Ok((bytes != u64::MAX).then_some(bytes))

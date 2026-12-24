@@ -356,7 +356,7 @@ def build_plan(case, builtins, environ):
         require(plan['serve']['argv'] == ['/bin/bash', os.path.join(values['REPO'], 'scripts/serve_deepseek41_opencode.sh'),
                                           '--ctx', '262144', '--scheduler', 'inflight-batched', '--max-slots', '4']
                 and env == {'MODEL': plan['artifact']['path'], 'HF2Q_BIN': plan['binary'], 'HOST': '127.0.0.1',
-                            'PORT': str(plan['port']), 'HF2Q_UNSAFE_EXPERIMENTS': '1', 'VISION_MODE': 'off',
+                            'PORT': str(plan['port']), 'HF2Q_UNSAFE_EXPERIMENTS': '1',
                             'HF2Q_DEEPSEEK41_EXECUTION': 'served', 'HF2Q_DEEPSEEK_PREFILL_WINDOWS': '16',
                             'HF2Q_DEEPSEEK41_SPECULATION': mode, 'LOG_FILTER': 'hf2q=info'},
                 'Flash-1214 launcher or served controls differ from D4')

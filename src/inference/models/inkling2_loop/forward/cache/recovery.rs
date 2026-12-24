@@ -3,7 +3,6 @@
 //! capture; never advertise a speculative, cancelled or unconsumed tail.
 use super::{
     elements, extend, extend_image, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB,
-    WIDTH,
 };
 use crate::{
     arch::entries::inkling2_loop::{REPO, REVISION},
@@ -15,7 +14,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{mem::size_of_val, sync::Arc};
+use std::mem::size_of_val;
 
 mod archive;
 mod cue;
@@ -48,14 +47,27 @@ impl Namespace {
     }
 }
 
-/// `start` is the first PATCH. The media owner binds the original bytes,
-/// geometry and preprocessing policy; the target verifies the projector set.
-#[derive(Clone)]
-pub(crate) struct ProjectedSpan {
+/// The rows of one picture in the prompt; `start` is the first PATCH. The
+/// digest covers its pixels as the model sees them, the grid, the projector's
+/// weights and the tower's arithmetic. Rows with equal keys are equal, so a
+/// picture inside a reused prefix need not be computed.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageSpan {
     pub start: usize,
-    pub rows: Arc<[f32]>,
-    pub digest: [u8; 32],
-    pub identity: String,
+    pub tokens: usize,
+    pub digest: Hash,
+}
+
+impl ImageSpan {
+    /// Of one row, counted from the start of the picture.
+    pub(crate) fn key(&self, row: usize) -> Hash {
+        Sha256::new()
+            .chain_update(b"inkling2_loop/picture-row/v1\0")
+            .chain_update(self.digest)
+            .chain_update((row as u64).to_le_bytes())
+            .finalize()
+            .into()
+    }
 }
 
 fn text(ids: &[u32]) -> Result<()> {
@@ -211,7 +223,7 @@ impl Recovery {
 
     fn payload_quota(&self, t: &Target<'_>, pending: usize) -> usize {
         // Live and pending exact IDs and media stamps may coexist. The
-        // projected buffers themselves belong to the admitted media job.
+        // rows of a picture belong to the job that reads it.
         let retained = self.committed.as_ref();
         self.quota
             .saturating_sub(2 * t.capacity * size_of::<u32>())
@@ -419,7 +431,7 @@ impl Recovery {
         t: &'a mut Target<'d>,
         session: Option<&str>,
         ids: &[u32],
-        images: &[ProjectedSpan],
+        images: &[ImageSpan],
     ) -> Result<Turn<'a, 'd>> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(
@@ -435,8 +447,7 @@ impl Recovery {
             "empty Inkling session"
         );
         let session = self.session_key(t, session, images.len());
-        let (expected, media) =
-            media::prepare(self.origin, t.identity(), ids, images, session.is_some())?;
+        let (expected, media) = media::prepare(self.origin, ids, images, session.is_some())?;
         let input = Prefix { ids, media: &media };
         let (mut source, lcp, parent, held) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));

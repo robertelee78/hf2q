@@ -132,6 +132,13 @@ impl Dimensions {
     }
 }
 
+/// What the processor shows for a pixel at (`x`, `y`).
+pub(crate) fn on_checkerboard(x: usize, y: usize, [r, g, b, alpha]: [u8; 4]) -> [u8; 3] {
+    let bg = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
+    let alpha = u32::from(alpha);
+    [r, g, b].map(|c| ((u32::from(c) * alpha + bg * (255 - alpha) + 127) / 255) as u8)
+}
+
 impl Image<'_> {
     pub(super) fn count(self) -> usize {
         self.grid[1] * self.grid[2]
@@ -143,12 +150,9 @@ impl Image<'_> {
         }
         let start = (y * self.width + x) * self.channels;
         let data = &self.bytes[start..start + self.channels];
-        let alpha = u32::from(data.get(3).copied().unwrap_or(255));
-        let bg = if (x / 8 + y / 8) % 2 == 0 { 204 } else { 153 };
-        std::array::from_fn(|c| {
-            let rgb = (u32::from(data[c]) * alpha + bg * (255 - alpha) + 127) / 255;
-            (rgb as f32 - 127.5) / 127.5
-        })
+        let alpha = data.get(3).copied().unwrap_or(255);
+        on_checkerboard(x, y, [data[0], data[1], data[2], alpha])
+            .map(|rgb| (f32::from(rgb) - 127.5) / 127.5)
     }
 
     pub(super) fn patches(self, ctx: &Compute, trace: &mut Trace<'_>) -> Result<MlxBuffer> {

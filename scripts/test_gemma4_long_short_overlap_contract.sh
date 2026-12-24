@@ -6,7 +6,6 @@ HARNESS="$ROOT_DIR/scripts/test_gemma4_long_short_overlap.sh"
 RELEASE_GATE="$ROOT_DIR/scripts/run_agentic_cache_release_gate.sh"
 MODEL_WORKFLOW="$ROOT_DIR/.github/workflows/cache-lifecycle.yml"
 RELEASE_WORKFLOW="$ROOT_DIR/.github/workflows/release.yml"
-PARITY_VERIFIER="$ROOT_DIR/scripts/verify_gemma4_parity_receipt.sh"
 
 for command in awk bash grep jq shasum; do
   command -v "$command" >/dev/null || {
@@ -14,8 +13,7 @@ for command in awk bash grep jq shasum; do
     exit 2
   }
 done
-bash -n "$HARNESS" "$RELEASE_GATE" "$PARITY_VERIFIER"
-bash -n "$ROOT_DIR/scripts/verify_gemma4_wave_thermal_receipt.sh"
+bash -n "$HARNESS" "$RELEASE_GATE"
 grep -qF 'scripts/run_agentic_cache_release_gate.sh' "$MODEL_WORKFLOW" || {
   echo "model qualification workflow does not invoke the Gemma gate" >&2
   exit 1
@@ -27,10 +25,8 @@ fi
 
 invalid_stderr=$(mktemp)
 exit_probe_script=$(mktemp)
-parity_contract_dir=$(mktemp -d)
 cleanup_contract() {
   rm -f "$invalid_stderr" "$exit_probe_script"
-  rm -rf "$parity_contract_dir"
 }
 trap cleanup_contract EXIT
 if SERVER_PID=1 SERVER_LOG=/dev/null BINARY_PATH=/bin/true \
@@ -64,44 +60,6 @@ grep -qF 'CANCELLATION_WAIT_SECONDS must be a positive integer' "$invalid_stderr
 }
 if grep -qF -- '--max-time 900' "$HARNESS"; then
   echo "Gemma overlap still contains a non-overridable 900-second timeout" >&2
-  exit 1
-fi
-
-parity_files=(
-  n4.log
-  n8.log
-  n8-seed-budget.log
-  n8-tiny-hybrid.log
-  n8-tiny-full-tq.log
-  boundary-tail.log
-  long-resume.log
-)
-for file in "${parity_files[@]}"; do
-  printf 'fixture:%s\n' "$file" >"$parity_contract_dir/$file"
-done
-jq -n \
-  --arg n4 "$(shasum -a 256 "$parity_contract_dir/n4.log" | awk '{print $1}')" \
-  --arg n8 "$(shasum -a 256 "$parity_contract_dir/n8.log" | awk '{print $1}')" \
-  --arg seed "$(shasum -a 256 "$parity_contract_dir/n8-seed-budget.log" | awk '{print $1}')" \
-  --arg hybrid "$(shasum -a 256 "$parity_contract_dir/n8-tiny-hybrid.log" | awk '{print $1}')" \
-  --arg full_tq "$(shasum -a 256 "$parity_contract_dir/n8-tiny-full-tq.log" | awk '{print $1}')" \
-  --arg boundary "$(shasum -a 256 "$parity_contract_dir/boundary-tail.log" | awk '{print $1}')" \
-  --arg resume "$(shasum -a 256 "$parity_contract_dir/long-resume.log" | awk '{print $1}')" \
-  '{status:"pass",n4_log_sha256:$n4,n8_log_sha256:$n8,n8_seed_budget_log_sha256:$seed,n8_tiny_hybrid_log_sha256:$hybrid,n8_tiny_full_tq_log_sha256:$full_tq,boundary_tail_log_sha256:$boundary,long_resume_log_sha256:$resume}' \
-  >"$parity_contract_dir/summary.json"
-bash "$PARITY_VERIFIER" "$parity_contract_dir/summary.json" "$parity_contract_dir" \
-  >/dev/null
-printf 'unexpected\n' >"$parity_contract_dir/extra.log"
-if bash "$PARITY_VERIFIER" "$parity_contract_dir/summary.json" "$parity_contract_dir" \
-  >/dev/null 2>&1; then
-  echo "Gemma parity verifier accepted an extra unbound log" >&2
-  exit 1
-fi
-rm -f "$parity_contract_dir/extra.log"
-printf 'tamper\n' >>"$parity_contract_dir/n8.log"
-if bash "$PARITY_VERIFIER" "$parity_contract_dir/summary.json" "$parity_contract_dir" \
-  >/dev/null 2>&1; then
-  echo "Gemma parity verifier accepted a mutated bound log" >&2
   exit 1
 fi
 

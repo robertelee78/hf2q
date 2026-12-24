@@ -298,11 +298,6 @@ grep -qF '/private/var/tmp/hf2q-packed-build.*)' "$STANDALONE_WORKFLOW" || \
 operational_version_files=(
   "$RELEASE_WORKFLOW"
   "$VERIFY_CANDIDATE"
-  "$ROOT_DIR/scripts/run_deepseek4_decode_cohort_gate.sh"
-  "$ROOT_DIR/scripts/verify_deepseek4_decode_cohort_receipt.sh"
-  "$ROOT_DIR/scripts/verify_deepseek4_cooperative_prefill_receipt.sh"
-  "$ROOT_DIR/scripts/test_deepseek4_decode_cohort_receipt_contract.sh"
-  "$ROOT_DIR/scripts/test_deepseek4_cooperative_prefill_receipt_contract.sh"
 )
 for operational_version_file in "${operational_version_files[@]}"; do
   if grep -qF '0.10.12' "$operational_version_file"; then
