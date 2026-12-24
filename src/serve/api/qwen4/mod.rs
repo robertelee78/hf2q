@@ -2,7 +2,9 @@
 //! textual splitters; this protocol instead owns control IDs end to end.
 //! Registration is for a graph already admitted by the artifact/launch owner,
 //! never by a substring of a client-supplied model name.
+mod calibrate;
 mod decode;
+mod echo;
 mod request;
 mod schedule;
 mod server;
@@ -15,6 +17,7 @@ mod worker;
 
 pub(in crate::serve) use request::media_memory;
 pub(in crate::serve) use server::{serve, Model};
+pub(in crate::serve) use calibrate::calibrate;
 pub(in crate::serve) use worker::generate;
 
 use super::{

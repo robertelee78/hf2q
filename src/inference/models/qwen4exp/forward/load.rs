@@ -306,6 +306,7 @@ impl Source {
             head,
             draft,
             glp: None,
+            seen: None,
             table: embedding.map(VOCAB)?,
             embedding,
             weight_bytes,
