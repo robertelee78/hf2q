@@ -4820,7 +4820,7 @@ pub fn cmd_serve(
         if let Some(line) = &saved_conversations {
             eprintln!("{line}");
         }
-        return qwen4_admission::serve(&args, config, operator_defaults);
+        return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some());
     }
     anyhow::ensure!(
         !args.experimental_qwen4_preflight,
@@ -5055,7 +5055,7 @@ pub fn cmd_serve(
             if let Some(line) = &saved_conversations {
                 eprintln!("{line}");
             }
-            return qwen4_admission::serve(&args, config, operator_defaults);
+            return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some() && !automatic_mmproj);
         }
     }
 

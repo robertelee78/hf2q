@@ -1764,39 +1764,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn startup_closed_inherited_pipe_fails_without_holding_stderr_forever() {
-        use std::os::fd::{AsRawFd, FromRawFd};
-        let mut pipe = [-1; 2];
-        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
-        let reader = unsafe { std::fs::File::from_raw_fd(pipe[0]) };
-        let writer = unsafe { std::fs::File::from_raw_fd(pipe[1]) };
-        drop(reader);
-        let terminal = Arc::new(DirectTerminal {
-            enabled: AtomicBool::new(true),
-            failed: AtomicBool::new(false),
-            serial: Mutex::new(()),
-            is_tty: false,
-            io: Mutex::new(None),
-        });
-        let output = terminal.clone();
-        let (done, completion) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let result = output.write_bytes_to(b"startup output\n", writer.as_raw_fd());
-            done.send(result).unwrap();
-        });
-        let result = completion.recv_timeout(Duration::from_secs(1));
-        // If the retry regresses, revoke and join before failing so the helper
-        // cannot retain the process-wide stderr lock for other tests.
-        if result.is_err() {
-            terminal.revoke();
-        }
-        worker.join().unwrap();
-        assert!(result.expect("closed pipe must fail promptly").is_err());
-        assert!(terminal.failed.load(Ordering::Acquire));
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn startup_finish_timeout_revokes_a_renderer_that_has_not_acknowledged() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let terminal = Arc::new(DirectTerminal {

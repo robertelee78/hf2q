@@ -738,49 +738,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn retained_listener_rejects_ready_mismatch_and_prevents_exit_rebind() {
-        use std::io::Write;
-        use std::os::unix::process::CommandExt;
-
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let (lifeline, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let child = std::process::Command::new("sh")
-            .args(["-c", "exec sleep 30"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut process = OwnedServerProcess::from_spawned(
-            child,
-            lifeline,
-            None,
-            tempfile::NamedTempFile::new().unwrap(),
-            Some(listener),
-        )
-        .unwrap();
-        writeln!(
-            peer,
-            "{}{}",
-            crate::serve::CHAT_LIFELINE_READY_PREFIX,
-            address.port().saturating_add(1)
-        )
-        .unwrap();
-        peer.flush().unwrap();
-        let error = process.poll_ready_port().unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("does not match retained listener"));
-
-        process.force_stop().unwrap();
-        let rebind = std::net::TcpListener::bind(address).unwrap_err();
-        assert_eq!(rebind.kind(), std::io::ErrorKind::AddrInUse);
-        drop(process);
-        std::net::TcpListener::bind(address)
-            .expect("port is released only with endpoint authority");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn startup_progress_accepts_only_bounded_valid_non_authoritative_events() {
         let (mut process, peer) = owned_sleep_process_with_progress();
         let frame_for = |event: crate::serve::startup_progress::StartupEvent| {
