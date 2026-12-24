@@ -11,9 +11,12 @@ binary, model = sys.argv[1:3]
 port = int(sys.argv[3]) if len(sys.argv) > 3 else 8099
 size = int(sys.argv[4]) if len(sys.argv) > 4 else 24000
 root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-read = lambda p: open(os.path.join(root, p), encoding="utf-8").read()
+# Always the files of one commit, so that trials of different heads compare.
+git = lambda *a: subprocess.run(["git", "-C", root, *a], capture_output=True, check=True).stdout.decode()
+fixed = "2447a8098"
+read = lambda p: git("show", f"{fixed}:{p}")
 starts = ["src/serve/api/inkling/native/schedule.rs", "docs/ARCHITECTURE.md", "README.md", "docs/arch-onboarding.md"]
-adrs = [os.path.join("docs/adr", f) for f in sorted(os.listdir(os.path.join(root, "docs/adr"))) if f.startswith("ADR-") and f.endswith(".md")]
+adrs = [f for f in git("ls-tree", "--name-only", fixed, "docs/adr/").splitlines() if "/ADR-" in f and f.endswith(".md")]
 more = "\n\n".join(read(p) for p in adrs)
 source = [(read(p) + "\n\n" + more[k * len(more) // 4:] + more)[:size] for k, p in enumerate(starts)]
 tasks = ["Review this text and list what it does, step by step.", "Rewrite the first 60 lines with clearer names. Output only the result.",

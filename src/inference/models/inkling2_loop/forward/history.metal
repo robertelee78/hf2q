@@ -34,10 +34,10 @@ kernel void inkling_graph_history(
 
     threadgroup bfloat new_k[IH_C * IH_D], new_v[IH_C * IH_D];
     threadgroup float scores[3][IH_Q * IH_C];
-    threadgroup bfloat weights[3][IH_Q * IH_C];
+    threadgroup float weights[3][IH_Q * IH_C];
     threadgroup float shrinks[3][IH_Q];
     threadgroup float *score = scores[sg];
-    threadgroup bfloat *weight = weights[sg];
+    threadgroup float *weight = weights[sg];
     threadgroup float *shrink = shrinks[sg];
 
     device bfloat *keys[4] = {k0, k1, k2, k3};
@@ -115,7 +115,7 @@ kernel void inkling_graph_history(
                     moved = true;
                 }
                 const float e = live ? precise::exp(x - peak[j]) : 0.0f;
-                weight[j * IH_C + lane] = bfloat(e);
+                weight[j * IH_C + lane] = e;
                 total[j] = total[j] * shrunk + simd_sum(e);
                 if (lane == 0) shrink[j] = shrunk;
             }
