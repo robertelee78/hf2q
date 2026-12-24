@@ -204,8 +204,12 @@ impl Encode<'_, '_> {
                     // At 1707 rows native switches from 2048-wide partial
                     // sums to a single K fold. Keep the 512-row arithmetic
                     // on disjoint views; the routed products stay wide.
-                    for first in (0..self.rows).step_by(1024) {
-                        let rows = (self.rows - first).min(1024);
+                    // They need more than 16 rows, so the last view takes
+                    // a shorter rest with it (at most 1040 rows).
+                    let mut first = 0;
+                    while first < self.rows {
+                        let left = self.rows - first;
+                        let rows = if left <= 1024 + 16 { left } else { 1024 };
                         let stripe = |buf: &MlxBuffer, cols: usize| {
                             let offset = first * cols * buf.dtype().size_of();
                             buf.slice_view(offset as u64, rows * cols)
@@ -214,6 +218,7 @@ impl Encode<'_, '_> {
                         let input = stripe(x, self.shape.hidden_dim())?;
                         let output = stripe(&out, n)?;
                         route(&input, &output)?;
+                        first += rows;
                     }
                     self.session.barrier();
                 } else {
