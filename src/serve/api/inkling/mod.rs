@@ -24,8 +24,9 @@ use crate::inference::glp::{
     GlpMode,
 };
 use crate::inference::models::inkling2_loop::{
-    forward::recovery::ProjectedSpan, MAX_IMAGES, MAX_IMAGE_PIXELS, MAX_IMAGE_TOKENS,
+    forward::recovery::ImageSpan, MAX_IMAGE_TOKENS,
 };
+use crate::inference::vision::preprocess::MAX_DECODED_IMAGE_PIXELS;
 use anyhow::{ensure, Result};
 use axum::{
     body::Bytes,
@@ -46,7 +47,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 const ALIAS: &str = "Inkling-2-Mini";
 
@@ -199,8 +200,6 @@ struct Job {
     req: Request,
     session: Option<String>,
     delivery: Delivery,
-    image_validation: Option<oneshot::Sender<Result<(), ApiError>>>,
-    projected: Vec<ProjectedSpan>,
 }
 
 pub(crate) fn check_gate() -> Result<()> {
@@ -306,7 +305,7 @@ fn activate(
             get(|State(e): State<Arc<Endpoint>>| async move { endpoint_probe(&e, false) }),
         )
         .fallback(super::middleware::fallback)
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(super::router::MAX_REQUEST_BYTES))
         .layer(from_fn_with_state(app.clone(), bearer_auth))
         .layer(from_fn(request_id_layer))
         .layer(cors_layer(&app.config.cors_allowed_origins))
@@ -398,7 +397,7 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":e.model.image,"kv_persist":e.persistent,"model_activation":e.gate.deferred},
-        "image_limits":{"count":MAX_IMAGES,"pixels":MAX_IMAGE_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
+        "image_limits":{"pixels":MAX_DECODED_IMAGE_PIXELS,"tokens":MAX_IMAGE_TOKENS.min(e.context)},
     }))
 }
 
@@ -424,7 +423,7 @@ async fn chat(
         })
         .transpose()?;
     // Retain the queue grant through blocking header/render preparation even
-    // if the HTTP future is cancelled. Pixels belong only to the native front.
+    // if the HTTP future is cancelled. A bad picture is refused here.
     let permit = e
         .queue
         .clone()
@@ -444,6 +443,7 @@ async fn chat(
             &source.defaults,
             &source.vocab,
             &source.app.config,
+            source.model.image,
             |name| source.model.accepts(name),
         )
         .map(|req| (req, permit))
@@ -453,9 +453,6 @@ async fn chat(
     .inspect_err(|_| {
         metrics.requests_rejected_total.fetch_add(1, Relaxed);
     })?;
-    if !e.model.image && !req.images.is_empty() {
-        return Err(ApiError::no_mmproj_loaded());
-    }
     let generation = uuid::Uuid::new_v4();
     let id = format!("chatcmpl-{}", generation.simple());
     let created = SystemTime::now()
@@ -463,12 +460,6 @@ async fn chat(
         .unwrap_or_default()
         .as_secs() as i64;
     let stream = req.stream;
-    let (image_validation, validation) = if req.images.is_empty() {
-        (None, None)
-    } else {
-        let (tx, rx) = oneshot::channel();
-        (Some(tx), Some(rx))
-    };
     let model = req.model.clone();
     let options = SseStreamOptions {
         include_usage: req.usage,
@@ -506,19 +497,7 @@ async fn chat(
         req,
         session,
         delivery,
-        image_validation,
-        projected: Vec::new(),
     });
-    // Validate real pixels on the native projection owner before committing
-    // even SSE headers. Text requests do not wait for an acknowledgement.
-    if let Some(validation) = validation {
-        validation
-            .await
-            .map_err(|_| worker_failed())?
-            .inspect_err(|_| {
-                metrics.requests_rejected_total.fetch_add(1, Relaxed);
-            })?;
-    }
     let mut response = if stream {
         generation_events_to_sse_with_metrics(rx, id, model, created, options, metrics.clone())
             .into_response()
