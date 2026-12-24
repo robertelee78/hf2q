@@ -11,6 +11,8 @@ pub(crate) struct Layout<'a> {
     pub width: usize,
     /// One entry per video temporal pair. Empty for a still image.
     pub timestamps: &'a [String],
+    /// Digest of the picture or video.
+    pub id: &'a [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,12 @@ impl Span {
             width,
             base,
         }
+    }
+
+    /// What the row at `offset` holds of the digest `id`, eight rows for all of it.
+    pub(crate) fn mark(&self, id: &[u8; 32], offset: usize) -> u32 {
+        let at = (self.rows.start + offset - self.pads.start) % 8 * 4;
+        u32::from_le_bytes([id[at], id[at + 1], id[at + 2], id[at + 3]])
     }
 
     fn next(&self) -> usize {
