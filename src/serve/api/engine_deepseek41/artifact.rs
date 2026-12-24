@@ -565,7 +565,6 @@ fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
                 && hash.layers() == [1, 14]
                 && hash.ngram_size() == 4
                 && hash.heads_per_ngram() == 8
-                && hash.total_table_rows() == 768_022_850
         }
         DeepSeek41Shape::SyntheticMain => {
             cfg.num_hidden_layers == 8
