@@ -13,11 +13,16 @@ use mlx_native::{
     ops::{
         dense_mm_f16::{dense_matmul_f16_f32_tensor, DenseMmF16F32Params},
         elementwise::dispatch_cast_bf16_to_f32_with_encoder,
-        quantized_matmul_ggml::{quantized_matmul_ggml, GgmlQuantizedMatmulParams},
+        quantized_matmul_ggml::{
+            quantized_matmul_ggml, GgmlQuantizedMatmulParams, MM_ROUTING_THRESHOLD,
+        },
     },
+    KernelArg,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+
+const ROWS: &str = include_str!("rows.metal");
 
 pub(in super::super) struct Matrix {
     blocks: MlxBuffer,
@@ -25,6 +30,8 @@ pub(in super::super) struct Matrix {
     rows: usize,
     columns: usize,
     row_bytes: usize,
+    /// A few rows share one read of the weights.
+    shared: bool,
 }
 
 impl Matrix {
@@ -97,6 +104,9 @@ impl Matrix {
             rows,
             columns,
             row_bytes,
+            // The shared kernel has the bits of this one-row kernel.
+            shared: kind == GgmlType::Q8_0
+                && mlx_native::ggml_routing_policy_from_environment().dense_q8_0_mv_nr2,
         })
     }
 
@@ -172,6 +182,9 @@ impl Matrix {
                     src1_batch: 1,
                 },
             )?,
+            _ if self.shared && (2..=MM_ROUTING_THRESHOLD as usize).contains(&rows) => {
+                self.few_rows(e, r, d, &input, &output, rows)?
+            }
             _ => quantized_matmul_ggml(
                 e,
                 r,
@@ -187,6 +200,42 @@ impl Matrix {
                 },
             )?,
         }
+        Ok(())
+    }
+
+    fn few_rows(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        input: &MlxBuffer,
+        output: &MlxBuffer,
+        rows: usize,
+    ) -> Result<()> {
+        const NAME: &str = "inkling_q8_rows";
+        r.try_register_source(NAME, ROWS)?;
+        let kernel = r.get_pipeline(NAME, d.metal_device())?;
+        let shape = [
+            rows.try_into()?,
+            self.rows.try_into()?,
+            u32::try_from(self.columns)?,
+        ];
+        e.encode_threadgroups_with_args_and_shared(
+            kernel,
+            &[
+                (0, KernelArg::Buffer(&self.blocks)),
+                (1, KernelArg::Buffer(input)),
+                (2, KernelArg::Buffer(output)),
+                (3, KernelArg::Bytes(bytemuck::cast_slice(&shape))),
+            ],
+            &[(0, 128)],
+            mlx_native::metal::MTLSize::new(
+                self.rows.div_ceil(2) as u64,
+                rows.div_ceil(4) as u64,
+                1,
+            ),
+            mlx_native::metal::MTLSize::new(128, 1, 1),
+        );
         Ok(())
     }
 
