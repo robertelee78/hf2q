@@ -199,7 +199,7 @@ impl Schedule<'_, '_> {
                         (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
-                draft: place.depth.min(far).min(turn.left().saturating_sub(2)),
+                draft: far.min(turn.left().saturating_sub(2)),
             };
             // Only this request ends; the others run in the next window.
             if let Err(error) = lane.graph.validate(&next) {
@@ -244,10 +244,6 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
-            if matches!(demand[i], Demand::Decode(2..)) && grants[i] > 1 && !place.copied {
-                // Try one more than what just worked.
-                place.depth = kept.rows.min(PROPOSALS);
-            }
             // A copy may be as long as a draft, and longer once one held.
             let held = place.copied && grants[i] > 1 && kept.rows == grants[i];
             let most = if held { PROPOSALS } else { far };
