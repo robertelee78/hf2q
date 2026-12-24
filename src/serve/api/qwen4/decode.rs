@@ -6,7 +6,7 @@ use crate::serve::{
         sse::{DeltaKind, GenerationEvent},
         tool_call_id::next_tool_call_id,
     },
-    sampler_pure::{sample_token, SAMPLING_EPS},
+    sampler_pure::{apply_repetition_penalty, sample_best, sample_token, SAMPLING_EPS},
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::HashMap;
@@ -186,18 +186,36 @@ impl Decode {
                 );
                 return Ok(id);
             }
-            // A repetition penalty changes the order that top-k sees.
-            if (1..=256).contains(&params.top_k) && params.repetition_penalty == 1.0 {
-                mask::mask_to_top_k(runtime, &vocab.bytes, eog, logits, params.top_k);
-            } else {
-                mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+        }
+        // The penalty changes the order that top-k sees. A masked token stays
+        // masked, so it may come before the grammar's mask.
+        let mut params = params.clone();
+        if params.repetition_penalty != 1.0 && (0.01..=100.0).contains(&params.repetition_penalty) {
+            apply_repetition_penalty(logits, &self.generated, params.repetition_penalty);
+            params.repetition_penalty = 1.0;
+        }
+        let short = params.temperature >= SAMPLING_EPS
+            && (1..=256).contains(&params.top_k)
+            && params.repetition_penalty == 1.0;
+        let draw = |constraint, logits: &mut [f32]| {
+            let best = mask::best_allowed(constraint, &vocab.bytes, logits, params.top_k);
+            best.and_then(|best| sample_best(best, &params, self.generated.len()))
+        };
+        if let Some(id) = short.then(|| draw(constraint, logits)).flatten() {
+            return Ok(id);
+        }
+        if let Some((runtime, eog)) = constraint {
+            mask::mask_invalid_tokens_with_eog(runtime, &vocab.bytes, eog, logits);
+            // Often few tokens are left, and then all of them are on the list.
+            if let Some(id) = short.then(|| draw(None, logits)).flatten() {
+                return Ok(id);
             }
         }
         ensure!(
             logits.iter().any(|v| v.is_finite()),
             "no legal Qwen4 output token"
         );
-        let id = sample_token(logits, params, &self.generated);
+        let id = sample_token(logits, &params, &self.generated);
         ensure!(
             logits[id as usize].is_finite(),
             "sampled masked Qwen4 token"
