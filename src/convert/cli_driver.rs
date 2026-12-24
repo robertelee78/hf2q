@@ -648,6 +648,9 @@ fn run_convert_internal(
     pair_binding: PairBinding<'_>,
     emit_dry_run_summary: bool,
 ) -> Result<ConvertRunOutcome, ConvertError> {
+    if !args.dry_run && !matches!(args.mode, ConvertMode::ProjectorOnly) {
+        deepseek41::check_space(&args)?;
+    }
     run_convert_internal_with_imatrix_loader(
         args, evidence_request, pair_binding, emit_dry_run_summary,
         crate::quantize::imatrix::third_party::load,

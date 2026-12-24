@@ -212,8 +212,9 @@ pub enum DownloadError {
     /// Error message wording is load-bearing — integration tests assert
     /// against the exact phrasing. Do not change without updating tests.
     #[error(
-        "{label} requires \u{2265}{required_gb} GB free in {path}; found {found_gb} GB. \
-         Free space or change --cache-dir."
+        "{label} requires \u{2265}{required_gb} GB free in {path}; found {found_gb} GB, so {} GB is \
+         missing. Free space or use another disk: --output for a converted model, HF_HUB_CACHE for downloads.",
+        .required_gb.saturating_sub(*.found_gb)
     )]
     InsufficientDisk {
         label: String,
@@ -3313,8 +3314,8 @@ fn check_exact_disk_capacity(
     if available < required {
         return Err(DownloadError::InsufficientDisk {
             label,
-            required_gb: required.div_ceil(1024 * 1024 * 1024),
-            found_gb: available / (1024 * 1024 * 1024),
+            required_gb: required.div_ceil(1_000_000_000),
+            found_gb: available / 1_000_000_000,
             path: destination.display().to_string(),
         });
     }
@@ -5264,7 +5265,7 @@ pub(crate) mod tests {
         );
         assert!(msg.contains("50 GB"), "Error must state found bytes: {msg}");
         assert!(
-            msg.contains("Free space or change --cache-dir"),
+            msg.contains("100 GB is missing"),
             "Error must be actionable: {msg}"
         );
         assert!(
