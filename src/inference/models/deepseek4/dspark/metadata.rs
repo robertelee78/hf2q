@@ -1,7 +1,4 @@
-use std::io::{self, Write};
-
 use mlx_native::gguf::{GgufFile, MetadataValue};
-use sha2::{Digest, Sha256};
 
 use super::{ArtifactRole, DsparkLoadError};
 
@@ -72,13 +69,6 @@ impl DsparkConfig {
 /// SHA256 of compact UTF-8 JSON arrays, with unescaped Unicode and no trailing
 /// newline. This describes actual token-map contents; it is NOT payload or Hub
 /// authentication, and is never read from a model's self-declared digest key.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TokenMapIdentity {
-    pub tokens_sha256: String,
-    pub token_types_sha256: String,
-    pub merges_sha256: String,
-}
-
 /// Target-only dimensions are separate from the three-stage drafter geometry.
 /// Keeping them in this private contract permits explicit converted S1/B3
 /// fixtures without changing the fixed production 1017 entrypoints.
@@ -92,9 +82,6 @@ pub(super) struct TargetGeometry {
 pub(super) struct Contract {
     pub config: DsparkConfig,
     pub target: TargetGeometry,
-    pub token_map: TokenMapIdentity,
-    pub merge_count: usize,
-    pub padding_token_id: usize,
 }
 
 impl Contract {
@@ -106,16 +93,6 @@ impl Contract {
                 experts: 384,
                 experts_per_token: 6,
             },
-            token_map: TokenMapIdentity {
-                tokens_sha256: "10c879b8e65a3c21128f204d8c24c65b11810c73f5af61aa7ead83500c99a90a"
-                    .into(),
-                token_types_sha256:
-                    "27dd65ab4655b54229408b89f4d44e6205b239d59fc51b9b43365a86e74b5bb6".into(),
-                merges_sha256: "fe3eb8a350aec6d895a4421e0efee87b5fc926cc3e929ff1700743f5f52298d7"
-                    .into(),
-            },
-            merge_count: 127_741,
-            padding_token_id: 1,
         }
     }
 }
@@ -223,43 +200,10 @@ fn expect_array(gguf: &GgufFile, key: &str, expected: &[u32]) -> Result<(), Dspa
     Ok(())
 }
 
-pub(super) fn validate_token_settings(
-    gguf: &GgufFile,
-    role: ArtifactRole,
-    padding_token_id: usize,
-) -> Result<(), DsparkLoadError> {
-    expect_string(gguf, role, "tokenizer.ggml.model", "gpt2")?;
-    // Both evidenced labels describe this exact token-map contract. The three
-    // independently pinned array digests below are still mandatory; this is
-    // not a generic tokenizer/architecture fallback.
-    if !matches!(
-        gguf.metadata_string("tokenizer.ggml.pre"),
-        Some("deepseek-v3" | "joyai-llm")
-    ) {
-        return Err(mismatch(
-            role,
-            "tokenizer.ggml.pre",
-            "deepseek-v3 or joyai-llm",
-            format!("{:?}", gguf.metadata_string("tokenizer.ggml.pre")),
-        ));
-    }
-    for (key, value) in [
-        ("bos_token_id", 0),
-        ("eos_token_id", 1),
-        ("padding_token_id", padding_token_id),
-    ] {
-        expect_u32(gguf, role, &format!("tokenizer.ggml.{key}"), value)?;
-    }
-    for key in ["add_bos_token", "add_eos_token"] {
-        expect_bool(gguf, role, &format!("tokenizer.ggml.{key}"), false)?;
-    }
-    Ok(())
-}
-
 pub(super) fn validate_drafter(
     gguf: &GgufFile,
     contract: &Contract,
-) -> Result<(DsparkStorage, TokenMapIdentity), DsparkLoadError> {
+) -> Result<DsparkStorage, DsparkLoadError> {
     let role = ArtifactRole::Drafter;
     let c = &contract.config;
     // Drafter loading supports one physical GGUF only. Pathless native header
@@ -352,150 +296,14 @@ pub(super) fn validate_drafter(
             ));
         }
     }
-    validate_token_settings(gguf, role, contract.padding_token_id)?;
+    // The one token id that the drafter itself puts into its input. Everything
+    // else it reads and writes are the target's ids, through the target's own
+    // embedding and head, so the drafter's copy of the tokenizer is not used.
     expect_u32(
         gguf,
         role,
         "tokenizer.ggml.mask_token_id",
         c.noise_token_id as usize,
     )?;
-    let token_map = validate_token_map(gguf, contract, role)?;
-    // Producer labels, names, tags, source/profile extensions and the unused
-    // Jinja template are informational, not architecture compatibility or
-    // authentication. The target owns encoding; every required semantic field
-    // above and all three actual token-map contents remain checked.
-    Ok((storage, token_map))
-}
-
-struct HashWriter(Sha256);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn token_error(
-    role: ArtifactRole,
-    key: &str,
-    expected: impl Into<String>,
-    actual: impl Into<String>,
-) -> DsparkLoadError {
-    if role == ArtifactRole::Target {
-        mismatch(role, key, expected, actual)
-    } else {
-        DsparkLoadError::TokenMap {
-            field: key.into(),
-            expected: expected.into(),
-            actual: actual.into(),
-        }
-    }
-}
-
-fn array_digest(
-    gguf: &GgufFile,
-    key: &str,
-    count: usize,
-    strings: bool,
-    role: ArtifactRole,
-) -> Result<String, DsparkLoadError> {
-    let Some(MetadataValue::Array(values)) = gguf.metadata(key) else {
-        return Err(token_error(role, key, "array", "missing or non-array"));
-    };
-    if values.len() != count {
-        return Err(token_error(
-            role,
-            key,
-            format!("{count} elements"),
-            format!("{} elements", values.len()),
-        ));
-    }
-    let mut writer = HashWriter(Sha256::new());
-    writer.write_all(b"[").expect("infallible hash writer");
-    for (i, value) in values.iter().enumerate() {
-        if i != 0 {
-            writer.write_all(b",").expect("infallible hash writer");
-        }
-        if strings {
-            let Some(value) = value.as_str() else {
-                return Err(token_error(
-                    role,
-                    key,
-                    "string elements",
-                    format!("non-string at index {i}"),
-                ));
-            };
-            serde_json::to_writer(&mut writer, value).expect("string serialization to hash writer");
-        } else {
-            let Some(value) = value.as_u32() else {
-                return Err(token_error(
-                    role,
-                    key,
-                    "nonnegative integer elements",
-                    format!("invalid integer at index {i}"),
-                ));
-            };
-            serde_json::to_writer(&mut writer, &value)
-                .expect("integer serialization to hash writer");
-        }
-    }
-    writer.write_all(b"]").expect("infallible hash writer");
-    Ok(format!("{:x}", writer.0.finalize()))
-}
-
-pub(super) fn validate_token_map(
-    gguf: &GgufFile,
-    contract: &Contract,
-    role: ArtifactRole,
-) -> Result<TokenMapIdentity, DsparkLoadError> {
-    let tokens_sha256 = array_digest(
-        gguf,
-        "tokenizer.ggml.tokens",
-        contract.config.vocab_size,
-        true,
-        role,
-    )?;
-    let token_types_sha256 = array_digest(
-        gguf,
-        "tokenizer.ggml.token_type",
-        contract.config.vocab_size,
-        false,
-        role,
-    )?;
-    let merges_sha256 = array_digest(
-        gguf,
-        "tokenizer.ggml.merges",
-        contract.merge_count,
-        true,
-        role,
-    )?;
-    for (key, expected, actual) in [
-        (
-            "tokenizer.ggml.tokens",
-            &contract.token_map.tokens_sha256,
-            &tokens_sha256,
-        ),
-        (
-            "tokenizer.ggml.token_type",
-            &contract.token_map.token_types_sha256,
-            &token_types_sha256,
-        ),
-        (
-            "tokenizer.ggml.merges",
-            &contract.token_map.merges_sha256,
-            &merges_sha256,
-        ),
-    ] {
-        if actual != expected {
-            return Err(token_error(role, key, expected, actual));
-        }
-    }
-    Ok(TokenMapIdentity {
-        tokens_sha256,
-        token_types_sha256,
-        merges_sha256,
-    })
+    Ok(storage)
 }

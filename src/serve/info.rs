@@ -282,8 +282,7 @@ fn inspect(
         anyhow::ensure!(path.is_file(), "DSpark GGUF not found: {}", path.display());
         let drafter = dspark::open_header(path, dspark::ArtifactRole::Drafter)
             .with_context(|| format!("open DSpark GGUF {}", path.display()))?;
-        // Both validators bind the token map and geometry to the same fixed
-        // 1017 contract. Neither constructs a device or maps a tensor.
+        // Both validators check the same fixed 1017 geometry. Neither constructs a device or maps a tensor.
         dspark::inspect_drafter(&drafter)?;
         dspark::inspect_target(&gguf)?;
     }

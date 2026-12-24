@@ -777,7 +777,6 @@ fn inspect_companions(
     let mut result = Companions::default();
     let manifest = bundle.manifest();
     if speculate {
-        // Both D1 inspectors pin the same token map and target geometry.
         dspark::inspect_target(text).context("DSpark target compatibility")?;
     }
     for (index, companion) in manifest.companions.iter().enumerate() {
