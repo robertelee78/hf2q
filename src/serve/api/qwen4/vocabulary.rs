@@ -8,12 +8,13 @@ use crate::serve::api::grammar::{
     Grammar, GretType, ParseError,
 };
 use anyhow::Result;
+use std::sync::Arc;
 
 /// Built once from verified E1 ranks, never from display strings or a
 /// compatibility export. Keep even pieces which cannot stand alone as UTF-8.
 pub(super) struct Vocabulary {
     pub tokenizer: Qwen4Tokenizer,
-    pub bytes: Vec<Vec<u8>>,
+    pub bytes: Arc<Vec<Vec<u8>>>,
     pub nul: Vec<usize>,
     /// Pieces that end in white space.
     pub spaced: Vec<usize>,
@@ -38,7 +39,7 @@ impl Vocabulary {
             .collect();
         Ok(Self {
             tokenizer,
-            bytes,
+            bytes: Arc::new(bytes),
             nul,
             spaced,
             written: Written::default(),

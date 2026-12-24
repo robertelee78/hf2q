@@ -67,6 +67,7 @@ impl Constraints {
             .grammar
             .map(|grammar| {
                 let mut runtime = bind(grammar, "root", "grammar")?;
+                runtime.keep_masks(&vocab.bytes);
                 if let Some(lazy) = &compiled.lazy {
                     runtime
                         .configure_public_lazy(lazy)
@@ -84,12 +85,14 @@ impl Constraints {
                 if matches!(&choice, ToolChoiceValue::Function(wanted) if wanted != &f.name) {
                     continue;
                 }
+                let mut initial = invocation(&f.name, f.parameters.as_ref())?;
+                initial.keep_masks(&vocab.bytes);
                 tools.push(Function {
                     author: vocab
                         .tokenizer
                         .ordinary(&f.name)
                         .map_err(|e| invalid("tools", e))?,
-                    initial: invocation(&f.name, f.parameters.as_ref())?,
+                    initial,
                 });
             }
         }
