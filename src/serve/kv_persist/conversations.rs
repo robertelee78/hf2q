@@ -362,7 +362,12 @@ impl Store {
                 // Another hf2q wrote it and may want it back.
                 Ok(None) => {}
                 Err(error) if damaged(&error) => self.unlink(id),
-                Err(_) => {}
+                // It still takes room, so nothing can be saved within the limit.
+                Err(error) => {
+                    return Err(
+                        error.context(format!("cannot read {id:016x} of the saved conversations"))
+                    )
+                }
             }
         }
         Ok(())
