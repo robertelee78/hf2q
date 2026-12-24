@@ -61,17 +61,6 @@ pub(super) fn upload(d: &MlxDevice, ty: DType, shape: &[usize], x: &[f32]) -> Re
     }
     Ok(b)
 }
-pub(super) fn floats(b: &MlxBuffer) -> Result<Vec<f32>> {
-    Ok(match b.dtype() {
-        DType::BF16 => b
-            .as_logical_slice::<bf16>()?
-            .iter()
-            .map(|v| v.to_f32())
-            .collect(),
-        DType::F32 => b.as_logical_slice::<f32>()?.to_vec(),
-        _ => anyhow::bail!("expected a floating buffer"),
-    })
-}
 
 pub(super) struct Ops<'a> {
     pub(super) device: &'a MlxDevice,

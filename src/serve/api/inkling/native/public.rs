@@ -5,19 +5,6 @@ use crate::{cli, inference::models::inkling2_loop::vision::Tower};
 use mlx_native::gguf::GgufFile;
 use std::{io::Write, path::Path};
 
-fn validate_speculation_policy() -> Result<()> {
-    use crate::serve::dflash2_policy as policy;
-    let request = std::env::var(policy::DFLASH2_ENV).ok();
-    ensure!(
-        policy::parse_policy(request.as_deref()).map_err(anyhow::Error::msg)?
-            != policy::PolicyRequest::Required
-            && std::env::var_os(policy::DFLASH2_CONFIG_ENV).is_none()
-            && std::env::var_os(policy::DFLASH2_WEIGHTS_ENV).is_none(),
-        "Inkling public decoding does not support required DFlash2 policy or external DFlash2 configuration; native public drafter transactions are not enabled"
-    );
-    Ok(())
-}
-
 fn vocabulary(file: &GgufFile, override_path: Option<&Path>) -> Result<Arc<Vocabulary>> {
     let tokenizer = InklingTokenizer::from_gguf(file)?;
     if let Some(path) = override_path {
@@ -76,7 +63,7 @@ fn projector(path: Option<&Path>, automatic: bool, context: usize) -> Result<Opt
 }
 
 fn report_companions(projector: &str) {
-    eprintln!("Inkling companions: projector={projector}, drafter=not loaded (speculation is not enabled; text decoding does not require companions)");
+    eprintln!("Inkling companions: projector={projector}");
 }
 
 struct TokenCount(usize);
@@ -102,6 +89,8 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
         metal_budget_bytes,
         projector,
         projector_dropped,
+        drafter_dropped,
+        drafter_constraint,
         reason,
         constraint,
     } = geometry;
@@ -116,6 +105,8 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
         metal_budget_bytes,
         projector,
         projector_dropped,
+        drafter_dropped,
+        drafter_constraint = ?drafter_constraint,
         reason,
         constraint = ?constraint,
         "Inkling admission"
@@ -201,21 +192,30 @@ pub(crate) fn info_public(
     persist_budget: Option<u64>,
 ) -> Result<()> {
     check_gate()?;
-    validate_speculation_policy()?;
-    let _ = persistence(args.planning.kv_persist_path.as_deref(), persist_budget, false);
+    let _ = persistence(
+        args.planning.kv_persist_path.as_deref(),
+        persist_budget,
+        false,
+    );
     vocabulary(file, None)?;
     let glp = args
         .glp
         .as_deref()
         .map(|reference| {
-            crate::inference::glp::discovery::load_inkling_glp(reference, args.glp_alpha, file, Some("info"))
+            crate::inference::glp::discovery::load_inkling_glp(
+                reference,
+                args.glp_alpha,
+                file,
+                Some("info"),
+            )
         })
         .transpose()?;
     let device = MlxDevice::new()?;
     let projector = projector(projector_path, automatic_projector, context)?;
-    let preflight = admission::PublicPreflight::new(
+    let (preflight, found_drafter) = drafter::prepare(
         &device,
         file,
+        &args.model,
         admission::PublicRequest {
             capacity: context,
             context_explicit,
@@ -234,7 +234,16 @@ pub(crate) fn info_public(
         automatic_projector,
     )?;
     report_geometry(&geometry, context);
-    if let Some(path) = projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped) {
+    if let Some(found) = found_drafter {
+        if let Some(reason) = &geometry.drafter_constraint {
+            println!("Drafting: unavailable; {reason}");
+        } else {
+            println!("Drafting: available; {}", found.path.display());
+        }
+    }
+    if let Some(path) =
+        projector_path.filter(|_| projector.is_some() && !geometry.projector_dropped)
+    {
         println!("Images: on; {}", path.display());
     }
     Ok(())
@@ -256,7 +265,6 @@ pub(crate) fn serve_public(
     ready: impl FnOnce(&tokio::net::TcpListener, &str, u32, usize) -> Result<()>,
 ) -> Result<()> {
     check_gate()?;
-    validate_speculation_policy()?;
     let archive = persistence(
         app.engine_config_template.kv_persist_dir.as_deref(),
         Some(app.engine_config_template.kv_persist_budget_bytes),
@@ -285,9 +293,10 @@ pub(crate) fn serve_public(
     let projector_file = projector(projector_path, automatic_projector, context)?;
     let companion_warning = automatic_projector && projector_file.is_none();
     let slots_explicit = args.planning.max_slots.is_some();
-    let preflight = admission::PublicPreflight::new(
+    let (preflight, found_drafter) = drafter::prepare(
         &device,
         &file,
+        path,
         admission::PublicRequest {
             capacity: context,
             context_explicit,
@@ -314,7 +323,7 @@ pub(crate) fn serve_public(
         .transpose()?;
     let report = glp.as_ref().map(GlpReport::from);
     let worker = Worker::new(&device);
-    let (targets, tower, geometry) = Target::load_public_serving(
+    let (mut targets, tower, geometry) = Target::load_public_serving(
         &worker,
         path,
         preflight,
@@ -325,6 +334,7 @@ pub(crate) fn serve_public(
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
+    drafter::attach(found_drafter, &geometry, &mut targets)?;
     let context = geometry.capacity;
     let slots = geometry.slots;
     let config = Arc::make_mut(&mut app.config);
@@ -488,7 +498,6 @@ fn consume(mut rx: mpsc::Receiver<GenerationEvent>, display: bool) -> Result<Mea
 
 pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Result<()> {
     check_gate()?;
-    validate_speculation_policy()?;
     let automatic_projector = args.mmproj.is_none();
     let mut companion_warning = false;
     if automatic_projector {
@@ -504,10 +513,6 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         (
             args.ignore_eos,
             "--ignore-eos (native message termination is mandatory)",
-        ),
-        (
-            args.speculative,
-            "--speculative (public drafter transactions are not enabled)",
         ),
         (
             args.kv_bits.is_some(),
@@ -600,9 +605,10 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
     // nonce isolates its transient state without reading every weight to hash it.
     let weight_identity = format!("one-shot:{}", uuid::Uuid::new_v4());
     let device = MlxDevice::new()?;
-    let preflight = admission::PublicPreflight::new(
+    let (preflight, found_drafter) = drafter::prepare(
         &device,
         &file,
+        &args.model,
         admission::PublicRequest {
             capacity: context,
             context_explicit: true,
@@ -613,7 +619,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         },
     )?;
     let worker = Worker::new(&device);
-    let (targets, tower, geometry) = Target::load_public_serving(
+    let (mut targets, tower, geometry) = Target::load_public_serving(
         &worker,
         &args.model,
         preflight,
@@ -624,6 +630,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         vocab.tokenizer.semantic_identity(),
     )?;
     report_geometry(&geometry, context);
+    drafter::attach(found_drafter, &geometry, &mut targets)?;
     if !companion_warning {
         report_companions(if tower.is_some() {
             "available"

@@ -220,6 +220,7 @@ impl Half<'_> {
         follow: &mut depth::Follow,
         experts: &mut moe::Scratch,
         has_time: &mut impl FnMut() -> bool,
+        finish: impl FnOnce(&Ops<'_>, &mut mlx_native::CommandEncoder, &Writeback),
     ) -> Result<bool> {
         let batch = self.visit_batch(write.live.as_logical_slice()?)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
@@ -264,6 +265,9 @@ impl Half<'_> {
                 None,
                 o.scratch.status(),
             )?;
+        }
+        if self.steering.is_none() {
+            finish(o, &mut e, write);
         }
         e.commit_and_wait()?;
         // Consume just bit one. Revisit failed values on the CPU in original

@@ -1,241 +1,254 @@
+//! Tensor contracts and placement of the model-native three-layer draft block.
 use super::*;
-use crate::arch::entries::inkling2_loop::REVISION;
-use crate::convert::arch::inkling2_loop::catalog::{catalog, Component};
-use crate::convert::source_reader::inkling2_loop::MTP;
-use crate::core::inkling_encoding::{asset_lock, TOKENS};
-use crate::core::split_artifact::INKLING_PROFILE;
-use mlx_native::gguf::MetadataValue as V;
-use std::collections::HashSet;
+use mlx_native::gguf::MetadataValue;
 
-const MODE: &str = "dspark-b8-r256/f64-f32-bf16/f32-matrix/bf16-kv/rope1e6/l1024-g-l1024/v1";
-
-#[derive(serde::Serialize)]
-pub(super) struct Binding {
-    pub identity: String,
-    target: String,
-    companion: String,
-    source: String,
-    tokenizer: String,
-    profile: &'static str,
-    head: &'static str,
-    arithmetic: &'static str,
-    draft_mode: &'static str,
-    taps: [u32; 4],
-    // Logical visit inputs, not depth combinations. The fourth tap has
-    // no physical layer: it is the normalized terminal stream.
-    input_physical_pass_slot: [[u32; 3]; 3],
-}
-
-fn coordinate(logical: u32) -> [u32; 3] {
-    let v = VisitPlan::reference().0[logical as usize];
-    [v.physical, v.pass, v.cache_slot]
-}
-
-pub(super) fn check_capture(taps: &[u32], visits: &[[u32; 3]; 3]) -> Result<()> {
+fn shape(file: &GgufFile, name: &str, expected: &[usize]) -> Result<()> {
+    let info = file
+        .tensor_info(name)
+        .with_context(|| format!("missing drafter tensor {name}"))?;
     ensure!(
-        taps == [5, 23, 41, 48] && taps == TAPS && *visits == [[5, 0, 5], [11, 2, 29], [17, 3, 47]],
-        "DSpark requires logical visit-input taps and terminal norm"
+        info.shape == expected,
+        "{name}: shape {:?}, expected {expected:?}",
+        info.shape
     );
     Ok(())
 }
 
-pub(super) fn check_pair(target: &str, draft: &str, tokenizer: &str, profile: &str) -> Result<()> {
-    ensure!(
-        target == REVISION && draft == REVISION,
-        "DSpark revision mismatch"
-    );
-    ensure!(profile == INKLING_PROFILE, "DSpark value mode mismatch");
-    ensure!(
-        asset_lock("tiktoken/tokenizer.model")["sha256"] == tokenizer && TOKENS as usize == VOCAB,
-        "DSpark tokenizer mismatch"
-    );
-    Ok(())
-}
-
-pub(super) fn check_shared(dtype: DType, shape: &[usize]) -> Result<()> {
-    ensure!(
-        dtype == DType::BF16 && shape == [PADDED, WIDTH],
-        "wrong shared DSpark head/embedding precision or extent"
-    );
-    Ok(())
-}
-
-impl Binding {
-    fn read(set: &VerifiedSet) -> Result<Self> {
-        // VerifiedSet authenticates both serialized directories (including
-        // tokenizer, head encoding, visit map and pair generation) and all
-        // payloads. Bind the selected arithmetic and capture kind as well.
-        let text = &set.text;
-        let draft = &set.draft;
-        let field = |key| {
-            text.metadata_string(key)
-                .with_context(|| format!("missing {key}"))
-        };
-        let tokenizer = hex::encode(Sha256::digest(
-            field("tokenizer.inkling2.ranks")?.as_bytes(),
-        ));
-        check_pair(
-            field("hf2q.catalog.source_revision")?,
-            draft
-                .metadata_string("hf2q.catalog.source_revision")
-                .context("missing MTP revision")?,
-            &tokenizer,
-            field("hf2q.inkling2.profile")?,
-        )?;
-        ensure!(
-            draft.metadata_string("hf2q.inkling2.source_sha256") == Some(MTP.lfs_sha)
-                && draft.metadata_string("hf2q.inkling2.profile") == Some(INKLING_PROFILE)
-                && draft.metadata_string("general.architecture") == Some("inkling2_mtp")
-                && field("inkling2_loop.mtp.schema")? == "dspark_markov_rnn_hidden"
-                && matches!(
-                    text.metadata("inkling2_loop.unpadded_vocab_size"),
-                    Some(V::Uint32(TOKENS))
-                ),
-            "wrong DSpark companion or vocabulary"
-        );
-        let Some(V::Array(values)) = text.metadata("inkling2_loop.mtp.target_taps") else {
-            anyhow::bail!("missing DSpark capture map")
-        };
-        let taps = values
-            .iter()
-            .map(|x| match x {
-                V::Uint32(v) => Ok(*v),
-                _ => anyhow::bail!("invalid DSpark capture map"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let visits = [TAPS[0], TAPS[1], TAPS[2]].map(coordinate);
-        check_capture(&taps, &visits)?;
-        let mut result = Self {
-            identity: String::new(),
-            target: set.identity.clone(),
-            companion: field("hf2q.inkling2.mtp_sha256")?.into(),
-            source: REVISION.into(),
-            tokenizer,
-            profile: INKLING_PROFILE,
-            head: "shared-bf16/target-f32/draft-bf16-after-correction-cap30",
-            arithmetic: Target::ARITHMETIC,
-            draft_mode: MODE,
-            taps: TAPS,
-            input_physical_pass_slot: visits,
-        };
-        result.identity = hex::encode(Sha256::digest(serde_json::to_vec(&result)?));
-        Ok(result)
-    }
-}
-
-pub(super) fn inventory<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut actual = HashSet::new();
-    for name in names {
-        ensure!(actual.insert(name), "repeated DSpark tensor {name}");
-    }
-    for item in catalog()
-        .into_values()
-        .filter(|x| x.component == Component::Mtp)
-    {
-        ensure!(
-            actual.remove(item.destination.as_str()),
-            "missing {}",
-            item.destination
-        );
-    }
-    ensure!(actual.is_empty(), "unclaimed DSpark tensors: {actual:?}");
-    Ok(())
-}
-
-pub(super) struct Loader<'a> {
-    pub device: &'a MlxDevice,
-    weights: Weights,
-}
-
-impl Loader<'_> {
-    pub fn take(&mut self, name: &str, shape: &[usize]) -> Result<MlxBuffer> {
-        let x = self
-            .weights
-            .dense
-            .remove(name)
-            .with_context(|| format!("missing or already claimed {name}"))?;
-        ensure!(
-            x.dtype() == DType::BF16 && x.shape() == shape,
-            "wrong DSpark tensor: {name}"
-        );
-        Ok(x)
-    }
-
-    pub fn vector(&mut self, name: &str, size: usize) -> Result<Vec<f32>> {
-        floats(&self.take(name, &[size])?)
-    }
-
-    fn matrix(&mut self, name: &str, n: usize, k: usize) -> Result<MlxBuffer> {
-        let src = self.take(name, &[n, k])?;
-        let mut dst = alloc(self.device, DType::F32, &[n, k])?;
-        widen(src.as_slice()?, dst.as_mut_slice()?);
-        Ok(dst)
-    }
-
-    fn layer(&mut self, i: usize) -> Result<decoder::Layer> {
-        let name = |key: &str| format!("mtp.blk.{i}.{key}.weight");
-        Ok(decoder::Layer {
-            dflare: self.vector(&name("dflare_norm"), WIDTH)?,
-            input: self.vector(&name("input_layernorm"), WIDTH)?,
-            post: self.vector(&name("post_attention_layernorm"), WIDTH)?,
-            gate: self.matrix(&name("mlp.gate_proj"), 4 * WIDTH, WIDTH)?,
-            up: self.matrix(&name("mlp.up_proj"), 4 * WIDTH, WIDTH)?,
-            down: self.matrix(&name("mlp.down_proj"), WIDTH, 4 * WIDTH)?,
-            q_norm: self.vector(&name("self_attn.q_norm"), DIM)?,
-            k_norm: self.vector(&name("self_attn.k_norm"), DIM)?,
-            context_norm: self.vector(&name("self_attn.k_norm_ctx"), DIM)?,
-            q: self.matrix(&name("self_attn.q_proj"), QUERY, WIDTH)?,
-            k: self.matrix(&name("self_attn.k_proj"), KV, WIDTH)?,
-            v: self.matrix(&name("self_attn.v_proj"), KV, WIDTH)?,
-            context_k: self.matrix(&name("self_attn.k_proj_ctx"), KV, WIDTH)?,
-            context_v: self.matrix(&name("self_attn.v_proj_ctx"), KV, WIDTH)?,
-            out: self.matrix(&name("self_attn.o_proj"), WIDTH, QUERY)?,
-        })
-    }
-}
-
-pub(super) fn widen(src: &[bf16], dst: &mut [f32]) {
-    debug_assert_eq!(src.len(), dst.len());
-    for (v, x) in dst.iter_mut().zip(src) {
-        *v = x.to_f32();
-    }
-}
-
-impl Model {
-    pub(in super::super) fn load(
-        d: &MlxDevice,
-        set: &VerifiedSet,
-        shared: &Weights,
-    ) -> Result<Self> {
-        let binding = Binding::read(set)?;
-        inventory(set.draft.tensor_names())?;
-        for name in ["token_embd.weight", "output.weight"] {
-            let matrix = shared.get(name)?;
-            check_shared(matrix.dtype(), matrix.shape()).with_context(|| name)?;
+fn validate(file: &GgufFile) -> Result<()> {
+    for (key, expected) in [
+        ("dflash.block_count", LAYERS),
+        ("dflash.embedding_length", WIDTH),
+        ("dflash.block_size", BLOCK),
+        ("dflash.attention.head_count", 24),
+        ("dflash.attention.head_count_kv", 8),
+        ("dflash.attention.key_length", DIM),
+        ("dflash.attention.value_length", DIM),
+    ] {
+        if let Some(value) = file.metadata_u32(key) {
+            ensure!(
+                value as usize == expected,
+                "{key}: {value}, expected {expected}"
+            );
         }
-        let mut w = Loader {
-            device: d,
-            weights: Weights::read(d, &set.draft, None, WIDTH, None)?,
-        };
-        let mut alpha: [f32; 16] = floats(&w.take("mtp.fuse_weight", &[4, 4])?)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("wrong DSpark fuse matrix"))?;
-        for row in alpha.chunks_exact_mut(4) {
-            decoder::softmax(row);
-            for a in row {
-                *a = bf(*a);
+    }
+    for layer in 0..LAYERS {
+        for (name, expected) in [
+            ("ctx_mix", vec![4]),
+            ("ctx_norm", vec![WIDTH]),
+            ("attn_norm", vec![WIDTH]),
+            ("ffn_norm", vec![WIDTH]),
+            ("attn_q_norm", vec![DIM]),
+            ("attn_k_norm", vec![DIM]),
+            ("attn_k_ctx_norm", vec![DIM]),
+        ] {
+            shape(file, &format!("blk.{layer}.{name}.weight"), &expected)?;
+        }
+        for (name, rows, columns) in [
+            ("attn_q", QUERY, WIDTH),
+            ("attn_k", KV, WIDTH),
+            ("attn_v", KV, WIDTH),
+            ("attn_k_ctx", KV, WIDTH),
+            ("attn_v_ctx", KV, WIDTH),
+            ("attn_output", WIDTH, QUERY),
+            ("ffn_gate", INNER, WIDTH),
+            ("ffn_up", INNER, WIDTH),
+            ("ffn_down", WIDTH, INNER),
+        ] {
+            Matrix::validate(file, &format!("blk.{layer}.{name}.weight"), rows, columns)?;
+        }
+    }
+    for (name, expected) in [
+        ("output_norm.weight", vec![WIDTH]),
+        ("markov_ctx_mix.weight", vec![4]),
+        ("markov_ctx_norm.weight", vec![WIDTH]),
+        ("joint_proj.bias", vec![3 * RANK]),
+        ("markov_w2.bias", vec![VOCAB]),
+        ("mask_embd.weight", vec![PROPOSALS, WIDTH]),
+        ("markov_w1.weight", vec![VOCAB, RANK]),
+    ] {
+        shape(file, name, &expected)?;
+    }
+    Matrix::validate(file, "joint_proj.weight", 3 * RANK, 2 * (RANK + WIDTH))?;
+    Matrix::validate(file, "markov_w2.weight", VOCAB, RANK)?;
+    if let Some(MetadataValue::Array(taps)) = file.metadata("dflash.target_layers") {
+        ensure!(
+            taps.len() == TAPS.len()
+                && taps
+                    .iter()
+                    .zip(TAPS)
+                    .all(|(a, b)| matches!(a.clone(), MetadataValue::Uint32(n) if n == b)),
+            "drafter requires different target capture positions"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn matches(file: &GgufFile) -> bool {
+    validate(file).is_ok()
+}
+
+/// A companion is bound by the graph and its index space, never publisher receipts.
+pub(crate) fn compatible(target: &GgufFile, file: &GgufFile) -> Result<()> {
+    validate(file)?;
+    ensure!(
+        target.metadata_string("general.architecture") == Some("inkling2_loop"),
+        "target architecture is not inkling2_loop"
+    );
+    for name in ["output.weight", "token_embd.weight"] {
+        let info = target
+            .tensor_info(name)
+            .with_context(|| format!("missing target {name}"))?;
+        ensure!(
+            info.shape.len() == 2 && info.shape[0] >= VOCAB && info.shape[1] == WIDTH,
+            "target {name} does not fit drafter vocabulary/embedding"
+        );
+    }
+    for key in [
+        "tokenizer.ggml.eos_token_id",
+        "tokenizer.ggml.padding_token_id",
+        "tokenizer.ggml.bos_token_id",
+        "tokenizer.ggml.unknown_token_id",
+    ] {
+        if let Some(id) = file.metadata_u32(key) {
+            ensure!(
+                (id as usize) < VOCAB,
+                "drafter {key}={id} is outside the target vocabulary"
+            );
+            if let Some(target_id) = target.metadata_u32(key) {
+                ensure!(
+                    id == target_id,
+                    "drafter {key}={id} differs from target {target_id}"
+                );
             }
         }
-        let result = Self {
-            binding,
-            alpha,
-            mask: w.vector("mtp.mask_embed", WIDTH)?,
-            norm: w.vector("mtp.norm.weight", WIDTH)?,
-            layers: [w.layer(0)?, w.layer(1)?, w.layer(2)?],
-            markov: markov::Head::load(&mut w, shared.get("output.weight")?)?,
+    }
+    // Mask positions use the learned vector, not tokenizer.ggml.mask_token_id.
+    Ok(())
+}
+
+impl Drafter {
+    pub(super) fn load(
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        file: &GgufFile,
+        lanes: usize,
+        columns: usize,
+        prompt_rows: usize,
+    ) -> Result<Self> {
+        validate(file)?;
+        let mapped = file.map_tensor_data(d)?;
+        let vector = |name: &str, n: usize| -> Result<MlxBuffer> {
+            let x = file.read_tensor_f32_host(name)?;
+            ensure!(
+                x.len() == n && x.iter().all(|v| v.is_finite()),
+                "{name}: wrong size or damaged values"
+            );
+            upload(d, DType::F32, &[n], &x)
         };
-        ensure!(w.weights.dense.is_empty(), "unconsumed DSpark tensors");
-        set.validate()?;
-        Ok(result)
+        let matrix = |name: &str, rows: usize, columns: usize| -> Result<Matrix> {
+            Matrix::load(file, &mapped, name).and_then(|matrix| {
+                ensure!(matrix.shape() == (rows, columns), "{name}: wrong shape");
+                Ok(matrix)
+            })
+        };
+        let layers = (0..LAYERS)
+            .map(|i| {
+                let name = |x: &str| format!("blk.{i}.{x}.weight");
+                Ok(Layer {
+                    blend: vector(&name("ctx_mix"), 4)?,
+                    context_norm: vector(&name("ctx_norm"), WIDTH)?,
+                    input_norm: vector(&name("attn_norm"), WIDTH)?,
+                    inner_norm: vector(&name("ffn_norm"), WIDTH)?,
+                    q_norm: vector(&name("attn_q_norm"), DIM)?,
+                    k_norm: vector(&name("attn_k_norm"), DIM)?,
+                    context_k_norm: vector(&name("attn_k_ctx_norm"), DIM)?,
+                    q: matrix(&name("attn_q"), QUERY, WIDTH)?,
+                    k: matrix(&name("attn_k"), KV, WIDTH)?,
+                    v: matrix(&name("attn_v"), KV, WIDTH)?,
+                    context_k: matrix(&name("attn_k_ctx"), KV, WIDTH)?,
+                    context_v: matrix(&name("attn_v_ctx"), KV, WIDTH)?,
+                    output: matrix(&name("attn_output"), WIDTH, QUERY)?,
+                    gate: matrix(&name("ffn_gate"), INNER, WIDTH)?,
+                    up: matrix(&name("ffn_up"), INNER, WIDTH)?,
+                    down: matrix(&name("ffn_down"), WIDTH, INNER)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let masks = file.read_tensor_f32_host("mask_embd.weight")?;
+        ensure!(
+            masks.len() == PROPOSALS * WIDTH && masks.iter().all(|x| x.is_finite()),
+            "mask_embd.weight: wrong shape or damaged values"
+        );
+        let blocks = (0..lanes)
+            .map(|_| {
+                let mut block = alloc(d, DType::F32, &[BLOCK, WIDTH])?;
+                block.as_mut_slice::<f32>()?[WIDTH..].copy_from_slice(&masks);
+                Ok(block)
+            })
+            .collect::<Result<_>>()?;
+        let lookup = file.read_tensor_f32_host("markov_w1.weight")?;
+        ensure!(
+            lookup.len() == VOCAB * RANK && lookup.iter().all(|x| x.is_finite()),
+            "markov_w1.weight: wrong shape or damaged values"
+        );
+        let frequency: Vec<_> = (0..DIM / 2)
+            .map(|i| (1e6f64.powf(-(i as f64) / 64.)) as f32)
+            .collect();
+        r.try_register_source("offset_copy_f32", mlx_native::ops::copy::COPY_SHADER_SOURCE)?;
+        let kernels = KERNELS
+            .iter()
+            .map(|&(name, threads)| {
+                r.try_register_source(name, SHADER)?;
+                let kernel = r.get_pipeline(name, d.metal_device())?;
+                ensure!(
+                    kernel.thread_execution_width() == 32
+                        && kernel.max_total_threads_per_threadgroup() >= threads,
+                    "{name} does not fit this GPU"
+                );
+                Ok(kernel.clone())
+            })
+            .collect::<Result<_>>()?;
+        let f = |shape: &[usize]| alloc(d, DType::F32, shape);
+        let b = |shape: &[usize]| alloc(d, DType::BF16, shape);
+        let context_rows = prompt_rows.max(graph::ROWS);
+        Ok(Self {
+            kernels,
+            layers,
+            output_norm: vector("output_norm.weight", WIDTH)?,
+            feature_blend: vector("markov_ctx_mix.weight", 4)?,
+            feature_norm: vector("markov_ctx_norm.weight", WIDTH)?,
+            joint: matrix("joint_proj.weight", 3 * RANK, 2 * (RANK + WIDTH))?,
+            joint_bias: vector("joint_proj.bias", 3 * RANK)?,
+            lookup: upload(d, DType::BF16, &[VOCAB, RANK], &lookup)?,
+            delta: matrix("markov_w2.weight", VOCAB, RANK)?,
+            delta_bias: vector("markov_w2.bias", VOCAB)?,
+            frequency: upload(d, DType::F32, &[DIM / 2], &frequency)?,
+            blocks,
+            context: f(&[context_rows, WIDTH])?,
+            planes: [
+                f(&[BLOCK, WIDTH])?,
+                f(&[BLOCK, WIDTH])?,
+                f(&[BLOCK, WIDTH])?,
+            ],
+            q: f(&[BLOCK, QUERY])?,
+            k: f(&[context_rows, KV])?,
+            v: f(&[context_rows, KV])?,
+            query: b(&[BLOCK, QUERY])?,
+            key: b(&[BLOCK, KV])?,
+            value: b(&[BLOCK, KV])?,
+            mixed: f(&[BLOCK, QUERY])?,
+            gate: f(&[BLOCK, INNER])?,
+            up: f(&[BLOCK, INNER])?,
+            base: f(&[PROPOSALS, columns])?,
+            joined: f(&[1, 2 * (RANK + WIDTH)])?,
+            raw: f(&[1, 3 * RANK])?,
+            state: f(&[RANK])?,
+            latent: f(&[1, RANK])?,
+            correction: f(&[1, VOCAB])?,
+            best: f(&[VOCAB.div_ceil(1024), 2])?,
+            tokens: (0..lanes)
+                .map(|_| alloc(d, DType::U32, &[PROPOSALS]))
+                .collect::<Result<_>>()?,
+        })
     }
 }

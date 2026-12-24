@@ -229,6 +229,7 @@ impl Target<'_> {
             slot.settle(0);
         }
         self.cursor = 0;
+        self.forget_drafts();
         self.state.prefix = self.state.origin;
         self.state.lineage = Rc::new(());
         self.state.previous = None;
@@ -252,6 +253,7 @@ impl Target<'_> {
             .context("no undo after restore or trim; replay required")?;
         install(&mut self.slots, position, true, &self.state.undo)?;
         self.cursor = position;
+        self.rewind_drafts();
         self.state.prefix = prefix;
         self.state.lineage = Rc::new(());
         self.state.previous = None;
