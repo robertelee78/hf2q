@@ -296,7 +296,7 @@ pub(super) struct Owners {
     pub(super) target_kv: u64,
     pub(super) conv: u64,
     depth_messages: u64,
-    routing: u64,
+    pub(super) routing: u64,
     pub(super) checkpoints: u64,
     pub(super) pending: u64,
     grammar: u64,
@@ -487,11 +487,13 @@ impl Plan {
         let context_rows = prompt_rows.max(graph::ROWS as u64);
         // Memory::feature, input block, output token IDs, five independent
         // prompt captures (three taps, terminal mix, normalized terminal),
-        // and controller stats. These survive suspended prompt tiles.
+        // the BF16 normalization producer, controller stats and U32 status. These survive
+        // suspended prompt tiles.
         // Writing-window captures already live in Graph::sizes(8).
         let lane = sum(&[
             p(4 * W)?, p(4 * 8 * W)?, p(4 * 7)?,
-            times(5, p(4 * prompt_rows * W)?)?, p(4 * prompt_rows * 10)?,
+            times(5, p(4 * prompt_rows * W)?)?,
+            p(2 * prompt_rows * W)?, p(4 * prompt_rows * 10)?, p(4)?,
         ])?;
         let mut scratch = times(self.slots as u64, lane)?;
         let mut largest = resources.largest.max(2 * K * WINDOW.max(self.capacity as u64));

@@ -210,9 +210,9 @@ fn prompt_capture_charge_uses_selected_tile_not_short_context() -> Result<()> {
         Ok(plan.owners.scratch - main_scratch)
     };
     let delta = 1024 - 128;
-    // Five retained captures per lane, plus one shared context plane and
-    // two shared projected KV planes. Stats tails each round independently.
-    let planes = 4 * delta * (4 * 5 * 2304 + 2304 + 2 * 1024);
+    // Five F32 captures and the BF16 norm producer per lane, plus one shared
+    // context plane and two shared KV planes. Stats tails round independently.
+    let planes = 4 * delta * (4 * 5 * 2304 + 2 * 2304 + 2304 + 2 * 1024);
     let stats = 4 * ((4_u64 * 1024 * 10).next_multiple_of(PAGE)
         - (4_u64 * 128 * 10).next_multiple_of(PAGE));
     assert_eq!(extra(1024)? - extra(128)?, planes + stats);

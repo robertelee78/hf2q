@@ -200,6 +200,21 @@ impl<'a> Decode<'a> {
         }
     }
 
+    /// Guesses belong to a body, never a forced protocol transition. Keep the
+    /// thinking/output limits outside the block rather than learning from them.
+    pub(super) fn draft_limit(&self, req: &Request, wanted: usize) -> usize {
+        let remaining = req.sampling.max_tokens.saturating_sub(self.generated.len());
+        let body = match self.phase {
+            Phase::Thinking => req.budget.saturating_sub(self.reasoning),
+            Phase::Text | Phase::Call => usize::MAX,
+            Phase::Start | Phase::Header => 0,
+        };
+        if self.active.as_ref().is_some_and(GrammarRuntime::is_terminally_accepted) {
+            return 0;
+        }
+        wanted.min(body).min(remaining)
+    }
+
     fn mask_plain(&self, logits: &mut [f32], remaining: usize) {
         if self.pending_utf8.is_empty() {
             for &id in &self.vocab.invalid_lead {

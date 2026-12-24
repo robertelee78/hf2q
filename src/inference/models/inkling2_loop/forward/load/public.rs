@@ -31,6 +31,12 @@ impl Matrix {
         (self.rows, self.columns)
     }
 
+    pub(in super::super) fn validate(file: &GgufFile, name: &str, rows: usize, columns: usize) -> Result<()> {
+        let (_, actual_rows, actual_columns, _) = Self::geometry(file, name)?;
+        ensure!((actual_rows, actual_columns) == (rows, columns), "{name}: shape ({actual_rows}, {actual_columns}), expected ({rows}, {columns})");
+        Ok(())
+    }
+
     fn geometry(file: &GgufFile, name: &str) -> Result<(GgmlType, usize, usize, usize)> {
         let info = file
             .tensor_info(name)

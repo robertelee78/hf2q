@@ -183,6 +183,16 @@ impl Tile {
         match result {
             Ok(slice) => {
                 if slice.result.is_ready() {
+                    let live = if self.emit {
+                        &self.space.write.live
+                    } else {
+                        &self.space.write.result
+                    };
+                    let sources = self.blocks.iter().chain([live]).collect::<Vec<_>>();
+                    if let Err(error) = draft::cache::remember_tile(t, &sources, live.shape()[0]) {
+                        self.span.abort(t)?;
+                        return Err(error);
+                    }
                     let mut space = self.space;
                     space.saved = self.span.publish(t);
                     if !self.emit {
@@ -243,7 +253,7 @@ impl Tile {
             let message = (pair && v.pass > 1)
                 .then(|| self.space.gates.ffn_message())
                 .transpose()?;
-            let (paths, cmd, mixes) = self.space.gates.encode(
+            let (paths, mut cmd, mixes) = self.space.gates.encode(
                 &t.ops,
                 ctl,
                 w,
@@ -253,6 +263,11 @@ impl Tile {
                 &self.bank,
                 self.ffn,
             )?;
+            if !self.ffn {
+                if let Some(memory) = &t.memory {
+                    memory.prompt.record(&t.ops, &mut cmd, logical, &self.space.write.live)?;
+                }
+            }
             let mut joined = false;
             if pair {
                 // A one-credit FIFO turn needs no second controller workspace.
