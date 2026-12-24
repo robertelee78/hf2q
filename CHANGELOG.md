@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Inkling 2 Mini writes faster. Projections and the output head now read their weights once for up to four rows, so checking guessed tokens and writing for several agents cost less. The text is the same.
+- Inkling 2 Mini reads several waiting prompts one after the other instead of in turns, so the first agents get their answers much sooner. Short follow-ups still pass a long read. While a prompt is read, agents that write get a quarter of the time instead of half.
+- Qwen4: while other agents are writing, new text is read 512 tokens at a time instead of 256, so an agent that sends a longer tool result waits less for its answer. The others pause a little longer for each piece, up to 0.27 seconds instead of 0.20 on an M5 Max.
+- Qwen4 stops drafting when the draft block is unsure, so fewer drafts are thrown away. The text is the same.
 - Gemma 4 files whose output matrix is not stored in Q6_K, such as Unsloth's UD-IQ2_XXS, answer about 5% faster with one agent and 9% faster with four. The output step no longer needs its own GPU command. The text is the same.
 - Qwen 3.6 mixture-of-experts files that keep small matrices in F32, such as Unsloth's UD-IQ2_M and bartowski's IQ1_M, answer 45-50% faster with one agent and about twice as fast with four, before drafting. hf2q converted those matrices to BF16 for every token; it now uses them as stored, which is also more exact, so text can differ from earlier versions.
 - One agent on a Qwen3.8 27B file decodes faster. A conversation that decodes alone no longer computes padding rows, and a lone drafting conversation checks its draft in 8 rows instead of 32. Text can differ at near-ties when another agent joins or leaves.
