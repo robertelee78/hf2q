@@ -80,18 +80,27 @@ kernel void inkling_tile_picks(constant InklingTile &p [[buffer(0)]],
     ids[row * IP_S + lane] = picks.own;
     weights[row * IP_S + lane] = picks.weight;
     const uint at = atomic_fetch_add_explicit(&counts[picks.own], 1u, memory_order_relaxed);
-    lists[picks.own * p.rows + at] = row * IP_S + lane;
+    // Holds unless the counts were not cleared; inkling_tile_order reports that.
+    if (at < p.rows) lists[picks.own * p.rows + at] = row * IP_S + lane;
 }
 
 // The tiles of the lists: how many, then expert, first pick and number of
 // picks of each. Leaves the counts at zero for the next tile of the prompt.
 kernel void inkling_tile_order(constant InklingTile &p [[buffer(0)]],
         device uint *counts [[buffer(1)]], device uint *tiles [[buffer(2)]],
+        device atomic_uint *status [[buffer(3)]],
         uint expert [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
         uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uint before[4];
-    const uint count = counts[expert], own = (count + IT - 1) / IT;
+    threadgroup uint before[4], picks[4];
+    const uint found = counts[expert];
     counts[expert] = 0;
+    // A command that stopped half-way leaves counts behind. No tile then.
+    const uint all = simd_sum(found);
+    if (lane == 31) picks[sg] = all;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool whole = picks[0] + picks[1] + picks[2] + picks[3] == p.rows * IP_S;
+    if (!whole) ip_error(status);
+    const uint count = whole ? found : 0, own = (count + IT - 1) / IT;
     uint first = simd_prefix_exclusive_sum(own);
     if (lane == 31) before[sg] = first + own;
     threadgroup_barrier(mem_flags::mem_threadgroup);

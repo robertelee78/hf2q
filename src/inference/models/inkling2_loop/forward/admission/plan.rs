@@ -758,9 +758,10 @@ fn public_routing(rows: u64, page: u64) -> Result<(u64, u64)> {
         total = sum(&[total, round(bytes, page)?])?;
         largest = largest.max(bytes);
     }
-    // Workspace::bytes includes both IdMmScratch roots. Rounding their sum
-    // plus one page bounds independent rounding without copying native policy.
-    total = sum(&[total, round(remaining, page)?, page])?;
+    // Workspace::bytes includes both IdMmScratch roots and the order of the
+    // picks. Rounding their sum plus two pages bounds independent rounding
+    // without copying native policy.
+    total = sum(&[total, round(remaining, page)?, page, page])?;
     largest = largest.max(remaining);
     Ok((total, largest))
 }

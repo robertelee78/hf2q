@@ -163,7 +163,7 @@ impl Kernels {
             &lists,
         ];
         launch(e, &self.picks, rows, &buffers, &[], [rows, 1], 32);
-        launch(e, &self.order, rows, &[&counts, &order], &[], [1, 1], E);
+        launch(e, &self.order, rows, &[&counts, &order, planes.status], &[], [1, 1], E);
         let buffers = [
             input,
             &order,

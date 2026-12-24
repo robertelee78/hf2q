@@ -52,7 +52,8 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
     });
     let built = built
         .and_then(|()| layout(r, d))
-        .and_then(|()| experts::tile::places(r, d));
+        .and_then(|()| experts::tile::places(r, d))
+        .and_then(|()| load::public::tiles(r, d));
     if let Err(error) = &built {
         eprintln!(
             "Inkling: long prompts are read slowly here, the fast kernels do not build: {error:#}"

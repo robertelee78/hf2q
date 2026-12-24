@@ -28,6 +28,23 @@ const TILE: &str = concat!(
     include_str!("tile.metal")
 );
 
+const TILES: [&str; 2] = ["inkling_tile_q8_bfloat", "inkling_tile_q8_float"];
+
+/// Builds the projections of `Matrix::tile`, so that a host which cannot run
+/// them is known before the first prompt.
+pub(in super::super) fn tiles(r: &mut KernelRegistry, d: &MlxDevice) -> Result<()> {
+    for name in TILES {
+        r.try_register_source(name, TILE)?;
+        let pipeline = r.get_pipeline(name, d.metal_device())?;
+        ensure!(
+            pipeline.thread_execution_width() == 32
+                && pipeline.max_total_threads_per_threadgroup() >= 128,
+            "{name} does not fit this GPU"
+        );
+    }
+    Ok(())
+}
+
 pub(in super::super) struct Matrix {
     blocks: MlxBuffer,
     kind: GgmlType,
@@ -219,8 +236,8 @@ impl Matrix {
     ) -> Result<bool> {
         let rows = input.element_count() / self.columns;
         let name = match (self.kind, input.dtype()) {
-            (GgmlType::Q8_0, DType::BF16) => "inkling_tile_q8_bfloat",
-            (GgmlType::Q8_0, DType::F32) => "inkling_tile_q8_float",
+            (GgmlType::Q8_0, DType::BF16) => TILES[0],
+            (GgmlType::Q8_0, DType::F32) => TILES[1],
             _ => return Ok(false),
         };
         ensure!(
