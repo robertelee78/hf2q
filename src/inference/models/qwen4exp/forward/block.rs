@@ -69,7 +69,7 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("x0", F32, 8192),
     ("x1", F32, 8192),
     ("norm", F32, 8192),
-    ("down", F32, 260),
+    ("down", F32, 4 * 260),
     ("low", F32, 256),
     ("coeff", F32, 4),
     ("up", F32, 8192),
@@ -277,7 +277,16 @@ impl Run<'_, '_, '_> {
         self.settle(x, Some(&w.get(keys[0])?.data))?;
         let (s, rows) = (self.s, self.rows);
         let down = w.get(keys[1])?;
-        self.pass.lin(down, &s.b["norm"], &s.b["down"], rows)?;
+        // One product per stream, at the same time. A single product of 8192
+        // inputs keeps only a few cores busy.
+        for stream in 0..4 {
+            self.pass.lin(
+                &down.stream(stream),
+                &s.b["norm"].slice_view((stream * rows * 2048 * 4) as u64, rows * 2048),
+                &s.b["down"].slice_view((stream * rows * down.rows * 4) as u64, rows * down.rows),
+                rows,
+            )?;
+        }
         self.pass.barrier();
         self.pass.run(
             "q4_low",
