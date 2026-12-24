@@ -107,7 +107,7 @@ fn resize_horizontal(source: &RgbImage, target_w: u32) -> RgbImage {
 }
 
 /// Resize an RGB8 image using the Qwen processor's exact bicubic contract.
-pub(super) fn resize_rgb8(source: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
+pub(crate) fn resize_rgb8(source: &RgbImage, target_w: u32, target_h: u32) -> RgbImage {
     let horizontal = resize_horizontal(source, target_w);
     if horizontal.height() == target_h {
         return horizontal;

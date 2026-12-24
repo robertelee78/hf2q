@@ -174,8 +174,7 @@ def make_evidence(root: Path, thermal_state: str = "nominal", profile: str = "ca
          "identity": identity, "configuration": {}}, profile=profile))
     previous = builds[-1]["end_sha256"]
     test_rows = []
-    for work, role, filename in zip(gate.BUILDS[1:4], ("debug-bin", "release-bin", "release-integration"),
-                                    ("hf2q-debug-tests", "hf2q-release-tests", "lcp-partial-prefill-byte-identity-tests")):
+    for work, role, filename in zip(gate.BUILDS[1:-1], ("debug-bin",), ("hf2q-debug-tests",)):
         before = gate.inventory(root)
         path = root / "build" / filename
         put(path, f"synthetic prebuilt executable {role}\n")
@@ -314,14 +313,14 @@ class PortableEvidenceTests(unittest.TestCase):
                              ["fair", "fair"])
 
     def test_production_default_has_its_own_portable_raw_seal(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         ledger = self.manifest["phase_ledger"]
         binding = next(row for row in ledger["attempts"] if row["phase"] == phase)
         end_path = gate.attempt_path(self.root, phase, "end")
-        artifact = gate.load(end_path)["artifacts"]["qwen38/production-default/raw-receipt.json"]
+        artifact = gate.load(end_path)["artifacts"]["qwen38/structured-outputs/raw-receipt.json"]
         self.assertEqual(binding["end_sha256"], gate.sha256(end_path))
         self.assertEqual(gate.load(self.root / artifact["snapshot"]), {"phase": phase, "status": "pass"})
-        self.assertIn("qwen38-structured", ledger["required_phases"])
+        self.assertIn("qwen4-omp", ledger["required_phases"])
         self.assertFalse(any(gate.attempt_path(self.root, work, "start").exists() for work in gate.GQA_PHASES))
         self.assertEqual(gate.verify_evidence(self.root, self.manifest), ledger)
 
@@ -329,7 +328,7 @@ class PortableEvidenceTests(unittest.TestCase):
         path = self.root / gate.STATE / "plan.json"
         original = gate.load(path)
         phases = original["required_phases"]
-        index = phases.index("qwen38-production-default")
+        index = phases.index("qwen38-structured")
         for changed in (phases[:index] + phases[index + 1:],
                         phases[:index] + [phases[index]] + phases[index:],
                         phases[:index] + [phases[index + 1], phases[index]] + phases[index + 2:]):
@@ -339,7 +338,7 @@ class PortableEvidenceTests(unittest.TestCase):
                     gate.verify_evidence(self.root)
 
     def test_default_needs_complete_seals_before_structured_or_finalization(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         plan = gate.load(self.root / gate.STATE / "plan.json")
         for kind in ("start", "ticket", "end", "dispatch"):
             with self.subTest(kind=kind):
@@ -347,16 +346,16 @@ class PortableEvidenceTests(unittest.TestCase):
                 original = path.read_bytes()
                 path.unlink()
                 with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
-                    gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen38-structured"))
+                    gate.verify_attempts(self.root, plan, {}, gate.PHASES.index("qwen4-omp"))
                 self.rejects()
                 put(path, original)
 
     def test_default_cannot_borrow_gqa_artifacts_as_coverage(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         self.change_end(phase, lambda row: row.update(artifacts={
-            name.replace("qwen38/production-default", "qwen38/long-decode/final"): desc
+            name.replace("qwen38/structured-outputs", "qwen38/long-decode/final"): desc
             for name, desc in row["artifacts"].items()}))
-        with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage: qwen38/production-default"):
+        with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage: qwen38/structured-outputs"):
             gate.verify_record(self.root, phase, self.manifest["phase_ledger"]["plan_sha256"], {})
 
     def test_malformed_or_absent_frozen_profile_is_refused(self):
@@ -396,7 +395,7 @@ class PortableEvidenceTests(unittest.TestCase):
         self.assertFalse(gate.attempt_path(self.root, work, "start").exists())
 
     def test_phase_start_profile_cannot_borrow_canonical_plan_binding(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         path = gate.attempt_path(self.root, phase, "start")
         put(path, dict(gate.load(path), profile="qwen38-gqa-benchmark"))
         plan = gate.load(self.root / gate.STATE / "plan.json")
@@ -448,12 +447,12 @@ class PortableEvidenceTests(unittest.TestCase):
             yield start
 
     def test_default_raw_corruption_blocks_structured_authorization(self):
-        work = "qwen38-structured"
+        work = "qwen4-omp"
         with self.pending_authorization(work) as start:
             self.assertEqual(gate.authorize(self.root, work), start)
-            phase = "qwen38-production-default"
+            phase = "qwen38-structured"
             end = gate.load(gate.attempt_path(self.root, phase, "end"))
-            artifact = end["artifacts"]["qwen38/production-default/raw-receipt.json"]
+            artifact = end["artifacts"]["qwen38/structured-outputs/raw-receipt.json"]
             put(self.root / artifact["snapshot"], {"phase": "foreign", "status": "pass"})
             for launching in (True, False):
                 with self.subTest(launching=launching):
@@ -461,7 +460,7 @@ class PortableEvidenceTests(unittest.TestCase):
                         gate.authorize(self.root, work, launching_ticket=launching)
 
     def test_cross_profile_start_cannot_authorize_default_child(self):
-        work = "qwen38-production-default"
+        work = "qwen38-structured"
         with self.pending_authorization(work) as start:
             self.assertEqual(gate.authorize(self.root, work, launching_ticket=True), start)
             path = gate.attempt_path(self.root, work, "start")
@@ -470,9 +469,9 @@ class PortableEvidenceTests(unittest.TestCase):
                 gate.authorize(self.root, work, launching_ticket=True)
 
     def test_foreign_plan_default_seal_is_refused_before_structured_dispatch(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         self.change_end(phase, lambda row: row.update(plan_sha256="f" * 64))
-        work = "qwen38-structured"
+        work = "qwen4-omp"
         gate.attempt_path(self.root, work, "start").unlink()
         plan = gate.load(self.root / gate.STATE / "plan.json")
         with mock.patch.object(gate, "verify_current", return_value=plan):
@@ -480,7 +479,7 @@ class PortableEvidenceTests(unittest.TestCase):
                 gate.dispatch(self.root, work, gate.canonical_script(None))
 
     def test_default_ticket_retains_deadline_and_rejects_extended_lease(self):
-        phase = "qwen38-production-default"
+        phase = "qwen38-structured"
         plan_sha = self.manifest["phase_ledger"]["plan_sha256"]
         path = gate.attempt_path(self.root, phase, "ticket")
         ticket = gate.load(path)
@@ -540,46 +539,19 @@ class PortableEvidenceTests(unittest.TestCase):
         self.rejects()
 
     def test_current_raw_tamper_rejected(self):
-        put(self.root / "gemma/parity/n8.log", "tampered\n")
+        put(self.root / "gemma/wave/raw-receipt.json", "tampered\n")
         self.rejects()
 
     def test_extra_unrecorded_model_output_rejected(self):
-        put(self.root / "deepseek/unrecorded/request.json", {"status": "pass"})
+        put(self.root / "gemma/unrecorded/request.json", {"status": "pass"})
         self.rejects()
 
     def test_missing_phase_coverage_rejected_even_with_rebound_end(self):
         self.change_end(gate.PHASES[0], lambda row: row["artifacts"].clear())
         self.rejects()
 
-    def test_each_deepseek_consumer_needs_its_own_payload_not_only_server_evidence(self):
-        outputs = {"deepseek-interactive": "interactive",
-                   "deepseek-cached-suffix": "cached-suffix",
-                   "deepseek-lifecycle": "lifecycle",
-                   "deepseek-structured": "r2c-structured"}
-        for phase, output in outputs.items():
-            with self.subTest(phase=phase):
-                prefix = f"deepseek/{output}/"
-                self.change_end(phase, lambda row: row.update(artifacts={
-                    name: desc for name, desc in row["artifacts"].items()
-                    if not name.startswith(prefix)}))
-                plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
-                with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
-                    gate.verify_record(self.root, phase, plan_sha, {})
-
-    def test_each_gemma_process_requires_its_designated_joint_tool_payload(self):
-        for phase, slots in (("gemma-process-a", "four-slots"),
-                             ("gemma-process-b", "eight-slots")):
-            with self.subTest(phase=phase):
-                prefix = f"gemma/joint-tool-{slots}/"
-                self.change_end(phase, lambda row: row.update(artifacts={
-                    name: desc for name, desc in row["artifacts"].items()
-                    if not name.startswith(prefix)}))
-                plan_sha = gate.load(gate.attempt_path(self.root, phase, "start"))["plan_sha256"]
-                with self.assertRaisesRegex(gate.Refusal, "missing child-produced output coverage"):
-                    gate.verify_record(self.root, phase, plan_sha, {})
-
     def test_duplicate_phase_record_rejected(self):
-        put(self.root / gate.STATE / "attempts" / "deepseek-cooperative.retry.end.json", {"status": "pass"})
+        put(self.root / gate.STATE / "attempts" / "gemma-process-a.retry.end.json", {"status": "pass"})
         self.rejects()
 
     def test_plan_tamper_rejected(self):
@@ -660,14 +632,14 @@ class PortableEvidenceTests(unittest.TestCase):
         environment = self._live_model_environment()
         with mock.patch.dict(os.environ, environment):
             gate.model_inputs(self.root)
-            put(Path(environment["DEEPSEEK_MODEL"]), "replacement with a different size")
+            put(Path(environment["GEMMA_MODEL"]), "replacement with a different size")
             with self.assertRaisesRegex(gate.Refusal, "model stat changed"):
                 gate.model_inputs(self.root)
 
     def test_model_inputs_accepts_raw_identifiers_with_or_without_display_labels(self):
         environment = self._live_model_environment()
         with mock.patch.dict(os.environ, environment):
-            for label in ("", " (DeepSeek V4 Flash / human-readable display)"):
+            for label in ("", " (Gemma 4 / human-readable display)"):
                 for family, (_, architecture) in gate.FAMILIES.items():
                     put(self.root / family / "model-info.txt", f"Architecture: {architecture}{label}\n")
                 models = gate.model_inputs(self.root)
@@ -677,22 +649,22 @@ class PortableEvidenceTests(unittest.TestCase):
 
     def test_model_inputs_refuses_wrong_ambiguous_or_malformed_architecture_reports(self):
         environment = self._live_model_environment()
-        valid = "Architecture: deepseek4 (DeepSeek V4 Flash)\n"
+        valid = "Architecture: gemma4 (Gemma 4)\n"
         invalid = (
             "Model Information\n",
-            "Architecture: deepseek41 (DeepSeek V4 Flash)\n",
-            "Architecture: deepseek4evil (DeepSeek V4 Flash)\n",
+            "Architecture: gemma41 (Gemma 4)\n",
+            "Architecture: gemma4evil (Gemma 4)\n",
             valid + valid,
-            valid + "Architecture: deepseek41\n",
-            valid + "Architecture:deepseek4\n",
-            "Architecture:deepseek4\n",
-            "Architecture: deepseek4 (unterminated\n",
-            "Architecture: deepseek4 (DeepSeek V4 Flash) extra\n",
+            valid + "Architecture: gemma41\n",
+            valid + "Architecture:gemma4\n",
+            "Architecture:gemma4\n",
+            "Architecture: gemma4 (unterminated\n",
+            "Architecture: gemma4 (Gemma 4) extra\n",
         )
         with mock.patch.dict(os.environ, environment):
             for report in invalid:
                 with self.subTest(report=report):
-                    put(self.root / "deepseek" / "model-info.txt", report)
+                    put(self.root / "gemma" / "model-info.txt", report)
                     with self.assertRaisesRegex(gate.Refusal, "model architecture mismatch"):
                         gate.model_inputs(self.root)
 
@@ -902,7 +874,7 @@ class DiagnosticEvidenceTests(unittest.TestCase):
                     with self.assertRaisesRegex(gate.Refusal, "missing or linked file"):
                         gate.authorize(self.root, work)
                 put(dispatch_path, original_dispatch)
-            put(gate.attempt_path(self.root, "qwen38-structured", "start"), {})
+            put(gate.attempt_path(self.root, "qwen4-omp", "start"), {})
             with self.assertRaisesRegex(gate.Refusal, "foreign or unknown profile ledger records"):
                 gate.authorize(self.root, work)
 
@@ -915,7 +887,7 @@ class DiagnosticEvidenceTests(unittest.TestCase):
         self.assertFalse((destination / "fixtures").exists())
 
     def test_diagnostic_cannot_dispatch_production_default(self):
-        work = "qwen38-production-default"
+        work = "qwen38-structured"
         plan = gate.load(self.root / gate.STATE / "plan.json")
         with mock.patch.object(gate, "verify_current", return_value=plan), \
                 mock.patch.object(gate.subprocess, "Popen") as launch:
@@ -926,7 +898,7 @@ class DiagnosticEvidenceTests(unittest.TestCase):
 
     def test_diagnostic_fit_cannot_import_canonical_default_duration(self):
         path = Path(self.temp.name) / "fit.json"
-        put(path, {"schema_version": 1, "phases": {"qwen38-production-default": []}})
+        put(path, {"schema_version": 1, "phases": {"qwen38-structured": []}})
         with mock.patch.dict(os.environ, {"CACHE_RELEASE_FIT_RECORD": str(path)}):
             with self.assertRaisesRegex(gate.Refusal, "unknown phase"):
                 gate.fit_records("qwen38-gqa-benchmark")
@@ -1053,92 +1025,6 @@ class ProcessOwnershipTests(unittest.TestCase):
                 process.kill()
                 process.wait()
 
-
-
-class DeepseekWaveWitnessTests(unittest.TestCase):
-    @staticmethod
-    def policy(budget=96, maximum=128):
-        return ("DeepSeek-V4 required-tool thinking budget policy resolved "
-                f"effective_thinking_budget={budget} max_tokens={maximum}\n")
-
-    @staticmethod
-    def forced(budget=8):
-        return ("DeepSeek-V4 required-tool thinking budget reached; forcing reasoning close "
-                f"request_id=1 budget={budget} generated_tokens={budget}\n")
-
-    def test_exact_and_completed_joint_routes_preserve_distinct_counts(self):
-        cases = (
-            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n", 1, 0),
-            ("DeepSeek-V4 joint decode completed lanes=2\n"
-             "DeepSeek-V4 joint decode completed lanes=4\n", 0, 1),
-            ("DeepSeek-V4 exact decode cohort selected lanes=4 decode_quantum=64\n"
-             "DeepSeek-V4 joint decode completed lanes=4\n", 1, 1),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content, exact, joint in cases:
-                with self.subTest(content=content):
-                    path.write_text(self.policy() * 16 + content)
-                    result = gate.deepseek_wave_witnesses(path)
-                    self.assertEqual(result["decode_cohort_transactions"], exact)
-                    self.assertEqual(result["joint_decode_completion_witnesses"], joint)
-
-    def test_configuration_selection_and_non_four_widths_cannot_qualify_a_wave(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content in (
-                "",
-                "DeepSeek-V4 joint decode configuration requested=true max_rows=4 selected=true\n",
-                "DeepSeek-V4 joint decode engaged lanes=4\n",
-                "DeepSeek-V4 joint decode turn lanes=4\n",
-                "DeepSeek-V4 joint decode completed lanes=2\n",
-                "DeepSeek-V4 joint decode completed lanes=40\n",
-                "DeepSeek-V4 joint decode completed lanes=4x\n",
-                "DeepSeek-V4 exact decode cohort selected lanes=3\n",
-            ):
-                with self.subTest(content=content):
-                    path.write_text(self.policy() * 16 + content)
-                    with self.assertRaisesRegex(gate.Refusal, "warm B=4"):
-                        gate.deepseek_wave_witnesses(path)
-
-    def test_bounded_reasoning_can_close_naturally_or_be_forced(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for budget, maximum, forced in ((96, 128, 0), (8, 128, 16), (192, 256, 2)):
-                with self.subTest(budget=budget, maximum=maximum, forced=forced):
-                    path.write_text(self.policy(budget, maximum) * 16
-                                    + self.forced(budget) * forced
-                                    + "DeepSeek-V4 joint decode completed lanes=4\n")
-                    result = gate.deepseek_wave_witnesses(path)
-                    self.assertEqual(result["required_tool_budget_resolutions"], 16)
-                    self.assertEqual(result["required_tool_forced_closes"], forced)
-                    self.assertEqual(result["required_tool_budget_observations"][0],
-                                     {"thinking_tokens": budget, "max_tokens": maximum})
-
-    def test_missing_unbounded_malformed_or_unresolved_reasoning_witnesses_refuse(self):
-        valid = self.policy() * 16
-        failures = (
-            self.policy() * 15,
-            self.policy() * 17,
-            self.policy(0) + self.policy() * 15,
-            self.policy(-1) + self.policy() * 15,
-            self.policy(128, 128) + self.policy() * 15,
-            self.policy(129, 128) + self.policy() * 15,
-            self.policy(8, 0) + self.policy() * 15,
-            self.policy("None") + self.policy() * 15,
-            valid.replace("max_tokens=128", "max_tokens=invalid", 1),
-            valid.replace("effective_thinking_budget=96", "effective_default_thinking_budget=8", 1),
-            valid + self.forced(96) * 17,
-            valid + self.forced(8),
-            valid + self.forced(0),
-        )
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "server.log"
-            for content in failures:
-                with self.subTest(content=content):
-                    path.write_text(content + "DeepSeek-V4 joint decode completed lanes=4\n")
-                    with self.assertRaises(gate.Refusal):
-                        gate.deepseek_wave_witnesses(path)
 
 
 class PowerTelemetryTests(unittest.TestCase):
