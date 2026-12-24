@@ -1,5 +1,6 @@
 use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, Written, BASE, VOCAB};
 use crate::inference::models::qwen4exp::cache::Token;
+use crate::input::config_parser::qwen4::{IMAGE_ID, VIDEO_ID};
 use crate::serve::api::grammar::{
     parse_with_token_resolver,
     request::{RequestVocabulary, Resolution},
@@ -48,7 +49,8 @@ impl Vocabulary {
     /// Keep the tokens of the answers in `rows` that start at `from` or later.
     pub fn learn(&self, rows: &[Token], from: usize) {
         let ids: Vec<_> = rows.iter().map(|t| t.id).collect();
-        let rows: Vec<_> = rows.iter().map(|t| if t.media == 0 { t.id } else { t.media }).collect();
+        let row = |t: &Token| if matches!(t.id, IMAGE_ID | VIDEO_ID) { t.media } else { t.id };
+        let rows: Vec<_> = rows.iter().map(row).collect();
         self.written.learn(&self.tokenizer, &ids, &rows, from);
     }
 }

@@ -11,10 +11,12 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-/// Bytes to remember, at most. The oldest pieces go first.
+/// Bytes to remember. The oldest pieces go first. The tables keep the size that
+/// their most entries needed, so the worst case is below twice as much.
 const MOST: usize = 16 << 20;
-/// What a piece takes besides its tokens: its key twice, and the two tables.
-const ENTRY: usize = 160;
+/// What a piece takes besides its tokens: its key twice, with the free
+/// room of the two tables, and the head of its own allocation.
+const ENTRY: usize = 256;
 
 type Key = [u8; 32];
 
