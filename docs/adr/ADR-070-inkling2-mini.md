@@ -519,10 +519,14 @@ The previous kernel misses the 1% too. One prose position carries the prose resu
 
 Attention and blends while reading: the kernels for tiles of up to 1,024 rows keep queries, scores, weights and sums in the registers of the tensor units instead of threadgroup memory. One SIMD group takes 16 rows by 32 keys. Global and local attention are separate kernels, and the number of blended sources is fixed when a kernel is built. Apple does not promise which elements of a cooperative tensor a SIMD lane holds, so a small kernel checks it on the GPU at start; if it differs, prompts are read with the narrow tiles. In a stand-alone test global attention at 87K went from 32.5 to 11.5 ms per visit and local attention from 0.49 to 0.40 ms.
 
-| Seconds to first token, M5 Ultra, single reads, no cache | before | now |
-|---|---:|---:|
-| 10,295 tokens | 3.17 | 3.11 |
-| 86,626 to 88,522 tokens | 35.4 | 28.2 to 28.9 |
+| Seconds to first token, M5 Ultra, single reads, no cache | before | now | mlx-serve 26.12.6 |
+|---|---:|---:|---:|
+| about 1,150 tokens | 0.49 | 0.49 | 0.23 |
+| about 10,000 tokens | 3.17 | 3.11 | 1.29 to 1.31 (9,657 and 9,771 tokens) |
+| 62,382 to 63,543 tokens | not measured | 19.4 to 19.8 | 10.0 to 10.2 |
+| 86,626 to 88,524 tokens | 35.4 | 28.2 to 28.9 | 15.2 to 15.6 |
+
+Reading is still slower than mlx-serve at every length.
 
 Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand-alone outputs kept their bits, and the largest difference from exact F64 values stayed the same (0.010 to 0.023). The down projection of the message gate changes by at most 1.3e-6 relative. The other blends keep their bits. Against llama.cpp with 512-token batches on the texts above, 512 positions each of code and prose:
 
