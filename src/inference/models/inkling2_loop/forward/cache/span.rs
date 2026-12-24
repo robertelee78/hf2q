@@ -97,6 +97,22 @@ impl Span {
         Ok(())
     }
 
+    /// The same for visits that left their rows in `trail`, by slot.
+    pub(in super::super) fn keep(
+        &self,
+        slots: &[usize],
+        state: &mut State,
+        trail: &MlxBuffer,
+    ) -> Result<()> {
+        let width = trail.shape()[1];
+        let trail = trail.as_slice::<u16>()?;
+        for &slot in slots {
+            let at = self.history[slot];
+            state.staging[at..at + width].copy_from_slice(&trail[slot * width..(slot + 1) * width]);
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn abort(self, t: &mut Target<'_>) -> Result<()> {
         let mut planes = Vec::with_capacity(t.slots.len() * 6);
         let mut ranges = Vec::with_capacity(t.slots.len() * 6);

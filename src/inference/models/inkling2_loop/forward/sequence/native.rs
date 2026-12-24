@@ -145,13 +145,12 @@ impl Half<'_> {
         let r = &mut *registry;
         let row = &self.row;
         self.project_output(d, r, e, w)?;
-        // Each check ORs into one idle expert flag. Reset once, before the
-        // submission, and never reuse the flag until the attention fence.
+        // Each check ORs into the flag of the idle expert space, which the tile
+        // cleared when it began.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);
         let planes = self.device_attention_check();
         if gate_check || planes {
             let status = o.scratch.status();
-            status.as_logical_mut_slice::<u32>()?[0] = 0;
             if gate_check {
                 for gate in gates {
                     gate.encode_check(e, r, d, status)?;
@@ -225,6 +224,8 @@ impl Half<'_> {
         experts: &mut moe::Scratch,
         has_time: &mut impl FnMut() -> bool,
         finish: impl FnOnce(&Ops<'_>, &mut mlx_native::CommandEncoder, &Writeback),
+        flight: &mut flight::Flight,
+        (index, trail): (usize, &MlxBuffer),
     ) -> Result<bool> {
         let batch = self.visit_batch(write.live.as_logical_slice()?)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
@@ -271,6 +272,16 @@ impl Half<'_> {
             )?;
         }
         finish(o, &mut e, write);
+        if scan && self.row.wide {
+            // The GPU has all checks of this visit, so the next can follow
+            // without a wait. The tile reads the flags when it lands.
+            let row = write.live.shape()[0] - 5;
+            let registry = &mut o.registry.borrow_mut();
+            wide::trail(&mut e, registry, o.device, row, &self.row.raw, trail)?;
+            write.spare.extend(ffn_save);
+            flight.send(e, index)?;
+            return Ok(true);
+        }
         e.commit_and_wait()?;
         // Consume just bit one. Revisit failed values on the CPU in original
         // diagnostic order, including any simultaneous attention failure.

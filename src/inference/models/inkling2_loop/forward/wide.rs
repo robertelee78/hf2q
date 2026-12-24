@@ -28,6 +28,7 @@ const GATE: [&str; 4] = [
     "inkling_tile_norm",
 ];
 const LAYOUT: &str = "inkling_tile_layout";
+const TRAIL: &str = "inkling_tile_trail";
 
 /// Whether this host can run the kernels. The probe covers both a compiler
 /// without the tensor headers and a GPU outside the Metal 4 family. The
@@ -43,7 +44,11 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
             return Ok(false);
         }
     }
-    let mut kernels = ATTENTION.iter().chain(&MIX).chain(&GATE).chain([&LAYOUT]);
+    let mut kernels = ATTENTION
+        .iter()
+        .chain(&MIX)
+        .chain(&GATE)
+        .chain([&LAYOUT, &TRAIL]);
     let built = kernels.try_for_each(|&name| -> Result<()> {
         r.try_register_source(name, SHADER)?;
         let pipeline = r.get_pipeline(name, d.metal_device())?;
@@ -172,6 +177,7 @@ impl Rows {
 }
 
 /// Outputs and statistics are query-major.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mix(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
@@ -180,12 +186,13 @@ pub(super) fn mix(
     query: &MlxBuffer,
     stats: &MlxBuffer,
     dest: &MlxBuffer,
+    status: &MlxBuffer,
 ) -> Result<()> {
     ensure!((1..=5).contains(&sources.len()), "invalid depth stack");
     let rows = sources[0].shape()[0];
-    let mut buffers = [sources[0]; 8];
+    let mut buffers = [sources[0]; 9];
     buffers[..sources.len()].copy_from_slice(sources);
-    buffers[5..].copy_from_slice(&[query, stats, dest]);
+    buffers[5..].copy_from_slice(&[query, stats, dest, status]);
     let name = MIX[sources.len() - 1];
     for query in 0..(query.element_count() / WIDTH) as u32 {
         let params = Rows {
@@ -196,6 +203,33 @@ pub(super) fn mix(
     }
     e.memory_barrier();
     Ok(())
+}
+
+/// Keep what `row` left in the convolution histories: raw key, value and the
+/// two writers, rounded, one after the other in `dest`.
+pub(super) fn trail(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    row: usize,
+    raw: &[MlxBuffer; 4],
+    dest: &MlxBuffer,
+) -> Result<()> {
+    let width = raw[0].shape()[1];
+    ensure!(
+        dest.element_count() == 2 * (width + WIDTH) && row < raw[0].shape()[0],
+        "invalid Inkling history row"
+    );
+    let params = Rows {
+        query: row as u32,
+        width: width as u32,
+        ..Rows::new(1, 1)
+    };
+    let [k, v, attention, experts] = raw;
+    let buffers = [k, v, attention, experts, dest];
+    let groups = dest.element_count().div_ceil(256);
+    e.memory_barrier();
+    encode(e, r, d, TRAIL, &params, &buffers, [groups, 1], 256)
 }
 
 /// The learned RMS norm alone.

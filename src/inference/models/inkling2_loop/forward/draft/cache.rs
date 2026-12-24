@@ -151,7 +151,7 @@ impl Capture {
         let query = shared.get("output_depth_query")?;
         let norm = shared.get("output_norm.weight")?;
         if wide_route {
-            wide::mix(e, r, d, sources, query, &stats, &mixed)?;
+            wide::mix(e, r, d, sources, query, &stats, &mixed, &self.status)?;
             wide::norm(e, r, d, &mixed, norm, &rounded, &self.status)?;
         } else {
             controller.chain_mix(e, r, d, sources, query, &stats, &mixed)?;

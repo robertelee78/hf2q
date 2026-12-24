@@ -18,6 +18,7 @@ pub(crate) use calibration::Calibration;
 
 mod depth;
 pub mod draft;
+mod flight;
 pub(crate) mod graph;
 mod load;
 mod moe;
