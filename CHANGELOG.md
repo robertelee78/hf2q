@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Qwen4-35B-A3B: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, video, tool calls, drafting, `--glp`, `hf2q chat` and a cache that survives a restart. On Macs with less memory, such as 48 or 64 GB, it first shortens the context and then starts without pictures, and says how much memory they need. That was tried on a larger Mac that reported 48 GB, not on a small one.
-- Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. It runs without a drafter for now. `hf2q convert` also writes the source's own drafter, as `dspark-NAME.gguf`. If the drafter cannot be downloaded or read, the model is still written, and the last line gives the reason and the command to try again.
+- Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. Another conversation with the same system prompt continues from it: on an M5 Ultra with 8,192 shared tokens, the first text comes after 0.5 to 1.2 seconds instead of 3.0 to 3.8. It runs without a drafter for now. `hf2q convert` also writes the source's own drafter, as `dspark-NAME.gguf`. If the drafter cannot be downloaded or read, the model is still written, and the last line gives the reason and the command to try again.
 
 ### Changed
 
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Qwen3.8 files that mix weight formats, as the common Q4_K_M and Unsloth files do, write faster with the drafter. On an M5 Ultra, one agent on the ggml-org Q4_K_M file went from 117 to 171 tokens per second.
 - When a picture turns drafting off for a conversation, hf2q now says so in one line.
 - DeepSeek V4.1: when another agent sends several pictures, a writing agent pauses for one picture at a time, not for all of them. On an M5 Ultra, the longest pause with three pictures went from 7 to 8 seconds down to 3.
-- Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding.
+- Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding. On an M5 Ultra, four agents on a Qwen3.6-35B Q5_K_M file without a drafter went from 46 to 71 tokens per second each. Text differs from earlier versions.
 - `--kv-persist PATH` now saves Qwen 3.5, 3.6 and 3.8 conversations with the default scheduler, so they continue after a restart. On an M5 Ultra with a Qwen3.8 27B Q4_K_M file, a 24,000-token conversation then gives its first text after 1.0 second instead of 24.6. A conversation is written when it has been quiet for 2 seconds, about every ten minutes when it never is, and at a normal stop. What came after the last save is read again if hf2q is killed; after going back to an earlier message, the whole conversation is, until the next save. If the disk is too slow for the 30 seconds of a stop, one line says so. Another fine-tune of the same model, or another GLP file or dose, starts cold.
 - Bare `--glp` now works on Qwen3.8 27B files. It uses a pinned file that passed coding tasks with one and four agents.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.
 - With a drafter, Qwen 3.6 and 3.8 ignored the `stop` strings of a request and wrote on. The answer now ends right before the first one. A streamed answer no longer shows the stop string itself, and a stop inside a longer token is found.
 - Gemma 4 no longer shows a request's `stop` string in a streamed answer, and it now also stops at one inside a longer token. DeepSeek V4 0731 no longer shows it in any answer. The same holds for Qwen with `--scheduler fifo-serial`.
+- When a Qwen conversation grows past `--kv-cache-budget`, the error says what to change, and a request without streaming gets HTTP 400 instead of 500.
 - When a Qwen answer reaches its thinking limit, the next turn normally reuses the cached answer. Before, the answer was read again.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 now steers every layer in requests with temperature 0, no repetition penalty and no tools. On some files, such as Q4_K_M, only one layer in every two or four was steered.
 
