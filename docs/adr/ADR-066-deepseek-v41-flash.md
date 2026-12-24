@@ -3801,7 +3801,7 @@ How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carrie
 - **Differs**: three or more matrices are over 2 times the usual error. A float matrix counts when its error is over 2%.
 - **Matches**: otherwise, when at most 3 of 25,000 values compared for rounding are off; or when such values appear in at least 95% of the matrices compared for rounding, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value is off, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
 - **Close**: everything else near the original, such as many low-bit files and light fine-tunes.
-- **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices.
+- **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices and no three of them differ.
 - What it cannot see: a match says only that the compared samples stay within the limits above. Up to two matrices may be over 2 times the usual error. Changes only in tensors or rows that are not compared (experts, norms, routers, embeddings and rows outside the sample), and changes too small to push the sampled values past the limits above, are not seen: such a file gets the same result as the original in the same storage types, which can be a match.
 
 Survey behind the limits (2026-12-23, samples read from published files):
