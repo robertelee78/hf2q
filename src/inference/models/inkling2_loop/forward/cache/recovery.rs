@@ -21,11 +21,13 @@ mod archive;
 mod cue;
 mod image;
 mod media;
+mod trail;
 
 pub use archive::Archive;
 use archive::Snapshot;
 use image::{Anchor, Layout};
 use media::{Prefix, Stamp};
+pub(super) use trail::TRAIL;
 
 type Hash = [u8; 32];
 
@@ -145,6 +147,7 @@ struct Ledger {
     publication: Option<(usize, archive::Publication)>,
     anchor_publication: Option<archive::Publication>,
     anchor: Option<Anchor>,
+    trail: Vec<Anchor>,
     prompt_undo: Option<PromptUndo>,
     canonical_cue: bool,
 }
@@ -155,7 +158,7 @@ struct PromptUndo {
 }
 
 // The single committed parent and its live ledger share an ID allocation.
-// Pending and retained cue journals and the sole anchor share one lane grant.
+// Pending and retained cue journals, the anchor and its trail share one lane grant.
 // The lower of the caller's limit and G2's lane grant is binding throughout.
 pub struct Recovery {
     origin: Hash,
@@ -220,6 +223,14 @@ impl Recovery {
                     .and_then(|l| l.prompt_undo.as_ref())
                     .map_or(0, |undo| undo.charge),
             )
+    }
+
+    /// What an image from the disk may take beside the saved positions.
+    fn staging_quota(&self, t: &Target<'_>, pending: usize) -> usize {
+        let retained = self.committed.as_ref().map_or(0, |l| {
+            l.anchor.as_ref().map_or(0, Anchor::bytes) + l.trail_bytes()
+        });
+        self.payload_quota(t, pending).saturating_sub(retained)
     }
 
     /// Before moving this session off its slot, callers can also persist the
@@ -310,10 +321,11 @@ impl Recovery {
                     self.save(t, ledger.session, input, Snapshot::Anchor(anchor))?;
             }
         }
-        // A cancelled follow-up can still leave the successful ancestor's
-        // append-only global prefix resident. Publish only that anchor, never
-        // derive a latest image from its now-speculative live lane.
-        if !live {
+        // The lane of a cancelled or cut turn holds rows that nobody kept. The
+        // append-only global prefix of a saved position is still resident, so
+        // publish the newest of those, never an image of the lane itself.
+        let mark = ledger.trail.last().filter(|m| m.position() <= t.cursor);
+        if !live && mark.is_none() {
             return Ok(false);
         }
         if ledger
@@ -321,26 +333,29 @@ impl Recovery {
             .as_ref()
             .is_some_and(|(_, saved)| archive.current(saved))
         {
-            return Ok(true);
+            return Ok(live);
         }
         if !ready() {
             return Ok(false);
         }
+        let (position, snapshot) = if let Some(mark) = mark.filter(|_| !live) {
+            (mark.position(), Snapshot::Anchor(mark))
+        } else if let Some(undo) = &ledger.prompt_undo {
+            let undo = bytemuck::cast_slice(&undo.data[..]);
+            (position, Snapshot::BeforeCue(undo))
+        } else if let Some(anchor) = prompt_anchor {
+            (position, Snapshot::Anchor(anchor))
+        } else {
+            (position, Snapshot::Live)
+        };
         let input = ledger
             .input()
             .through(position)
             .context("partial Inkling archive prompt")?;
-        let snapshot = if let Some(undo) = &ledger.prompt_undo {
-            Snapshot::BeforeCue(bytemuck::cast_slice(&undo.data[..]))
-        } else if let Some(anchor) = prompt_anchor {
-            Snapshot::Anchor(anchor)
-        } else {
-            Snapshot::Live
-        };
         ledger.publication = self
             .save(t, ledger.session, input, snapshot)?
             .map(|saved| (position, saved));
-        Ok(ledger.publication.is_some())
+        Ok(live && ledger.publication.is_some())
     }
 
     fn save(
@@ -372,7 +387,7 @@ impl Recovery {
         let Some(archive) = &self.archive else {
             return Ok(false);
         };
-        let quota = self.payload_quota(t, input.media.len());
+        let quota = self.staging_quota(t, input.media.len());
         let found = match archive.find(t, &self.identity, session, input, quota, minimum) {
             Ok(found) => found,
             Err(err) => {
@@ -423,7 +438,7 @@ impl Recovery {
         let (expected, media) =
             media::prepare(self.origin, t.identity(), ids, images, session.is_some())?;
         let input = Prefix { ids, media: &media };
-        let (mut source, lcp, parent) =
+        let (mut source, lcp, parent, held) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
         // Direct Recovery retains its immediate divergent-branch policy.
         // The native worker only writes here on actual slot displacement,
@@ -433,13 +448,14 @@ impl Recovery {
         } else {
             source != Source::Live && self.spill(t)?
         };
-        if let Some(ledger) = &mut self.committed {
-            // The next mutation makes this latest prompt journal obsolete.
-            // Optional, unwritten state may be lost on cancellation; the
-            // retained ancestor and authenticated disk frames remain eligible.
-            // Release its charge before allocating any new capture.
-            ledger.prompt_undo = None;
-        }
+        // The disk may hold more of this very prompt than the lane does: a
+        // branch it left, or the turns before a cancelled one.
+        let ahead = match (&self.archive, session) {
+            (Some(archive), Some(session)) if self.deferred && source != Source::Cold => {
+                archive.holds_more(t, &self.identity, session, input, held)
+            }
+            _ => None,
+        };
         match source {
             Source::Live => (),
             Source::Predecessor => t.trim(lcp)?,
@@ -448,24 +464,14 @@ impl Recovery {
                     .committed
                     .as_ref()
                     .context("missing Inkling ancestor")?;
-                let anchor = ledger.anchor.as_ref().context("missing Inkling anchor")?;
+                let anchor = ledger.nearest(held).context("missing Inkling anchor")?;
                 let prefix = ledger
                     .input()
-                    .through(ledger.parent())
+                    .through(anchor.position())
                     .context("partial Inkling anchor")?;
                 anchor.rewind(t, prefix)?;
-                if t.cursor > parent {
-                    t.trim(parent)?;
-                }
-                // A previously displaced branch may match more than this
-                // ancestor. Keep the validated ancestor *installed* as the
-                // fallback, freeing its host grant before staging a candidate.
-                if spilled {
-                    self.committed = None;
-                    let conversation = session.context("missing Inkling fork session")?;
-                    if self.disk(t, conversation, input, parent)? {
-                        source = Source::Disk;
-                    }
+                if t.cursor > held {
+                    t.trim(held)?;
                 }
             }
             Source::Cold => {
@@ -483,12 +489,32 @@ impl Recovery {
             }
             Source::Disk => unreachable!(),
         }
+        // Keep the validated position *installed* as the fallback. Its ledger
+        // stays too, unless the candidate only fits in the room it takes.
+        if ahead.is_some() || (spilled && source == Source::Ancestor) {
+            let bytes = image::charge(t, ahead.unwrap_or(0))?;
+            let fits = bytes <= self.payload_quota(t, media.len());
+            if spilled || (fits && bytes > self.staging_quota(t, media.len())) {
+                self.committed = None;
+            }
+            let conversation = session.context("missing Inkling fork session")?;
+            let reached = t.cursor;
+            if self.disk(t, conversation, input, reached)? {
+                source = Source::Disk;
+            }
+        }
         // A head is not a cached token. On equality replay exactly one row;
         // both compact and portable images carry its destructive undo cells.
         if t.cursor == ids.len() {
             t.trim(t.cursor - 1)?;
         }
+        // Until a row runs, the lane still ends where its last turn did, and
+        // a cancelled request must leave that turn's prompt journal alone.
+        if let Some(ledger) = self.committed.as_mut().filter(|l| !l.current(t)) {
+            ledger.prompt_undo = None;
+        }
         let preserved = parent > 0
+            && self.committed.is_some()
             && t.cursor >= parent
             && !spilled
             && matches!(
@@ -504,6 +530,10 @@ impl Recovery {
                     .keep_before_marker(t)?;
             }
             l.lineage = Rc::clone(&t.state.lineage);
+            let mark = self.mark(t)?;
+            if let Some(ledger) = &mut self.committed {
+                ledger.trail.extend(mark);
+            }
         } else {
             self.committed = None;
         }
@@ -535,6 +565,8 @@ struct Pending {
     ids: Vec<u32>,
     cue: Option<cue::Cue>,
     prompt_undo: Option<MmapMut>,
+    // The end of this prompt. A failed turn must not leave it with older IDs.
+    mark: Option<Anchor>,
 }
 
 #[must_use = "dropping the turn cancels its capture"]
@@ -613,11 +645,20 @@ impl<'a, 'd> Turn<'a, 'd> {
                 && Hash::from(Sha256::digest(bytemuck::cast_slice(prompt))) == self.controls,
             "Inkling prefill does not match the requested prompt"
         );
+        // The lane moved on. Release the older journal before any capture.
+        if let Some(ledger) = &mut self.owner.committed {
+            ledger.prompt_undo = None;
+        }
         let mut ids = Vec::new();
+        let mut mark = None;
         if self.session.is_some() {
             ids.try_reserve_exact(t.capacity)?;
             ids.extend_from_slice(prompt);
-            if !self.receipt.preserved && self.anchor.is_none() {
+            if self.receipt.preserved {
+                mark = self.owner.mark(t)?;
+            } else if self.anchor.is_some() {
+                mark = self.mark()?;
+            } else {
                 self.anchor =
                     Anchor::capture(t, self.owner.payload_quota(t, self.media.capacity()))?;
             }
@@ -626,6 +667,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             ids,
             cue: None,
             prompt_undo: None,
+            mark,
         });
         Ok(())
     }
@@ -734,6 +776,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                     commit.persisted |= publication.is_some();
                 }
             }
+            let mut trail = Vec::new();
             if self.receipt.preserved {
                 if let Some(old) = self.owner.committed.take() {
                     let parent = old.parent();
@@ -743,8 +786,10 @@ impl<'a, 'd> Turn<'a, 'd> {
                         .map(|(_, saved)| saved);
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
+                    trail = old.trail;
                 }
             }
+            trail.extend(pending.mark.take());
             let prompt_undo = pending
                 .prompt_undo
                 .take()
@@ -760,6 +805,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                 ids: pending.ids,
                 media: std::mem::take(&mut self.media),
                 anchor: self.anchor.take(),
+                trail,
                 lineage: Rc::clone(&t.state.lineage),
                 live: t.prefix_key(),
                 publication,
@@ -771,6 +817,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             commit.retained_bytes = ledger.ids.capacity() * size_of::<u32>()
                 + ledger.media.capacity() * size_of::<Stamp>()
                 + ledger.anchor.as_ref().map_or(0, Anchor::bytes)
+                + ledger.trail_bytes()
                 + ledger.prompt_undo.as_ref().map_or(0, |undo| undo.charge);
             self.owner.committed = Some(ledger);
         }

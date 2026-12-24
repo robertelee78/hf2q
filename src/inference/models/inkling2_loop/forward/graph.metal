@@ -20,8 +20,11 @@ inline bool ig_bad(float x) { return (as_type<uint>(x) & 0x7f800000u) == 0x7f800
 inline void ig_flag(device atomic_uint *status, uint bit) {
     atomic_fetch_or_explicit(status, bit, memory_order_relaxed);
 }
+// Zero, or NaN for a value that is not finite. Added where an infinite value
+// would vanish in a norm, a softmax or a sigmoid, so that it reaches a flag.
+inline float ig_fault(float x) { return ig_bad(x) ? NAN : 0.0f; }
 inline float ig_clip(float squares, float limit) {
-    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f));
+    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f)) + ig_fault(squares);
 }
 template<bool Maximum>
 inline float ig_group(float x, threadgroup float *t, uint tid) {
@@ -34,7 +37,8 @@ inline float ig_group(float x, threadgroup float *t, uint tid) {
     return z;
 }
 inline float ig_scale(float squares, threadgroup float *t, uint tid) {
-    return precise::rsqrt(ig_group<false>(squares, t, tid) / float(IG_W) + 1e-6f);
+    const float sum = ig_group<false>(squares, t, tid);
+    return precise::rsqrt(sum / float(IG_W) + 1e-6f) + ig_fault(sum);
 }
 
 struct InkDepth {
@@ -63,6 +67,7 @@ inline void ig_mix(thread device const float *const *planes, uint n, uint at,
             dot += query[i * 256 + tid] * x[j][i];
         }
         score[j] = ig_group<false>(dot, t, tid);
+        score[j] += ig_fault(score[j]);
         peak = max(peak, score[j]);
     }
     for (uint j = 0; j < n; ++j) {
@@ -236,13 +241,14 @@ kernel void inkling_graph_kv(
     }
     squares = simd_sum(squares);
     const float gain = is_key ? ig_clip(squares, 22.62741699797f) :
-        precise::rsqrt(squares / 128.0f + 1e-6f);
+        precise::rsqrt(squares / 128.0f + 1e-6f) + ig_fault(squares);
     const ulong slot = p.global_mode ? pos : pos % IG_LOCAL;
     for (uint i = 0; i < 4; ++i) cache[slot * IG_KV + base + 32 * i] = bfloat(x[i] * gain);
 }
 
 inline float ig_gate(float pv, float gate) {
-    return ig_b(ig_b(pv) * (1.0f / (1.0f + precise::exp(-ig_b(gate)))));
+    const float x = ig_b(gate);
+    return ig_b(ig_b(pv) * (1.0f / (1.0f + precise::exp(-x)) + ig_fault(x)));
 }
 inline uint ig_keys(constant InkRows &p, uint row) {
     return p.global_mode ? p.start[row] + 1 : min(p.start[row] + 1, IG_LOCAL);
@@ -293,7 +299,7 @@ kernel void inkling_graph_attention(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool has_sink = chunk == 0 && tid == 0;
-        const float s = has_sink ? ig_b(sink[head]) : -INFINITY;
+        const float s = has_sink ? ig_b(sink[head]) + ig_fault(ig_b(sink[head])) : -INFINITY;
         float top = max(peak, s);
         for (uint i = tid; i < m; i += 256) top = max(top, tile[i]);
         top = ig_group<true>(top, t, tid);
@@ -355,7 +361,7 @@ kernel void inkling_graph_writer(
         device const float *live [[buffer(3)]], device float *result [[buffer(4)]],
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
-        uint2 g [[thread_position_in_grid]]) {
+        device atomic_uint *status [[buffer(9)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= IG_W || g.y >= p.rows) return;
     device bfloat *rings[4] = {h0, h1, h2, h3};
     device bfloat *ring = rings[g.y];
@@ -363,7 +369,10 @@ kernel void inkling_graph_writer(
     const float now = ig_b(raw[i]);
     const float y = ig_conv(pos, g.x, IG_W, now, ring, taps, nullptr);
     ring[(pos & 3) * IG_W + g.x] = bfloat(now);
-    result[i] = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
+    const float z = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
+    // Nothing reads the last visit of a row without scores.
+    if (ig_bad(z)) ig_flag(status, 1u << 10);
+    result[i] = z;
 }
 
 struct InkSteer {
@@ -380,7 +389,7 @@ kernel void inkling_graph_steer(
         device const float *live [[buffer(3)]], device float *result [[buffer(4)]],
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
-        device const float *direction [[buffer(9)]],
+        device const float *direction [[buffer(9)]], device atomic_uint *status [[buffer(10)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constant InkRows &p = s.rows;
     if (row >= p.rows) return;
@@ -402,6 +411,7 @@ kernel void inkling_graph_steer(
         const uint at = row * IG_W + i * 256 + tid;
         const float z = ig_b(y[i] + scale * direction[i * 256 + tid]);
         result[at] = s.writer ? ig_b(live[at] + z) : z;
+        if (ig_bad(result[at])) ig_flag(status, 1u << 10);
     }
 }
 
