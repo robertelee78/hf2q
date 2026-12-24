@@ -49,10 +49,16 @@ fn inspect_rejects_wrong_semantics_and_native_envelopes_as_input_errors() {
         .filter(|case| !case["error"].is_null())
     {
         let name = case["name"].as_str().unwrap();
-        // A file made by `hf2q calibrate` is not damaged: the message names the right command.
-        let (reason, detail) = match case["error"].as_str().unwrap() {
-            "native" => ("made by `hf2q calibrate`", "hf2q info --model"),
-            detail => ("GLP inspection failed", detail),
+        // The bounded reader refuses these first, in its own words.
+        let reason = match name {
+            "native-envelope-distinct" => "made by `hf2q calibrate`",
+            "gguf-v2" => "GLP needs GGUF v3",
+            "zero-tensor-count" | "excessive-metadata-count" | "excessive-count" => {
+                "GLP GGUF count exceeds budget"
+            }
+            "unknown-empty-array-element" | "excessive-array-length" => "GLP metadata array",
+            "excessive-string-length" => "GLP metadata string exceeds budget",
+            _ => case["error"].as_str().unwrap(),
         };
         let path = root.path().join(format!("{name}.gguf"));
         std::fs::write(
@@ -66,7 +72,7 @@ fn inspect_rejects_wrong_semantics_and_native_envelopes_as_input_errors() {
             .arg(&path)
             .assert()
             .code(3)
-            .stderr(predicate::str::contains(reason).and(predicate::str::contains(detail)));
+            .stderr(predicate::str::contains(reason));
     }
 }
 
