@@ -3,7 +3,7 @@
 //! writing step is one short piece.
 use super::*;
 use crate::inference::models::inkling2_loop::{
-    forward::{graph, Row},
+    forward::{draft, graph, Row},
     vision,
 };
 use crate::serve::scheduler::{
@@ -42,6 +42,10 @@ struct Active<'v> {
     publish: bool,
     pending: bool,
     next: Option<u32>,
+    /// Guessed tokens after `next`.
+    draft: Vec<u32>,
+    draft_accepted: usize,
+    draft_offered: usize,
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
@@ -160,6 +164,13 @@ impl Active<'_> {
         // Before the client can send the next request.
         let answered = [&job.req.prompt[..], &decoder.generated].concat();
         decoder.vocab.tokenizer.learn(&answered, prompt_tokens);
+        if self.draft_offered != 0 {
+            tracing::info!(
+                accepted = self.draft_accepted,
+                offered = self.draft_offered,
+                "Inkling draft"
+            );
+        }
         let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
@@ -354,6 +365,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 publish: false,
                 pending: false,
                 next: None,
+                draft: Vec::new(),
+                draft_accepted: 0,
+                draft_offered: 0,
                 prefill: Instant::now(),
                 decode: None,
                 first: None,

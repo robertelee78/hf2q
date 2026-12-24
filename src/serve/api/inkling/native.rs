@@ -104,6 +104,7 @@ impl TokenRecord<'_> {
     }
 }
 
+mod drafter;
 mod private_key;
 mod public;
 mod schedule;
