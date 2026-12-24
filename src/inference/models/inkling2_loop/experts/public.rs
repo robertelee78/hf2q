@@ -200,9 +200,17 @@ impl Bank {
             } else {
                 // Requantizing an NVFP4 file keeps its factors beside the new weights.
                 let scale = scale_name(name)?;
-                file.tensor_info(&scale)
-                    .map(|_| mapped.load_tensor(&scale))
-                    .transpose()?
+                if file.tensor_info(&scale).is_some() {
+                    ensure!(
+                        file.read_tensor_f32_host(&scale)?
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        "{scale}: damaged nonfinite expert scale"
+                    );
+                    Some(mapped.load_tensor(&scale)?)
+                } else {
+                    None
+                }
             },
             kind: info.ggml_type,
             stride,
