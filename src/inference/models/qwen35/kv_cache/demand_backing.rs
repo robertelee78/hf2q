@@ -9,7 +9,7 @@ pub(super) fn initial_rows(logical: u32) -> u32 { logical.min(INITIAL_ROWS) }
 
 /// What a client is told when `--kv-cache-budget` stops a conversation.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("this conversation needs {} GiB of K/V cache and --kv-cache-budget allows {:.1} GiB; \
+#[error("this conversation needs the K/V cache of all slots to grow to {} GiB and --kv-cache-budget allows {:.1} GiB; \
     raise it, lower --max-slots, or start a new conversation",
     .needed.div_ceil(1 << 30), *.budget as f64 / (1u64 << 30) as f64)]
 pub(crate) struct KvBudgetExceeded { needed: usize, budget: usize }
