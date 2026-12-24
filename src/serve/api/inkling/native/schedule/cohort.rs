@@ -87,7 +87,12 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         if active == 0 {
             return Ok(());
         }
-        let each = width(writing);
+        // A prompt being read shares the rounds with this step, and guesses
+        // would make it wait longer.
+        let reading = self.lanes.iter().any(|lane| {
+            lane.active.as_ref().is_some_and(|(a, _)| a.decode.is_none())
+        });
+        let each = if reading { 0 } else { width(writing) };
         let mut requests = Vec::with_capacity(active);
         for lane in &mut self.lanes {
             let Some((a, execution)) = &mut lane.active else { continue; };

@@ -412,8 +412,11 @@ writes a short thought before it answers, because without it the model often
 ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
 tensor-compatible bundled drafter beside the model is discovered automatically.
 After the first streamed text, it proposes two tokens while exactly one
-conversation is writing. With several writers, target-only steps keep each
-conversation's draft history current.
+conversation is writing and no prompt is being read. While a prompt is being
+read, or with several writers, target-only steps keep each conversation's
+draft history current. On the M5 Ultra with the public NVFP4 model and four
+1,048,576-token slots, drafting added about 17 GB of process memory; keeping
+histories current added about 1.9% to four-writer step time.
 In automatic mode, a missing or unusable drafter leaves text serving available
 with one reason line, naming a damaged `dspark-` companion when present.
 `HF2Q_DFLASH2=1` requires a usable drafter and fails startup with the reason

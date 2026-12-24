@@ -657,7 +657,9 @@ Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output p
 
 Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
 
-Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing. Until then, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
+Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing and no prompt is being read. Until then, while any prompt is being read, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
+
+Measured limits on the M5 Ultra with the public NVFP4 model and its drafter, four slots of 1,048,576 tokens: process memory was 131 GB off and 148 GB on (about 17 GB additional); four-writer step time was 21.58 ms off and 21.99 ms on (about 1.9% additional). These are configuration-bound costs, not a claim of zero overhead. The earlier policy still guessed for a solo writer while other prompts were being read, delaying first text; pausing those guesses is part of the default above. Source-bound observations and the earlier failed four-agent pair remain in [#1081 evidence](https://github.com/robertelee78/hf2q/issues/1081#issuecomment-8025554921).
 
 Ownership: hf2q speculation/transaction owner.
 
