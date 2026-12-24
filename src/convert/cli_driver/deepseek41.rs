@@ -14,6 +14,8 @@ pub(super) fn check_space(args: &ConvertArgs) -> Result<(), ConvertError> {
     if detect_arch(&config)? != ArchName::Deepseek41 {
         return Ok(());
     }
+    // Clears an earlier unfinished run first, so its space counts as free.
+    recover_conversion_publication(&args.output)?;
     let mut plan = args.clone();
     plan.dry_run = true;
     plan.imatrix_out = None;
