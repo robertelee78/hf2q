@@ -133,12 +133,16 @@ impl<'d> Lane<'d> {
 
 pub(super) fn run(
     runtime: Runtime,
+    vocab: &Vocabulary,
     jobs: mpsc::Receiver<Job>,
     ready: SyncSender<u64>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let device = MlxDevice::new()?;
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
+    if let Some(archive) = &runtime.archive {
+        archive.conversations(|ids| vocab.written.learn(&vocab.tokenizer, ids, 0));
+    }
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     lane.conversations.save(true);
@@ -171,7 +175,7 @@ pub(in crate::serve) fn generate(
     let job = Job {
         id: "generate".into(),
         req,
-        vocab,
+        vocab: vocab.clone(),
         tx,
         metrics: Default::default(),
         start: Instant::now(),
@@ -183,7 +187,7 @@ pub(in crate::serve) fn generate(
     drop(queue);
     let (ready, _loaded) = std::sync::mpsc::sync_channel(1);
     let printer = std::thread::spawn(move || print(&mut events));
-    run(runtime, jobs, ready, shutdown)?;
+    run(runtime, &vocab, jobs, ready, shutdown)?;
     let finished = printer.join();
     ensure!(
         finished.map_err(|_| anyhow::anyhow!("Qwen4 output failed"))??,

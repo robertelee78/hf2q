@@ -1,4 +1,4 @@
-use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, BASE, VOCAB};
+use crate::core::qwen4_encoding::{space, Qwen4Tokenizer, Written, BASE, VOCAB};
 use crate::serve::api::grammar::{
     parse_with_token_resolver,
     request::{RequestVocabulary, Resolution},
@@ -14,6 +14,8 @@ pub(super) struct Vocabulary {
     pub nul: Vec<usize>,
     /// Pieces that end in white space.
     pub spaced: Vec<usize>,
+    /// The tokens of the answers so far.
+    pub written: Written,
 }
 
 impl Vocabulary {
@@ -36,6 +38,7 @@ impl Vocabulary {
             bytes,
             nul,
             spaced,
+            written: Written::default(),
         })
     }
 }

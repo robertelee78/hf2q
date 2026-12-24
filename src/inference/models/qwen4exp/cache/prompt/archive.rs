@@ -75,6 +75,27 @@ impl Archive {
         })
     }
 
+    /// The tokens of every saved conversation, the oldest first.
+    pub(crate) fn conversations(&self, mut each: impl FnMut(&[u32])) {
+        let mut read = || -> Result<()> {
+            let mut roots = self.store.roots()?;
+            roots.sort_by_key(|root| root.modified);
+            for root in &mut roots {
+                match self.store.ledger(root) {
+                    Ok(rows) => {
+                        let ids = rows.chunks_exact(Token::BYTES).map(|row| Ok(Token::parse(row)?.id));
+                        each(&ids.collect::<Result<Vec<_>>>()?);
+                    }
+                    Err(error) => tracing::warn!("a saved Qwen4 conversation is damaged: {error:#}"),
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = read() {
+            tracing::warn!("cannot read the saved Qwen4 conversations: {error:#}");
+        }
+    }
+
     pub(crate) fn journal(&self) -> Journal {
         let pages = self.store.pages();
         let failed = Arc::<AtomicBool>::default();

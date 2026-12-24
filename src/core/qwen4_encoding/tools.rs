@@ -56,9 +56,11 @@ fn arguments(body: &mut String, args: &Json) -> Result<()> {
 impl Prompt<'_> {
     fn call_body(&mut self, body: &str) -> Result<()> {
         self.ids.push(CALL);
+        let start = self.ids.len();
         self.data("\n")?;
         // Never split at '=' or around parameter data: e.g. '=bash' merges across '='.
         self.data(body)?;
+        self.answered(start);
         self.ids.push(END_CALL);
         Ok(())
     }
