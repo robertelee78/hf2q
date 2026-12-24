@@ -172,7 +172,7 @@ impl LoadStage {
 }
 
 /// Counts are completed operations, never time-derived percentages. An
-/// unmeasured stage has no total; its remaining work and ETA stay unknown.
+/// unmeasured stage has no total; its remaining work and ETA are left out.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum StartupEvent {
@@ -253,6 +253,8 @@ pub(crate) enum StartupEvent {
     },
     ProjectorReady {
         elapsed_ms: u64,
+        /// Memory that finished pictures may take, used as they come.
+        picture_bytes: u64,
     },
     TextOnlyFallback {
         reason: TextOnlyReason,
@@ -387,25 +389,23 @@ impl StartupEvent {
                     completed_bytes.saturating_mul(100) / total_bytes
                 };
                 let elapsed = Duration::from_millis(*elapsed_ms);
-                let rate = if elapsed.is_zero() {
-                    0.0
-                } else {
-                    *completed_bytes as f64 / elapsed.as_secs_f64()
-                };
                 let remaining = total_bytes.saturating_sub(*completed_bytes);
-                let eta = if rate > 0.0 {
-                    format_duration(Duration::from_secs_f64(remaining as f64 / rate))
+                let speed = if elapsed.is_zero() || *completed_bytes == 0 {
+                    String::new()
                 } else {
-                    "unknown".to_owned()
+                    let rate = *completed_bytes as f64 / elapsed.as_secs_f64();
+                    format!(
+                        ", {}/s, ETA {}",
+                        human_bytes(rate as u64),
+                        format_duration(Duration::from_secs_f64(remaining as f64 / rate))
+                    )
                 };
                 format!(
-                    "verify: local {} {}/{} ({}%, {}/s, ETA {})",
+                    "verify: local {} {}/{} ({}%{speed})",
                     clean(artifact),
                     human_bytes(*completed_bytes),
                     human_bytes(*total_bytes),
-                    percent.min(100),
-                    human_bytes(rate.max(0.0) as u64),
-                    eta
+                    percent.min(100)
                 )
             }
             Self::LocalReady {
@@ -475,7 +475,7 @@ impl StartupEvent {
                 bytes,
                 filename,
             } => format!(
-                "load: loading local {} GGUF `{}` ({}) into Metal and warming kernels; work unknown; ETA unknown",
+                "load: loading local {} GGUF `{}` ({}) into Metal and warming kernels",
                 clean(quant),
                 clean(filename),
                 human_bytes(*bytes)
@@ -491,11 +491,11 @@ impl StartupEvent {
                     stage.amount(*completed_tensors, *total)
                 ),
                 Some(total) => format!(
-                    "load: {}; {}; ETA unknown",
+                    "load: {}; {}",
                     stage.label(),
                     stage.amount(*completed_tensors, *total)
                 ),
-                None => format!("load: {}; work unknown; ETA unknown", stage.label()),
+                None => format!("load: {}", stage.label()),
             },
             Self::TextReady { elapsed_ms } => {
                 format!(
@@ -504,13 +504,14 @@ impl StartupEvent {
                 )
             }
             Self::ProjectorLoad { bytes, filename } => format!(
-                "load: loading and warming local multimodal projector `{}` ({}); work unknown; ETA unknown",
+                "load: loading and warming local multimodal projector `{}` ({})",
                 clean(filename),
                 human_bytes(*bytes)
             ),
-            Self::ProjectorReady { elapsed_ms } => format!(
-                "load: multimodal projector ready in {}",
-                format_millis(*elapsed_ms)
+            Self::ProjectorReady { elapsed_ms, picture_bytes } => format!(
+                "load: multimodal projector ready in {}; pictures of conversations use up to {} of memory",
+                format_millis(*elapsed_ms),
+                human_bytes(*picture_bytes)
             ),
             Self::TextOnlyFallback { reason } => {
                 format!("warning: serving text-only because {}", reason.label())
@@ -1117,7 +1118,7 @@ mod tests {
             total_tensors: None,
         };
         assert!(unknown.wire_valid());
-        assert!(unknown.render().contains("work unknown; ETA unknown"));
+        assert!(!unknown.render().contains("unknown"));
         assert!(!unknown.render().contains('%'));
     }
 

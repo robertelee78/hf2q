@@ -16,12 +16,13 @@ use super::{
 };
 use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
+use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
 pub use budget::{allot, Demand};
 use gpu::{Gpu, SMALL};
 use half::bf16;
-use load::Block;
+use load::{Block, Lin};
 pub use load::{Refusal, Source};
 use mlx_native::{DType, MlxBuffer as B, MlxDevice};
 use std::{
@@ -36,6 +37,9 @@ pub const WINDOW: usize = 4096;
 pub const EMITTED: usize = SMALL;
 /// Rows a lane can propose at once.
 pub const PROPOSALS: usize = 7;
+
+/// Tokens from the small output matrix that a draft scores exactly.
+const NEAR: usize = 8;
 
 const QSA: usize = LAYERS / 4;
 const ATTN: [&str; 3] = [
@@ -65,6 +69,8 @@ pub struct Graph<'d> {
     descriptor: Descriptor,
     blocks: Vec<Block>,
     head: Block,
+    /// None when memory is short: drafts then read the full output matrix.
+    sketch: Option<Lin>,
     draft: Option<Block>,
     glp: Option<steer::Steering>,
     /// The mean of the streams after each layer from layer 1 on, at the last
@@ -120,9 +126,24 @@ fn bytes_of(b: &B, first: usize, n: usize) -> Result<&[u8]> {
     Ok(bytemuck::cast_slice(&b.as_logical_slice::<u16>()?[first..first + n]))
 }
 
-fn best(logits: &[f32]) -> u32 {
-    let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    logits.iter().position(|&x| x == top).unwrap_or(0) as u32
+/// The token of `near` with the largest exact score, the first among equals.
+fn rescore(full: &Lin, x: &[f32], near: &[(usize, f32)]) -> Result<usize> {
+    let mut top = (f32::NEG_INFINITY, 0);
+    let mut row = vec![0.; full.width];
+    for &(id, _) in near {
+        full.row(id, &mut row)?;
+        let mut sums = [0_f32; 16];
+        for (a, b) in row.chunks_exact(16).zip(x.chunks_exact(16)) {
+            for i in 0..16 {
+                sums[i] += a[i] * b[i];
+            }
+        }
+        let score = sums.iter().sum();
+        if score > top.0 || (score == top.0 && id < top.1) {
+            top = (score, id);
+        }
+    }
+    Ok(top.1)
 }
 
 impl Graph<'_> {
@@ -542,7 +563,8 @@ impl Graph<'_> {
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;
                 run.read(w, DRAFT, &mut x)?;
-                run.pass.lin(self.head.get("output.weight")?, &s.b["mixed"], &s.b["logits"], rows)?;
+                let output = self.sketch.as_ref().unwrap_or(self.head.get("output.weight")?);
+                run.pass.lin(output, &s.b["mixed"], &s.b["logits"], rows)?;
             }
             pass.send()?;
             pass.wait(usize::MAX)?;
@@ -550,7 +572,13 @@ impl Graph<'_> {
             let logits = s.b["logits"].as_logical_slice::<f32>()?;
             let hidden = s.b[x.at].as_logical_slice::<f32>()?;
             for (row, l) in lead.iter_mut().enumerate() {
-                let id = best(&logits[row * VOCAB..][..VOCAB]);
+                let logits = &logits[row * VOCAB..][..VOCAB];
+                let id = if self.sketch.is_some() {
+                    let x = &s.b["mixed"].as_logical_slice::<f32>()?[row * 2048..][..2048];
+                    rescore(self.head.get("output.weight")?, x, &best(logits, NEAR))?
+                } else {
+                    best(logits, 1).first().map_or(0, |b| b.0)
+                } as u32;
                 if matches!(id, IMAGE_ID | VIDEO_ID) {
                     // A placeholder without a picture is never an answer.
                     l.depth = 0;

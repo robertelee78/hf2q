@@ -376,11 +376,25 @@ Its weights may be split into any number of files.
 The official source already stores the experts of layers 0-19 in 4 bits (NVFP4)
 and those of layers 20-23 in 8 bits.
 
-| `--quant` | Experts, layers 0-19 | Experts, layers 20-23 | Other large matrices |
-|---|---|---|---|
-| `q8_0` | Q8_0 | Q8_0 | Q8_0 |
-| `nvfp4` | kept as they are | Q8_0 | Q8_0 |
-| `q4_k_m` | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
+| `--quant` | Size | Experts, layers 0-19 | Experts, layers 20-23 | Other large matrices |
+|---|---:|---|---|---|
+| `q8_0` | 27.8 GB | Q8_0 | Q8_0 | Q8_0 |
+| `nvfp4` | 17.6 GB | kept as they are | Q8_0 | Q8_0 |
+| `q4_k_m` | 15.7 GB | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
+
+What each loses against the source weights, measured with llama.cpp on 16
+passages of 2,048 tokens of code and documentation:
+
+| `--quant` | Mean KL divergence | Same most likely token | Perplexity (source: 2.3563) |
+|---|---:|---:|---:|
+| `q8_0` | 0.0045 | 98.05% | 2.3547 |
+| `nvfp4` | 0.0046 | 97.95% | 2.3555 |
+| `q4_k_m` | 0.0128 | 96.53% | 2.3698 |
+
+`q4_k_m` is the smallest. If you want more quality, take `nvfp4`: `q8_0` is
+10 GB larger and nearly identical in this test, because most experts have only 4 bits in
+the source. The `nvfp4` figures are from ggml-org's file, which stores the
+matrices in the same types.
 
 `hf2q convert` says which tensors it kept. The vision projector goes to
 `NAME-mmproj.gguf` beside the model, with every source value kept, and is found
@@ -1339,7 +1353,7 @@ release:
   another release.
 - *Close:* a light fine-tune, or a low-bit file that hides small changes. Bare
   `--glp` still uses the tested file where that file's entry allows it, as for
-  Flash-1214, Qwen3.8 and Gemma 4, and the startup line says that the model
+  Flash-1214, Qwen3.8, Gemma 4 and Inkling 2 Mini, and the startup line says that the model
   could not be confirmed as the original release. Families whose other releases look the same at low bits
   do not allow it.
 - *Cannot tell:* hf2q has no reference for a model of this shape, or can compare
@@ -1348,13 +1362,17 @@ release:
 When the weights differ, hf2q cannot tell, or there is no tested file to use,
 bare `--glp` stops with one line that says how to name a file instead. The
 check does not see experts, norms or
-embeddings. Tested files today: Flash-1214, Qwen3.8 27B and Gemma 4 26B A4B. The Gemma file's
+embeddings. Tested files today: Flash-1214, Qwen3.8 27B, Gemma 4 26B A4B and
+Inkling 2 Mini. The Gemma file's
 publisher asks you to accept its terms on Hugging Face and log in before the
 first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
-get one warning. hf2q refuses it only when it is damaged, was made for another
-model, or needs something hf2q lacks, and then lists everything missing. To see
+get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
+model, or needs something hf2q lacks, and then lists everything missing.
+Inkling 2 Mini passes several times through the same layers, and a standard GLP
+file does not say how it counts them; there hf2q runs only the tested file and
+files made by `hf2q calibrate`. To see
 what is published for your model:
 
 ```bash
@@ -1413,7 +1431,8 @@ that policy when activating the local model. Do not combine `--glp` with
 
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
 URLs resolve to immutable revisions. Bare `--glp` never searches: it uses the
-tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`
+(0.6 for the tested Inkling file, which declares none);
 standard project policies never invent a missing dose. Legacy native defaults
 are unchanged.
 Strength needs validation for the actual checkpoint and application site.
