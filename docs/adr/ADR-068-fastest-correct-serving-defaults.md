@@ -144,6 +144,12 @@ measurements are context, not final v0.1.31 qualification.
 
 ### D: Single-checkpoint live-prefix fork retention
 
+**Amended in v0.1.40:** the default is no longer one checkpoint. A slot keeps up
+to four more, as the memory allows, because agent clients rewrite the end of a
+conversation and the first checkpoint was then all that was left
+([operating-kv-cache.md](../operating-kv-cache.md)). The design below holds
+where the depth is one.
+
 **Why:** an omp background prediction can reuse the entire live conversation,
 then replace its sole committed checkpoint. The next divergent real turn loses
 that parent and starts cold.

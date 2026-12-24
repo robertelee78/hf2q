@@ -177,6 +177,8 @@ struct Entry {
     /// The model the engine was loaded from, for diagnostics.
     model: PathBuf,
     commitment: Commitment,
+    /// Earlier conversation states the engine may keep beside its commitment.
+    earlier_state_bytes: u64,
     /// No retained-state credit until the producer has completed and its
     /// source registrations have actually been retired.
     canonical_promoted: bool,
@@ -194,11 +196,12 @@ struct Entry {
 
 impl Entry {
     fn charged_bytes(&self) -> u64 {
-        if self.canonical_promoted {
+        let committed = if self.canonical_promoted {
             self.commitment.retained_total()
         } else {
             self.commitment.total()
-        }
+        };
+        committed.saturating_add(self.earlier_state_bytes)
     }
 }
 
@@ -229,6 +232,7 @@ impl Entries {
             Entry {
                 model: model.to_path_buf(),
                 commitment,
+                earlier_state_bytes: 0,
                 canonical_promoted: false,
                 tearing_down: false,
                 owner_released: false,
@@ -316,7 +320,6 @@ impl Ledger {
     }
 
     /// Sum of every reservation's commitment.
-    #[cfg(test)]
     pub(crate) fn total(&self) -> u64 {
         self.entries().total()
     }
@@ -489,6 +492,17 @@ impl Reservation {
             .expect("the ledger lock retains the active loading reservation")
             .commitment = commitment;
         Ok(commitment)
+    }
+
+    /// Charge the engine for the earlier conversation states it may keep:
+    /// `bytes` of the total charged so far, with no load admitted in between.
+    pub(crate) fn add_earlier_states(&self, bytes: impl FnOnce(u64) -> u64) -> u64 {
+        let mut entries = self.ledger.entries();
+        let bytes = bytes(entries.total());
+        if let Some(entry) = entries.reserved.get_mut(&self.id) {
+            entry.earlier_state_bytes = bytes;
+        }
+        bytes
     }
 
     /// Accept only the completed producer's actual metadata, before KV,
