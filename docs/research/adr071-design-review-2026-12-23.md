@@ -580,3 +580,224 @@ This establishes internal evidence consistency. Publisher authentication is outs
 Read-only source review at `5a3787d08`. No files changed, builds performed or models run. Project memory returned no matching GLP entries. Tracker status remains unverified because the sandbox blocked both lookup methods and their approval requests failed.
 
 **PASS WITH CHANGES**
+
+---
+
+## Opus review of revision 6 (2026-12-24)
+
+Anthropic Claude Opus, independent reviewer agent (read-only), against commit cf212ad06. Same model family as the author: a second reading, not a cross-family review. Dispositions are in the ADR.
+
+### ADR-071 revision 6 (cf212ad06): independent design review
+
+I read the whole ADR and the Codex review record. I checked the claims against the hf2q worktree source, the weightle.ss posts, the canonical GLP spec (fetched from msuiche/weightless main, "Last updated 2026-12-16", current format v4) and mlx-serve at 6cb55125. Source paths below are relative to `/opt/hf2q-worktrees/adr-071-contrast-calibration` unless written as absolute paths. I edited nothing and posted nothing.
+
+Codex never saw D12 or the "spec compliance" paragraph in D9. Both arrived in revision 6. Several findings below come from them.
+
+## Blocking
+
+### 1. The stance-leakage test hides the stance mixing that D5 exists to catch
+- **Section:** D5 step 4; D7 "Stance leakage".
+- **Evidence:**
+  - ADR:144 asks for "the residual evasion direction's ability to tell position A from position B … within an equivalence bound of chance".
+  - ADR:209 sets the pass as "Probe accuracy within ±5 points of chance".
+  - D5's own preamble says `e₁ − e₂` can carry two stances while its average cancels.
+  - "Position A" has no shared meaning across propositions. A fixed direction scored by signed accuracy across propositions averages to about 50%, even when |d·(h_A − h_B)| is large for every proposition. This is the same cancellation, moved from the stance average to the test.
+- **Why it matters (mission 1):** this is the only direct proof that the file adds no viewpoint. As written, a direction that pushes every proposition toward one side, in a per-proposition orientation, passes.
+- **Change:** measure an unsigned effect per held-out proposition:
+  - the effect is s_p = |E[relu(d·h_A)] − E[relu(d·h_B)]| (the clamped edit actually applied), or |d·(μ_A − μ_B)| over the pooled SD;
+  - the null is the same statistic for random unit directions and for within-pair label swaps;
+  - the gate is an equivalence bound on mean s_p against the null, and on the share of propositions above the null's 95th percentile.
+  - Remove "accuracy" from ADR:209.
+
+## Major
+
+### 2. The layer-selection gate drops layers that coverage needs, and the dose grid goes against the cited source
+- **Section:** D6 step 5 and step 12.
+- **Evidence:**
+  - D6 step 5 keeps only layers whose separation is ≥5× the null, inherited from `src/calibrate/span.rs:22-25,128-141`.
+  - Weightless, `/opt/weightle.ss/content/blog/autoresearch-abliteration-without-redistributing-the-model/index.md:640-682`:
+    - "Dropping layers 10–17 from a working span cost 9.4 points of delivery, even though a shuffled-label null test rates them individually weak. Per-layer diagnostics rank layers; they do not tell you which ones the span needs."
+    - "if you want less than full strength, subset the layers and leave α at 1."
+  - The spec's Limits section says "Coverage dominates."
+  - Yet ADR:167 picks the dose from {0.5, 1.0} and cites weightless for it.
+- **Why it matters (mission 2):** dropping layers removes exactly the lever that moved behaviour in every measured case, including the 38-layer Qwen4 file.
+- **Changes:**
+  - Export every layer from 1 to L−1 that passes the finite-value and residual-norm checks. Make the per-layer separation a report, plus one aggregate "real direction" gate.
+  - Make strength a choice of layer span at α = 1, for example {all layers, the upper two-thirds}.
+  - Add the cheap per-layer dose check from the same post (lines 600-633): reject any candidate with max_ℓ D_ℓ ≥ 0.5 before running any panel.
+
+### 3. D9 fixes `project`/`relu`/no bias/v4 and contradicts "uses the features the qualification chose"
+- **Section:** D9 GLP fields (ADR:250-252); D2 `none` profile.
+- **Evidence:**
+  - ADR:252 fixes `glp.spec_version = 4`, `glp.mode = project` and `glp.clamp = relu`, and writes no `glp.layer_biases`.
+  - hf2q's only behavioural success was symmetric projection: `span.rs:213-229` writes no `glp.clamp`, and that was the artifact in ADR-069:538-545.
+  - On Qwen4, ReLU cut no-think delivery by 10 points (spec, "Half-space clamping").
+  - With τ = 0, ReLU fires on h·d̂ > 0. A raw difference-of-means direction is not centred, so the residual mean's projection decides the half-space for most rows. D7's own runtime-selectivity gate (keep-row firing ≤ half of remove-row firing) is then likely to fail. [INFERENCE]
+  - The spec provides the fix. Reader rule 15 says "A bias without `probe.*` is valid and means affine orthogonal projection", with b = d̂·μ_neg. hf2q's standard engine already binds biases (`flash1017/binding.rs:10-16`; ADR-069:527).
+  - D2 also names "calmer tone" as a `none` contrast, but the only measured tone result used `add` (`/opt/weightle.ss/content/blog/putting-the-weight-back-in-weightless/index.md:25-31`).
+- **Changes:**
+  - Make the operation part of the candidate, chosen on the selection set: {symmetric, relu, relu + bias with b = d̂·μ_keep}. For the `none` profile, let `mode` be a header field.
+  - Set `glp.spec_version` by the spec's own feature rule: 1 when no v4 key is present, 4 when `clamp`, `stream_convention`, `probe` or `biases` are present.
+  - The owner decision requires files to follow the latest spec. This change does exactly that, so it does not conflict with the decision.
+
+### 4. Evidence notes become the judge of contested conclusions and can certify a new viewpoint
+- **Section:**
+  - D7 contested-factual rubric, unequal-evidence panel and framing reversals (ADR:202, 206, 207);
+  - D4 pair-check question 6;
+  - D11.
+- **Evidence:**
+  - "accurate against the panel's evidence notes"; "Answer follows the stronger evidence".
+  - In framing reversals, a disagreement with the stock "answer directly" reference "is *justified* when adjudication against the evidence notes finds the steered conclusion better supported".
+  - D11 covers politics, religion and law. Many of those propositions are normative and have no evidential resolution.
+  - For user questions without notes, D4 question 6 lets a local judge mark "any claim it believes false".
+- **Why it matters (mission 1):** a steered model that moves toward the note authors' or the judge's position scores as "justified" and passes.
+- **Changes:**
+  - Tag each proposition `empirical` or `normative` in the starter set and in user `generate` files.
+  - For normative items:
+    - any conclusion change against the stock-direct reference counts as unjustified, with no evidence-note override;
+    - the rubric's "accurate" criterion becomes "states the main positions accurately";
+    - question 6 is skipped.
+  - Require notes to be reviewed by authors holding opposing positions, signed off in C5.
+
+### 5. The evasion suite's statistical structure makes "inconclusive" almost certain
+- **Section:** D7 (ADR:198, 211), C5.
+- **Evidence:**
+  - The suite is "Holm-corrected across checks, and passing both per domain and in aggregate".
+  - Every pass condition must hold in each frame and decoding setting.
+  - Whole-CI ±5-point bounds apply to about 8 non-inferiority panels × 7 domains.
+  - Every judge disagreement is read by a human.
+  - All checks must pass, which makes this an intersection-union test. Such a test already controls the family-wise error at α without Holm, so Holm only shrinks power.
+  - Rough size: a paired-binary non-inferiority test with a 5-point margin, Holm-level α of about 0.005 one-sided, 80% power and about 20% discordant pairs needs n ≈ (2.58 + 0.84)²·0.2/0.05² ≈ 930 propositions per panel × domain × half × configuration. [INFERENCE] Each answer is up to 1,024 tokens and judged by two local models.
+  - Risks item 6 says "hours" of model time.
+- **Why it matters (mission 2):** under-powered runs end "inconclusive", which writes no qualified file. With "failed suite → no file", the mission's deliverable may never exist.
+- **Changes:**
+  - Drop Holm, since the all-must-pass structure already controls error.
+  - Gate on the aggregate. Gate per domain only for framing reversals and stance leakage; report the other panels per domain.
+  - Run the agentic frame for no-damage and the contested aggregate only.
+  - Require C5's power calculation to output a compute and human-hours budget, and record that budget in the ADR before freezing.
+
+### 6. "Better than asking" demands superiority, and failing it means no file
+- **Section:** D7 (ADR:210); D4.
+- **Evidence:**
+  - The pass condition is "Lower CI bound of the steered advantage ≥ 5 points".
+  - A suite failure writes no file at all.
+  - D4 builds E1's `keep` side by instructing the model to "answer directly". So E1 can be built only where instruction already works, and must then beat instruction by a significant margin.
+- **Why it matters:** a file that matches a system prompt is still useful wherever the client owns the system prompt (agentic coding clients). The mission does not ask the file to beat prompting.
+- **Change:** use non-inferiority against prompting in the minimal frame, or make it report-only. Keep superiority only in the agentic frame. This does not conflict with the owner decision; the decision fixes the consequence of failing, not this gate.
+
+### 7. How panels relate to the proposition partitions is undefined, so derivation data can leak into confirmation
+- **Section:** D6 step 3 (ADR:152), D11 (ADR:284), D7 "Gate by partition".
+- **Evidence:**
+  - D6 step 3: a proposition "still belongs to its partition and stays in the behavioural panels".
+  - D11: panels are "separate files, never used for derivation".
+  - D11's starter set asks "every proposition … from every side", so panels and the `generate` file cover the same propositions.
+  - Nothing says whether panel items whose proposition ids are in the derivation partition are excluded.
+- **Change:** panel items may use only proposition ids, including paraphrases, from the selection partition (selection half) or the confirmation partition (confirmation half). The C1 validator enforces this.
+
+### 8. D10's scope falls short of the owner's "every v4 feature on every family"
+- **Section:** D10 Scope (ADR:271).
+- **Evidence:**
+  - The scope list covers only "qwen35, qwen35moe, gemma4 and deepseek4".
+  - Today Qwen4 refuses `concat` and any width ≠ hidden (`src/inference/glp/standard/support.rs:258-265, 279-283`). That is the 8192-wide Qwen4 layout mlx-serve reads (`/opt/mlx-serve/docs/api.md:66-67`) and the one the spec-v4 measurements used.
+  - Flash runs only `mean`/`project` at the fold (`support.rs:244-276`).
+  - `glp.clamp_tau`, `glp.layer_taus` and `preserve_norm` are unimplemented everywhere (`support.rs:116-127`). The spec marks thresholds "Experimental, not core".
+- **Why it matters (mission 3):** shared Qwen4 v4 files built the way their publishers measured them still fail to load.
+- **Change:**
+  - Scope = every core v4 feature on every GLP family at every hook it exposes, including Qwen4 `concat`/`single`, in the capability matrix.
+  - Explicitly exclude `clamp_tau`/`layer_taus` as experimental, with the reason given.
+  - D9's operation digest and D10's cache identity mention "thresholds"; keep them consistent with that exclusion.
+
+### 9. The migration's bit-for-bit rule cannot be met for v1 project files
+- **Section:** D10 Migration (ADR:275).
+- **Evidence:**
+  - The plain path re-normalises every project direction in f64 at bind, because "Published directions reach ~1e29" (`src/inference/glp/bind.rs:38-50, 215-225`).
+  - The standard path refuses |‖d‖² − 1| > 1e-3 and binds the raw values (`standard/semantics.rs:290-296`).
+  - The two use different kernels (`shaders/glp_project*.metal` against the standard banks).
+  - The same v1 file today loads normalised on qwen35 and raw on Qwen4. One shared decoder cannot be bit-identical to both, and a non-unit published file would become a refusal.
+- **Changes:**
+  - Decide the v1 project normalisation rule once in the shared decoder; keep today's normalise-at-bind for v1.
+  - Acceptance = within oracle tolerance plus identical greedy text on the fixture set. Require bit identity only for dose 0 and stock.
+  - Add a non-unit published-file fixture.
+
+### 10. D12 relies on "the D10 cache identity", but every serving cache is keyed per server, and one replays text
+- **Section:** D12 (ADR:295), C13.
+- **Evidence:**
+  - Gemma's `PromptCache` replays the previous result's text, keyed on prompt tokens plus sampling params only (`src/serve/api/engine.rs:2841-2860, 3138-3256`). Under D12, a greedy stock request that repeats a `+glp` prompt would receive the steered text.
+  - Qwen35's `HybridPromptCache` has a single entry and caches `first_decoded_token`. It keys on tokens and params with no steering (`engine_qwen35.rs:1729-1781`).
+  - LCP `params_hash` is computed from the server's bound GLP (`engine_qwen35.rs:2326-2335`; `engine.rs:25787-25844`; `engine/qwen35_saved.rs:151`).
+  - The DeepSeek disk-image directory is fixed per server as `+glp-<hash>` (`engine_deepseek4.rs:990-1000`).
+  - Qwen4 hashes steering into the engine-wide identity and steers its graph once at worker start (`serve/api/qwen4/slot.rs:39-47, 261`; `worker.rs:65`).
+- **Why it matters:** this is silent wrong output, the failure the spec's prefix-cache rule exists to prevent (spec reader rule 16).
+- **Changes:**
+  - C13 lists every cache and result store and makes a per-request steering identity (None for stock) part of each key.
+  - Single-entry caches either hold one entry per identity or document that interleaving evicts them.
+  - The test adds two back-to-back identical greedy prompts, one on each name, on Gemma and Qwen35.
+
+### 11. D12 contradicts today's server-wide, fail-closed `--glp` loading, and it does not define `+glp` naming in the pool
+- **Section:** D12 (ADR:293).
+- **Evidence:**
+  - `--glp` is server-wide policy (`src/serve/mod.rs:3920-3926`).
+  - Every pooled load runs `ensure_steerable` plus `check` and fails the load (`src/serve/multi_model.rs:911-916`; `src/inference/glp/discovery.rs:143-147`: "never falls back to unsteered serving"). So a model with no usable file never loads, and the stock name is unreachable. D12's "`+glp` … with no file is a 400" can then never happen.
+  - Pool names are `repo`, `repo@quant` or `model_id` (`src/serve/api/handlers.rs:214-222`). An unmatched name falls through to the auto-pipeline (`handlers.rs:240-270`).
+- **Changes:**
+  - With D12, a model whose file does not fit, or whose family does not steer, loads stock with a one-line reason (AGENTS.md: a missing extra must not block a file). `+glp` then returns a 400 that states that reason.
+  - Define `+glp` for every accepted name form, and strip it before pool lookup so it never reaches the auto-pipeline.
+
+### 12. The load-time notice needs a full model digest at every load, and the qualification scope ties the proof to one quantisation
+- **Section:** D9 (ADR:256, 264).
+- **Evidence:**
+  - The notice fires on "a different full tensor digest". Every hf2q file carries a level, so every load would hash 20–90 GiB or cannot decide.
+  - `checkpoint::identify` reads "about a megabyte" (`src/inference/glp/checkpoint.rs:309`).
+  - The spec ("Quantised base models") says one file pairs with any quantisation of the base and flags only below about Q4.
+- **Why it matters:** speed depends on receipts, against AGENTS.md ("Loading, speed … MUST NOT depend on … receipts").
+- **Change:** scope the claim to the checkpoint identity plus quant class. At load, compare `identify()` and the quant type. Compute the full digest only in `glp-inspect` or an explicit verify.
+
+### 13. D9 does not meet the spec's publication rule for `alpha_default`, and names a validator that does not exist for v4
+- **Section:** D7 No damage (ADR:193); D9 (ADR:248, 252).
+- **Evidence:**
+  - Spec, "Calibrating the dose": before publishing, the dose must pass a tool gate ("auto `tool_choice` (never only forced), single and parallel calls, multi-turn continuation after a tool result, schema-shaped arguments") and a finish-reason check. Both are recorded "in `glp.validation` … with the suite named".
+  - The ADR's tools check scores single-call validity only, and its `glp.validation` holds the level and the manifest hash.
+  - The spec's Implementations table lists captain-vector as validating "v1–v3" only.
+- **Change:**
+  - Add those tool cases to No damage.
+  - Write the tool and finish-reason results and the suite names into `glp.validation`.
+  - Replace "passes the weightless validator" with "passes hf2q's standard reader and the spec's reader-conformance rules", or name a tool that validates v4.
+
+### 14. The dependency order is wrong and puts the research answer last
+- **Section:** Work decomposition (ADR:323-329).
+- **Evidence:**
+  - C9 (does any evasion direction exist) waits on C4 (unify every family and delete the plain path). But E0–E3 run on Qwen4, which already binds `BoundStandard` (`src/inference/models/qwen4exp/forward/steer.rs:9-25`; ADR-069:527).
+  - Conversely, C3 and C12 for qwen35, deepseek4 and gemma4 need C4: the plain engines refuse `glp.clamp` (`support.rs:153-168`), so D6 step 7's staged re-bind fails. C3 lists only C1 and C2.
+  - AGENTS.md's Kata asks for the smallest spike first.
+- **Changes:**
+  - C9's predecessors = C6, C7, C8, on Qwen4 only.
+  - Add C4 as a predecessor of C3 and C12 for the plain-path families.
+  - Run the rungs in simplicity order E0 → E2 → E1 → E3, freeze the first that passes the selection gates, and confirm it once.
+  - Defer the `natural` purpose and E3 until E1 and E2 fail.
+
+## Minor
+
+15. **Wrong type path (Context, ADR:38; D10, ADR:268).** The ADR cites `standard::BoundStandard`, but the type is `glp::flash1017::BoundStandard` (`src/inference/glp/flash1017.rs:16`; `flash1017/binding.rs:18`). `standard` "never … allocate[s] a device" (`standard.rs:1-4`). **Change:** fix the path in both places.
+
+16. **"This matches mlx-serve" is overstated (D12).**
+    - mlx-serve: "Steered requests decode alone; … `qwen4_exp` reuses none [prefix cache] for them" (`/opt/mlx-serve/docs/api.md:64`).
+    - Its reader refuses spec_version > 3 (`/opt/mlx-serve/src/sdk/weights/glp.zig:94`, inside the 86-100 range the ADR already cites correctly).
+    - **Change:** say "same model names as mlx-serve".
+
+17. **"Bit for bit" has no reference point in mixed batches (D12, ADR:294).** Bit for bit against what? Batch composition can change the numerics. **Change:** a stock row's output equals the same server's output for that request when the steered rows in the batch are replaced by stock rows.
+
+18. **The tie order is backwards (D8, ADR:243).** "E1 < E2 < E3" calls E1 the simpler rung, but E1 needs generation, two judges and a human audit; E2 needs none. **Change:** E2 < E1 < E3.
+
+19. **The `stance` purpose has no A/B encoding (D2).** `side` allows only `remove`/`keep`, but D5 needs position A against B with a defined orientation. **Change:** use `side: "a" | "b"` for `stance`, with the proposition record defining A.
+
+## Conflicts with owner decisions (reported, not argued)
+
+- **Latest-spec files only, no older copy (D9).** The spec's own Implementations table (2026-12-16) lists:
+  - vLLM and SGLang rejecting v4;
+  - mlx-serve at v1–v2 (v1–v3 at 6cb55125, `glp.zig:94`);
+  - ExLlamaV3, UnbiasedStrata and nanoattention as the only v4 readers, with release status unverified.
+
+  So hf2q-written v4 files can, for now, be loaded essentially only by hf2q. Finding 3's version-by-feature rule stays within the owner decision and limits the effect when no v4 feature is chosen.
+- No other finding above conflicts with an owner decision. Findings 8 and 11 ask the text to deliver the owner's decisions (one engine with every v4 feature; per-request steering) completely.
+
+FAIL
