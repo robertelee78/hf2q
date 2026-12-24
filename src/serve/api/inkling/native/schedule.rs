@@ -34,8 +34,6 @@ struct Active<'v> {
     handle: SlotHandle,
     job: Job,
     images: Vec<ImageSpan>,
-    /// Where a position before the last message is worth keeping.
-    last_message: Option<usize>,
     /// Of the picture that is being read, by its index.
     rows: Option<(usize, MlxBuffer)>,
     decoder: decode::Decode<'v>,
@@ -318,7 +316,6 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let execution =
             recovery.resume_media(target, job.session.as_deref(), &job.req.prompt, &images)?;
         let cached = execution.cached();
-        let last_message = execution.last_message(&job.req.prompt);
         if let Some(ui) = &job.delivery.ui {
             ui.assign_slot(handle.slot_id.0);
             ui.plan(cached, job.req.prompt.len() - cached);
@@ -343,7 +340,6 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 decoder: decode::Decode::new(&job.req, self.vocab),
                 job,
                 images,
-                last_message,
                 rows: None,
                 headers: Vec::new(),
                 cached,
@@ -416,14 +412,8 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
-                    let mut end = span.map_or(prompt.len(), |s| s.start);
-                    if let Some(last) = a.last_message.filter(|&last| before <= last) {
-                        if before == last {
-                            execution.keep_position()?;
-                        } else {
-                            end = end.min(last);
-                        }
-                    }
+                    let end = span.map_or(prompt.len(), |s| s.start);
+                    execution.before_text()?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;

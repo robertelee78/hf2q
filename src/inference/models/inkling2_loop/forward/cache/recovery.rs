@@ -574,6 +574,7 @@ impl Recovery {
             controls: Sha256::digest(bytemuck::cast_slice(ids)).into(),
             media,
             anchor: None,
+            last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
         })
     }
@@ -597,6 +598,7 @@ pub struct Turn<'a, 'd> {
     controls: Hash,
     media: Vec<Stamp>,
     anchor: Option<Anchor>,
+    last_message: Option<usize>,
     pending: Option<Pending>,
 }
 
@@ -644,23 +646,22 @@ impl<'a, 'd> Turn<'a, 'd> {
         self.keep(1)
     }
 
-    /// Where to keep a position before the last message of `prompt`, so that
-    /// it can be changed. An earlier turn has left one already, unless much of
-    /// the conversation is read new.
-    pub(crate) fn last_message(&self, prompt: &[u32]) -> Option<usize> {
-        crate::core::inkling_encoding::last_message(prompt).filter(|&start| {
-            self.session.is_some()
-                && !self.receipt.preserved
-                && start >= self.receipt.cached + trail::STEP
-        })
-    }
-
-    /// Capture the settled position of a new prompt, if it is the first. The
-    /// end of the prompt and its journals must still fit beside it.
-    pub(crate) fn keep_position(&mut self) -> Result<()> {
+    /// Keep the last window border before the last message of a new prompt, so
+    /// that this message can be changed. The end of the prompt and its journals
+    /// must still fit beside it. An earlier turn has left such a position
+    /// already, unless much of the conversation is read new.
+    pub(crate) fn before_text(&mut self) -> Result<()> {
+        let at = self.target.cursor;
+        let near = at..at + self.target.prefill_rows();
+        if at < self.receipt.cached + trail::STEP
+            || !self.last_message.is_some_and(|start| near.contains(&start))
+        {
+            return Ok(());
+        }
         self.keep(3)
     }
 
+    /// Capture the settled position of a new prompt, if it is the first.
     fn keep(&mut self, share: usize) -> Result<()> {
         if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
             return Ok(());
