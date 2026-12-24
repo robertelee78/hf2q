@@ -367,7 +367,11 @@ there automatically; `--text-only` leaves it out. Serving also accepts
 compatible public GGUFs and same-shape fine-tunes, regardless of filename or
 publisher. A compatible projector beside the model is discovered automatically;
 an unusable automatic projector leaves text serving available with one line.
-An explicitly requested unusable projector fails with the reason. Public
+An explicitly requested unusable projector fails with the reason. With a
+projector, users and tools can send PNG, JPEG, WebP and GIF pictures (the first
+frame) as `image_url` data URLs, as many as the context holds. A very large
+picture is scaled down, a phone photo is turned upright as the file says, and a
+damaged file is refused with the reason. Public
 drafters are not loaded while public speculation is unavailable.
 
 Without context settings, ordinary `serve --model FILE` selects the largest
@@ -928,12 +932,12 @@ they never fall back to unconstrained decoding. A non-empty `stop` value is
 currently rejected when an output constraint is active because stripping the
 stop suffix could invalidate otherwise accepted output.
 
-Release qualification covers every enabled text-generation GGUF architecture
-(`gemma4`, `qwen35`, `qwen35moe`, and `deepseek4`) with an exact-artifact r2c
-conformance receipt. Each receipt establishes its recorded checks on the
-pinned qualification artifact and settings; it does not validate every
-supported checkpoint or establish model-specific answer quality. hf2q does
-not link to or invoke r2c—the r2c schemas are revision-bound release test vectors.
+Model qualification covers `gemma4`, `qwen35`, `qwen35moe` and `deepseek41`
+(Flash-1214) with an exact-artifact r2c conformance receipt. Each receipt
+establishes its recorded checks on the pinned qualification artifact and
+settings; it does not validate every supported checkpoint or establish
+model-specific answer quality. hf2q does not link to or invoke r2c—the r2c
+schemas are revision-bound release test vectors.
 
 The structural-tag implementation covers the pinned XGrammar format-node
 vocabulary, including tokenizer-bound token terminals and the exact relaxed
@@ -1018,23 +1022,6 @@ path. This is a candidate prefill optimization until the exact packed hf2q
 hardware gates below prove end-to-end quality and latency; the native
 primitive's focused benchmark is not a substitute.
 
-The calibrated DeepSeek release envelope measures macOS thermal state through
-the four atomic cold receipts, which is the phase that exercises large
-prefill. It does not pause or reorder the agents: cached requests may still
-overlap the cold tail exactly as in the frozen workload. The same live server
-then completes cached unary/SSE, automatic tool choice, and tool-result
-continuation under their unchanged latency and semantic limits. Receipt names
-and hashes bind the thermal boundary; any non-Nominal sample before all four
-cold receipts still fails closed.
-
-`scripts/test_deepseek4_cached_suffix.sh` is the focused Apple-Silicon gate for
-that contract. It overlaps a three-transaction cached tool-result suffix with
-a live SSE decoder, then disconnects a separate cached suffix at transaction
-three and requires bounded stop, one cancellation count, no terminal Done,
-post-cancellation prefix reuse, readiness, and a clean fatal-log delta. Its
-focused receipt complements rather than replaces the unchanged four-agent
-agentic gate.
-
 `scripts/run_deepseek4_matched_peer.sh` is the developer-only same-input
 peer discriminator for the frozen four-agent cold workload. It starts a
 fresh pinned peer for each wave, disables prompt caching, binds binary/model/
@@ -1070,10 +1057,6 @@ resolving published `mlx-native 0.11.2`:
   the long stream at a transaction boundary, and proves exact slot reuse.
 - `scripts/test_qwen36_watchdog_harness_contract.sh` is the model-free negative
   test for the receipt parser.
-- `scripts/test_deepseek4_interactive_overlap.sh` pairs a short decoder with
-  the public 347-tool cold prompt, requires an eight-token interactive quantum
-  before a legacy 2,048-token turn can monopolize the worker, and validates
-  the complete long tool/SSE result under an uninterrupted AC-power window.
 - `scripts/test_agentic_cache_lifecycle.sh` is the unchanged cross-family
   cache gate. Against a fresh Qwen, Gemma, or DeepSeek process it creates a
   long tool conversation, queues an exact retry while the strongest retained
@@ -1085,20 +1068,21 @@ resolving published `mlx-native 0.11.2`:
   used by the explicitly dispatched `Cache lifecycle` workflow. Model
   qualification is separate from publication: neither ordinary CI nor the
   Release workflow depends on this gate (see [Releasing](docs/RELEASING.md)).
-  It consumes the exact signed
-  standalone candidate, runs DeepSeek, Gemma, Qwen, and the Qwen3.8 short/long
-  decode discriminator sequentially under continuous AC and
-  `caffeinate` guards, verifies each GGUF against a protected SHA-256, and
-  emits a source/crate/binary/model-bound qualification manifest for independent
-  verification. Its calibrated four-slot Gemma waves run
-  before the long overlap/lifecycle soak, retain the default latency limits,
-  and bind continuous Nominal/Fair thermal telemetry across every cold, cached,
-  automatic-tool, and tool-result turn; Serious/Critical and invalid telemetry
-  remain outside qualification.
+  It consumes the exact signed standalone candidate and uses it as a user
+  does: Gemma and Qwen3.6 with four agents, cached follow-ups, a restart,
+  cancellation and structured outputs; Qwen3.8 with structured outputs; and
+  Qwen4 and Inkling with one picture, a six-turn omp coding task alone and
+  with four agents, and a restart (`scripts/omp_release_check.py`). It runs
+  them one after another on AC power or in High Power Mode, under `caffeinate`
+  and with the thermal state sampled throughout, verifies each GGUF against a
+  protected SHA-256, and emits a source/crate/binary/model-bound qualification
+  manifest.
   Invoke it with `run` and an executable `CACHE_RELEASE_HOSTQ` queue adapter;
   the workflow reads that adapter from the same-named repository variable.
-  Five separate build tickets precede an immutable plan and twenty-one serial
-  model phases. Every build, model phase, and finalization uses a hostq lease
+  Qwen4 and Inkling need `QWEN4_MODEL` and `INKLING_MODEL`, each with its
+  `_SHA256`, and `OMP_BIN`. A local run skips them when these are unset; the
+  workflow requires them. Three separate build tickets precede an immutable plan
+  and seven serial model phases. Every build, model phase, and finalization uses a hostq lease
   with one 540-second clock started before path resolution or authorization.
   An independent guardian owns preflight (including signature/hash/inventory
   checks), canonical work, cleanup, and evidence sealing; authorization never
@@ -1108,6 +1092,8 @@ resolving published `mlx-native 0.11.2`:
   failed or interrupted attempts cannot be replayed into a passing manifest.
   Schema 3 qualification includes the hidden `.cache-release` ledger and raw
   snapshots. Bounded execution alone does not establish that a workload fits.
+  The same workflow then qualifies DeepSeek with Flash-1214 through
+  `scripts/deepseek41_release_gate.py`.
   An unavailable process/listener inspection or an unkillable owned process
   cannot justify releasing a lease: the guardian reports `STRANDED / FAIL-CLOSED`
   and retains hostq and the driver lock until absence is proven. This exceptional

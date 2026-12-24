@@ -91,9 +91,7 @@ def refusals(api, cfg, card, broken):
     media_refusals(api)
     for parts in ([{'type': 'image'}], [{'type': 'image_url', 'image_url': 'data:image/png;base64,AA=='}],
                   [card['part'], broken],
-                  [card['part']] * (cfg['image_limits']['count'] + 1),
-                  [inline(Image.new('RGB', (2049, 2048)))[0]],
-                  [inline(Image.new('RGB', (1, 81921)))[0]] * 2):
+                  [inline(Image.new('RGB', (8000, cfg['image_limits']['pixels'] // 8000 + 1)))[0]]):
         api.ask([user(parts)], expected=400)
     err = api.ask([visual(OCR, card)], expected=400, max_tokens=cfg['context_length'] - 128)
     check(err['error']['code'] == 'context_length_exceeded', err)
@@ -158,8 +156,8 @@ def bridge(api, first, second):
     messages += [answer, user('Which color is on the left in the tool image? Answer red or blue.')]
     api.exact('continued', messages, second['left'], stream=True, minimum=n, **opts)
     with api.args.schedule.open() as f:
-        reused = [r['index'] for r in map(json.loads, f) if r['id'] == api.ids['continued'] and r.get('reused')]
-    check(reused == [0, 1], ('projection reuse', reused))
+        again = [r for r in map(json.loads, f) if r['id'] == api.ids['continued'] and r['phase'] == 'vision']
+    check(not again, ('pictures of the reused prefix computed again', again))
 
 
 def structured(api, card):
