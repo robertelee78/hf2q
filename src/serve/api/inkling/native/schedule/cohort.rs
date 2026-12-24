@@ -53,10 +53,11 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         for (a, execution, _) in &mut jobs {
             if let Some(tokens) = proof::oracle(&a.job.id, &a.job.req.prompt, a.decoder.generated.len(), proposals)? {
                 execution.target().propose(&tokens)?;
+                a.draft_offered += tokens.len();
             } else {
-                let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
+                let count = a.draft.len().min(proposals);
                 execution.target().propose(&a.draft[..count])?;
-                a.drafting.scheduled(count);
+                a.draft_offered += count;
             }
             a.draft.clear();
         }
@@ -64,13 +65,10 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             .iter_mut()
             .map(|(a, execution, _)| (execution.target(), &a.job.delivery))
             .unzip();
-        let target_start = Instant::now();
         let outcomes = graph::step(&mut targets, &mut |i| {
             deliveries[i].cancelled() || self.stopping.load(Relaxed)
         })?;
-        let target_elapsed = target_start.elapsed();
         for ((mut a, execution, before), outcome) in jobs.into_iter().zip(outcomes) {
-            a.drafting.target(target_elapsed, lanes);
             let mut service = Service::decode(start, before, lanes);
             let row = match outcome {
                 graph::Outcome::Done(row) => Poll::Ready(row),
@@ -85,11 +83,6 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         for handle in group {
             self.follow(handle)?;
-        }
-        for handle in group {
-            if let Some((a, _)) = &mut self.lanes[handle.slot_id.0 as usize].active {
-                a.drafting.finish_window();
-            }
         }
         self.draft(group, writing)
     }
@@ -108,15 +101,11 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         let each = width(writing);
         let mut requests = Vec::with_capacity(active);
-        let mut speeds = Vec::with_capacity(active);
         let mut proof_ids = Vec::with_capacity(active);
         for lane in &mut self.lanes {
             let Some((a, execution)) = &mut lane.active else { continue; };
             let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else { continue; };
-            let count = a.decoder.draft_limit(
-                &a.job.req,
-                a.drafting.limit(each, active),
-            );
+            let count = a.decoder.draft_limit(&a.job.req, each);
             proof_ids.push(a.job.id.clone());
             requests.push(draft::Request {
                 target: execution.target(),
@@ -124,9 +113,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 count,
                 tokens: &mut a.draft,
             });
-            speeds.push(&mut a.drafting);
         }
-        let started = Instant::now();
         if draft::proof::detailed() {
             draft::proof::event(serde_json::json!({"event":"draft_begin","writing":writing,
                 "participants":requests.iter().zip(&proof_ids).map(|(r,id)| {
@@ -149,10 +136,6 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                         "count":r.count,"tokens":r.tokens.len()})
                 }).collect::<Vec<_>>()}));
         }
-        let elapsed = started.elapsed();
-        for (request, speed) in requests.iter().zip(speeds) {
-            speed.drafted(elapsed, request.tokens.len());
-        }
         Ok(())
     }
 
@@ -174,7 +157,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             if std::env::var_os("INK_PROOF_CAPTURE").is_some() {
                 eprintln!("PROOF_ACCEPT {} {} {}", a.job.id, a.decoder.generated.len(), proof::current_window());
             }
-            a.drafting.accepted(start.elapsed());
+            a.draft_accepted += 1;
             a.next = None;
             let service = Service::decode(start, before, 0);
             self.complete(a, execution, Poll::Ready(Some(row)), service)?;

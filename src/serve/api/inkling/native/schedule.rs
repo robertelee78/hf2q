@@ -15,7 +15,6 @@ use std::{io::Write, task::Poll};
 
 mod cohort;
 mod proof;
-mod drafting;
 mod pictures;
 
 // Of a prompt piece, attention, FFN and head count as separate stages even when
@@ -46,7 +45,8 @@ struct Active<'v> {
     next: Option<u32>,
     /// Guessed tokens after `next`.
     draft: Vec<u32>,
-    drafting: drafting::Speed,
+    draft_accepted: usize,
+    draft_offered: usize,
     prefill: Instant,
     decode: Option<Instant>,
     first: Option<f64>,
@@ -171,7 +171,13 @@ impl Active<'_> {
         // Before the client can send the next request.
         let answered = [&job.req.prompt[..], &decoder.generated].concat();
         decoder.vocab.tokenizer.learn(&answered, prompt_tokens);
-        self.drafting.report();
+        if self.draft_offered != 0 {
+            tracing::info!(
+                accepted = self.draft_accepted,
+                offered = self.draft_offered,
+                "Inkling draft"
+            );
+        }
         let record = TokenRecord {
             id: &job.id,
             stage: finish_reason,
@@ -370,7 +376,8 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 pending: false,
                 next: None,
                 draft: Vec::new(),
-                drafting: Default::default(),
+                draft_accepted: 0,
+                draft_offered: 0,
                 prefill: Instant::now(),
                 decode: None,
                 first: None,
@@ -559,12 +566,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             )?;
         }
         if finished {
-            let (accepted, offered) = a.drafting.proof_totals();
+            let (accepted, offered) = (a.draft_accepted, a.draft_offered);
             draft::proof::event(json!({"event":"retire","id":a.job.id,
                 "slot":handle.slot_id.0,"generation":handle.generation,
                 "cancelled":cancelled,"failed":failed,"publish":a.publish,
                 "state":execution.target().optional_proof_state(),
-                "emitted_tokens":a.decoder.generated.len(),"accepted":accepted,"offered":offered,
+                "emitted_tokens":a.decoder.generated.len(),"accepted":accepted,"offered":offered,"guard_present":false,
                 "decode_seconds":a.decode.map(|d|d.elapsed().as_secs_f64()),
                 "first_semantic_ms":a.first}));
             let (target, recovery) =

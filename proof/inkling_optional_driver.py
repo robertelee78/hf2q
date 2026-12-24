@@ -378,6 +378,7 @@ def guard(args):
                 response = server.ask(prompt, session='measure')
                 require(response['finish'] == 'length', f'{label}: not fixed length')
                 receipt = server.await_event(lambda e: e.get('event') == 'retire' and e.get('id') == response['id'])
+                require(receipt.get('guard_present', True), 'guard is absent from this binary; use the retained guarded baseline')
                 require(receipt['emitted_tokens'] == args.tokens, f'{label}: emitted budget differs')
                 require(receipt['offered'] > 0, f'{label}: no actual draft offers; guard comparison is unqualified')
                 if reference is None:
