@@ -413,22 +413,26 @@ pub(super) fn reserve_public(
                 }
                 Ok(())
             };
-            let fit_rows = |projector, rows| -> Result<(Plan, Option<String>)> {
-                let build = |capacity, slots| -> Result<Plan> {
-                    let mut plan = Plan::public_from_bank(
-                        preflight.bank,
-                        capacity,
-                        slots,
-                        live.page,
-                        request.queue,
-                        projector,
-                        rows,
-                    )?;
-                    if has_glp {
-                        plan.add_glp()?;
-                    }
-                    Ok(plan)
-                };
+            let build = |projector, rows, drafter, capacity, slots| -> Result<Plan> {
+                let mut plan = Plan::public_from_bank(
+                    preflight.bank,
+                    capacity,
+                    slots,
+                    live.page,
+                    request.queue,
+                    projector,
+                    rows,
+                )?;
+                if has_glp {
+                    plan.add_glp()?;
+                }
+                if let Some(resources) = drafter {
+                    plan.add_drafter(resources)?;
+                }
+                Ok(plan)
+            };
+            let fit_rows = |projector, rows, drafter| -> Result<(Plan, Option<String>)> {
+                let build = |capacity, slots| build(projector, rows, drafter, capacity, slots);
                 let requested = build(request.capacity, request.slots)?;
                 let constraint = match check(&requested) {
                     Ok(()) => return Ok((requested, None)),
@@ -479,12 +483,12 @@ pub(super) fn reserve_public(
             // smaller machine gets a narrower tile instead of a refusal.
             let fit = |projector| -> Result<(Plan, Option<String>)> {
                 if !wide {
-                    return fit_rows(projector, None);
+                    return fit_rows(projector, None, None);
                 }
                 let [wider @ .., narrow] = super::Target::WIDE_ROWS;
-                let base = fit_rows(projector, Some(narrow))?;
+                let base = fit_rows(projector, Some(narrow), None)?;
                 for rows in wider {
-                    if let Ok(fitted) = fit_rows(projector, Some(rows)) {
+                    if let Ok(fitted) = fit_rows(projector, Some(rows), None) {
                         if fitted.0.slots == base.0.slots
                             && fitted.0.capacity >= base.0.capacity.min(priority)
                         {
@@ -494,17 +498,29 @@ pub(super) fn reserve_public(
                 }
                 Ok(base)
             };
-            let ((mut plan, constraint), selected_projector) = match fit(projector) {
+            let ((mut plan, mut constraint), selected_projector) = match fit(projector) {
                 Ok(fitted) => (fitted, projector.is_some()),
                 // Retain an automatic projector whenever a usable shape fits.
                 // Drop it only before refusing the floor, never after placement.
                 Err(_) if automatic_projector && projector.is_some() => (fit(None)?, false),
                 Err(error) => return Err(error),
             };
-            let drafter_constraint = match preflight.drafter {
-                Some(resources) => plan.try_drafter(resources, check)?,
-                None => None,
-            };
+            // The drafter takes memory by the same rule: it may shorten the
+            // implicit context down to the long-context priority, but costs
+            // neither a slot nor the prompt tile.
+            let mut drafter_constraint = None;
+            if preflight.drafter.is_some() {
+                let projector = projector.filter(|_| selected_projector);
+                let rows = plan.wide.then_some(plan.prompt_rows);
+                let shortest = plan.capacity.min(priority);
+                let least = build(projector, rows, preflight.drafter, shortest, plan.slots)?;
+                match check(&least) {
+                    Ok(()) => {
+                        (plan, constraint) = fit_rows(projector, rows, preflight.drafter)?;
+                    }
+                    Err(error) => drafter_constraint = Some(error.to_string()),
+                }
+            }
             if let Some(reason) = &drafter_constraint {
                 ensure!(
                     !preflight.drafter_required,
