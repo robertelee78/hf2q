@@ -3802,7 +3802,7 @@ How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carrie
 - **Matches**: otherwise, when at most 3 values in 25,000 are off their nearest level; or when such values appear in at least 95% of the matrices, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value changed, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
 - **Close**: everything else near the original, such as many low-bit files and light fine-tunes.
 - **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices.
-- What it cannot see: a file is called a match when all compared tensors are equal to the original within the rounding of their storage type. Changes only in tensors or rows that are not compared (experts, norms, routers, embeddings and rows outside the sample), and changes smaller than the rounding step, are not seen. Such a file is reported as a match.
+- What it cannot see: a file is called a match when all compared tensors are equal to the original within the rounding of their storage type. Changes only in tensors or rows that are not compared (experts, norms, routers, embeddings and rows outside the sample), and changes smaller than the rounding step, are not seen: such a file gets the same result as the original in the same storage types, which can be a match.
 
 Survey behind the limits (2026-12-23, samples read from published files):
 
@@ -3828,7 +3828,7 @@ The check runs on every load, on the model file the engine opened, and the engin
 Acceptance:
 
 - A renamed vanilla file and third-party files of at least two quantizations of the same checkpoint match.
-- A fine-tune that changes the compared tensors by more than the limits above allow is reported as different or close, never as a match. A fine-tune that changes only tensors the check does not compare is not seen and is reported as a match. (Changed 2026-12-23: the earlier text ruled this out, which a check that reads a sample cannot promise.) The startup line says what was compared, and never "verified" for more than that.
+- A fine-tune that changes the compared tensors by more than the limits above allow is reported as different or close, never as a match. A fine-tune that changes only tensors the check does not compare is not seen: it gets the same result as the original in the same storage types, which can be a match. (Changed 2026-12-23: the earlier text ruled this out, which a check that reads a sample cannot promise.) The startup line says what was compared, and never "verified" for more than that.
 - No result stops ordinary loading. "Differs" and "cannot tell" do not choose a GLP file. Bare `--glp` then stops with one line saying how to name a file explicitly; it does not steer silently.
 - No hf2q receipt or `general.name` is needed.
 
@@ -3846,7 +3846,7 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: Bare `--glp` always uses a file hf2q has tested, and a user can point `--glp` at any file or URL.
 
-Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused. Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
+Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused when the weights match one hf2q knows, and otherwise gets the warning. Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
 
 Acceptance:
 
