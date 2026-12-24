@@ -32313,7 +32313,7 @@ pub fn render_chat_prompt(
 /// Decision 4). `enable_thinking` is deliberately absent: kwargs may
 /// override it (peer parity) — the merge order below makes kwargs
 /// win every collision that survives this validation.
-const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
+pub(super) const RESERVED_TEMPLATE_KWARGS: &[&str] = &[
     "messages",
     "tools",
     "add_generation_prompt",
