@@ -784,7 +784,7 @@ fn a_checkpoint_the_adapter_check_does_not_bind_is_not_used() {
     let auto = decided(&qwen38(), &[], &store).expect("auto never fails");
     assert_prior_route(&auto, &[]);
     assert!(
-        auto.reason.contains("does not bind to this target"),
+        auto.reason.contains("does not fit this model"),
         "{}",
         auto.reason
     );
