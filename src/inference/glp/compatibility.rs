@@ -76,12 +76,7 @@ impl CheckpointIdentity {
         if let Some(name) = identity.name.as_deref().filter(|name| name.contains('/')) {
             let reference = HfModelReference::parse(name, None)
                 .context("invalid repository-qualified base model name")?;
-            if let Some(repository) = identity.repository.as_deref() {
-                if !repository.eq_ignore_ascii_case(reference.repo_id()) {
-                    bail!("base model name and repo_url declare different repositories");
-                }
-            }
-            identity.repository = Some(reference.repo_id().to_owned());
+            identity.repository.get_or_insert_with(|| reference.repo_id().to_owned());
         }
         if let (Some(name), Some(repository)) = (&identity.name, &identity.repository) {
             if normalize_name(name.rsplit('/').next().unwrap_or(name))

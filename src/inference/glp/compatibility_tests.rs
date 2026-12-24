@@ -83,7 +83,7 @@ fn repo_url_and_commit_survive_metadata_read() {
 #[test]
 fn inconsistent_identity_or_wrong_metadata_type_is_rejected() {
     let mut map = metadata(&[
-        ("general.base_model.0.name", "other/Example-Model"),
+        ("general.base_model.0.name", "example/Other-Model"),
         (
             "general.base_model.0.repo_url",
             "https://huggingface.co/example/Example-Model",
