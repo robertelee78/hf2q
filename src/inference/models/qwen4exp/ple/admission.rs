@@ -1,4 +1,3 @@
-use super::super::cache::Precision;
 use super::{Descriptor, HEADS, TAIL};
 use anyhow::{ensure, Result};
 use mlx_native::MlxDevice;
@@ -101,7 +100,6 @@ pub struct Envelope {
     pub budget: Budget,
     pub tokens: usize,
     pub boundaries: usize,
-    pub precision: Precision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -138,7 +136,6 @@ impl Descriptor {
         let Envelope {
             tokens,
             boundaries,
-            precision,
             budget,
         } = envelope;
         ensure!(
@@ -149,7 +146,7 @@ impl Descriptor {
         // Widened rows on the graph side, stored rows on the file side.
         let row = self.width * 2;
         let stored = self.table.row_bytes;
-        let history_bytes = 4 * self.embedding_width() * TAIL * precision.dtype().size_of();
+        let history_bytes = 4 * self.embedding_width() * TAIL * size_of::<f32>();
         let pending_history_bytes = history_bytes * boundaries;
         let hashes = tokens * HEADS * 8;
         let selected = tokens * HEADS * row;

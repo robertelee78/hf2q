@@ -7034,6 +7034,13 @@ pub fn drain_loaded_models_to_disk(
 
 /// Graceful-shutdown signal handler: wait for Ctrl-C or SIGTERM (Decision #17).
 async fn shutdown_signal() {
+    let name = asked_to_stop().await;
+    tracing::info!("received {name}, shutting down");
+    tokio::spawn(quit_when_asked_again());
+}
+
+/// Returns the name of the signal.
+pub(crate) async fn asked_to_stop() -> &'static str {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -7047,9 +7054,19 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! {
-        _ = ctrl_c => tracing::info!("received SIGINT, shutting down"),
-        _ = terminate => tracing::info!("received SIGTERM, shutting down"),
+        _ = ctrl_c => "SIGINT",
+        _ = terminate => "SIGTERM",
     }
+}
+
+/// The first request to stop finishes running answers and saves; a second one
+/// ends the process at once. Within a second it is taken for the same one: a
+/// terminal and a parent process may both send it.
+pub(crate) async fn quit_when_asked_again() {
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    asked_to_stop().await;
+    // SAFETY: only ends the process. What is on disk survives a kill.
+    unsafe { libc::_exit(130) }
 }
 
 /// Run the `cache` subcommand (ADR-005 Phase 3 iter-205, AC line 5351).

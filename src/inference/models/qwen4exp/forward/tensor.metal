@@ -5,13 +5,34 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // Kernels for the matrix units of newer GPUs. Without them the graph uses
-// the ones in graph.metal.
+// the ones in graph.metal, or those of mlx-native for a product.
 struct Params { uint rows, a, b, c; };
 
 constant uint LIST = 2056;
 // Below every score; closed cells are far below that again. The compiler may
 // assume that nothing is infinite, and differences of these stay finite.
 constant float LOWEST = -FLT_MAX / 4;
+
+// Many rows times a BF16 matrix. The rows stay F32: rounded to BF16 as well,
+// they lose so much that a prompt picks other experts than row by row.
+// a: width of a row. b: rows of the matrix.
+kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+                             device const float *x [[buffer(2)]], device float *y [[buffer(3)]],
+                             uint2 g [[threadgroup_position_in_grid]]) {
+    constexpr int M = 64, N = 128;
+    const uint col = g.x * M, row = g.y * N;
+    const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
+    typedef dextents<int, 2> Size;
+    typedef array<int, 2> Step;
+    tensor<device bfloat, Size, tensor_inline> a(const_cast<device bfloat *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
+    tensor<device float, Size, tensor_inline> b(const_cast<device float *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
+    matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, true,
+                                 matmul2d_descriptor::mode::multiply),
+             execution_simdgroups<4>> product;
+    auto c = product.template get_destination_cooperative_tensor<decltype(b), decltype(a), float>();
+    product.run(b, a, c);
+    c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
+}
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 // Eight query heads of four rows against 64 keys of one key head at a time,

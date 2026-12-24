@@ -123,7 +123,7 @@ fn check(stop: &AtomicBool) -> Result<()> {
 }
 
 fn bytes_of(b: &B, first: usize, n: usize) -> Result<&[u8]> {
-    Ok(bytemuck::cast_slice(&b.as_logical_slice::<u16>()?[first..first + n]))
+    Ok(bytemuck::cast_slice(&b.as_logical_slice::<f32>()?[first..first + n]))
 }
 
 /// The token of `near` with the largest exact score, the first among equals.

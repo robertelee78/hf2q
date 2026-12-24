@@ -129,6 +129,7 @@ impl Gemma4SlotSpills {
                         &entry.payload.retained,
                         entry.payload.anchor.as_ref(),
                         pictures,
+                        Some(prompt_tokens),
                     );
                     (index, retained, anchor)
                 }),
@@ -155,7 +156,18 @@ pub(super) fn gemma4_resume_candidate<'a>(
     retained: &'a [u32],
     anchor: Option<&'a Gemma4PromptAnchor>,
     pictures: &PromptPictures,
+    earlier_for: Option<&[u32]>,
 ) -> (&'a [u32], Option<&'a [u32]>) {
+    // An earlier state serves this prompt if at least half of the conversation
+    // stays: agents that share only a system prompt keep their own slots.
+    if let (Some(anchor), Some(prompt)) = (anchor, earlier_for) {
+        if let Some((_, tokens)) = anchor
+            .earlier_for(prompt, pictures)
+            .filter(|&(_, tokens)| 2 * tokens >= retained.len().max(anchor.prompt_tokens.len()))
+        {
+            return (&[], Some(&anchor.prompt_tokens[..tokens]));
+        }
+    }
     // The list covers the rows after the anchor too.
     let fits = |rows: usize| anchor.is_some_and(|a| a.pictures.same_before(pictures, rows));
     (
@@ -190,7 +202,8 @@ fn ledger_bytes(retained: &[u32], anchor: Option<&Gemma4PromptAnchor>) -> usize 
     let token = std::mem::size_of::<u32>();
     retained.len() * token
         + anchor.map_or(0, |anchor| {
-            anchor.prompt_tokens.len() * token + anchor.kv.total_bytes()
+            anchor.prompt_tokens.len() * token
+                + anchor.earlier.iter().chain([&anchor.kv]).map(|kv| kv.total_bytes()).sum::<usize>()
         })
 }
 
