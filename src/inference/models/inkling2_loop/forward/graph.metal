@@ -188,8 +188,27 @@ kernel void inkling_graph_forget(
     if (ig_bad(drop) || ig_bad(add)) ig_flag(status, 1u << 8);
 }
 
+// Sums over the row of N values at once: thread layout and order of ig_group.
+template<uint N> inline void ig_groups(thread float (&v)[N], threadgroup float *t, uint tid) {
+    for (uint j = 0; j < N; ++j) {
+        const float s = simd_sum(v[j]);
+        if (tid % 32 == 0) t[j * 8 + tid / 32] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < N; ++j) v[j] = simd_sum(tid % 32 < 8 ? t[j * 8 + tid % 32] : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+template<uint N> inline void ig_scales(thread float (&v)[N], threadgroup float *t, uint tid) {
+    ig_groups<N>(v, t, tid);
+    for (uint j = 0; j < N; ++j) v[j] = precise::rsqrt(v[j] / float(IG_W) + 1e-6f) + ig_fault(v[j]);
+}
+// Nine values of a row, for one of 256 threads.
+#define IG_LOAD(to, from) for (uint i = 0; i < 9; ++i) to[i] = (from)[i * 256 + tid]
+
 // The input of one path of a half visit: blend of the earlier blocks, or the
-// gated state, then the learned RMS norm. Outputs are path-major.
+// gated state, then the learned RMS norm. Outputs are path-major. The sums are
+// those of ig_mix, but all planes are loaded at once, also those beyond
+// `sources`, and share the barriers. One by one would take twice as long.
 kernel void inkling_graph_depth(
         constant InkDepth &p [[buffer(0)]],
         device const float *s0 [[buffer(1)]], device const float *s1 [[buffer(2)]],
@@ -201,22 +220,56 @@ kernel void inkling_graph_depth(
         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
     const uint path = g.x, at = g.y * IG_W, to = (path * p.rows + g.y) * IG_W;
-    threadgroup float t[8];
-    float x[9];
+    threadgroup float t[40];
+    float x[9], w[9];
+    device const bfloat *norm = path == 0 ? n0 : path == 1 ? n1 : n2;
+    IG_LOAD(w, norm);
     if (p.sources && !p.gated) {
-        device const float *planes[5] = {s0, s1, s2, s3, s4};
-        ig_mix(planes, p.sources, at, query + min(path, p.queries - 1) * IG_W, t, tid, x);
+        const uint n = p.sources;
+        float y[5][9], q[9], s[5], score[5];
+        device const float *ask = query + min(path, p.queries - 1) * IG_W;
+        IG_LOAD(q, ask);
+        IG_LOAD(y[0], s0 + at);
+        IG_LOAD(y[1], s1 + at);
+        IG_LOAD(y[2], s2 + at);
+        IG_LOAD(y[3], s3 + at);
+        IG_LOAD(y[4], s4 + at);
+        for (uint j = 0; j < 5; ++j) {
+            s[j] = 0;
+            for (uint i = 0; i < 9; ++i) s[j] += y[j][i] * y[j][i];
+        }
+        ig_scales<5>(s, t, tid);
+        for (uint j = 0; j < 5; ++j) {
+            score[j] = 0;
+            for (uint i = 0; i < 9; ++i) {
+                y[j][i] *= s[j];
+                score[j] += q[i] * y[j][i];
+            }
+        }
+        ig_groups<5>(score, t, tid);
+        float peak = -INFINITY, sum = 0;
+        for (uint j = 0; j < 5; ++j) if (j < n) {
+            score[j] += ig_fault(score[j]);
+            peak = max(peak, score[j]);
+        }
+        for (uint j = 0; j < 5; ++j) if (j < n) {
+            score[j] = precise::exp((score[j] - peak) * (1.0f / 48.0f));
+            sum += score[j];
+        }
+        for (uint i = 0; i < 9; ++i) {
+            x[i] = 0;
+            for (uint j = 0; j < 5; ++j) if (j < n) x[i] = fma(score[j] / sum, y[j][i], x[i]);
+        }
     } else {
-        for (uint i = 0; i < 9; ++i) x[i] = s0[(p.gated ? to : at) + i * 256 + tid];
+        IG_LOAD(x, s0 + (p.gated ? to : at));
     }
     bool bad = false;
-    float squares = 0;
-    for (uint i = 0; i < 9; ++i) squares += x[i] * x[i];
-    const float scale = ig_scale(squares, t, tid);
-    device const bfloat *norm = path == 0 ? n0 : path == 1 ? n1 : n2;
+    float squares[1] = {0};
+    for (uint i = 0; i < 9; ++i) squares[0] += x[i] * x[i];
+    ig_scales<1>(squares, t, tid);
     for (uint i = 0; i < 9; ++i) {
         const uint c = i * 256 + tid;
-        const float y = ig_b((x[i] * scale) * float(norm[c]));
+        const float y = ig_b((x[i] * squares[0]) * w[i]);
         bad |= ig_bad(y);
         if (p.narrow) ((device bfloat *)dest)[to + c] = bfloat(y);
         else ((device float *)dest)[to + c] = y;
@@ -255,16 +308,22 @@ kernel void inkling_graph_query(
 inline float ig_conv(uint pos, uint c, uint width, float now, device const bfloat *history,
                      device const float *raw, uint back,
                      device const bfloat *taps, device const float *coeff) {
-    const uint n = min(4u, pos + 1);
-    float sum = 0;
-    for (uint j = 0; j < n; ++j) {
-        const uint lag = coeff ? j : n - j - 1;
+    // All four are loaded at once; those before the start count for nothing.
+    float x[4], w[4];
+    for (uint lag = 0; lag < 4; ++lag) {
         const float sample = lag == 0 ? now
             : lag <= back ? ig_b(*(raw + c - lag * width))
             : float(history[((pos - lag) & 3) * width + c]);
         float tap = float(taps[(coeff ? lag : 3 - lag) * width + c]);
         if (coeff) tap += ig_b(coeff[(c / 128) * 4 + lag]);
-        sum += tap * sample;
+        x[lag] = sample;
+        w[lag] = tap;
+    }
+    float sum = 0;
+    if (coeff) {
+        for (uint lag = 0; lag < 4; ++lag) if (lag <= pos) sum += w[lag] * x[lag];
+    } else {
+        for (uint lag = 4; lag-- > 0;) if (lag <= pos) sum += w[lag] * x[lag];
     }
     return ig_b((sum + now) / (coeff ? 3.0f : 2.2360679775f));
 }
@@ -532,12 +591,30 @@ kernel void inkling_graph_fold(
     if (parts == 1) return;
     const uint head = g.y * 24 + g.x;
     device const float *part = scratch + ulong(head) * IG_PARTS * 130;
-    float peak = -INFINITY, total = 0, pv = 0;
-    for (uint i = 0; i < parts; ++i) peak = max(peak, part[i * 130]);
-    for (uint i = 0; i < parts; ++i) {
-        const float weight = precise::exp(part[i * 130] - peak);
-        total += weight * part[i * 130 + 1];
-        pv += weight * part[i * 130 + 2 + tid];
+    // Every thread has the peak of one part, and then sums all of them.
+    threadgroup float peaks[4];
+    threadgroup float weights[IG_PARTS];
+    const float own = tid < parts ? part[tid * 130] : -INFINITY;
+    const float group = simd_max(own);
+    if (tid % 32 == 0) peaks[tid / 32] = group;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float peak = max(max(peaks[0], peaks[1]), max(peaks[2], peaks[3]));
+    weights[tid] = precise::exp(own - peak);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0, pv = 0;
+    constexpr uint run = 16; // parts that a thread loads at once
+    for (uint i = 0; i < parts; i += run) {
+        float w[run], a[run], b[run];
+        for (uint j = 0; j < run; ++j) {
+            const uint k = min(i + j, parts - 1);
+            w[j] = weights[k];
+            a[j] = part[k * 130 + 1];
+            b[j] = part[k * 130 + 2 + tid];
+        }
+        for (uint j = 0; j < run; ++j) if (i + j < parts) {
+            total += w[j] * a[j];
+            pv += w[j] * b[j];
+        }
     }
     out[head * 128 + tid] = ig_gate(pv / total, gate[head * 128 + tid]);
 }

@@ -483,6 +483,17 @@ Experts of a few rows: for NVFP4 banks, the picks, both input halves and the act
 
 Local attention while writing: the weighted sum over a window of 1,024 keys has a kernel of its own that loads 16 keys at a time, where the earlier one waited for every key. The sums keep their terms and order, so the bits are the same: 225 stand-alone windows with and without rows of the same step, and the answers to the 13 recorded requests. The kernel went from 39 to 12 us, 40 times per step on an M5 Ultra. Without a drafter (public NVFP4 file, average over each answer) one conversation went from 12.0 to 10.7 ms per token at 1K context, from 12.4 to 11.0 at 10K and from 15.7 to 13.8 at 61K; four went from 18.5 to 17.1, from 20.7 to 19.4 and from 29.3 to 28.0.
 
+Three more kernels of the writing step load all their values at once with equal bits: the fold of a long history's parts (63 to 8 us at 60K and more), the blend before each half visit (about 8 to 4 us) and the short convolutions. With them, on the same prompts and an M5 Ultra without a drafter, average ms per token:
+
+| Context | hf2q, one | mlx-serve 26.12.2, one | hf2q, four | mlx-serve 26.12.2, four |
+|---|---:|---:|---:|---:|
+| 1K | 10.1 | 10.9-11.2 | 16.4-17.0 | 20.9-23.3 |
+| 10K | 10.3 | 11.3 | 18.6-18.7 | 21.8-23.2 |
+| 61K | 12.9 | 13.4-13.5 | 26.6-27.1 | 28.8-30.8 |
+| 87K | 13.7 | 13.9-14.0 | 30.8-31.0 | 32.3-34.9 |
+
+hf2q ran the public NVFP4 file, mlx-serve the published checkpoint with NVFP4 experts and BF16 projections. Each cell is two answers of up to 200 tokens per conversation on one prompt per conversation.
+
 Draft width: one conversation that writes alone checks three guesses beside its next token; several check none. Measured with 13 recorded coding requests at 77K to 86K context and the kernel above (public NVFP4 file, matched drafter, greedy, writing time only), without a guess, with two and with three: 54.3, 77.3 and 79.3 tokens per second on an M5 Ultra, against 70.2 with two guesses and the earlier kernels; 56.1, 83.5 and 89.6 on an M5 Max with shorter prompts. Four agents with one guess each: 11 to 23% slower in all 13 answers on the M5 Ultra at 77K to 81K; on the M5 Max 28.0 against 27.0 tokens per second each, and the whole job took as long. The answers were the same at every width. At long context the limit was the arithmetic of global attention, about 5 ms for each row at 87K; the next paragraph removes it.
 
 Global attention while writing: on a GPU with the Metal tensor API, one group reads a part of a conversation's history once for all its rows and for the three heads that share keys. It works in blocks of 8 rows by 32 keys. The blocks lie at the same places whatever the window holds; unfilled rows get no weight, and blocks that reach the window's own rows are put together first. So a row gets the bits it gets alone: equal in 4,080 stand-alone cases with every fill, every place and ten history lengths from 3 to 139,000. The weights stay F32; rounding them to BF16 made the kernel's result differ from the previous kernel by 0.27% instead of 0.02% at 87K. The way of the blocks follows mlx-serve's published kernel; the tensor calls follow Apple's header `MPPTensorOpsMatMul2d.h`, and the layout of cooperative tensors is only read through its accessors. A Mac without the tensor API, or where the kernel does not build, keeps the previous kernel. Reading prompts is unchanged. Last bits differ from the previous kernel, so texts can differ from earlier builds.
