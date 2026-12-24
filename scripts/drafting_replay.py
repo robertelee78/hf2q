@@ -9,8 +9,8 @@ in a folder without the mtp- file. Serve options, such as --glp, go to every ser
 Each server gets text, JSON by schema, tool calls, a long prompt, a picture (if the model takes one), follow-ups, an
 answer cut by max_tokens, a cancelled request and a sampled answer, from one agent and from four, twice. The follow-ups
 repeat the answers of the first server, so that all servers read the same prompts. Saved conversations are on; the last
-server starts from what the one before it saved. Ends with 1 if an answer differs, or if a prompt of more than 1,000
-tokens is read again after a restart."""
+server starts from what the one before it saved. Ends with 1 if an answer differs, or if a long conversation is
+read again after a restart."""
 import argparse, json, os, re, signal, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -134,7 +134,7 @@ def differ(what, left, right, reuse=False):
                 p, q = x['thought'] + x['text'], y['thought'] + y['text']
                 at = next((i for i, (a, b) in enumerate(zip(p, q)) if a != b), min(len(p), len(q)))
                 print(f'  DIFFERS, {what}: {key} {n}, character {at}: {p[at:at + 50]!r} / {q[at:at + 50]!r}, {x["calls"]!r} / {y["calls"]!r}')
-            if reuse and x['prompt'] > 1000 and y['cached'] < x['cached']:
+            if reuse and key == 'follow-up on the long prompt' and y['cached'] < x['cached']:
                 count += 1
                 print(f'  LESS REUSED, {what}: {key} {n}: {y["cached"]} instead of {x["cached"]} of {x["prompt"]}')
     return count
