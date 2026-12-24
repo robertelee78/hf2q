@@ -252,9 +252,8 @@ impl Conversations {
         mut rows: impl FnMut(&mut T, Range<usize>, &[u8]) -> Result<()>,
     ) -> Result<T> {
         let refused = Cell::new(false);
-        let start = |ledger: &Ledger, body: &[u8]| {
-            start(ledger, body).inspect_err(|_| refused.set(true))
-        };
+        let start =
+            |ledger: &Ledger, body: &[u8]| start(ledger, body).inspect_err(|_| refused.set(true));
         let rows = |state: &mut T, range: Range<usize>, bytes: &[u8]| {
             rows(state, range, bytes).inspect_err(|_| refused.set(true))
         };
@@ -386,11 +385,11 @@ impl Store {
             head.body > 0 && meta.len() == file.stream_position()? + head.body,
             "incomplete"
         );
-        let rows = self
-            .open(&name(id, "rows"), OFlags::RDONLY)?
-            .metadata()?
-            .len();
-        ensure!(rows >= size(&head.chunks), "incomplete");
+        let file = self.open(&name(id, "rows"), OFlags::RDWR)?;
+        let rows = size(&head.chunks);
+        ensure!(file.metadata()?.len() >= rows, "incomplete");
+        // Rows from after the last end.
+        file.set_len(rows)?;
         Ok(Some(Saved {
             head: Arc::new(head),
             bytes: meta.len() + rows,
@@ -568,7 +567,7 @@ impl Store {
         let saved = lock(&self.saved);
         let older = saved
             .iter()
-            .filter(|&(&old, s)| old != id && continued(&s.head.ledger));
+            .filter(|&(&old, s)| old != id && !s.refused && continued(&s.head.ledger));
         older.map(|(&old, _)| old).collect()
     }
 
