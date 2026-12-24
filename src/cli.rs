@@ -1853,6 +1853,9 @@ pub struct ServeBehaviorArgs {
     /// Default thinking-token budget. Overrides the loaded family's
     /// built-in (Qwen 2048 per ADR-062 D1); `0` disables the default, and
     /// an explicit request value always wins.
+    /// With thinking off, Inkling still writes a short thought, because it
+    /// ignores tool requests without one; a request can forbid it with
+    /// `thinking_token_budget: 0`.
     #[arg(long, value_name = "TOKENS")]
     pub default_thinking_token_budget: Option<u32>,
 

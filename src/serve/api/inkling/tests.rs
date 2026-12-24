@@ -196,6 +196,7 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
     for effort in ["none", "minimal"] {
         let mut body = history.clone();
         body["reasoning_effort"] = json!(effort);
+        body["thinking_token_budget"] = json!(0);
         let mut req = prepare(body).unwrap();
         let mut decoder = decode::Decode::new(&req, &vocab);
         let mut calls = Vec::new();

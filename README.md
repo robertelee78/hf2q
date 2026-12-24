@@ -371,7 +371,9 @@ An explicitly requested unusable projector fails with the reason. With a
 projector, users and tools can send PNG, JPEG, WebP and GIF pictures (the first
 frame) as `image_url` data URLs, as many as the context holds. A very large
 picture is scaled down, a phone photo is turned upright as the file says, and a
-damaged file is refused with the reason. Public
+damaged file is refused with the reason. With thinking turned off, Inkling still
+writes a short thought before it answers, because without it the model often
+ignores a tool request; `"thinking_token_budget": 0` turns that off too. Public
 drafters are not loaded while public speculation is unavailable.
 
 Without context settings, ordinary `serve --model FILE` selects the largest
