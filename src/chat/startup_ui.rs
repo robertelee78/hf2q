@@ -545,7 +545,11 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 self.last_download_line_state = None;
             }
             let status = self.activity_status(Instant::now());
-            writeln!(self.output, "{} ({status})", event.render())?;
+            if status.is_empty() {
+                writeln!(self.output, "{}", event.render())?;
+            } else {
+                writeln!(self.output, "{} ({})", event.render(), status.join("; "))?;
+            }
             self.output.flush()?;
             return Ok(());
         };
@@ -836,7 +840,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
         };
     }
 
-    fn activity_status(&self, now: Instant) -> String {
+    fn activity_status(&self, now: Instant) -> Vec<String> {
         let mut known: Vec<String> = self.file_check_eta().into_iter().collect();
         if self.timing_known {
             known.push(format!(
@@ -850,7 +854,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 format_duration(now.duration_since(last))
             ));
         }
-        known.iter().map(|part| format!("{part}; ")).collect()
+        known
     }
 
     /// Only file checks have uniform work, so only they get an estimate. It
@@ -878,7 +882,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
         let Some(bar) = self.bar.as_ref() else { return };
         let Some(event) = self.current_event.as_ref() else {
             bar.set_style(spinner_style(self.use_color));
-            bar.set_prefix("Preparing the model");
+            bar.set_prefix("Still preparing the model");
             bar.set_message(format!(
                 "({} so far)",
                 format_duration(now.saturating_duration_since(self.started))
@@ -948,7 +952,6 @@ impl<'a, W: Write> StartupUi<'a, W> {
     fn heartbeat_at(&mut self, elapsed: Duration, now: Instant) -> Result<()> {
         // A liveness tick only reads clocks. It never changes stage start,
         // completed work, or the timestamp of the last actual producer update.
-        let status = self.activity_status(now);
         if self.bar.is_some() {
             self.update_live_row(now);
         } else if self.current_event.is_none() {
@@ -959,12 +962,13 @@ impl<'a, W: Write> StartupUi<'a, W> {
             )?;
             self.output.flush()?;
         } else {
+            let mut status = self.activity_status(now);
+            status.push(format!("startup {} elapsed", format_duration(elapsed)));
             writeln!(
                 self.output,
-                "still {} ({}startup {} elapsed)",
+                "still {} ({})",
                 self.current_detail,
-                status,
-                format_duration(elapsed)
+                status.join("; ")
             )?;
             self.output.flush()?;
         }

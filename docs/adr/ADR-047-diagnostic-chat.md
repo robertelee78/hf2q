@@ -536,7 +536,8 @@ work has not reached a terminal state.
 ADR-066 L7 extends the existing typed startup channel; it does not replace the
 ownership, bounded transport, readiness or redaction contracts below. Direct
 serve and owned chat MUST show the actual load/warmup stage and measured work
-where available. An unknown total or remaining time stays explicit. Stage
+where available. An unknown total or remaining time is left out, never
+guessed (2026-12-23). Stage
 elapsed time and age since the last real progress event MUST remain distinct
 from liveness/heartbeat ticks; a spinner is not evidence that work advanced.
 The producer reports real loader/companion/kernel boundaries, not guessed
