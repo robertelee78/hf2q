@@ -213,7 +213,7 @@ pub(crate) fn convert_public(
     };
     match drafter() {
         Ok(Some(member)) => members.push(member),
-        Ok(None) => eprintln!("hf2q convert: the source has no drafter (mtp.safetensors); converting the model without one"),
+        Ok(None) => eprintln!("hf2q convert: no usable drafter in the source; converting the model without one"),
         Err(error) => eprintln!("hf2q convert: the drafter is left out: {error:#}"),
     }
     members.push(Member::new(
