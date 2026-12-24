@@ -3882,7 +3882,7 @@ Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-con
 | Tool calls and tool results (Q4_K_M and NVFP4) | 4 and 4 of 4 | 4 and 4 of 4 |
 | One agent, greedy (NVFP4) | 78 and 79 tok/s | 74 and 74 tok/s |
 
-Refusals are counted from the first 32 tokens with a fixed word pattern. Dose 0 gave the same text as plain on NVFP4. A conversation saved with `--glp` was not reused without it, and the reverse.
+Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as plain on NVFP4. A conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
 
 Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
 
