@@ -4810,7 +4810,15 @@ pub fn cmd_serve(
         gcd_schema_locked: args.gcd_schema_locked,
     };
     if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
-        return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some());
+        let chat = chat_owned_listener.zip(chat_parent_lifeline);
+        return qwen4_admission::serve(
+            &args,
+            config,
+            operator_defaults,
+            chat,
+            chat_startup_progress,
+            args.mmproj.is_some(),
+        );
     }
     anyhow::ensure!(
         !args.experimental_qwen4_preflight,
@@ -5042,7 +5050,15 @@ pub fn cmd_serve(
             drop(load_progress_observer);
             drop(direct_startup_ui);
             drop(startup_log_capture);
-            return qwen4_admission::serve(&args, config, operator_defaults, args.mmproj.is_some() && !automatic_mmproj);
+            let chat = chat_owned_listener.zip(chat_parent_lifeline);
+            return qwen4_admission::serve(
+                &args,
+                config,
+                operator_defaults,
+                chat,
+                chat_startup_progress,
+                args.mmproj.is_some() && !automatic_mmproj,
+            );
         }
     }
 
