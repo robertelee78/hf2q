@@ -41,6 +41,13 @@ fn row_bytes(kind: GgmlType, k: usize) -> Result<u64> {
     }
 }
 
+fn scale_name(weight: &str) -> Result<String> {
+    let base = weight
+        .strip_suffix(".weight")
+        .context("expert weight suffix")?;
+    Ok(format!("{base}.scale"))
+}
+
 fn scalar_params(rows: u32, n: usize, k: usize, slots: u32, stride: u64) -> DenseMatmulIdParams {
     DenseMatmulIdParams {
         m: rows,
@@ -135,17 +142,6 @@ impl Bank {
                 required <= info.byte_len as u64,
                 "short NVFP4 expert {name}"
             );
-            let scale = format!(
-                "{}.scale",
-                name.strip_suffix(".weight")
-                    .context("expert weight suffix")?
-            );
-            if let Some(info) = file.tensor_info(&scale) {
-                ensure!(
-                    info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
-                    "{scale}: public NVFP4 scale requires F32 [128]"
-                );
-            }
         } else {
             let cap = ggml_capability(request(
                 info.ggml_type,
@@ -160,6 +156,13 @@ impl Bank {
                 cap.executable,
                 "unsupported public expert {name}: {}",
                 cap.diagnostic
+            );
+        }
+        let scale = scale_name(name)?;
+        if let Some(info) = file.tensor_info(&scale) {
+            ensure!(
+                info.ggml_type == GgmlType::F32 && info.shape == [E] && info.byte_len == E * 4,
+                "{scale}: expert scale requires F32 [128]"
             );
         }
         Ok(stride)
@@ -185,11 +188,7 @@ impl Bank {
             outer: if info.ggml_type == GgmlType::NVFP4 {
                 // This validates the public association, including finite direct multipliers.
                 let factors = file.nvfp4_scale(name)?;
-                let scale = format!(
-                    "{}.scale",
-                    name.strip_suffix(".weight")
-                        .context("expert weight suffix")?
-                );
+                let scale = scale_name(name)?;
                 Some(if file.tensor_info(&scale).is_some() {
                     mapped.load_tensor(&scale)?
                 } else {
@@ -199,7 +198,11 @@ impl Bank {
                     outer
                 })
             } else {
-                None
+                // Requantizing an NVFP4 file keeps its factors beside the new weights.
+                let scale = scale_name(name)?;
+                file.tensor_info(&scale)
+                    .map(|_| mapped.load_tensor(&scale))
+                    .transpose()?
             },
             kind: info.ggml_type,
             stride,
@@ -288,6 +291,7 @@ impl Bank {
         rows: u32,
         slots: u32,
         routing: GgmlRoutingPolicy,
+        scale: &metal::ComputePipelineStateRef,
     ) -> Result<()> {
         if scalar(self.kind).is_some() {
             dense_matmul_id(
@@ -311,7 +315,7 @@ impl Bank {
                 expert_stride: self.stride,
                 ggml_type: self.kind,
             };
-            if let Some(outer) = &self.outer {
+            if let (GgmlType::NVFP4, Some(outer)) = (self.kind, &self.outer) {
                 quantized_matmul_id_nvfp4_pooled(
                     e,
                     r,
@@ -339,6 +343,24 @@ impl Bank {
                     &routing,
                 )?;
             }
+        }
+        // The NVFP4 kernel applies the factors itself.
+        if let Some(outer) = self.outer.as_ref().filter(|_| self.kind != GgmlType::NVFP4) {
+            let count = rows as usize * slots as usize * self.n;
+            let width = self.n as u32;
+            e.memory_barrier();
+            e.encode_threadgroups_with_args(
+                scale,
+                &[
+                    (0, KernelArg::Bytes(as_bytes(&width))),
+                    (1, KernelArg::Buffer(ids)),
+                    (2, KernelArg::Buffer(outer)),
+                    (3, KernelArg::Buffer(output)),
+                ],
+                metal::MTLSize::new(count.div_ceil(128) as u64, 1, 1),
+                metal::MTLSize::new(128, 1, 1),
+            );
+            e.memory_barrier();
         }
         Ok(())
     }
@@ -570,6 +592,7 @@ struct Kernels {
     top8: metal::ComputePipelineState,
     activation: metal::ComputePipelineState,
     reduce: metal::ComputePipelineState,
+    scale: metal::ComputePipelineState,
 }
 
 impl Kernels {
@@ -584,6 +607,7 @@ impl Kernels {
             top8: pipeline("inkling_public_top8")?,
             activation: pipeline("inkling_public_activation")?,
             reduce: pipeline("inkling_public_reduce")?,
+            scale: pipeline("inkling_public_scale")?,
         })
     }
 }
@@ -738,6 +762,7 @@ impl Workspace {
             self.rows as u32,
             S as u32,
             layer.routing,
+            &kernels.scale,
         )?;
         layer.up.encode(
             e,
@@ -750,6 +775,7 @@ impl Workspace {
             self.rows as u32,
             S as u32,
             layer.routing,
+            &kernels.scale,
         )?;
         dispatch(
             e,
@@ -770,6 +796,7 @@ impl Workspace {
             (self.rows * S) as u32,
             1,
             layer.routing,
+            &kernels.scale,
         )?;
         dispatch(
             e,
