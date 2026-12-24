@@ -172,8 +172,8 @@ impl Turn {
         if let Some(decode) = self.decode {
             // What a client that left has received is not known.
             let delivered = match done {
-                Some(_) => format!("{} delivered", self.decoder.delivered(&self.vocab)),
-                None => "not finished".into(),
+                Some(_) if !self.tx.is_closed() => format!("{} delivered", self.decoder.delivered(&self.vocab)),
+                _ => "not finished".into(),
             };
             tracing::info!(
                 "Qwen4 answer: {} tokens in {:.2} s, {delivered}; drafted: {}; copied: {}; {} without a proposal",
