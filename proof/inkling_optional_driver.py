@@ -111,8 +111,10 @@ class Server:
 
     def ask(self, messages, *, tokens=None, session=None, cut=None, barrier=None):
         body = dict(model=self.model, messages=messages, max_tokens=tokens or self.args.tokens,
-                    temperature=0, reasoning_effort="none", stream=True,
+                    temperature=self.args.temperature, reasoning_effort="none", stream=True,
                     stream_options=dict(include_usage=True))
+        if self.args.seed is not None:
+            body['seed'] = self.args.seed
         conn = self.connection()
         out = dict(text="", finish=None, id=None, usage=None, timing=None, first_semantic_seconds=None)
         pieces = 0
@@ -363,6 +365,7 @@ def guard(args):
         identifiers=args.guard_identifiers if args.guard_prompt == 'seeded-identifiers' and not args.guard_prompt_file else None,
         sha256=hashlib.sha256(prompt_text.encode()).hexdigest(),
         weak_acceptance_max=args.weak_acceptance_max,
+        target_sampler=dict(temperature=args.temperature, seed=args.seed),
     )
     (args.out / 'prompt.json').write_text(json.dumps(dict(messages=prompt, receipt=prompt_receipt), indent=2))
     for repeat in range(args.repeats):
@@ -424,6 +427,8 @@ def main():
     parser.add_argument('--drafter', type=Path)
     parser.add_argument('--out', type=Path, required=True, help='must not already exist')
     parser.add_argument('--tokens', type=int, default=192)
+    parser.add_argument('--temperature', type=float, default=0)
+    parser.add_argument('--seed', type=int)
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--guard-prompt', choices=['seeded-identifiers', 'database'], default='seeded-identifiers')
     parser.add_argument('--guard-prompt-file', type=Path, help='exact UTF-8 prompt; overrides --guard-prompt')
