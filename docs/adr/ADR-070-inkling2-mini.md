@@ -537,6 +537,26 @@ Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand
 
 No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
 
+Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. They run for tiles of more than eight full BF16 rows; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too.
+
+| Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
+|---|---:|---:|---:|---:|
+| about 1,150 tokens | 0.49 to 0.51 | 0.36 to 0.37 | 0.41 to 0.42 | 0.23 |
+| about 10,000 tokens | 3.11 | 2.28 | 2.25 to 2.74 | 1.29 to 1.31 |
+| 62,382 to 63,543 tokens | 19.4 to 19.8 | 15.5 to 15.9 | 18.0 to 18.7 | 10.0 to 10.2 |
+| 86,626 to 88,524 tokens | 28.2 to 28.9 | 22.6 to 23.5 | 24.6 to 29.4 | 15.2 to 15.6 |
+
+"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns. Reading is still slower than mlx-serve at every length.
+
+Rounding: a Q8_0 weight is rounded to half, and so is the input of the down product. Stand-alone against exact values, a projection differs by at most 2.0e-4 and the down product by 8.7e-4 relative, gate and up with their activation by 4.3e-6 (60 sampled values). The earlier kernels were not measured this way. Against llama.cpp with 512-token batches, on the same 1,024 positions as above:
+
+| | mean KL before both changes | now | 95% interval of the change | different top token |
+|---|---:|---:|---:|---:|
+| 24K context | 0.00336 | 0.00341 | -0.00070 to 0.00105 | 19, now 11 |
+| 2K context | 0.00422 | 0.00424 | -0.00054 to 0.00058 | 33, now 31 |
+
+No change of quality is measurable; the 1% limit for the top token is still missed. One prose position at 24K rose to 0.452, where the largest before was 0.136. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Known gap, older than this change: no NVFP4 kernel reports a block scale of 127 or more, which only a damaged file has; it is read as a number.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
