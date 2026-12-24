@@ -146,12 +146,13 @@ pub(crate) fn resolve_split_bundle(
     let generation = directories.last().expect("at least the manifest parent");
     for record in manifest.files() {
         let extra = manifest.companions.iter().find(|extra| &extra.file == record);
-        let drafter = extra.is_some_and(|extra| extra.role == super::SplitCompanionRole::DsparkDrafter);
+        let drafter = extra.is_some_and(|extra| extra.role == super::SplitCompanionRole::DsparkDrafter)
+            && manifest.text.architecture == "deepseek41";
         let member = match generation.open_file(&record.name) {
             // The model runs without it; its loader tells the user.
             Err(SplitArtifactError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound && extra.is_some() => continue,
-            // Whether another drafter fits is decided from its tensors.
+            // DeepSeek-V4.1 judges whatever drafter lies here by its tensors.
             Err(_) if drafter => continue,
             member => member?,
         };
