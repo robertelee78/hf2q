@@ -226,7 +226,11 @@ impl Shards {
         );
         self.readers[tensor.file]
             .read_exact_at(out, tensor.start + offset)
-            .with_context(|| format!("reading {name}"))
+            .with_context(|| {
+                // Files are kept in the order of their names.
+                let file = self.files.keys().nth(tensor.file).map_or("a source file", String::as_str);
+                format!("{file} is cut off or cannot be read ({name})")
+            })
     }
 
     pub fn check_stable(&self) -> Result<()> {
