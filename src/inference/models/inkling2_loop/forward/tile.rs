@@ -171,7 +171,9 @@ impl Target<'_> {
 
 impl Tile {
     pub(super) fn cancel(self, t: &mut Target<'_>) -> Result<()> {
-        self.span.abort(t)
+        self.span.abort(t)?;
+        t.rewind_drafts();
+        Ok(())
     }
 
     pub(super) fn resume(

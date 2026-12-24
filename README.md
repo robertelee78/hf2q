@@ -395,8 +395,12 @@ frame) as `image_url` data URLs, as many as the context holds. A very large
 picture is scaled down, a phone photo is turned upright as the file says, and a
 damaged file is refused with the reason. With thinking turned off, Inkling still
 writes a short thought before it answers, because without it the model often
-ignores a tool request; `"thinking_token_budget": 0` turns that off too. Public
-drafters are not loaded while public speculation is unavailable.
+ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
+tensor-compatible bundled drafter beside the model is discovered automatically.
+It proposes two tokens while exactly one conversation is writing. With several
+writers, target-only steps keep each conversation's draft history current.
+A missing or unusable drafter leaves text serving available with one reason
+line; `HF2Q_DFLASH2=off` disables drafting.
 
 Without context settings, ordinary `serve --model FILE` selects the largest
 context that fits live host/Metal memory. It preserves the default four slots
