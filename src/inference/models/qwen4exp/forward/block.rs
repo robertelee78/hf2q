@@ -535,7 +535,7 @@ impl Run<'_, '_, '_> {
                 continue;
             }
             let (name, size) = if span.rows <= SMALL {
-                ("q4_attend", Size::Groups(16, span.rows, 512))
+                ("q4_attend", Size::Groups(16, span.rows, 256))
             } else {
                 ("q4_attend_wide", Size::Groups(2, span.rows, 128))
             };

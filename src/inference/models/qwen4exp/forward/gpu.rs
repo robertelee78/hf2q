@@ -154,8 +154,6 @@ impl Pass<'_, '_> {
                     .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
             }
             Size::Groups(w, h, group) if name.starts_with("q4_attend") => {
-                // A GPU can allow fewer threads; the kernels take what they get.
-                let group = group.min(pipeline.max_total_threads_per_threadgroup() as usize);
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,
