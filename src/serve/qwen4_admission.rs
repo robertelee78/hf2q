@@ -373,8 +373,12 @@ fn resolve(
     lcp: Option<&str>,
 ) -> Result<(EngineConfig, Fixed)> {
     let settings =
-        operator_settings::resolve_kv_persist_budget(args.kv_persist_budget.as_deref(), defaults)
-            .map_err(anyhow::Error::msg)?;
+        operator_settings::resolve_kv_persist_budget(
+            args.kv_persist_budget.as_deref(),
+            defaults,
+            args.kv_persist_path.as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(args.kv_persist_path.as_deref(), settings)
         .map_err(anyhow::Error::msg)?;
     let fixed = Fixed {
@@ -470,6 +474,18 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         args.validate_experimental_modifiers()?;
         let companions::Found { files, mut notes } = open(&args.model, args.mmproj.as_deref())?;
         println!("{}", describe(&files));
+        if let Some(directory) = &args.planning.kv_persist_path {
+            let budget = operator_settings::resolve_kv_persist_budget(
+                args.planning.kv_persist_budget.as_deref(),
+                defaults,
+                Some(directory),
+            )
+            .map_err(anyhow::Error::msg)?;
+            println!(
+                "{}",
+                operator_settings::describe_kv_persist(directory, budget)
+            );
+        }
         let (mut config, fixed) =
             resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
         fit_slots(&mut config, false);
