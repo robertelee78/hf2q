@@ -101,6 +101,7 @@ impl Active<'_> {
         let prompt_tokens = job.req.prompt.len();
         if self.decode.is_none() {
             execution.retain(&job.req.prompt)?;
+            proof::anchor(&job.id, execution.target())?;
             if job.req.budget == 0 && job.req.sampling.max_tokens >= 8 {
                 execution.retain_prompt_undo()?;
             }
@@ -557,6 +558,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         if finished {
             let (target, recovery) =
                 execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
+            if cancelled && std::env::var_os("INK_PROOF_CAPTURE").is_some() {
+                eprintln!("PROOF_CANCEL_SETTLED {}", a.job.id);
+            }
             lane.idle = Some((target, recovery));
             if a.publish {
                 self.completed += 1;

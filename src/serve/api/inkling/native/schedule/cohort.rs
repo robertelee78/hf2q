@@ -21,6 +21,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
 
     fn window(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
         let start = Instant::now();
+        let proof_window = proof::window();
         let mut jobs = Vec::with_capacity(group.len());
         for handle in group {
             let (mut a, mut execution) = self.lanes[handle.slot_id.0 as usize]
@@ -47,10 +48,10 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         let lanes = jobs.len();
         let proposals = width(writing);
         if std::env::var_os("INK_PROOF_CAPTURE").is_some() {
-            eprintln!("PROOF_WINDOW {writing} {lanes} {proposals}");
+            eprintln!("PROOF_WINDOW {writing} {lanes} {proposals} {proof_window}");
         }
         for (a, execution, _) in &mut jobs {
-            if let Some(tokens) = proof::oracle(&a.job.req.prompt, a.decoder.generated.len(), proposals)? {
+            if let Some(tokens) = proof::oracle(&a.job.id, &a.job.req.prompt, a.decoder.generated.len(), proposals)? {
                 execution.target().propose(&tokens)?;
             } else {
                 let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
@@ -96,7 +97,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
     /// Remember committed rows even while other writers pause speculation.
     /// A resumed solo writer needs no replay of its target prefix.
     fn draft(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
-        if std::env::var_os("INK_PROOF_ORACLE").is_some() {
+        if proof::oracle_enabled()? {
             return Ok(());
         }
         let active = self.lanes.iter().filter(|lane| {
@@ -156,7 +157,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 return Ok(());
             };
             if std::env::var_os("INK_PROOF_CAPTURE").is_some() {
-                eprintln!("PROOF_ACCEPT {} {}", a.job.id, a.decoder.generated.len());
+                eprintln!("PROOF_ACCEPT {} {} {}", a.job.id, a.decoder.generated.len(), proof::current_window());
             }
             a.drafting.accepted(start.elapsed());
             a.next = None;

@@ -504,6 +504,14 @@ impl Recovery {
                 if t.cursor > held {
                     t.trim(held)?;
                 }
+                if let Some(root) = std::env::var_os("INK_PROOF_CAPTURE") {
+                    let mut out = std::io::BufWriter::new(std::fs::File::create(
+                        std::path::PathBuf::from(root).join("restored.state"),
+                    )?);
+                    t.proof_state(&mut out)?;
+                    std::io::Write::flush(&mut out)?;
+                    eprintln!("PROOF_RESTORED {}", t.cursor);
+                }
             }
             Source::Cold => {
                 // Neither the old global history nor its rings are reusable.
