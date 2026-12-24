@@ -205,11 +205,11 @@ Preliminary results (2026-12-23, M5 Ultra, one model loaded at a time). The qual
 - Loss was measured in the peer engine over 8 pieces of 2048 tokens of this repository's own source code and documentation, so these are small-sample figures. The three converted files load there and in hf2q.
 - An independent reader found all 912 tensors of the lossless output equal to the official source. The relative error of the routed experts is about 0.073 in Q4_K_M, of its n-gram table 0.076, and of Q8_0 tensors 0.005 to 0.011.
 - No importance matrix is used, and none was collected.
-- The converter accepts only the official source at its pinned revision. A fine-tuned Qwen4 is refused.
+- At the time of these runs the converter accepted only the official source at its pinned revision. Since then it also takes fine-tunes and re-uploads.
 - The Q4_K_M row above is the first recipe, with Q4_K experts; the amendment below replaces it.
 - The three conversions ran before the last changes to publishing and to source options. A later complete conversion by repository name was not done, because the 114 GB source had been removed; planning by repository name was repeated on the merged code.
 
-Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up experts in Q5_K and the down experts in Q6_K, both Q4_K before. The n-gram table stays IQ4_NL, the other matrices Q8_0, and what the converter keeps in BF16 or F32 does not change; `bf16` and `q8_0` are the same as before. The first recipe missed two of the three limits on loss that were frozen for C3. Qwen4 reacts strongly to rounding, and nearly all of that loss came from the experts.
+Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up experts in Q5_K and the down experts in Q6_K, both Q4_K before. The n-gram table stays IQ4_NL, the other matrices Q8_0, and what the converter keeps in BF16 or F32 does not change; `bf16` and `q8_0` are the same as before. The first recipe missed two of the three limits on loss that were frozen for C3. Qwen4 reacts strongly to rounding, and about half of that loss came from the experts; the n-gram table in Q8_0 instead would add 10 GB and take away 7 %.
 
 | Text part, against lossless in the peer engine | Limit | First recipe | New recipe |
 |---|---|---|---|
