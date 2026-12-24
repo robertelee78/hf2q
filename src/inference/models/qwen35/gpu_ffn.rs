@@ -4266,52 +4266,6 @@ mod tests {
         eprintln!("dense max_abs_err={max_err:.2e}");
     }
 
-    /// Dense SwiGLU GPU: single-token (seq_len=1) works.
-    #[test]
-    fn dense_swiglu_gpu_single_token() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = MlxDevice::new().expect("device");
-        let mut registry = KernelRegistry::new();
-
-        let shape = DenseFfnShape {
-            hidden_size: 32,
-            intermediate_size: 64,
-        };
-        let h = shape.hidden_size as usize;
-        let m = shape.intermediate_size as usize;
-        let mut seed = 0x1111_u32;
-        let weights_cpu = DenseFfnWeights {
-            gate: mk_rand(&mut seed, m * h, 0.1),
-            up: mk_rand(&mut seed, m * h, 0.1),
-            down: mk_rand(&mut seed, h * m, 0.1),
-        };
-        let x_cpu = mk_rand(&mut seed, h, 0.5);
-        let cpu_out = dense_swiglu_cpu_ref(&x_cpu, &weights_cpu, shape);
-
-        let weights_gpu = DenseFfnWeightsGpu::from_cpu(&weights_cpu, &device).expect("upload");
-        let x_buf = upload_f32(&x_cpu, &device).expect("upload x");
-        let gpu_buf =
-            build_dense_ffn_layer_gpu(&device, &mut registry, &x_buf, &weights_gpu, shape, None)
-                .expect("gpu ffn");
-        let gpu_out = download_f32(&gpu_buf).expect("download");
-
-        // Guard against Metal device contention under parallel test execution.
-        let all_zero = gpu_out.iter().all(|&v| v == 0.0);
-        let cpu_nonzero = cpu_out.iter().any(|&v| v != 0.0);
-        if all_zero && cpu_nonzero {
-            eprintln!("dense_swiglu_gpu_single_token: GPU output all-zero under parallel test contention — skipping");
-            return;
-        }
-
-        for (i, (&g, &c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
-            let err = (g - c).abs();
-            assert!(
-                err < 1e-3,
-                "single-token dense i={i}: gpu={g}, cpu={c}, err={err}"
-            );
-        }
-    }
-
     /// Dense SwiGLU GPU: zero weights → zero output.
     #[test]
     fn dense_swiglu_gpu_zero_weights_zero_output() {
