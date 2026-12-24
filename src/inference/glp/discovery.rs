@@ -174,8 +174,9 @@ fn check_for(reference: &Path, model: &GgufFile) -> Result<(Glp, Finding, Option
     Ok((glp, finding, verdict.warning))
 }
 
+/// Also when a file of that name lies here: nobody chose it. `./auto` names it.
 fn is_bare(reference: &Path) -> bool {
-    reference == Path::new("auto") && !reference.is_file()
+    reference == Path::new("auto")
 }
 
 fn announce(glp: &Glp, finding: &Finding, warning: Option<String>) {
