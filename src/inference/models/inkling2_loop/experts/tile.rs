@@ -1,10 +1,7 @@
 //! NVFP4 experts of a prompt tile on the GPU's tensor units.
 use super::{alloc, public::kind, E, H, K, S};
 use anyhow::{ensure, Result};
-use mlx_native::ops::{
-    encode_helpers::{as_bytes, KernelArg},
-    flash_attn_prefill_tensor::flash_attn_prefill_tensor_available,
-};
+use mlx_native::ops::encode_helpers::{as_bytes, KernelArg};
 use mlx_native::{metal, CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDevice};
 
 const SHADER: &str = concat!(
@@ -28,7 +25,7 @@ pub(super) fn words(rows: usize) -> usize {
 
 /// The kernels over registers.metal have to know which elements of a tile a
 /// SIMD lane holds. Metal does not promise that, so the GPU is asked.
-pub(crate) fn places(r: &mut KernelRegistry, d: &MlxDevice) -> Result<()> {
+fn places(r: &mut KernelRegistry, d: &MlxDevice) -> Result<()> {
     const NAME: &str = "inkling_tile_places";
     r.try_register_source(NAME, SHADER)?;
     let kernel = r.get_pipeline(NAME, d.metal_device())?;
@@ -65,7 +62,7 @@ pub(super) struct Bank<'a> {
     pub(super) stride: u64,
 }
 
-pub(super) struct Kernels {
+pub(crate) struct Kernels {
     routers: [metal::ComputePipelineState; 3],
     picks: metal::ComputePipelineState,
     order: metal::ComputePipelineState,
@@ -74,19 +71,16 @@ pub(super) struct Kernels {
 }
 
 impl Kernels {
-    /// None on a host whose GPU cannot run them.
-    pub(super) fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Option<Self>> {
-        if !flash_attn_prefill_tensor_available(r, d, 256)? {
-            return Ok(None);
-        }
-        let kernels = Self::build(r, d);
-        if let Err(error) = &kernels {
-            eprintln!("Inkling: prompts are read more slowly here, the fast expert kernels do not work: {error:#}");
-        }
-        Ok(kernels.ok())
+    /// None, with a line for the user, if they do not work here.
+    pub(super) fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Option<Self> {
+        Self::build(r, d)
+            .inspect_err(|error| {
+                eprintln!("Inkling: prompts are read more slowly here, the fast expert kernels do not work: {error:#}");
+            })
+            .ok()
     }
 
-    fn build(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
+    pub(crate) fn build(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
         places(r, d)?;
         let mut pipeline = |name: &str| -> Result<metal::ComputePipelineState> {
             r.try_register_source(name, SHADER)?;
@@ -163,7 +157,15 @@ impl Kernels {
             &lists,
         ];
         launch(e, &self.picks, rows, &buffers, &[], [rows, 1], 32);
-        launch(e, &self.order, rows, &[&counts, &order, planes.status], &[], [1, 1], E);
+        launch(
+            e,
+            &self.order,
+            rows,
+            &[&counts, &order, planes.status],
+            &[],
+            [1, 1],
+            E,
+        );
         let buffers = [
             input,
             &order,

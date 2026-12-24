@@ -89,8 +89,8 @@ kernel void inkling_tile_picks(constant InklingTile &p [[buffer(0)]],
 kernel void inkling_tile_order(constant InklingTile &p [[buffer(0)]],
         device uint *counts [[buffer(1)]], device uint *tiles [[buffer(2)]],
         device atomic_uint *status [[buffer(3)]],
-        uint expert [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-        uint sg [[simdgroup_index_in_threadgroup]]) {
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint expert = sg * 32 + lane;
     threadgroup uint before[4], picks[4];
     const uint found = counts[expert];
     counts[expert] = 0;

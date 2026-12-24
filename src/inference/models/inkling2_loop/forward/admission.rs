@@ -567,7 +567,7 @@ pub(super) fn reserve_public(
                 // Part of the key of a saved conversation. The wide kernels
                 // round differently, so neither route may resume the other's.
                 arithmetic: if plan.wide {
-                    "inkling2-public-gguf-v3-wide-tiles"
+                    "inkling2-public-gguf-v4-wide-tiles"
                 } else {
                     "inkling2-public-gguf-v3"
                 },

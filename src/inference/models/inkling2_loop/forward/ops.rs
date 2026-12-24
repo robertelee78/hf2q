@@ -72,7 +72,7 @@ impl<'a> Ops<'a> {
         Ok(Self {
             device: worker.device,
             registry: &worker.registry,
-            scratch: moe::Scratch::allocate(worker.device, 1)?,
+            scratch: moe::Scratch::allocate(worker.device, 1, false)?,
         })
     }
 }

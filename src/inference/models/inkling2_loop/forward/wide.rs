@@ -34,8 +34,14 @@ const LAYOUT: &str = "inkling_tile_layout";
 /// kernels are then built here, so that a system which cannot build one of
 /// them reads prompts with the narrow tiles instead of failing the first.
 pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
-    if !flash_attn_prefill_tensor_available(r, d, 256)? {
-        return Ok(false);
+    const SLOW: &str = "Inkling: long prompts are read slowly here, the fast kernels do not build";
+    match flash_attn_prefill_tensor_available(r, d, 256) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(error) => {
+            eprintln!("{SLOW}: {error:#}");
+            return Ok(false);
+        }
     }
     let mut kernels = ATTENTION.iter().chain(&MIX).chain(&GATE).chain([&LAYOUT]);
     let built = kernels.try_for_each(|&name| -> Result<()> {
@@ -52,12 +58,10 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
     });
     let built = built
         .and_then(|()| layout(r, d))
-        .and_then(|()| experts::tile::places(r, d))
+        .and_then(|()| experts::tile::Kernels::build(r, d).map(drop))
         .and_then(|()| load::public::tiles(r, d));
     if let Err(error) = &built {
-        eprintln!(
-            "Inkling: long prompts are read slowly here, the fast kernels do not build: {error:#}"
-        );
+        eprintln!("{SLOW}: {error:#}");
     }
     Ok(built.is_ok())
 }

@@ -34,7 +34,7 @@ impl Space {
                 sequence::Row::tile(d, n, false, wide)?,
                 sequence::Row::tile(d, n, true, wide)?,
             ],
-            scratch: moe::Scratch::allocate(d, n)?,
+            scratch: moe::Scratch::allocate(d, n, wide)?,
             gates: depth::Gates::new(d, n, wide)?,
             follow: None,
             saved: Vec::new(),
