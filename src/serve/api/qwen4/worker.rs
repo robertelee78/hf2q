@@ -47,8 +47,6 @@ pub(super) struct Place {
     pub proposals: Vec<u32>,
     /// They are from earlier in the conversation, not from the draft block.
     pub copied: bool,
-    /// How far it looks ahead.
-    pub depth: usize,
 }
 
 impl<'d> Lane<'d> {
@@ -126,7 +124,6 @@ impl<'d> Lane<'d> {
             features: Features::default(),
             proposals: Vec::new(),
             copied: false,
-            depth: 3,
         }))
     }
 }
