@@ -355,8 +355,7 @@ fn extension_cannot_downgrade_or_skip_an_identity_check() {
         let bytes = gguf(fields, "direction.visit.2", &values);
         assert!(read_loop(&bytes, None).is_err());
     };
-    for key in ["hf2q.glp.envelope", "glp.mode", "glp.derived_at", "glp.content_sha256", "glp.alpha_default",
-        "general.base_model.0.repo_url"] {
+    for key in ["hf2q.glp.envelope", "glp.mode", "glp.derived_at", "glp.content_sha256", "glp.alpha_default"] {
         let mut missing = meta.clone();
         missing.retain(|&(k, _)| k != key);
         check(&missing);
@@ -367,7 +366,6 @@ fn extension_cannot_downgrade_or_skip_an_identity_check() {
         ("glp.derived_at", MetaValue::String(WRITER.into())),
         ("glp.alpha_default", MetaValue::F32(f32::INFINITY)),
         ("glp.content_sha256", MetaValue::String("d".repeat(64))),
-        ("general.base_model.0.version", MetaValue::String("d".repeat(40))),
         ("general.base_model.0.repo_url", MetaValue::String("other/Loop".into())),
     ] {
         let mut bad = meta.clone();

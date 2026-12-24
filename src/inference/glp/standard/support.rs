@@ -336,6 +336,16 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>
     Ok(reasons)
 }
 
+/// The commit the publisher says the file was made for, if it is one.
+pub(crate) fn declared_revision(bytes: &[u8]) -> Result<Option<String>> {
+    let wire = wire::parse(bytes)?;
+    Ok(["general.base_model.0.version", "glp.base_revision"]
+        .iter()
+        .filter_map(|key| text(&wire, key))
+        .find(|own| own.len() == 40 && own.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned))
+}
+
 /// Names of the model the publisher says the file was made for. Empty when it
 /// names no real model: nothing, "unknown", or a local build.
 pub(crate) fn declared_base(bytes: &[u8]) -> Result<Vec<String>> {
