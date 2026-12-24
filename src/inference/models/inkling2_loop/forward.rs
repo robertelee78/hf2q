@@ -410,5 +410,5 @@ fn restart<T>(blocks: &mut Vec<T>, live: &mut T) -> Result<Vec<T>> {
 
 /// Whether this file holds an Inkling 2 Mini that the runtime can load.
 pub(crate) fn validate_public(file: &mlx_native::GgufFile) -> anyhow::Result<()> {
-    load::public::validate(file)
+    load::public::validate(file).map(|_| ())
 }

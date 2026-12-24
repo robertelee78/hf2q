@@ -13,7 +13,7 @@ are discarded immediately. Failed-case raw data and durable receipts remain.
 """
 import argparse, concurrent.futures, contextlib, hashlib, http.client, json, os
 from pathlib import Path
-import socket, struct, subprocess, threading, urllib.request
+import socket, struct, subprocess, threading, time, urllib.request
 
 
 def exact(a,b,kind):
@@ -81,7 +81,8 @@ class Server:
     def ask(self,text,maximum,started=None,cut=False):
         conn=http.client.HTTPConnection('127.0.0.1',self.port,timeout=900)
         body=dict(model=self.model,messages=[dict(role='user',content=text)],temperature=0,reasoning_effort='none',max_tokens=maximum,stream=True,stream_options=dict(include_usage=True))
-        result=dict(id=None,text='',usage=None,finish=None)
+        result=dict(id=None,text='',usage=None,finish=None,timing=None,first_semantic_ms=None)
+        began=time.perf_counter_ns()
         response=None
         try:
             conn.request('POST','/v1/chat/completions',json.dumps(body),{'Content-Type':'application/json'})
@@ -94,8 +95,12 @@ class Server:
                 obj=json.loads(value); assert not obj.get('error'),obj
                 result['id']=obj.get('id') or result['id']
                 if obj.get('usage'): result['usage']=obj['usage']
+                if obj.get('x_hf2q_timing'): result['timing']=obj['x_hf2q_timing']
                 for choice in obj.get('choices',[]):
-                    text=choice.get('delta',{}).get('content') or ''
+                    delta=choice.get('delta',{})
+                    text=delta.get('content') or ''
+                    if result['first_semantic_ms'] is None and (text or delta.get('reasoning_content') or delta.get('tool_calls')):
+                        result['first_semantic_ms']=(time.perf_counter_ns()-began)/1e6
                     result['text']+=text
                     result['finish']=choice.get('finish_reason') or result['finish']
                     if text:
@@ -154,7 +159,11 @@ def main():
     p.add_argument('--timeout',type=int,default=600)
     args=p.parse_args(); args.binary=str(Path(args.binary).resolve())
     out=Path(args.out).resolve(); out.mkdir(exist_ok=False)
-    (out/'manifest.json').write_text(json.dumps(dict(schema=2,source='9b35d5a3ac',base='a03f29d1c0e7daffca529afa013e09df390c8dad',arguments=vars(args),raw_bound='4096 score rows/request; at most 4 control and 4 trial completed requests; calibration and warmup immediately discarded',limitations=['HTTP events assert observed writer cardinalities, not an instruction-level arrival barrier.','Oracle direct-target proposals are mechanical verification, not native drafter policy.']))+'\n')
+    source=subprocess.check_output(['git','-C',str(Path(__file__).resolve().parent),'rev-parse','HEAD'],text=True).strip()
+    binary_hash=hashlib.sha256()
+    with open(args.binary,'rb') as binary:
+        while chunk:=binary.read(1024*1024): binary_hash.update(chunk)
+    (out/'manifest.json').write_text(json.dumps(dict(schema=3,source=source,base='326801156ed795da328dda7672494376a422b987',binary_sha256=binary_hash.hexdigest(),arguments=vars(args),raw_bound='4096 score rows/request; at most 4 control and 4 trial completed requests; calibration and warmup immediately discarded',limitations=['HTTP events assert observed writer cardinalities, not an instruction-level arrival barrier.','Oracle direct-target proposals are mechanical verification, not native drafter policy.','Cold GLP request proves correctness and reports timing; it is not a paired cold-prefill performance gate.']))+'\n')
     with open(out/'receipts.jsonl','w') as receipts:
         for glp in (None,args.glp):
             prefix='glp' if glp else 'plain'
@@ -162,6 +171,15 @@ def main():
                 # A single loaded server per GLP arm. The mode file selects ordinary/oracle/native,
                 # while capture stays independently enabled throughout.
                 server=Server(args,out/prefix,glp); stack.callback(server.stop)
+                if glp:
+                    server.mode.write_text('native')
+                    cold_prompt='Cold GLP drafting check. '+('Explain committed scheduler history and cancellation rollback. '*120)
+                    cold=server.ask(cold_prompt,128)
+                    assert cold['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'GLP first read was not cold'
+                    server.mode.write_text('0')
+                    control=server.ask(cold_prompt,128)
+                    compare(out,server,server,control,cold,'glp/cold-read',receipts)
+                    server.discard(control); server.discard(cold)
                 cases=[('ordinary-'+str(n)+'-'+order,n,order,'native') for n in range(1,5) for order in (('forward',) if n==1 else ('forward','reverse'))]
                 cases += [('oracle-'+mode.replace(' ','-'),1,'forward',mode) for mode in ('1 none','1 refuse','2 none','2 half','2 refuse')]
                 cases += [('ring-wrap',1,'forward','native'),('cached-suffix',1,'forward','native'),('cancel-retry',1,'forward','native')]

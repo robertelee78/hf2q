@@ -166,3 +166,10 @@ kernel void inkling_public_reduce(constant InklingPublic &p [[buffer(0)]],
     if (!isfinite(sum)) ip_error(status);
     raw[i] = sum;
 }
+
+// One factor per expert, for banks whose own kernel does not apply it.
+kernel void inkling_public_scale(constant uint &width [[buffer(0)]],
+        device const uint *ids [[buffer(1)]], device const float *factors [[buffer(2)]],
+        device float *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    out[i] *= factors[ids[i / width]];
+}
