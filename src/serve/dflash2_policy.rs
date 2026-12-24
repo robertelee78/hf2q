@@ -179,7 +179,7 @@ pub(crate) struct TargetFacts {
     pub(crate) kv_rows: Option<usize>,
     pub(crate) model_file_bytes: u64,
     pub(crate) tensors: Vec<TensorFact>,
-    /// Architecture, dimensions, bound tensor shapes and tokenizer identity;
+    /// Architecture, dimensions and bound tensor shapes;
     /// `None` when the header does not describe a Qwen target.
     pub(crate) geometry: Option<QwenTargetGeometry>,
     /// Parsed once from the target header; scratch bounds use the loader's
@@ -380,8 +380,7 @@ impl DrafterStore for HubDrafterStore {
         };
         let config = file(CONFIG_FILE)?;
         let weights = file(WEIGHTS_FILE)?;
-        // A partial or foreign file is not a cache hit: the cheap checks run
-        // here, the weight digest where the checkpoint is opened.
+        // A partial file is not a cache hit. The load checks every tensor.
         let config_bytes = std::fs::read(&config).ok()?;
         descriptor.parse_config(&config_bytes).ok()?;
         let weights_bytes = std::fs::metadata(&weights).ok()?.len();

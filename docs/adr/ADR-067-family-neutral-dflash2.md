@@ -4414,7 +4414,7 @@ compatible-target recognition and automatic-default requirements of that amendme
   the drafter is then located: both explicit path variables, else the
   Hugging Face cache snapshot of the descriptor's repository at its pinned
   revision, else a download at that revision into that cache, verified by
-  the configuration digest, the weight length and the weight digest. The
+  the configuration's settings, the weight length and the weight digest. The
   checkpoint is bound to the target by the adapter's own shape check
   (`DFlash2Config::validate_target`, what `DFlash2TargetFamily::validate`
   runs), on the header before the load and on the loaded model at
