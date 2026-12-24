@@ -6,6 +6,7 @@ mod parser;
 mod render;
 #[cfg(test)]
 mod tests;
+mod written;
 
 pub(crate) use json::Fields;
 pub use parser::{Channel, Event, Output, Parser};
@@ -70,6 +71,8 @@ enum Encoding {
 pub struct InklingTokenizer {
     encoding: Encoding,
     identity: String,
+    /// The tokens of the answers so far.
+    written: written::Written,
 }
 
 impl InklingTokenizer {
@@ -116,6 +119,7 @@ impl InklingTokenizer {
         Ok(Self {
             encoding: Encoding::Source(CoreBPE::new(ranks, reserved, regex)?),
             identity: hex::encode(identity.finalize()),
+            written: Default::default(),
         })
     }
 

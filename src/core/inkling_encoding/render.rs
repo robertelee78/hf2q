@@ -1,6 +1,6 @@
 use super::{
-    json, InklingTokenizer, ASSISTANT, CALL, END, EOS, IMAGE, PATCH, SYSTEM, TEXT, THINK, TOOL,
-    USER, XML,
+    json, written, InklingTokenizer, ASSISTANT, CALL, END, EOS, IMAGE, PATCH, SYSTEM, TEXT, THINK,
+    TOOL, USER, XML,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer};
@@ -237,6 +237,9 @@ pub struct Prompt {
     pub ids: Vec<u32>,
     pub images: Vec<Range<usize>>,
     calls: Calls,
+    /// For the tokens of earlier answers. None in a bridge, which does not
+    /// know what stands before it.
+    before: Option<written::Before>,
 }
 impl Prompt {
     pub fn call_count(&self) -> usize {
@@ -270,6 +273,7 @@ impl Prompt {
             ids: Vec::new(),
             images: Vec::new(),
             calls: self.calls,
+            before: None,
         };
         next.append(tok, messages, images, None)?;
         Ok(next)
@@ -287,7 +291,14 @@ impl Prompt {
             self.ids.extend(tok.ordinary(author)?);
         }
         self.ids.push(kind);
-        self.ids.extend(tok.ordinary(data)?);
+        let written = match &mut self.before {
+            Some(before) if role == ASSISTANT => tok.written.find(before, &self.ids, kind, data)?,
+            _ => None,
+        };
+        match written {
+            Some(ids) => self.ids.extend_from_slice(&ids),
+            None => self.ids.extend(tok.ordinary(data)?),
+        }
         self.ids.push(END);
         Ok(())
     }
@@ -394,11 +405,7 @@ impl Prompt {
                         && self.calls.used.insert(call.id.clone()),
                     "invalid Inkling tool identity"
                 );
-                let args = arguments(&f.arguments)?;
-                let body = format!(
-                    "{{\"name\":{},\"args\":{args}}}",
-                    serde_json::to_string(&f.name)?
-                );
+                let body = call_body(&f.name, &arguments(&f.arguments)?)?;
                 self.span(tok, ASSISTANT, Some(&f.name), CALL, &body)?;
                 self.calls.pending.insert(call.id.clone(), f.name.clone());
             }
@@ -412,6 +419,21 @@ impl Prompt {
         }
         Ok(())
     }
+}
+
+fn call_body(name: &str, args: &str) -> Result<String> {
+    let name = serde_json::to_string(name)?;
+    Ok(format!("{{\"name\":{name},\"args\":{args}}}"))
+}
+
+/// How a call that the model wrote is rendered when it comes back.
+pub(super) fn again(body: &str) -> Result<String> {
+    let json::Fields(fields) = serde_json::from_str(body)?;
+    let name: String = serde_json::from_str(fields.get("name").context("missing name")?.get())?;
+    call_body(
+        &name,
+        &arguments(fields.get("args").context("missing args")?)?,
+    )
 }
 
 fn arguments(raw: &RawValue) -> Result<String> {
@@ -462,6 +484,7 @@ impl InklingTokenizer {
             ids: Vec::new(),
             images: Vec::new(),
             calls: Calls::default(),
+            before: Some(Default::default()),
         };
         if let Some(tools) = chat.tools.as_ref().filter(|v| !v.is_empty()) {
             let mut seen = HashSet::new();

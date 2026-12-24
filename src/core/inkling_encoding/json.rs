@@ -41,21 +41,46 @@ pub(super) fn real(x: f64) -> Result<String> {
 }
 
 pub(super) fn object(raw: &RawValue, recursive: bool) -> Result<String> {
+    styled(
+        raw,
+        if recursive {
+            Style::Sorted
+        } else {
+            Style::Outer
+        },
+    )
+}
+
+/// Equal for two objects exactly when their JSON values are equal.
+pub(super) fn meaning(raw: &RawValue) -> Result<String> {
+    styled(raw, Style::Meaning)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    /// Sorts the outer keys only.
+    Outer,
+    Sorted,
+    /// Sorted, and a whole number has one spelling.
+    Meaning,
+}
+
+fn styled(raw: &RawValue, style: Style) -> Result<String> {
     let mut out = String::new();
     ensure!(
         raw.get().starts_with('{'),
         "expected Inkling argument object"
     );
-    write(raw, 0, recursive, &mut out)?;
+    write(raw, 0, style, &mut out)?;
     Ok(out)
 }
-fn write(raw: &RawValue, depth: usize, recursive: bool, out: &mut String) -> Result<()> {
+fn write(raw: &RawValue, depth: usize, style: Style, out: &mut String) -> Result<()> {
     ensure!(depth < 128, "Inkling JSON nesting limit");
     let s = raw.get();
     match s.as_bytes()[0] {
         b'{' => {
             let Fields(mut fields) = serde_json::from_str(s)?;
-            if depth == 0 || recursive {
+            if depth == 0 || style != Style::Outer {
                 fields.sort_keys();
             }
             out.push('{');
@@ -65,7 +90,7 @@ fn write(raw: &RawValue, depth: usize, recursive: bool, out: &mut String) -> Res
                 }
                 out.push_str(&serde_json::to_string(k)?);
                 out.push(':');
-                write(v, depth + 1, recursive, out)?;
+                write(v, depth + 1, style, out)?;
             }
             out.push('}');
         }
@@ -78,12 +103,21 @@ fn write(raw: &RawValue, depth: usize, recursive: bool, out: &mut String) -> Res
                 if i != 0 {
                     out.push(',');
                 }
-                write(v, depth + 1, recursive, out)?;
+                write(v, depth + 1, style, out)?;
             }
             out.push(']');
         }
         b'"' => out.push_str(&serde_json::to_string(&serde_json::from_str::<String>(s)?)?),
         b'n' | b'f' | b't' => out.push_str(s),
+        _ if s.contains(['.', 'e', 'E']) && style == Style::Meaning => {
+            let x: f64 = s.parse()?;
+            // Beyond this, a double no longer tells whole numbers apart.
+            if x.fract() == 0. && x.abs() < 9_007_199_254_740_992. {
+                out.push_str(&(x as i64).to_string());
+            } else {
+                out.push_str(&real(x)?);
+            }
+        }
         _ if s.contains(['.', 'e', 'E']) => out.push_str(&real(s.parse()?)?),
         _ => out.push_str(if s == "-0" { "0" } else { s }),
     }
