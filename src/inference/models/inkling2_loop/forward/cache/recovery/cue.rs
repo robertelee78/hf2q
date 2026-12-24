@@ -19,8 +19,9 @@ impl Turn<'_, '_> {
         let anchor = self.anchor.as_ref();
         let anchor = anchor.or_else(|| ledger?.anchor.as_ref())?;
         let mark = self.pending.as_ref().and_then(|p| p.mark.as_ref());
+        let marks = self.points.iter().chain(mark).map(Anchor::bytes);
         let retained =
-            anchor.bytes() + ledger.map_or(0, Ledger::trail_bytes) + mark.map_or(0, Anchor::bytes);
+            anchor.bytes() + ledger.map_or(0, Ledger::trail_bytes) + marks.sum::<usize>();
         Some(
             self.owner
                 .payload_quota(self.target, self.media.capacity())

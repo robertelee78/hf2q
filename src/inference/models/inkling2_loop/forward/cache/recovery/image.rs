@@ -21,7 +21,12 @@ pub(super) fn charge(t: &Target<'_>, bytes: usize) -> Result<usize> {
 }
 
 impl Storage {
-    fn reserve(t: &Target<'_>, bytes: usize, quota: usize) -> Result<Option<Self>> {
+    fn reserve(
+        t: &Target<'_>,
+        bytes: usize,
+        quota: usize,
+        fresh: Option<MmapMut>,
+    ) -> Result<Option<Self>> {
         let pool = &t.state.pool;
         let Some(available) = pool.available.get().checked_sub(1) else {
             return Ok(None);
@@ -30,7 +35,10 @@ impl Storage {
         if charge > quota {
             return Ok(None);
         }
-        let data = MmapMut::map_anon(bytes)?;
+        let data = match fresh.filter(|data| data.len() == bytes) {
+            Some(data) => data,
+            None => MmapMut::map_anon(bytes)?,
+        };
         pool.available.set(available);
         Ok(Some(Self {
             data,
@@ -43,6 +51,27 @@ impl Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         self.pool.available.set(self.pool.available.get() + 1);
+    }
+}
+
+/// Memory for the next capture, made while the GPU reads the tile before it.
+/// The first write to each new page costs more than the copy itself.
+pub(super) struct Fresh(std::sync::mpsc::Receiver<MmapMut>);
+
+impl Fresh {
+    pub(super) fn start(bytes: usize) -> Self {
+        let (send, receive) = std::sync::mpsc::channel();
+        rayon::spawn(move || {
+            if let Ok(mut data) = MmapMut::map_anon(bytes) {
+                data.chunks_mut(4096).for_each(|page| page[0] = 0);
+                let _ = send.send(data);
+            }
+        });
+        Self(receive)
+    }
+
+    fn take(self) -> Option<MmapMut> {
+        self.0.recv().ok()
     }
 }
 
@@ -110,7 +139,7 @@ impl Layout {
     }
 
     pub(super) fn stage(&self, t: &Target<'_>, quota: usize) -> Result<Option<Storage>> {
-        Storage::reserve(t, self.bytes, quota)
+        Storage::reserve(t, self.bytes, quota, None)
     }
 
     /// The authenticated journal was read into the inactive G2 staging root.
@@ -152,6 +181,16 @@ pub(super) struct Anchor {
     image: Storage,
 }
 
+impl Drop for Anchor {
+    // Unmapping takes milliseconds, which the next prompt need not wait.
+    fn drop(&mut self) {
+        if let Ok(empty) = MmapMut::map_anon(1) {
+            let data = std::mem::replace(&mut self.image.data, empty);
+            rayon::spawn(move || drop(data));
+        }
+    }
+}
+
 // This checksum never leaves the in-memory anchor. The archive authenticates
 // the original byte stream separately. Keep chunk order independent of the
 // Rayon pool size and cover the undo suffix, including a short final chunk.
@@ -179,7 +218,17 @@ impl Anchor {
         charge(t, layout.rings + layout.journal)
     }
 
-    pub(super) fn capture(t: &Target<'_>, quota: usize) -> Result<Option<Self>> {
+    /// What every image holds once the rings are full.
+    pub(super) fn extent(t: &Target<'_>, position: usize) -> Result<usize> {
+        let layout = Layout::at(t, position)?;
+        Ok(layout.rings + layout.journal)
+    }
+
+    pub(super) fn capture(
+        t: &Target<'_>,
+        quota: usize,
+        fresh: Option<Fresh>,
+    ) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor)?;
         ensure!(
             t.state.previous.is_some() && t.state.undo.len() * 2 == layout.journal,
@@ -189,7 +238,7 @@ impl Anchor {
             .rings
             .checked_add(layout.journal)
             .context("ring extent overflow")?;
-        let Some(mut image) = Storage::reserve(t, n, quota)? else {
+        let Some(mut image) = Storage::reserve(t, n, quota, fresh.and_then(Fresh::take))? else {
             return Ok(None);
         };
         let mut rest = &mut image.data[..];
@@ -339,6 +388,7 @@ impl Anchor {
         t.state.prefix = prefix;
         t.state.lineage = Rc::new(());
         t.cursor = self.layout.position;
+        t.forget_drafts();
         for slot in &mut t.slots {
             slot.settle(t.cursor);
         }
