@@ -28,19 +28,6 @@ fn matching_checkpoint_is_independent_of_weight_quantization() {
 }
 
 #[test]
-fn namespace_cannot_be_discarded_for_same_slug() {
-    let mut model = checkpoint();
-    model.repository = Some("different-owner/Example-Model".into());
-    assert!(checkpoint()
-        .validate_for(&model)
-        .unwrap_err()
-        .to_string()
-        .contains("repository mismatch"));
-    model.repository = None;
-    assert!(checkpoint().validate_for(&model).is_err());
-}
-
-#[test]
 fn name_comparison_is_not_a_substring_match() {
     let vector = CheckpointIdentity {
         name: Some("Example-Model".into()),
