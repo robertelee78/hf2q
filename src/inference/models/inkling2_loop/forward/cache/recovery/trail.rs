@@ -59,13 +59,14 @@ impl Recovery {
 }
 
 impl Turn<'_, '_> {
-    /// The end of a new prompt whose own anchor is before its first image.
+    /// The end of a new prompt whose own anchor is before its last message or
+    /// its first image. The same prompt may come again.
     pub(super) fn mark(&self) -> Result<Option<Anchor>> {
         let t = &*self.target;
         let Some(anchor) = &self.anchor else {
             return Ok(None);
         };
-        if t.cursor < anchor.position() + STEP || t.state.previous.is_none() {
+        if t.state.previous.is_none() {
             return Ok(None);
         }
         let free = self.owner.payload_quota(t, self.media.capacity());
@@ -91,9 +92,13 @@ impl Turn<'_, '_> {
             return Ok(());
         };
         let old = self.owner.committed.take();
-        let (anchor, mut trail, anchor_publication) = match old {
-            Some(old) if self.receipt.preserved => (old.anchor, old.trail, old.anchor_publication),
-            _ => (self.anchor.take(), Vec::new(), None),
+        let (anchor, opening, mut trail, anchor_publication) = match old {
+            Some(old) if self.receipt.preserved => {
+                let displaced = self.displaces.then_some(self.receipt.prompt);
+                let opening = displaced.unwrap_or(old.opening);
+                (old.anchor, opening, old.trail, old.anchor_publication)
+            }
+            _ => (self.anchor.take(), self.receipt.prompt, Vec::new(), None),
         };
         trail.extend(pending.mark);
         if anchor.is_some() {
@@ -106,6 +111,7 @@ impl Turn<'_, '_> {
                 publication: None,
                 anchor_publication,
                 anchor,
+                opening,
                 trail,
                 prompt_undo: None,
                 canonical_cue: false,
