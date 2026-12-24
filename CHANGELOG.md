@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Qwen4-35B-A3B: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, video, tool calls, drafting, `--glp` and a cache that survives a restart.
+- Qwen4-35B-A3B: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, video, tool calls, drafting, `--glp`, `hf2q chat` and a cache that survives a restart. On Macs with less memory, such as 48 or 64 GB, it first shortens the context and then starts without pictures, and says how much memory they need. That was tried on a larger Mac that reported 48 GB, not on a small one.
 - Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. It runs without a drafter for now.
 
 ### Changed
@@ -29,12 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
 
+- Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
+- When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
+
 ### Fixed
 
 - On Gemma 4, a conversation with a picture failed with a server error (HTTP 500) after a tool call. Versions 0.1.29 to 0.1.39 have this fault.
-
-### Fixed
-
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.
 - With a drafter, Qwen 3.6 and 3.8 ignored the `stop` strings of a request and wrote on. The answer now ends right before the first one. A streamed answer no longer shows the stop string itself, and a stop inside a longer token is found.
 - Gemma 4 no longer shows a request's `stop` string in a streamed answer, and it now also stops at one inside a longer token. DeepSeek V4 0731 no longer shows it in any answer. The same holds for Qwen with `--scheduler fifo-serial`.

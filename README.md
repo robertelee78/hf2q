@@ -304,7 +304,7 @@ images, says how much memory they need, and refuses requests that hold one; with
 it; without one, or when a separate one would leave less than 64K tokens of
 context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
 both stay down to 8K. Qwen4 runs alone:
-other models, `hf2q chat` and grafts do not work with it yet. `--glp` needs a
+other models and grafts do not work with it yet. `--glp` needs a
 file you name, because there is no tested default for it.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
