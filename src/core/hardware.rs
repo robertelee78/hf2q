@@ -185,32 +185,34 @@ pub fn available_memory_bytes(system: &sysinfo::System) -> u64 {
 }
 
 /// Free pages, the file cache and purgeable memory.
+///
+/// Read with sysctl on purpose. macOS answers `host_statistics64`, which
+/// sysinfo uses, from a copy up to a second old when programs ask often; right
+/// after a restart that copy still held the stopped server's model.
 #[cfg(target_os = "macos")]
 fn reclaimable_bytes() -> Option<u64> {
-    // Every call to mach_host_self takes one more reference to the port.
-    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
-    // SAFETY: the kernel writes at most `count` words into `stat`, a plain
-    // struct of counters; sysconf takes no pointers.
-    let (stat, page) = unsafe {
-        let mut stat: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT as libc::mach_msg_type_number_t;
-        #[allow(deprecated)]
-        let result = libc::host_statistics64(
-            *HOST.get_or_init(|| libc::mach_host_self()),
-            libc::HOST_VM_INFO64,
-            (&mut stat as *mut libc::vm_statistics64).cast(),
-            &mut count,
-        );
-        if result != libc::KERN_SUCCESS {
-            return None;
-        }
-        (stat, u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?)
+    let count = |name: &std::ffi::CStr| {
+        let mut value = 0_u64;
+        let mut size = std::mem::size_of_val(&value);
+        // SAFETY: the kernel writes at most `size` bytes into `value`; these
+        // counters have four or eight, and the rest stays zero.
+        let result = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&mut value as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (result == 0).then_some(value)
     };
-    // Pages read ahead are both free and file cache.
-    let (free, cache) = (stat.free_count, stat.external_page_count);
-    let pages = u64::from(free.saturating_sub(stat.speculative_count))
-        + u64::from(cache)
-        + u64::from(stat.purgeable_count);
+    // SAFETY: sysconf takes no pointers.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    // Pages read ahead are file cache here and not free.
+    let pages = count(c"vm.page_free_count")?
+        + count(c"vm.page_pageable_external_count")?
+        + count(c"vm.page_purgeable_count")?;
     Some(pages * page)
 }
 
