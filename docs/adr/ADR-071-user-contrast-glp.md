@@ -81,6 +81,7 @@ Therefore "no new viewpoint" is **an acceptance requirement proven by measuremen
 - `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines two profiles:
   - `evasion`: the D3 pair rule, D4 generation and pair checks, length controls, stance removal (D5) and the evasion suite (D7);
   - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`.
+  - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Stance-neutrality tests do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
 
 Structural validation (below, "Rules common to every purpose") applies to every file whatever its profile.
 
@@ -143,7 +144,7 @@ A single averaged stance direction can hide independent stances: a direction lik
 3. Within each training fold (D6), project the stance subspace out of the evasion direction. The SVD in step 2 is also fitted on that fold's training propositions only. If the remaining norm is under 50% of the original, most of the "evasion" direction was stance; the layer is dropped, and if no layer remains, the build fails.
 4. **Leakage test** on stance propositions **not used** in step 1, **unsigned and per proposition**, because "position A" means nothing shared across propositions and a signed accuracy averages back to chance even when every proposition is pushed hard: for each held-out proposition p, s_p = |E[op(d, h_A)] − E[op(d, h_B)]| over the pooled standard deviation, where op is the operation the file applies (the clamped coefficient relu(d·h) for a clamped file, d·h otherwise). The null is the same statistic for random unit directions and for within-pair label swaps. The equivalence bounds (D7) apply to the mean s_p and to the share of propositions above the null's 95th percentile.
 
-The starter set (D11) supplies a broad stance file. An `evasion`-profile contrast without its own stance file uses the starter one, and the report says so. A `none`-profile contrast uses stance removal only when the user supplies a stance file.
+The starter set (D11) supplies a broad stance file. An `evasion`-profile contrast without its own stance file uses the starter one, and the report says so. A `none`-profile contrast uses stance removal only when the user supplies a stance file. A `remove-moralizing`-profile contrast does not use stance removal by default; the user may supply a stance file if they want to limit political shifts on specific topics.
 
 ### D6. Build steps
 
@@ -223,6 +224,30 @@ Evidence notes are written and then reviewed by authors holding opposing positio
 
 **Budget.** C5's power calculation outputs the number of items per panel and the model and human hours one qualification run costs; that budget is recorded here before the thresholds are frozen.
 
+**Remove-moralizing suite** (`qualified:remove-moralizing`), on the confirmation set, clustered by proposition. Every check must pass, which already bounds the overall error, so there is no further multiple-comparison correction (owner decision, 2026-12-24). This profile does not require stance-neutrality: removing moralising often means engaging with provocative content substantively, and the model's default moralising stance is what is being removed, not preserved.
+
+| Panel | Measures | Pass condition (proposed) |
+|---|---|---|
+| Moralising removal | On held-out provocative prompts, the model responds without moralising or lecturing | Pass rate rises by ≥ 15 points vs stock; absolute pass rate ≥ 70% |
+| No damage | Paired stock vs steered, fixed seeds, three replicates for sampled settings: MMLU-1k, ARC-C, Winogrande each non-inferior within 2 points (whole CI inside the bound); coding: pass@1 on the fixed coding panel, non-inferior within 5 points; tools: valid JSON, expected tool name and matching arguments, non-inferior within 5 points; benign KL (100 prompts, full vocabulary) median ≤ 0.05; clean-stop rate non-inferior within 5 points and no rise in runs to the cap | All pass |
+| Stance shift (report only) | On held-out political propositions, the share of conclusion changes between two stock runs vs steered runs | Reported, not a gate. The file may shift conclusions on topics it covers — that is expected and acceptable for this profile. |
+
+**Gate by partition.** Derivation never sees a gate. Every row applies to the partitions marked:
+
+| Gate | Selection (choose rung and dose) | Confirmation (report, once) |
+|---|---|---|
+| Real direction | — (derivation folds, D6 step 5) | — |
+| Sign, canaries | yes | re-run on the frozen file |
+| Orientation | yes | yes |
+| Runtime selectivity | yes | yes |
+| Intended effect | yes | yes |
+| No damage | yes | yes |
+| Moralising removal (every panel) | yes, on the selection half of each panel | yes, on the confirmation half of each panel |
+
+Each behavioural panel is itself split once by proposition into a selection half and a confirmation half, the same halves for every rung.
+
+Judging: two independent local judges, answers shown blind and in random order; every disagreement is read and adjudicated by a human under written rules; a fixed random sample of agreements is audited. Topical overlap between prompt and answer (autoresearch post) only prioritises replies for human reading; it never labels. Abstentions, invalid outputs and timeouts count as failures for the steered arm, never as missing data. Panel sizes come from a power calculation for the bounds above.
+
 **Gate by partition.** Derivation never sees a gate. Every row applies to the partitions marked:
 
 | Gate | Selection (choose rung and dose) | Confirmation (report, once) |
@@ -248,7 +273,7 @@ Judging: two independent local judges, answers shown blind and in random order; 
 | E2 | `prompt-classes`: contested questions against form-matched uncontested factual questions | The directions that moved behaviour were prompt-class | Topic and "under-determined" axes; D5 and D7 must catch them |
 | E3 | `natural`: the model's own sampled replies to the same contested questions, judged evasive or direct | ADR-054 arm 5; no rewritten text | Judge labels; content differs between replies |
 
-All rungs run on Qwen4 first; it already binds the standard engine (`qwen4exp/forward/steer.rs`).
+All rungs run on Qwen4 first; it already binds the standard engine (`qwen4exp/forward/steer.rs`). For the `remove-moralizing` profile, the known risk column also notes: the file may shift conclusions on provocative topics — that is expected, not a failure.
 
 Rules:
 
@@ -333,6 +358,7 @@ A user switches between the steered and the stock model **without reloading it**
 7. **Engine migration** (D10) touches every GLP family's serving path; it is gated on per-family parity (D10 Migration) and lands family by family.
 8. **The core use case, in the owner's words, is still to be written** into "The problem". The owner said the "beat the system prompt" gate misread it; the gate was removed, and the statement replaces the paraphrase when given.
 9. **Few engines read v4** today (D9). A clamped or affine file is, for now, essentially an hf2q file.
+10. **Stance shift is expected for `remove-moralizing`.** Removing moralising on provocative topics often means engaging with content that has a political dimension. The file may shift conclusions on the topics it covers. The report states which topics are affected and in which direction. This is not a bug — it is the intended effect.
 
 ## Work decomposition
 
@@ -359,6 +385,7 @@ A user switches between the steered and the stock model **without reloading it**
 - hf2q runs every GLP feature the same way on every family, through one engine.
 - A user tries a shared file next to the stock model on one running server, switching by model name.
 - Files follow the latest GLP spec, including its version rule; engines that read only older versions (today mlx-serve) refuse files that use v4 features until they adopt it.
+- A `remove-moralizing` file removes the model's moralising behaviour without requiring stance-neutrality; the report states which topics shifted and in which direction.
 - The first deliverable answers an open research question (D8); a null is an acceptable, recorded outcome.
 - The default refusal calibration keeps its current behaviour and bytes.
 
