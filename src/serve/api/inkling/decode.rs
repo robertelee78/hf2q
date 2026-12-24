@@ -3,6 +3,7 @@ use crate::core::inkling_encoding::{
     Channel, Event, InklingTokenizer, Output, Parser, ASSISTANT, CALL, END, EOS, ORDINARY, TEXT,
     THINK, TOKENS,
 };
+use crate::core::token_noise::Dice;
 use crate::serve::{
     api::{
         grammar::{
@@ -12,12 +13,22 @@ use crate::serve::{
         },
         sse::{DeltaKind, GenerationEvent},
     },
-    sampler_pure::{sample_token, SAMPLING_EPS},
+    sampler_pure::{self, sample_token, SAMPLING_EPS},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, sync::Arc};
 mod overlap;
 pub(super) use overlap::Worker as MaskWorker;
+
+/// Whether draws add noise instead of ordering the whole vocabulary. Close to
+/// zero, scores over temperature are too large to add noise to exactly. The log
+/// of removed probability needs the full mask over the model's own scores.
+fn noise(p: &sampler_pure::SamplingParams) -> bool {
+    p.temperature >= 0.05
+        && p.repetition_penalty == 1.
+        && sampler_pure::temperature_only(p, TOKENS as usize)
+        && mask::zt_log_path().is_none()
+}
 
 pub(super) struct Vocabulary {
     pub tokenizer: InklingTokenizer,
@@ -283,6 +294,7 @@ impl<'a> Decode<'a> {
             logits[index] = score;
         }
         let p = &req.sampling;
+        let shared = noise(p);
         if let Some(grammar) = &self.active {
             for &id in &self.vocab.nul {
                 logits[id] = f32::NEG_INFINITY;
@@ -305,7 +317,7 @@ impl<'a> Decode<'a> {
                 );
                 return Ok(id);
             }
-            if !self.lookahead.apply(logits) {
+            if !shared && !self.lookahead.apply(logits) {
                 mask::mask_invalid_tokens_with_eog(grammar, &self.vocab.bytes, &[END], logits);
             }
         } else if ordinary {
@@ -320,9 +332,36 @@ impl<'a> Decode<'a> {
             logits.iter().any(|v| v.is_finite()),
             "empty Inkling support"
         );
-        let id = sample_token(logits, p, &self.generated);
+        let id = if shared {
+            self.draw(p, logits)?
+        } else {
+            sample_token(logits, p, &self.generated)
+        };
         ensure!(logits[id as usize].is_finite(), "masked Inkling token");
         Ok(id)
+    }
+
+    /// The largest score plus noise is a draw from the softmax of whatever
+    /// is allowed, so the grammar is asked about the best tokens alone.
+    fn draw(&self, p: &sampler_pure::SamplingParams, logits: &[f32]) -> Result<u32> {
+        let dice = Dice {
+            seed: p.seed.context("unseeded Inkling draw")?,
+            index: self.generated.len(),
+            temperature: p.temperature as f32,
+        };
+        let mut scores = logits.to_vec();
+        sampler_pure::perturb(&mut scores, p.temperature, &dice.row(0, logits.len()));
+        Ok(match &self.active {
+            Some(grammar) => mask::sample_greedy_valid_token(
+                &mut scores,
+                &self.generated,
+                1.,
+                grammar,
+                &self.vocab.bytes,
+                &[END],
+            ),
+            None => sampler_pure::sample_greedy(&scores),
+        })
     }
 
     pub fn step(

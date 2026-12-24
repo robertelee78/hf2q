@@ -531,6 +531,8 @@ Validation: Ordinary public r2c conformance and semantic tool consumers on exact
 
 Ownership: hf2q grammar/sampling owner.
 
+Sampled draws: with temperature alone (the default), each draw adds seeded noise to the scores and takes the best token that the rules allow, as Flash does. The distribution is the one after masking and ordering the whole vocabulary; the text for a given seed is another. No mask is prepared for these draws. In real omp tasks on an M5 Ultra the prepared mask was always ready in time; ordering 200,000 scores was the cost, 2.7 ms per token on average against 0.3 ms now. Requests with top-k, top-p, min-p, a repetition penalty or a temperature below 0.05 keep the mask prepared during the model step.
+
 Predecessors: S2, G5.
 
 Priority: High.
