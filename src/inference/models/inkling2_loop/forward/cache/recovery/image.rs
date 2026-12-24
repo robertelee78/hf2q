@@ -2,6 +2,7 @@
 //! K/V is append-only below the anchor. Borrow only that prefix, never the
 //! corresponding conv inputs. Disk images include the global rows as well.
 use super::*;
+use rayon::prelude::*;
 
 /// An anonymous staging or retained image. A short read, cancellation or
 /// preflight error unmaps it.
@@ -154,7 +155,6 @@ pub(super) struct Anchor {
 // the original byte stream separately. Keep chunk order independent of the
 // Rayon pool size and cover the undo suffix, including a short final chunk.
 fn anchor_digest(bytes: &[u8]) -> Hash {
-    use rayon::prelude::*;
     const STRIPES: usize = 16;
     const MIN: usize = 1 << 20;
     if bytes.len() <= MIN {
@@ -191,16 +191,21 @@ impl Anchor {
         let Some(mut image) = Storage::reserve(t, n, quota)? else {
             return Ok(None);
         };
-        let mut offset = 0;
+        let mut rest = &mut image.data[..];
+        let mut copies = Vec::with_capacity(48 * 6);
         for (i, view) in layout.planes(t)?.into_iter().enumerate() {
             if !layout.borrowed(i) {
-                let bytes = bytemuck::cast_slice(view);
-                image.data[offset..offset + bytes.len()].copy_from_slice(bytes);
-                offset += bytes.len();
+                let bytes: &[u8] = bytemuck::cast_slice(view);
+                let (part, after) = rest.split_at_mut(bytes.len());
+                copies.push((part, bytes));
+                rest = after;
             }
         }
-        ensure!(offset == layout.rings, "wrong recovery ring extent");
-        image.data[offset..].copy_from_slice(bytemuck::cast_slice(&t.state.undo));
+        ensure!(rest.len() == layout.journal, "wrong recovery ring extent");
+        rest.copy_from_slice(bytemuck::cast_slice(&t.state.undo));
+        copies
+            .into_par_iter()
+            .for_each(|(part, bytes)| part.copy_from_slice(bytes));
         let digest = anchor_digest(&image.data);
         Ok(Some(Self {
             layout,
@@ -299,6 +304,42 @@ impl Anchor {
         t.state.prefix = self.prefix;
         t.state.lineage = Rc::new(());
         t.cursor = pos;
+        Ok(())
+    }
+
+    /// Bring another lane to this position. `from` keeps all it has.
+    pub(super) fn copy(
+        &self,
+        from: &Target<'_>,
+        t: &mut Target<'_>,
+        input: Prefix<'_>,
+    ) -> Result<()> {
+        let mut views = self.spill(from, input)?;
+        let undo = views.pop().context("missing Inkling journal")?;
+        let mut dest = Vec::with_capacity(views.len());
+        for slot in &mut t.slots {
+            slot.destinations(self.layout.position, false, &mut dest)?;
+        }
+        ensure!(
+            dest.iter()
+                .map(|d| d.len())
+                .eq(views.iter().map(|v| v.len())),
+            "wrong Inkling copy layout"
+        );
+        dest.into_par_iter()
+            .zip(views)
+            .flat_map(|(dest, view)| dest.par_chunks_mut(1 << 20).zip(view.par_chunks(1 << 20)))
+            .for_each(|(dest, view)| dest.copy_from_slice(view));
+        let (before, prefix) = input.keys(t.state.origin);
+        t.state.undo.clear();
+        t.state.undo.extend_from_slice(undo);
+        t.state.previous = Some(before);
+        t.state.prefix = prefix;
+        t.state.lineage = Rc::new(());
+        t.cursor = self.layout.position;
+        for slot in &mut t.slots {
+            slot.settle(t.cursor);
+        }
         Ok(())
     }
 
