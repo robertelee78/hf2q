@@ -382,17 +382,17 @@ and those of layers 20-23 in 8 bits.
 | `nvfp4` | 17.6 GB | kept as they are | Q8_0 | Q8_0 |
 | `q4_k_m` | 15.7 GB | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
 
-What each loses against the source weights, on 16 passages of 2,048 tokens of code
-and documentation:
+What each loses against the source weights, measured with llama.cpp on 16
+passages of 2,048 tokens of code and documentation:
 
-| `--quant` | Mean KL divergence | Same most likely token | Perplexity (source: 2.356) |
+| `--quant` | Mean KL divergence | Same most likely token | Perplexity (source: 2.3563) |
 |---|---:|---:|---:|
-| `q8_0` | 0.0045 | 98.0% | 2.355 |
-| `nvfp4` | 0.0046 | 98.0% | 2.355 |
-| `q4_k_m` | 0.0128 | 96.5% | 2.370 |
+| `q8_0` | 0.0045 | 98.05% | 2.3547 |
+| `nvfp4` | 0.0046 | 97.95% | 2.3555 |
+| `q4_k_m` | 0.0128 | 96.53% | 2.3698 |
 
 `q4_k_m` is the smallest. If you want more quality, take `nvfp4`: `q8_0` is
-10 GB larger and measured no better, because most experts have only 4 bits in
+10 GB larger and nearly identical in this test, because most experts have only 4 bits in
 the source. The `nvfp4` figures are from ggml-org's file, which stores the
 matrices in the same types.
 
