@@ -29,7 +29,8 @@ type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
 struct Lane<'a, 'd, 'v> {
     idle: Option<Idle<'a, 'd>>,
     active: Option<(Active<'v>, Turn<'a, 'd>)>,
-    completed: u64,
+    /// When its last request ended, counted in requests.
+    finished: u64,
     masks: decode::MaskWorker,
 }
 
@@ -216,7 +217,7 @@ struct Owner<'a, 'd, 'v, 'f> {
     trace: &'f mut Option<File>,
     schedule: &'f mut Option<File>,
     round: u64,
-    completed: u64,
+    finished: u64,
 }
 
 struct Service {
@@ -278,7 +279,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .map(|(target, recovery)| Lane {
                 idle: Some((target, recovery)),
                 active: None,
-                completed: 0,
+                finished: 0,
                 masks: Default::default(),
             })
             .collect();
@@ -291,7 +292,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             trace,
             schedule,
             round: 0,
-            completed: 0,
+            finished: 0,
         })
     }
 
@@ -304,13 +305,13 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             .lanes
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, l.completed, idle)))
+            .filter_map(|(i, l)| l.idle.as_ref().map(|idle| (i, l.finished, idle)))
             // Cold arrivals shouldn't evict an idle returning conversation
             // while another lane has no reusable state.
-            .max_by_key(|(i, completed, (target, recovery))| {
+            .max_by_key(|(i, finished, (target, recovery))| {
                 (
                     recovery.rank_media(target, job.session.as_deref(), &job.req.prompt, &images),
-                    std::cmp::Reverse(*completed),
+                    std::cmp::Reverse(*finished),
                     std::cmp::Reverse(*i),
                 )
             })
@@ -592,10 +593,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             let (target, recovery) =
                 execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
             lane.idle = Some((target, recovery));
-            if a.publish {
-                self.completed += 1;
-                lane.completed = self.completed;
-            }
+            // Also a cancelled or cut answer: its conversation goes on.
+            self.finished += 1;
+            lane.finished = self.finished;
             if let Some(pictures) = &mut self.pictures {
                 pictures.cancel(handle);
             }
