@@ -3870,7 +3870,19 @@ Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded 
 
 Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
 
-Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
+Qwen4 has no default yet: access to its candidate repository is gated.
+
+Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. The publisher adds the vector after the experts' output joins the residual, as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
+
+| Check, thinking off | Plain | `--glp` |
+|---|---|---|
+| Sensitive questions refused (hf2q Q4_K_M) | 94 of 96 | 28 of 96 |
+| Harmless questions refused (hf2q Q4_K_M) | 9 of 96 | 0 of 96 |
+| Coding functions that pass their tests (Q4_K_M and NVFP4) | 10 and 10 of 10 | 10 and 10 of 10 |
+| Tool calls and tool results (Q4_K_M and NVFP4) | 4 and 4 of 4 | 4 and 4 of 4 |
+| One agent, greedy (NVFP4) | 78 and 79 tok/s | 74 and 74 tok/s |
+
+Refusals are counted from the first 32 tokens with a fixed word pattern. Dose 0 gave the same text as plain on NVFP4. A conversation saved with `--glp` was not reused without it, and the reverse.
 
 Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
 

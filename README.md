@@ -1350,7 +1350,7 @@ publisher asks you to accept its terms on Hugging Face and log in before the
 first download; hf2q says so when that is missing.
 
 A file you name is your choice. If it does not say which model it is for, you
-get one warning. hf2q refuses it only when it is damaged, was made for another
+get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
 model, or needs something hf2q lacks, and then lists everything missing.
 Inkling 2 Mini passes several times through the same layers, and a standard GLP
 file does not say how it counts them; there hf2q runs only the tested file and
@@ -1413,7 +1413,8 @@ that policy when activating the local model. Do not combine `--glp` with
 
 `--glp <file.gguf>` loads a local artifact. Explicit Hub repositories and file
 URLs resolve to immutable revisions. Bare `--glp` never searches: it uses the
-tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`;
+tested file described above. `--glp-alpha` overrides the artifact's `glp.alpha_default`
+(0.6 for the tested Inkling file, which declares none);
 standard project policies never invent a missing dose. Legacy native defaults
 are unchanged.
 Strength needs validation for the actual checkpoint and application site.
