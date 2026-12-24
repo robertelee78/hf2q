@@ -451,6 +451,13 @@ pub(crate) fn template_supports_enable_thinking(template_str: &str) -> bool {
     }
 }
 
+/// Whether the template has a thinking switch, even when it leaves the
+/// opening to the model as Gemma 4 does. Such a template still defaults to off.
+pub(crate) fn template_switches_thinking(template: &str) -> bool {
+    let render = |on| render_jinja_template(template, "x", Some(on));
+    matches!((render(true), render(false)), (Ok(on), Ok(off)) if on != off)
+}
+
 fn rendered_prompt_opens_thinking(enabled: &str, disabled: &str) -> bool {
     let e = enabled.trim_end();
     let d = disabled.trim_end();

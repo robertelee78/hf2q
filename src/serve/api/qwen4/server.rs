@@ -55,9 +55,10 @@ impl Model {
     fn json(&self, loaded: bool) -> Value {
         json!({
             "object":"model", "id":self.id, "created":0, "owned_by":"hf2q",
-            "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
+            "arch":ENTRY.arch, "architecture":ENTRY.arch, "quant":self.quant, "loaded":loaded,
             "context_length":self.context, "peak_bytes":self.peak,
             "candidate_id":self.candidate(), "vision":self.files.projector().is_some(), "video":self.files.projector().is_some(),
+            "input_modalities":if self.files.projector().is_some() { json!(["text", "image", "video"]) } else { json!(["text"]) },
             "request_model":self.id, "selectable":true, "qualified":false,
         })
     }
