@@ -39,6 +39,8 @@ const QUIET: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1024;
 /// Rows stay in their slot while this much waits for the disk.
 const WAITING: u64 = 1 << 30;
+/// A slot that is given up while this much waits is not saved further.
+const LIMIT: u64 = 4 << 30;
 /// Reading a state costs as much as computing a few hundred rows.
 const WORTH: usize = 512;
 
@@ -223,7 +225,7 @@ impl Qwen35Saver {
         self.files.waiting() > WAITING
     }
 
-    /// Save all of a slot now. It never waits for the disk: other
+    /// Save what is left of a slot now. It never waits for the disk: other
     /// conversations are waiting for the worker.
     pub(super) fn finish(
         &self,
@@ -234,6 +236,7 @@ impl Qwen35Saver {
         mut draft: DraftRestore<'_>,
     ) -> Result<()> {
         loop {
+            ensure!(self.files.waiting() < LIMIT, "the disk is too slow for it");
             let draft = draft
                 .as_mut()
                 .map(|(device, runtime)| (*device, &mut **runtime));
@@ -389,7 +392,8 @@ impl Qwen35Saver {
                 .filter(usable)
                 .map(|cut| cut.tokens)
                 .max()?;
-            (ledger.key == self.key && longest >= cached + WORTH).then_some(longest)
+            let fits = ledger.key == self.key && ledger.tokens.len() <= kv.max_seq_len as usize;
+            (fits && longest >= cached + WORTH).then_some(longest)
         };
         // A damaged one is removed, so the next best has its turn.
         for _ in 0..4 {

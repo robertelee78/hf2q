@@ -537,6 +537,7 @@ impl Store {
         files.remove(&id);
         lock(&self.stopped).insert(id, Stopped::Removed);
         self.forget(id, None);
+        self.unlink(id);
     }
 
     /// Make room for `bytes` of conversation `id`: what it continues goes
@@ -574,9 +575,11 @@ impl Store {
                     return Ok(());
                 }
                 let oldest = |(&other, s): &(&u64, &Saved)| (!older.contains(&other), s.modified);
-                others.min_by_key(oldest).map(|(&other, _)| other)
+                let oldest = others.min_by_key(oldest).map(|(&other, _)| other);
+                // Then what was begun, of which some was perhaps given up.
+                oldest.or_else(|| files.keys().copied().find(|&other| Some(other) != id))
             };
-            self.evict(files, next.context("other conversations are being saved")?);
+            self.evict(files, next.context("there is no room")?);
         }
     }
 }

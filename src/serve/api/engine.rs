@@ -20270,18 +20270,29 @@ fn admit_qwen35_slot(
     // spills that state first; a request whose own conversation was spilled
     // earlier and matches better than the granted slot gets it restored here
     // and then resumes exactly as it would have in its original slot.
+    if let Some(saver) = &guard.saver {
+        let kv = guard.kv.as_mut().expect("kv Some during Qwen35 admission");
+        let qwen = &mut *guard.model;
+        let slot_idx = handle.slot_id.0 as usize;
+        let saved = supervised_gpu_call(supervisor, "Qwen35 conversation save", || {
+            qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::save_leaving(
+                saver, kv, handle.slot_id, &mut retained_tokens[slot_idx], &prompt_anchors[slot_idx],
+                &prompt_tokens, &request_pictures,
+                qwen.dflash2.as_mut().map(|runtime| (device, runtime))))
+        });
+        if let Err(error) = saved {
+            tracing::warn!("conversation not saved to disk: {error:#}");
+        }
+        let lent = qwen.model.with_gpu_cache_mut(|device, _| Ok(qwen35_slot_spill::lend_from_disk(
+            saver, kv, slot_spills, handle.slot_id, retained_tokens, &prompt_anchors[slot_idx],
+            preferred.filter(|preference| preference.slot == handle.slot_id),
+            &prompt_tokens, &request_pictures, device, qwen.dflash2.as_ref(), require_paired)));
+        if let Err(error) = lent {
+            tracing::warn!("no saved conversation was looked for: {error:#}");
+        }
+    }
     let reclaim = match supervised_gpu_call(supervisor, "Qwen35 paired slot reclaim", || {
         let qwen = &mut *guard.model;
-        if let Some(saver) = &guard.saver {
-            let saved = qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::exchange_with_disk(
-                saver, guard.kv.as_mut().expect("kv Some during Qwen35 admission"), slot_spills,
-                handle.slot_id, retained_tokens, &prompt_anchors[handle.slot_id.0 as usize],
-                preferred.filter(|preference| preference.slot == handle.slot_id),
-                &prompt_tokens, &request_pictures, device, qwen.dflash2.as_mut(), require_paired));
-            if let Err(error) = saved {
-                tracing::warn!("conversation not saved to disk: {error:#}");
-            }
-        }
         qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::reclaim_qwen35_slot(
         guard.kv.as_mut().expect("kv Some during Qwen35 admission"),
         slot_spills,

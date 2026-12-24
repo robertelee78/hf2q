@@ -382,29 +382,37 @@ pub(super) fn spill_reclaimed_qwen35_slot(
     Ok(())
 }
 
-/// With `--kv-persist`, before [`reclaim_qwen35_slot`]: save the conversation
-/// that is about to leave `slot`, and put the one that the request continues
-/// among the spills if the disk has more of it than memory.
+/// With `--kv-persist`: save the conversation that is about to leave `slot`.
+pub(super) fn save_leaving(
+    saver: &Qwen35Saver, kv: &mut HybridKvCache, slot: SlotId,
+    retained: &mut Qwen35RetainedPrefix, anchor: &Qwen35AnchorStore,
+    prompt_tokens: &[u32], request_pictures: &PromptPictures, draft: DraftRestore<'_>,
+) -> anyhow::Result<()> {
+    if prompt_beside_retained(retained, prompt_tokens, request_pictures).starts_with(&retained.tokens) {
+        return Ok(());
+    }
+    saver.finish(kv, slot, retained, anchor, draft)
+}
+
+/// With `--kv-persist`, before [`reclaim_qwen35_slot`]: put the conversation
+/// that the request continues among the spills if the disk has more of it than
+/// memory. The disk may be slow, so this is no GPU transaction.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn exchange_with_disk(
+pub(super) fn lend_from_disk(
     saver: &Qwen35Saver,
-    kv: &mut HybridKvCache,
+    kv: &HybridKvCache,
     store: &mut Qwen35SlotSpillStore,
     slot: SlotId,
-    retained: &mut [Qwen35RetainedPrefix],
+    retained: &[Qwen35RetainedPrefix],
     anchor: &Qwen35AnchorStore,
     in_place: Option<Qwen35SlotPreference>,
     prompt_tokens: &[u32],
     request_pictures: &PromptPictures,
     device: &MlxDevice,
-    mut runtime: Option<&mut DFlash2Runtime>,
+    runtime: Option<&DFlash2Runtime>,
     require_paired: bool,
-) -> anyhow::Result<()> {
-    let own = &mut retained[slot.0 as usize];
-    if !prompt_beside_retained(own, prompt_tokens, request_pictures).starts_with(&own.tokens) {
-        saver.finish(kv, slot, own, anchor, runtime.as_mut().map(|r| (device, &mut **r)))?;
-    }
-    let in_place = in_place_for_route(slot, own, anchor, prompt_tokens, request_pictures,
+) {
+    let in_place = in_place_for_route(slot, &retained[slot.0 as usize], anchor, prompt_tokens, request_pictures,
         in_place, require_paired);
     let spilled = best_spill_match(store, prompt_tokens, request_pictures, require_paired);
     let cached = in_place.into_iter().chain(spilled.map(|(_, preference)| preference))
@@ -413,12 +421,11 @@ pub(super) fn exchange_with_disk(
         .chain(store.newest_first().map(|(_, entry)| entry.payload.retained.saved.id()))
         .collect();
     let found = saver.load(kv, prompt_tokens, request_pictures, cached, require_paired, &held,
-        anchor, device, runtime.as_deref());
+        anchor, device, runtime);
     if let Some(spill) = found {
         let bytes = spill.kv.total_bytes() + ledger_bytes(&spill.retained, &spill.anchor);
         store.lend(bytes as u64, spill);
     }
-    Ok(())
 }
 
 /// Generation admission's reclaim step, run once the scheduler granted
