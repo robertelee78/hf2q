@@ -37,7 +37,7 @@ impl Sample {
             registry: d.registry_id(),
             page: page_size()?,
             physical: system.total_memory(),
-            available: system.available_memory(),
+            available: crate::core::hardware::available_memory_bytes(&system),
             recommended: metal.recommended_max_working_set_size(),
             buffer_limit: metal.max_buffer_length() as u64,
             allocated: metal.current_allocated_size() as u64,

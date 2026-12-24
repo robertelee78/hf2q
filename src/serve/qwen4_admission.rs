@@ -163,6 +163,8 @@ pub(super) struct Decision {
     slots: u32,
     limits: Limits,
     bytes: Terms,
+    /// Why this is less than what was wanted.
+    reduced: Option<String>,
 }
 
 #[derive(Debug)]
@@ -193,6 +195,28 @@ impl std::error::Error for Refused {}
 impl Refused {
     fn over_kv_budget(&self) -> bool {
         self.decision.limits.kv_ceiling.is_some_and(|cap| self.decision.bytes.all_slots_committed > cap)
+    }
+
+    fn reduced(&self) -> String {
+        let (d, limits) = (&self.decision, &self.decision.limits);
+        let limit = limits.effective_peak_limit;
+        let mut need = d.bytes.peak;
+        let why = if self.over_kv_budget() {
+            need = d.bytes.all_slots_committed;
+            ", more than --kv-cache-budget allows".to_owned()
+        } else if need <= limit {
+            ", with a buffer larger than macOS allows".to_owned()
+        } else if limit == limits.host_remaining {
+            format!(", and {} of memory is free for it now", gib(limit))
+        } else if limit == limits.working_set_remaining {
+            format!(", and macOS lets the GPU use {}", gib(limit))
+        } else {
+            format!(", and the memory budget for models leaves {}", gib(limit))
+        };
+        format!(
+            "Reduced from {} conversation(s) with {} tokens each: that needs {}{why}",
+            d.slots, d.context_per_slot, gib(need)
+        )
     }
 
     fn without_images(&self) -> String {
@@ -235,6 +259,7 @@ impl Candidate<'_> {
                 slots: self.profile.slots,
                 limits,
                 bytes,
+                reduced: None,
             };
             if let Some(reason) = refusal {
                 return Err(Refused { reason, decision }.into());
@@ -340,6 +365,7 @@ fn admit(
         let most = largest_picture(physical);
         super::api::qwen4::media_memory(most, slots) + most as u64 * PATCH_BYTES
     });
+    let mut wanted = None;
     let mut last = None;
     for (context, slots) in attempts(
         context.effective_tokens as usize,
@@ -367,8 +393,23 @@ fn admit(
             match candidate.reserve(resident_memory::process(), path, pool, || {
                 ple::Capacity::read(Some(&device))
             }) {
-                Ok(admitted) => return Ok(admitted),
-                Err(error) => last = Some(error),
+                Ok((mut decision, reservation)) => {
+                    decision.reduced = wanted
+                        .filter(|(shape, _)| *shape != (context, slots))
+                        .map(|(_, reason)| reason);
+                    return Ok((decision, reservation));
+                }
+                Err(error) => {
+                    // The smallest need for what was wanted, tried last.
+                    let shape = (context, slots);
+                    if let Some(refused) = error
+                        .downcast_ref::<Refused>()
+                        .filter(|_| wanted.as_ref().is_none_or(|(first, _)| *first == shape))
+                    {
+                        wanted = Some((shape, refused.reduced()));
+                    }
+                    last = Some(error);
+                }
             }
         }
     }
@@ -600,8 +641,9 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 
 impl Decision {
     fn summary(&self) -> String {
+        let reduced = self.reduced.as_ref().map_or(String::new(), |line| format!("\n{line}"));
         format!(
-            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available",
+            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available{reduced}",
             self.context_per_slot,
             self.slots,
             gib(self.bytes.peak),
