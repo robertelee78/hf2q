@@ -28,9 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--kv-persist` has a disk limit now. Without `--kv-persist-budget`, hf2q keeps at most 64 GiB per model family, and at most half of the free space plus what the directory already holds. A larger directory is trimmed, older conversations first. `--kv-persist-budget 0` keeps everything.
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
-
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
+- A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
+- DeepSeek V4.1 files with another n-gram token map load now. They were refused before.
+- `--glp` no longer refuses a file from `hf2q calibrate` because of two fixed hashes in it. A file that does not say which model or revision it was made for runs with a warning. A refusal says what does not fit.
 
 ### Fixed
 

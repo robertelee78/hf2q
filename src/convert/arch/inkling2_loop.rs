@@ -209,7 +209,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
         let (tensors, shards, vision) = open_text_checkpoint(path, true)?;
         let count = |kind| tensors.values().filter(|t| t.component == kind).count();
         return Ok(format!(
-            "Inkling 2 Mini source, experimental\n\
+            "Inkling 2 Mini source\n\
              Checked: config and the headers of {} weight file(s); {} text tensors, vision {}\n\
              `hf2q convert` with --quant q8_0, q4_k_m or nvfp4 writes a GGUF to run",
             shards.files.len(),
