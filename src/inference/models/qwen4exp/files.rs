@@ -33,7 +33,7 @@ impl Gguf {
     }
 
     /// Read an open header a second time.
-    fn again(gguf: &GgufFile) -> Result<Self> {
+    pub(crate) fn again(gguf: &GgufFile) -> Result<Self> {
         Self::new(match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
             Some(path) => GgufFile::open(path)?,
             None => GgufFile::from_file(gguf.try_clone_shard_file(0)?)?,

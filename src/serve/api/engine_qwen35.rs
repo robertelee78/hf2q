@@ -713,7 +713,12 @@ impl Qwen35LoadedModel {
                 // write-through path grew unbudgeted — 105 GB observed
                 // for a single ~100K-token agentic session.
                 let budget_bytes = opts.kv_persist_budget_bytes;
-                match crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor::new_with_budget(cache_dir.clone(), budget_bytes) {
+                // Two fine-tunes can share a name and a shape. A directory
+                // per weights keeps one from reading the other's state.
+                match crate::inference::models::qwen4exp::files::Gguf::again(&gguf)
+                    .and_then(|file| file.weights_identity())
+                    .and_then(|weights| crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor::new_with_budget(
+                        cache_dir.join(hex::encode(&weights[..16])), budget_bytes)) {
                     Ok(p) => {
                         tracing::info!(
                             cache_dir = %cache_dir.display(),
