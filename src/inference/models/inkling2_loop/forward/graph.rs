@@ -49,11 +49,12 @@ const KV: usize = 1024;
 /// Visits per command buffer, so that the GPU starts while the rest is encoded.
 const SEND: usize = 6;
 
-const KERNELS: [(&str, u64); 12] = [
+const KERNELS: [(&str, u64); 13] = [
     ("inkling_graph_depth", 256),
     ("inkling_graph_query", 32),
     ("inkling_graph_kv", 32),
     ("inkling_graph_score", 256),
+    ("inkling_graph_local", 256),
     ("inkling_graph_attention", 256),
     ("inkling_graph_fold", 128),
     ("inkling_graph_writer", 256),
@@ -70,6 +71,7 @@ enum Kernel {
     Query,
     Kv,
     Score,
+    Local,
     Attention,
     Fold,
     Writer,
@@ -519,14 +521,15 @@ impl Graph {
             false => None,
         }
         .unwrap_or(1);
-        if !global {
-            self.run(e, Kernel::Score, &rows, &buffers, [24, n, SHARES]);
-            e.memory_barrier();
-        }
         match history {
             // A group serves the three heads that share keys.
             Some(kernel) => dispatch(e, kernel, 96, &rows, &buffers, [8, n, parts]),
-            None => self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]),
+            None if global => self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]),
+            None => {
+                self.run(e, Kernel::Score, &rows, &buffers, [24, n, SHARES]);
+                e.memory_barrier();
+                self.run(e, Kernel::Local, &rows, &buffers, [24, n, 1]);
+            }
         }
         e.memory_barrier();
         if parts > 1 {
