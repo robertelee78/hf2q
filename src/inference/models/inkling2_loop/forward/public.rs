@@ -86,7 +86,7 @@ impl<'a> Target<'a> {
             let graph = graph::Graph::new(
                 d,
                 &mut worker.registry.borrow_mut(),
-                lanes,
+                graph::ROWS,
                 &shared,
                 glp.as_ref(),
             )?;
@@ -98,6 +98,7 @@ impl<'a> Target<'a> {
                 layers,
                 depth: Some(state::ordered::gate::Controller::new(d)?),
                 graph: RefCell::new(graph),
+                draft: RefCell::new(None),
                 _queue: queue,
             });
             let targets = (0..lanes)

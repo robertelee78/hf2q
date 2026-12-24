@@ -310,12 +310,16 @@ impl Half<'_> {
         gate: &depth::Gate,
         mut e: mlx_native::CommandEncoder,
         write: &mut native::Writeback,
+        finish: impl FnOnce(&Ops<'_>, &mut mlx_native::CommandEncoder, &native::Writeback),
     ) -> Result<()> {
         let (physical, batch) = self.pending.context("no attention row pending")?;
         ensure!(w.physical() == physical, "mismatched pending visit");
         finite("residual", write.live.as_logical_slice()?)?;
         moe::encode_tile(o, w, gate, &mut e, &mut self.row.raw[3])?;
         self.encode_writer(o, w, batch, write, true, &mut e)?;
+        if self.steering.is_none() {
+            finish(o, &mut e, write);
+        }
         e.commit_and_wait()?;
         moe::check_tile(&o.scratch, gate, w)?;
         self.finish_planes(&mut write.result, &write.live, false)

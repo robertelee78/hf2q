@@ -8,6 +8,7 @@ const HEAD: u64 = 201_024 * 2304 * 2;
 // Synthetic pressure fixture; no claim about C2 file sizes or host readiness.
 fn bank() -> Bank {
     Bank {
+        columns: 201_024,
         weights: 17 << 30,
         head: HEAD,
         page_cache: 20 << 30,

@@ -241,6 +241,7 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
     let mut req = prepare(body).unwrap();
     let mut decoder = decode::Decode::new(&req, &vocab);
     assert_eq!(prelude[1], THINK);
+    assert_eq!(decoder.draft_limit(&req, 7), 0);
     for &id in &prelude[..4] {
         scores.fill(-10.);
         scores[id as usize] = 10.;
@@ -252,6 +253,10 @@ fn inkling_protocol_b2_channels_and_parallel_truncation() -> Result<()> {
             } else {
                 id
             }
+        );
+        assert_eq!(
+            decoder.draft_limit(&req, 7),
+            usize::from(decoder.generated.len() == 2),
         );
     }
     assert_eq!(decoder.reasoning, 1);

@@ -33,6 +33,7 @@ fn round(bytes: u64, page: u64) -> Result<u64> {
 // dense and packed roots directly, not a mapping and not decoded experts.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Bank {
+    pub(super) columns: usize,
     pub(super) weights: u64,
     pub(super) head: u64,
     pub(super) page_cache: u64,
@@ -42,7 +43,7 @@ pub(super) struct Bank {
 
 impl Bank {
     fn read(set: &VerifiedSet, page: u64) -> Result<Self> {
-        let mut bank = Self::default();
+        let mut bank = Self { columns: PADDED as usize, ..Default::default() };
         // The C2 integrity pass reads all three members, even on the text-only
         // route. Count their entire possible file cache without reclaim credit.
         for file in [&set.text, &set.projector, &set.draft] {
@@ -103,6 +104,7 @@ impl Bank {
             usize::try_from(buffer_limit)?,
         )?;
         let mut bank = Self {
+            columns: file.tensor_info("output.weight").context("missing output.weight")?.shape[0],
             // These are the actual shared Metal roots, including their page
             // prefixes and tails. Their file-backed pages are NOT a second
             // filesystem-cache charge.
@@ -188,6 +190,103 @@ impl Bank {
     }
 }
 
+/// Directory-only description of the canonical three-layer DSpark loader.
+/// No file borrow, decoded weights, mmap or Metal owner survives preflight.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Drafter {
+    pub(super) weights: u64,
+    pub(super) staging: u64,
+    pub(super) largest: u64,
+}
+
+impl Drafter {
+    pub(super) fn read(file: &GgufFile, page: u64, buffer_limit: u64) -> Result<Self> {
+        const RANK: u64 = 256;
+        const VOCAB: u64 = super::super::VOCAB as u64;
+        ensure!(super::super::draft::matches(file), "not a canonical Inkling drafter");
+        let mapped = file.mapped_tensor_storage_plan_with_limits(
+            usize::try_from(page)?,
+            usize::try_from(buffer_limit)?,
+        )?;
+        let mut resources = Self {
+            weights: u64::try_from(mapped.storage_plan().physical_byte_len())?,
+            ..Default::default()
+        };
+        for segment in mapped.segments() {
+            resources.largest = resources.largest.max(u64::try_from(segment.root_byte_len())?);
+        }
+        let extent = |name: &str, shape: &[u64]| -> Result<u64> {
+            let info = file.tensor_info(name).with_context(|| format!("missing {name}"))?;
+            ensure!(
+                info.shape.iter().map(|&n| n as u64).eq(shape.iter().copied()),
+                "{name}: noncanonical drafter shape"
+            );
+            Ok(u64::try_from(info.byte_len)?)
+        };
+        let mut decode_peak = 0;
+        let mut vector = |name: &str, n: u64| -> Result<()> {
+            let info = file.tensor_info(name).with_context(|| format!("missing {name}"))?;
+            let elements = info.shape.iter().try_fold(1, |total, &dim| {
+                times(total, dim as u64)
+            })?;
+            ensure!(elements == n, "{name}: noncanonical drafter vector size");
+            let encoded = u64::try_from(info.byte_len)?;
+            let bytes = times(4, n)?;
+            resources.weights = sum(&[resources.weights, round(bytes, page)?])?;
+            resources.largest = resources.largest.max(bytes);
+            decode_peak = decode_peak.max(sum(&[round(encoded, page)?, round(bytes, page)?])?);
+            Ok(())
+        };
+        for layer in 0..3 {
+            for (name, n) in [
+                ("ctx_mix", 4), ("ctx_norm", W), ("attn_norm", W), ("ffn_norm", W),
+                ("attn_q_norm", 128), ("attn_k_norm", 128), ("attn_k_ctx_norm", 128),
+            ] {
+                vector(&format!("blk.{layer}.{name}.weight"), n)?;
+            }
+        }
+        for (name, n) in [
+            ("output_norm.weight", W), ("markov_ctx_mix.weight", 4),
+            ("markov_ctx_norm.weight", W), ("joint_proj.bias", 3 * RANK),
+            ("markov_w2.bias", VOCAB),
+        ] {
+            vector(name, n)?;
+        }
+        for layer in 0..3 {
+            for (name, rows, columns) in [
+                ("attn_q", 3072, W), ("attn_k", K, W), ("attn_v", K, W),
+                ("attn_k_ctx", K, W), ("attn_v_ctx", K, W),
+                ("attn_output", W, 3072), ("ffn_gate", 4 * W, W),
+                ("ffn_up", 4 * W, W), ("ffn_down", W, 4 * W),
+            ] {
+                extent(&format!("blk.{layer}.{name}.weight"), &[rows, columns])?;
+            }
+        }
+        extent("joint_proj.weight", &[3 * RANK, 2 * (RANK + W)])?;
+        extent("markov_w2.weight", &[VOCAB, RANK])?;
+        let mask_encoded = round(extent("mask_embd.weight", &[7, W])?, page)?;
+        let lookup_encoded = round(extent("markov_w1.weight", &[VOCAB, RANK])?, page)?;
+        let masks = round(4 * 7 * W, page)?;
+        let lookup = round(4 * VOCAB * RANK, page)?;
+        // The masks and F32 lookup remain host locals until load returns.
+        // Decoding owns encoded bytes plus the widened F32 result; upload
+        // writes directly into its final typed buffer, without a second copy.
+        resources.staging = sum(&[
+            masks,
+            lookup,
+            mask_encoded.max(lookup_encoded).max(decode_peak),
+            round(4 * 64, page)?, // frequency host vector
+        ])?;
+        resources.weights = sum(&[
+            resources.weights,
+            round(2 * VOCAB * RANK, page)?, // uploaded BF16 lookup
+            round(4 * 64, page)?, // uploaded frequency
+        ])?;
+        resources.largest = resources.largest.max(2 * VOCAB * RANK);
+        Ok(resources)
+    }
+}
+
 // Exact B3 owner names. Only image-capable serving places the projector.
 #[derive(Debug, Default, Serialize)]
 pub(super) struct Owners {
@@ -197,7 +296,7 @@ pub(super) struct Owners {
     pub(super) target_kv: u64,
     pub(super) conv: u64,
     depth_messages: u64,
-    routing: u64,
+    pub(super) routing: u64,
     pub(super) checkpoints: u64,
     pub(super) pending: u64,
     grammar: u64,
@@ -361,6 +460,7 @@ pub(crate) struct Plan {
     pub(crate) prompt_rows: usize,
     pub(crate) wide: bool,
     pub(crate) page: u64,
+    head_columns: usize,
     pub(crate) largest_buffer: u64,
     pub(crate) charge: u64,
     pub(super) owners: Owners,
@@ -369,6 +469,76 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Try the companion only after selecting the main model's geometry.
+    /// A refusal restores every changed owner, without a second reservation.
+    pub(super) fn try_drafter(
+        &mut self,
+        resources: Drafter,
+        check: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let page = self.page;
+        let p = |bytes| round(bytes, page);
+        let vocab = super::super::VOCAB as u64;
+        let kv = times(self.slots as u64, sum(&[
+            times(4, p(2 * K * WINDOW)?)?,
+            times(2, p(2 * K * self.capacity as u64)?)?,
+        ])?)?;
+        let prompt_rows = self.prompt_rows as u64;
+        let context_rows = prompt_rows.max(graph::ROWS as u64);
+        // Memory::feature, input block, output token IDs, five independent
+        // prompt captures (three taps, terminal mix, normalized terminal),
+        // the BF16 normalization producer, controller stats and U32 status. These survive
+        // suspended prompt tiles.
+        // Writing-window captures already live in Graph::sizes(graph::ROWS).
+        let lane = sum(&[
+            p(4 * W)?, p(4 * 8 * W)?, p(4 * 7)?,
+            times(5, p(4 * prompt_rows * W)?)?,
+            p(2 * prompt_rows * W)?, p(4 * prompt_rows * 10)?, p(4)?,
+        ])?;
+        let mut scratch = times(self.slots as u64, lane)?;
+        let mut largest = resources.largest.max(2 * K * WINDOW.max(self.capacity as u64));
+        // Each entry is one actual Drafter::load root, not a summed payload.
+        for bytes in [
+            4 * context_rows * W,
+            4 * 8 * W, 4 * 8 * W, 4 * 8 * W,
+            4 * 8 * 3072, 4 * context_rows * K, 4 * context_rows * K,
+            2 * 8 * 3072, 2 * 8 * K, 2 * 8 * K,
+            4 * 8 * 3072, 4 * 8 * 4 * W, 4 * 8 * 4 * W,
+            4 * 7 * self.head_columns as u64, 4 * 2 * (256 + W), 4 * 3 * 256,
+            4 * 256, 4 * 256, 4 * vocab, 4 * vocab.div_ceil(1024) * 2,
+        ] {
+            scratch = sum(&[scratch, p(bytes)?])?;
+            largest = largest.max(bytes);
+        }
+        let previous = (
+            self.owners.weights, self.owners.target_kv, self.owners.scratch,
+            self.owners.staging, self.charge, self.largest_buffer,
+        );
+        // Compute all fallible arithmetic before mutating the selected plan.
+        let weights = sum(&[self.owners.weights, resources.weights])?;
+        let target_kv = sum(&[self.owners.target_kv, kv])?;
+        let scratch = sum(&[self.owners.scratch, scratch])?;
+        let staging = sum(&[self.owners.staging, resources.staging])?;
+        let charge = sum(&[
+            self.charge, resources.weights, kv,
+            scratch - self.owners.scratch, resources.staging,
+        ])?;
+        self.owners.weights = weights;
+        self.owners.target_kv = target_kv;
+        self.owners.scratch = scratch;
+        self.owners.staging = staging;
+        self.charge = charge;
+        self.largest_buffer = self.largest_buffer.max(largest);
+        if let Err(error) = check(self) {
+            (
+                self.owners.weights, self.owners.target_kv, self.owners.scratch,
+                self.owners.staging, self.charge, self.largest_buffer,
+            ) = previous;
+            return Ok(Some(error.to_string()));
+        }
+        Ok(None)
+    }
+
     pub(super) fn add_glp(&mut self) -> Result<()> {
         // One bounded GGUF, 48 shared F32 vectors, one boundary save per lane.
         let rows = self.capacity.min(self.prompt_rows) as u64;
@@ -489,14 +659,9 @@ impl Plan {
             pending: times(count, lane.undo_journals)?,
             // The embedding of the next row and other small host rows.
             depth_messages: times(4 * count, p(4 * W)?)?,
-            // The writing graph has one workspace for each number of rows.
-            routing: (1..=count.min(graph::LANES as u64)).try_fold(0, |total, rows| {
-                let bytes = if public {
-                    public_routing(rows, page)?.0
-                } else {
-                    times(rows, sum(&[routing(page)?, p(NV_W2)?])?)?
-                };
-                sum(&[total, bytes])
+            // Every target row count is cached, even with one serving lane.
+            routing: (1..=graph::ROWS).try_fold(0, |total, rows| {
+                sum(&[total, graph_routing(rows, page, public)?])
             })?,
             // One transpose at load. One physical four-stream query per
             // middle layer coexists with the original two query matrices.
@@ -518,10 +683,10 @@ impl Plan {
             // The planes of the writing graph, once for all conversations, a
             // returned row of scores for each, and the prompt tiles.
             scratch: sum(&[
-                graph::Graph::sizes(slots.min(graph::LANES), PADDED as usize)
+                graph::Graph::sizes(graph::ROWS, bank.columns)
                     .into_iter()
                     .try_fold(0, |total, bytes| sum(&[total, p(bytes as u64)?]))?,
-                times(count, sum(&[p(4 * PADDED)?, lane.prompt_scratch])?)?,
+                times(count, sum(&[p(4 * bank.columns as u64)?, lane.prompt_scratch])?)?,
             ])?,
             // Separate provisional margin for driver, allocator caches,
             // pipeline registries, descriptors, metadata and host containers.
@@ -530,12 +695,16 @@ impl Plan {
         };
         // No individual scratch/preparation root approaches the authenticated
         // padded head. Host snapshots are not individual Metal allocations.
-        let mut largest_buffer = bank.largest.max(2 * K * WINDOW.max(capacity as u64));
+        let graph_largest = graph::Graph::sizes(graph::ROWS, bank.columns)
+            .into_iter().max().unwrap_or(0) as u64;
+        let mut largest_buffer = bank.largest
+            .max(2 * K * WINDOW.max(capacity as u64))
+            .max(graph_largest);
         if public {
             let rows = capacity.min(prompt_rows) as u64;
             largest_buffer = largest_buffer
                 .max(public_routing(rows, page)?.1)
-                .max(public_routing(count, page)?.1);
+                .max(public_routing(graph::LANES as u64, page)?.1);
         }
         let c = owners.commitment()?;
         // Ledger totals intentionally saturate. Reject unrepresentable input
@@ -552,6 +721,7 @@ impl Plan {
             prompt_rows,
             wide: wide_rows.is_some(),
             page,
+            head_columns: bank.columns,
             largest_buffer,
             charge,
             owners,
@@ -582,6 +752,15 @@ fn media_bytes(queue: usize, slots: usize, tokens: usize, page: u64) -> Result<u
             round(times(4 * W, u64::try_from(tokens)?)?, page)?,
         )?,
     ])
+}
+
+pub(super) fn graph_routing(rows: usize, page: u64, public: bool) -> Result<u64> {
+    let rows = rows as u64;
+    if public {
+        Ok(public_routing(rows, page)?.0)
+    } else {
+        times(rows, sum(&[routing(page)?, round(NV_W2, page)?])?)
+    }
 }
 
 // Public MoE retains nine F32/U32 planes and two pooled schedule roots,

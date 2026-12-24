@@ -120,16 +120,6 @@ impl Weights {
         Ok(t)
     }
 
-    pub(super) fn read(
-        d: &MlxDevice,
-        file: &GgufFile,
-        physical: Option<usize>,
-        width: usize,
-        expert: Option<experts::Layer>,
-    ) -> Result<Self> {
-        Self::read_bank(d, file, physical, width, expert, false)
-    }
-
     fn read_bank(
         d: &MlxDevice,
         file: &GgufFile,
