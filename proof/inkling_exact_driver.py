@@ -101,13 +101,14 @@ class Server:
                 for choice in obj.get('choices',[]):
                     delta=choice.get('delta',{})
                     text=delta.get('content') or ''
-                    if result['first_semantic_ms'] is None and (text or delta.get('reasoning_content') or delta.get('tool_calls')):
-                        result['first_semantic_ms']=(time.perf_counter_ns()-began)/1e6
+                    if text or delta.get('reasoning_content') or delta.get('tool_calls'):
+                        if result['first_semantic_ms'] is None:
+                            result['first_semantic_ms']=(time.perf_counter_ns()-began)/1e6
+                        if started: started.set()
                     result['text']+=text
                     result['finish']=choice.get('finish_reason') or result['finish']
                     if text:
                         pieces+=1
-                        if started: started.set()
                         if cut and pieces==3:
                             # HTTPResponse owns the socket after getresponse(); shut down the transport explicitly.
                             transport=conn.sock
@@ -159,6 +160,7 @@ def main():
     p.add_argument('--glp',required=True,help='runs every case both without and with this GLP')
     p.add_argument('--out',required=True); p.add_argument('--port',type=int,default=8099)
     p.add_argument('--timeout',type=int,default=600)
+    p.add_argument('--start-at',help='run only the suffix beginning at plain/CASE or glp/CASE; prior proof stays separate')
     args=p.parse_args(); args.binary=str(Path(args.binary).resolve())
     out=Path(args.out).resolve(); out.mkdir(exist_ok=False)
     source=subprocess.check_output(['git','-C',str(Path(__file__).resolve().parent),'rev-parse','HEAD'],text=True).strip()
@@ -166,29 +168,34 @@ def main():
     with open(args.binary,'rb') as binary:
         while chunk:=binary.read(1024*1024): binary_hash.update(chunk)
     (out/'manifest.json').write_text(json.dumps(dict(schema=3,source=source,base='326801156ed795da328dda7672494376a422b987',binary_sha256=binary_hash.hexdigest(),arguments=vars(args),raw_bound='4096 score rows/request; at most 4 control and 4 trial completed requests; calibration and warmup immediately discarded',limitations=['HTTP events assert observed writer cardinalities, not an instruction-level arrival barrier.','Oracle direct-target proposals are mechanical verification, not native drafter policy.','Cold GLP request proves correctness and reports timing; it is not a paired cold-prefill performance gate.']))+'\n')
+    skipping=args.start_at is not None
     with open(out/'receipts.jsonl','w') as receipts:
         for glp in (None,args.glp):
             prefix='glp' if glp else 'plain'
             with contextlib.ExitStack() as stack:
                 # Fresh servers match cold reads; later mode changes match cached
                 # reads. Capture stays independently enabled in every arm.
-                cold_server=Server(args,out/(prefix+'-cold-native'),glp)
-                stack.callback(cold_server.stop)
-                cold_server.mode.write_text('native')
-                cold_prompt='Cold drafting check. '+('Explain committed scheduler history and cancellation rollback. '*120)
-                cold=cold_server.ask(cold_prompt,128)
-                assert cold['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'native first read was not cold'
-                cold_server.stop()
-                server=Server(args,out/prefix,glp); stack.callback(server.stop)
-                control=server.ask(cold_prompt,128)
-                assert control['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'ordinary first read was not cold'
-                compare(out,server,cold_server,control,cold,prefix+'/cold-read',receipts)
-                server.discard(control); cold_server.discard(cold)
-                server.stop()
+                if args.start_at==prefix+'/cold-read': skipping=False
+                if not skipping:
+                    cold_server=Server(args,out/(prefix+'-cold-native'),glp)
+                    stack.callback(cold_server.stop)
+                    cold_server.mode.write_text('native')
+                    cold_prompt='Cold drafting check. '+('Explain committed scheduler history and cancellation rollback. '*120)
+                    cold=cold_server.ask(cold_prompt,128)
+                    assert cold['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'native first read was not cold'
+                    cold_server.stop()
+                    server=Server(args,out/prefix,glp); stack.callback(server.stop)
+                    control=server.ask(cold_prompt,128)
+                    assert control['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'ordinary first read was not cold'
+                    compare(out,server,cold_server,control,cold,prefix+'/cold-read',receipts)
+                    server.discard(control); cold_server.discard(cold)
+                    server.stop()
                 cases=[('ordinary-'+str(n)+'-'+order,n,order,'native') for n in range(1,5) for order in (('forward',) if n==1 else ('forward','reverse'))]
                 cases += [('oracle-'+mode.replace(' ','-'),1,'forward',mode) for mode in ('1 none','1 refuse','2 none','2 half','2 refuse')]
                 cases += [('ring-wrap',1,'forward','native'),('cached-suffix',1,'forward','native'),('cancel-retry',1,'forward','native')]
                 for name,n,order,arm in cases:
+                    if args.start_at==prefix+'/'+name: skipping=False
+                    if skipping: continue
                     root=out/(prefix+'-'+name); root.mkdir()
                     # No old case may evict this case's one-to-four prompt anchors.
                     server=Server(args,root/'runtime',glp); stack.callback(server.stop)
@@ -285,6 +292,7 @@ def main():
                     if cancelled: server.discard(cancelled)
                     (server.raw/'restored.state').unlink(missing_ok=True)
                     server.stop()
-    (out/'complete.json').write_text(json.dumps(dict(schema=2,status='PASS-reachable-matrix',boundary='Observed HTTP writer arrivals, exact decode crossing of 1024, cancellation settlement plus retained-anchor restore and retry; oracle evidence remains mechanical.'))+'\n')
+    assert not skipping,'start-at did not name a matrix case'
+    (out/'complete.json').write_text(json.dumps(dict(schema=3,status='PASS-reachable-matrix-suffix' if args.start_at else 'PASS-reachable-matrix',start_at=args.start_at,boundary='Observed HTTP writer arrivals, exact decode crossing of 1024, cancellation settlement plus retained-anchor restore and retry; oracle evidence remains mechanical. Prior cases are not rerun or implied by a suffix receipt.'))+'\n')
 
 if __name__=='__main__': main()
