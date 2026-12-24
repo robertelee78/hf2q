@@ -142,9 +142,11 @@ kernel void inkling_graph_history(
             const auto at = acc.get_multidimensional_index(i);
             const int row = at[1], c = at[0];
             if (row >= rows) continue;
+            // A later row can need more parts than this one has.
             const uint own = (start + row) / IH_CHUNK + 1, h = (first + row) * 24 + head;
+            if (g.z >= own) continue;
             if (own == 1) out[h * IH_D + c] = ig_gate(acc[i] / total[row], gate[h * IH_D + c]);
-            else if (g.z < own) scratch[(ulong(h) * IG_PARTS + g.z) * 130 + 2 + c] = acc[i];
+            else scratch[(ulong(h) * IG_PARTS + g.z) * 130 + 2 + c] = acc[i];
         }
     for (int j = lane; j < rows; j += 32) {
         device float *part = scratch + (ulong((first + j) * 24 + head) * IG_PARTS + g.z) * 130;
