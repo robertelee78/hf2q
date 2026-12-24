@@ -1,5 +1,6 @@
 use crate::core::bounded_file::read_bounded_regular_nofollow;
 use crate::core::tokenizer_adapter::byte_level_byte;
+use crate::core::written::Spelling;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -18,7 +19,7 @@ pub(super) const IMAGE: u32 = 248056;
 pub(super) const VIDEO: u32 = 248057;
 pub(crate) const CALL: u32 = 248058;
 pub(crate) const END_CALL: u32 = 248059;
-pub(super) const THINK: u32 = 248068;
+pub(crate) const THINK: u32 = 248068;
 pub(crate) const END_THINK: u32 = 248069;
 
 /// The pre-tokenizer of the published checkpoint. GGUF files name it `qwen4`
@@ -151,6 +152,13 @@ impl Qwen4Tokenizer {
     /// Preserves arbitrary fragments, including NUL and incomplete UTF-8.
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         Ok(self.0.decode_bytes(ids)?)
+    }
+}
+
+impl Spelling for Qwen4Tokenizer {
+    const CONTROLS: u32 = BASE;
+    fn decode(&self, ids: &[u32]) -> Result<Vec<u8>> {
+        self.decode_bytes(ids)
     }
 }
 

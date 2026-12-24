@@ -1,7 +1,8 @@
 use super::{
-    json, written, InklingTokenizer, ASSISTANT, CALL, END, EOS, IMAGE, PATCH, SYSTEM, TEXT, THINK,
-    TOOL, USER, XML,
+    json, InklingTokenizer, ASSISTANT, CALL, END, EOS, IMAGE, PATCH, SYSTEM, TEXT, THINK, TOOL,
+    USER, XML,
 };
+use crate::core::written::Before;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -239,7 +240,7 @@ pub struct Prompt {
     calls: Calls,
     /// For the tokens of earlier answers. None in a bridge, which does not
     /// know what stands before it.
-    before: Option<written::Before>,
+    before: Option<Before>,
 }
 impl Prompt {
     pub fn call_count(&self) -> usize {
@@ -291,13 +292,14 @@ impl Prompt {
             self.ids.extend(tok.ordinary(author)?);
         }
         self.ids.push(kind);
-        let written = match &mut self.before {
-            Some(before) if role == ASSISTANT => tok.written.find(before, &self.ids, data),
-            _ => None,
-        };
-        match written {
-            Some(ids) => self.ids.extend_from_slice(&ids),
-            None => self.ids.extend(tok.ordinary(data)?),
+        let start = self.ids.len();
+        self.ids.extend(tok.ordinary(data)?);
+        if let (ASSISTANT, Some(before)) = (role, &mut self.before) {
+            let (rows, piece) = (&self.ids[before.end..start], &self.ids[start..]);
+            if let Some(ids) = tok.written.find(tok, before, rows, piece) {
+                self.ids.truncate(start);
+                self.ids.extend_from_slice(&ids);
+            }
         }
         self.ids.push(END);
         Ok(())
