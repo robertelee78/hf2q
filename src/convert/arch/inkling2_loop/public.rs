@@ -226,7 +226,8 @@ pub(crate) fn convert_public(
     let report = |problem: Option<String>| {
         let tense = if dry_run { "will be" } else { "was" };
         if let Some(problem) = problem {
-            let problem = problem.split_whitespace().collect::<Vec<_>>().join(" ");
+            // Download errors go on with general advice.
+            let problem = problem.lines().next().unwrap_or_default();
             eprintln!(
                 "hf2q convert: no drafter {tense} written: {}. The model works without it, but slower. To try again: {}",
                 problem.trim_end_matches('.'),
