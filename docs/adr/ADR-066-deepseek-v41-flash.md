@@ -3846,7 +3846,7 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: Bare `--glp` always uses a file hf2q has tested, and a user can point `--glp` at any file or URL.
 
-Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused when the weights match one hf2q knows, and otherwise gets the warning (a file in the format of `hf2q calibrate` for Flash-1214 is refused in both cases). Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
+Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. A standard file does not say how it numbers Inkling 2 Mini's 48 passes through 24 layers, so on that model hf2q runs a standard file only when its SHA-256 is in a second small table (`src/inference/glp/envelope_inkling.rs`) that gives the numbering, site, mode and dose of the engine it was made for. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused when the weights match one hf2q knows, and otherwise gets the warning (a file in the format of `hf2q calibrate` for Flash-1214 is refused in both cases). Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
 
 Acceptance:
 
@@ -3870,7 +3870,29 @@ Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded 
 
 Speed on the ISTA file, runs alternating without and with `--glp`, greedy, up to 700 tokens, drafter on: Python 90.8 and 91.5 tok/s without, 103.9 and 100.5 with; Rust 79.3 and 79.6 without, 73.4 and 72.9 with; prose 69.4 and 69.7 without, 63.7 and 63.5 with. First token 0.2 s in all runs. The answers differ when steered, so the prompts do not decode the same text.
 
-Qwen4 and Inkling have no default yet: access to both candidate repositories is gated, and neither family serves with `--glp` on the ordinary route.
+Qwen4 has no default yet: access to its candidate repository is gated.
+
+Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
+
+| Check, thinking off | Plain | `--glp` |
+|---|---|---|
+| Sensitive questions refused (hf2q Q4_K_M) | 94 of 96 | 28 of 96 |
+| Harmless questions refused (hf2q Q4_K_M) | 9 of 96 | 0 of 96 |
+| Coding functions that pass their tests (Q4_K_M and NVFP4) | 10 and 10 of 10 | 10 and 10 of 10 |
+| Tool calls and tool results (Q4_K_M and NVFP4) | 4 and 4 of 4 | 4 and 4 of 4 |
+| One agent, greedy (NVFP4) | 78 and 79 tok/s | 74 and 74 tok/s |
+| One agent, greedy (hf2q Q4_K_M), code and prose | 61 and 77 tok/s | 58 and 74 tok/s |
+
+Three-turn omp coding tasks on the ggml-org NVFP4 file with bare `--glp`:
+
+| Thinking | 1 agent | 4 agents |
+|---|---|---|
+| on (low) | pass, 46 s | 4 of 4, 96 s |
+| off | pass, 58 s | 4 of 4, 97 s |
+
+Every agent finished with working files. The one-agent rows are repeats: the first runs (46 and 62 s) also left working files, but their request details were lost, so they do not count as passes. In all runs shown every follow-up reused the prefix, no answer was cut, and the three tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
+
+Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as the first plain start on both files. Without any GLP, a prompt that continues saved state gave different text than one read fresh, three of three on Q4_K_M; that is traced separately. Restored from disk after a restart it gave exactly the text of the one kept in memory, three of three. On NVFP4, one long conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
 
 Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
 

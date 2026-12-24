@@ -2,6 +2,7 @@
 use crate::cli::GlpInspectArgs;
 use crate::inference::glp::checkpoint::identify;
 use crate::inference::glp::discovery::{judge, list_published};
+use crate::inference::glp::envelope::published_use;
 use crate::inference::glp::flash1017::native_namespace;
 use crate::inference::glp::standard::{read_bytes, StandardGlp};
 use anyhow::{bail, Context, Result};
@@ -25,11 +26,12 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
             let gguf = crate::inference::gguf_storage::open(path)?;
             let finding = identify(&gguf)?;
             let verdict = judge(&bytes, &gguf, &finding)?;
-            Ok((finding.text, [verdict.problems, verdict.private].concat(), verdict.warning))
+            let steers = published_use(&gguf, &bytes).filter(|_| verdict.problems.is_empty());
+            Ok((finding.text, [verdict.problems, verdict.private].concat(), verdict.warning, steers))
         })
         .transpose()
         .context("target model inspection failed")?;
-    let verdict = model.as_ref().map(|(_, problems, _)| match problems.as_slice() {
+    let verdict = model.as_ref().map(|(_, problems, ..)| match problems.as_slice() {
         [] => "hf2q can run this file on this model".to_owned(),
         problems => format!("hf2q cannot run this file on this model: {}", problems.join("; ")),
     });
@@ -37,9 +39,10 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         verdict.clone().unwrap_or_else(|| "upstream GLP inspection failed".into())
     })?;
     let mut report = vector.report();
-    if let Some((identity, problems, warning)) = &model {
+    if let Some((identity, problems, warning, steers)) = &model {
         report["model"] = serde_json::json!({
             "identity": identity, "supported": problems.is_empty(), "problems": problems, "warning": warning,
+            "applied_as": steers,
         });
     }
     if args.json {
@@ -87,9 +90,12 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         );
         println!("File SHA-256: {}", vector.file_sha256);
         println!("Policy SHA-256: {}", vector.policy_sha256);
-        if let (Some((identity, _, warning)), Some(verdict)) = (&model, &verdict) {
+        if let (Some((identity, _, warning, steers)), Some(verdict)) = (&model, &verdict) {
             println!("Model: {identity}");
             println!("{verdict}");
+            if let Some(steers) = steers {
+                println!("On this model hf2q applies it as: {steers}; the file itself does not say");
+            }
             if let Some(warning) = warning {
                 println!("Warning: {warning}");
             }
