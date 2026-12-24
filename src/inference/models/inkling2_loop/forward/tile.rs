@@ -11,6 +11,7 @@ pub(super) struct Tile {
     logical: usize,
     emit: bool,
     ffn: bool,
+    conditioned: bool,
 }
 
 /// The buffers of a tile, kept for the next tile of the same prompt.
@@ -162,6 +163,7 @@ impl Target<'_> {
             logical: 0,
             emit,
             ffn: false,
+            conditioned: false,
         }));
         Ok(())
     }
@@ -188,8 +190,15 @@ impl Tile {
                     } else {
                         &self.space.write.result
                     };
-                    let sources = self.blocks.iter().chain([live]).collect::<Vec<_>>();
-                    if let Err(error) = draft::cache::remember_tile(t, &sources, live.shape()[0]) {
+                    let remembered = if self.conditioned {
+                        draft::cache::check_tile(t)
+                    } else {
+                        // A CPU-steered final writer must finish before its
+                        // values can condition the optional graph.
+                        let sources = self.blocks.iter().chain([live]).collect::<Vec<_>>();
+                        draft::cache::remember_tile(t, &sources, live.shape()[0])
+                    };
+                    if let Err(error) = remembered {
                         t.disable_drafts(&error);
                     }
                     let mut space = self.space;
@@ -205,6 +214,9 @@ impl Tile {
                 Ok(slice)
             }
             Err(error) => {
+                if self.conditioned {
+                    t.disable_drafts(&error);
+                }
                 self.span
                     .abort(t)
                     .with_context(|| format!("prompt rollback after {error:#}"))?;
@@ -272,6 +284,33 @@ impl Tile {
                     }
                 }
             }
+            let bank = &t.bank;
+            let memory = &mut t.memory;
+            let kept = &mut t.kept;
+            let end = t.cursor + self.space.write.live.shape()[0];
+            let wide = t.wide;
+            let blocks = &self.blocks;
+            let conditioned = &mut self.conditioned;
+            let remember = |ops: &Ops<'_>,
+                            encoder: &mut mlx_native::CommandEncoder,
+                            write: &sequence::native::Writeback| {
+                if logical + 1 != plan.len() {
+                    return;
+                }
+                *conditioned = true;
+                if !memory.as_ref().is_some_and(|memory| memory.active) {
+                    return;
+                }
+                let sources = blocks.iter().chain([&write.result]).collect::<Vec<_>>();
+                if let Err(error) =
+                    draft::cache::encode_tile(ops, bank, memory, encoder, &sources, end, wide)
+                {
+                    if let Some(memory) = memory {
+                        memory.disable(&error);
+                    }
+                    *kept = None;
+                }
+            };
             let mut joined = false;
             if pair {
                 // A one-credit FIFO turn needs no second controller workspace.
@@ -298,6 +337,7 @@ impl Tile {
                         follow,
                         &mut self.space.scratch,
                         &mut has_time,
+                        remember,
                     )
                     .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
                 stages += usize::from(joined);
@@ -309,6 +349,7 @@ impl Tile {
                     &paths[0],
                     cmd,
                     &mut self.space.write,
+                    remember,
                 );
                 std::mem::swap(&mut self.space.scratch, &mut t.ops.scratch);
                 result.with_context(|| format!("prompt visit {logical} {v:?} FFN"))?

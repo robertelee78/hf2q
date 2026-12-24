@@ -177,49 +177,81 @@ impl Capture {
     }
 }
 
-/// Feed only a complete, healthy prompt tile, at its original absolute positions.
+/// Condition a final writer in its existing command buffer. The caller checks
+/// the target and optional status after that buffer settles, before publication.
+pub(in super::super) fn encode_tile(
+    ops: &Ops<'_>,
+    bank: &Bank<'_>,
+    memory: &mut Option<Memory>,
+    encoder: &mut CommandEncoder,
+    sources: &[&MlxBuffer],
+    end: usize,
+    wide: bool,
+) -> Result<()> {
+    let drafter = bank.draft.borrow();
+    let Some(drafter) = drafter.as_ref() else {
+        return Ok(());
+    };
+    let Some(Memory {
+        history, prompt, ..
+    }) = memory.as_mut().filter(|memory| memory.active)
+    else {
+        return Ok(());
+    };
+    let rows = sources.last().context("missing prompt terminal")?.shape()[0];
+    let mut registry = ops.registry.borrow_mut();
+    let mut gpu = Gpu {
+        e: encoder,
+        r: &mut registry,
+        d: ops.device,
+    };
+    prompt.finish(
+        &mut gpu,
+        bank.depth.as_ref().context("missing prompt controller")?,
+        sources,
+        &bank.shared,
+        rows,
+        wide,
+    )?;
+    drafter.absorb(
+        &mut gpu,
+        history,
+        prompt.taps(),
+        Kept { first: 0, rows },
+        end,
+    )
+}
+
+pub(in super::super) fn check_tile(t: &Target<'_>) -> Result<()> {
+    if let Some(memory) = t.memory.as_ref().filter(|memory| memory.active) {
+        ensure!(
+            memory.prompt.status.as_slice::<u32>()?[0] == 0,
+            "nonfinite draft terminal capture"
+        );
+    }
+    Ok(())
+}
+
+/// CPU steering changes the completed writer after its fence. Only this path
+/// needs a separate submission to condition on the final steered values.
 pub(in super::super) fn remember_tile(
     t: &mut Target<'_>,
     sources: &[&MlxBuffer],
     rows: usize,
 ) -> Result<()> {
-    let bank = Rc::clone(&t.bank);
-    let drafter = bank.draft.borrow();
-    let Some(drafter) = drafter.as_ref() else {
+    if !t.memory.as_ref().is_some_and(|memory| memory.active) {
         return Ok(());
-    };
-    let Some(memory) = t.memory.as_mut().filter(|memory| memory.active) else {
-        return Ok(());
-    };
-    let Memory { history, prompt, .. } = memory;
-    mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
-        let mut encoder = t.ops.device.command_encoder()?;
-        let mut registry = t.ops.registry.borrow_mut();
-        let mut gpu = Gpu {
-            e: &mut encoder,
-            r: &mut registry,
-            d: t.ops.device,
-        };
-        prompt.finish(
-            &mut gpu,
-            bank.depth.as_ref().context("missing prompt controller")?,
-            sources,
-            &bank.shared,
-            rows,
-            t.wide,
-        )?;
-        drafter.absorb(
-            &mut gpu,
-            history,
-            prompt.taps(),
-            Kept { first: 0, rows },
-            t.cursor + rows,
-        )?;
-        encoder.commit_and_wait()?;
-        ensure!(
-            prompt.status.as_slice::<u32>()?[0] == 0,
-            "nonfinite draft terminal capture"
-        );
-        Ok(())
-    })
+    }
+    let mut encoder = t.ops.device.command_encoder()?;
+    encode_tile(
+        &t.ops,
+        &t.bank,
+        &mut t.memory,
+        &mut encoder,
+        sources,
+        t.cursor + rows,
+        t.wide,
+    )?;
+    encoder.commit_and_wait()?;
+    check_tile(t)
 }
