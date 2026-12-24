@@ -5140,6 +5140,15 @@ pub fn cmd_serve(
                 log_format,
             );
         }
+        // Its store is written only when a running server unloads the model.
+        if args.planning.kv_persist_path.is_some()
+            && file.metadata_string("general.architecture") == Some("gemma4")
+        {
+            tracing::warn!(
+                "--kv-persist saves nothing for this model yet: conversations stay in memory and \
+                 are read again after a restart"
+            );
+        }
     }
 
     if let Some((error, reason)) = automatic_projector_fallback {

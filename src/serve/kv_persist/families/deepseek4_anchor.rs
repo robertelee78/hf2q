@@ -435,7 +435,7 @@ fn write_job(
     let size = job.bytes.len() as u64;
     if budget_bytes != 0 && size > budget_bytes {
         WARNING.failed(&format_args!(
-            "it takes {} MiB and the limit is {} MiB (--kv-persist-budget)",
+            "it takes {} MiB and the limit is {} MiB; raise --kv-persist-budget",
             size.div_ceil(1 << 20),
             budget_bytes >> 20
         ));
