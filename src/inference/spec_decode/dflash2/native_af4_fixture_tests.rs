@@ -221,7 +221,7 @@ fn native_af4_reference_fixture_conforms() {
     model.ensure_gpu_cache_primed().expect("prime actual target GPU cache");
     model.with_gpu_cache_mut(|device, registry| {
         let adapter = QwenDFlash2Adapter::new(&model, &config)?;
-        let mut runtime = DFlash2Runtime::load_verified(device, descriptor, &config_path, &weights_path, &adapter, lanes)?;
+        let mut runtime = DFlash2Runtime::load(device, descriptor, &config_path, &weights_path, &adapter, lanes)?;
         af4_check_weights(&manifest, &runtime, &adapter, &model, &gguf)?;
         af4_initialize_context(&mut runtime, device, registry, &fixture, rows, start)?;
         af4_validate_native_state(&manifest, &fixture, &runtime)?;

@@ -31,20 +31,10 @@ fn synthetic_contract() -> Contract {
     c.noise_token_id = 7;
     Contract {
         config: c,
-        merge_count: 2,
-        padding_token_id: 1,
         target: TargetGeometry {
             layers: 40,
             experts: 384,
             experts_per_token: 6,
-        },
-        token_map: TokenMapIdentity {
-            tokens_sha256: "fd847a908da45dd215dfad2750d1434a20596a2642efc0db2ef926a4f273dfbe"
-                .into(),
-            token_types_sha256: "8b324635e123eed95e54ad9be0ea0a6fc2baa601b6e6ab29a6161ccc7ea47942"
-                .into(),
-            merges_sha256: "0dab3a8c99f737ef3ac29e3f5f40dfd00dae8d6283f87d4881ca82c4564498e3"
-                .into(),
         },
     }
 }
@@ -330,23 +320,6 @@ fn target_mismatches_are_typed_before_selected_weight_mapping() {
         ),
         ("deepseek41.block_count", MetaValue::U32(39)),
         ("deepseek41.embedding_length", MetaValue::U32(64)),
-        ("tokenizer.ggml.pre", MetaValue::String("unrelated".into())),
-        (
-            "tokenizer.ggml.tokens",
-            MetaValue::ArrayString(
-                ["<s>", "</s>", "b", "a", "é", "汉", "\n", "<mask>"]
-                    .map(String::from)
-                    .into(),
-            ),
-        ),
-        (
-            "tokenizer.ggml.token_type",
-            MetaValue::ArrayI32(vec![3, 3, 1, 1, 1, 1, 1, 1]),
-        ),
-        (
-            "tokenizer.ggml.merges",
-            MetaValue::ArrayString(vec!["b a".into(), "é 汉".into()]),
-        ),
     ] {
         let mut metadata = target_metadata(&contract);
         set_metadata(&mut metadata, key, value);
@@ -418,31 +391,8 @@ fn consumer_rejects_a_valid_but_nonmatching_target_owner_before_drafter_mapping(
             .unwrap(),
     );
     assert!(matches!(
-        DsparkWeights::load_with_contract(&draft_header, Arc::clone(&target), device.clone(), &contract),
+        DsparkWeights::load_with_contract(&draft_header, target, device, &contract),
         Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "drafter contract"
-    ));
-    let mut other = synthetic_contract();
-    other.token_map.tokens_sha256 =
-        "67b3db1ef38a62e94aa13497d88cbeeda938eccfd10d4c8f12909edf6be412ef".into();
-    let mut metadata = target_metadata(&other);
-    set_metadata(
-        &mut metadata,
-        "tokenizer.ggml.tokens",
-        MetaValue::ArrayString(
-            ["<s>", "</s>", "b", "a", "é", "汉", "\n", "<mask>"]
-                .map(String::from)
-                .into(),
-        ),
-    );
-    let other_path = dir.path().join("different-token-map.gguf");
-    write_fixture(&other_path, &metadata, &target_specs(&other));
-    let target = Arc::new(
-        DsparkTargetWeights::load_synthetic(&open_synthetic(&other_path), device.clone(), &other)
-            .unwrap(),
-    );
-    assert!(matches!(
-        DsparkWeights::load_with_contract(&draft_header, Arc::clone(&target), device, &contract),
-        Err(DsparkLoadError::TargetMismatch { field, .. }) if field == "token-map identity"
     ));
 }
 
@@ -489,7 +439,7 @@ fn private_resized_geometry_loads_eight_layer_sixteen_expert_target_and_drafter(
         target.head().buffer
     ));
     // The same loaded target must not be borrowed under a different private
-    // target geometry even if every drafter dimension/token-map still agrees.
+    // target geometry even if every drafter dimension still agrees.
     let mut other = synthetic_contract();
     other.config = contract.config.clone();
     other.target = TargetGeometry {

@@ -336,7 +336,7 @@ fn a_joint_lane_holds_the_capture_and_draft_rings_of_its_solo_prefill_on_the_rea
     let load_runtime = || -> DFlash2Runtime {
         model
             .with_gpu_cache_mut(|device, _registry| {
-                DFlash2Runtime::load_verified(
+                DFlash2Runtime::load(
                     device,
                     descriptor,
                     &config_path,

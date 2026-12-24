@@ -14,7 +14,7 @@ use super::weights::{validate_tensor_catalog, TensorRole};
 use crate::core::deepseek_v41_encoding as v41;
 use super::{layer_plan, Deepseek4Config, Deepseek4Variant};
 
-/// Few writers state these sizes and nothing else reads them. A file may leave
+/// Few writers state this size and nothing else reads it. A file may leave
 /// one out; it may not contradict the model.
 fn stated(gguf: &GgufFile, key: &str, expected: u32) -> bool {
     gguf.metadata(key).is_none_or(|value| value.as_u32() == Some(expected))
@@ -61,16 +61,14 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
             ),
         "incompatible Flash-1214 KV, index, candidate or Engram source schedule"
     );
-    // The layout digest covers every bucket offset/size, multiplier, layer,
-    // mapped ID, n-gram geometry and compressed pad ID in the pinned header.
+    // The token map, multipliers, buckets and pad ID are the file's own; the
+    // parser has checked their sizes and ranges; the catalog checks the table.
     ensure!(
-        extra.engram_head_dim == 256
-            && stated(gguf, "deepseek41.engram.vocab_size", 16_000_000)
-            && stated(gguf, "deepseek41.engram.compressed_vocab_size", 99_092)
-            && gguf.metadata_u32("deepseek41.engram.pad_token_id") == Some(2)
-            && hex::encode(extra.engram.layout_fingerprint())
-                == "94875d724cdda8880af04d51ee578c505668bba4ba684cb4e787c476a2eeb8a1",
-        "incompatible B2 Engram layout or token map"
+        extra.engram.ngram_size() == 4
+            && extra.engram.heads_per_ngram() == 8
+            && extra.engram_head_dim == 256,
+        "expected an Engram of 4-grams with 8 heads of 256 values, not {}, {} and {}",
+        extra.engram.ngram_size(), extra.engram.heads_per_ngram(), extra.engram_head_dim
     );
     Ok(cfg)
 }

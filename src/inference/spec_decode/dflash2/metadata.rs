@@ -187,7 +187,13 @@ pub fn inspect(
     } else {
         let pin = schema::descriptor(repository, revision)?;
         pin.validate_target_identity(target_architecture, target_model)?;
-        let parsed = pin.parse_config(&read_metadata(config)?)?;
+        let bytes = read_metadata(config)?;
+        require_identity(
+            "config.json SHA256",
+            &hex::encode(Sha256::digest(&bytes)),
+            pin.config_sha256,
+        )?;
+        let parsed = pin.parse_config(&bytes)?;
         let evidence = match pin.config_schema {
             DFlash2ConfigSchema::FlatTransformersV1 => Evidence::LegacyFlatTransformersV1 {
                 target_source_sha256: pin

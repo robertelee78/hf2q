@@ -169,7 +169,7 @@ fn probe(
 ) -> Result<()> {
     let config = descriptor.parse_config(&std::fs::read(config_path)?)?;
     let adapter = QwenDFlash2Adapter::new(model, &config)?;
-    let mut runtime = DFlash2Runtime::load_verified(
+    let mut runtime = DFlash2Runtime::load(
         device,
         descriptor,
         config_path,

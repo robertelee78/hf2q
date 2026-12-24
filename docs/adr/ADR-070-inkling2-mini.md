@@ -513,6 +513,8 @@ Acceptance: Use frozen effort contract (`none0,minimal.1,low.2,medium.7,high.9,x
 
 Validation: Real API/chat/omp consumers exercise mixed tools/reasoning, tool-result continuation, concurrent unary/SSE and failures with receipt-bound requests/responses, not launcher-flag forwarding alone.
 
+Implementation note (2026-12-23): At effort `none` and `minimal`, and with thinking disabled, the prompt is the template's own and the model still opens its thinking channel. Forcing that thought to be empty made it ignore clear tool requests (7 of 14 right with omp's tools, 14 of 14 with the thought and in llama.cpp). It may now write up to 512 tokens, returned as reasoning and counted. A request budget of 0 is the hard off, and a request for fewer than 256 tokens gets no thought unless it sets a budget.
+
 Ownership: hf2q serving/reasoning owner.
 
 Predecessors: G1, S1, B3.
