@@ -42,7 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
 - A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
 - DeepSeek V4.1 files with another n-gram token map load now. They were refused before.
-- `--glp` no longer refuses a file from `hf2q calibrate` because of two fixed hashes in it. A file that does not name its model, or names another revision, runs with a warning. A refusal says what does not fit.
+- `--glp` no longer refuses a file from `hf2q calibrate` because of two fixed hashes in it. A file that does not name its model, or names another revision, runs with a warning. A file for the same model under another owner's name is accepted. A refusal says what does not fit.
 - `generate --kv-bits` no longer offers 4, and `HF2Q_TQ_CODEBOOK_BITS=4` now uses 8 with a warning. The 4-bit cache wrote wrong text on Gemma 4, also in 0.1.39. 5, 6 and 8 work.
 
 ### Fixed
