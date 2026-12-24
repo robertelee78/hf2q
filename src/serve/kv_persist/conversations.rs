@@ -30,7 +30,7 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{channel, Sender},
         Arc, Mutex, MutexGuard, PoisonError,
     },
@@ -43,11 +43,19 @@ pub(crate) type Hash = [u8; 32];
 pub(crate) type Bytes = Box<dyn AsRef<[u8]> + Send>;
 
 const MAGIC: &[u8; 8] = b"hf2qcnv1";
+/// Of any version of this format.
+const FORMAT: &[u8] = b"hf2qcnv";
 const PENDING: &str = "pending";
 /// A head is tokens and hashes: a million tokens take less than 8 MB.
 const HEAD: u64 = 64 << 20;
 
 static WARNING: SaveWarning = SaveWarning::new();
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a server that stops now loses conversations it was saving.
+pub(crate) fn unsaved() -> bool {
+    UNSAVED.load(Relaxed)
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -138,6 +146,7 @@ impl Drop for Conversations {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+        UNSAVED.store(false, Relaxed);
     }
 }
 
@@ -186,6 +195,7 @@ impl Conversations {
                     }
                 }
             })?;
+        UNSAVED.store(true, Relaxed);
         Ok(Self {
             store,
             jobs: Some(jobs),
@@ -324,19 +334,25 @@ impl Store {
         }
         for id in ids {
             match self.head(id) {
-                Ok(saved) => drop(lock(&self.saved).insert(id, saved)),
+                Ok(Some(saved)) => drop(lock(&self.saved).insert(id, saved)),
+                // Another hf2q wrote it and may want it back.
+                Ok(None) => {}
                 Err(_) => self.unlink(id),
             }
         }
         Ok(())
     }
 
-    fn head(&self, id: u64) -> Result<Saved> {
+    /// None if it has another version of the format.
+    fn head(&self, id: u64) -> Result<Option<Saved>> {
         let mut file = self.open(&name(id, "end"), OFlags::RDONLY)?;
         let mut start = [0; 16];
         file.read_exact(&mut start)?;
         let (magic, len) = start.split_at(8);
         let len = u64::from_le_bytes(len.try_into()?);
+        if magic.starts_with(FORMAT) && magic != MAGIC {
+            return Ok(None);
+        }
         ensure!(magic == MAGIC && len <= HEAD, "not a saved conversation");
         let mut json = vec![0; len as usize];
         file.read_exact(&mut json)?;
@@ -358,11 +374,11 @@ impl Store {
             .metadata()?
             .len();
         ensure!(rows >= size(&head.chunks), "incomplete");
-        Ok(Saved {
+        Ok(Some(Saved {
             head: Arc::new(head),
             bytes: meta.len() + rows,
             modified: meta.modified()?,
-        })
+        }))
     }
 
     fn read<T>(

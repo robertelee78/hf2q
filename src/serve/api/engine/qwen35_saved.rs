@@ -4,9 +4,11 @@
 //! A saved conversation is a spill (`qwen35_slot_spill`) on disk. Its rows go
 //! out after each turn, a chunk between two steps of the worker. The state
 //! that is not rows is large and replaces itself, so it is written only when
-//! the conversation has been quiet for [`QUIET`], when its slot is given to
-//! another one, and when the server stops. A server that is killed therefore
-//! loses the turns since then, never more. A request that continues a saved
+//! the conversation has been quiet for [`QUIET`], after an answer if the last
+//! time was [`BUSY`] ago, when its slot is given to another one, and when the
+//! server stops. A server that is killed loses what came after the last time,
+//! or the whole saved conversation if it had gone back to an earlier message
+//! since. A request that continues a saved
 //! conversation gets it as a spill and resumes as from any other.
 
 use super::qwen35_slot_spill::Qwen35SlotSpill;
@@ -35,6 +37,8 @@ use std::{
 };
 
 const QUIET: Duration = Duration::from_secs(2);
+/// A conversation that is never quiet is saved after an answer this often.
+const BUSY: Duration = Duration::from_secs(600);
 /// Rows copied at once, so that other conversations hardly wait.
 const CHUNK: usize = 1024;
 /// Rows stay in their slot while this much waits for the disk.
@@ -55,6 +59,8 @@ pub(in crate::serve::api) struct SavedRows {
     chunks: Vec<usize>,
     ended: bool,
     since: Option<Instant>,
+    /// The last time all of it was saved, or its start.
+    written: Option<Instant>,
 }
 
 /// A copy goes on as another conversation, so it does not share the files.
@@ -191,9 +197,13 @@ impl Qwen35Saver {
             kv.sequence_len_for_slot(slot)? as usize == total,
             "the slot moved on"
         );
+        let overdue = saved
+            .written
+            .is_some_and(|written| written.elapsed() > BUSY);
         if saved.rows() < total {
             let rows = saved.rows()..total.min(saved.rows() + CHUNK);
             let bytes = kv.copy_slot_rows(slot, rows.clone())?;
+            let rows_left = rows.end < total;
             let keep = saved.chunks.len();
             saved.chunks.push(rows.end);
             self.files.save(Job {
@@ -202,9 +212,12 @@ impl Qwen35Saver {
                 rows: vec![(rows, bytes)],
                 end: None,
             });
-            return Ok(Save::More);
+            if !overdue || rows_left {
+                return Ok(Save::More);
+            }
         }
-        if !now && saved.since.is_some_and(|since| since.elapsed() < QUIET) {
+        let quiet = now || overdue;
+        if !quiet && saved.since.is_some_and(|since| since.elapsed() < QUIET) {
             return Ok(Save::Later);
         }
         let end = self.end(kv, slot, retained, anchors, draft)?;
@@ -217,6 +230,7 @@ impl Qwen35Saver {
             end: Some(end),
         });
         saved.ended = true;
+        saved.written = Some(Instant::now());
         Ok(Save::Done)
     }
 
@@ -274,6 +288,7 @@ impl Qwen35Saver {
         saved.pictures = retained.pictures.clone();
         saved.ended = false;
         saved.since = Some(Instant::now());
+        saved.written = saved.written.or(saved.since);
     }
 
     fn end(
@@ -455,6 +470,7 @@ impl Qwen35Saver {
             chunks,
             ended: true,
             since: None,
+            written: None,
         };
         Ok(spill)
     }

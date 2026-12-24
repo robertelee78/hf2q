@@ -5991,6 +5991,12 @@ impl Engine {
                 break;
             }
             if Instant::now() >= deadline {
+                if crate::serve::kv_persist::conversations::unsaved() {
+                    tracing::warn!(
+                        "stopped before every conversation was saved to disk: the disk is too slow; \
+                         the rest is computed again after a restart"
+                    );
+                }
                 anyhow::bail!(
                     "engine_shutdown_timeout: worker did not stop within {:.3}s; process restart required",
                     grace.as_secs_f64()
