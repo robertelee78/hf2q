@@ -361,7 +361,7 @@ impl Store {
     }
 
     /// The token rows of a conversation. They are the first thing in every page
-    /// and in the tail. Only `restore` checks the digests.
+    /// and in the tail.
     pub fn ledger(&self, root: &mut Root) -> Result<Vec<u8>> {
         let mut rows = Vec::new();
         let mut take = |file: &mut File, n: usize| {

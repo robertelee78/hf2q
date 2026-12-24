@@ -75,25 +75,23 @@ impl Archive {
         })
     }
 
-    /// The tokens of every saved conversation, the oldest first.
-    pub(crate) fn conversations(&self, mut each: impl FnMut(&[u32])) {
-        let mut read = || -> Result<()> {
-            let mut roots = self.store.roots()?;
-            roots.sort_by_key(|root| root.modified);
-            for root in &mut roots {
-                match self.store.ledger(root) {
-                    Ok(rows) => {
-                        let ids = rows.chunks_exact(Token::BYTES).map(|row| Ok(Token::parse(row)?.id));
-                        each(&ids.collect::<Result<Vec<_>>>()?);
-                    }
-                    Err(error) => tracing::warn!("a saved Qwen4 conversation is damaged: {error:#}"),
-                }
+    /// The token rows of every saved conversation of `plan`, the oldest first.
+    pub(crate) fn conversations(&self, plan: &Plan, mut each: impl FnMut(&[Token])) -> Result<()> {
+        let mut roots = self.store.roots()?;
+        roots.retain(|root| root.index.plan == plan.fingerprint());
+        roots.sort_by_key(|root| root.modified);
+        for root in &mut roots {
+            let rows = self.store.ledger(root).and_then(|rows| {
+                let ids = image::prefixes(&rows, root.index.cuts)?;
+                ensure!(ids == root.index.ids, "wrong Qwen4 archive prefix");
+                rows.chunks_exact(Token::BYTES).map(Token::parse).collect::<Result<Vec<_>>>()
+            });
+            match rows {
+                Ok(rows) => each(&rows),
+                Err(error) => tracing::warn!("a saved Qwen4 conversation is damaged: {error:#}"),
             }
-            Ok(())
-        };
-        if let Err(error) = read() {
-            tracing::warn!("cannot read the saved Qwen4 conversations: {error:#}");
         }
+        Ok(())
     }
 
     pub(crate) fn journal(&self) -> Journal {

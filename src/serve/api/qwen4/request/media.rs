@@ -241,6 +241,7 @@ impl Source {
                 Plan::Image(_) => &[],
                 Plan::Video(plan) => plan.timestamps(),
             },
+            id: &self.id,
         }
     }
 }
@@ -290,11 +291,7 @@ impl Media {
                 next += 1;
             }
             let span = self.spans.get(next).filter(|s| s.pads.contains(&row));
-            let media = span.map_or(0, |span| {
-                let at = (span.rows.start + row - span.pads.start) % 8 * 4;
-                let digest = &self.sources[span.source].id[at..at + 4];
-                u32::from_le_bytes(digest.try_into().expect("four bytes"))
-            });
+            let media = span.map_or(0, |span| span.mark(&self.sources[span.source].id, row));
             Token {
                 id,
                 absolute: row as u32,

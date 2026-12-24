@@ -129,9 +129,12 @@ impl Turn {
 
     pub fn end(mut self, done: Option<GenerationEvent>) {
         // Before the client can send the next request.
-        let from = self.decoder.req.prompt.len();
-        self.decoder.req.prompt.extend_from_slice(&self.decoder.generated);
-        self.vocab.written.learn(&self.vocab.tokenizer, &self.decoder.req.prompt, from);
+        let req = &mut self.decoder.req;
+        let from = req.prompt.len();
+        req.prompt.extend_from_slice(&self.decoder.generated);
+        let mut rows = Vec::new();
+        req.media.tokens(0, &req.prompt, &mut rows);
+        self.vocab.learn(&rows, from);
         if let Some(decode) = self.decode {
             tracing::info!(
                 "Qwen4 answer: {} tokens in {:.2} s; drafted: {}; copied: {}",

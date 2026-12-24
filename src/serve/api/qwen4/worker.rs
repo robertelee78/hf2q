@@ -140,9 +140,9 @@ pub(super) fn run(
 ) -> Result<()> {
     let device = MlxDevice::new()?;
     let mut lane = Lane::load(&device, &runtime, &shutdown)?;
-    if let Some(archive) = &runtime.archive {
-        archive.conversations(|ids| vocab.written.learn(&vocab.tokenizer, ids, 0));
-    }
+    // Nothing in memory continues an answer of an earlier load.
+    vocab.written.clear();
+    lane.conversations.saved(&runtime, |rows| vocab.learn(rows, 0));
     ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     lane.conversations.save(true);

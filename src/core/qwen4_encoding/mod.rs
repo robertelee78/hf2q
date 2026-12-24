@@ -158,7 +158,14 @@ impl Prompt<'_> {
     /// What an answer wrote since `start` gets the tokens it was written with.
     fn answered(&mut self, start: usize) {
         let Some(written) = self.written else { return };
-        if let Some(ids) = written.find(self.tok, &mut self.before, &self.ids, start) {
+        let from = self.before.end;
+        let mut rows = self.ids[from..start].to_vec();
+        for span in self.spans.iter().rev().take_while(|s| s.pads.start >= from) {
+            let id = self.layouts[span.source].id;
+            span.pads.clone().for_each(|row| rows[row - from] = span.mark(id, row));
+        }
+        let piece = &self.ids[start..];
+        if let Some(ids) = written.find(self.tok, &mut self.before, &rows, piece) {
             self.ids.truncate(start);
             self.ids.extend_from_slice(&ids);
         }
