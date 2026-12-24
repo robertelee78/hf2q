@@ -3,7 +3,10 @@ use crate::{
     calibrate::{span, CalibrateConfig},
     core::qwen4_encoding::Qwen4Tokenizer,
     inference::glp::GlpHookPoint,
-    serve::api::{qwen4, AppState, ServerConfig},
+    serve::{
+        api::{qwen4, AppState, ServerConfig},
+        ChatParentLifeline, ChatStartupProgress,
+    },
 };
 use std::net::TcpListener;
 
@@ -52,13 +55,11 @@ pub(in crate::serve) fn serve(
     args: &cli::ServeArgs,
     server: ServerConfig,
     defaults: Option<&ServeDefaultsV2>,
+    chat: Option<(TcpListener, ChatParentLifeline)>,
+    progress: Option<ChatStartupProgress>,
     images_asked_for: bool,
 ) -> Result<()> {
     acknowledge()?;
-    ensure!(
-        args.chat_owned_listener_fd.is_none(),
-        "`hf2q chat` cannot run Qwen4 yet; use `hf2q serve` with any OpenAI-compatible client"
-    );
     ensure!(
         args.embedding_model.is_none(),
         "Qwen4 cannot share a server with an --embedding-model yet"
@@ -84,8 +85,14 @@ pub(in crate::serve) fn serve(
     fit_slots(&mut config, args.quiet);
     // Keep the actual bound socket through activation, not a check then
     // a second bind. Nothing is loaded on a port conflict.
-    let listener = TcpListener::bind((server.host.as_str(), server.port))
-        .with_context(|| format!("bind {}:{}", server.host, server.port))?;
+    let (listener, mut chat) = match chat {
+        Some((listener, chat)) => (listener, Some(chat)),
+        None => {
+            let listener = TcpListener::bind((server.host.as_str(), server.port))
+                .with_context(|| format!("bind {}:{}", server.host, server.port))?;
+            (listener, None)
+        }
+    };
     let path = args.model.as_deref().context("Qwen4 needs a model file")?;
     let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
     check_glp(&files, &mut config)?;
@@ -126,7 +133,11 @@ pub(in crate::serve) fn serve(
         peak: decision.bytes.peak,
     };
     let state = AppState::new_for_serve(server, false, config.queue_capacity, None)?;
-    qwen4::serve(listener, state, config, model, tokenizer, args.quiet)
+    qwen4::serve(listener, state, config, model, tokenizer, args.quiet, |port| {
+        // `hf2q chat` waits for both before it asks anything.
+        drop(progress);
+        chat.as_mut().map_or(Ok(()), |chat| chat.publish_ready(port))
+    })
 }
 
 pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {

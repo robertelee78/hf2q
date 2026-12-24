@@ -5,7 +5,10 @@ mod pool;
 use super::*;
 use crate::inference::models::qwen4exp::files::Files;
 use crate::serve::{
-    api::{control::ModelActivationRequest, handlers},
+    api::{
+        control::{self, ModelActivationRequest},
+        handlers,
+    },
     multi_model::{EngineConfig, LoadedPool},
 };
 use anyhow::Context;
@@ -122,19 +125,51 @@ async fn catalog(
 }
 
 async fn runtime(State(service): State<Arc<Service>>) -> Json<Value> {
-    let status = service.pool.lock().await.status();
-    Json(status)
+    let runtime = service.pool.lock().await.runtime();
+    Json(runtime)
 }
 
 async fn activate(
     State(service): State<Arc<Service>>,
-    Json(request): Json<ModelActivationRequest>,
-) -> Result<Json<Value>, ApiError> {
+    Json(mut request): Json<ModelActivationRequest>,
+) -> Result<Response, ApiError> {
     let index = service.index(&request.model)?;
-    service
+    // The shared activation shape, with the Qwen4 candidate and pool kept.
+    let action = std::mem::take(&mut request.action);
+    let id = service.catalog[index].id.clone();
+    let resident = service.pool.lock().await.ready(&id);
+    let answer = service
         .transaction(move |pool, s| pool.control(s, &s.catalog[index], request))
-        .await
-        .map(Json)
+        .await?;
+    let loaded = answer["candidate"]["loaded"] == serde_json::Value::Bool(true);
+    // A probe never loads, so it answers like the shared plane: 404 unless the
+    // model is really resident and its worker is alive.
+    if action == control::ModelActivationAction::Probe && !loaded {
+        return Ok((
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({
+                "schema_version": control::HF2Q_ACTIVATION_SCHEMA,
+                "status": "not_resident",
+                "pool": answer["pool"],
+            })),
+        )
+            .into_response());
+    }
+    let status = match action {
+        control::ModelActivationAction::Probe => "resident",
+        control::ModelActivationAction::Switch => "switched",
+        control::ModelActivationAction::Load if resident => "resident",
+        control::ModelActivationAction::Load => "loaded",
+    };
+    Ok(Json(json!({
+        "schema_version": control::HF2Q_ACTIVATION_SCHEMA,
+        "status": status,
+        "pool_revision": answer["pool"]["revision"],
+        "request_model": id,
+        "candidate": answer["candidate"],
+        "pool": answer["pool"],
+    }))
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -261,6 +296,7 @@ pub(in crate::serve) fn serve(
     model: Model,
     tokenizer: Qwen4Tokenizer,
     quiet: bool,
+    ready_at: impl FnOnce(u16) -> Result<()>,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let saves = config.kv_persist_dir.is_some();
@@ -336,6 +372,7 @@ pub(in crate::serve) fn serve(
         let stopping = service.clone();
         let mut signals = [signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?];
         state.mark_ready_for_gen();
+        ready_at(address.port())?;
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
                 let name = asked_to_stop(&mut signals).await;
