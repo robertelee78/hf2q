@@ -107,9 +107,7 @@ four slots, DFlash2 is selected for a target in either of two classes.
   `hf2q.source_sha256` equals the `target_source_sha256` of a pinned Qwen
   descriptor of the same architecture.
 - *Same architecture and shapes*: the target has the architecture string,
-  hidden size, layer count, vocabulary size, tokenizer identity (SHA-256 over
-  the effective GGUF pre-type, vocabulary, ordered merges, atomic specials
-  and serving stop membership), attention and DeltaNet
+  hidden size, layer count, vocabulary size, attention and DeltaNet
   head counts and dimensions, FFN width, MoE expert count, routed experts per
   token and expert widths, and embedding and output-head tensor shapes of a
   pinned descriptor's target. This admits fine-tunes and other quantizations
@@ -117,10 +115,6 @@ four slots, DFlash2 is selected for a target in either of two classes.
   2026-11-12). The drafter only proposes tokens; the target decides every
   emitted token, so a drafter that fits a fine-tune less well costs
   acceptance, not correctness. There is no acceptance-based drop-back.
-
-Representation-only differences, such as an unused typed PAD ID, do not
-reject an otherwise compatible tokenizer (ADR-068). The published runtime
-tokenizer-JSON hash is a separate identity.
 
 One static boundary narrows auto for MoE targets: auto qualifies a
 `qwen35moe` target only when its batched MoE verification route
@@ -152,10 +146,9 @@ at its pinned revision (`HF_HUB_CACHE`, `HF_HOME/hub`,
 `config.json` and `model.safetensors` at that revision into that cache, with
 progress logged, before the target's weights are loaded. `HF_HUB_OFFLINE=1`
 skips the download. A failed download under auto logs one WARN line naming
-the repository, revision and reason. The checkpoint identity checks are
-exactly as strict for either class: the configuration's SHA-256 and schema,
-the weights' byte length and SHA-256 and the tensor manifest must match the
-descriptor, and unknown revisions and family adapters are rejected. The
+the repository, revision and reason. A drafter fits when its configuration values
+and its tensor names, shapes and storage types are those of the descriptor;
+only a download is also compared with the published SHA-256 values. The
 checkpoint is bound to the target by the target adapter's own shape check,
 on the GGUF header before the load and on the loaded model at provisioning;
 a pinned pair is additionally bound by its source identity.
@@ -445,8 +438,8 @@ that field, beside the policy, descriptor and qualification checks).
 | Var | Default | Values | Effect |
 |---|---|---|---|
 | `HF2Q_DFLASH2` | auto | unset, `0`/`off`/`false`, `1`/`on`/`true` | The policy above. Unset selects DFlash2 for a pinned pair or a target with a pinned target's architecture and shapes, and never fails startup; `0` is the kill switch; `1` requires DFlash2. Any other value fails startup. |
-| `HF2Q_DFLASH2_CONFIG` | unset | path | Explicit checkpoint configuration, used only together with `HF2Q_DFLASH2_WEIGHTS`; unset, the pinned snapshot in the Hugging Face cache is used or downloaded. Its SHA-256, schema and target binding must match a compiled descriptor. |
-| `HF2Q_DFLASH2_WEIGHTS` | unset | path | Explicit safetensors checkpoint, used only together with `HF2Q_DFLASH2_CONFIG`. Its SHA-256, byte length and tensor manifest must match the same descriptor. |
+| `HF2Q_DFLASH2_CONFIG` | unset | path | Explicit checkpoint configuration, used only together with `HF2Q_DFLASH2_WEIGHTS`; unset, the pinned snapshot in the Hugging Face cache is used or downloaded. Its values must be those of a compiled descriptor. |
+| `HF2Q_DFLASH2_WEIGHTS` | unset | path | Explicit safetensors checkpoint, used only together with `HF2Q_DFLASH2_CONFIG`. Its tensor names, shapes and storage types must be those of the same descriptor. |
 | `HF2Q_DFLASH2_DRAFT_AF4_G64` | off; `1` in the route profile of a selected DFlash2 target | `1` | Uses source-bound group-64 affine four-bit draft projections (36 bytes per 64 weights) instead of BF16. Qwen3.8 and Qwen3.6 Q5 have passed; the route remains opt-in until every activated family is qualified. |
 | `HF2Q_DFLASH2_DRAFT_STAGED` | off; `1` in the route profile of a selected DFlash2 target | `0`, `1` | Requires `HF2Q_DFLASH2_DRAFT_AF4_G64=1`. `1` runs the draft command on Apple10-class kernels: staged AF4G64 projections over BF16 rows with gate and up in one pass, attention over the K/V rings in place, and, at four lanes, the vocabulary head on the prepared target tile (one extra repacked copy of a Q4_K/Q6_K head: 0.98 GiB for Qwen3.8 and 0.39 GiB for Qwen3.6 by plane size). Draft proposals may differ from the default route within the kernels' documented numeric bounds; the target still decides every emitted token. On Qwen MoE targets left at their default `HF2Q_DFLASH2_GPU_TARGET_TOKENS` (unset), verify rows are chosen from the draft's confidence and the verify tile width follows them, so a different draft also changes the target's logit bits and can change the generated text; that mode is not yet qualified with this switch. A checkpoint whose shapes or row count the staged tile does not take, or any other value, fails load. |
 | `HF2Q_DFLASH2_GPU_TARGET_TOKENS` | on for the pinned dense Qwen3.8 descriptor; `1` in the Qwen3.6 route profile; off otherwise | `0`/`off`/`false`, `1`/`on`/`true` | Keeps selected proposals on the GPU through target embedding, removing the draft-to-target host wait and token packing. `0` restores staged host handoff. Explicit `1` is admitted on both Qwen adapters; the Qwen3.6 route profile sets it, because the staged draft is not qualified in the waited MoE mode. Explicit `1` on a Gemma descriptor fails checkpoint load: its dynamic verification-row and target-state transaction is not yet qualified. A blank value is unset; other invalid values fail load. |
