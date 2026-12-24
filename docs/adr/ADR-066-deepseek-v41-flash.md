@@ -3904,7 +3904,7 @@ Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cy
 | same, later build with PR #1449 | on | pass, 41 s | 4 of 4, 90 s |
 | same | off, requested in both fields | pass, 23 s | 4 of 4, 55 s |
 
-The first row was meant to have thinking off. The test client's request carried both hf2q's own `hf2q_enable_thinking: false` and `chat_template_kwargs.enable_thinking: true`; hf2q followed the second, so the model was thinking, and the row counts as a second run with thinking on. That precedence is a fault in hf2q and is being fixed separately. For the last row the client sent `enable_thinking: false` in both places; its 70 answers held no thinking, and every follow-up reused the cache.
+The first row was meant to have thinking off. The test client's request carried both hf2q's own `hf2q_enable_thinking: false` and `chat_template_kwargs.enable_thinking: true`; hf2q followed the second, so the model was thinking, and the row counts as a second run with thinking on. PR #1492 fixed that: hf2q now obeys its own off field. For the last row the client sent `enable_thinking: false` in both places; its 70 answers held no thinking, and every follow-up reused the cache.
 
 GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the later rows had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
 
