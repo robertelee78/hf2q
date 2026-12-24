@@ -1167,9 +1167,6 @@ pub struct GenerateArgs {
     ///     1.24% PPL delta (intrinsic distortion floor — see ADR §F-2).
     ///   - **6**: opt-in research mode. 64 centroids. Wider cosine spread.
     ///   - **5**: opt-in research mode. 32 centroids. Wider PPL gap.
-    ///   - **4**: legacy 4-bit nibble-packed `flash_attn_vec_tq` path
-    ///     (close-section §1117 — 127-byte sourdough ceiling, 5.3% argmax
-    ///     divergence, 1.55% PPL — NOT shippable as default).
     ///
     /// 16-bit TQ is intentionally **NOT supported** — at 2 bytes/element
     /// it is structurally redundant with F16 dense (`HF2Q_USE_DENSE=1`)
@@ -1178,7 +1175,7 @@ pub struct GenerateArgs {
     /// When unset, defaults to 8. `HF2Q_TQ_CODEBOOK_BITS` remains a
     /// development-only fallback; this typed flag wins without mutating the
     /// process environment.
-    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["4", "5", "6", "8"]))]
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(["5", "6", "8"]))]
     pub kv_bits: Option<String>,
 
     /// Override chat template with a Jinja2 string

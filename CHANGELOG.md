@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
+- `generate --kv-bits` no longer offers 4, and `HF2Q_TQ_CODEBOOK_BITS=4` now uses 8 with a warning. The 4-bit cache wrote wrong text on Gemma 4, also in 0.1.39. 5, 6 and 8 work.
 
 ### Fixed
 
@@ -29,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GGUF files made with a current llama.cpp load again. It writes every tensor shape with four dimensions, and hf2q refused such Qwen, Gemma 4 and Inkling files with a shape message. For DeepSeek V4.1 it skipped such a drafter.
+- Inkling 2 Mini files that llama.cpp requantized from the NVFP4 release to an ordinary type (Q6_K, Q4_K_M, ...) could load and write nonsense. They now answer correctly. Files converted by hf2q were not affected.
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.
 - With a drafter, Qwen 3.6 and 3.8 ignored the `stop` strings of a request and wrote on. The answer now ends right before the first one. A streamed answer no longer shows the stop string itself, and a stop inside a longer token is found.
 - Gemma 4 no longer shows a request's `stop` string in a streamed answer, and it now also stops at one inside a longer token. DeepSeek V4 0731 no longer shows it in any answer. The same holds for Qwen with `--scheduler fifo-serial`.

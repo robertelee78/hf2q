@@ -2,8 +2,9 @@
 use crate::cli::GlpInspectArgs;
 use crate::inference::glp::checkpoint::identify;
 use crate::inference::glp::discovery::{judge, list_published};
+use crate::inference::glp::flash1017::native_namespace;
 use crate::inference::glp::standard::{read_bytes, StandardGlp};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {
     if args.published {
@@ -12,6 +13,9 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
     }
     let path = args.path.as_deref().context("name a GLP file")?;
     let bytes = read_bytes(path).context("upstream GLP inspection failed")?;
+    if native_namespace(&bytes)? {
+        bail!("this file was made by `hf2q calibrate`; `hf2q info --model MODEL --glp FILE` says whether it runs on a model");
+    }
     // Checked first: it names everything hf2q lacks in a file the strict
     // decoder below would refuse at its first unknown.
     let model = args
