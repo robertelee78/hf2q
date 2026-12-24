@@ -209,6 +209,10 @@ fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
 }
 
 impl Family {
+    fn other_checkpoint(&self) -> Unfit {
+        Unfit(format!("it was not made for {} at revision {}", self.repository, self.revision))
+    }
+
     fn validate(
         &self,
         target: &Target<'_>,
@@ -222,7 +226,7 @@ impl Family {
             *checkpoint == CheckpointIdentity::default()
                 || checkpoint.repository.as_deref() == Some(self.repository)
                     && checkpoint.revision.as_deref() == Some(self.revision),
-            || format!("it was not made for {} at revision {}", self.repository, self.revision),
+            || self.other_checkpoint().0,
         )?;
         self.validate_coordinates(target, vector, coords)
     }
@@ -260,11 +264,15 @@ impl Family {
         fits(vector.width as u64 == width, || {
             format!("made for directions of {} values, this model has {width}", vector.width)
         })?;
+        ensure!(
+            !self.visits.is_empty() || coords.visits.is_empty(),
+            "GLP visit/pass plan mismatch"
+        );
         fits(coords.visits.len() == self.visits.len(), || {
             format!("made for {} layer passes, this model has {}", coords.visits.len(), self.visits.len())
         })?;
         fits(coords.visits == self.visits, || {
-            "made for layer passes in another order than this model's".into()
+            "made for other layer passes than this model's".into()
         })?;
         ensure!((coords.index == Index::Layer) == self.visits.is_empty(), "GLP visit/pass plan mismatch");
         for &key in vector.layers.keys() {
@@ -343,7 +351,10 @@ impl Envelope {
         let compatibility = if public_weights.is_some() {
             Compatibility::Undeclared
         } else {
-            checkpoint.validate_for(target.checkpoint)?
+            checkpoint.validate_for(target.checkpoint).map_err(|error| match family {
+                Some(locked) => locked.other_checkpoint().into(),
+                None => anyhow::Error::from(error),
+            })?
         };
         let alpha = match (family, &coordinates) {
             (None, None) => legacy(target, &vector, dose)?,

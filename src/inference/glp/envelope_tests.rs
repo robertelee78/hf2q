@@ -336,7 +336,7 @@ fn undeclared_coordinates_locks_and_aliases_fail_closed() {
     let mut wrong_pass = coords.clone();
     wrong_pass["visits"][2]["pass"] = json!(0);
     let bad = visit_bytes(&wrong_pass, "direction.visit.2", "project", &values);
-    assert!(read_loop(&bad, None).unwrap_err().to_string().contains("another order"));
+    assert!(read_loop(&bad, None).unwrap_err().to_string().contains("other layer passes"));
     for key in ["direction.2", "direction.visit.3", "direction.visit.+1", "direction.visit.02", "direction.physical.0"] {
         let bytes = visit_bytes(&coords, key, "project", &values);
         assert!(read_loop(&bytes, None).is_err(), "{key}");

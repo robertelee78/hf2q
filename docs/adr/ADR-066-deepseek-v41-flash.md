@@ -3350,7 +3350,7 @@ Delivery boundary: Descriptor, actual reproducible developer-only producer/expor
 
 Use GGUF v3 `graft.spec_version=2`, `splice_regions`, `prefill_kv`, family
 `deepseek41_flash1214`, version 1. Bind the official B2 Flash-1214 revision,
-B2 inventory and B3 oracle digests, the `deepseek41-mxfp4-lossless` lane and
+the `deepseek41-mxfp4-lossless` lane and
 `bf16_kvfp4_post_rope_served_f16_ced_v1`. The position/config digest is
 SHA-256 of compact recursively key-sorted JSON of B2's official `files`
 entries for `chat_template.jinja`, `config.json`, `inference/config.json`,
