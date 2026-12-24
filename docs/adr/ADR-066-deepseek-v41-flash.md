@@ -3892,7 +3892,7 @@ Three-turn omp coding tasks on the ggml-org NVFP4 file with bare `--glp`, one ru
 
 Every agent finished with working files. In the four-agent runs every follow-up reused the prefix, no answer was cut, and the two tool errors were the agents' own failing test runs. With thinking off, Inkling still writes a short thought.
 
-Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as plain on both files. A conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
+Refusals are counted as first 32 tokens, word pattern, answers not graded. With `--glp`, 11 of 32 security questions and 17 of 64 other sensitive questions are still refused. The defaults for the other models were judged by omp tasks, not by refusal counts. Dose 0 gave the same text as the first plain start on both files. A second plain start on Q4_K_M gave different text without any GLP; this is measured separately. On NVFP4, one long conversation saved without `--glp` was not reused with it; once both were saved, each start continued its own and gave the same text as before.
 
 Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cyber-GLP-49`, file `Qwen3.8-27B-abliterated-cyber-GLP-49-L10-58-a1.gguf`, with bare `--glp` and three-turn omp coding tasks, one run per cell.
 

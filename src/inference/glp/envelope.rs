@@ -159,6 +159,12 @@ const V41: Family = Family {
     ],
 };
 
+/// How a published file steers `model` when the file itself does not say.
+pub(crate) fn published_use(model: &mlx_native::gguf::GgufFile, bytes: &[u8]) -> Option<String> {
+    let inkling = model.metadata_string("general.architecture") == Some(inkling::ARCH);
+    inkling.then(|| inkling::published_use(bytes)).flatten()
+}
+
 /// Source identity for a model independently verified against the 1214 lock.
 pub(crate) fn flash1017_checkpoint() -> CheckpointIdentity {
     CheckpointIdentity {

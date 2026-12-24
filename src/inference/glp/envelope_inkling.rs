@@ -46,10 +46,25 @@ const PUBLISHED: &[Published] = &[
     },
 ];
 
+fn published(bytes: &[u8]) -> Option<&'static Published> {
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    PUBLISHED.iter().find(|file| file.sha256 == sha256)
+}
+
+/// How such a file steers, where its own declarations do not say so.
+pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
+    published(bytes).map(|file| {
+        let mode = match file.mode {
+            Add => "add",
+            Project => "project",
+        };
+        format!("mode {mode}, alpha {}, hook {}", file.dose, file.hook_point.as_str())
+    })
+}
+
 /// Read such a file. `None` for any other: its numbering is unknown.
 pub(super) fn read_published(bytes: &[u8]) -> Result<Option<GlpVector>> {
-    let sha256 = hex::encode(Sha256::digest(bytes));
-    let Some(file) = PUBLISHED.iter().find(|file| file.sha256 == sha256) else {
+    let Some(file) = published(bytes) else {
         return Ok(None);
     };
     let read = StandardGlp::from_bytes(bytes)?;
