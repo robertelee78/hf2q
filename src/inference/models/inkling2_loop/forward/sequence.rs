@@ -15,7 +15,7 @@ const RELATIVE: usize = 16;
 
 pub(super) struct Slot {
     owner: Visit,
-    pub(super) steering: Option<steering::Site>,
+    pub(super) steering: Option<Rc<steering::Site>>,
     mode: state::Attention,
     cursor: usize,
     pub(super) keys: MlxBuffer,
@@ -317,25 +317,14 @@ impl Half<'_> {
         finite("residual", write.live.as_logical_slice()?)?;
         moe::encode_tile(o, w, gate, &mut e, &mut self.row.raw[3])?;
         self.encode_writer(o, w, batch, write, true, &mut e)?;
-        if self.steering.is_none() {
-            finish(o, &mut e, write);
-        }
+        finish(o, &mut e, write);
         e.commit_and_wait()?;
         moe::check_tile(&o.scratch, gate, w)?;
-        self.finish_planes(&mut write.result, &write.live, false)
+        self.finish_planes(&write.result, false)
     }
 
-    fn finish_planes(
-        &mut self,
-        result: &mut MlxBuffer,
-        residual: &MlxBuffer,
-        checked: bool,
-    ) -> Result<()> {
-        if let Some(site) = &self.steering {
-            site.apply(result.as_logical_mut_slice()?, residual.as_logical_slice()?)?;
-        }
-        // The device checked the output, but not what steering wrote after it.
-        if !checked || self.steering.is_some() {
+    fn finish_planes(&mut self, result: &MlxBuffer, checked: bool) -> Result<()> {
+        if !checked {
             finite("output", result.as_logical_slice()?)?;
         }
         self.pending = None;

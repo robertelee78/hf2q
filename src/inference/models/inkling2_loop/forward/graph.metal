@@ -501,12 +501,21 @@ kernel void inkling_graph_writer(
     result[i] = z;
 }
 
-struct InkSteer {
-    InkRows rows;
+struct InkDose {
     float alpha, norm; // squared length of the direction
     uint project;      // remove the component, or else add the direction
     uint writer;       // steer the convolution before the residual is added
 };
+struct InkSteer { InkRows rows; InkDose dose; };
+
+// Steer one row. Each of 256 threads holds nine of its values.
+inline void ig_steer(constant InkDose &s, device const float *direction, thread float *y,
+                     threadgroup float *t, uint tid) {
+    float dot = 0;
+    for (uint i = 0; i < 9; ++i) dot += y[i] * direction[i * 256 + tid];
+    const float scale = s.project ? -s.alpha * ig_group<false>(dot, t, tid) / s.norm : s.alpha;
+    for (uint i = 0; i < 9; ++i) y[i] = ig_b(y[i] + scale * direction[i * 256 + tid]);
+}
 
 // The last writer of a visit with a control vector at this visit.
 kernel void inkling_graph_steer(
@@ -525,21 +534,35 @@ kernel void inkling_graph_steer(
     device bfloat *ring = rings[p.lane[row]];
     const uint pos = p.start[row];
     device bfloat *out = p.fresh ? ig_fresh(p, fresh, 5) + row * IG_W : ring + (pos & 3) * IG_W;
-    float y[9], dot = 0;
+    float y[9];
     for (uint i = 0; i < 9; ++i) {
         const uint c = i * 256 + tid;
         const float now = ig_b(raw[row * IG_W + c]);
         y[i] = ig_conv(pos, c, IG_W, now, ring, raw + row * IG_W, p.back[row], taps, nullptr);
         out[c] = bfloat(now);
-        if (!s.writer) y[i] = ig_b(live[row * IG_W + c] + y[i]);
-        dot += y[i] * direction[c];
+        if (!s.dose.writer) y[i] = ig_b(live[row * IG_W + c] + y[i]);
     }
-    const float scale = s.project ? -s.alpha * ig_group<false>(dot, t, tid) / s.norm : s.alpha;
+    ig_steer(s.dose, direction, y, t, tid);
     for (uint i = 0; i < 9; ++i) {
         const uint at = row * IG_W + i * 256 + tid;
-        const float z = ig_b(y[i] + scale * direction[i * 256 + tid]);
-        result[at] = s.writer ? ig_b(live[at] + z) : z;
+        result[at] = s.dose.writer ? ig_b(live[at] + y[i]) : y[i];
         if (ig_bad(result[at])) ig_flag(status, 1u << 10);
+    }
+}
+
+// The same for the rows of a prompt tile, in place. Its writer has already
+// added the residual, unless the convolution is what is steered.
+kernel void inkling_tile_steer(
+        constant InkDose &s [[buffer(0)]], device float *result [[buffer(1)]],
+        device const float *live [[buffer(2)]], device const float *direction [[buffer(3)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float t[8];
+    float y[9];
+    for (uint i = 0; i < 9; ++i) y[i] = result[row * IG_W + i * 256 + tid];
+    ig_steer(s, direction, y, t, tid);
+    for (uint i = 0; i < 9; ++i) {
+        const uint at = row * IG_W + i * 256 + tid;
+        result[at] = s.writer ? ig_b(live[at] + y[i]) : y[i];
     }
 }
 

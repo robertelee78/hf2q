@@ -231,27 +231,3 @@ pub(in super::super) fn check_tile(t: &Target<'_>) -> Result<()> {
     }
     Ok(())
 }
-
-/// CPU steering changes the completed writer after its fence. Only this path
-/// needs a separate submission to condition on the final steered values.
-pub(in super::super) fn remember_tile(
-    t: &mut Target<'_>,
-    sources: &[&MlxBuffer],
-    rows: usize,
-) -> Result<()> {
-    if !t.memory.as_ref().is_some_and(|memory| memory.active) {
-        return Ok(());
-    }
-    let mut encoder = t.ops.device.command_encoder()?;
-    encode_tile(
-        &t.ops,
-        &t.bank,
-        &mut t.memory,
-        &mut encoder,
-        sources,
-        t.cursor + rows,
-        t.wide,
-    )?;
-    encoder.commit_and_wait()?;
-    check_tile(t)
-}
