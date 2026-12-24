@@ -277,6 +277,8 @@ pub(crate) struct PublicRequest {
 pub(crate) struct PublicPreflight<'a> {
     pub(super) file: &'a GgufFile,
     bank: plan::Bank,
+    drafter: Option<plan::Drafter>,
+    buffer_limit: u64,
     page: u64,
     registry: u64,
     request: PublicRequest,
@@ -321,10 +323,17 @@ impl<'a> PublicPreflight<'a> {
         Ok(Self {
             file,
             bank,
+            drafter: None,
+            buffer_limit: d.metal_device().max_buffer_length(),
             page,
             registry: d.registry_id(),
             request,
         })
+    }
+
+    pub(crate) fn with_drafter(mut self, file: &GgufFile) -> Result<Self> {
+        self.drafter = Some(plan::Drafter::read(file, self.page, self.buffer_limit)?);
+        Ok(self)
     }
 
     pub(crate) fn weight_identity(&self) -> Result<String> {
@@ -343,6 +352,8 @@ pub(crate) struct PublicGeometry {
     pub(crate) metal_budget_bytes: u64,
     pub(crate) projector: bool,
     pub(crate) projector_dropped: bool,
+    pub(crate) drafter_dropped: bool,
+    pub(crate) drafter_constraint: Option<String>,
     pub(crate) reason: &'static str,
     pub(crate) constraint: Option<String>,
 }
@@ -379,7 +390,7 @@ pub(super) fn reserve_public(
     } else {
         request.capacity.min(131_072)
     };
-    let ((before, limits, plan, selected_projector, constraint), reservation) =
+    let ((before, limits, plan, selected_projector, constraint, drafter_constraint), reservation) =
         resident_memory::process().admit(path, |other| -> Result<_> {
             let live = Sample::read(d)?;
             ensure!(
@@ -480,16 +491,20 @@ pub(super) fn reserve_public(
                 }
                 Ok(base)
             };
-            let ((plan, constraint), selected_projector) = match fit(projector) {
+            let ((mut plan, constraint), selected_projector) = match fit(projector) {
                 Ok(fitted) => (fitted, projector.is_some()),
                 // Retain an automatic projector whenever a usable shape fits.
                 // Drop it only before refusing the floor, never after placement.
                 Err(_) if automatic_projector && projector.is_some() => (fit(None)?, false),
                 Err(error) => return Err(error),
             };
+            let drafter_constraint = match preflight.drafter {
+                Some(resources) => plan.try_drafter(resources, check)?,
+                None => None,
+            };
             let commitment = plan.owners.commitment()?;
             Ok((
-                (live, limits, plan, selected_projector, constraint),
+                (live, limits, plan, selected_projector, constraint, drafter_constraint),
                 commitment,
             ))
         })?;
@@ -514,6 +529,8 @@ pub(super) fn reserve_public(
         metal_budget_bytes: limits.working_set_remaining,
         projector: selected_projector,
         projector_dropped: projector.is_some() && !selected_projector,
+        drafter_dropped: drafter_constraint.is_some(),
+        drafter_constraint,
         reason,
         constraint,
     };
