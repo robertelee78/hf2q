@@ -190,6 +190,29 @@ impl Graph {
 }
 
 impl Target<'_> {
+    /// Proof-only: committed live cells, excluding speculative/stale ring cells.
+    pub(crate) fn proof_state(&self, out: &mut impl std::io::Write) -> Result<()> {
+        out.write_all(&(self.cursor as u64).to_le_bytes())?;
+        out.write_all(&(self.slots.len() as u64).to_le_bytes())?;
+        for slot in &self.slots {
+            out.write_all(&(slot.proof_cursor() as u64).to_le_bytes())?;
+            let mut result = Ok(());
+            slot.capture(self.cursor, false, |part| {
+                if result.is_ok() {
+                    result = (|| -> std::io::Result<()> {
+                        out.write_all(&(part.len() as u64).to_le_bytes())?;
+                        for value in part {
+                            out.write_all(&value.to_le_bytes())?;
+                        }
+                        Ok(())
+                    })();
+                }
+            })?;
+            result?;
+        }
+        Ok(())
+    }
+
     fn proposes(&self) -> bool {
         self.pending
             .as_ref()

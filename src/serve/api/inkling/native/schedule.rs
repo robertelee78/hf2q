@@ -14,6 +14,7 @@ use pictures::{Pictures, Step};
 use std::{io::Write, task::Poll};
 
 mod cohort;
+mod proof;
 mod drafting;
 mod pictures;
 
@@ -113,6 +114,7 @@ impl Active<'_> {
         if job.delivery.cancelled() {
             return Ok(Sample::Cancelled);
         }
+        proof::scores(&job.id, decoder.generated.len(), &row.logits)?;
         let step = decoder.step(&mut job.req, &mut row.logits, |event| {
             self.first
                 .get_or_insert_with(|| job.delivery.start.elapsed().as_secs_f64() * 1000.);
@@ -151,6 +153,10 @@ impl Active<'_> {
                     .filter(|(_, s)| s.is_finite())
                     .collect(),
             });
+        }
+        proof::token(&job.id, next)?;
+        if finish.is_some() {
+            proof::finish(&job.id, &job.req.prompt, &decoder.generated, execution.target())?;
         }
         let Some(finish_reason) = finish else {
             // At zero budget the only legal next token after THINK is END.

@@ -46,10 +46,17 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         let lanes = jobs.len();
         let proposals = width(writing);
+        if std::env::var_os("INK_PROOF_CAPTURE").is_some() {
+            eprintln!("PROOF_WINDOW {writing} {lanes} {proposals}");
+        }
         for (a, execution, _) in &mut jobs {
-            let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
-            execution.target().propose(&a.draft[..count])?;
-            a.drafting.scheduled(count);
+            if let Some(tokens) = proof::oracle(&a.job.req.prompt, a.decoder.generated.len(), proposals)? {
+                execution.target().propose(&tokens)?;
+            } else {
+                let count = a.drafting.limit(a.draft.len().min(proposals), lanes);
+                execution.target().propose(&a.draft[..count])?;
+                a.drafting.scheduled(count);
+            }
             a.draft.clear();
         }
         let (mut targets, deliveries): (Vec<_>, Vec<_>) = jobs
@@ -89,6 +96,9 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
     /// Remember committed rows even while other writers pause speculation.
     /// A resumed solo writer needs no replay of its target prefix.
     fn draft(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
+        if std::env::var_os("INK_PROOF_ORACLE").is_some() {
+            return Ok(());
+        }
         let active = self.lanes.iter().filter(|lane| {
             lane.active.as_ref().is_some_and(|(a, _)| group.contains(&a.handle))
         }).count();
@@ -145,6 +155,9 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 *active = Some((a, execution));
                 return Ok(());
             };
+            if std::env::var_os("INK_PROOF_CAPTURE").is_some() {
+                eprintln!("PROOF_ACCEPT {} {}", a.job.id, a.decoder.generated.len());
+            }
             a.drafting.accepted(start.elapsed());
             a.next = None;
             let service = Service::decode(start, before, 0);

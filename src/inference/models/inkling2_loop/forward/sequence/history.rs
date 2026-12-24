@@ -28,6 +28,9 @@ fn overwritten(rows: usize, width: usize, at: usize, until: usize) -> [Range<usi
 }
 
 impl Slot {
+    pub(in super::super) fn proof_cursor(&self) -> usize {
+        self.cursor
+    }
     /// Zero the cells that a dropped [at, until) appended. Wide attention
     /// reads whole blocks, and a zero weight does not hide a NaN beyond the end.
     pub(in super::super) fn clear(&mut self, at: usize, until: usize) -> Result<()> {
