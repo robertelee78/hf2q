@@ -161,17 +161,55 @@ async fn resolve_local(
     }
 }
 
+/// The server's own final `Error:` line, as one bounded terminal-safe line.
+///
+/// Only that line is copied into the terminal. It is the message hf2q itself
+/// wrote for the operator, and without it an early exit tells the user nothing
+/// but a file name. Every other line of the private log stays private: loader
+/// output can carry local paths or credentials.
+fn server_error_line(path: &std::path::Path) -> Option<String> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    const PREFIX: &str = "Error: ";
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length > TAIL_BYTES {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(length - TAIL_BYTES)).ok()?;
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix(PREFIX))?;
+    let one_line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rendered = super::control::terminal_safe(&one_line);
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+/// The retained log path, and the server's own reason when it wrote one.
+fn retained_log_note(path: &std::path::Path) -> String {
+    let location = format!(
+        "private chat-owned server log retained at {}",
+        path.display()
+    );
+    match server_error_line(path) {
+        Some(reason) => format!("{reason}\n{location}"),
+        None => location,
+    }
+}
+
 fn finalize_failed_startup(error: anyhow::Error, child: &mut OwnedServerProcess) -> anyhow::Error {
     let cleanup = stop_failed_child(child);
     let retained_log = child.retain_log();
     match (cleanup, retained_log) {
-        (Ok(()), Ok(path)) => anyhow::anyhow!(
-            "{error:#}; private chat-owned server log retained at {}",
-            path.display()
-        ),
+        (Ok(()), Ok(path)) => {
+            anyhow::anyhow!("{error:#}: {}", retained_log_note(&path))
+        }
         (Err(stop_error), Ok(path)) => anyhow::anyhow!(
-            "{error:#}; cleanup failed: {stop_error:#}; private chat-owned server log retained at {}",
-            path.display()
+            "{error:#}; cleanup failed: {stop_error:#}: {}",
+            retained_log_note(&path)
         ),
         (Ok(()), Err(log_error)) => anyhow::anyhow!(
             "{error:#}; additionally failed to retain the private chat-owned server log: {log_error:#}"
@@ -765,6 +803,27 @@ mod tests {
             .any(|pair| pair == ["--kv-graft", "/tmp/graft.gguf"]));
     }
 
+    #[test]
+    fn failed_startup_shows_the_server_s_own_error_line_and_nothing_else() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.log");
+        std::fs::write(
+            &path,
+            "loading /private/operator/model.gguf token=hf_secret\n\
+             Error: hf2q has no tested GLP file for Qwen4-35B-A3B yet; name one with --glp PATH\n",
+        )
+        .unwrap();
+        let note = retained_log_note(&path);
+        let (reason, location) = note.split_once('\n').expect("reason, then the log path");
+        assert_eq!(
+            reason,
+            "hf2q has no tested GLP file for Qwen4-35B-A3B yet; name one with --glp PATH"
+        );
+        assert!(location.contains(&path.display().to_string()));
+        assert!(!note.contains("hf_secret"));
+        assert!(!note.contains("/private/operator/model.gguf"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_startup_stops_child_and_retains_path_without_echoing_private_log() {
@@ -791,6 +850,7 @@ mod tests {
         assert!(rendered.contains(&log_path.display().to_string()));
         assert!(!rendered.contains("/private/operator/model.gguf"));
         assert!(!rendered.contains("hf_secret"));
+        assert!(!rendered.contains("token="));
         assert!(log_path.exists());
         assert_eq!(unsafe { libc::kill(child_pid, 0) }, -1);
         assert_eq!(
