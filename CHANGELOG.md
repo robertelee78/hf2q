@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Qwen 3.6 mixture-of-experts files that keep small matrices in F32, such as Unsloth's UD-IQ2_M and bartowski's IQ1_M, answer 45-50% faster with one agent and about twice as fast with four, before drafting. hf2q converted those matrices to BF16 for every token; it now uses them as stored, which is also more exact, so text can differ from earlier versions.
 - One agent on a Qwen3.8 27B file decodes faster. A conversation that decodes alone no longer computes padding rows, and a lone drafting conversation checks its draft in 8 rows instead of 32. Text can differ at near-ties when another agent joins or leaves.
 - Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.

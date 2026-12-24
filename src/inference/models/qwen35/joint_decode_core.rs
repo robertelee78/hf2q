@@ -348,6 +348,10 @@ impl DeltaNetRoutes {
     pub(crate) fn plan(layer: usize, weights: &DeltaNetWeightsGpu) -> Result<Self, String> {
         let at = |error: String| format!("layer {layer}: {error}");
         let route = |name: &str, buffer: &MlxBuffer, ggml_type: GgmlType| {
+            // `project_f32` computes a packed row bitwise as it would alone.
+            if buffer.dtype() == mlx_native::DType::F32 {
+                return Ok(JointProductRoute::Batched);
+            }
             projection_route(name, buffer.dtype(), ggml_type).map_err(at)
         };
         Ok(Self {
