@@ -1,6 +1,10 @@
-// Kernels of the writing graph: one row for each of up to four conversations.
-// A row reads and writes only the buffers of its own conversation, and its
-// arithmetic does not depend on the other rows.
+// Kernels of the writing graph: rows of up to four conversations. A row reads
+// and writes only the buffers of its own conversation, and its arithmetic does
+// not depend on the other rows.
+//
+// In a window with several rows of a conversation, all new rows go to the
+// `fresh` buffer. A row reads the rows before it there and older ones in the
+// caches, which stay as they were until the accepted rows are copied.
 #include <metal_stdlib>
 using namespace metal;
 // The gates and the status flag must see values that are not finite. The
@@ -11,8 +15,16 @@ constant uint IG_W = 2304, IG_KV = 1024, IG_LOCAL = 1024, IG_CHUNK = 1024, IG_PA
 
 struct InkRows {
     uint rows, capacity, global_mode, mode;
+    uint fresh;    // rows of the fresh buffer; 0 writes into the caches
     uint start[4]; // position of each row in its conversation
+    uint lane[4];  // whose caches the row uses
+    uint back[4];  // rows of its conversation before it in this window
 };
+// Fresh planes, one after the other: K, V, both inputs, both writers.
+constant uint IG_FRESH[6] = {0, 1024, 2048, 3072, 4096, 6400};
+inline device bfloat *ig_fresh(constant InkRows &p, device bfloat *fresh, uint plane) {
+    return fresh + p.fresh * IG_FRESH[plane];
+}
 
 inline float ig_b(float x) { return float(bfloat(x)); }
 // On the bits, so that no compile option can remove the test.
@@ -239,13 +251,17 @@ kernel void inkling_graph_query(
 
 // Causal convolution over the row and the three before it. Static taps run
 // from the oldest to the newest; the first dynamic tap is the current row.
+// `raw` is this row's own plane; the `back` rows before it are in front of it.
 inline float ig_conv(uint pos, uint c, uint width, float now, device const bfloat *history,
+                     device const float *raw, uint back,
                      device const bfloat *taps, device const float *coeff) {
     const uint n = min(4u, pos + 1);
     float sum = 0;
     for (uint j = 0; j < n; ++j) {
         const uint lag = coeff ? j : n - j - 1;
-        const float sample = lag ? float(history[((pos - lag) & 3) * width + c]) : now;
+        const float sample = lag == 0 ? now
+            : lag <= back ? ig_b(*(raw + c - lag * width))
+            : float(history[((pos - lag) & 3) * width + c]);
         float tap = float(taps[(coeff ? lag : 3 - lag) * width + c]);
         if (coeff) tap += ig_b(coeff[(c / 128) * 4 + lag]);
         sum += tap * sample;
@@ -267,27 +283,35 @@ kernel void inkling_graph_kv(
         device bfloat *a2 [[buffer(17)]], device bfloat *a3 [[buffer(18)]],
         device bfloat *b0 [[buffer(19)]], device bfloat *b1 [[buffer(20)]],
         device bfloat *b2 [[buffer(21)]], device bfloat *b3 [[buffer(22)]],
+        device bfloat *fresh [[buffer(23)]],
         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
     const bool is_key = g.x < 8;
     device bfloat *caches[8] = {k0, k1, k2, k3, v0, v1, v2, v3};
     device bfloat *rings[8] = {a0, a1, a2, a3, b0, b1, b2, b3};
-    device bfloat *cache = caches[(is_key ? 0 : 4) + g.y], *ring = rings[(is_key ? 0 : 4) + g.y];
+    const uint own = (is_key ? 0 : 4) + p.lane[g.y];
+    device bfloat *cache = caches[own], *ring = rings[own];
     device const float *raw = (is_key ? key : value) + g.y * IG_KV;
     device const float *coeff = p.global_mode ? (is_key ? dk : dv) + g.y * 32 : nullptr;
     const uint pos = p.start[g.y], base = (g.x % 8) * 128 + tid;
+    ulong slot = p.global_mode ? pos : pos % IG_LOCAL, last = pos & 3;
+    device bfloat *out = ring;
+    if (p.fresh) {
+        cache = ig_fresh(p, fresh, is_key ? 0 : 1);
+        out = ig_fresh(p, fresh, is_key ? 2 : 3);
+        slot = last = g.y;
+    }
     float x[4], squares = 0;
     for (uint i = 0; i < 4; ++i) {
         const uint c = base + 32 * i;
         const float now = ig_b(raw[c]);
-        x[i] = ig_conv(pos, c, IG_KV, now, ring, is_key ? kt : vt, coeff);
-        ring[(pos & 3) * IG_KV + c] = bfloat(now);
+        x[i] = ig_conv(pos, c, IG_KV, now, ring, raw, p.back[g.y], is_key ? kt : vt, coeff);
+        out[last * IG_KV + c] = bfloat(now);
         squares += x[i] * x[i];
     }
     squares = simd_sum(squares);
     const float gain = is_key ? ig_clip(squares, 22.62741699797f) :
         precise::rsqrt(squares / 128.0f + 1e-6f) + ig_fault(squares);
-    const ulong slot = p.global_mode ? pos : pos % IG_LOCAL;
     for (uint i = 0; i < 4; ++i) cache[slot * IG_KV + base + 32 * i] = bfloat(x[i] * gain);
 }
 
@@ -319,12 +343,16 @@ kernel void inkling_graph_score(
         device const bfloat *table [[buffer(3)]],
         device const bfloat *k0 [[buffer(6)]], device const bfloat *k1 [[buffer(7)]],
         device const bfloat *k2 [[buffer(8)]], device const bfloat *k3 [[buffer(9)]],
-        device float *scratch [[buffer(14)]],
+        device float *scratch [[buffer(14)]], device bfloat *fresh [[buffer(16)]],
         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
     const uint n = ig_keys(p, g.y), share = IG_LOCAL / IG_SHARES;
     device const bfloat *keys[4] = {k0, k1, k2, k3};
-    device const bfloat *key = keys[g.y] + (g.x / 3) * 128;
+    device const bfloat *key = keys[p.lane[g.y]] + (g.x / 3) * 128;
+    // Positions from `edge` on are rows of this window.
+    const uint edge = p.fresh ? p.start[g.y] - p.back[g.y] : UINT_MAX;
+    const uint first_row = g.y - p.back[g.y];
+    device const bfloat *new_key = ig_fresh(p, fresh, 0) + (g.x / 3) * 128;
     const uint head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32;
     device float *scores = scratch + head * IG_LOCAL;
     const uint end = p.start[g.y] + 1, begin = end - n;
@@ -333,7 +361,9 @@ kernel void inkling_graph_score(
     const float relative = lane < 16 ? float(rel[head * 16 + lane]) : 0;
     for (uint i = g.z * share + sg; i < min(n, (g.z + 1) * share); i += 8) {
         const uint pos = begin + i;
-        device const bfloat *at = key + ulong(pos % IG_LOCAL) * IG_KV;
+        device const bfloat *at = pos >= edge
+            ? new_key + ulong(first_row + pos - edge) * IG_KV
+            : key + ulong(pos % IG_LOCAL) * IG_KV;
         const float score = ig_score(at, query, relative, table, end - 1 - pos, lane);
         if (lane == 0) scores[i] = score;
     }
@@ -353,6 +383,7 @@ kernel void inkling_graph_attention(
         device const bfloat *v0 [[buffer(10)]], device const bfloat *v1 [[buffer(11)]],
         device const bfloat *v2 [[buffer(12)]], device const bfloat *v3 [[buffer(13)]],
         device float *scratch [[buffer(14)]], device float *out [[buffer(15)]],
+        device bfloat *fresh [[buffer(16)]],
         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
     const uint n = ig_keys(p, g.y), chunks = (n + IG_CHUNK - 1) / IG_CHUNK;
@@ -360,8 +391,13 @@ kernel void inkling_graph_attention(
     if (g.z >= parts) return;
     device const bfloat *keys[4] = {k0, k1, k2, k3};
     device const bfloat *values[4] = {v0, v1, v2, v3};
-    device const bfloat *key = keys[g.y] + (g.x / 3) * 128;
-    device const bfloat *value = values[g.y] + (g.x / 3) * 128;
+    device const bfloat *key = keys[p.lane[g.y]] + (g.x / 3) * 128;
+    device const bfloat *value = values[p.lane[g.y]] + (g.x / 3) * 128;
+    // Positions from `edge` on are rows of this window.
+    const uint edge = p.fresh ? p.start[g.y] - p.back[g.y] : UINT_MAX;
+    const uint first_row = g.y - p.back[g.y];
+    device const bfloat *new_key = ig_fresh(p, fresh, 0) + (g.x / 3) * 128;
+    device const bfloat *new_value = ig_fresh(p, fresh, 1) + (g.x / 3) * 128;
     const uint head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32;
     const uint end = p.start[g.y] + 1, begin = end - n;
     threadgroup float t[8];
@@ -376,7 +412,9 @@ kernel void inkling_graph_attention(
             for (uint i = tid; i < m; i += 256) tile[i] = scratch[head * IG_LOCAL + i];
         else for (uint i = sg; i < m; i += 8) {
             const uint pos = first + i;
-            device const bfloat *at = key + ulong(pos) * IG_KV;
+            device const bfloat *at = pos >= edge
+                ? new_key + ulong(first_row + pos - edge) * IG_KV
+                : key + ulong(pos) * IG_KV;
             const float score = ig_score(at, query, relative, table, end - 1 - pos, lane);
             if (lane == 0) tile[i] = score;
         }
@@ -397,7 +435,9 @@ kernel void inkling_graph_attention(
         peak = top;
         for (uint i = sg; i < m; i += 8) {
             const uint pos = first + i;
-            device const bfloat *at = value + ulong(p.global_mode ? pos : pos % IG_LOCAL) * IG_KV;
+            device const bfloat *at = pos >= edge
+                ? new_value + ulong(first_row + pos - edge) * IG_KV
+                : value + ulong(p.global_mode ? pos : pos % IG_LOCAL) * IG_KV;
             float4 x;
             for (uint c = 0; c < 4; ++c) x[c] = float(at[lane + c * 32]);
             acc = fma(float4(tile[i]), x, acc);
@@ -444,14 +484,17 @@ kernel void inkling_graph_writer(
         device const float *live [[buffer(3)]], device float *result [[buffer(4)]],
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
-        device atomic_uint *status [[buffer(9)]], uint2 g [[thread_position_in_grid]]) {
+        device atomic_uint *status [[buffer(9)]], device bfloat *fresh [[buffer(10)]],
+        uint2 g [[thread_position_in_grid]]) {
     if (g.x >= IG_W || g.y >= p.rows) return;
     device bfloat *rings[4] = {h0, h1, h2, h3};
-    device bfloat *ring = rings[g.y];
+    device bfloat *ring = rings[p.lane[g.y]];
     const uint i = g.y * IG_W + g.x, pos = p.start[g.y];
     const float now = ig_b(raw[i]);
-    const float y = ig_conv(pos, g.x, IG_W, now, ring, taps, nullptr);
-    ring[(pos & 3) * IG_W + g.x] = bfloat(now);
+    const float y = ig_conv(pos, g.x, IG_W, now, ring, raw + g.y * IG_W, p.back[g.y], taps, nullptr);
+    // Modes 0 and 1 end the attention, 2 ends the experts.
+    if (p.fresh) ig_fresh(p, fresh, p.mode == 2 ? 5 : 4)[i] = bfloat(now);
+    else ring[(pos & 3) * IG_W + g.x] = bfloat(now);
     const float z = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
     // Nothing reads the last visit of a row without scores.
     if (ig_bad(z)) ig_flag(status, 1u << 10);
@@ -473,19 +516,21 @@ kernel void inkling_graph_steer(
         device bfloat *h0 [[buffer(5)]], device bfloat *h1 [[buffer(6)]],
         device bfloat *h2 [[buffer(7)]], device bfloat *h3 [[buffer(8)]],
         device const float *direction [[buffer(9)]], device atomic_uint *status [[buffer(10)]],
+        device bfloat *fresh [[buffer(11)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constant InkRows &p = s.rows;
     if (row >= p.rows) return;
     threadgroup float t[8];
     device bfloat *rings[4] = {h0, h1, h2, h3};
-    device bfloat *ring = rings[row];
+    device bfloat *ring = rings[p.lane[row]];
     const uint pos = p.start[row];
+    device bfloat *out = p.fresh ? ig_fresh(p, fresh, 5) + row * IG_W : ring + (pos & 3) * IG_W;
     float y[9], dot = 0;
     for (uint i = 0; i < 9; ++i) {
         const uint c = i * 256 + tid;
         const float now = ig_b(raw[row * IG_W + c]);
-        y[i] = ig_conv(pos, c, IG_W, now, ring, taps, nullptr);
-        ring[(pos & 3) * IG_W + c] = bfloat(now);
+        y[i] = ig_conv(pos, c, IG_W, now, ring, raw + row * IG_W, p.back[row], taps, nullptr);
+        out[c] = bfloat(now);
         if (!s.writer) y[i] = ig_b(live[row * IG_W + c] + y[i]);
         dot += y[i] * direction[c];
     }

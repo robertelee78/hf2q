@@ -77,7 +77,8 @@ impl Scratch {
         Ok(&mut space.accumulated)
     }
 
-    /// One row for each conversation of a window.
+    /// Rows of the writing graph. Each has its own result, whatever the
+    /// others are; the workspaces only know up to four sequences.
     pub(super) fn rows(
         &mut self,
         e: &mut mlx_native::CommandEncoder,

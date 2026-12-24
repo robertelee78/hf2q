@@ -32,6 +32,12 @@ impl Matrix {
         (self.rows, self.columns)
     }
 
+    pub(in super::super) fn validate(file: &GgufFile, name: &str, rows: usize, columns: usize) -> Result<()> {
+        let (_, actual_rows, actual_columns, _) = Self::geometry(file, name)?;
+        ensure!((actual_rows, actual_columns) == (rows, columns), "{name}: shape ({actual_rows}, {actual_columns}), expected ({rows}, {columns})");
+        Ok(())
+    }
+
     fn geometry(file: &GgufFile, name: &str) -> Result<(GgmlType, usize, usize, usize)> {
         let info = file
             .tensor_info(name)
@@ -70,7 +76,11 @@ impl Matrix {
         Ok((kind, rows, columns, row_bytes))
     }
 
-    fn load(file: &GgufFile, mapped: &GgufMappedTensorSet<'_>, name: &str) -> Result<Self> {
+    pub(in super::super) fn load(
+        file: &GgufFile,
+        mapped: &GgufMappedTensorSet<'_>,
+        name: &str,
+    ) -> Result<Self> {
         let (kind, rows, columns, row_bytes) = Self::geometry(file, name)?;
         let info = file.tensor_info(name).context("missing public matrix")?;
         let blocks = mapped.load_tensor(name)?;

@@ -5143,7 +5143,7 @@ pub fn cmd_serve(
         {
             let companion_warning = automatic_projector_fallback.is_some();
             if let Some((error, _)) = automatic_projector_fallback.take() {
-                eprintln!("Inkling companions: projector=unavailable, drafter=not loaded (text-only): {error:#}");
+                eprintln!("Inkling projector unavailable; serving text-only: {error:#}");
             }
             if let Some(line) = &saved_conversations {
                 eprintln!("{line}");
