@@ -15,10 +15,6 @@ fn shape(file: &GgufFile, name: &str, expected: &[usize]) -> Result<()> {
 }
 
 fn validate(file: &GgufFile) -> Result<()> {
-    ensure!(
-        file.metadata_string("general.architecture") == Some("dflash"),
-        "drafter architecture is not dflash"
-    );
     for (key, expected) in [
         ("dflash.block_count", LAYERS),
         ("dflash.embedding_length", WIDTH),

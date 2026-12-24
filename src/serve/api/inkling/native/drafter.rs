@@ -19,10 +19,8 @@ fn beside(model: &Path, target: &GgufFile) -> Result<Option<Found>> {
             Ok(file) => file,
             Err(_) => continue,
         };
-        let candidate = matches!(
-            file.metadata_string("general.architecture"),
-            Some("dflash" | "inkling2_mtp")
-        ) || file.tensor_info("joint_proj.weight").is_some();
+        let candidate = file.tensor_info("joint_proj.weight").is_some()
+            && file.tensor_info("markov_w2.weight").is_some();
         if !candidate {
             continue;
         }
@@ -58,7 +56,8 @@ pub(super) fn prepare<'a>(
             GgufFile::open(&path)
                 .map_err(anyhow::Error::from)
                 .and_then(|file| {
-                    draft::compatible(target, &file)?;
+                    draft::compatible(target, &file)
+                        .with_context(|| path.display().to_string())?;
                     Ok(Some((path, file)))
                 })
         }
