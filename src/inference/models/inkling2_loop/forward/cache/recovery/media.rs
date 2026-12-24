@@ -210,7 +210,6 @@ impl Recovery {
         let anchor = ledger.anchor.as_ref()?;
         (source == Source::Ancestor
             && held == anchor.position()
-            && held < ids.len()
             && !anchor.pre_marker
             && ledger.input().common(ids, matches) < ledger.opening)
             .then_some(anchor)
