@@ -1,7 +1,6 @@
 //! Immutable config.json payloads for the two supported Qwen checkpoints.
 //!
-//! Preserve every byte, including the final newline: `allocation_config` uses
-//! the descriptor's normal SHA256, config-schema and target-shape validation.
+//! Memory is planned from these sizes, and a drafter must state the same ones.
 
 // incoai/Qwen3.6-35B-A3B-DFlash2@51ef7b6923ad6c14cb1bb41c37a9041446496ab6
 // 1291 bytes; SHA256 86d2e8e57e7c70bb867240708d00c0535ae9ed3c828dbdcb21584471c7bbce59.
