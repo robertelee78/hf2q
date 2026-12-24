@@ -2638,7 +2638,7 @@ For this section, these rows replace the `M` entry of the B6 thresholds and rebi
 
 Outcome: The M5 Max speed bar is a measured peer result, or a record of why no peer can run the build.
 
-Requirement: The program MUST first point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table (today it accepts only Unsloth's five UD-IQ1_S shards), and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules.
+Requirement: The program MUST point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table, and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules. `docs/research/adr066-m1-ista-inventory.json` pins the five body shards and separate table without changing B2's Unsloth control. `--root` names their common directory; `--room` names the current bound Vox room when supplying a claim.
 
 Acceptance:
 
