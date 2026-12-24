@@ -411,8 +411,9 @@ damaged file is refused with the reason. With thinking turned off, Inkling still
 writes a short thought before it answers, because without it the model often
 ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
 tensor-compatible bundled drafter beside the model is discovered automatically.
-It proposes two tokens while exactly one conversation is writing. With several
-writers, target-only steps keep each conversation's draft history current.
+After the first streamed text, it proposes two tokens while exactly one
+conversation is writing. With several writers, target-only steps keep each
+conversation's draft history current.
 In automatic mode, a missing or unusable drafter leaves text serving available
 with one reason line, naming a damaged `dspark-` companion when present.
 `HF2Q_DFLASH2=1` requires a usable drafter and fails startup with the reason

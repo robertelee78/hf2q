@@ -92,7 +92,9 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         for lane in &mut self.lanes {
             let Some((a, execution)) = &mut lane.active else { continue; };
             let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else { continue; };
-            let count = a.decoder.draft_limit(&a.job.req, each);
+            // Nothing may delay the first text, so the guesses begin after it.
+            let wanted = if a.first.is_some() { each } else { 0 };
+            let count = a.decoder.draft_limit(&a.job.req, wanted);
             requests.push(draft::Request {
                 target: execution.target(),
                 anchor,

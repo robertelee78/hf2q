@@ -657,7 +657,7 @@ Acceptance: Greedy decisions equal canonical spec-off under B3; sampled output p
 
 Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other applicable options across single/four lanes, unequal lengths/positions, window wraps, cached suffixes, images and interventions; inject ownership/mismatch failures and measure actual accepted proposals, not startup selection.
 
-Default bundled-drafter policy: propose two tokens only while exactly one conversation is writing. With two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
+Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing. Until then, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
 
 Ownership: hf2q speculation/transaction owner.
 

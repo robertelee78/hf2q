@@ -489,7 +489,7 @@ impl Plan {
         // prompt captures (three taps, terminal mix, normalized terminal),
         // the BF16 normalization producer, controller stats and U32 status. These survive
         // suspended prompt tiles.
-        // Writing-window captures already live in Graph::sizes(8).
+        // Writing-window captures already live in Graph::sizes(graph::ROWS).
         let lane = sum(&[
             p(4 * W)?, p(4 * 8 * W)?, p(4 * 7)?,
             times(5, p(4 * prompt_rows * W)?)?,
