@@ -140,13 +140,15 @@ struct Family {
     permissions: &'static [(GlpHookPoint, GlpMode, Layout, Index)],
 }
 
+pub(super) const FLASH1214_REVISION: &str = "1589ebaad349c28fa53ee02584ff0b48c1728522";
+
 // ADR-066 B2 adr066-reference-inventory.json and B3
 // adr066-oracle-calibration-summary.json. B3's reduced hidden=1024 fixture
 // is not the official checkpoint. F1 must still prove actual hook placement.
 const V41: Family = Family {
     architecture: "deepseek41",
     repository: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-    revision: "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    revision: FLASH1214_REVISION,
     source_sha256: "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
     oracle_sha256: "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
     layers: 40,
@@ -210,7 +212,7 @@ fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
 
 impl Family {
     fn other_checkpoint(&self) -> Unfit {
-        Unfit(format!("it was not made for {} at revision {}", self.repository, self.revision))
+        Unfit(format!("it was not made for {}", self.repository))
     }
 
     fn validate(
@@ -221,10 +223,9 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         fits(
-            // Only a stated origin that differs shows another model. What the
-            // file does not state gets a warning at admission.
-            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository))
-                && checkpoint.revision.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.revision)),
+            // Only another repository shows another model. A missing or other
+            // revision gets a warning at admission.
+            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository)),
             || self.other_checkpoint().0,
         )?;
         self.validate_coordinates(target, vector, coords)
@@ -464,15 +465,20 @@ impl Envelope {
         self.alpha
     }
 
-    /// Mix into target, draft, snapshot and recovery fingerprints alongside
-    /// the model content/profile. Not a replacement for model identity.
-    /// The warning for a file that names its model but not the revision.
-    pub(super) fn revision_warning(&self) -> Option<String> {
-        self.checkpoint().revision.is_none().then(|| {
-            "the file does not say which revision of the model it was made for, so its fit is unverified".into()
-        })
+    /// The warning for a file that names its model but not the revision `ours`.
+    pub(super) fn revision_warning(&self, ours: &str) -> Option<String> {
+        match self.checkpoint().revision.as_deref() {
+            None => Some("the file does not say which revision of the model it was made for, so its fit is unverified".into()),
+            Some(own) if own != ours => Some(format!(
+                "the file was made for revision {} of the model, hf2q knows {}; its fit is unverified",
+                &own[..12], &ours[..12]
+            )),
+            Some(_) => None,
+        }
     }
 
+    /// Mix into target, draft, snapshot and recovery fingerprints alongside
+    /// the model content/profile. Not a replacement for model identity.
     pub fn cache_identity(&self) -> &[u8; 32] {
         &self.cache_identity
     }

@@ -22,7 +22,7 @@ pub struct CheckpointIdentity {
 pub enum Compatibility {
     /// Legacy control vector with no checkpoint identity declaration.
     Undeclared,
-    /// Names agree, but the vector does not declare an immutable commit.
+    /// Names agree, but the vector declares no commit or another one.
     Named,
     /// Repository/name and the declared immutable commit agree.
     Checkpoint,
@@ -67,18 +67,11 @@ impl CheckpointIdentity {
                     Ok(reference.repo_id().to_owned())
                 })
                 .transpose()?,
-            revision: field("general.base_model.0.version")?,
+            // A branch or a version number does not say which weights were used.
+            revision: field("general.base_model.0.version")?
+                .filter(|own| own.len() == 40 && own.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|own| own.to_ascii_lowercase()),
         };
-        if get("general.base_model.0.version")?.is_some() && identity.revision.is_none() {
-            bail!("declared GLP base_model.0.version must name an exact HF commit");
-        }
-        if let Some(revision) = identity.revision.as_mut() {
-            if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("base_model.0.version must be an exact 40-hex HF commit, not a branch or model-byte hash");
-            } else {
-                revision.make_ascii_lowercase();
-            }
-        }
         // A repo-qualified name is itself an explicit namespace declaration.
         if let Some(name) = identity.name.as_deref().filter(|name| name.contains('/')) {
             let reference = HfModelReference::parse(name, None)
@@ -137,21 +130,13 @@ impl CheckpointIdentity {
                 bail!("GLP base organization mismatch: vector={expected}, model={served}");
             }
         }
-        if let Some(revision) = self.revision.as_deref() {
-            if self.name.is_none() && self.repository.is_none() {
-                bail!("GLP checkpoint revision has no accompanying base model identity");
-            }
-            let served = model.revision.as_deref()
-                .context("GLP declares an HF commit but the model has no verifiable checkpoint revision metadata")?;
-            if !revision.eq_ignore_ascii_case(served) {
-                bail!("GLP base checkpoint mismatch: vector={revision}, model={served}");
-            }
-            return Ok(Compatibility::Checkpoint);
-        }
-        Ok(if self.name.is_some() || self.repository.is_some() {
-            Compatibility::Named
-        } else {
+        Ok(if self.name.is_none() && self.repository.is_none() {
             Compatibility::Undeclared
+        } else if self.revision.is_some() && self.revision == model.revision {
+            Compatibility::Checkpoint
+        } else {
+            // Another revision often holds the same weights; it gets a warning.
+            Compatibility::Named
         })
     }
 }

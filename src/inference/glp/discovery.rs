@@ -225,7 +225,7 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
     let (mut problems, made_for) = if native {
         match super::flash1017::read_native(bytes, None) {
             Ok(envelope) => {
-                unstated = envelope.revision_warning();
+                unstated = envelope.revision_warning(super::envelope::FLASH1214_REVISION);
                 (Vec::new(), envelope.checkpoint().names())
             }
             Err(error) => {
@@ -341,7 +341,8 @@ pub(crate) fn load_inkling_glp(
     let glp = resolve(reference, &finding)?;
     let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
-    announce(&glp, &finding, finding.admit(&envelope.checkpoint().names())?.or(envelope.revision_warning()));
+    let warning = finding.admit(&envelope.checkpoint().names())?;
+    announce(&glp, &finding, warning.or(envelope.revision_warning(inkling2_loop::REVISION)));
     Ok(envelope)
 }
 
