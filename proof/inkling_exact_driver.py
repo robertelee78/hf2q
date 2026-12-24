@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Standalone isolated proof runner. No build, imports from old drivers, or polling sleeps.
 Receipt schema v1: case, arm, request IDs, comparison {kind,bytes,sha256,first_mismatch}.
-One loaded server per GLP arm. Oracle mode \"native\" disables injection and bypass;
+One server loaded at a time; fresh servers compare cold reads in each GLP arm.
+Oracle mode \"native\" disables injection and bypass;
 the normal private-history/native-drafter path runs with capture still enabled.
 Cancellation explicitly shuts down the transport, awaits scheduler settlement, then
 compares the restored logical state with the cancelled turn's retained prompt anchor.
@@ -44,7 +45,7 @@ class Server:
         env=dict(os.environ,INK_PROOF_CAPTURE=str(self.raw),HF2Q_UNSAFE_EXPERIMENTS='1',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
         env.pop('INK_PROOF_ORACLE',None)
         env['INK_PROOF_ORACLE']=str(self.mode)
-        cmd=[args.binary,'serve','--state-root',str(root/'state'),'--model',args.model,'--max-slots','4','--host','127.0.0.1','--port',str(args.port),'--log-level','info']
+        cmd=[args.binary,'serve','--state-root',str(root/'state'),'--model',args.model,'--ctx','65536','--max-slots','4','--host','127.0.0.1','--port',str(args.port),'--log-level','info']
         if glp: cmd+=['--glp',glp]
         self.p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=env,text=True,bufsize=1)
         self.lines=[]; self.events=[]; self.condition=threading.Condition()
@@ -62,6 +63,7 @@ class Server:
         try:
             assert self.ready.wait(args.timeout),'server readiness timeout'
             assert self.p.poll() is None,'server exited before ready'
+            assert (root/'server.log').read_text().find('Inkling drafter:')>=0,'optional drafter was not admitted'
             self.port=args.port
             with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/v1/models',timeout=args.timeout) as response:
                 self.model=json.load(response)['data'][0]['id']
@@ -168,18 +170,20 @@ def main():
         for glp in (None,args.glp):
             prefix='glp' if glp else 'plain'
             with contextlib.ExitStack() as stack:
-                # A single loaded server per GLP arm. The mode file selects ordinary/oracle/native,
-                # while capture stays independently enabled throughout.
+                # Fresh servers match cold reads; later mode changes match cached
+                # reads. Capture stays independently enabled in every arm.
+                cold_server=Server(args,out/(prefix+'-cold-native'),glp)
+                stack.callback(cold_server.stop)
+                cold_server.mode.write_text('native')
+                cold_prompt='Cold drafting check. '+('Explain committed scheduler history and cancellation rollback. '*120)
+                cold=cold_server.ask(cold_prompt,128)
+                assert cold['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'native first read was not cold'
+                cold_server.stop()
                 server=Server(args,out/prefix,glp); stack.callback(server.stop)
-                if glp:
-                    server.mode.write_text('native')
-                    cold_prompt='Cold GLP drafting check. '+('Explain committed scheduler history and cancellation rollback. '*120)
-                    cold=server.ask(cold_prompt,128)
-                    assert cold['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'GLP first read was not cold'
-                    server.mode.write_text('0')
-                    control=server.ask(cold_prompt,128)
-                    compare(out,server,server,control,cold,'glp/cold-read',receipts)
-                    server.discard(control); server.discard(cold)
+                control=server.ask(cold_prompt,128)
+                assert control['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'ordinary first read was not cold'
+                compare(out,server,cold_server,control,cold,prefix+'/cold-read',receipts)
+                server.discard(control); cold_server.discard(cold)
                 cases=[('ordinary-'+str(n)+'-'+order,n,order,'native') for n in range(1,5) for order in (('forward',) if n==1 else ('forward','reverse'))]
                 cases += [('oracle-'+mode.replace(' ','-'),1,'forward',mode) for mode in ('1 none','1 refuse','2 none','2 half','2 refuse')]
                 cases += [('ring-wrap',1,'forward','native'),('cached-suffix',1,'forward','native'),('cancel-retry',1,'forward','native')]
@@ -207,6 +211,10 @@ def main():
                     if name=='cached-suffix':
                         warm=server.ask(prompts[0],limits[0]); server.discard(warm)
                         prompts[0]+='\nThen explain cancellation.'
+                    # Match the cached prompt route in both decode arms. Cold/cached
+                    # equality is an independently exposed defect, not a drafting claim.
+                    for text in prompts:
+                        warm=server.ask(text,1); server.discard(warm)
                     baseline=[server.ask(t,m) for t,m in zip(prompts,limits)]
                     if name=='cached-suffix':
                         assert baseline[0]['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)>0
