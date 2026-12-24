@@ -38,6 +38,20 @@ pub(crate) const CALL: u32 = 200049;
 pub(crate) const PATCH: u32 = 200054;
 const TOOL_TEXT: u32 = 200057;
 
+/// Where the last user message starts, with all its parts.
+pub(crate) fn last_message(ids: &[u32]) -> Option<usize> {
+    let (mut start, mut role) = (None, 0);
+    for (i, &id) in ids.iter().enumerate() {
+        if matches!(id, USER | ASSISTANT | SYSTEM | TOOL) {
+            if id == USER && role != USER {
+                start = Some(i);
+            }
+            role = id;
+        }
+    }
+    start
+}
+
 pub(crate) fn asset_lock(name: &str) -> &'static Value {
     static LOCK: LazyLock<Value> = LazyLock::new(|| {
         serde_json::from_str(include_str!("../../../docs/research/adr070-hub-lock.json"))
