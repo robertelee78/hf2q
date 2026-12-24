@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
+- Long conversations with many large pictures stay fast on Qwen3.5/3.6/3.8 and Gemma 4. From the seventh 4K picture on, every question read all of them again. hf2q now keeps the pictures of one full context, in at most 1/32 of the Mac's memory (never less than 512 MiB).
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
 
 ### Fixed

@@ -769,7 +769,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     human_bytes(bytes)
                 ),
             ),
-            StartupEvent::ProjectorReady { elapsed_ms } => {
+            StartupEvent::ProjectorReady { elapsed_ms, .. } => {
                 history(
                     bar,
                     format!(

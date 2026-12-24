@@ -28,6 +28,15 @@ use tokenizers::Tokenizer;
 
 pub const DEFAULT_VISION_EMBEDDING_CACHE_BYTES: usize = 512 * 1024 * 1024;
 
+/// A client sends every picture of a conversation with each question, so hold
+/// the pictures of one full context, in at most 1/32 of the machine's memory.
+/// It is a limit: memory is only used for pictures that were sent.
+pub fn embedding_cache_bytes(context: usize, row_floats: usize, physical: u64) -> usize {
+    let full = context.saturating_mul(row_floats).saturating_mul(std::mem::size_of::<f32>());
+    let share = usize::try_from(physical / 32).unwrap_or(usize::MAX);
+    full.min(share).max(DEFAULT_VISION_EMBEDDING_CACHE_BYTES)
+}
+
 /// Output of a single ViT GPU forward pass over a batch of preprocessed
 /// images, with all the family-derived bookkeeping the downstream
 /// soft-token splice needs.
@@ -104,6 +113,10 @@ impl VisionEmbeddingCache {
         }
     }
 
+    pub fn byte_budget(&self) -> usize {
+        self.byte_budget
+    }
+
     fn reserve_or_hit(
         &self,
         key: [u8; 32],
@@ -163,7 +176,15 @@ impl VisionEmbeddingCache {
         }
     }
 
-    fn complete(&self, key: [u8; 32], output: Option<&VisionPipelineOutput>) -> Result<()> {
+    /// `serving` are the pictures of the same request. They are not dropped
+    /// for this one: with more pictures than fit, dropping the oldest would
+    /// lose each one just before the next question needs it.
+    fn complete(
+        &self,
+        key: [u8; 32],
+        output: Option<&VisionPipelineOutput>,
+        serving: &[[u8; 32]],
+    ) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -203,19 +224,22 @@ impl VisionEmbeddingCache {
                     .checked_add(resident_bytes)
                     .is_none_or(|total| total > self.byte_budget)
                 {
-                    let Some(evicted) = state.entries.pop_front() else {
+                    let oldest = state.entries.iter().position(|e| !serving.contains(&e.key));
+                    let Some(evicted) = oldest.and_then(|at| state.entries.remove(at)) else {
                         break;
                     };
                     state.resident_bytes =
                         state.resident_bytes.saturating_sub(evicted.resident_bytes);
                 }
-                state.entries.push_back(VisionEmbeddingCacheEntry {
-                    key,
-                    file: None,
-                    output: output.clone(),
-                    resident_bytes,
-                });
-                state.resident_bytes += resident_bytes;
+                if state.resident_bytes.saturating_add(resident_bytes) <= self.byte_budget {
+                    state.entries.push_back(VisionEmbeddingCacheEntry {
+                        key,
+                        file: None,
+                        output: output.clone(),
+                        resident_bytes,
+                    });
+                    state.resident_bytes += resident_bytes;
+                }
             }
         }
         state.in_flight = None;
@@ -316,7 +340,7 @@ pub fn run_vit_forward(
     mmproj: &LoadedMmproj,
     hidden_size: usize,
 ) -> Result<VisionPipelineOutput> {
-    run_one_image(std::slice::from_ref(input), mmproj, hidden_size, None)
+    run_one_image(std::slice::from_ref(input), mmproj, hidden_size, None, &[])
 }
 
 pub fn run_vit_forward_cancellable(
@@ -337,14 +361,23 @@ pub fn run_vit_forward_cancellable(
         qwen3vl_image_grids: Vec::new(),
         forward_ms: 0,
     };
+    let mut serving: Vec<[u8; 32]> = pictures
+        .iter()
+        .filter_map(|picture| match picture {
+            Picture::Known(output) => Some(output.input_fingerprints.iter().copied()),
+            Picture::New { .. } => None,
+        })
+        .flatten()
+        .collect();
     for picture in pictures {
         let one = match picture {
             Picture::Known(output) => output,
             Picture::New { file, input } => {
-                let one =
-                    run_one_image(std::slice::from_ref(&input), mmproj, hidden_size, cancelled)?;
+                let input = std::slice::from_ref(&input);
+                let one = run_one_image(input, mmproj, hidden_size, cancelled, &serving)?;
                 if let [key] = one.input_fingerprints[..] {
                     mmproj.vision_cache.remember_file(key, file);
+                    serving.push(key);
                 }
                 one
             }
@@ -363,6 +396,7 @@ fn run_one_image(
     mmproj: &LoadedMmproj,
     hidden_size: usize,
     cancelled: Option<&AtomicBool>,
+    serving: &[[u8; 32]],
 ) -> Result<VisionPipelineOutput> {
     let cache_key = vision_input_cache_key(&mmproj.artifact_sha256, preprocessed_inputs, hidden_size);
     if let Some(output) = mmproj.vision_cache.reserve_or_hit(cache_key, cancelled)? {
@@ -378,7 +412,7 @@ fn run_one_image(
     let scale = 1.0f32 / head_dim_f.sqrt();
     let t0 = std::time::Instant::now();
     if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        mmproj.vision_cache.complete(cache_key, None)?;
+        mmproj.vision_cache.complete(cache_key, None, serving)?;
         anyhow::bail!("request_cancelled: vision preparation was abandoned");
     }
     let computed = (|| -> Result<VisionPipelineOutput> {
@@ -464,6 +498,7 @@ fn run_one_image(
         } else {
             computed.as_ref().ok()
         },
+        serving,
     )?;
     if was_cancelled {
         anyhow::bail!("request_cancelled: vision preparation was abandoned");
@@ -693,7 +728,7 @@ mod tests {
         let cache = VisionEmbeddingCache::new(16);
         assert!(cache.reserve_or_hit(key, None).expect("reserve").is_none());
         let output = cached_output(key, vec![1.0, 2.0, 3.0, 4.0]);
-        cache.complete(key, Some(&output)).expect("complete");
+        cache.complete(key, Some(&output), &[]).expect("complete");
         assert_eq!(cache.resident_bytes(), 16);
         let hit = cache
             .reserve_or_hit(key, None)
@@ -709,14 +744,14 @@ mod tests {
         let cache = VisionEmbeddingCache::new(4);
         assert!(cache.reserve_or_hit(key, None).expect("reserve").is_none());
         let output = cached_output(key, vec![1.0, 2.0]);
-        cache.complete(key, Some(&output)).expect("complete");
+        cache.complete(key, Some(&output), &[]).expect("complete");
         assert_eq!(cache.resident_bytes(), 0);
         assert!(cache
             .reserve_or_hit(key, None)
             .expect("reserve after oversize")
             .is_none());
         cache
-            .complete(key, None)
+            .complete(key, None, &[])
             .expect("release second reservation");
     }
 
@@ -726,7 +761,7 @@ mod tests {
         for key in [[1; 32], [2; 32]] {
             assert!(cache.reserve_or_hit(key, None).unwrap().is_none());
             cache
-                .complete(key, Some(&cached_output(key, vec![1.0, 2.0])))
+                .complete(key, Some(&cached_output(key, vec![1.0, 2.0])), &[])
                 .unwrap();
         }
         assert_eq!(cache.resident_bytes(), 16);
@@ -734,11 +769,11 @@ mod tests {
 
         assert!(cache.reserve_or_hit([3; 32], None).unwrap().is_none());
         cache
-            .complete([3; 32], Some(&cached_output([3; 32], vec![3.0, 4.0])))
+            .complete([3; 32], Some(&cached_output([3; 32], vec![3.0, 4.0])), &[])
             .unwrap();
         assert!(cache.reserve_or_hit([1; 32], None).unwrap().is_some());
         assert!(cache.reserve_or_hit([2; 32], None).unwrap().is_none());
-        cache.complete([2; 32], None).unwrap();
+        cache.complete([2; 32], None, &[]).unwrap();
     }
 
     #[test]
@@ -759,13 +794,13 @@ mod tests {
         });
         started_rx.recv().expect("follower started");
         cache
-            .complete(key, None)
+            .complete(key, None, &[])
             .expect("failed leader releases gate");
         assert!(follower
             .join()
             .expect("follower thread")
             .expect("follower reservation")
             .is_none());
-        cache.complete(key, None).expect("follower releases gate");
+        cache.complete(key, None, &[]).expect("follower releases gate");
     }
 }

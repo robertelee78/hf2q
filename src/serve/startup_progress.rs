@@ -253,6 +253,8 @@ pub(crate) enum StartupEvent {
     },
     ProjectorReady {
         elapsed_ms: u64,
+        /// Memory that finished pictures may take, used as they come.
+        picture_bytes: u64,
     },
     TextOnlyFallback {
         reason: TextOnlyReason,
@@ -508,9 +510,10 @@ impl StartupEvent {
                 clean(filename),
                 human_bytes(*bytes)
             ),
-            Self::ProjectorReady { elapsed_ms } => format!(
-                "load: multimodal projector ready in {}",
-                format_millis(*elapsed_ms)
+            Self::ProjectorReady { elapsed_ms, picture_bytes } => format!(
+                "load: multimodal projector ready in {}; pictures of conversations use up to {} of memory",
+                format_millis(*elapsed_ms),
+                human_bytes(*picture_bytes)
             ),
             Self::TextOnlyFallback { reason } => {
                 format!("warning: serving text-only because {}", reason.label())
