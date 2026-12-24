@@ -58,7 +58,8 @@ class Server:
         if args.drafter:
             env['HF2Q_DFLASH2_WEIGHTS'] = str(args.drafter)
         cmd = [str(args.binary), "serve", "--state-root", str(self.state), "--model", str(args.model),
-               "--max-slots", "4", "--host", "127.0.0.1", "--port", str(self.port), *args.server_arg]
+               "--max-slots", "4", "--host", "127.0.0.1", "--port", str(self.port),
+               "--log-level", "info", *args.server_arg]
         self.process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, bufsize=1, env=env)
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -118,16 +119,25 @@ class Server:
         if barrier:
             barrier.wait(timeout=self.args.timeout)
         start = time.monotonic()
+        wire = self.root / f"wire-{uuid.uuid4().hex}"
+        wire.with_suffix(".request.json").write_text(json.dumps(body, indent=2))
+        raw_wire = wire.with_suffix(".sse").open("wb")
         try:
             conn.request("POST", "/v1/chat/completions", json.dumps(body),
                          {"Content-Type": "application/json", "x-hf2q-session-id": session or "proof"})
             response = conn.getresponse()
-            require(response.status == 200, f"HTTP {response.status}: {response.read()[:500]!r}")
+            if response.status != 200:
+                raise AssertionError(f"HTTP {response.status}: {response.read()[:500]!r}")
+            wire.with_suffix(".headers.json").write_text(json.dumps(response.getheaders()))
             for raw in response:
+                raw_wire.write(raw)
                 line = raw.decode().strip()
-                if not line.startswith("data: ") or line == "data: [DONE]":
+                if not line.startswith("data:"):
                     continue
-                data = json.loads(line[6:])
+                value = line[5:].lstrip()
+                if value == "[DONE]":
+                    continue
+                data = json.loads(value)
                 require(not data.get("error"), f"SSE error: {data}")
                 out['id'] = data.get('id') or out['id']
                 out['usage'] = data.get('usage') or out['usage']
@@ -160,6 +170,7 @@ class Server:
             out['wall_seconds'] = time.monotonic() - start
             return out
         finally:
+            raw_wire.close()
             conn.close()
 
     def many(self, requests):
@@ -424,7 +435,7 @@ def main():
     parser.add_argument('--server-arg', action='append', default=[], help='repeat; use --server-arg=--glp --server-arg=/path')
     parser.add_argument('--keep-state', action='store_true')
     args = parser.parse_args()
-    args.binary, args.model, args.out = args.binary.resolve(), args.model.resolve(), args.out.resolve()
+    args.binary, args.model, args.out = args.binary.resolve(), args.model.absolute(), args.out.resolve()
     require(args.tokens > 8 and args.repeats > 0 and args.guard_identifiers > 0, 'invalid token/repetition/prompt budget')
     require(0 <= args.weak_acceptance_max <= 1, 'weak acceptance threshold must be between zero and one')
     args.out.mkdir(parents=True, exist_ok=False)

@@ -56,6 +56,10 @@ impl Target<'_> {
     /// local history, so 1024 is the limit.
     pub(super) const WIDE_ROWS: [usize; 4] = [1024, 512, 256, Self::PREFILL_ROWS];
 
+    pub(crate) fn proof_conditioned_tile(&self) -> bool {
+        self.tile.as_ref().is_some_and(|tile| tile.conditioned)
+    }
+
     /// The most prompt tokens one tile of this target can hold.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
@@ -171,7 +175,9 @@ impl Target<'_> {
 
 impl Tile {
     pub(super) fn cancel(self, t: &mut Target<'_>) -> Result<()> {
-        self.span.abort(t)
+        self.span.abort(t)?;
+        t.rewind_drafts();
+        Ok(())
     }
 
     pub(super) fn resume(

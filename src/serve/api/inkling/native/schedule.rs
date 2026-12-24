@@ -594,7 +594,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
 }
 
 pub(super) fn run(
-    targets: Vec<Target<'_>>,
+    mut targets: Vec<Target<'_>>,
     tower: impl Into<Option<vision::Tower>>,
     archive: Option<Archive>,
     jobs: &mut mpsc::Receiver<Job>,
@@ -603,6 +603,11 @@ pub(super) fn run(
     trace: &mut Option<File>,
     schedule: &mut Option<File>,
 ) -> Result<()> {
+    if std::env::var("INK_CONDITIONED_CANCEL_PROOF").as_deref() == Ok("1") {
+        ensure!(targets.len() >= 2, "conditioned cancel proof needs two targets");
+        let (first, rest) = targets.split_at_mut(1);
+        draft::proof::conditioned_cancel(&mut first[0], &mut rest[0])?;
+    }
     let mut owners = targets
         .into_iter()
         .map(|target| {
