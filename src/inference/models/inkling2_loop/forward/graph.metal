@@ -347,32 +347,99 @@ kernel void inkling_graph_score(
         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= p.rows) return;
     const uint n = ig_keys(p, g.y), share = IG_LOCAL / IG_SHARES;
-    device const bfloat *keys[4] = {k0, k1, k2, k3};
-    device const bfloat *key = keys[p.lane[g.y]] + (g.x / 3) * 128;
-    // Positions from `edge` on are rows of this window.
-    const uint edge = p.fresh ? p.start[g.y] - p.back[g.y] : UINT_MAX;
-    const uint first_row = g.y - p.back[g.y];
-    device const bfloat *new_key = ig_fresh(p, fresh, 0) + (g.x / 3) * 128;
     const uint head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32;
-    device float *scores = scratch + head * IG_LOCAL;
+    device const bfloat *keys[4] = {k0, k1, k2, k3};
+    device const bfloat *key = keys[p.lane[g.y]] + (g.x / 3) * 128 + lane;
     const uint end = p.start[g.y] + 1, begin = end - n;
+    const uint edge = p.fresh ? p.start[g.y] - p.back[g.y] : UINT_MAX;
+    device const bfloat *added = ig_fresh(p, fresh, 0) + (g.x / 3) * 128 + lane
+        + ulong(g.y - p.back[g.y]) * IG_KV;
+    device float *scores = scratch + head * IG_LOCAL;
     float4 query;
     for (uint c = 0; c < 4; ++c) query[c] = float(q[head * 128 + lane + c * 32]);
     const float relative = lane < 16 ? float(rel[head * 16 + lane]) : 0;
-    for (uint i = g.z * share + sg; i < min(n, (g.z + 1) * share); i += 8) {
-        const uint pos = begin + i;
-        device const bfloat *at = pos >= edge
-            ? new_key + ulong(first_row + pos - edge) * IG_KV
-            : key + ulong(pos % IG_LOCAL) * IG_KV;
-        const float score = ig_score(at, query, relative, table, end - 1 - pos, lane);
-        if (lane == 0) scores[i] = score;
+    constexpr uint run = 4; // keys that a thread loads at once
+    for (uint i = g.z * share + sg; i < min(n, (g.z + 1) * share); i += 8 * run) {
+        float x[run], bias[run];
+        for (uint j = 0; j < run; ++j) {
+            const uint pos = begin + min(i + 8 * j, n - 1);
+            device const bfloat *at = pos >= edge ? added + (pos - edge) * IG_KV
+                                                  : key + (pos % IG_LOCAL) * IG_KV;
+            x[j] = dot(query, float4(float(at[0]), float(at[32]), float(at[64]), float(at[96])));
+            bias[j] = lane < 16 ? relative * float(table[lane * 1024 + (end - 1 - pos)]) : 0.0f;
+        }
+        for (uint j = 0; j < run; ++j) {
+            const float scaled = ig_b(ig_b(simd_sum(x[j])) * 0.08838834764831845f);
+            const float score = ig_b(scaled + ig_b(simd_sum(bias[j])));
+            if (lane == 0 && i + 8 * j < n) scores[i + 8 * j] = score;
+        }
     }
 }
 
-// One head of one row against every parts-th block of 1024 keys. The scores
-// of a local window are in `scratch` already. The number of parts of a global
-// one follows from this row's own history. A single part is the result;
-// several leave their peak, sum and blend for the fold.
+// One head of one row of a local window, whose scores are in `scratch`: the
+// sums of the attention below for a single part, term by term.
+kernel void inkling_graph_local(
+        constant InkRows &p [[buffer(0)]],
+        device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],
+        device const bfloat *v0 [[buffer(10)]], device const bfloat *v1 [[buffer(11)]],
+        device const bfloat *v2 [[buffer(12)]], device const bfloat *v3 [[buffer(13)]],
+        device const float *scratch [[buffer(14)]], device float *out [[buffer(15)]],
+        device bfloat *fresh [[buffer(16)]],
+        uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= p.rows) return;
+    const uint n = ig_keys(p, g.y), head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32;
+    device const bfloat *values[4] = {v0, v1, v2, v3};
+    device const bfloat *value = values[p.lane[g.y]] + (g.x / 3) * 128 + lane;
+    device const float *scores = scratch + head * IG_LOCAL;
+    threadgroup float t[8];
+    threadgroup float tile[IG_LOCAL];
+    const float s = tid == 0 ? ig_b(sink[head]) + ig_fault(ig_b(sink[head])) : -INFINITY;
+    float x[4], top = s;
+    for (uint i = 0; i < 4; ++i) {
+        x[i] = i * 256 + tid < n ? scores[i * 256 + tid] : -INFINITY;
+        top = max(top, x[i]);
+    }
+    top = ig_group<true>(top, t, tid);
+    float sum = tid == 0 ? precise::exp(s - top) : 0;
+    for (uint i = 0; i < 4; ++i) {
+        const float y = precise::exp(x[i] - top);
+        tile[i * 256 + tid] = y;
+        if (i * 256 + tid < n) sum += y;
+    }
+    const float total = ig_group<false>(sum, t, tid);
+    // Positions from `edge` on are rows of this window.
+    const uint first = p.start[g.y] + 1 - n;
+    const uint edge = p.fresh ? p.start[g.y] - p.back[g.y] : UINT_MAX;
+    device const bfloat *added = ig_fresh(p, fresh, 1) + (g.x / 3) * 128 + lane
+        + ulong(g.y - p.back[g.y]) * IG_KV;
+    float4 acc = 0;
+    // A thread loads a run of rows at once; one after the other, it would
+    // wait for each.
+    constexpr uint run = 16;
+    for (uint i = sg; i < n; i += 8 * run) {
+        float4 y[run];
+        float w[run];
+        for (uint j = 0; j < run; ++j) {
+            const uint k = i + 8 * j, pos = first + min(k, n - 1);
+            device const bfloat *at = pos >= edge ? added + (pos - edge) * IG_KV
+                                                  : value + (pos % IG_LOCAL) * IG_KV;
+            y[j] = float4(float(at[0]), float(at[32]), float(at[64]), float(at[96]));
+            w[j] = k < n ? tile[k] : 0.0f;
+        }
+        for (uint j = 0; j < run; ++j) if (i + 8 * j < n) acc = fma(float4(w[j]), y[j], acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = 0; c < 4; ++c) tile[sg * 128 + lane + c * 32] = acc[c];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 128) return;
+    float pv = 0;
+    for (uint i = 0; i < 8; ++i) pv += tile[i * 128 + tid];
+    out[head * 128 + tid] = ig_gate(pv / total, gate[head * 128 + tid]);
+}
+
+// One head of one row of a global visit against every parts-th block of 1024
+// keys. The number of parts follows from this row's own history. A single
+// part is the result; several leave their peak, sum and blend for the fold.
 kernel void inkling_graph_attention(
         constant InkRows &p [[buffer(0)]],
         device const bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],
@@ -408,9 +475,7 @@ kernel void inkling_graph_attention(
     float peak = -INFINITY, total = 0;
     for (uint chunk = g.z; chunk < chunks; chunk += parts) {
         const uint first = begin + chunk * IG_CHUNK, m = min(IG_CHUNK, end - first);
-        if (!p.global_mode)
-            for (uint i = tid; i < m; i += 256) tile[i] = scratch[head * IG_LOCAL + i];
-        else for (uint i = sg; i < m; i += 8) {
+        for (uint i = sg; i < m; i += 8) {
             const uint pos = first + i;
             device const bfloat *at = pos >= edge
                 ? new_key + ulong(first_row + pos - edge) * IG_KV
@@ -437,7 +502,7 @@ kernel void inkling_graph_attention(
             const uint pos = first + i;
             device const bfloat *at = pos >= edge
                 ? new_value + ulong(first_row + pos - edge) * IG_KV
-                : value + ulong(p.global_mode ? pos : pos % IG_LOCAL) * IG_KV;
+                : value + ulong(pos) * IG_KV;
             float4 x;
             for (uint c = 0; c < 4; ++c) x[c] = float(at[lane + c * 32]);
             acc = fma(float4(tile[i]), x, acc);
