@@ -4199,7 +4199,7 @@ async fn prepare_vision_context(
         }
         let inputs = process_multimodal_content(&worker_messages, Some(&mmproj))?;
         let output = crate::inference::vision::pipeline::run_vit_forward_cancellable(
-            &inputs,
+            inputs,
             &mmproj,
             hidden_size,
             worker_cancellation.as_deref(),
@@ -4241,10 +4241,12 @@ async fn prepare_vision_context(
 fn process_multimodal_content(
     messages: &[super::schema::ChatMessage],
     mmproj: Option<&super::state::LoadedMmproj>,
-) -> std::result::Result<Vec<crate::inference::vision::vit_gpu::VisionInput>, Response> {
+) -> std::result::Result<Vec<crate::inference::vision::pipeline::Picture>, Response> {
     use super::schema::{ContentPart, MessageContent};
     use crate::inference::vision::mmproj::ArchProfile;
+    use crate::inference::vision::pipeline::Picture;
     use crate::inference::vision::vit_gpu::{Gemma4vPreprocessedImage, VisionInput};
+    use sha2::{Digest as _, Sha256};
     // Pass 1: gather (msg_idx, part_idx, &ImageUrl) refs without parsing.
     // A separate pass keeps the early-exit policy decisions (mmproj absent)
     // from wasting work on the load/decode pipeline.
@@ -4296,7 +4298,7 @@ fn process_multimodal_content(
         .into_response());
     }
 
-    let mut out: Vec<VisionInput> = Vec::with_capacity(image_refs.len());
+    let mut out: Vec<Picture> = Vec::with_capacity(image_refs.len());
     for (mi, pi, image_url) in image_refs {
         // Parse the URL (data URI / file:// / bare path / http).
         let parsed = crate::inference::vision::parse_image_url(&image_url.url).map_err(|e| {
@@ -4331,6 +4333,14 @@ fn process_multimodal_content(
             .into_response()
         })?;
 
+        // A client sends every picture of the conversation again each turn.
+        let file: [u8; 32] = Sha256::digest(&bytes).into();
+        if let Some(known) = mmproj.vision_cache.of_file(&file) {
+            out.push(Picture::Known(known));
+            continue;
+        }
+        let new = |input| Picture::New { file, input };
+
         match mmproj.arch {
             ArchProfile::ClipClassic => {
                 // SigLIP-49 / classic-CLIP: square fixed-size pixels.
@@ -4348,7 +4358,7 @@ fn process_multimodal_content(
                             .into_response()
                         },
                     )?;
-                out.push(VisionInput::Siglip49(
+                out.push(new(VisionInput::Siglip49(
                     crate::inference::vision::PreprocessedImage {
                         pixel_values,
                         target_size: preprocess_cfg.target_size,
@@ -4356,7 +4366,7 @@ fn process_multimodal_content(
                         pixel_h: None,
                         source_label,
                     },
-                ));
+                )));
             }
             ArchProfile::Gemma4Siglip => {
                 // Variable-resolution patches + per-patch 2D pos arrays.
@@ -4375,14 +4385,14 @@ fn process_multimodal_content(
                             )
                             .into_response()
                         })?;
-                out.push(VisionInput::Gemma4v(Gemma4vPreprocessedImage {
+                out.push(new(VisionInput::Gemma4v(Gemma4vPreprocessedImage {
                     patches: preprocessed.patches,
                     pos_x: preprocessed.pos_x,
                     pos_y: preprocessed.pos_y,
                     n_x: preprocessed.n_x,
                     n_y: preprocessed.n_y,
                     source_label,
-                }));
+                })));
             }
             ArchProfile::Qwen3VlSiglip => {
                 // iter-225 Wedge-4 Phase-2 LANDED: ViT now accepts
@@ -4431,7 +4441,7 @@ fn process_multimodal_content(
                 // `(n_x_token, n_y_token)` from the augmented-embed
                 // length and per-image token positions.
                 let (target_w, target_h) = preprocessed.target_pixel_grid();
-                out.push(VisionInput::Siglip49(
+                out.push(new(VisionInput::Siglip49(
                     crate::inference::vision::PreprocessedImage {
                         pixel_values: preprocessed.pixel_values,
                         target_size: preprocessed.target_size,
@@ -4439,7 +4449,7 @@ fn process_multimodal_content(
                         pixel_h: Some(target_h),
                         source_label,
                     },
-                ));
+                )));
             }
             ArchProfile::Unknown => {
                 // Guarded above; preserved so the match is exhaustive.
@@ -10489,6 +10499,13 @@ mod multimodal_tests {
         }
     }
 
+    fn input(picture: &crate::inference::vision::pipeline::Picture) -> &crate::inference::vision::vit_gpu::VisionInput {
+        match picture {
+            crate::inference::vision::pipeline::Picture::New { input, .. } => input,
+            other => panic!("expected a new picture, got {other:?}"),
+        }
+    }
+
     #[test]
     fn text_only_returns_empty_and_does_not_need_mmproj() {
         // Text-only request, no mmproj configured — must succeed with an
@@ -10519,7 +10536,7 @@ mod multimodal_tests {
         let mmproj = synthetic_mmproj();
         let got = process_multimodal_content(&msgs, Some(&mmproj)).expect("ok");
         assert_eq!(got.len(), 1);
-        let img = match &got[0] {
+        let img = match input(&got[0]) {
             VisionInput::Siglip49(img) => img,
             VisionInput::Gemma4v(_) => panic!("expected Siglip49 variant for ClipClassic mmproj"),
         };
@@ -10554,8 +10571,8 @@ mod multimodal_tests {
         assert_eq!(got.len(), 2);
         // Both from the same PNG source, so source_label is identical —
         // what we care about is ordering survived the scan→preprocess split.
-        for input in &got {
-            match input {
+        for picture in &got {
+            match input(picture) {
                 VisionInput::Siglip49(img) => assert_eq!(img.source_label, "image/png"),
                 VisionInput::Gemma4v(_) => panic!("expected Siglip49 variant"),
             }
@@ -10641,7 +10658,7 @@ mod multimodal_tests {
         let mmproj = synthetic_mmproj_gemma4v();
         let got = process_multimodal_content(&msgs, Some(&mmproj)).expect("ok");
         assert_eq!(got.len(), 1);
-        match &got[0] {
+        match input(&got[0]) {
             VisionInput::Gemma4v(g) => {
                 // W44 iter-116k: post iter-116j n_merge rounding, the
                 // 256×256 fixture is upscaled to align with
