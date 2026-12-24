@@ -233,48 +233,34 @@ pub fn sample_greedy_valid_token(
     crate::serve::sampler_pure::sample_greedy(logits)
 }
 
-/// Mask for a sampler that starts with top-k on these very logits, with any
-/// bias or penalty already in them. The exhaustive mask runs on the best
-/// candidates alone; when more than `k` of them are allowed, the best `k` stay,
-/// so the draw is the one after masking the whole vocabulary, for a small part
-/// of the cost. Where fewer are allowed, or equal logits would leave the choice
-/// or its order open, the whole vocabulary is masked.
-pub fn mask_to_top_k(
-    grammar: &GrammarRuntime,
+/// The tokens that top-k picks from these very logits, with any bias or penalty
+/// already in them, after the grammar's mask, best first. Only the best
+/// candidates are compared with the grammar, for a small part of the cost of the
+/// whole vocabulary; those it refuses are masked in `logits`. `None` where that
+/// leaves fewer than `k`, or equal logits would leave the choice or its order
+/// open: then the whole vocabulary has to be compared or ordered.
+pub fn best_allowed(
+    grammar: Option<(&GrammarRuntime, &[u32])>,
     token_bytes: &[Vec<u8>],
-    eog_token_ids: &[u32],
     logits: &mut [f32],
     k: usize,
-) {
-    if grammar.is_awaiting_trigger() {
-        return;
+) -> Option<Vec<(usize, f32)>> {
+    // The log of removed probability needs the whole vocabulary.
+    if zt_log_path().is_some() {
+        return None;
     }
-    let mut best: Vec<_> = logits
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, logit)| logit.is_finite())
-        .collect();
-    let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     // One more than needed shows whether the last place is a tie.
     let probes = k + 1 + 16;
-    // The log of removed probability needs the whole vocabulary.
-    if best.len() > probes && zt_log_path().is_none() {
-        best.select_nth_unstable_by(probes, order);
-        best.truncate(probes);
-        best.sort_unstable_by(order);
-        let mut few = vec![f32::NEG_INFINITY; logits.len()];
-        best.iter().for_each(|&(token, logit)| few[token] = logit);
-        mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, &mut few);
-        best.retain(|&(token, _)| few[token].is_finite());
-        best.truncate(k + 1);
-        if best.len() > k && best.windows(2).all(|pair| pair[0].1 != pair[1].1) {
-            logits.fill(f32::NEG_INFINITY);
-            best[..k].iter().for_each(|&(token, logit)| logits[token] = logit);
-            return;
-        }
+    let mut best = crate::serve::sampler_pure::best(logits, probes);
+    let all = best.len() < probes;
+    if let Some((grammar, eog)) = grammar {
+        mask_tokens(grammar, token_bytes, eog, logits, best.iter().map(|&(token, _)| token));
+        best.retain(|&(token, _)| logits[token].is_finite());
     }
-    mask_invalid_tokens_with_eog(grammar, token_bytes, eog_token_ids, logits);
+    best.truncate(k + 1);
+    let clear = (all || best.len() > k) && best.windows(2).all(|pair| pair[0].1 != pair[1].1);
+    best.truncate(k);
+    (clear && !best.is_empty()).then_some(best)
 }
 
 /// The first candidate of the probe order: the finite logit that is largest
@@ -374,14 +360,32 @@ pub fn mask_invalid_tokens_with_eog(
         None
     };
     let n = token_bytes.len().min(logits.len());
-    let mut code_points = Vec::with_capacity(n.saturating_mul(2));
-    let mut candidates = Vec::with_capacity(n);
+    let masked = mask_tokens(grammar, token_bytes, eog_token_ids, logits, 0..n);
+    if let Some(pre) = pre_snapshot {
+        zt_record(&pre, logits, masked);
+    }
+    masked
+}
+
+/// Mask those of `tokens` that the grammar refuses; returns how many.
+fn mask_tokens(
+    grammar: &GrammarRuntime,
+    token_bytes: &[Vec<u8>],
+    eog_token_ids: &[u32],
+    logits: &mut [f32],
+    tokens: impl ExactSizeIterator<Item = usize>,
+) -> usize {
+    if grammar.is_awaiting_trigger() {
+        return 0;
+    }
+    let mut code_points = Vec::with_capacity(tokens.len().saturating_mul(2));
+    let mut candidates = Vec::with_capacity(tokens.len());
     let mut masked = 0usize;
     // Fixed text allows a few characters next. Most tokens begin with another
     // one, so they go before they are decoded.
     let starts: [bool; 256] = std::array::from_fn(|byte| may_start(grammar, byte as u8));
 
-    for i in 0..n {
+    for i in tokens {
         if !logits[i].is_finite() {
             // Already masked (e.g. by logit_bias or a prior pass).
             continue;
@@ -431,9 +435,6 @@ pub fn mask_invalid_tokens_with_eog(
             logits[reject.index] = f32::NEG_INFINITY;
             masked += 1;
         }
-    }
-    if let Some(pre) = pre_snapshot {
-        zt_record(&pre, logits, masked);
     }
     masked
 }

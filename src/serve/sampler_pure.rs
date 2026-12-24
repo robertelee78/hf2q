@@ -458,6 +458,38 @@ pub(crate) fn sample_truncated(logits: &[f32], params: &SamplingParams, noise: &
         .map_or(0, |(id, _)| id as u32)
 }
 
+/// The `n` largest finite logits, best first, lower index first among equals.
+pub(crate) fn best(logits: &[f32], n: usize) -> Vec<(usize, f32)> {
+    let order = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let mut best = Vec::with_capacity(2 * n + 64);
+    // What is below the worst of `n` earlier ones cannot be among the best.
+    let mut least = f32::NEG_INFINITY;
+    for (at, chunk) in logits.chunks(64).enumerate() {
+        if !chunk.iter().fold(false, |any, &l| any | (l >= least)) {
+            continue;
+        }
+        let tokens = chunk.iter().enumerate().map(|(i, &l)| (64 * at + i, l));
+        best.extend(tokens.filter(|&(_, l)| l >= least && l.is_finite()));
+        if best.len() > 2 * n {
+            best.select_nth_unstable_by(n - 1, order);
+            best.truncate(n);
+            least = best[n - 1].1;
+        }
+    }
+    best.sort_unstable_by(order);
+    best.truncate(n);
+    best
+}
+
+/// [`sample_token`] for the tokens that top-k has picked, best first.
+pub(crate) fn sample_best(
+    mut best: Vec<(usize, f32)>,
+    params: &SamplingParams,
+    sample_index: usize,
+) -> Option<u32> {
+    sample_token_indexed(&mut best, params, sample_index)
+}
+
 fn sample_token_indexed(
     indexed: &mut Vec<(usize, f32)>,
     params: &SamplingParams,
