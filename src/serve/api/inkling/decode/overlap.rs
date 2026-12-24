@@ -83,7 +83,7 @@ impl Decode<'_> {
         // Probing the best tokens is cheaper than exhaustive masking. Z_t
         // requires the actual pre-mask scores, not a support bitmap.
         if req.sampling.temperature < SAMPLING_EPS
-            || noise(&req.sampling)
+            || self.noise(req)
             || state.is_awaiting_trigger()
             || mask::zt_log_path().is_some()
         {

@@ -20,16 +20,6 @@ use std::{collections::HashMap, sync::Arc};
 mod overlap;
 pub(super) use overlap::Worker as MaskWorker;
 
-/// Whether draws add noise instead of ordering the whole vocabulary. Close to
-/// zero, scores over temperature are too large to add noise to exactly. The log
-/// of removed probability needs the full mask over the model's own scores.
-fn noise(p: &sampler_pure::SamplingParams) -> bool {
-    p.temperature >= 0.05
-        && p.repetition_penalty == 1.
-        && sampler_pure::temperature_only(p, TOKENS as usize)
-        && mask::zt_log_path().is_none()
-}
-
 pub(super) struct Vocabulary {
     pub tokenizer: InklingTokenizer,
     bytes: Arc<Vec<Vec<u8>>>,
@@ -294,7 +284,7 @@ impl<'a> Decode<'a> {
             logits[index] = score;
         }
         let p = &req.sampling;
-        let shared = noise(p);
+        let shared = self.noise(req);
         if let Some(grammar) = &self.active {
             for &id in &self.vocab.nul {
                 logits[id] = f32::NEG_INFINITY;
@@ -339,6 +329,30 @@ impl<'a> Decode<'a> {
         };
         ensure!(logits[id as usize].is_finite(), "masked Inkling token");
         Ok(id)
+    }
+
+    /// Whether draws add noise instead of ordering the whole vocabulary. Low
+    /// temperatures and unbounded penalties make scores too large to add noise
+    /// to exactly; in a grammar that names tokens the mask refuses more than a
+    /// single probe does; and the log of removed probability needs the mask.
+    fn noise(&self, req: &Request) -> bool {
+        let p = &req.sampling;
+        p.temperature >= 0.05
+            && (p.repetition_penalty, req.frequency, req.presence) == (1., 0., 0.)
+            && sampler_pure::temperature_only(p, TOKENS as usize)
+            && mask::zt_log_path().is_none()
+            && !self.active.as_ref().is_some_and(|runtime| {
+                let mut elements = runtime.grammar.rules.iter().flatten();
+                elements.any(|e| {
+                    matches!(
+                        e.ty,
+                        GretType::Token
+                            | GretType::TokenNot
+                            | GretType::TokenAny
+                            | GretType::TokenNotSet
+                    )
+                })
+            })
     }
 
     /// The largest score plus noise is a draw from the softmax of whatever
