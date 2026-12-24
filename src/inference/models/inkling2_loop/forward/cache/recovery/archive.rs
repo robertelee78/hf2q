@@ -183,7 +183,8 @@ impl Directory {
         let read = |e: &Entry| order::Kept::read(&self.open_entry(&e.name()).ok()?, e.bytes);
         let kept: Vec<_> = entries.iter().map(read).collect();
         let mut order: Vec<_> = order::ranks(&kept, new).into_iter().zip(entries).collect();
-        order.sort_by_key(|(rank, e)| (*rank, e.modified));
+        // A file that can never fit goes before any that can.
+        order.sort_by_key(|(rank, e)| (e.bytes <= self.budget, *rank, e.modified));
         let mut rest = Vec::with_capacity(order.len());
         for (_, entry) in order {
             if peak <= u128::from(self.budget) || Some(entry.number) == replacement {

@@ -87,8 +87,9 @@ impl Kept {
     }
 }
 
-/// For every file: 0 may go first, then 1. 2 is the newest state of its
-/// conversation and goes last. `new` is the state about to be written.
+/// For every file, lowest first: 0 is damaged, 1 an older state, 2 the first
+/// state or a mark. 3 is the newest state of its conversation. `new` is the
+/// state about to be written.
 pub(super) fn ranks(files: &[Option<Kept>], new: Option<&Kept>) -> Vec<u8> {
     let all: Vec<_> = files.iter().map(Option::as_ref).chain([new]).collect();
     let mut order: Vec<usize> = (0..all.len()).collect();
@@ -108,9 +109,9 @@ pub(super) fn ranks(files: &[Option<Kept>], new: Option<&Kept>) -> Vec<u8> {
     (0..files.len())
         .map(|i| match later[i] {
             _ if files[i].is_none() => 0,
-            0 => 2,
-            n if n <= MARKS || first[i] => 1,
-            _ => 0,
+            0 => 3,
+            n if n <= MARKS || first[i] => 2,
+            _ => 1,
         })
         .collect()
 }
