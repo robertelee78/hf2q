@@ -3855,7 +3855,7 @@ Acceptance:
 - The published `hademarus-dsv41-had-work-oblique` v4 file no longer fails as damaged. It lists the features hf2q lacks.
 - A corrupted direction or probe is still refused.
 - A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
-- The proof for each default is a real cached omp session with the direction shown active in response counters.
+- The proof for each default is a real cached omp session with the direction shown active by the server's GLP report, with cached tokens per response. (Reworded 2026-12-24: hf2q has no GLP counter in a response, and `--glp` applies to every request of a server.)
 
 Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
 
@@ -3898,9 +3898,11 @@ Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cy
 
 | Model file | Thinking | 1 agent | 4 agents |
 |---|---|---|---|
-| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | off | pass, 196 s | 4 of 4, 675 s |
+| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | on (client set to off, see below) | pass, 196 s | 4 of 4, 675 s |
 | same | on | pass, 156 s | 4 of 4, 618 s |
 | ggml-org Q4_K_M, steering at full speed (PR #1442) | on | pass, 63 s | 4 of 4, 116 s |
+
+omp 19.4.10 recognises the name Qwen3.8 and sends `enable_thinking: true` even when started with thinking off, and hf2q follows the request. So the first row is a second run with thinking on.
 
 GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the last row had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
 

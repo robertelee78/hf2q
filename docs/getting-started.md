@@ -122,6 +122,10 @@ Stop the server with **Ctrl-C** in terminal 1.
   terminal.
 - **Changed the served Qwen model or context limit:** rerun step 5 to refresh the
   omp profile.
+- **Qwen3.8 thinks although thinking is off:** omp 19.4.10 always asks Qwen3.8
+  to think, also with thinking off. This is a setting of omp; hf2q does what the
+  request says. To turn it off, add this to the model in the profile's
+  `models.yml`: `compat: {extraBody: {chat_template_kwargs: {enable_thinking: false}}}`.
 - **Memory pressure:** shorten conversations or choose a smaller model.
   Four full-context conversations are not a hardware-independent guarantee.
 
