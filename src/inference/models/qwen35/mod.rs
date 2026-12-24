@@ -33,6 +33,7 @@ pub mod delta_net;
 pub mod dense;
 pub mod dense_ffn_arena;
 pub mod dn_prefill_arena;
+pub(crate) mod drafter_backlog;
 pub mod dump_bisect;
 pub(super) mod encoder_stage;
 #[cfg(test)]

@@ -7550,6 +7550,10 @@ impl Qwen35Model {
             drop(_w5b22_dn_ffn_post_res);
             drop(_w5b22_dn_outer_total);
 
+            if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+                backlog.hold(layer_idx, &hidden);
+            }
+
             // Both capture modes read only after this selected layer's FFN
             // terminal boundary wait. Single-row forwards retain their existing
             // checked queue drain before the host copy.
@@ -8064,6 +8068,9 @@ impl Qwen35Model {
                 cb_count_post.saturating_sub(cb_count_pre),
                 seq_len,
             );
+        }
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.store([(slot_id.0, tokens[0])].into_iter())?;
         }
         pool_operation.complete()?;
         Ok(logits)
@@ -9365,6 +9372,10 @@ impl Qwen35Model {
                 }
             };
 
+            if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+                backlog.hold(layer_idx, &hidden);
+            }
+
             // ADR-015 iter61a-3: per-op bisection dumps at layer end.
             // We dump (a) ffn_residual_buf_ref = post-attn-residual (= input
             // hidden + attn_out, the stable checkpoint between attn and FFN),
@@ -9486,6 +9497,9 @@ impl Qwen35Model {
         #[cfg(test)]
         super::encoder_stage::settle_submitted()
             .context("original greedy target commands before test-state observation")?;
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.store([(slot_id.0, tokens[0])].into_iter())?;
+        }
         pool_operation.complete()?;
         #[cfg(test)]
         c2_native.finish()?;

@@ -243,7 +243,7 @@ pub(super) fn run(
         let mut depth = proposal_depth(k, remaining, available, inputs.len())?;
         let start_round = Instant::now();
         inputs[0] = token;
-        let propose = depth > 0 && (!adaptive || policy.draft());
+        let propose = depth > 0 && (!adaptive || policy.pause.draft());
         let copy = if propose && lookup && depth == 5 {
             copy_proposals(model.cache().committed_tokens(), token)
         } else {
@@ -320,7 +320,7 @@ pub(super) fn run(
         token = next;
     }
     let rounds = &receipt.rounds;
-    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.skipped,
+    tracing::info!(prompt = decode.prompt_tokens, cached_tokens, adaptive, skipped=policy.pause.skipped,
         proposed = decode.activity.proposed, accepted = decode.activity.accepted,
         lengths = ?rounds.lengths, proposed_at = ?rounds.proposed_at, accepted_at = ?rounds.accepted_at,
         copy_histogram = ?copy_histogram, delivered = decode.generated.len(),

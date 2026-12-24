@@ -17584,6 +17584,7 @@ fn recover_qwen35_slot_after_cancellation(
     preserve_unmodified_live_prefix: bool,
 ) -> Result<()> {
     let kv = guard.kv.as_mut().expect("kv Some during loop");
+    guard.model.settle_drafter(kv, handle.slot_id)?;
     let live_tokens =
         kv.sequence_len_for_slot(handle.slot_id)
             .context("read Qwen35 live cursor before cancellation recovery")? as usize;
@@ -22052,6 +22053,16 @@ fn settle_qwen35_decode_lane(
     }
     let preserve_committed_parent = state.preserve_committed_parent();
     if tick.finished && !client_dropped {
+        let kv = guard.kv.as_mut().expect("kv Some during loop");
+        if let Err(error) = guard.model.settle_drafter(kv, handle.slot_id) {
+            state.emit_route_summary();
+            return Some(Qwen35FatalFailure {
+                handle: Some(handle),
+                reply: Qwen35FatalReply::Slot(reply),
+                error,
+                kind: Qwen35WorkerFatalKind::Gpu,
+            });
+        }
         let valid_tokens = match qwen35_retained_logical_cursor(guard, handle.slot_id) {
             Ok(tokens) => tokens,
             Err(error) => {

@@ -1167,6 +1167,8 @@ pub struct HybridKvCache {
     /// separate from allocation avoids re-creating hundreds of megabytes of
     /// per-position DeltaNet buffers on every short cached continuation.
     la_capture_active_tokens: Option<u32>,
+    /// Plain steps the drafter has yet to read (paused drafting only).
+    pub(crate) drafter_backlog: Option<super::drafter_backlog::DrafterBacklog>,
     /// ADR-059 — per-slot graft region length. Positions
     /// `0..graft_len[slot]` of every full-attention layer are fabricated
     /// history spliced by [`Self::splice_graft_for_slot`]; `0` = no graft.
@@ -2253,6 +2255,7 @@ impl HybridKvCache {
             la_restore_route: LaRestoreRoute::Host,
             la_restore_registry: None,
             la_capture_active_tokens: None,
+            drafter_backlog: None,
             graft_len: vec![0; n_seqs as usize],
             slot_state_generation: vec![0; n_seqs as usize],
             fa_backing_rows,
@@ -3511,6 +3514,9 @@ impl HybridKvCache {
         }
         let slot_idx = slot.0 as usize;
         let n_seqs = self.n_seqs as usize;
+        if let Some(backlog) = self.drafter_backlog.as_mut() {
+            backlog.clear(slot_idx);
+        }
 
         // 1. full_attn slots — reset per-slot current_len cursor.
         for fa in self.full_attn.iter_mut() {

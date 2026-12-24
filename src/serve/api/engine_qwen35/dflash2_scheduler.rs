@@ -27,7 +27,10 @@ use crate::inference::spec_decode::dflash2::{
     proposal_repetition::{DraftRepetitionPrior, HISTORY_CAPACITY},
     verify_budget::VerifyBudgetLane,
 };
+use crate::inference::models::qwen35::drafter_backlog::{DrafterBacklog, BACKLOG_ROWS};
+use crate::inference::spec_decode::dflash2::runtime::DFlash2Runtime;
 use crate::serve::api::engine_supervisor::EngineSupervisor;
+use crate::serve::multi_seq_kv::SlotId;
 
 use super::{
     plan_qwen35_verified_block, Qwen35CanonicalDecision, Qwen35DecisionSource, Qwen35DecodeState,
@@ -144,6 +147,8 @@ pub(in crate::serve::api) struct Qwen35DFlash2Forward {
     pub mode: JointRouteMode,
     pub dense_ffn: JointDenseFfnRoute,
     pub options: JointStepOptions,
+    /// Options of a plain step, taken while every lane's drafting is paused.
+    pub plain: JointStepOptions,
     /// Commit the next step's draft before waiting for this step's replay
     /// ([`draft_prefetch`]).
     pub draft_prefetch: bool,
@@ -498,7 +503,7 @@ impl Qwen35LoadedModel {
             .dflash2
             .take()
             .context("Qwen DFlash2 runtime is not provisioned")?;
-        let result = self.run_dflash2_step_inner(
+        let result = self.run_drafting_step(
             &mut runtime,
             kv_cache,
             states,
@@ -518,11 +523,169 @@ impl Qwen35LoadedModel {
         result
     }
 
-    fn run_dflash2_step_inner(
-        &self,
-        runtime: &mut crate::inference::spec_decode::dflash2::runtime::DFlash2Runtime,
+    /// Draft while it pays for the conversations of this step together;
+    /// otherwise take the plain step.
+    fn run_drafting_step(
+        &mut self,
+        runtime: &mut DFlash2Runtime,
         kv_cache: &mut HybridKvCache,
         states: &mut [&mut Qwen35DecodeState],
+        forward: Qwen35DFlash2Forward,
+        supervisor: &EngineSupervisor,
+        is_fatal: &dyn Fn(&anyhow::Error) -> bool,
+    ) -> Result<Vec<Result<Qwen35TickOutcome>>> {
+        if kv_cache.drafter_backlog.is_none() {
+            let backlog = self.model.with_gpu_cache_mut(|device, _| {
+                DrafterBacklog::new(
+                    device,
+                    runtime.config.target_layer_ids.clone(),
+                    runtime.workspace.max_lanes,
+                    self.model.cfg.hidden_size as usize,
+                )
+            })?;
+            kv_cache.drafter_backlog = Some(backlog);
+        }
+        let backlog = kv_cache.drafter_backlog.as_mut().expect("created above");
+        let plain_ms = backlog.plain_ms(states.len());
+        let drafts = backlog.drafts(states.iter().map(|state| state.slot_id.0));
+        let plain = (plain_ms.is_none() || !drafts)
+            && states.iter().all(|state| state.mtp.is_none());
+        for state in states.iter() {
+            let slot = state.slot_id;
+            let waiting = kv_cache.drafter_backlog.as_ref()
+                .map_or(0, |backlog| backlog.tokens(slot.0 as usize).len());
+            if !plain || waiting == BACKLOG_ROWS {
+                self.catch_up_drafter(runtime, kv_cache, slot)?;
+            }
+        }
+        if plain {
+            runtime.settle_prefetch()?;
+            return Ok(self.run_plain_step(kv_cache, states, forward, supervisor));
+        }
+        self.run_dflash2_step_inner(
+            runtime, kv_cache, states, plain_ms, forward, supervisor, is_fatal,
+        )
+    }
+
+    /// The step these lanes would take without a drafter, keeping what the
+    /// drafter has to read before its next draft.
+    fn run_plain_step(
+        &mut self,
+        kv_cache: &mut HybridKvCache,
+        states: &mut [&mut Qwen35DecodeState],
+        forward: Qwen35DFlash2Forward,
+        supervisor: &EngineSupervisor,
+    ) -> Vec<Result<Qwen35TickOutcome>> {
+        let started = Instant::now();
+        for state in states.iter_mut() {
+            state.consume_planned_tick();
+            state.drafter_follows = true;
+        }
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.record(true);
+        }
+        let ticks = if let [state] = states {
+            vec![state.ordinary_target_tick(self, kv_cache, supervisor)]
+        } else {
+            self.run_plain_joint_step(kv_cache, states, forward, supervisor)
+        };
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.record(false);
+            if ticks.iter().all(Result::is_ok) {
+                backlog.observe_plain(states.len(), started.elapsed());
+            }
+        }
+        for state in states.iter_mut() {
+            state.drafter_follows = false;
+        }
+        ticks
+    }
+
+    fn run_plain_joint_step(
+        &self,
+        kv_cache: &mut HybridKvCache,
+        states: &mut [&mut Qwen35DecodeState],
+        forward: Qwen35DFlash2Forward,
+        supervisor: &EngineSupervisor,
+    ) -> Vec<Result<Qwen35TickOutcome>> {
+        let mut ticks = (0..states.len()).map(|_| None).collect::<Vec<_>>();
+        let mut prepared = Vec::with_capacity(states.len());
+        for (index, state) in states.iter_mut().enumerate() {
+            match state.prepare_joint_tick(kv_cache) {
+                Ok(lane) => prepared.push((index, lane)),
+                Err(error) => ticks[index] = Some(Err(error)),
+            }
+        }
+        let rows = prepared.iter().map(|(_, lane)| lane.row).collect::<Vec<_>>();
+        if rows.is_empty() {
+            return finish_ticks(ticks);
+        }
+        match self.forward_joint_decode(
+            &rows, kv_cache, forward.mode, forward.dense_ffn, forward.plain, supervisor,
+        ) {
+            Ok(outputs) => {
+                for ((index, lane), output) in prepared.into_iter().zip(outputs) {
+                    ticks[index] = Some(states[index].finish_joint_tick(
+                        self, kv_cache, supervisor, lane.target, output,
+                    ));
+                }
+            }
+            Err(error) => {
+                let failed = prepared.iter().map(|&(index, _)| index).collect::<Vec<_>>();
+                distribute_error(&mut ticks, &failed, error);
+            }
+        }
+        finish_ticks(ticks)
+    }
+
+    /// Let the drafter read what a slot's plain steps left for it.
+    fn catch_up_drafter(
+        &self,
+        runtime: &mut DFlash2Runtime,
+        kv_cache: &mut HybridKvCache,
+        slot: SlotId,
+    ) -> Result<()> {
+        let Some(backlog) = kv_cache.drafter_backlog.as_mut() else {
+            return Ok(());
+        };
+        let lane = slot.0 as usize;
+        if backlog.tokens(lane).is_empty() {
+            return Ok(());
+        }
+        let start = *runtime.lane_lengths().get(lane).context("drafter backlog lane")?;
+        self.model
+            .with_gpu_cache_mut(|device, registry| {
+                runtime.ingest_target_capture_rows(
+                    device, registry, &backlog.features, lane, start, backlog.rows(lane),
+                )
+            })
+            .and_then(|()| runtime.record_lane_tokens(lane, backlog.tokens(lane)))
+            .context("Qwen DFlash2 drafter catch-up")?;
+        backlog.clear(lane);
+        Ok(())
+    }
+
+    /// [`Self::catch_up_drafter`] before a slot's state is kept or rewound.
+    pub(in crate::serve::api) fn settle_drafter(
+        &mut self,
+        kv_cache: &mut HybridKvCache,
+        slot: SlotId,
+    ) -> Result<()> {
+        let Some(mut runtime) = self.dflash2.take() else {
+            return Ok(());
+        };
+        let settled = self.catch_up_drafter(&mut runtime, kv_cache, slot);
+        self.dflash2 = Some(runtime);
+        settled
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_dflash2_step_inner(
+        &self,
+        runtime: &mut DFlash2Runtime,
+        kv_cache: &mut HybridKvCache,
+        states: &mut [&mut Qwen35DecodeState],
+        plain_ms: Option<f32>,
         forward: Qwen35DFlash2Forward,
         supervisor: &EngineSupervisor,
         is_fatal: &dyn Fn(&anyhow::Error) -> bool,
@@ -534,6 +697,7 @@ impl Qwen35LoadedModel {
             states.len(),
             runtime.workspace.max_lanes
         );
+        let step_started = Instant::now();
         let _stage_round =
             crate::inference::stage_profile::Round::begin("qwen35", "dflash2", states.len());
         let lanes = states.len();
@@ -979,6 +1143,15 @@ impl Qwen35LoadedModel {
         }
         let plan_micros = plan_started.map(|started| started.elapsed().as_micros());
 
+        // Decided before the next draft is prefetched, so the step's
+        // remaining time is the previous step's.
+        let decided = step_started.elapsed();
+        if let (Some(plain_ms), Some(backlog)) = (plain_ms, kv_cache.drafter_backlog.as_mut()) {
+            let kept = accepted.iter().sum::<usize>() as f32 / accepted.len() as f32;
+            backlog.pause.record(plain_ms, kept, decided + backlog.tail, 0.1);
+        }
+        let paused = kv_cache.drafter_backlog.as_ref().is_some_and(|backlog| backlog.pause.paused());
+
         let mut retained = vec![0_u32; physical_lanes];
         for (&index, &count) in verifying.iter().zip(&accepted) {
             retained[states[index].slot_id.0 as usize] = u32::try_from(count)?;
@@ -1009,7 +1182,7 @@ impl Qwen35LoadedModel {
             );
             budget_observed = true;
         }
-        let next_draft = if prefetch {
+        let next_draft = if prefetch && !paused {
             next_draft(runtime, states, &verifying, &verified, &retained)
         } else {
             None
@@ -1237,6 +1410,9 @@ impl Qwen35LoadedModel {
                 }
                 Verified::Failed(error) => Err(error),
             });
+        }
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.tail = step_started.elapsed().saturating_sub(decided);
         }
         Ok(finish_ticks(ticks))
     }

@@ -1019,6 +1019,9 @@ impl Qwen35Model {
                 #[cfg(test)]
                 super::super::encoder_stage::retain_submitted(submitted, "qwen35.joint_decode.layers");
             }
+            if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+                backlog.hold(layer_idx, &output);
+            }
             retained.push(std::mem::replace(&mut hidden, output));
         }
         if let Some(mut enc) = chain.take() {
@@ -1380,6 +1383,9 @@ impl Qwen35Model {
         drop(readback);
         mlx_native::command_timeline::mark("joint.readback_end");
         let outputs = outputs?;
+        if let Some(backlog) = kv_cache.drafter_backlog.as_mut() {
+            backlog.store(rows.iter().map(|row| (row.slot_id.0, row.token)))?;
+        }
         #[cfg(test)]
         c2_native.finish()?;
         Ok((outputs, normed))

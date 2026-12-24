@@ -1,6 +1,7 @@
 //! B6 DSpark policy: request-local confidence calibration and probe backoff.
 //! Only the cost of a plain step is shared across requests on a loaded model.
 //! The policy never samples and never sees unverified tokens.
+use crate::inference::spec_decode::draft_pause::DraftPause;
 use std::time::Duration;
 
 // M5 Ultra prior, ms for the target token plus 0..5 proposed tokens. Scaling
@@ -45,21 +46,9 @@ struct Bin {
 pub(super) struct Policy {
     bins: [Bin; 12],
     selected: [usize; 5],
-    gain: f32,
-    wall: f32,
-    owed: u8,
-    period: u8,
-    pub(super) skipped: usize,
+    pub(super) pause: DraftPause,
 }
 impl Policy {
-    pub(super) fn draft(&mut self) -> bool {
-        if self.owed == 0 {
-            return true;
-        }
-        self.owed -= 1;
-        self.skipped += 1;
-        false
-    }
     /// Choose the shortest prefix within 2% of the best expected tokens/ms.
     pub(super) fn choose(&mut self, logits: &[f32]) -> usize {
         let mut rates = [0.; 6];
@@ -97,21 +86,7 @@ impl Policy {
         time: Duration,
     ) {
         self.observe(depth, accepted, consumed);
-        let gain = plain.ms * consumed as f32;
-        let wall = time.as_secs_f32() * 1000.;
-        if self.wall == 0. {
-            self.gain = gain;
-            self.wall = wall.min(2. * gain);
-        } else {
-            self.gain += 0.3 * (gain - self.gain);
-            self.wall += 0.3 * (wall.min(2. * self.wall) - self.wall);
-        }
-        if self.gain >= self.wall {
-            self.period = (self.period / 2).max(1);
-        } else {
-            self.owed = self.period.max(1);
-            self.period = (2 * self.owed).min(32);
-        }
+        self.pause.record(plain.ms, consumed as f32, time, 0.3);
     }
 }
 

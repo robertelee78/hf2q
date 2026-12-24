@@ -6052,6 +6052,8 @@ pub(crate) struct Qwen35DecodeState {
     route_evidence: DecodeRouteEvidence,
     route_summary_emitted: bool,
     draft_prefix: Qwen35DraftPrefix,
+    /// This plain step leaves its layer outputs for the drafter.
+    drafter_follows: bool,
     ordinary_exclusion: Option<DFlash2Refusal>,
     /// Admission policy survives seed and ordinary completion unchanged.
     preserve_committed_parent: bool,
@@ -6873,6 +6875,7 @@ impl Qwen35DecodeState {
             route_evidence,
             route_summary_emitted: false,
             draft_prefix,
+            drafter_follows: false,
             ordinary_exclusion,
             preserve_committed_parent: false,
         })
@@ -7152,6 +7155,9 @@ impl Qwen35DecodeState {
     pub(in crate::serve::api) fn draft_prefix(&self) -> Qwen35DraftPrefix { self.draft_prefix }
 
     pub(in crate::serve::api) fn mark_target_only_work(&mut self) -> Result<()> {
+        if self.drafter_follows {
+            return Ok(());
+        }
         let reason = self.ordinary_exclusion.ok_or_else(||
             anchor_store::DFlash2CheckpointIncompatible(
                 "eligible target work cannot silently abandon the maintained draft prefix"))?;
@@ -7189,7 +7195,7 @@ impl Qwen35DecodeState {
     /// One ordinary target decision without MTP state.
     fn ordinary_target_tick(
         &mut self,
-        qwen: &mut Qwen35LoadedModel,
+        qwen: &Qwen35LoadedModel,
         kv_cache: &mut HybridKvCache,
         supervisor: &EngineSupervisor,
     ) -> Result<Qwen35TickOutcome> {

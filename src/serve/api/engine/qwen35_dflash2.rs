@@ -58,6 +58,7 @@ pub(in crate::serve::api) fn resolved_dflash2_forward(
     Qwen35DFlash2Forward {
         mode: config.mode,
         dense_ffn: config.dense_ffn,
+        plain: config.step,
         options: JointStepOptions {
             projection: JointProjectionKernel::Canonical,
             pooled_outputs: route_profile::is_on(switch("HF2Q_QWEN_JOINT_POOLED_OUTPUTS")),
@@ -111,8 +112,10 @@ pub(super) fn run_qwen35_dflash2(
             Some(reason)
         } else if !runtime.expect("provisioned above").lane_lengths()
             .get(handle.slot_id.0 as usize).is_some_and(|&draft_cursor| {
+                let waiting = kv.drafter_backlog.as_ref()
+                    .map_or(0, |backlog| backlog.tokens(handle.slot_id.0 as usize).len());
                 kv.sequence_len_for_slot(handle.slot_id)
-                    .is_ok_and(|target_cursor| draft_cursor == target_cursor as usize)
+                    .is_ok_and(|target_cursor| draft_cursor + waiting == target_cursor as usize)
             }) {
             state.record_dflash2_refusal(DFlash2Refusal::DrafterCursorMismatch);
             state.emit_route_summary();
