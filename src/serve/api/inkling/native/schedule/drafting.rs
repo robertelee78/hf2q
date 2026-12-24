@@ -20,7 +20,8 @@ pub(super) struct Speed {
 
 impl Speed {
     pub(super) fn limit(&self, wanted: usize, cohort: usize) -> usize {
-        if self.cooldown == 0 && self.cohort == cohort && self.baseline > 0. {
+        let no_guard = std::env::var("INK_DRAFT_PROOF_NO_GUARD").as_deref() == Ok("1");
+        if (self.cooldown == 0 || no_guard) && self.cohort == cohort && self.baseline > 0. {
             wanted
         } else {
             0
@@ -83,6 +84,10 @@ impl Speed {
             }
         }
         self.offered = 0;
+    }
+
+    pub(super) fn proof_totals(&self) -> (usize, usize) {
+        (self.accepted, self.verified)
     }
 
     pub(super) fn report(&self) {

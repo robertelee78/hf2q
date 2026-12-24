@@ -328,7 +328,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let (target, recovery) = idle.context("Inkling occupied slot")?;
         let others = self.lanes.iter().filter_map(|l| l.idle.as_ref());
         let others: Vec<_> = others.map(|(t, r)| (&**t, &**r)).collect();
-        let execution = recovery.resume_media(
+        let mut execution = recovery.resume_media(
             target,
             job.session.as_deref(),
             &job.req.prompt,
@@ -336,6 +336,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             &others,
         )?;
         let cached = execution.cached();
+        draft::proof::event(json!({"event":"admit","id":job.id,"session":job.session,
+            "slot":handle.slot_id.0,"generation":handle.generation,
+            "state":execution.target().optional_proof_state()}));
         if let Some(ui) = &job.delivery.ui {
             ui.assign_slot(handle.slot_id.0);
             ui.plan(cached, job.req.prompt.len() - cached);
@@ -556,6 +559,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             )?;
         }
         if finished {
+            let (accepted, offered) = a.drafting.proof_totals();
+            draft::proof::event(json!({"event":"retire","id":a.job.id,
+                "slot":handle.slot_id.0,"generation":handle.generation,
+                "cancelled":cancelled,"failed":failed,"publish":a.publish,
+                "state":execution.target().optional_proof_state(),
+                "emitted_tokens":a.decoder.generated.len(),"accepted":accepted,"offered":offered,
+                "decode_seconds":a.decode.map(|d|d.elapsed().as_secs_f64()),
+                "first_semantic_ms":a.first}));
             let (target, recovery) =
                 execution.settle(a.publish.then_some(a.decoder.generated.as_slice()))?;
             if cancelled && std::env::var_os("INK_PROOF_CAPTURE").is_some() {
@@ -570,6 +581,8 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 pictures.cancel(handle);
             }
             self.scheduler.release(handle);
+            draft::proof::event(json!({"event":"release","id":a.job.id,
+                "slot":handle.slot_id.0,"generation":handle.generation}));
         } else {
             lane.active = Some((a, execution));
             if prefill {

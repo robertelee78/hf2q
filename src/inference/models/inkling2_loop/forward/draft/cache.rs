@@ -5,6 +5,8 @@ pub(in super::super) struct Memory {
     pub(super) history: History,
     pub(in super::super) prompt: Capture,
     pub(in super::super) active: bool,
+    pub(super) proof_id: u64,
+    pub(super) proof_disables: usize,
 }
 
 impl Memory {
@@ -25,6 +27,11 @@ impl Memory {
             },
             prompt: Capture::new(d, prompt_rows)?,
             active: true,
+            proof_id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            proof_disables: 0,
         })
     }
 
@@ -32,6 +39,9 @@ impl Memory {
         if self.active {
             tracing::warn!(%error, "Inkling optional drafting disabled; continuing target-only");
             self.active = false;
+            self.proof_disables += 1;
+            proof::event(serde_json::json!({"event":"disable","memory":self.proof_id,
+                "disable_count":self.proof_disables,"error":error.to_string()}));
         }
         self.history.forget();
     }
@@ -107,6 +117,7 @@ impl Capture {
         source: &MlxBuffer,
     ) -> Result<()> {
         if let Some(i) = TAPS[..3].iter().position(|&tap| tap as usize == logical) {
+            proof::fault("prompt_record")?;
             let n = source.element_count();
             mlx_native::ops::copy::dispatch_copy_f32(
                 e,
@@ -213,6 +224,7 @@ pub(in super::super) fn encode_tile(
         rows,
         wide,
     )?;
+    proof::fault("prompt_absorb")?;
     drafter.absorb(
         &mut gpu,
         history,

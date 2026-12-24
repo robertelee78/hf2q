@@ -109,6 +109,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         let each = width(writing);
         let mut requests = Vec::with_capacity(active);
         let mut speeds = Vec::with_capacity(active);
+        let mut proof_ids = Vec::with_capacity(active);
         for lane in &mut self.lanes {
             let Some((a, execution)) = &mut lane.active else { continue; };
             let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else { continue; };
@@ -116,6 +117,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 &a.job.req,
                 a.drafting.limit(each, active),
             );
+            proof_ids.push(a.job.id.clone());
             requests.push(draft::Request {
                 target: execution.target(),
                 anchor,
@@ -125,6 +127,12 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             speeds.push(&mut a.drafting);
         }
         let started = Instant::now();
+        if draft::proof::detailed() {
+            draft::proof::event(serde_json::json!({"event":"draft_begin","writing":writing,
+                "participants":requests.iter().zip(&proof_ids).map(|(r,id)| {
+                    serde_json::json!({"id":id,"state":r.target.optional_proof_state(),"count":r.count})
+                }).collect::<Vec<_>>()}));
+        }
         if let Err(error) = draft::propose(&mut requests) {
             // One encoder may have advanced several private histories before
             // failing. None of them, or their partially read proposals, survive.
@@ -133,6 +141,13 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 request.count = 0;
                 request.target.disable_drafts(&error);
             }
+        }
+        if draft::proof::detailed() {
+            draft::proof::event(serde_json::json!({"event":"draft_end","writing":writing,
+                "participants":requests.iter().zip(&proof_ids).map(|(r,id)| {
+                    serde_json::json!({"id":id,"state":r.target.optional_proof_state(),
+                        "count":r.count,"tokens":r.tokens.len()})
+                }).collect::<Vec<_>>()}));
         }
         let elapsed = started.elapsed();
         for (request, speed) in requests.iter().zip(speeds) {

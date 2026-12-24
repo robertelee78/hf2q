@@ -14,6 +14,7 @@ use mlx_native::{
 };
 
 pub(super) mod cache;
+pub(crate) mod proof;
 mod weights;
 use cache::History;
 pub(super) use cache::Memory;
@@ -429,6 +430,9 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
         return Ok(());
     };
     let graph = bank.graph.borrow();
+    let proof_participants = requests.iter().filter(|request| {
+        request.target.memory.as_ref().is_some_and(|memory| memory.active)
+    }).count();
     mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
         let mut encoder = d.command_encoder()?;
         let mut gpu = Gpu {
@@ -447,7 +451,17 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
                 request.count = 0;
                 continue;
             };
+            let previous = memory.history.end;
             drafter.absorb(&mut gpu, &mut memory.history, graph.taps(), kept, t.cursor)?;
+            if proof::detailed() {
+                proof::event(serde_json::json!({"event":"absorb","memory":memory.proof_id,
+                    "before":previous,"after":memory.history.end,"count":request.count}));
+            }
+            // After the first private CPU history advanced, before commit.
+            // Two writers still have zero proposed tokens.
+            if lane == 0 && proof_participants > 1 {
+                proof::fault("shared_encode")?;
+            }
             // The block has rows after the anchor even when few are wanted.
             if t.capacity - t.cursor < BLOCK {
                 request.count = 0;
@@ -471,6 +485,7 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
     })?;
     for (lane, request) in requests.iter_mut().enumerate() {
         if request.count > 0 {
+            proof::fault("readback")?;
             drafter.take(lane, request.count, request.tokens)?;
         }
     }
@@ -478,6 +493,14 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
 }
 
 impl Target<'_> {
+    /// Proof identity belongs to the private allocation, not the movable Turn.
+    pub(crate) fn optional_proof_state(&self) -> serde_json::Value {
+        self.memory.as_ref().map_or(serde_json::Value::Null, |memory| {
+            serde_json::json!({"memory":memory.proof_id,"active":memory.active,
+                "disable_count":memory.proof_disables,"history_end":memory.history.end})
+        })
+    }
+
     /// Gives all conversations of one model its drafter.
     pub(crate) fn attach_drafter(targets: &mut [Self], file: &GgufFile) -> Result<()> {
         let lanes = targets.len();
