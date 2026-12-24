@@ -769,12 +769,13 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     human_bytes(bytes)
                 ),
             ),
-            StartupEvent::ProjectorReady { elapsed_ms, .. } => {
+            StartupEvent::ProjectorReady { elapsed_ms, picture_bytes } => {
                 history(
                     bar,
                     format!(
-                        "multimodal projector loaded and warmed in {}",
-                        format_duration(Duration::from_millis(elapsed_ms))
+                        "multimodal projector loaded and warmed in {} • pictures use up to {}",
+                        format_duration(Duration::from_millis(elapsed_ms)),
+                        human_bytes(picture_bytes)
                     ),
                     HistoryKind::Success,
                     self.use_color,
