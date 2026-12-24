@@ -375,7 +375,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             vision = true;
             let pictures = self.pictures.as_mut().context("missing projector")?;
             while stages < cap && Instant::now() < end {
-                match pictures.step(handle, &a.job.req.images[i])? {
+                match pictures.step(handle, &a.job.req.images[i]) {
                     Step::Wait => break,
                     Step::Layer => stages += 1,
                     Step::Rows(rows) => {

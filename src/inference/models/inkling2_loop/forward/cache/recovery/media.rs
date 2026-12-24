@@ -204,9 +204,11 @@ impl Recovery {
         {
             parent = common;
         }
-        // Every chat begins with the same few tokens. That alone does not make
-        // it the conversation of this lane: a new one saves its own positions.
         let reach = old.map_or(parent, |l| l.reach(common).max(parent));
+        // Every chat begins with the same few tokens. That alone does not make a
+        // long one the conversation of this lane, or this lane's worth giving up.
+        let longer = old.map_or(0, |l| l.ids.len()).max(ids.len());
+        let related = reach >= STEP || longer < reach + STEP;
         let live = old.filter(|l| l.current(t));
         let lcp = live.map_or(0, |_| common);
         let source = if live.is_some() && lcp == t.position() {
@@ -219,7 +221,7 @@ impl Recovery {
         {
             Source::Predecessor
         } else if parent > 0
-            && reach >= STEP
+            && related
             && common >= parent
             && (ids.len() > parent
                 || old

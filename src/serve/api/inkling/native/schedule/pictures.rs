@@ -43,7 +43,17 @@ impl Pictures {
         self.work.take_if(|(owner, _)| *owner == handle);
     }
 
-    pub fn step(&mut self, handle: SlotHandle, picture: &Picture) -> Result<Step> {
+    /// A failed picture ends its own request only: no row of it was read yet.
+    pub fn step(&mut self, handle: SlotHandle, picture: &Picture) -> Step {
+        self.advance(handle, picture).unwrap_or_else(|error| {
+            tracing::warn!("Inkling could not read this picture: {error:#}");
+            Step::Failed(format!(
+                "Inkling could not read this picture: {error:#}. Please send the request again. If it fails again, the projector file may be damaged."
+            ))
+        })
+    }
+
+    fn advance(&mut self, handle: SlotHandle, picture: &Picture) -> Result<Step> {
         if self
             .work
             .as_ref()
