@@ -378,6 +378,10 @@ pub(crate) fn open_text_checkpoint(root: &Path, vision: bool) -> Result<(Catalog
         "config.json states architecture {} / {}; expected {} / {}",
         config["architectures"], config["model_type"], ENTRY.hf_architecture, ENTRY.model_type
     );
+    ensure!(
+        config["text_config"].is_object(),
+        "config.json has no text_config, which says how the model computes"
+    );
     require(&config, &expected, "text_config")?;
     let shards = Shards::open(root)?;
     let catalog = catalog();

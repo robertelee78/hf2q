@@ -124,20 +124,21 @@ pub(super) fn load(root: &Path, p: Profile, vision: bool) -> Result<Source> {
     let config = small.need("config.json")?;
     small.read(INDEX)?;
     let shards = Shards::open(root)?;
+    let mut catalog = Catalog::for_profile(&qwen4::plan(), p)?;
+    let unwanted = |name: &str| !vision && name.starts_with("model.visual.");
+    catalog.drop_absent(|name| shards.has(name) && !unwanted(name));
     if p == Profile::B1 {
-        let missing = qwen4::check(&config, vision && shards.names().any(|name| name.starts_with("model.visual.")))?;
+        let missing = qwen4::check(&config, catalog.draft, !catalog.vision.is_empty())?;
         if !missing.is_empty() {
             eprintln!("hf2q convert: config.json does not state {}; using the values of the Qwen4 architecture", missing.join(", "));
         }
     }
-    let mut catalog = Catalog::for_profile(&qwen4::plan(), p)?;
-    catalog.drop_absent(|name| shards.has(name));
     let sources = catalog.sources()?;
     for (key, (shape, dtype)) in &sources {
         let size = shape.iter().product::<usize>() as u64 * if *dtype == "I64" { 8 } else { 2 };
         shards.check(key, dtype, shape, size)?;
     }
-    if let Some(extra) = shards.names().find(|name| !sources.contains_key(name)) {
+    if let Some(extra) = shards.names().find(|name| !sources.contains_key(name) && !unwanted(name)) {
         anyhow::bail!("tensor {extra} is not part of the Qwen4 architecture that hf2q implements");
     }
     drop(sources);

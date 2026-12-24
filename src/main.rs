@@ -535,9 +535,9 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     ))),
                     _ => None,
                 };
-                if let Some(claimed) = &claimed {
-                    prepare_hub_verified_local_source(claimed, source)?;
-                }
+                // The commit that was checked, also when a branch was named.
+                let claimed = claimed.map(|claimed| prepare_hub_verified_local_source(&claimed, source)).transpose()?
+                    .map(|source| format!("{}@{}", source.reference().repo_id(), source.reference().revision()));
                 let output = match family {
                     OwnConverter::Qwen4 => output.to_owned(),
                     // The full path has a name even for `.`.

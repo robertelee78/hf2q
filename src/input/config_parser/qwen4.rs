@@ -128,8 +128,8 @@ fn compare(scope: &str, actual: &Value, expected: &Value, missing: &mut Vec<Stri
 }
 
 /// Check that a config describes this architecture. Returns the fields it
-/// leaves out. The vision part counts only when it is wanted.
-pub(crate) fn check(raw: &[u8], vision: bool) -> Result<Vec<String>> {
+/// leaves out. The draft and vision parts count only when they are converted.
+pub(crate) fn check(raw: &[u8], draft: bool, vision: bool) -> Result<Vec<String>> {
     let root: Value = serde_json::from_slice(raw).context("Qwen4 config.json")?;
     let model_type = root["model_type"].as_str().unwrap_or("missing");
     let names = root["architectures"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -141,6 +141,11 @@ pub(crate) fn check(raw: &[u8], vision: bool) -> Result<Vec<String>> {
         let part = contract["vision_config"].take();
         compare("vision_config", &root["vision_config"], &part, &mut missing)
             .context("--text-only converts the text model alone")?;
+    }
+    // The RoPE base and other settings show in no tensor.
+    ensure!(root["text_config"].is_object(), "config.json has no text_config, which says how the model computes");
+    if let (false, Some(text)) = (draft, contract["text_config"].as_object_mut()) {
+        text.retain(|key, _| !key.starts_with("mtp"));
     }
     contract["architectures"] = root["architectures"].clone();
     compare("", &root, &contract, &mut missing)?;

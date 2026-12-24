@@ -61,14 +61,18 @@ impl Shards {
                 .into_iter()
                 .collect()
         } else {
-            // A checkpoint in one file needs no index.
+            // A checkpoint in one file needs no index. Other weight files,
+            // such as a drafter, may lie beside it.
             let mut found = Vec::new();
             for entry in std::fs::read_dir(root)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
-                if name == SINGLE
-                    || name.starts_with("model-") && name.ends_with("-of-00001.safetensors")
-                {
+                if name.ends_with(".safetensors") {
                     found.push(name);
+                }
+            }
+            for usual in [SINGLE, "model-00001-of-00001.safetensors"] {
+                if found.iter().any(|name| name == usual) {
+                    found = vec![usual.into()];
                 }
             }
             ensure!(
@@ -78,9 +82,9 @@ impl Shards {
             );
             ensure!(
                 found.len() == 1,
-                "{} holds {} and no {INDEX}; keep the one to convert",
+                "{} holds {} weight files, but no {INDEX} that lists them",
                 root.display(),
-                found.join(" and ")
+                found.len()
             );
             found.into_iter().collect()
         };

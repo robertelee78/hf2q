@@ -187,6 +187,14 @@ pub(crate) fn gguf_vocabulary(model: &str, config: &[u8]) -> Result<Vocabulary> 
 /// The vocabulary and merges of a tokenizer.json.
 pub(crate) fn json_vocabulary(raw: &[u8]) -> Result<(Vocabulary, Vec<String>)> {
     let root: Value = serde_json::from_slice(raw)?;
+    // hf2q splits text with the Qwen4 rule and merges in the order of the token numbers.
+    let mut steps = vec![&root["pre_tokenizer"]];
+    while let Some(step) = steps.pop() {
+        steps.extend(step["pretokenizers"].as_array().into_iter().flatten());
+        let rule = step["pattern"]["Regex"].as_str();
+        ensure!(rule.is_none_or(|rule| rule == SPLIT) && (rule.is_some() || step["type"] != "Split"),
+            "hf2q does not implement this tokenizer's rule for splitting text");
+    }
     let mut names = std::collections::BTreeMap::new();
     for (text, id) in root["model"]["vocab"].as_object().context("no BPE vocabulary")? {
         names.insert(id.as_u64().context("a token has no number")?, text.clone());
@@ -197,11 +205,18 @@ pub(crate) fn json_vocabulary(raw: &[u8]) -> Result<(Vocabulary, Vec<String>)> {
     }
     ensure!(names.keys().all(|&id| id < u64::from(VOCAB)), "Qwen4 has {VOCAB} tokens, but this tokenizer has more");
     let tokens = (0..u64::from(BASE)).map_while(|id| names.get(&id).cloned()).collect();
-    let merges = root["model"]["merges"].as_array().context("no BPE merges")?.iter()
+    let merges: Vec<String> = root["model"]["merges"].as_array().context("no BPE merges")?.iter()
         .map(|merge| match merge {
             Value::String(text) => Some(text.clone()),
             pair => Some(format!("{} {}", pair[0].as_str()?, pair[1].as_str()?)),
         })
         .collect::<Option<_>>().context("invalid BPE merge")?;
+    let vocab = &root["model"]["vocab"];
+    let mut last = 0;
+    for merge in &merges {
+        let id = vocab[merge.replacen(' ', "", 1)].as_u64().with_context(|| format!("BPE merge {merge:?} makes no token"))?;
+        ensure!(id > last, "the BPE merges of this tokenizer are not in the order of its tokens, which hf2q does not implement");
+        last = id;
+    }
     Ok((vocabulary(tokens, |id| names.get(&u64::from(id)).cloned())?, merges))
 }
