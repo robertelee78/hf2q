@@ -125,24 +125,30 @@ impl PromptImages {
         ))
     }
 
-    /// Make `encoded` hold the images that the prompt rows `rows` need.
+    /// Make `encoded` hold the images that the prompt rows `rows` need, but
+    /// compute at most `most` more. Whether it holds them all.
     pub(in crate::serve::api) fn encode(
         &self,
         encoder: Option<&mut VisionEncoder>,
         supervisor: &EngineSupervisor,
         rows: Range<usize>,
+        most: &mut usize,
         encoded: &mut Vec<ImageSpan>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let needed = self.spans.iter().filter(|(start, image, _)| {
             *start < rows.end && start + image.types.len() > rows.start
         });
         encoded.retain(|span| needed.clone().any(|(start, ..)| *start == span.start));
         let Some(encoder) = encoder else {
             ensure!(needed.count() == 0, "DeepSeek-V4.1 vision is not enabled");
-            return Ok(());
+            return Ok(true);
         };
         for (start, image, file) in needed {
             if encoded.iter().all(|span| span.start != *start) {
+                if *most == 0 {
+                    return Ok(false);
+                }
+                *most -= 1;
                 let begun = std::time::Instant::now();
                 let embeddings = supervised_gpu_call(supervisor, "deepseek41_vision", || {
                     if image.patches.is_empty() {
@@ -158,7 +164,7 @@ impl PromptImages {
                 encoded.push(ImageSpan { start: *start, embeddings });
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Free the images that end before `row`; the cache holds them.
