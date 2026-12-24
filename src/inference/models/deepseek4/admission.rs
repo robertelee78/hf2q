@@ -64,8 +64,11 @@ pub(crate) fn config(gguf: &GgufFile) -> Result<Deepseek4Config> {
     // The token map, multipliers, buckets and pad ID are the file's own; the
     // parser has checked their sizes and ranges, and the catalog the table.
     ensure!(
-        extra.engram_head_dim == 256,
-        "expected Engram rows of 256 values, not {}", extra.engram_head_dim
+        extra.engram.ngram_size() == 4
+            && extra.engram.heads_per_ngram() == 8
+            && extra.engram_head_dim == 256,
+        "expected an Engram of 4-grams with 8 heads of 256 values, not {}, {} and {}",
+        extra.engram.ngram_size(), extra.engram.heads_per_ngram(), extra.engram_head_dim
     );
     Ok(cfg)
 }

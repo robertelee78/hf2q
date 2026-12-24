@@ -34,13 +34,13 @@ fn inspect(mut bytes: Vec<u8>) -> Result<Deepseek4Config> {
 }
 
 #[test]
-fn hosted_b2_refuses_plausible_but_unpinned_metadata() {
+fn hosted_b2_refuses_metadata_the_model_cannot_run() {
     inspect(FIRST.to_vec()).unwrap();
     for (key, skip, replacement) in [
         ("deepseek41.rope.scaling.factor", 0, 8_f32.to_bits()),
         ("deepseek41.embedding_length_out", 0, 5120),
         ("deepseek41.attention.indexer.source_layers", 12 + 7 * 4, 37),
-        ("deepseek41.engram.token_map", 12 + 3 * 4, 4),
+        ("deepseek41.engram.token_map", 12 + 3 * 4, 129_280),
     ] {
         let mut bytes = FIRST.to_vec();
         let start = bytes
