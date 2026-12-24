@@ -52,6 +52,7 @@ pub(in crate::serve) fn serve(
     args: &cli::ServeArgs,
     server: ServerConfig,
     defaults: Option<&ServeDefaultsV2>,
+    images_asked_for: bool,
 ) -> Result<()> {
     acknowledge()?;
     ensure!(
@@ -89,31 +90,37 @@ pub(in crate::serve) fn serve(
     let companions::Found { files, mut notes } = open(path, args.mmproj.as_deref())?;
     check_glp(&files, &mut config)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
-    let (files, decision, reservation) = fit(files, path, &config, fixed, &mut notes)?;
+    let (files, decision, reservation) = fit(files, path, &config, fixed, images_asked_for, &mut notes)?;
     drop(reservation);
     if args.experimental_qwen4_preflight {
         println!(
             "{}",
             serde_json::json!({
                 "schema":"hf2q.qwen4exp.launch.v2", "model":id(path)?,
-                "identity":hex::encode(files.identity()), "admission":decision,
+                "identity":hex::encode(files.identity()), "admission":decision, "notes":notes,
                 "address":listener.local_addr()?.to_string(),
             })
         );
         return Ok(());
     }
+    let images_off = notes.iter().find_map(|note| note.strip_prefix(IMAGES_OFF))
+        // The general answer already says how to give one.
+        .filter(|reason| !reason.starts_with("no projector")).map(str::to_owned);
     if !args.quiet {
         eprintln!("{}\n{}", describe(&files), decision.summary());
         for note in notes {
             eprintln!("{note}");
         }
         eprintln!("When a conversation outgrows the context, requests are refused.");
+    } else if let Some(reason) = &images_off {
+        tracing::warn!("{IMAGES_OFF}{reason}");
     }
     decision.pin(&mut config);
     let model = qwen4::Model {
         id: id(path)?,
         path: path.to_owned(),
         quant: quant(&files),
+        images_off,
         files,
         context: decision.context_per_slot,
         peak: decision.bytes.peak,
@@ -164,10 +171,11 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
         ..Default::default()
     };
     let companions::Found { files, mut notes } = open(&args.model, None)?;
+    let files = files.with_projector(None);
     // The others are about pictures, which this command does not take.
     notes.retain(|note| note.starts_with("Drafting: off"));
     let fixed = Fixed { context: true, slots: true };
-    let (files, decision, reservation) = fit(files, &args.model, &config, fixed, &mut notes)?;
+    let (files, decision, reservation) = fit(files, &args.model, &config, fixed, false, &mut notes)?;
     for note in notes {
         eprintln!("{note}");
     }
@@ -209,10 +217,11 @@ pub(crate) fn calibrate(cfg: &CalibrateConfig) -> Result<()> {
         ..Default::default()
     };
     let companions::Found { files, mut notes } = open(&cfg.model, None)?;
+    let files = files.with_projector(None);
     let finding = glp::checkpoint::identify(files.text())?;
     eprintln!("[calibrate] {}", finding.text);
     let fixed = Fixed { context: true, slots: true };
-    let (files, decision, reservation) = fit(files, &cfg.model, &config, fixed, &mut notes)?;
+    let (files, decision, reservation) = fit(files, &cfg.model, &config, fixed, false, &mut notes)?;
     let tokenizer = Qwen4Tokenizer::from_gguf(files.text())?;
     let target = span::Target {
         family: "qwen4exp",

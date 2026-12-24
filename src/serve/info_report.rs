@@ -112,7 +112,7 @@ pub(super) fn print_report(report: &StaticInspection) {
                         .map(|origin| origin.as_str())
                         .unwrap_or("default")
                 ),
-                None => println!("Persistent KV disk budget: no explicit ceiling"),
+                None => println!("Persistent KV disk budget: no limit"),
             }
         }
         None => {
