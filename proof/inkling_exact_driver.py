@@ -41,12 +41,13 @@ def exact_prefix(control,partial,kind):
 class Server:
     def __init__(self,args,root,glp):
         self.root=root; root.mkdir(); self.raw=root/'raw'; self.raw.mkdir()
-        self.mode=root/'mode'; self.mode.write_text('0'); self.ready=threading.Event()
+        self.mode=root/'mode'; self.mode.write_text(getattr(args,'proof_mode','0')); self.ready=threading.Event()
         env=dict(os.environ,INK_PROOF_CAPTURE=str(self.raw),HF2Q_UNSAFE_EXPERIMENTS='1',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
         env.pop('INK_PROOF_ORACLE',None)
         env['INK_PROOF_ORACLE']=str(self.mode)
         cmd=[args.binary,'serve','--state-root',str(root/'state'),'--model',args.model,'--ctx','65536','--max-slots','4','--host','127.0.0.1','--port',str(args.port),'--log-level','info']
-        if glp: cmd+=['--glp',glp]
+        if glp: cmd+=['--glp'] if glp is True else ['--glp',glp]
+        self.command=cmd
         self.p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=env,text=True,bufsize=1)
         self.lines=[]; self.events=[]; self.condition=threading.Condition()
         def drain():
