@@ -27,7 +27,7 @@ const SHADER: &str = include_str!("graph.metal");
 /// Conversations of one window.
 pub(crate) const LANES: usize = 4;
 /// Rows of one window.
-pub(crate) const ROWS: usize = 8;
+pub(crate) const ROWS: usize = 4;
 /// BF16 values of a new row in one visit: K, V, both inputs, both writers.
 const FRESH: usize = 4 * KV + 2 * WIDTH;
 /// Four blocks, the two message planes, a half visit's input and output, and
@@ -214,7 +214,9 @@ impl Graph {
             .map(|n| n * rows),
         );
         sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 3072 * 2, 24 * 16 * 2].map(|n| n * rows));
-        sizes.extend([24 * PARTS * 130 * 4, 3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
+        // The drafter borrows this one buffer for its eight-row attention.
+        sizes.push(8 * 24 * PARTS * 130 * 4);
+        sizes.extend([3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
         sizes.push(4);
         sizes.push(3 * rows * (2 * WIDTH + 72) * 4);
         sizes.extend([2 * rows * FRESH; 48]);
@@ -260,7 +262,8 @@ impl Graph {
             value: f(&[rows, KV])?,
             query: b(&[rows, 3072])?,
             relative: b(&[rows, 24 * 16])?,
-            scratch: f(&[rows, 24, PARTS, 130])?,
+            // Shared with the drafter's eight-row attention block.
+            scratch: f(&[8, 24, PARTS, 130])?,
             gated: f(&[rows, 3072])?,
             output: f(&[rows, WIDTH])?,
             scores: f(&[rows, shared.head_columns()?])?,
@@ -692,7 +695,7 @@ impl Graph {
             let query = Some("ffn_depth_query");
             self.depth(e, w, depth, &sources, bank, query, &["ffn_norm.weight"])?;
             let input = self.input(w, n, 0)?;
-            let raw = experts.rows(e, r, d, w, &input, &self.status, &self.output)?;
+            let raw = experts.rows(e, r, d, w, &input, &self.status)?;
             e.memory_barrier();
             live = free.pop().context("no free Inkling plane")?;
             let steer = self.steering.get(logical).and_then(Option::as_ref);

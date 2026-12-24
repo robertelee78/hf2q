@@ -659,9 +659,7 @@ impl Plan {
             pending: times(count, lane.undo_journals)?,
             // The embedding of the next row and other small host rows.
             depth_messages: times(4 * count, p(4 * W)?)?,
-            // Every row count is cached, even with one serving lane: a draft
-            // window can exercise 1..=8. The larger caches retain independent
-            // <=4-row groups as well as their own status root.
+            // Every target row count is cached, even with one serving lane.
             routing: (1..=graph::ROWS).try_fold(0, |total, rows| {
                 sum(&[total, graph_routing(rows, page, public)?])
             })?,
@@ -757,17 +755,12 @@ fn media_bytes(queue: usize, slots: usize, tokens: usize, page: u64) -> Result<u
 }
 
 pub(super) fn graph_routing(rows: usize, page: u64, public: bool) -> Result<u64> {
-    let mut total = if rows > graph::LANES { round(4, page)? } else { 0 };
-    for first in (0..rows).step_by(graph::LANES) {
-        let rows = (rows - first).min(graph::LANES) as u64;
-        let group = if public {
-            public_routing(rows, page)?.0
-        } else {
-            times(rows, sum(&[routing(page)?, round(NV_W2, page)?])?)?
-        };
-        total = sum(&[total, group])?;
+    let rows = rows as u64;
+    if public {
+        Ok(public_routing(rows, page)?.0)
+    } else {
+        times(rows, sum(&[routing(page)?, round(NV_W2, page)?])?)
     }
-    Ok(total)
 }
 
 // Public MoE retains nine F32/U32 planes and two pooled schedule roots,
