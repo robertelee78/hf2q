@@ -140,15 +140,13 @@ struct Family {
     permissions: &'static [(GlpHookPoint, GlpMode, Layout, Index)],
 }
 
-pub(super) const FLASH1214_REVISION: &str = "1589ebaad349c28fa53ee02584ff0b48c1728522";
-
 // ADR-066 B2 adr066-reference-inventory.json and B3
 // adr066-oracle-calibration-summary.json. B3's reduced hidden=1024 fixture
 // is not the official checkpoint. F1 must still prove actual hook placement.
 const V41: Family = Family {
     architecture: "deepseek41",
     repository: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-    revision: FLASH1214_REVISION,
+    revision: "1589ebaad349c28fa53ee02584ff0b48c1728522",
     source_sha256: "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
     oracle_sha256: "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
     layers: 40,
@@ -463,18 +461,6 @@ impl Envelope {
 
     pub fn alpha(&self) -> f32 {
         self.alpha
-    }
-
-    /// The warning for a file that names its model but not the revision `ours`.
-    pub(super) fn revision_warning(&self, ours: &str) -> Option<String> {
-        match self.checkpoint().revision.as_deref() {
-            None => Some("the file does not say which revision of the model it was made for, so its fit is unverified".into()),
-            Some(own) if own != ours => Some(format!(
-                "the file was made for revision {} of the model, hf2q knows {}; its fit is unverified",
-                &own[..12], &ours[..12]
-            )),
-            Some(_) => None,
-        }
     }
 
     /// Mix into target, draft, snapshot and recovery fingerprints alongside

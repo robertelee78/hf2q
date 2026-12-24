@@ -221,11 +221,11 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
     // Written by `hf2q calibrate`; only the engine's own reader knows the format.
     let native = geometry.architecture == "deepseek41" && super::flash1017::native_namespace(bytes)?;
     let mut private = Vec::new();
-    let mut unstated = None;
+    let mut other_revision = None;
     let (mut problems, made_for) = if native {
         match super::flash1017::read_native(bytes, None) {
             Ok(envelope) => {
-                unstated = envelope.revision_warning(super::envelope::FLASH1214_REVISION);
+                other_revision = finding.revision_warning(envelope.checkpoint().revision.as_deref());
                 (Vec::new(), envelope.checkpoint().names())
             }
             Err(error) => {
@@ -240,10 +240,18 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
             }
         }
     } else {
+        // Many published files state no revision, and a tested file needs no
+        // warning: the one for Qwen3.8 names an earlier commit of the model.
+        let tested = finding
+            .default()
+            .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)));
+        if let Some(own) = support::declared_revision(bytes)?.filter(|_| !tested) {
+            other_revision = finding.revision_warning(Some(&own));
+        }
         (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
     };
     let warning = match finding.admit(&made_for) {
-        Ok(warning) => warning.or(unstated),
+        Ok(warning) => warning.or(other_revision),
         Err(error) => {
             let named = [model_name(&made_for[0])];
             problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
@@ -342,7 +350,7 @@ pub(crate) fn load_inkling_glp(
     let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
     let warning = finding.admit(&envelope.checkpoint().names())?;
-    announce(&glp, &finding, warning.or(envelope.revision_warning(inkling2_loop::REVISION)));
+    announce(&glp, &finding, warning.or(finding.revision_warning(envelope.checkpoint().revision.as_deref())));
     Ok(envelope)
 }
 

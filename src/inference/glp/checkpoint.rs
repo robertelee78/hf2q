@@ -251,6 +251,23 @@ impl Finding {
         )))
     }
 
+    /// The warning for a file that names this model but not the revision hf2q
+    /// compares with. The weights often did not change between revisions.
+    pub fn revision_warning(&self, made_for: Option<&str>) -> Option<String> {
+        let (Identity::Matches(checkpoint) | Identity::Close(checkpoint)) = self.identity else {
+            return None;
+        };
+        match made_for {
+            None => Some("the file does not say which revision of the model it was made for, so its fit is unverified".into()),
+            Some(own) if own.eq_ignore_ascii_case(checkpoint.revision) => None,
+            Some(own) => Some(format!(
+                "the file was made for revision {own} of {}, hf2q knows {}; its fit is unverified",
+                checkpoint.name(),
+                checkpoint.revision
+            )),
+        }
+    }
+
     /// A graft is saved state computed by its donor's weights, so it is also
     /// refused when the donor is the reference and these weights differ from it.
     /// Differing from any other reference proves nothing.
