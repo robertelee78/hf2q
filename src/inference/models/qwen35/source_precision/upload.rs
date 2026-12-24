@@ -218,7 +218,7 @@ fn observe_capacity(device: &MlxDevice) -> QwenSourceMetalCapacityV1 {
     system.refresh_memory();
     let metal = device.metal_device();
     QwenSourceMetalCapacityV1 {
-        host_available_bytes: system.available_memory(),
+        host_available_bytes: crate::core::hardware::available_memory_bytes(&system),
         metal_recommended_working_set_bytes: metal.recommended_max_working_set_size(),
         metal_current_allocated_bytes: metal.current_allocated_size() as u64,
         metal_max_buffer_bytes: metal.max_buffer_length() as u64,

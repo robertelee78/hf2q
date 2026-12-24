@@ -174,6 +174,51 @@ pub fn lookup_memory_bandwidth_gbs(chip_model: &str) -> f64 {
     }
 }
 
+/// Memory a load can take now. `system` must have its memory refreshed.
+///
+/// sysinfo leaves out the file cache that macOS lists as active. After a model
+/// was in use that is most of its file, although macOS gives those pages away
+/// as readily as free ones, so a restarted server saw many GiB too little.
+/// Inactive program memory counts only in sysinfo's number; the higher one holds.
+pub fn available_memory_bytes(system: &sysinfo::System) -> u64 {
+    system.available_memory().max(reclaimable_bytes().unwrap_or(0))
+}
+
+/// Free pages, the file cache and purgeable memory.
+#[cfg(target_os = "macos")]
+fn reclaimable_bytes() -> Option<u64> {
+    // Every call to mach_host_self takes one more reference to the port.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: the kernel writes at most `count` words into `stat`, a plain
+    // struct of counters; sysconf takes no pointers.
+    let (stat, page) = unsafe {
+        let mut stat: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT as libc::mach_msg_type_number_t;
+        #[allow(deprecated)]
+        let result = libc::host_statistics64(
+            *HOST.get_or_init(|| libc::mach_host_self()),
+            libc::HOST_VM_INFO64,
+            (&mut stat as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        );
+        if result != libc::KERN_SUCCESS {
+            return None;
+        }
+        (stat, u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).ok()?)
+    };
+    // Pages read ahead are both free and file cache.
+    let (free, cache) = (stat.free_count, stat.external_page_count);
+    let pages = u64::from(free.saturating_sub(stat.speculative_count))
+        + u64::from(cache)
+        + u64::from(stat.purgeable_count);
+    Some(pages * page)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reclaimable_bytes() -> Option<u64> {
+    None
+}
+
 /// Hardware profiler that detects the current machine's capabilities.
 pub struct HardwareProfiler;
 
@@ -189,7 +234,7 @@ impl HardwareProfiler {
         sys.refresh_all();
 
         let total_memory_bytes = sys.total_memory();
-        let available_memory_bytes = sys.available_memory();
+        let available_memory_bytes = available_memory_bytes(&sys);
 
         // Get CPU info
         let cpus = sys.cpus();
