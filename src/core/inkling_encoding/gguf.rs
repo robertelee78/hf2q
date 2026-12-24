@@ -299,6 +299,7 @@ impl InklingTokenizer {
                 spellings,
             },
             identity: hex::encode(identity.finalize()),
+            written: Default::default(),
         })
     }
 }

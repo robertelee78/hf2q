@@ -471,6 +471,21 @@ impl Archive {
         Ok(Self(Rc::new(disk)))
     }
 
+    /// The tokens of every saved conversation that this model can go on with.
+    pub(crate) fn conversations(&self, recovery: &Recovery, mut each: impl FnMut(&[u32])) {
+        let read = |e: &Entry| order::Kept::read(&self.0.open_entry(&e.name()).ok()?, e.bytes);
+        let mut entries = self.0.entries().unwrap_or_default();
+        entries.sort_by_key(|e| e.modified);
+        let kept: Vec<_> = entries.iter().map(read).collect();
+        for (kept, rank) in kept.iter().zip(order::ranks(&kept, None)) {
+            if let Some(kept) = kept.as_ref().filter(|_| rank == order::NEWEST) {
+                if let Some(ids) = kept.tokens(&recovery.identity) {
+                    each(&ids);
+                }
+            }
+        }
+    }
+
     pub(super) fn current(&self, saved: &Publication) -> bool {
         let Ok(file) = self.0.open_entry(&saved.name) else {
             return false;

@@ -5,6 +5,8 @@ use super::*;
 
 /// States just before the newest one, for a cancelled or changed message.
 const MARKS: usize = 2;
+/// The rank of the newest state of a conversation.
+pub(super) const NEWEST: u8 = 3;
 
 /// The conversation of a file, whichever model or GLP vector wrote it. This
 /// is a matter of order only; `load` authenticates what it reads.
@@ -77,6 +79,14 @@ impl Kept {
         Some(Self::new(owner, ids, binding))
     }
 
+    /// The tokens, if the model of `identity` wrote them.
+    pub(super) fn tokens(&self, identity: &[u8]) -> Option<Vec<u32>> {
+        let id = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        self.owner
+            .starts_with(identity)
+            .then(|| self.ids.chunks_exact(4).map(id).collect())
+    }
+
     /// The same conversation at a later point. Files with a different number
     /// of images cannot be compared by their pictures, only by their tokens.
     fn continues(&self, older: &Self) -> bool {
@@ -109,7 +119,7 @@ pub(super) fn ranks(files: &[Option<Kept>], new: Option<&Kept>) -> Vec<u8> {
     (0..files.len())
         .map(|i| match later[i] {
             _ if files[i].is_none() => 0,
-            0 => 3,
+            0 => NEWEST,
             n if n <= MARKS || first[i] => 2,
             _ => 1,
         })

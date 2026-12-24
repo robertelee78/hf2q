@@ -2,6 +2,7 @@ use super::{
     json, InklingTokenizer, ASSISTANT, CALL, END, EOS, IMAGE, PATCH, SYSTEM, TEXT, THINK, TOOL,
     USER, XML,
 };
+use crate::core::written::Before;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -237,6 +238,9 @@ pub struct Prompt {
     pub ids: Vec<u32>,
     pub images: Vec<Range<usize>>,
     calls: Calls,
+    /// For the tokens of earlier answers. None in a bridge, which does not
+    /// know what stands before it.
+    before: Option<Before>,
 }
 impl Prompt {
     pub fn call_count(&self) -> usize {
@@ -270,6 +274,7 @@ impl Prompt {
             ids: Vec::new(),
             images: Vec::new(),
             calls: self.calls,
+            before: None,
         };
         next.append(tok, messages, images, None)?;
         Ok(next)
@@ -287,7 +292,15 @@ impl Prompt {
             self.ids.extend(tok.ordinary(author)?);
         }
         self.ids.push(kind);
+        let start = self.ids.len();
         self.ids.extend(tok.ordinary(data)?);
+        if let (ASSISTANT, Some(before)) = (role, &mut self.before) {
+            let (rows, piece) = (&self.ids[before.end..start], &self.ids[start..]);
+            if let Some(ids) = tok.written.find(tok, before, rows, piece) {
+                self.ids.truncate(start);
+                self.ids.extend_from_slice(&ids);
+            }
+        }
         self.ids.push(END);
         Ok(())
     }
@@ -462,6 +475,7 @@ impl InklingTokenizer {
             ids: Vec::new(),
             images: Vec::new(),
             calls: Calls::default(),
+            before: Some(Default::default()),
         };
         if let Some(tools) = chat.tools.as_ref().filter(|v| !v.is_empty()) {
             let mut seen = HashSet::new();
