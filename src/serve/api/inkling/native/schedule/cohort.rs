@@ -2,9 +2,10 @@
 //! keeps its own sampler, pending token, delivery and rollback.
 use super::*;
 
+/// Guessed tokens that a conversation checks beside its next one.
 fn width(writing: usize) -> usize {
     if writing == 1 {
-        2
+        3
     } else {
         0
     }
