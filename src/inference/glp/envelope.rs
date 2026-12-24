@@ -204,7 +204,7 @@ impl std::fmt::Display for Unfit {
 
 impl std::error::Error for Unfit {}
 
-pub(super) fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
+fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
     fit.then_some(()).ok_or_else(|| Unfit(reason()).into())
 }
 
@@ -345,7 +345,25 @@ impl Envelope {
         public_weights: Option<&str>,
     ) -> Result<Self> {
         ensure!(target.hidden > 0, "zero GLP hidden width");
-        let (vector, checkpoint, coordinates) = GlpVector::read_envelope(bytes)?;
+        let published = match target.architecture {
+            inkling::ARCH => inkling::read_published(bytes)?,
+            _ => None,
+        };
+        let (vector, checkpoint, coordinates) = match published {
+            Some(vector) => (vector, CheckpointIdentity::default(), Some(Coordinates::inkling_visits())),
+            None if target.architecture == inkling::ARCH => {
+                // A standard file does not say how it numbers Inkling's 48 passes
+                // through 24 layers, and a guess could steer the wrong passes.
+                fits(super::flash1017::native_namespace(bytes)?, || {
+                    "this file is in the standard GLP format, which does not say how Inkling's repeated layers are numbered; \
+                     for Inkling use bare --glp, or a file made by `hf2q calibrate`"
+                        .into()
+                })?;
+                ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
+                GlpVector::read_envelope(bytes)?
+            }
+            None => GlpVector::read_envelope(bytes)?,
+        };
         let compatibility = if public_weights.is_some() {
             Compatibility::Undeclared
         } else {

@@ -3,6 +3,7 @@
 //! stream before the next visit's depth, restart or message-bank reads.
 use super::*;
 use crate::arch::entries::inkling2_loop::{VisitPlan, ENTRY, REPO, REVISION};
+use crate::inference::glp::standard::StandardGlp;
 use std::sync::LazyLock;
 
 pub(super) const ARCH: &str = ENTRY.arch;
@@ -21,6 +22,50 @@ static VISITS: LazyLock<[Visit; 48]> = LazyLock::new(|| {
         visit
     })
 });
+
+/// Published files do not say how they number the 48 passes. These are read the
+/// way the engine they were made for applies them; the hash names the file.
+struct Published {
+    sha256: &'static str,
+    hook_point: GlpHookPoint,
+    mode: GlpMode,
+    dose: f32,
+}
+
+const PUBLISHED: &[Published] = &[
+    // grenforcer/Kintsugi-Inkling-2-Mini-control-vector (Apache-2.0). Engine
+    // v1.0.2 de9d7a669, src/models/inkling2.cpp: `il` counts every pass from 0,
+    // and `build_cvec(cur, il)` goes right before `cb(cur, "l_out", il)`, after
+    // the experts' output joined the residual. `--cvec-mode project` at the
+    // card's 0.6 is `h -= 0.6 (h.v) v`; the directions have length 1.
+    Published {
+        sha256: "025f862925385fefeefc9cf6e1dbc48d04f5405bfa9d10f98ca6d7c4c47fd1cb",
+        hook_point: Residual,
+        mode: Project,
+        dose: 0.6,
+    },
+];
+
+/// Read such a file. `None` for any other: its numbering is unknown.
+pub(super) fn read_published(bytes: &[u8]) -> Result<Option<GlpVector>> {
+    let sha256 = hex::encode(Sha256::digest(bytes));
+    let Some(file) = PUBLISHED.iter().find(|file| file.sha256 == sha256) else {
+        return Ok(None);
+    };
+    let read = StandardGlp::from_bytes(bytes)?;
+    Ok(Some(GlpVector {
+        mode: file.mode,
+        hook_point: file.hook_point,
+        derived_at: Some(file.hook_point.as_str().into()),
+        alpha_default: file.dose,
+        rank: read.rank,
+        width: read.width,
+        layers: read.directions.into_iter().map(|row| (row.coordinate.layer, row.values)).collect(),
+        content_sha256: Some(read.content_sha256),
+        method: None,
+        base_model_name: None,
+    }))
+}
 
 pub(super) fn family() -> Family {
     Family {

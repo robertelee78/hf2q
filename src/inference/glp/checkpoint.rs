@@ -121,7 +121,14 @@ static CHECKPOINTS: [Checkpoint; 8] = [
         "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
         ["inkling2_loop"],
         "inkling-2-mini",
-        None
+        // Read the way its own engine applies it: `envelope_inkling.rs`.
+        Some(Default {
+            repository: "grenforcer/Kintsugi-Inkling-2-Mini-control-vector",
+            revision: "ec7e16f2a25b936702b719d80f1d57039a429162",
+            filename: "refusal-inkling2-late.gguf",
+            sha256: "025f862925385fefeefc9cf6e1dbc48d04f5405bfa9d10f98ca6d7c4c47fd1cb",
+            when_close: true,
+        })
     ),
     checkpoint!(
         "Qwen/Qwen3.8-27B",

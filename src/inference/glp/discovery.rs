@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
 
@@ -213,6 +213,14 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
     )))
 }
 
+/// The file bare `--glp` uses for this model. It needs no warning: the one for
+/// Qwen3.8 names an earlier commit, the one for Inkling names no model.
+fn is_tested(bytes: &[u8], finding: &Finding) -> bool {
+    finding
+        .default()
+        .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)))
+}
+
 /// Errors only when the bytes are not a GLP file at all.
 pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
     // Files `hf2q calibrate` wrote; only the engine's own reader knows the format.
@@ -246,19 +254,15 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
             (vec![reason], Vec::new())
         }
         Err(geometry) => {
-            // Many published files state no revision, and a tested file needs no
-            // warning: the one for Qwen3.8 names an earlier commit of the model.
-            let tested = finding
-                .default()
-                .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)));
-            if let Some(own) = support::declared_revision(bytes)?.filter(|_| !tested) {
+            // Many published files state no revision.
+            if let Some(own) = support::declared_revision(bytes)? {
                 other_revision = finding.revision_warning(Some(&own));
             }
             (support::problems(bytes, &geometry, &mut private)?, support::declared_base(bytes)?)
         }
     };
     let warning = match finding.admit(&made_for) {
-        Ok(warning) => warning.or(other_revision),
+        Ok(warning) => warning.or(other_revision).filter(|_| !is_tested(bytes, finding)),
         Err(error) => {
             let named = [model_name(&made_for[0])];
             problems.extend(finding.admit(&named).err().map(|public| public.to_string()));
@@ -356,8 +360,13 @@ pub(crate) fn load_inkling_glp(
     let glp = resolve(reference, &finding)?;
     let envelope = read_inkling_for(&glp.bytes, dose, weights)
         .with_context(|| format!("bind Inkling GLP modifier {}", glp.source))?;
-    let warning = finding.admit(&envelope.checkpoint().names())?;
-    announce(&glp, &finding, warning.or(finding.revision_warning(envelope.checkpoint().revision.as_deref())));
+    let warning = if is_tested(&glp.bytes, &finding) {
+        None
+    } else {
+        let checkpoint = envelope.checkpoint();
+        finding.admit(&checkpoint.names())?.or(finding.revision_warning(checkpoint.revision.as_deref()))
+    };
+    announce(&glp, &finding, warning);
     Ok(envelope)
 }
 
@@ -366,14 +375,6 @@ pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelo
 }
 
 fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> Result<Envelope> {
-    // Published files number Inkling's 48 passes through 24 layers in different
-    // ways and do not say which, so a guess could steer the wrong passes.
-    super::envelope::fits(super::flash1017::native_namespace(bytes)?, || {
-        "this file is in the standard GLP format, which does not say how Inkling's repeated layers are numbered; \
-         for Inkling hf2q runs files made by `hf2q calibrate`"
-            .into()
-    })?;
-    ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
         checkpoint: &checkpoint::named(inkling2_loop::REPO).identity(),
