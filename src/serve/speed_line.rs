@@ -63,7 +63,6 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
             "this machine has no usable DSpark drafter for it; to get one: hf download \
              unsloth/DeepSeek-V4.1-Flash-1214-GGUF dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"
         },
-        "drafter-unusable" => "its DSpark drafter cannot be used",
         "graft-not-qualified" => "--kv-graft runs without it",
         "kv-budget" => "--kv-cache-budget is too small for it",
         "pool-budget" => "HF2Q_POOL_BUDGET_BYTES is too small for it",

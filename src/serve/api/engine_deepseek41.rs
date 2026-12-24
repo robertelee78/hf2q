@@ -249,17 +249,6 @@ impl Deepseek41LoadedModel {
         ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
-        if prepared.draft.is_some() {
-            if let Err(error) = prepared.verify_companions() {
-                // Only an automatic drafter may be left out.
-                if !prepared.routes.automatic_draft() {
-                    return Err(error);
-                }
-                tracing::warn!("the DSpark drafter cannot be used: {error:#}");
-                prepared.without_draft("drafter-unusable")?;
-            }
-        }
-
         let model_id = gguf
             .metadata_string("general.name")
             .filter(|name| name.to_ascii_lowercase().contains("deepseek"))

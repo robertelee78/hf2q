@@ -1,32 +1,7 @@
-use super::super::dspark::{load_converted_b3, TokenMapIdentity};
+use super::super::dspark::load_converted_b3;
 use super::*;
 use crate::core::split_artifact::resolve_split_bundle;
-use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
-
-// Reconstruct the fixture vocabulary independently of both GGUF headers.
-fn token_map() -> TokenMapIdentity {
-    let lower: Vec<_> = ('a'..='z')
-        .map(|c| c.to_string())
-        .chain(('a'..='f').map(|c| format!("a{c}")))
-        .collect();
-    let words: Vec<_> = lower
-        .iter()
-        .cloned()
-        .chain(lower.iter().map(|w| w.to_uppercase()))
-        .collect();
-    let merges: Vec<_> = words
-        .iter()
-        .filter(|w| w.len() == 2)
-        .map(|w| format!("{} {}", &w[..1], &w[1..]))
-        .collect();
-    let digest = |bytes: Vec<u8>| hex::encode(Sha256::digest(bytes));
-    TokenMapIdentity {
-        tokens_sha256: digest(serde_json::to_vec(&words).unwrap()),
-        token_types_sha256: digest(serde_json::to_vec(&vec![1; 64]).unwrap()),
-        merges_sha256: digest(serde_json::to_vec(&merges).unwrap()),
-    }
-}
 
 pub(crate) fn fixture(
     root: &std::path::Path,
@@ -48,9 +23,6 @@ pub(crate) fn fixture(
         &target,
         &path,
         ctx.device().clone(),
-        token_map(),
-        12,
-        2,
     )?);
     let text = &bundle.manifest().text;
     let gguf = GgufFile::open(bundle.first_shard_path())?;

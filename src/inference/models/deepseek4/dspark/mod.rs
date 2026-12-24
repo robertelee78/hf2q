@@ -1,10 +1,9 @@
 //! Native loading boundary for the two pinned V4.1-1017 DSpark artifacts.
 //!
 //! This is not a forward graph or serving-admission route. The complete drafter
-//! directory and metadata are checked before mapping. Token-map hashes bind
-//! actual header contents, not self-declared hashes; neither they nor a matching
-//! architecture authenticate the weight payload. Artifact authentication belongs
-//! to the source/store verification boundary.
+//! directory and metadata are checked before mapping. A matching geometry does
+//! not authenticate the weight payload; that belongs to the source/store
+//! verification boundary.
 
 mod catalog;
 mod metadata;
@@ -21,7 +20,7 @@ use mlx_native::ops::quantized_matmul_ggml::GgmlType;
 use mlx_native::{MlxBuffer, MlxDevice, MlxError};
 use thiserror::Error;
 
-pub use metadata::{DsparkConfig, DsparkStorage, TokenMapIdentity};
+pub use metadata::{DsparkConfig, DsparkStorage};
 pub use target::{inspect_target, DsparkTargetWeights};
 
 pub(crate) use catalog::validate_ranges;
@@ -44,12 +43,6 @@ pub enum DsparkLoadError {
     },
     #[error("DSpark metadata {field}: expected {expected}, got {actual}")]
     Metadata {
-        field: String,
-        expected: String,
-        actual: String,
-    },
-    #[error("DSpark token map {field}: expected {expected}, got {actual}")]
-    TokenMap {
         field: String,
         expected: String,
         actual: String,
@@ -149,7 +142,6 @@ impl Tensor {
 pub struct DsparkWeights {
     config: DsparkConfig,
     storage: DsparkStorage,
-    token_map: TokenMapIdentity,
     tensors: HashMap<String, Tensor>,
     target: Arc<DsparkTargetWeights>,
     logical_bytes: u64,
@@ -182,9 +174,9 @@ impl DsparkWeights {
         device: MlxDevice,
         contract: &Contract,
     ) -> Result<Self, DsparkLoadError> {
-        let (storage, token_map) = validate_drafter(gguf, contract)?;
+        let storage = validate_drafter(gguf, contract)?;
         // All compatibility/catalog/storage checks precede ANY drafter mapping.
-        target.check_compatible(contract, &token_map, &device)?;
+        target.check_compatible(contract, &device)?;
         let specs = tensor_specs(&contract.config, storage);
         validate_catalog(gguf, &specs)?;
         validate_ranges(gguf, ArtifactRole::Drafter)?;
@@ -232,7 +224,6 @@ impl DsparkWeights {
         Ok(Self {
             config: contract.config.clone(),
             storage: DsparkStorage::Bf16,
-            token_map,
             tensors,
             target,
             logical_bytes,
@@ -298,9 +289,6 @@ impl DsparkWeights {
     pub fn storage(&self) -> DsparkStorage {
         self.storage
     }
-    pub fn token_map_identity(&self) -> &TokenMapIdentity {
-        &self.token_map
-    }
     pub fn logical_bytes(&self) -> u64 {
         self.logical_bytes
     }
@@ -330,7 +318,7 @@ impl DsparkWeights {
 /// The supported production contract is fixed, not inferred from `dflash`.
 pub fn inspect_drafter(gguf: &GgufFile) -> Result<(DsparkConfig, DsparkStorage), DsparkLoadError> {
     let contract = Contract::reference();
-    let (storage, _) = validate_drafter(gguf, &contract)?;
+    let storage = validate_drafter(gguf, &contract)?;
     validate_catalog(gguf, &tensor_specs(&contract.config, storage))?;
     validate_ranges(gguf, ArtifactRole::Drafter)?;
     Ok((contract.config, storage))
@@ -386,9 +374,6 @@ pub(crate) fn load_converted_b3(
     target_path: &Path,
     drafter_path: &Path,
     device: MlxDevice,
-    token_map: TokenMapIdentity,
-    merge_count: usize,
-    padding_token_id: usize,
 ) -> Result<DsparkWeights, DsparkLoadError> {
     let mut config = DsparkConfig::reference();
     config.context_length = 16;
@@ -405,9 +390,6 @@ pub(crate) fn load_converted_b3(
     let contract = Contract {
         config,
         target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
-        token_map,
-        merge_count,
-        padding_token_id,
     };
     let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
     let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;
