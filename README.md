@@ -316,7 +316,7 @@ space plus what the directory already holds; `--kv-persist-budget SIZE` sets
 your own limit. The start line shows it. The oldest conversations go first; one
 that alone exceeds the limit cannot be fully continued after a restart. The limit
 counts per model family, so two families in one directory can each reach it.
-The directory holds your conversations unencrypted.
+Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler. The directory holds your conversations unencrypted.
 
 To convert the official `Qwen/Qwen4-35B-A3B` yourself, give `hf2q convert` its
 local directory and a new output name:

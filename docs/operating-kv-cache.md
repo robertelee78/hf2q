@@ -100,7 +100,8 @@ The start line shows the limit in force:
 Saved conversations: /var/cache/hf2q/kv-persist, up to 64.0 GiB (default; change it with --kv-persist-budget)
 ```
 
-The limit counts per model family. The oldest conversations go first; one that
+Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler. For the
+others the limit counts per model family. The oldest conversations go first; one that
 alone exceeds the limit cannot be fully continued after a restart. When a save fails, for example on a
 full disk, serving continues in memory with one warning. The former
 `HF2Q_KV_PERSIST_BUDGET_BYTES` production readers are removed.
