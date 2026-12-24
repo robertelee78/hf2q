@@ -2,6 +2,7 @@
 //! extra: whatever goes wrong with it is reported and never stops the model.
 
 use super::*;
+use crate::core::bounded_file::StableRegularFile;
 
 /// The drafter's files. No index lists them; `weights` are the model's own.
 pub(super) fn records(
@@ -48,7 +49,21 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
             .finish(&mut |_| ())?;
         }
         let path = download_file(&repo, &plan.repository, &plan.revision, name, None)?;
-        verify_shard(&plan.repository, &plan.revision, &path, record)?;
+        if verify_shard(&plan.repository, &plan.revision, &path, record).is_err() {
+            // Gone from the cache, or the next try would find it again.
+            let actual = StableRegularFile::open_operator_path_exact(&path, record.bytes)
+                .ok()
+                .flatten()
+                .and_then(|mut file| file.sha256().ok().flatten())
+                .unwrap_or_default();
+            let removed = discard_corrupt_blob(&path, &actual);
+            return Err(DownloadError::DownloadFailed {
+                reason: format!(
+                    "`{name}` does not match the Hub's checksum{}",
+                    if removed { "; the damaged copy was removed from the cache" } else { "" }
+                ),
+            });
+        }
         bind_snapshot_parent(&mut folder, &path, name, &plan.revision)?;
     }
     let folder = folder.expect("at least one file");
