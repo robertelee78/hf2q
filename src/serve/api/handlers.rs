@@ -2170,11 +2170,24 @@ where
     // the already-cached prompt before its stable anchor. Preserve wrappers
     // from the first request so both plain and tool-bearing histories remain
     // append-only. An explicit caller value still wins.
-    let resolved_template_kwargs = resolve_api_template_kwargs(
+    let mut resolved_template_kwargs = resolve_api_template_kwargs(
         engine.registration(),
         req.chat_template_kwargs.as_ref(),
         reasoning_controls.effort,
     );
+    // Some clients send `enable_thinking: true` in the template arguments on
+    // every request, also when the same request turns thinking off. The
+    // request's own switch wins, as it does for Qwen4 and Inkling.
+    if let Some((kwargs, thinking)) = resolved_template_kwargs
+        .as_mut()
+        .zip(reasoning_controls.explicit_switch())
+    {
+        for key in ["enable_thinking", "thinking"] {
+            if let Some(value) = kwargs.get_mut(key) {
+                *value = thinking.into();
+            }
+        }
+    }
     let template_kwargs = resolved_template_kwargs.as_ref();
     let v41_options = v41
         .then(|| crate::serve::deepseek_encoding::v41_options(enable_thinking, template_kwargs))
