@@ -212,7 +212,9 @@ impl VisionEmbeddingCache {
                         return Err(error);
                     }
                 };
-            if resident_bytes <= self.byte_budget {
+            let served: usize =
+                state.entries.iter().filter(|e| serving.contains(&e.key)).map(|e| e.resident_bytes).sum();
+            if served.saturating_add(resident_bytes) <= self.byte_budget {
                 if let Some(position) = state.entries.iter().position(|entry| entry.key == key) {
                     if let Some(replaced) = state.entries.remove(position) {
                         state.resident_bytes =
@@ -231,15 +233,13 @@ impl VisionEmbeddingCache {
                     state.resident_bytes =
                         state.resident_bytes.saturating_sub(evicted.resident_bytes);
                 }
-                if state.resident_bytes.saturating_add(resident_bytes) <= self.byte_budget {
-                    state.entries.push_back(VisionEmbeddingCacheEntry {
-                        key,
-                        file: None,
-                        output: output.clone(),
-                        resident_bytes,
-                    });
-                    state.resident_bytes += resident_bytes;
-                }
+                state.entries.push_back(VisionEmbeddingCacheEntry {
+                    key,
+                    file: None,
+                    output: output.clone(),
+                    resident_bytes,
+                });
+                state.resident_bytes += resident_bytes;
             }
         }
         state.in_flight = None;
