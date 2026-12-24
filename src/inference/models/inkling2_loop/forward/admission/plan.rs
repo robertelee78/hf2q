@@ -469,13 +469,7 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Try the companion only after selecting the main model's geometry.
-    /// A refusal restores every changed owner, without a second reservation.
-    pub(super) fn try_drafter(
-        &mut self,
-        resources: Drafter,
-        check: impl FnOnce(&Self) -> Result<()>,
-    ) -> Result<Option<String>> {
+    pub(super) fn add_drafter(&mut self, resources: Drafter) -> Result<()> {
         let page = self.page;
         let p = |bytes| round(bytes, page);
         let vocab = super::super::VOCAB as u64;
@@ -510,33 +504,13 @@ impl Plan {
             scratch = sum(&[scratch, p(bytes)?])?;
             largest = largest.max(bytes);
         }
-        let previous = (
-            self.owners.weights, self.owners.target_kv, self.owners.scratch,
-            self.owners.staging, self.charge, self.largest_buffer,
-        );
-        // Compute all fallible arithmetic before mutating the selected plan.
-        let weights = sum(&[self.owners.weights, resources.weights])?;
-        let target_kv = sum(&[self.owners.target_kv, kv])?;
-        let scratch = sum(&[self.owners.scratch, scratch])?;
-        let staging = sum(&[self.owners.staging, resources.staging])?;
-        let charge = sum(&[
-            self.charge, resources.weights, kv,
-            scratch - self.owners.scratch, resources.staging,
-        ])?;
-        self.owners.weights = weights;
-        self.owners.target_kv = target_kv;
-        self.owners.scratch = scratch;
-        self.owners.staging = staging;
-        self.charge = charge;
+        self.charge = sum(&[self.charge, resources.weights, kv, scratch, resources.staging])?;
+        self.owners.weights = sum(&[self.owners.weights, resources.weights])?;
+        self.owners.target_kv = sum(&[self.owners.target_kv, kv])?;
+        self.owners.scratch = sum(&[self.owners.scratch, scratch])?;
+        self.owners.staging = sum(&[self.owners.staging, resources.staging])?;
         self.largest_buffer = self.largest_buffer.max(largest);
-        if let Err(error) = check(self) {
-            (
-                self.owners.weights, self.owners.target_kv, self.owners.scratch,
-                self.owners.staging, self.charge, self.largest_buffer,
-            ) = previous;
-            return Ok(Some(error.to_string()));
-        }
-        Ok(None)
+        Ok(())
     }
 
     pub(super) fn add_glp(&mut self) -> Result<()> {
