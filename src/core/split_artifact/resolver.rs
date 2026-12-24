@@ -145,17 +145,20 @@ pub(crate) fn resolve_split_bundle(
     manifest.validate()?;
     let generation = directories.last().expect("at least the manifest parent");
     for record in manifest.files() {
+        let extra = manifest.companions.iter().any(|extra| &extra.file == record);
         let member = match generation.open_file(&record.name) {
             Err(SplitArtifactError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound
-                    && manifest.companions.iter().any(|extra| &extra.file == record) =>
+                if source.kind() == std::io::ErrorKind::NotFound && extra =>
             {
                 // The model runs without it; `member` tells its user.
                 continue;
             }
             member => member?,
         };
-        member.check_record(record)?;
+        member.check_record(record).map_err(|error| {
+            let advice = if extra { "; delete it to start without it" } else { "" };
+            invalid(format!("{} is damaged ({error}){advice}", record.name))
+        })?;
         files.push(member);
     }
     let receipt = match receipt_record {
