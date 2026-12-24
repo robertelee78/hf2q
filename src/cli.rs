@@ -1327,7 +1327,7 @@ pub struct ChatArgs {
     pub glp: Option<PathBuf>,
 
     /// ADR-053: steering dose override for --glp. Defaults to the vector's
-    /// `glp.alpha_default` when present, else 1.0.
+    /// `glp.alpha_default` when present, else 1.0; the tested Inkling file uses 0.6.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 

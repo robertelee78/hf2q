@@ -46,7 +46,7 @@ export HF_HUB_CACHE=/path/on/large/disk
 Example error when disk space is insufficient:
 
 ```
-Error: Qwen3.5-MoE 35B requires ≥150 GB free in /home/user/.cache/huggingface/hub; found 80 GB. Free space or change --cache-dir.
+Error: Qwen3.5-MoE 35B requires ≥150 GB free in /home/user/.cache/huggingface/hub; found 80 GB, so 70 GB is missing. Free space or use another disk: --output for a converted model, HF_HUB_CACHE for downloads.
 ```
 
 ---

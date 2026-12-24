@@ -570,12 +570,12 @@ pub(super) fn grammar_runtime_for_request(
     let root = grammar
         .rule_id("root")
         .ok_or_else(|| anyhow::anyhow!("grammar has no root rule"))?;
-    anyhow::ensure!(
-        params.token_bytes.is_some(),
-        "grammar is present without its authoritative token byte table"
-    );
+    let table = params.token_bytes.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("grammar is present without its authoritative token byte table")
+    })?;
     let mut runtime = super::grammar::GrammarRuntime::new(grammar.clone(), root)
         .ok_or_else(|| anyhow::anyhow!("grammar runtime init failed"))?;
+    runtime.keep_masks(table);
     if let Some(lazy) = params.grammar_lazy.as_ref() {
         runtime
             .configure_public_lazy(lazy)
@@ -27288,6 +27288,9 @@ fn generate_gemma4_once_slot_aware(
                         .ok_or_else(|| anyhow::anyhow!("grammar has no root rule"))?;
                     let mut rt = super::grammar::GrammarRuntime::new(g.clone(), start_rule_id)
                         .ok_or_else(|| anyhow::anyhow!("grammar runtime init failed"))?;
+                    if let Some(table) = params.token_bytes.as_ref() {
+                        rt.keep_masks(table);
+                    }
                     arm_lazy_tool_grammar(
                         &mut rt,
                         params.grammar_kind,
@@ -28022,6 +28025,9 @@ fn generate_stream_gemma4_once_slot_aware(
                                     return;
                                 }
                             };
+                        if let Some(table) = params.token_bytes.as_ref() {
+                            rt.keep_masks(table);
+                        }
                         arm_lazy_tool_grammar(
                             &mut rt,
                             params.grammar_kind,
@@ -29206,6 +29212,9 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
                         .ok_or_else(|| anyhow::anyhow!("grammar has no root rule"))?;
                     let mut rt = super::grammar::GrammarRuntime::new(g.clone(), start_rule_id)
                         .ok_or_else(|| anyhow::anyhow!("grammar runtime init failed"))?;
+                    if let Some(table) = params.token_bytes.as_ref() {
+                        rt.keep_masks(table);
+                    }
                     arm_lazy_tool_grammar(
                         &mut rt,
                         params.grammar_kind,

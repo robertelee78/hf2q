@@ -32,10 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--kv-persist` has a disk limit now. Without `--kv-persist-budget`, hf2q keeps at most 64 GiB per model family, and at most half of the free space plus what the directory already holds. A larger directory is trimmed, older conversations first. `--kv-persist-budget 0` keeps everything.
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
+- Tool calls stay fast when a client sends sampling settings. On an M5 Ultra, one call that writes a file went from 15 to 103 tokens per second on Qwen 3.6 35B at temperature 0.7, from 19 to 57 on Gemma 4 26B, and from 36 to 90 on DeepSeek V4.1 with `top_p`.
 - Qwen4 picks sampled tokens faster, and picks the same ones as before. In an omp coding task on an M5 Ultra, one agent went from about 75 to 80 tokens per second and four agents together from about 138 to 155.
 - Qwen4 drafts read a small copy of the output matrix, which takes 219 MB more memory. On an M5 Ultra, one agent writes long answers 3 to 6% faster, with the same text.
 - Inkling writes about 2 ms faster per token once a conversation is longer than about 1,000 tokens: 13% less GPU time with one agent and 6% with four, on an M5 Ultra.
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
+- `--glp` works on downloaded Inkling 2 Mini files. Bare `--glp` uses a public control vector by grenforcer (Kintsugi, Apache-2.0) at strength 0.6. On an M5 Ultra, one agent is about 5% slower with it.
+- While a model starts, hf2q shows the stage and what it knows, and no longer prints "work unknown; ETA unknown".
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
 - A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
 - DeepSeek V4.1 files with another n-gram token map load now. They were refused before.
@@ -46,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On Gemma 4, a conversation with a picture failed with a server error (HTTP 500) after a tool call. Versions 0.1.29 to 0.1.39 have this fault.
 - Bare `--glp` no longer uses a file that happens to be named `auto` in the current folder.
+- When the disk is too small, converting a downloaded DeepSeek V4.1 source stops within seconds. Before, hf2q first read all 510 GB of the source and wrote the vision projector. For every model, the message now says how much space is missing, and it no longer suggests an option that `convert` does not have.
 - GGUF files made with a current llama.cpp load again. It writes every tensor shape with four dimensions, and hf2q refused such Qwen, Gemma 4 and Inkling files with a shape message. For DeepSeek V4.1 it skipped such a drafter.
 - Inkling 2 Mini files that llama.cpp requantized from the NVFP4 release to an ordinary type (Q6_K, Q4_K_M, ...) could load and write nonsense. They now answer correctly. Files converted by hf2q were not affected.
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.

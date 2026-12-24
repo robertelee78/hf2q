@@ -239,6 +239,7 @@ pub(super) fn prepare(
                 .ok_or_else(|| invalid("grammar", "missing root"))?;
             let mut runtime = GrammarRuntime::new(g, root)
                 .ok_or_else(|| invalid("grammar", "invalid initial state"))?;
+            runtime.keep_masks(&vocab.bytes);
             if let Some(lazy) = compiled.lazy.as_ref() {
                 runtime
                     .configure_public_lazy(lazy)
@@ -251,6 +252,11 @@ pub(super) fn prepare(
         req.tools
             .as_deref()
             .map(|defs| Tools::compile(defs, &choice, req.parallel_tool_calls.unwrap_or(false)))
+            .map(|tools| {
+                let mut tools = tools?;
+                tools.initial.keep_masks(&vocab.bytes);
+                Ok::<_, anyhow::Error>(tools)
+            })
             .transpose()
             .map_err(|e| ApiError::grammar_error_for("tools", e.to_string()))?
     } else {
