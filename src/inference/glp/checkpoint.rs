@@ -113,7 +113,16 @@ static CHECKPOINTS: [Checkpoint; 8] = [
         "c93e56b88723044caa5fb44d752795e41f7a0cc8",
         ["qwen4exp"],
         "qwen4-35b-a3b",
-        None
+        // omp coding tasks with thinking off and on, one agent and four, on
+        // the ggml-org Q4_K_M file. It gets two easy fact questions wrong that
+        // the plain model answers (ADR-066 R8).
+        Some(Default {
+            repository: "msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39",
+            revision: "d1a5dea6131c7b7766603cb7d9e406b2227bf9f6",
+            filename: "qwen4-perlayer-glp.gguf",
+            sha256: "601c1809d58cf3c95bf5170c631b389eb659171aaafbb65fd8057bf99ccc7f7e",
+            when_close: true,
+        })
     ),
     // Later commits have the same weights; the native GLP format names this one.
     checkpoint!(
