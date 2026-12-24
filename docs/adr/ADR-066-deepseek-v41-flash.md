@@ -3901,10 +3901,12 @@ Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cy
 | Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | on (client set to off, see below) | pass, 196 s | 4 of 4, 675 s |
 | same | on | pass, 156 s | 4 of 4, 618 s |
 | ggml-org Q4_K_M, steering at full speed (PR #1442) | on | pass, 63 s | 4 of 4, 116 s |
+| same, later build with PR #1449 | on | pass, 41 s | 4 of 4, 90 s |
+| same | off, with a client setting that really turns it off | pass, 23 s | 4 of 4, 55 s |
 
-omp 19.4.10 recognises the name Qwen3.8 and sends `enable_thinking: true` even when started with thinking off, and hf2q follows the request. So the first row is a second run with thinking on.
+omp 19.4.10 recognises the name Qwen3.8 and sends `enable_thinking: true` even when started with thinking off, and hf2q follows the request. So the first row is a second run with thinking on. The last row used `extraBody.chat_template_kwargs.enable_thinking: false` in omp's model settings; its 70 answers held no thinking, and every follow-up reused the cache.
 
-GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the last row had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
+GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the later rows had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
 
 Decode speed on Q4_K_M, three prompts: 88, 92 and 48 tokens/s without `--glp`, and 87, 84 and 41 with it. One draft round takes the same time in both; the steered answers accept fewer drafts.
 
