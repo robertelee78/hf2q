@@ -321,7 +321,7 @@ pub(crate) fn list_published(model_path: &Path) -> Result<()> {
                     format!("cannot be read: ask for access at https://huggingface.co/{repo}")
                 }
                 Err(error) => format!("cannot be read: {error}"),
-                Ok(bytes) if bytes.len() as u64 == MAX_BYTES => "too large to be a GLP file".into(),
+                Ok(bytes) if bytes.len() as u64 == MAX_BYTES => "not checked, it is larger than 16 MiB; to try it, name its URL with --glp".into(),
                 Ok(bytes) => match judge(&bytes, &model, &finding) {
                     Err(error) => format!("not a readable GLP file: {error:#}"),
                     Ok(Verdict { problems, private, .. }) if !problems.is_empty() => {
