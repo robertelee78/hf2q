@@ -59,7 +59,7 @@ impl Capacity {
         };
         Ok(Self {
             physical_bytes: system.total_memory(),
-            available_bytes: system.available_memory(),
+            available_bytes: crate::core::hardware::available_memory_bytes(&system),
             recommended_bytes,
             allocated_bytes,
             max_buffer_bytes,

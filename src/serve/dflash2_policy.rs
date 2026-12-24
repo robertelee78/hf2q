@@ -310,8 +310,8 @@ impl TargetFacts {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HostFacts {
     pub(crate) physical_bytes: u64,
-    /// Availability estimate captured before load, including reclaimable pages.
-    /// On macOS, sysinfo uses free + inactive + purgeable - compressor pages.
+    /// Availability estimate captured before load, including reclaimable pages
+    /// (`core::hardware::available_memory_bytes`).
     /// Outstanding commitments are still subtracted before admission.
     pub(crate) available_bytes: u64,
     /// The configured aggregate KV budget; zero when none is configured.
@@ -327,7 +327,7 @@ impl HostFacts {
         system.refresh_memory();
         Self {
             physical_bytes: system.total_memory(),
-            available_bytes: system.available_memory(),
+            available_bytes: crate::core::hardware::available_memory_bytes(&system),
             kv_budget_bytes: kv_budget_bytes.unwrap_or(0),
             resident_bytes,
         }

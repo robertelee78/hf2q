@@ -78,7 +78,11 @@ impl std::fmt::Display for TokenCount {
     }
 }
 
-fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usize) {
+fn report_geometry(
+    geometry: &admission::PublicGeometry,
+    requested_context: usize,
+    requested_slots: usize,
+) {
     let admission::PublicGeometry {
         capacity,
         slots,
@@ -114,6 +118,21 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
     let kv_limited = constraint
         .as_deref()
         .is_some_and(|text| text.contains("KV budget"));
+    let reduced = constraint.as_deref().map_or(String::new(), |text| {
+        let why = if kv_limited {
+            "--kv-cache-budget allows"
+        } else if text.contains("maxBufferLength") {
+            "macOS allows in one piece"
+        } else if host_budget_bytes <= metal_budget_bytes {
+            "is free now"
+        } else {
+            "macOS lets the GPU use"
+        };
+        format!(
+            " Reduced from {requested_slots} slots with {} tokens each, which need more memory than {why}.",
+            TokenCount(requested_context)
+        )
+    });
     let advice = if *capacity >= requested_context {
         ""
     } else if kv_limited && *slots > 1 {
@@ -131,7 +150,7 @@ fn report_geometry(geometry: &admission::PublicGeometry, requested_context: usiz
         ""
     };
     eprintln!(
-        "Inkling: {slots} slots with {} tokens each, using {:.1} of {:.1} GB.{advice}{companion}",
+        "Inkling: {slots} slots with {} tokens each, using {:.1} of {:.1} GB.{reduced}{advice}{companion}",
         TokenCount(*capacity),
         *total_bytes as f64 / 1_000_000_000.0,
         budget as f64 / 1_000_000_000.0,
@@ -233,7 +252,7 @@ pub(crate) fn info_public(
         projector.as_ref(),
         automatic_projector,
     )?;
-    report_geometry(&geometry, context);
+    report_geometry(&geometry, context, slots);
     if let Some(found) = found_drafter {
         if let Some(reason) = &geometry.drafter_constraint {
             println!("Drafting: unavailable; {reason}");
@@ -333,7 +352,7 @@ pub(crate) fn serve_public(
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_geometry(&geometry, context);
+    report_geometry(&geometry, context, slots);
     drafter::attach(found_drafter, &geometry, &mut targets)?;
     let context = geometry.capacity;
     let slots = geometry.slots;
@@ -630,7 +649,7 @@ pub(crate) fn generate_public(mut args: cli::GenerateArgs, file: GgufFile) -> Re
         &weight_identity,
         vocab.tokenizer.semantic_identity(),
     )?;
-    report_geometry(&geometry, context);
+    report_geometry(&geometry, context, 1);
     drafter::attach(found_drafter, &geometry, &mut targets)?;
     if !companion_warning {
         report_companions(if tower.is_some() {
