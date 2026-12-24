@@ -556,15 +556,20 @@ impl Graph {
             );
         }
         self.status.as_mut_slice::<u32>()?[0] = 0;
-        let mut live = self.planes[0].as_mut_slice::<f32>()?.chunks_mut(WIDTH);
-        for pending in lanes.iter().filter_map(|lane| lane.pending.as_ref()) {
-            let proposals = pending.proposals.iter().map(|(_, live)| live);
-            for (to, from) in live
-                .by_ref()
-                .zip([&pending.live].into_iter().chain(proposals))
-            {
-                to.copy_from_slice(from);
-            }
+        let inputs = lanes
+            .iter()
+            .filter_map(|lane| lane.pending.as_ref())
+            .flat_map(|pending| {
+                [&pending.live]
+                    .into_iter()
+                    .chain(pending.proposals.iter().map(|(_, live)| live))
+            });
+        for (to, from) in self.planes[0]
+            .as_mut_slice::<f32>()?
+            .chunks_mut(WIDTH)
+            .zip(inputs)
+        {
+            to.copy_from_slice(from);
         }
         if self.experts[n - 1].is_none() {
             self.experts[n - 1] = Some(moe::Scratch::allocate(d, n)?);
@@ -687,7 +692,7 @@ impl Graph {
             let query = Some("ffn_depth_query");
             self.depth(e, w, depth, &sources, bank, query, &["ffn_norm.weight"])?;
             let input = self.input(w, n, 0)?;
-            let raw = experts.rows(e, r, d, w, &input, &self.status)?;
+            let raw = experts.rows(e, r, d, w, &input, &self.status, &self.output)?;
             e.memory_barrier();
             live = free.pop().context("no free Inkling plane")?;
             let steer = self.steering.get(logical).and_then(Option::as_ref);

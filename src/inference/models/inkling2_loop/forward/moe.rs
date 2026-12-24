@@ -9,6 +9,8 @@ pub(super) struct Scratch {
     public: Option<experts::public::Workspace>,
     rows: usize,
     status: MlxBuffer,
+    /// Independent writing groups retain their own expert results.
+    groups: Vec<Scratch>,
 }
 
 impl Scratch {
@@ -20,6 +22,7 @@ impl Scratch {
             public: None,
             rows,
             status: alloc(device, DType::U32, &[1])?,
+            groups: Vec::new(),
         })
     }
 
@@ -79,21 +82,55 @@ impl Scratch {
 
     /// Rows of the writing graph. Each has its own result, whatever the
     /// others are; the workspaces only know up to four sequences.
-    pub(super) fn rows(
-        &mut self,
+    pub(super) fn rows<'a>(
+        &'a mut self,
         e: &mut mlx_native::CommandEncoder,
         r: &mut KernelRegistry,
         d: &MlxDevice,
         w: &Weights,
         input: &MlxBuffer,
         status: &MlxBuffer,
-    ) -> Result<&MlxBuffer> {
-        let rows = self.rows as u32;
-        if rows > graph::LANES as u32 {
-            return Ok(self.encode(e, r, d, w, rows, &[rows], input, status)?);
+        output: &'a MlxBuffer,
+    ) -> Result<&'a MlxBuffer> {
+        if self.rows <= graph::LANES {
+            let lanes = &[1; graph::LANES][..self.rows];
+            return Ok(self.encode(e, r, d, w, 1, lanes, input, status)?);
         }
-        let lanes = &[1; graph::LANES][..self.rows];
-        Ok(self.encode(e, r, d, w, 1, lanes, input, status)?)
+        if self.groups.is_empty() {
+            let groups = (0..self.rows)
+                .step_by(graph::LANES)
+                .map(|first| Self::allocate(d, (self.rows - first).min(graph::LANES)))
+                .collect::<Result<Vec<_>>>()?;
+            r.try_register_source(
+                "offset_copy_f32",
+                mlx_native::ops::copy::COPY_SHADER_SOURCE,
+            )?;
+            self.groups = groups;
+        }
+        let row_bytes = WIDTH * if w.narrow() { 2 } else { 4 };
+        for (i, group) in self.groups.iter_mut().enumerate() {
+            let first = i * graph::LANES;
+            let n = group.rows;
+            let input = input
+                .slice_view((first * row_bytes) as u64, n * WIDTH)
+                .with_shape(vec![n, WIDTH])?;
+            let lanes = &[1; graph::LANES][..n];
+            let raw = group.encode(e, r, d, w, 1, lanes, &input, status)?;
+            e.memory_barrier();
+            // Reuse the graph's completed attention output as the contiguous
+            // expert plane; no extra result allocation or host copy is needed.
+            mlx_native::ops::copy::dispatch_copy_f32(
+                e,
+                r,
+                d.metal_device(),
+                raw,
+                output,
+                0,
+                first * WIDTH,
+                n * WIDTH,
+            )?;
+        }
+        Ok(output)
     }
 }
 
