@@ -117,7 +117,7 @@ pub(super) enum Schedule {
 impl Schedule {
     // Inside the G3 checksum. Earlier prompt images omitted geometry and
     // are cold misses; the unscoped G3 image format does not change.
-    fn scope(self, key: Key) -> [u8; 28] {
+    fn scope(self, key: &Key) -> [u8; 28] {
         let (mode, rows, slots) = match self {
             Self::Serial { rows } => (0, rows, 1),
             Self::Inflight { rows, slots } => (1, rows, slots),
@@ -160,7 +160,7 @@ pub(super) fn persist(
     budget: u64,
 ) -> Result<()> {
     ensure!(!turn.restore_only, "cannot persist a suspended prompt");
-    ensure!(turn.key.vision.is_none(), "image prompts are memory-only");
+    ensure!(turn.key.pictures.is_empty(), "image prompts are memory-only");
     ensure!(
         cache.fingerprint == turn.key.fingerprint,
         "foreign Flash-1017 prompt"
@@ -171,7 +171,7 @@ pub(super) fn persist(
         file: temp.as_file_mut(),
         left: if budget == 0 { u64::MAX } else { budget },
     };
-    cache.write_scoped_image(writer, &schedule.scope(turn.key), Some(&turn.prompt))?;
+    cache.write_scoped_image(writer, &schedule.scope(&turn.key), Some(&turn.prompt))?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -195,11 +195,11 @@ pub(super) fn resume(
     cache: &mut Cache,
     path: &Path,
     input: &[u32],
-    key: Key,
+    key: &Key,
     schedule: Schedule,
 ) -> Result<Option<PrefixSource>> {
     // The on-disk text scope cannot authenticate image content.
-    if key.vision.is_some() {
+    if !key.pictures.is_empty() {
         return Ok(None);
     }
     let mapped = match map(path) {

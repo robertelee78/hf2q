@@ -28,6 +28,16 @@ fn overwritten(rows: usize, width: usize, at: usize, until: usize) -> [Range<usi
 }
 
 impl Slot {
+    /// Zero the cells that a dropped [at, until) appended. Wide attention
+    /// reads whole blocks, and a zero weight does not hide a NaN beyond the end.
+    pub(in super::super) fn clear(&mut self, at: usize, until: usize) -> Result<()> {
+        let rows = self.capacity();
+        for plane in [&mut self.keys, &mut self.values] {
+            plane.as_logical_mut_slice::<u16>()?[at.min(rows) * KV..until.min(rows) * KV].fill(0);
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn overwritten(&self, at: usize, until: usize) -> [[Range<usize>; 2]; 6] {
         let k = KV;
         let kv = overwritten(self.capacity(), k, at, until);

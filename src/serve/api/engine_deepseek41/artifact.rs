@@ -32,7 +32,7 @@ use crate::inference::{
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
         residency::{added_bytes, replaced},
-        resource_admission::is_v41_elementwise,
+        resource_admission::{is_v41_elementwise, ScratchEnvelope},
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
     },
@@ -355,13 +355,13 @@ impl Prepared {
         Ok(plan)
     }
 
-    pub(crate) fn vision_summary(&self, slots: u32) -> Option<String> {
+    pub(crate) fn vision_summary(&self, envelope: &ScratchEnvelope) -> Option<String> {
         let vision = self.vision.as_ref()?;
         Some(format!(
             "deepseek41v enabled; projector {} ({} resident bytes; {} scratch bytes)",
             vision.path().display(),
             vision.resident_bytes,
-            vision_admission::scratch_bytes(slots)
+            vision_admission::scratch_bytes(envelope.slots, envelope.prefill_rows)
         ))
     }
 

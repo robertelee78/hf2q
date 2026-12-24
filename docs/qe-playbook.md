@@ -227,8 +227,9 @@ and returning to baseline; through chat, the API, and omp; on Qwen
 3.5/3.6/3.8 and DeepSeek-V4 where the docs claim support.
 
 Expected, not findings: a GLP bind refusal for a mismatched checkpoint, site,
-or width; bare `--glp` stopping on a fine-tune or a model without a tested file; chat GCD/GLP flags having no
-effect on a chat attached with `--url`.
+or width; bare `--glp` stopping on a changed model or one without a tested file,
+and naming the tested file on a close one; chat GCD/GLP flags having no effect
+on a chat attached with `--url`.
 
 ## Record template
 

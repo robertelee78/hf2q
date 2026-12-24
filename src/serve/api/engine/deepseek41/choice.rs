@@ -70,7 +70,7 @@ impl Worker {
         let mut waiting = Vec::with_capacity(self.slots.len());
         for (i, lane) in self.slots.iter().enumerate() {
             let Some(slot) = lane else { continue };
-            if slot.params.vision_fingerprint.is_some() {
+            if !slot.params.pictures.is_empty() {
                 return;
             }
             if slot.token.is_none() {
@@ -106,7 +106,7 @@ impl Worker {
         let mut q = Queue::default();
         for (i, lane) in self.slots.iter().enumerate() {
             let Some(slot) = lane else { continue };
-            q.vision |= slot.params.vision_fingerprint.is_some();
+            q.vision |= !slot.params.pictures.is_empty();
             if slot.token.is_some() {
                 q.live += 1;
             } else {

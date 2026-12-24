@@ -199,8 +199,10 @@ fn resolve_default(finding: &Finding, hub: &mut LiveHub) -> Result<Glp> {
     if let Some((checkpoint, default)) = finding.default() {
         return resolve_pinned(checkpoint.name(), default, hub);
     }
-    if let Identity::Matches(checkpoint) = finding.identity {
-        bail!(Public(format!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name())));
+    if let Identity::Matches(checkpoint) | Identity::Close(checkpoint) = finding.identity {
+        if checkpoint.glp.is_none() {
+            bail!(Public(format!("hf2q has no tested GLP file for {} yet; {NAME_ONE}", checkpoint.name())));
+        }
     }
     let tested = finding.nearest.and_then(|near| Some((near.name(), near.glp.as_ref()?)));
     bail!(Public(format!(
