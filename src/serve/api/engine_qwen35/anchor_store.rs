@@ -683,7 +683,7 @@ impl Qwen35AnchorStore {
             use crate::serve::api::engine::restart_points::least_useful;
             // Until the pending prompt is complete, a cancelled request goes
             // back to the newest committed one. The end of the first prompt
-            // goes last: early changes and agents with the same system prompt
+            // goes last: early changes and conversations that begin with it
             // start from it.
             let newest = self.pending.as_ref().and(self.committed.len().checked_sub(1));
             let first = self.committed.iter().rposition(|a| a.request == self.committed[0].request);
