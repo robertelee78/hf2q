@@ -224,8 +224,14 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
         match super::flash1017::read_native(bytes, None) {
             Ok(envelope) => (Vec::new(), envelope.checkpoint().names()),
             Err(error) => {
-                private.push(format!("{error:#}"));
-                (vec![support::MALFORMED.into()], Vec::new())
+                let reason = match error.downcast_ref::<super::envelope::Unfit>() {
+                    Some(unfit) => unfit.to_string(),
+                    None => {
+                        private.push(format!("{error:#}"));
+                        support::MALFORMED.into()
+                    }
+                };
+                (vec![reason], Vec::new())
             }
         }
     } else {
