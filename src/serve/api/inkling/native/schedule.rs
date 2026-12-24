@@ -316,10 +316,18 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             })
             .map_err(|e| anyhow::anyhow!("Inkling admission failed: {e:?}"))?;
         let handle = slot.handle.context("no free Inkling slot")?;
-        let lane = &mut self.lanes[handle.slot_id.0 as usize];
-        let (target, recovery) = lane.idle.take().context("Inkling occupied slot")?;
-        let execution =
-            recovery.resume_media(target, job.session.as_deref(), &job.req.prompt, &images)?;
+        let lane = handle.slot_id.0 as usize;
+        let idle = self.lanes[lane].idle.take();
+        let (target, recovery) = idle.context("Inkling occupied slot")?;
+        let others = self.lanes.iter().filter_map(|l| l.idle.as_ref());
+        let others: Vec<_> = others.map(|(t, r)| (&**t, &**r)).collect();
+        let execution = recovery.resume_media(
+            target,
+            job.session.as_deref(),
+            &job.req.prompt,
+            &images,
+            &others,
+        )?;
         let cached = execution.cached();
         if let Some(ui) = &job.delivery.ui {
             ui.assign_slot(handle.slot_id.0);
@@ -339,7 +347,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             recovery: Some(execution.receipt()),
         }
         .record(self.trace)?;
-        lane.active = Some((
+        self.lanes[lane].active = Some((
             Active {
                 handle,
                 decoder: decode::Decode::new(&job.req, self.vocab),
@@ -420,6 +428,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
+                    execution.before_text()?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;

@@ -2621,12 +2621,11 @@ impl MlxModelWeights {
 
         // ADR-040 §25 iter-L — fuse lm_head into the body's CB pipeline (one
         // commit_and_wait instead of two; lm_head encode overlaps the body GPU).
-        // DEFAULT-ON (opt out HF2Q_FUSE_LMHEAD=0); chunked path only, Q6_K head, not under the
+        // DEFAULT-ON (opt out HF2Q_FUSE_LMHEAD=0); chunked path only, not under the
         // cksum/catsplit debug paths (they own session lifetime, already excluded
         // from cb_chunks>=2 above — re-asserted here for clarity).
         let fuse_lmhead = cb_chunks >= 2
             && std::env::var("HF2Q_FUSE_LMHEAD").as_deref() != Ok("0")
-            && self.resolved_lm_head().info.ggml_dtype == mlx_native::GgmlType::Q6_K
             && !cksum_on
             && !*catsplit::ENABLED;
 
@@ -2661,7 +2660,7 @@ impl MlxModelWeights {
                     layer_idx += 1;
                 }
                 if layer_idx >= num_layers {
-                    // §25 iter-L: append lm_head (final-norm + Q6_K matmul + softcap)
+                    // §25 iter-L: append lm_head (final-norm + native matmul + softcap)
                     // into THIS session as the final pipeline chunk, reading
                     // bufs.hidden directly (the last layer wrote it into this same
                     // session's tracker, so the first head barrier orders it). One

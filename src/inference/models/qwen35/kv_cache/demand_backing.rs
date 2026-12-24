@@ -7,6 +7,13 @@ use mlx_native::metal::foreign_types::ForeignType;
 pub(super) const INITIAL_ROWS: u32 = 16_384;
 pub(super) fn initial_rows(logical: u32) -> u32 { logical.min(INITIAL_ROWS) }
 
+/// What a client is told when `--kv-cache-budget` stops a conversation.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("this conversation needs the K/V cache of all slots to grow to {} GiB and --kv-cache-budget allows {:.1} GiB; \
+    raise it, lower --max-slots, or start a new conversation",
+    .needed.div_ceil(1 << 30), *.budget as f64 / (1u64 << 30) as f64)]
+pub(crate) struct KvBudgetExceeded { needed: usize, budget: usize }
+
 #[cfg(test)]
 thread_local! {
     static FAIL_BEFORE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -132,6 +139,20 @@ impl HybridKvCache {
         self.grow_fa_backing(next, |plan| plan.allocate(&device))
     }
 
+    /// Whether the K/V grant has room for a slot of `rows` rows.
+    pub(crate) fn fa_backing_fits(&self, rows: usize) -> bool {
+        let Ok(next) = next_rows(self.fa_backing_rows, self.max_seq_len, rows) else {
+            return false;
+        };
+        let Some(budget) = self.fa_allocation_budget.filter(|_| next != self.fa_backing_rows) else {
+            return true;
+        };
+        let now: usize = self.full_attn.iter().chain(self.mtp_slot.iter())
+            .flat_map(roots).map(|root| root.byte_len()).sum();
+        let grown = now as u128 * next as u128 / self.fa_backing_rows.max(1) as u128;
+        self.fa_allocation_charge as u128 + grown <= budget as u128
+    }
+
     fn grow_fa_backing(
         &mut self, next: u32, mut allocate: impl FnMut(&BufferPlan) -> Result<MlxBuffer>,
     ) -> Result<()> {
@@ -175,8 +196,7 @@ impl HybridKvCache {
         let overlap_charge = self.fa_allocation_charge.checked_add(new_bytes)
             .context("FA growth lifetime allocation charge overflow")?;
         if let Some(budget) = self.fa_allocation_budget {
-            anyhow::ensure!(overlap_charge <= budget,
-                "FA growth lifetime requested charge {overlap_charge} exceeds unchanged KV grant {budget}");
+            anyhow::ensure!(overlap_charge <= budget, KvBudgetExceeded { needed: overlap_charge, budget });
         }
         let mut replacements = Vec::new();
         replacements.try_reserve_exact(plans.len())?;

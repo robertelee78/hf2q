@@ -176,13 +176,43 @@ impl Recovery {
         let (_, _, _, held) = self.lookup(t, session, ids, |i, stamp| {
             images.get(i).is_some_and(|span| stamp.matches(span))
         });
+        // Another conversation gets the emptiest lane, and a copy.
+        let own = self
+            .shared(t, session, ids, |i, stamp| {
+                images.get(i).is_some_and(|span| stamp.matches(span))
+            })
+            .is_none();
         (
-            held.min(ids.len().saturating_sub(1)),
+            if own {
+                held.min(ids.len().saturating_sub(1))
+            } else {
+                0
+            },
             self.committed.as_ref().is_none_or(|ledger| {
                 !ledger.current(t)
                     && (!Rc::ptr_eq(&ledger.lineage, &t.state.lineage) || ledger.anchor.is_none())
             }),
         )
+    }
+
+    /// The kept position before the point where a prompt leaves the first
+    /// prompt of this lane. It is then another conversation with the same
+    /// beginning, such as the system prompt, and both may go on.
+    pub(super) fn shared(
+        &self,
+        t: &Target<'_>,
+        session: Option<Namespace>,
+        ids: &[u32],
+        matches: impl Fn(usize, &Stamp) -> bool + Copy,
+    ) -> Option<&Anchor> {
+        let (source, _, _, held) = self.lookup(t, session, ids, matches);
+        let ledger = self.committed.as_ref()?;
+        let anchor = ledger.anchor.as_ref()?;
+        (source == Source::Ancestor
+            && held == anchor.position()
+            && !anchor.pre_marker
+            && ledger.input().common(ids, matches) < ledger.opening)
+            .then_some(anchor)
     }
 
     pub(super) fn lookup(

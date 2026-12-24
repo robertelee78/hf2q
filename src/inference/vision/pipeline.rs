@@ -63,6 +63,8 @@ pub struct VisionPipelineOutput {
 #[derive(Debug, Clone)]
 pub struct VisionEmbeddingCacheEntry {
     key: [u8; 32],
+    /// Digest of the picture file it was last made from.
+    file: Option<[u8; 32]>,
     output: VisionPipelineOutput,
     resident_bytes: usize,
 }
@@ -72,6 +74,14 @@ struct VisionEmbeddingCacheState {
     entries: VecDeque<VisionEmbeddingCacheEntry>,
     resident_bytes: usize,
     in_flight: Option<[u8; 32]>,
+}
+
+/// A picture of a request.
+#[derive(Debug, Clone)]
+pub enum Picture {
+    /// Its file was seen before: nothing is decoded again.
+    Known(VisionPipelineOutput),
+    New { file: [u8; 32], input: VisionInput },
 }
 
 /// Projector-local bounded cache and compute gate. Embedding payloads are
@@ -134,6 +144,25 @@ impl VisionEmbeddingCache {
         }
     }
 
+    /// What was computed from this same picture file, if it is still held.
+    pub fn of_file(&self, file: &[u8; 32]) -> Option<VisionPipelineOutput> {
+        let mut state = self.state.lock().ok()?;
+        let position = state.entries.iter().position(|entry| entry.file.as_ref() == Some(file))?;
+        let hit = state.entries.remove(position)?;
+        let mut output = hit.output.clone();
+        output.forward_ms = 0;
+        state.entries.push_back(hit);
+        Some(output)
+    }
+
+    fn remember_file(&self, key: [u8; 32], file: [u8; 32]) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(entry) = state.entries.iter_mut().find(|entry| entry.key == key) {
+                entry.file = Some(file);
+            }
+        }
+    }
+
     fn complete(&self, key: [u8; 32], output: Option<&VisionPipelineOutput>) -> Result<()> {
         let mut state = self
             .state
@@ -182,6 +211,7 @@ impl VisionEmbeddingCache {
                 }
                 state.entries.push_back(VisionEmbeddingCacheEntry {
                     key,
+                    file: None,
                     output: output.clone(),
                     resident_bytes,
                 });
@@ -211,9 +241,11 @@ fn hash_u32(h: &mut Sha256, value: u32) {
 /// they do not affect inference. Variant tags and all shape/position fields
 /// are included so differently interpreted byte-identical buffers cannot
 /// alias.
-fn vision_input_cache_key(inputs: &[VisionInput], hidden_size: usize) -> [u8; 32] {
+fn vision_input_cache_key(projector: &str, inputs: &[VisionInput], hidden_size: usize) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"hf2q-vision-input-v1\0");
+    h.update(b"hf2q-vision-input-v2\0");
+    // A saved conversation must not come back with another projector.
+    h.update(projector);
     h.update((hidden_size as u64).to_le_bytes());
     h.update((inputs.len() as u64).to_le_bytes());
     for input in inputs {
@@ -280,15 +312,15 @@ impl VisionPipelineOutput {
 /// `LoadedMmproj` is expected to have been built by a load path that
 /// already rejected `ArchProfile::Unknown`.
 pub fn run_vit_forward(
-    preprocessed_inputs: &[VisionInput],
+    input: &VisionInput,
     mmproj: &LoadedMmproj,
     hidden_size: usize,
 ) -> Result<VisionPipelineOutput> {
-    run_vit_forward_cancellable(preprocessed_inputs, mmproj, hidden_size, None)
+    run_one_image(std::slice::from_ref(input), mmproj, hidden_size, None)
 }
 
 pub fn run_vit_forward_cancellable(
-    preprocessed_inputs: &[VisionInput],
+    pictures: Vec<Picture>,
     mmproj: &LoadedMmproj,
     hidden_size: usize,
     cancelled: Option<&AtomicBool>,
@@ -305,8 +337,18 @@ pub fn run_vit_forward_cancellable(
         qwen3vl_image_grids: Vec::new(),
         forward_ms: 0,
     };
-    for input in preprocessed_inputs {
-        let one = run_one_image(std::slice::from_ref(input), mmproj, hidden_size, cancelled)?;
+    for picture in pictures {
+        let one = match picture {
+            Picture::Known(output) => output,
+            Picture::New { file, input } => {
+                let one =
+                    run_one_image(std::slice::from_ref(&input), mmproj, hidden_size, cancelled)?;
+                if let [key] = one.input_fingerprints[..] {
+                    mmproj.vision_cache.remember_file(key, file);
+                }
+                one
+            }
+        };
         all.input_fingerprints.extend(one.input_fingerprints);
         all.embeddings.extend(one.embeddings);
         all.per_row_floats = one.per_row_floats;
@@ -322,7 +364,7 @@ fn run_one_image(
     hidden_size: usize,
     cancelled: Option<&AtomicBool>,
 ) -> Result<VisionPipelineOutput> {
-    let cache_key = vision_input_cache_key(preprocessed_inputs, hidden_size);
+    let cache_key = vision_input_cache_key(&mmproj.artifact_sha256, preprocessed_inputs, hidden_size);
     if let Some(output) = mmproj.vision_cache.reserve_or_hit(cache_key, cancelled)? {
         tracing::info!(
             n_images = output.embeddings.len(),
@@ -592,8 +634,8 @@ mod tests {
         };
         b.source_label = "different-url-same-pixels".into();
         assert_eq!(
-            vision_input_cache_key(&[a], 16),
-            vision_input_cache_key(&[VisionInput::Siglip49(b)], 16)
+            vision_input_cache_key("", &[a], 16),
+            vision_input_cache_key("", &[VisionInput::Siglip49(b)], 16)
         );
     }
 
@@ -607,18 +649,18 @@ mod tests {
         };
         reshaped.pixel_w = Some(1);
         reshaped.pixel_h = Some(2);
-        let base_key = vision_input_cache_key(&[base.clone()], 16);
-        assert_ne!(base_key, vision_input_cache_key(&[changed], 16));
+        let base_key = vision_input_cache_key("", &[base.clone()], 16);
+        assert_ne!(base_key, vision_input_cache_key("", &[changed], 16));
         assert_ne!(
             base_key,
-            vision_input_cache_key(&[VisionInput::Siglip49(reshaped)], 16)
+            vision_input_cache_key("", &[VisionInput::Siglip49(reshaped)], 16)
         );
-        assert_ne!(base_key, vision_input_cache_key(&[base], 32));
+        assert_ne!(base_key, vision_input_cache_key("", &[base], 32));
     }
 
     #[test]
     fn vision_embedding_cache_key_separates_input_families_and_positions() {
-        let siglip_key = vision_input_cache_key(&[siglip(vec![1.0, 2.0])], 8);
+        let siglip_key = vision_input_cache_key("", &[siglip(vec![1.0, 2.0])], 8);
         let gemma = |pos_x| {
             VisionInput::Gemma4v(Gemma4vPreprocessedImage {
                 patches: vec![1.0, 2.0],
@@ -629,9 +671,9 @@ mod tests {
                 source_label: "ignored".into(),
             })
         };
-        let gemma_key = vision_input_cache_key(&[gemma(vec![0])], 8);
+        let gemma_key = vision_input_cache_key("", &[gemma(vec![0])], 8);
         assert_ne!(siglip_key, gemma_key);
-        assert_ne!(gemma_key, vision_input_cache_key(&[gemma(vec![1])], 8));
+        assert_ne!(gemma_key, vision_input_cache_key("", &[gemma(vec![1])], 8));
     }
 
     fn cached_output(key: [u8; 32], values: Vec<f32>) -> VisionPipelineOutput {

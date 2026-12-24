@@ -41,8 +41,10 @@ use crate::serve::api::engine_qwen35::{
         Qwen35Anchor as Qwen35PromptAnchor, Qwen35AnchorStore},
     Qwen35SpecPrefixBoundary,
 };
-use crate::inference::spec_decode::dflash2::runtime::DFlash2LaneCheckpoint;
+use crate::inference::spec_decode::dflash2::runtime::{DFlash2LaneCheckpoint, DFlash2Runtime};
 use crate::inference::vision::PromptPictures;
+use super::qwen35_saved::Qwen35Saver;
+use mlx_native::MlxDevice;
 use std::sync::Arc;
 
 const LOG_TARGET: &str = "hf2q::serve::api::engine_qwen35::slot_spill";
@@ -59,11 +61,11 @@ impl ResumePreference for Qwen35SlotPreference {
 
 /// One reclaimed conversation: its slot's cache state and its resume ledger.
 pub(super) struct Qwen35SlotSpill {
-    source_slot: u32,
-    kv: HybridKvSlotSpill,
-    retained: Qwen35RetainedPrefix,
-    anchor: Qwen35AnchorStore,
-    live_draft: Option<Arc<DFlash2LaneCheckpoint>>,
+    pub(super) source_slot: u32,
+    pub(super) kv: HybridKvSlotSpill,
+    pub(super) retained: Qwen35RetainedPrefix,
+    pub(super) anchor: Qwen35AnchorStore,
+    pub(super) live_draft: Option<Arc<DFlash2LaneCheckpoint>>,
 }
 
 pub(super) type Qwen35SlotSpillStore = SlotSpillStore<Qwen35SlotSpill>;
@@ -378,6 +380,54 @@ pub(super) fn spill_reclaimed_qwen35_slot(
         spill_qwen35_victim(kv, store, slot, retained, anchor, VictimSpill::Move, draft)?;
     }
     Ok(())
+}
+
+/// With `--kv-persist`: save the conversation that is about to leave `slot`,
+/// or that goes on in it and was not saved for long.
+pub(super) fn save_leaving(
+    saver: &Qwen35Saver, kv: &mut HybridKvCache, slot: SlotId,
+    retained: &mut Qwen35RetainedPrefix, anchor: &Qwen35AnchorStore,
+    prompt_tokens: &[u32], request_pictures: &PromptPictures, draft: DraftRestore<'_>,
+) -> anyhow::Result<()> {
+    if prompt_beside_retained(retained, prompt_tokens, request_pictures).starts_with(&retained.tokens)
+        && !saver.overdue(retained) {
+        return Ok(());
+    }
+    saver.finish(kv, slot, retained, anchor, draft)
+}
+
+/// With `--kv-persist`, before [`reclaim_qwen35_slot`]: put the conversation
+/// that the request continues among the spills if the disk has more of it than
+/// memory. The disk may be slow, so this is no GPU transaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lend_from_disk(
+    saver: &Qwen35Saver,
+    kv: &HybridKvCache,
+    store: &mut Qwen35SlotSpillStore,
+    slot: SlotId,
+    retained: &[Qwen35RetainedPrefix],
+    anchor: &Qwen35AnchorStore,
+    in_place: Option<Qwen35SlotPreference>,
+    prompt_tokens: &[u32],
+    request_pictures: &PromptPictures,
+    device: &MlxDevice,
+    runtime: Option<&DFlash2Runtime>,
+    require_paired: bool,
+) {
+    let in_place = in_place_for_route(slot, &retained[slot.0 as usize], anchor, prompt_tokens, request_pictures,
+        in_place, require_paired);
+    let spilled = best_spill_match(store, prompt_tokens, request_pictures, require_paired);
+    let cached = in_place.into_iter().chain(spilled.map(|(_, preference)| preference))
+        .map(|preference| preference.cached_tokens).max().unwrap_or(0);
+    let held: Vec<u64> = retained.iter().map(|r| r.saved.id())
+        .chain(store.newest_first().map(|(_, entry)| entry.payload.retained.saved.id()))
+        .collect();
+    let found = saver.load(kv, prompt_tokens, request_pictures, cached, require_paired, &held,
+        anchor, device, runtime);
+    if let Some(spill) = found {
+        let bytes = spill.kv.total_bytes() + ledger_bytes(&spill.retained, &spill.anchor);
+        store.lend(bytes as u64, spill);
+    }
 }
 
 /// Generation admission's reclaim step, run once the scheduler granted

@@ -9,15 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Gemma 4 files whose output matrix is not stored in Q6_K, such as Unsloth's UD-IQ2_XXS, answer about 5% faster with one agent and 9% faster with four. The output step no longer needs its own GPU command. The text is the same.
 - Qwen 3.6 mixture-of-experts files that keep small matrices in F32, such as Unsloth's UD-IQ2_M and bartowski's IQ1_M, answer 45-50% faster with one agent and about twice as fast with four, before drafting. hf2q converted those matrices to BF16 for every token; it now uses them as stored, which is also more exact, so text can differ from earlier versions.
 - One agent on a Qwen3.8 27B file decodes faster. A conversation that decodes alone no longer computes padding rows, and a lone drafting conversation checks its draft in 8 rows instead of 32. Text can differ at near-ties when another agent joins or leaves.
 - Qwen3.8 files that mix weight formats, as the common Q4_K_M and Unsloth files do, write faster with the drafter. On an M5 Ultra, one agent on the ggml-org Q4_K_M file went from 117 to 171 tokens per second.
 - When a picture turns drafting off for a conversation, hf2q now says so in one line.
 - DeepSeek V4.1: when another agent sends several pictures, a writing agent pauses for one picture at a time, not for all of them. On an M5 Ultra, the longest pause with three pictures went from 7 to 8 seconds down to 3.
 - Qwen mixture-of-experts files use the batched expert route with or without a drafter, so turning the drafter off no longer changes the router's rounding.
+- `--kv-persist PATH` now saves Qwen 3.5, 3.6 and 3.8 conversations with the default scheduler, so they continue after a restart. The first text of an 11,000-token conversation on Qwen3.8 27B then came after 0.7 seconds instead of 10.8 on an M5 Ultra. A conversation is written when it has been quiet for 2 seconds, about every ten minutes when it never is, and at a normal stop. What came after the last save is read again if hf2q is killed; after going back to an earlier message, the whole conversation is, until the next save. If the disk is too slow for the 30 seconds of a stop, one line says so. Another fine-tune of the same model, or another GLP file or dose, starts cold.
 - Bare `--glp` now works on Qwen3.8 27B files. It uses a pinned file that passed coding tasks with one and four agents.
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
+- Follow-up questions in a conversation with large pictures start sooner on Qwen3.5/3.6/3.8 and Gemma 4: a picture that was seen before is no longer decoded again each turn.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
 
 ### Fixed

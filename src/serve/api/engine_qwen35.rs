@@ -713,7 +713,11 @@ impl Qwen35LoadedModel {
                 // write-through path grew unbudgeted — 105 GB observed
                 // for a single ~100K-token agentic session.
                 let budget_bytes = opts.kv_persist_budget_bytes;
-                match crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor::new_with_budget(cache_dir.clone(), budget_bytes) {
+                // Two fine-tunes can share a name and a shape. A directory
+                // per weights keeps one from reading the other's state.
+                match crate::inference::models::qwen4exp::files::weights_identity(&gguf)
+                    .and_then(|weights| crate::serve::kv_persist::families::qwen35_disk_persistor::Qwen35DiskPersistor::for_weights(
+                        cache_dir, weights, budget_bytes)) {
                     Ok(p) => {
                         tracing::info!(
                             cache_dir = %cache_dir.display(),
@@ -2371,7 +2375,7 @@ pub(crate) fn glp_steering_params_hash(glp: Option<&crate::inference::glp::Bound
 /// for steering; the graft contributes its own section so either
 /// configuration change rebuilds the key. Unconfigured engines hash the
 /// same "none/none" pair and keep the v1 key shape.
-fn steering_and_graft_params_hash(
+pub(in crate::serve::api) fn steering_and_graft_params_hash(
     glp: Option<&crate::inference::glp::BoundGlp>,
     graft: Option<&crate::inference::graft::GraftBank>,
 ) -> u64 {

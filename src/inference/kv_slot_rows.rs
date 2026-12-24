@@ -100,6 +100,55 @@ pub(crate) fn read_rows(
     Ok(out)
 }
 
+/// Rows `rows` of every head of `slot_idx`, head-major, added to `out`.
+pub(crate) fn append_rows(
+    buffer: &MlxBuffer,
+    slot_idx: usize,
+    n_seqs: usize,
+    rows: std::ops::Range<usize>,
+    name: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let layout = SlotRows::of(buffer, n_seqs, name)?;
+    layout.spilled_len(rows.end, name)?;
+    let bytes = buffer
+        .as_slice::<u8>()
+        .with_context(|| format!("slot rows ({name}) as_slice"))?;
+    for head in 0..layout.heads {
+        let start = layout.head_start(slot_idx, head);
+        out.extend_from_slice(
+            &bytes[start + rows.start * layout.row_bytes..start + rows.end * layout.row_bytes],
+        );
+    }
+    Ok(())
+}
+
+/// Put [`append_rows`] output for `rows` in its place in [`read_rows`] output
+/// for `total` rows. Returns what follows it in `src`.
+pub(crate) fn place_rows<'a>(
+    src: &'a [u8],
+    buffer: &MlxBuffer,
+    n_seqs: usize,
+    rows: std::ops::Range<usize>,
+    total: usize,
+    name: &str,
+    out: &mut [u8],
+) -> Result<&'a [u8]> {
+    let layout = SlotRows::of(buffer, n_seqs, name)?;
+    let copy = rows.len() * layout.row_bytes;
+    anyhow::ensure!(
+        rows.end <= total
+            && src.len() >= layout.heads * copy
+            && out.len() == layout.heads * total * layout.row_bytes,
+        "slot rows ({name}): the saved rows do not fit this cache"
+    );
+    for head in 0..layout.heads {
+        let to = (head * total + rows.start) * layout.row_bytes;
+        out[to..to + copy].copy_from_slice(&src[head * copy..(head + 1) * copy]);
+    }
+    Ok(&src[layout.heads * copy..])
+}
+
 /// Write [`read_rows`] output for `rows` rows into `slot_idx`.
 pub(crate) fn write_rows(
     src: &[u8],

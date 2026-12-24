@@ -114,6 +114,8 @@ impl State {
         valid: usize,
         slots: &[Slot],
     ) -> Result<Self> {
+        // Not the context size: it follows the free memory of each start, and a
+        // saved conversation holds only the rows it used.
         let mut key = Sha256::new().chain_update(b"inkling2_loop/text/bf16-kv/f32-head/no-draft/");
         if let Some(plan) = &bank.glp {
             key.update(b"glp/v1\0");
@@ -129,7 +131,6 @@ impl State {
             )
             .chain_update([0])
             .chain_update(&bank.identity)
-            .chain_update(capacity.to_le_bytes())
             .chain_update(valid.to_le_bytes());
         for v in VisitPlan::reference().0 {
             for x in [v.physical, v.pass, v.cache_slot, u32::from(v.global)] {

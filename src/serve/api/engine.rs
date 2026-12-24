@@ -2092,6 +2092,8 @@ mod slot_spill;
 
 #[path = "engine/qwen35_slot_spill.rs"]
 mod qwen35_slot_spill;
+#[path = "engine/qwen35_saved.rs"]
+mod qwen35_saved;
 
 #[path = "engine/gemma4_slot_spill.rs"]
 mod gemma4_slot_spill;
@@ -4766,13 +4768,6 @@ impl Engine {
                         cause: e.to_string(),
                     });
                 }
-                // Only the serial engine reads or writes this store.
-                if q.disk_persistor.take().is_some() {
-                    tracing::warn!(
-                        "--kv-persist saves nothing for this model yet: conversations stay in \
-                         memory and are read again after a restart"
-                    );
-                }
                 let loaded = LoadedModel::Qwen35(q);
                 let engine = Self::spawn_inner_with_slot_aware(
                     loaded,
@@ -5996,6 +5991,12 @@ impl Engine {
                 break;
             }
             if Instant::now() >= deadline {
+                if crate::serve::kv_persist::conversations::unsaved() {
+                    tracing::warn!(
+                        "stopped before every conversation was saved to disk: the disk is too slow; \
+                         the rest is computed again after a restart"
+                    );
+                }
                 anyhow::bail!(
                     "engine_shutdown_timeout: worker did not stop within {:.3}s; process restart required",
                     grace.as_secs_f64()
@@ -11688,8 +11689,18 @@ fn slot_emit_token(reply: &mut SlotReply, tick: &TickOutcome) -> bool {
 /// `GenerationResult` over its oneshot; stream sends a `Done` event (unless
 /// the client already dropped). `gr` carries the final counts/finish_reason.
 fn slot_fire_done(reply: SlotReply, gr: Result<GenerationResult>, client_dropped: bool) {
+    // The client can act on this one, so it gets no internal names. Sending
+    // the request again does not help.
+    let over_budget = gr.as_ref().err().and_then(|error| {
+        error.downcast_ref::<crate::inference::models::qwen35::kv_cache::KvBudgetExceeded>()
+    });
+    let over_budget = over_budget.map(ToString::to_string);
     match reply {
         SlotReply::Unary(tx) => {
+            let gr = match over_budget {
+                Some(message) => Err(EngineRequestError::invalid_request(message).into_anyhow()),
+                None => gr,
+            };
             let _ = tx.send(gr);
         }
         SlotReply::Stream {
@@ -11742,6 +11753,7 @@ fn slot_fire_done(reply: SlotReply, gr: Result<GenerationResult>, client_dropped
                     });
                 }
                 Err(e) => {
+                    let e = over_budget.map_or(e, anyhow::Error::msg);
                     if let Some(tx) = admission {
                         let _ = tx.send(Err(e));
                         return;
@@ -17884,6 +17896,8 @@ pub(in crate::serve::api) struct Qwen35KvGuard<'a> {
     /// model. Stored as `Option` because `HybridKvCache` is move-only (no
     /// `Default`) so there is no placeholder to `mem::take` against.
     pub(in crate::serve::api) kv: Option<crate::inference::models::qwen35::kv_cache::HybridKvCache>,
+    /// `--kv-persist`.
+    pub(in crate::serve::api) saver: Option<qwen35_saved::Qwen35Saver>,
 }
 
 impl<'a> Qwen35KvGuard<'a> {
@@ -17899,10 +17913,51 @@ impl<'a> Qwen35KvGuard<'a> {
                  for Qwen35 SlotAware loop entry. C2d spawn-arm invariant violated."
             )
         })?;
+        // The directory of the serial engine tells where to save.
+        let saver = model.disk_persistor.take().and_then(|store| {
+            qwen35_saved::Qwen35Saver::open(&store, model, &kv)
+                .inspect_err(|error| tracing::warn!("--kv-persist saves nothing: {error:#}"))
+                .ok()
+        });
         Ok(Self {
             model,
             kv: Some(kv),
+            saver,
         })
+    }
+
+    /// Save a little of the idle slots; with `all`, without waiting for quiet.
+    fn save(
+        &mut self,
+        slots: &[Option<Qwen35Slot>],
+        retained: &mut [Qwen35RetainedPrefix],
+        anchors: &[Qwen35AnchorStore],
+        supervisor: &EngineSupervisor,
+        all: bool,
+    ) -> qwen35_saved::Save {
+        use qwen35_saved::Save;
+        let (Some(saver), Some(kv)) = (&self.saver, self.kv.as_mut()) else {
+            return Save::Done;
+        };
+        let mut left = Save::Done;
+        for i in (0..slots.len()).filter(|&i| slots[i].is_none()) {
+            let slot = SlotId(i as u32);
+            let qwen = &mut *self.model;
+            let result = supervised_gpu_call(supervisor, "Qwen35 conversation save", || {
+                qwen.model.with_gpu_cache_mut(|device, _| {
+                    let draft = qwen.dflash2.as_mut().map(|runtime| (device, runtime));
+                    saver.step(kv, slot, &mut retained[i], &anchors[i], draft, all)
+                })
+            });
+            match result {
+                Ok(save) => left = left.max(save),
+                Err(error) => tracing::warn!(slot = i, "conversation not saved to disk: {error:#}"),
+            }
+            if left == Save::More {
+                break;
+            }
+        }
+        left
     }
 }
 
@@ -18206,6 +18261,8 @@ pub(in crate::serve::api) struct Qwen35RetainedPrefix {
     pub(in crate::serve::api) draft_prefix: super::engine_qwen35::Qwen35DraftPrefix,
     /// The pictures these tokens hold.
     pub(in crate::serve::api) pictures: PromptPictures,
+    /// Where they are on disk, with `--kv-persist`.
+    pub(in crate::serve::api) saved: qwen35_saved::SavedRows,
 }
 
 impl std::ops::Deref for Qwen35RetainedPrefix {
@@ -18228,6 +18285,7 @@ impl Qwen35RetainedPrefix {
         self.spec = None;
         self.draft_prefix = super::engine_qwen35::Qwen35DraftPrefix::default();
         self.pictures = Default::default();
+        self.saved.reset();
     }
 }
 
@@ -19749,6 +19807,8 @@ fn run_slot_aware_qwen35(
             }
         }
 
+        let saving = guard.save(&slots, &mut retained_tokens, &prompt_anchors, &supervisor, false);
+
         // ── STEP ─────────────────────────────────────────────────────
         let step = match scheduler.step() {
             Ok(s) => s,
@@ -19809,6 +19869,15 @@ fn run_slot_aware_qwen35(
             SchedulerStep::Idle => {
                 if shutdown_requested {
                     continue;
+                }
+                // More waits for the disk: look for a request without sleeping on it.
+                match saving {
+                    qwen35_saved::Save::Done => {}
+                    qwen35_saved::Save::More => continue,
+                    qwen35_saved::Save::Later => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
                 }
                 match rx.blocking_recv() {
                     Some(r) => enqueue_slotaware_pending(
@@ -20015,6 +20084,14 @@ fn run_slot_aware_qwen35(
         }
     }
 
+    while supervisor.is_healthy()
+        && guard.save(&slots, &mut retained_tokens, &prompt_anchors, &supervisor, true)
+            == qwen35_saved::Save::More
+    {
+        while guard.saver.as_ref().is_some_and(qwen35_saved::Qwen35Saver::full) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     drop(guard);
     tracing::info!("Qwen35 SlotAware worker thread exited");
 }
@@ -20237,6 +20314,27 @@ fn admit_qwen35_slot(
     // spills that state first; a request whose own conversation was spilled
     // earlier and matches better than the granted slot gets it restored here
     // and then resumes exactly as it would have in its original slot.
+    if let Some(saver) = &guard.saver {
+        let kv = guard.kv.as_mut().expect("kv Some during Qwen35 admission");
+        let qwen = &mut *guard.model;
+        let slot_idx = handle.slot_id.0 as usize;
+        let saved = supervised_gpu_call(supervisor, "Qwen35 conversation save", || {
+            qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::save_leaving(
+                saver, kv, handle.slot_id, &mut retained_tokens[slot_idx], &prompt_anchors[slot_idx],
+                &prompt_tokens, &request_pictures,
+                qwen.dflash2.as_mut().map(|runtime| (device, runtime))))
+        });
+        if let Err(error) = saved {
+            tracing::warn!("conversation not saved to disk: {error:#}");
+        }
+        let lent = qwen.model.with_gpu_cache_mut(|device, _| Ok(qwen35_slot_spill::lend_from_disk(
+            saver, kv, slot_spills, handle.slot_id, retained_tokens, &prompt_anchors[slot_idx],
+            preferred.filter(|preference| preference.slot == handle.slot_id),
+            &prompt_tokens, &request_pictures, device, qwen.dflash2.as_ref(), require_paired)));
+        if let Err(error) = lent {
+            tracing::warn!("no saved conversation was looked for: {error:#}");
+        }
+    }
     let reclaim = match supervised_gpu_call(supervisor, "Qwen35 paired slot reclaim", || {
         let qwen = &mut *guard.model;
         qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::reclaim_qwen35_slot(
@@ -20282,6 +20380,7 @@ fn admit_qwen35_slot(
             return None;
         }
     };
+    slot_spills.end_loan();
     let selected_preference = reclaim.preference;
     let anchor_hit = selected_preference.is_some_and(|preference| preference.restore_prompt_anchor);
     let cached_tokens = selected_preference
@@ -21692,6 +21791,15 @@ fn embed_qwen35_inline(
     // #727: the conversation that held this slot is spilled, not lost.
     let spill = supervised_gpu_call(supervisor, "Qwen35 paired embedding reclaim", || {
         let qwen = &mut *guard.model;
+        if let Some(saver) = &guard.saver {
+            let kv = guard.kv.as_mut().expect("kv Some during loop");
+            let saved = qwen.model.with_gpu_cache_mut(|device, _| saver.finish(
+                kv, handle.slot_id, &mut retained_tokens[slot_idx], &prompt_anchors[slot_idx],
+                qwen.dflash2.as_mut().map(|runtime| (device, runtime))));
+            if let Err(error) = saved {
+                tracing::warn!("conversation not saved to disk: {error:#}");
+            }
+        }
         qwen.model.with_gpu_cache_mut(|device, _| qwen35_slot_spill::spill_reclaimed_qwen35_slot(
         guard.kv.as_ref().expect("kv Some during loop"),
         slot_spills,
