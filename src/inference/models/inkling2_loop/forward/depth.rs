@@ -162,7 +162,7 @@ impl Gate {
             mid: wide::padded(d, DType::F32, &[rows, 64])?,
             forget: alloc(d, DType::F32, &[rows, WIDTH])?,
             gain: alloc(d, DType::F32, &[rows, WIDTH])?,
-            result: alloc(d, DType::BF16, &[rows, WIDTH])?,
+            result: wide::padded(d, DType::BF16, &[rows, WIDTH])?,
             gated: false,
             status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })

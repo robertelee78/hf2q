@@ -178,10 +178,18 @@ impl Row {
     ) -> Result<()> {
         let rows = self.q.shape()[0];
         let widening = self.gated.slice_view(0, self.gated.element_count());
+        let wide = self.wide;
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            if wide && w.project_tile(cmd, r, d, name, streams[i], &flat)? {
+                return Ok(());
+            }
             w.project_input(cmd, r, d, name, streams[i], &flat, &widening)
-        })
+        })?;
+        if wide {
+            cmd.memory_barrier();
+        }
+        Ok(())
     }
 }
 

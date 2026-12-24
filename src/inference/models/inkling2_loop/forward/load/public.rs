@@ -23,6 +23,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 const ROWS: &str = include_str!("rows.metal");
+const TILE: &str = concat!(
+    include_str!("../../experts/registers.metal"),
+    include_str!("tile.metal")
+);
 
 pub(in super::super) struct Matrix {
     blocks: MlxBuffer,
@@ -201,6 +205,52 @@ impl Matrix {
             )?,
         }
         Ok(())
+    }
+
+    /// BF16 or F32 rows of a prompt tile, for a host whose wide kernels work.
+    /// Leaves the barrier to the caller. False if the storage has no such kernel.
+    pub(in super::super) fn tile(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        input: &MlxBuffer,
+        output: &MlxBuffer,
+    ) -> Result<bool> {
+        let rows = input.element_count() / self.columns;
+        let name = match (self.kind, input.dtype()) {
+            (GgmlType::Q8_0, DType::BF16) => "inkling_tile_q8_bfloat",
+            (GgmlType::Q8_0, DType::F32) => "inkling_tile_q8_float",
+            _ => return Ok(false),
+        };
+        ensure!(
+            input.element_count() == rows * self.columns
+                && output.dtype() == DType::F32
+                && output.element_count() == rows * self.rows,
+            "invalid public projection of a tile"
+        );
+        r.try_register_source(name, TILE)?;
+        let shape = [
+            rows.try_into()?,
+            self.rows.try_into()?,
+            u32::try_from(self.columns)?,
+        ];
+        e.encode_threadgroups_with_args(
+            r.get_pipeline(name, d.metal_device())?,
+            &[
+                (0, KernelArg::Bytes(bytemuck::cast_slice(&shape))),
+                (1, KernelArg::Buffer(input)),
+                (2, KernelArg::Buffer(&self.blocks)),
+                (3, KernelArg::Buffer(output)),
+            ],
+            mlx_native::metal::MTLSize::new(
+                self.rows.div_ceil(128) as u64,
+                rows.div_ceil(32) as u64,
+                1,
+            ),
+            mlx_native::metal::MTLSize::new(128, 1, 1),
+        );
+        Ok(true)
     }
 
     fn few_rows(
