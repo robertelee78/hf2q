@@ -165,12 +165,6 @@ fn refuses_wrong_pass_sharing_site_width_and_checkpoint_even_at_zero_dose() {
         &values[..2303],
         &checkpoint,
     );
-    let mut other = checkpoint.clone();
-    other.revision = Some("d".repeat(40));
-    // Even if the model and vector agree with each other, H must agree too.
-    refuse(&coords, key, WRITER, "add", &values, &other);
-    let meta = extended(&coords, &checkpoint, WRITER, "project", &values);
-    assert!(Envelope::read(&gguf(&meta, key, &values), &target(&other), None).is_err());
     assert!(Envelope::read(
         &legacy_vector(WRITER, "add", 2304),
         &target(&checkpoint),

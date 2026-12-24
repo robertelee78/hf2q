@@ -24,14 +24,17 @@ pub(crate) const LANES: usize = 4;
 const PLANES: usize = 8;
 /// Parts of a long attention, as in the shader.
 const PARTS: usize = 128;
+/// Groups that score the keys of one head in a local window, as in the shader.
+const SHARES: usize = 16;
 const KV: usize = 1024;
 /// Visits per command buffer, so that the GPU starts while the rest is encoded.
 const SEND: usize = 6;
 
-const KERNELS: [(&str, u64); 11] = [
+const KERNELS: [(&str, u64); 12] = [
     ("inkling_graph_depth", 256),
     ("inkling_graph_query", 32),
     ("inkling_graph_kv", 32),
+    ("inkling_graph_score", 256),
     ("inkling_graph_attention", 256),
     ("inkling_graph_fold", 128),
     ("inkling_graph_writer", 256),
@@ -47,6 +50,7 @@ enum Kernel {
     Depth,
     Query,
     Kv,
+    Score,
     Attention,
     Fold,
     Writer,
@@ -402,6 +406,10 @@ impl Graph {
             false => None,
         }
         .unwrap_or(1);
+        if !global {
+            self.run(e, Kernel::Score, &rows, &buffers, [24, n, SHARES]);
+            e.memory_barrier();
+        }
         self.run(e, Kernel::Attention, &rows, &buffers, [24, n, parts]);
         e.memory_barrier();
         if parts > 1 {

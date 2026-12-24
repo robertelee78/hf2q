@@ -32,15 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
 - Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
 - Qwen4 picks sampled tokens faster, and picks the same ones as before. In an omp coding task on an M5 Ultra, one agent went from about 75 to 80 tokens per second and four agents together from about 138 to 155.
+- Inkling writes about 2 ms faster per token once a conversation is longer than about 1,000 tokens: 13% less GPU time with one agent and 6% with four, on an M5 Ultra.
 - Inkling draws each token faster at its default settings. On an M5 Ultra, one agent went from 47 to 53 tokens per second and four agents from 26 to 35 each. The text for a given `seed` is another one than before.
 - When a server that `hf2q chat` started stops early, chat shows the reason and not only the name of a log file.
 - A drafter for DeepSeek V4.1, Qwen 3.6 or Qwen 3.8 is judged by its sizes and tensors, no longer by the hash of its tokenizer or file. Fine-tunes with other tokens and re-exported drafters draft now. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file with one renamed token went from 36 to 159 tokens per second. A drafter that does not fit is left out with one line that says why.
 - DeepSeek V4.1 files with another n-gram token map load now. They were refused before.
-- `--glp` no longer refuses a file from `hf2q calibrate` because of two fixed hashes in it. A file that does not say which model or revision it was made for runs with a warning. A refusal says what does not fit.
+- `--glp` no longer refuses a file from `hf2q calibrate` because of two fixed hashes in it. A file that does not name its model, or names another revision, runs with a warning. A refusal says what does not fit.
+- `generate --kv-bits` no longer offers 4, and `HF2Q_TQ_CODEBOOK_BITS=4` now uses 8 with a warning. The 4-bit cache wrote wrong text on Gemma 4, also in 0.1.39. 5, 6 and 8 work.
 
 ### Fixed
 
 - On Gemma 4, a conversation with a picture failed with a server error (HTTP 500) after a tool call. Versions 0.1.29 to 0.1.39 have this fault.
+- Bare `--glp` no longer uses a file that happens to be named `auto` in the current folder.
+- GGUF files made with a current llama.cpp load again. It writes every tensor shape with four dimensions, and hf2q refused such Qwen, Gemma 4 and Inkling files with a shape message. For DeepSeek V4.1 it skipped such a drafter.
+- Inkling 2 Mini files that llama.cpp requantized from the NVFP4 release to an ordinary type (Q6_K, Q4_K_M, ...) could load and write nonsense. They now answer correctly. Files converted by hf2q were not affected.
 - With a drafter, a Qwen 3.6 or 3.8 request with `logprobs: true` got one record for the whole answer. Every token has its record now.
 - With a drafter, Qwen 3.6 and 3.8 ignored the `stop` strings of a request and wrote on. The answer now ends right before the first one. A streamed answer no longer shows the stop string itself, and a stop inside a longer token is found.
 - Gemma 4 no longer shows a request's `stop` string in a streamed answer, and it now also stops at one inside a longer token. DeepSeek V4 0731 no longer shows it in any answer. The same holds for Qwen with `--scheduler fifo-serial`.

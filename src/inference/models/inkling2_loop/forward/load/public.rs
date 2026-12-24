@@ -17,6 +17,7 @@ use mlx_native::{
     },
 };
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 pub(in super::super) struct Matrix {
     blocks: MlxBuffer,
@@ -260,7 +261,8 @@ fn decoded_geometry(file: &GgufFile, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
+/// Refuses a file that cannot be computed. Returns a line about unused extras.
+pub(in super::super) fn validate(file: &GgufFile) -> Result<Option<String>> {
     ensure!(
         file.metadata_string("general.architecture") == Some("inkling2_loop"),
         "unsupported model architecture; expected inkling2_loop"
@@ -341,6 +343,7 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
     }
     // Validate every required name, layout and readable role before identity()
     // streams the full weight bank. This pass reads only the parsed directory.
+    let mut used = HashSet::new();
     for spec in catalog()
         .values()
         .filter(|t| t.component == Component::Text && matches!(t.storage, Storage::Dense))
@@ -393,9 +396,10 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
         } else {
             decoded_geometry(file, &name)?;
         }
+        used.insert(name);
     }
     for physical in 0..24 {
-        experts::public::Layer::validate_directory(file, physical)?;
+        used.extend(experts::public::Layer::validate_directory(file, physical)?);
         if (6..18).contains(&physical) {
             let name = format!("blk.{physical}.loop_msg_query.weight");
             let info = file
@@ -406,9 +410,43 @@ pub(in super::super) fn validate(file: &GgufFile) -> Result<()> {
                 "{name}: unsupported message query shape"
             );
             decoded_geometry(file, &name)?;
+            used.insert(name);
         }
     }
-    Ok(())
+    // Reading an NVFP4 matrix applies its factor.
+    let factors: Vec<_> = used
+        .iter()
+        .filter(|name| {
+            file.tensor_info(name)
+                .is_some_and(|info| info.ggml_type == GgmlType::NVFP4)
+        })
+        .filter_map(|name| Some(format!("{}.scale", name.strip_suffix(".weight")?)))
+        .collect();
+    used.extend(factors);
+    // Skipping a tensor inside a computed layer, or one that belongs to a
+    // tensor in use, would change the answers. Anything else is an extra.
+    let mut extra: Vec<_> = file
+        .tensor_names()
+        .into_iter()
+        .filter(|&name| !used.contains(name))
+        .collect();
+    extra.sort_unstable();
+    for name in &extra {
+        let layer = name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split_once('.')?.0.parse::<u32>().ok());
+        let stem = name.rsplit_once('.').map_or(*name, |(stem, _)| stem);
+        ensure!(
+            layer.is_none_or(|layer| layer >= 24) && !used.contains(&format!("{stem}.weight")),
+            "{name}: hf2q does not know this tensor, and the model cannot be computed without it"
+        );
+    }
+    Ok(extra.first().map(|first| {
+        format!(
+            "Inkling 2 Mini: {} tensors of this file are not used, the first is {first}",
+            extra.len()
+        )
+    }))
 }
 
 fn empty(physical: Option<usize>) -> Weights {
@@ -429,7 +467,9 @@ pub(in super::super) fn place(
     d: &MlxDevice,
     file: &GgufFile,
 ) -> Result<(Weights, Vec<Weights>, usize)> {
-    validate(file)?;
+    if let Some(extras) = validate(file)? {
+        eprintln!("{extras}");
+    }
     let mapped = file.map_tensor_data(d)?;
     let mut shared = empty(None);
     let mut layers: Vec<_> = (0..24).map(|p| empty(Some(p))).collect();

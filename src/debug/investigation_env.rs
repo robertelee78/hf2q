@@ -45,7 +45,6 @@ static CLI_TQ_CODEBOOK_BITS: OnceLock<u32> = OnceLock::new();
 /// fallback when the real CLI flag is absent.
 pub fn set_cli_tq_codebook_bits(bits: &str) -> Result<(), String> {
     let parsed = match bits {
-        "4" => 4,
         "5" => 5,
         "6" => 6,
         "8" => 8,
@@ -56,8 +55,7 @@ pub fn set_cli_tq_codebook_bits(bits: &str) -> Result<(), String> {
         .map_err(|_| "--kv-bits was initialized more than once".to_owned())
 }
 
-/// Logical codebook width selected by the typed CLI, before the legacy
-/// internal `4 -> 0` sentinel conversion used by Gemma's HB allocation path.
+/// Codebook width selected by the typed CLI.
 pub(crate) fn cli_tq_codebook_bits() -> Option<u32> {
     CLI_TQ_CODEBOOK_BITS.get().copied()
 }
@@ -359,13 +357,9 @@ pub struct InvestigationEnv {
     // ========================================================================
     /// `HF2Q_TQ_CODEBOOK_BITS` — KV codebook width selector.
     ///   - unset / "8": 8-bit native HB SDPA (DEFAULT, shippable).
-    ///   - "4": legacy 4-bit `flash_attn_vec_tq` path (127-byte sourdough
-    ///     ceiling; not shippable as default; opt-in only).
     ///   - "5" / "6": intermediate higher-bit HB SDPA (Lloyd-Max native).
     ///
-    /// Stored as `u32` (0 = 4-bit legacy, 5/6/8 = the literal bit width).
-    /// Original parse:
-    ///   `match std::env::var("HF2Q_TQ_CODEBOOK_BITS").as_deref() { Ok("4")=>0, Ok("5")=>5, ... _ => 8 }`.
+    /// The 4-bit cache wrote wrong text on Gemma 4 and cannot be chosen.
     pub tq_codebook_bits: u32,
 
     /// `HF2Q_HYBRID_KV` — ADR-028 Phase 10 (iter-347) / ADR-029 iter-13 default-flip.
@@ -884,15 +878,11 @@ impl InvestigationEnv {
 
             // TurboQuant codebook width (ADR-007 / iter-21 Track B).
             tq_codebook_bits: cli_tq_codebook_bits()
-                .map(|bits| if bits == 4 { 0 } else { bits })
                 .unwrap_or_else(|| match env::var("HF2Q_TQ_CODEBOOK_BITS").as_deref() {
-                    Ok("2") => 2u32,
-                    Ok("3") => 3u32,
-                    Ok("4") => 0u32,
                     Ok("5") => 5u32,
                     Ok("6") => 6u32,
-                    Ok("8") | Err(_) => 8u32,
-                    Ok(_other) => 8u32,
+                    // `activate` names any other value.
+                    _ => 8u32,
                 }),
 
             // ADR-028 Phase 10 (iter-347) / ADR-029 iter-13: hybrid F16-K + TQ-HB-V.
@@ -1084,6 +1074,13 @@ impl InvestigationEnv {
     /// - **DIAGNOSTICS:** read-only / timing toggles — listed for
     ///   visibility, no behavioral implication.
     pub fn activate(&self, json_output: bool) {
+        if let Ok(value) = env::var("HF2Q_TQ_CODEBOOK_BITS") {
+            if !matches!(value.as_str(), "5" | "6" | "8") && CLI_TQ_CODEBOOK_BITS.get().is_none() {
+                let summary = format!("HF2Q_TQ_CODEBOOK_BITS={value} is not available; using 8. It takes 5, 6 or 8");
+                if json_output { eprintln!("{}", serde_json::json!({"level":"warn", "message":summary})); }
+                else { eprintln!("hf2q: {summary}"); }
+            }
+        }
         if let Some(summary) = self.gemma_full_input_checkpoint.summary() {
             if json_output { eprintln!("{}", serde_json::json!({"level":"warn", "message":summary})); }
             else { eprintln!("hf2q: {summary}"); }
@@ -1244,17 +1241,8 @@ impl InvestigationEnv {
         }
         if self.tq_codebook_bits != 8 && CLI_TQ_CODEBOOK_BITS.get().is_none() {
             diagnostics.push(format!(
-                "HF2Q_TQ_CODEBOOK_BITS={} ({})",
-                if self.tq_codebook_bits == 0 {
-                    4
-                } else {
-                    self.tq_codebook_bits
-                },
-                if self.tq_codebook_bits == 0 {
-                    "legacy 4-bit TQ"
-                } else {
-                    "HB SDPA"
-                }
+                "HF2Q_TQ_CODEBOOK_BITS={} (HB SDPA)",
+                self.tq_codebook_bits
             ));
         }
         if self.dump_sliding_layer_0 {
@@ -1508,10 +1496,6 @@ mod tests {
     fn tq_codebook_bits_parse_success_all_variants() {
         let _lock = ENV_LOCK.lock().unwrap();
         let guard = EnvGuard::new(&["HF2Q_TQ_CODEBOOK_BITS"]);
-
-        // "4" → sentinel 0 (legacy path).
-        guard.set("HF2Q_TQ_CODEBOOK_BITS", "4");
-        assert_eq!(InvestigationEnv::from_env().tq_codebook_bits, 0u32);
 
         // "5" → 5.
         guard.set("HF2Q_TQ_CODEBOOK_BITS", "5");

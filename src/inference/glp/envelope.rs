@@ -210,7 +210,7 @@ fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
 
 impl Family {
     fn other_checkpoint(&self) -> Unfit {
-        Unfit(format!("it was not made for {} at revision {}", self.repository, self.revision))
+        Unfit(format!("it was not made for {}", self.repository))
     }
 
     fn validate(
@@ -221,10 +221,9 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         fits(
-            // Only a stated origin that differs shows another model. What the
-            // file does not state gets a warning at admission.
-            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository))
-                && checkpoint.revision.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.revision)),
+            // Only another repository shows another model. A missing or other
+            // revision gets a warning at admission.
+            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository)),
             || self.other_checkpoint().0,
         )?;
         self.validate_coordinates(target, vector, coords)
@@ -462,13 +461,6 @@ impl Envelope {
 
     pub fn alpha(&self) -> f32 {
         self.alpha
-    }
-
-    /// The warning for a file that names its model but not the revision.
-    pub(super) fn revision_warning(&self) -> Option<String> {
-        self.checkpoint().revision.is_none().then(|| {
-            "the file does not say which revision of the model it was made for, so its fit is unverified".into()
-        })
     }
 
     /// Mix into target, draft, snapshot and recovery fingerprints alongside

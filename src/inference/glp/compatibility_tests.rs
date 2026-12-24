@@ -28,28 +28,6 @@ fn matching_checkpoint_is_independent_of_weight_quantization() {
 }
 
 #[test]
-fn same_family_and_shape_cannot_hide_revision_mismatch() {
-    let mut model = checkpoint();
-    model.revision = Some("b".repeat(40));
-    assert!(checkpoint()
-        .validate_for(&model)
-        .unwrap_err()
-        .to_string()
-        .contains("checkpoint mismatch"));
-}
-
-#[test]
-fn declared_commit_requires_model_revision_evidence() {
-    let mut model = checkpoint();
-    model.revision = None;
-    assert!(checkpoint()
-        .validate_for(&model)
-        .unwrap_err()
-        .to_string()
-        .contains("no verifiable checkpoint"));
-}
-
-#[test]
 fn namespace_cannot_be_discarded_for_same_slug() {
     let mut model = checkpoint();
     model.repository = Some("different-owner/Example-Model".into());
@@ -94,14 +72,6 @@ fn legacy_vectors_remain_explicitly_unverified() {
         vector.validate_for(&checkpoint()).unwrap(),
         Compatibility::Named
     );
-}
-
-#[test]
-fn malformed_glp_commit_cannot_be_a_branch_or_tensor_hash() {
-    for value in ["main".to_owned(), "a".repeat(64), "z".repeat(40)] {
-        let map = metadata(&[("general.base_model.0.version", &value)]);
-        assert!(CheckpointIdentity::from_metadata(|key| map.get(key)).is_err());
-    }
 }
 
 #[test]
