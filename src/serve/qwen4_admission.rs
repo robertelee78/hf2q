@@ -347,26 +347,29 @@ fn admit(
         fixed,
         shortest,
     ) {
-        let candidate = Candidate {
-            profile: Profile {
-                weights,
-                table: &table,
-                cache: &cache,
-                placement: config
-                    .experimental_qwen4_ple
-                    .unwrap_or(ple::Placement::SsdPrefetch),
-                context,
-                slots,
-                kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
-                media: media(slots as usize),
-                stash,
-            },
-        };
-        match candidate.reserve(resident_memory::process(), path, pool, || {
-            ple::Capacity::read(Some(&device))
-        }) {
-            Ok(admitted) => return Ok(admitted),
-            Err(error) => last = Some(error),
+        // A shorter context costs more than a slower draft.
+        for &weights in &weights {
+            let candidate = Candidate {
+                profile: Profile {
+                    weights,
+                    table: &table,
+                    cache: &cache,
+                    placement: config
+                        .experimental_qwen4_ple
+                        .unwrap_or(ple::Placement::SsdPrefetch),
+                    context,
+                    slots,
+                    kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
+                    media: media(slots as usize),
+                    stash,
+                },
+            };
+            match candidate.reserve(resident_memory::process(), path, pool, || {
+                ple::Capacity::read(Some(&device))
+            }) {
+                Ok(admitted) => return Ok(admitted),
+                Err(error) => last = Some(error),
+            }
         }
     }
     Err(last.context("no Qwen4 slot requested")?)
