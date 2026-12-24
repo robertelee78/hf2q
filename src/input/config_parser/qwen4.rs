@@ -127,14 +127,20 @@ fn compare(scope: &str, actual: &Value, expected: &Value, missing: &mut Vec<Stri
     Ok(())
 }
 
-/// Check that a config describes this architecture. Returns the fields it
-/// leaves out. The draft and vision parts count only when they are converted.
-pub(crate) fn check(raw: &[u8], draft: bool, vision: bool) -> Result<Vec<String>> {
+/// Check that a config names this architecture.
+pub(crate) fn identify(raw: &[u8]) -> Result<Value> {
     let root: Value = serde_json::from_slice(raw).context("Qwen4 config.json")?;
     let model_type = root["model_type"].as_str().unwrap_or("missing");
     let names = root["architectures"].as_array().map(Vec::as_slice).unwrap_or_default();
     ensure!(model_type == ENTRY.model_type && names.iter().any(|name| name == ENTRY.hf_architecture),
         "expected {} / {}, got {} / {model_type}", ENTRY.hf_architecture, ENTRY.model_type, root["architectures"]);
+    Ok(root)
+}
+
+/// Check that a config describes this architecture. Returns the fields it
+/// leaves out. The draft and vision parts count only when they are converted.
+pub(crate) fn check(raw: &[u8], draft: bool, vision: bool) -> Result<Vec<String>> {
+    let root = identify(raw)?;
     let mut contract = contract();
     let mut missing = Vec::new();
     if vision {

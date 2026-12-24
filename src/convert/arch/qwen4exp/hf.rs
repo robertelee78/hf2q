@@ -122,6 +122,9 @@ fn tokenizer(small: &mut Small) -> Result<Fields> {
 pub(super) fn load(root: &Path, p: Profile, vision: bool) -> Result<Source> {
     let mut small = Small { root, records: Vec::new() };
     let config = small.need("config.json")?;
+    if p == Profile::B1 {
+        qwen4::identify(&config)?;
+    }
     small.read(INDEX)?;
     let shards = Shards::open(root)?;
     let mut catalog = Catalog::for_profile(&qwen4::plan(), p)?;
