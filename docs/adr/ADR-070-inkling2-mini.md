@@ -659,6 +659,8 @@ Validation: Ordinary API/graph consumers compare spec-off/bundled/DFlash2/other 
 
 Default bundled-drafter policy: after the first semantic streamed text, propose two tokens only while exactly one conversation is writing and no prompt is being read. Until then, while any prompt is being read, and with two or more writers, verify one target row per conversation and continue conditioning every private draft history on committed rows, so a resumed solo writer does not replay its prefix. The target window holds at most four rows; the drafter's separate eight-row attention block is unchanged.
 
+Memory for the drafter: it is counted while the context is chosen. It may shorten an implicit context, but not below 131,072 tokens, and never costs a slot, the prompt tile or an explicit `--ctx`. If it still does not fit, the start names the shortfall and the model writes without it. At a 128 GiB Mac's budget (116 GiB available) the public NVFP4 file gets 4 slots of 282,624 tokens with drafting, instead of 304,128 without.
+
 Measured limits on the M5 Ultra with the public NVFP4 model and its drafter, four slots of 1,048,576 tokens: process memory was 131 GB off and 148 GB on (about 17 GB additional); four-writer step time was 21.58 ms off and 21.99 ms on (about 1.9% additional). These are configuration-bound costs, not a claim of zero overhead. The earlier policy still guessed for a solo writer while other prompts were being read, delaying first text; pausing those guesses is part of the default above. Source-bound observations and the earlier failed four-agent pair remain in [#1081 evidence](https://github.com/robertelee78/hf2q/issues/1081#issuecomment-8025554921).
 
 Ownership: hf2q speculation/transaction owner.
