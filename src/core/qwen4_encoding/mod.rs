@@ -15,13 +15,12 @@ mod parser;
 mod tests;
 mod tokenizer;
 mod tools;
-mod written;
 
 pub use parser::{Assistant, ToolCall};
-pub(crate) use tokenizer::{gguf_vocabulary, json_vocabulary, CALL, END_CALL, END_THINK};
+pub(crate) use tokenizer::{gguf_vocabulary, json_vocabulary, CALL, END_CALL, END_THINK, THINK};
 pub use tokenizer::{Qwen4Tokenizer, BASE, EOS, VOCAB};
-pub(crate) use written::Written;
 
+use crate::core::written::{self, Written};
 use anyhow::{bail, ensure, Context, Result};
 pub use json::Json;
 use serde::Deserialize;

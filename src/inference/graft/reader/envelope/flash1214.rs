@@ -66,8 +66,6 @@ fn validate(
     let contract = Contract {
         family: "deepseek41_flash1214",
         family_version: 1,
-        source_sha256: "cf498f31165f7207033c7ce03f8d7da3f95bf2223b0a4eabc8431c755ae8f09b",
-        oracle_sha256: "7ffa0f34973584b2a0de3a359b6189b754aab6c8dfb3b7a261ba05cedfad8c87",
         position_config_sha256: "89d4b9dc42eda2480c8553fb9c1416400ba804562536cedb4b065a87b299cd36",
         repo_url: "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214",
         revision: "1589ebaad349c28fa53ee02584ff0b48c1728522",

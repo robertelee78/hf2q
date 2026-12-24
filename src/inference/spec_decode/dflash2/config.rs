@@ -243,6 +243,28 @@ pub enum DFlash2ConfigError {
 }
 
 impl DFlash2Config {
+    /// The first setting that is not as in `known`. The model type is a label.
+    pub fn difference(&self, known: &Self) -> Option<String> {
+        macro_rules! compare {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.$field != known.$field {
+                    return Some(format!(
+                        "{} {:?} instead of {:?}",
+                        stringify!($field), self.$field, known.$field
+                    ));
+                })+
+            };
+        }
+        compare!(
+            hidden_size, intermediate_size, num_hidden_layers, num_attention_heads,
+            num_key_value_heads, head_dim, vocab_size, num_target_layers, target_layer_ids,
+            layer_types, max_position_embeddings, sliding_window, rms_norm_eps, rope_theta,
+            block_size, conv_group_size, conv_kernel_size, selector_rank, selector_top_k,
+            mask_token_id, final_logit_softcapping, output_multiplier,
+        );
+        None
+    }
+
     pub fn from_json_path(path: impl AsRef<Path>) -> Result<Self, DFlash2ConfigError> {
         Self::from_json_str(&std::fs::read_to_string(path)?)
     }

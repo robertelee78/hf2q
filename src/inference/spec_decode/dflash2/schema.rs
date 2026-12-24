@@ -21,9 +21,10 @@ pub enum DFlash2ConfigSchema {
     NestedSpeculatorsV1,
 }
 
-/// Architecture, dimensions, bound tensor shapes and tokenizer identity of a
-/// Qwen target. A target with the geometry of a pinned descriptor's target
-/// is the same base model: a fine-tune or another quantization of it.
+/// Architecture, dimensions and bound tensor shapes of a Qwen target: all that
+/// a drafter depends on. It reads and writes token ids through the target's own
+/// embedding and head, and the target checks every id, so other token strings
+/// can only lower acceptance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QwenTargetGeometry {
     pub architecture: Cow<'static, str>,
@@ -50,9 +51,6 @@ pub struct QwenTargetGeometry {
     pub embedding_shape: [usize; 2],
     /// The output head the adapter projects the vocabulary with.
     pub head_shape: [usize; 2],
-    /// `qwen35::tokenizer::tokenizer_identity` of the GGUF: supported pre-type,
-    /// effective vocabulary, ordered merges, atomic specials and serving stops.
-    pub tokenizer_sha256: Cow<'static, str>,
 }
 
 impl QwenTargetGeometry {
@@ -90,16 +88,10 @@ impl QwenTargetGeometry {
             moe_shared_intermediate_size,
             embedding_shape,
             head_shape,
-            tokenizer_sha256,
         );
         None
     }
 }
-
-/// Effective tokenizer identity derived from both pinned Qwen target headers.
-/// The same semantics also admit compatible external conversions and fine-tunes.
-const QWEN_TOKENIZER_SHA256: &str =
-    "baa78d2301c7f7a6ddff10ee9440884816d8ffaf414dae224ca567bb814312ab";
 
 /// Geometry of `Qwen/Qwen3.8-27B`.
 pub static QWEN38_TARGET_GEOMETRY: QwenTargetGeometry = QwenTargetGeometry {
@@ -122,7 +114,6 @@ pub static QWEN38_TARGET_GEOMETRY: QwenTargetGeometry = QwenTargetGeometry {
     moe_shared_intermediate_size: 0,
     embedding_shape: [248_320, 5_120],
     head_shape: [248_320, 5_120],
-    tokenizer_sha256: Cow::Borrowed(QWEN_TOKENIZER_SHA256),
 };
 
 /// Geometry of `Qwen/Qwen3.6-35B-A3B`.
@@ -146,7 +137,6 @@ pub static QWEN36_TARGET_GEOMETRY: QwenTargetGeometry = QwenTargetGeometry {
     moe_shared_intermediate_size: 512,
     embedding_shape: [248_320, 2_048],
     head_shape: [248_320, 2_048],
-    tokenizer_sha256: Cow::Borrowed(QWEN_TOKENIZER_SHA256),
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +303,7 @@ impl DFlash2CheckpointDescriptor {
         if let Some(config) = cache.get() {
             return Ok(config);
         }
-        let config = self.parse_config(bytes)?;
+        let config = self.read_config(bytes)?;
         Ok(cache.get_or_init(|| config))
     }
 
@@ -331,15 +321,23 @@ impl DFlash2CheckpointDescriptor {
         }
     }
 
+    /// Read a checkpoint's `config.json`, whoever wrote it. The Qwen loads
+    /// reserve memory for this descriptor's sizes, so the file must state them.
     pub fn parse_config(&self, bytes: &[u8]) -> Result<DFlash2Config, DFlash2SchemaError> {
-        let actual = sha256(bytes);
-        if actual != self.config_sha256 {
-            return Err(DFlash2SchemaError::Identity {
-                artifact: "config.json SHA256",
-                actual,
-                expected: self.config_sha256.into(),
-            });
+        let config = self.read_config(bytes)?;
+        if let Ok(known) = self.allocation_config() {
+            if let Some(difference) = config.difference(known) {
+                return Err(DFlash2SchemaError::Identity {
+                    artifact: "config.json",
+                    actual: difference,
+                    expected: format!("the sizes of {}", self.repository),
+                });
+            }
         }
+        Ok(config)
+    }
+
+    fn read_config(&self, bytes: &[u8]) -> Result<DFlash2Config, DFlash2SchemaError> {
         let config =
             DFlash2Config::from_json_str(std::str::from_utf8(bytes).map_err(|error| {
                 DFlash2ConfigError::Invalid(format!("config.json must be UTF-8: {error}"))
@@ -353,6 +351,7 @@ impl DFlash2CheckpointDescriptor {
         Ok(config)
     }
 
+    /// For a download of the pinned file: are these its bytes?
     pub fn verify_weights_bytes(&self, bytes: &[u8]) -> Result<(), DFlash2SchemaError> {
         if bytes.len() as u64 != self.weights_bytes {
             return Err(DFlash2SchemaError::Identity {
