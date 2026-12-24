@@ -134,8 +134,12 @@ impl Pass<'_, '_> {
             device, registry, ..
         } = &mut *self.gpu;
         if !registry.is_cached(name) {
-            let glp = name.starts_with("glp_");
-            registry.register_source(name, if glp { GLP_PROJECTION_SHADER_SOURCE } else { SOURCE });
+            let source = match name {
+                _ if name.starts_with("glp_") => GLP_PROJECTION_SHADER_SOURCE,
+                _ if name.ends_with("_tensor") => TENSOR,
+                _ => SOURCE,
+            };
+            registry.register_source(name, source);
         }
         let params = params.map(|p| p as u32);
         let mut args = vec![(0, KernelArg::Bytes(bytemuck::cast_slice(params.as_slice())))];
@@ -172,7 +176,7 @@ impl Pass<'_, '_> {
 
     /// `y[rows, w.rows] = x[rows, w.width] * w`
     ///
-    /// The kernels for whole windows round the input to 16 bits. An answer must
+    /// Most kernels for whole windows round the input to 16 bits. An answer must
     /// not depend on what else is running, so small windows are done in groups,
     /// with kernels whose rows do not depend on each other.
     pub fn lin(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
@@ -189,6 +193,14 @@ impl Pass<'_, '_> {
     }
 
     fn product(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        if self.gpu.tensor && w.ty == GgmlType::BF16 && rows > ROWWISE {
+            return self.run(
+                "q4_matmul_tensor",
+                [rows, w.width, w.rows, 0],
+                &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+                Size::Groups(w.rows.div_ceil(64), rows.div_ceil(128), 128),
+            );
+        }
         let Gpu {
             device, registry, ..
         } = &mut *self.gpu;
@@ -217,6 +229,8 @@ impl Pass<'_, '_> {
                 let product = match rows {
                     1 => dense_gemv_bf16_f32,
                     2..=ROWWISE => dense_gemv_bf16_f32_tiled4,
+                    // Without matrix units: rounds the rows to BF16. The exact
+                    // kernel would read a prompt 40% slower there.
                     _ => dense_matmul_bf16_f32_tensor,
                 };
                 product(

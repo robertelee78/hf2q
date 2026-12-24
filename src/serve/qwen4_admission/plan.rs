@@ -214,7 +214,6 @@ fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Enve
         budget,
         tokens,
         boundaries: tokens.min(CUTS),
-        precision: cache::Precision::Bf16,
     })
 }
 

@@ -63,16 +63,16 @@ kernel void q4_mix(device const float *up [[buffer(1)]], device const float *nor
 
 // a: keep the tail after every row, not only after the last. b: has history.
 kernel void q4_conv(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
-                    device const float *w [[buffer(2)]], device const bfloat *history [[buffer(3)]],
-                    device bfloat *tails [[buffer(4)]], device float *out [[buffer(5)]],
+                    device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
+                    device float *tails [[buffer(4)]], device float *out [[buffer(5)]],
                     uint2 i [[thread_position_in_grid]]) {
     int t = int(i.y);
     float y = 0;
-    bfloat v[4];
+    float v[4];
     for (int k = 0; k < 4; ++k) {
         int r = t - 3 + k;
-        v[k] = r >= 0 ? bfloat(x[r * 12288 + i.x]) : p.b ? history[i.x * 4 + 4 + r] : 0.0bf;
-        y += float(v[k]) * w[i.x * 4 + k];
+        v[k] = r >= 0 ? x[r * 12288 + i.x] : p.b ? history[i.x * 4 + 4 + r] : 0.0f;
+        y += v[k] * w[i.x * 4 + k];
     }
     out[t * 8192 + i.x] = silu(y);
     if (p.a || uint(t) + 1 == p.rows) {
@@ -474,7 +474,7 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
 kernel void q4_ple_gate(device const float *x [[buffer(1)]],
                         device const float *query [[buffer(3)]], device const float *wk [[buffer(4)]],
                         device const float *wq [[buffer(5)]], device const float *wc [[buffer(6)]],
-                        device float *gated [[buffer(7)]], device bfloat *norm [[buffer(8)]],
+                        device float *gated [[buffer(7)]], device float *norm [[buffer(8)]],
                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float cells[8];
     uint base = (g.y * 4 + g.x) * 2048 + tid, off = g.x * 2048 + tid, row = g.y * 10240;
@@ -497,18 +497,18 @@ kernel void q4_ple_gate(device const float *x [[buffer(1)]],
         sum += k[i] * k[i];
     }
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
-    for (uint i = 0; i < 8; ++i) norm[base + i * 256] = bfloat(k[i] * inv * wc[off + i * 256]);
+    for (uint i = 0; i < 8; ++i) norm[base + i * 256] = k[i] * inv * wc[off + i * 256];
 }
 
 // Four taps at dilation three. b: has history.
-kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const bfloat *x [[buffer(1)]],
-                       device const float *w [[buffer(2)]], device const bfloat *history [[buffer(3)]],
+kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
+                       device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
                        device const float *gated [[buffer(4)]], device float *streams [[buffer(5)]],
                        uint2 i [[thread_position_in_grid]]) {
     float y = 0;
     for (int k = 0; k < 4; ++k) {
         int r = int(i.y) - 3 * (3 - k);
-        float v = r >= 0 ? float(x[r * 8192 + i.x]) : p.b ? float(history[i.x * 9 + 9 + r]) : 0.0f;
+        float v = r >= 0 ? x[r * 8192 + i.x] : p.b ? history[i.x * 9 + 9 + r] : 0.0f;
         y += v * w[i.x * 4 + k];
     }
     streams[i.y * 8192 + i.x] += silu(y) + gated[i.y * 8192 + i.x];
