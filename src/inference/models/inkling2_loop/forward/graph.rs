@@ -28,7 +28,7 @@ const KV: usize = 1024;
 /// Visits per command buffer, so that the GPU starts while the rest is encoded.
 const SEND: usize = 6;
 
-const KERNELS: [(&str, u64); 8] = [
+const KERNELS: [(&str, u64); 11] = [
     ("inkling_graph_depth", 256),
     ("inkling_graph_query", 32),
     ("inkling_graph_kv", 32),
@@ -37,6 +37,9 @@ const KERNELS: [(&str, u64); 8] = [
     ("inkling_graph_writer", 256),
     ("inkling_graph_steer", 256),
     ("inkling_graph_cap", 256),
+    ("inkling_graph_message", 256),
+    ("inkling_graph_control", 256),
+    ("inkling_graph_forget", 256),
 ];
 
 #[derive(Clone, Copy)]
@@ -49,6 +52,9 @@ enum Kernel {
     Writer,
     Steer,
     Cap,
+    Message,
+    Control,
+    Forget,
 }
 
 #[repr(C)]
@@ -121,6 +127,8 @@ pub(super) struct Graph {
     output: MlxBuffer,
     scores: MlxBuffer,
     status: MlxBuffer,
+    /// Between the dispatches of the message gate, as in the shader.
+    stage: MlxBuffer,
     /// Workspaces by the number of rows, each made at its first use.
     experts: [Option<moe::Scratch>; LANES],
     /// The control vector of each logical visit that has one.
@@ -160,6 +168,7 @@ impl Graph {
         sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 3072 * 2, 24 * 16 * 2].map(|n| n * rows));
         sizes.extend([24 * PARTS * 130 * 4, 3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
         sizes.push(4);
+        sizes.push(3 * rows * (2 * WIDTH + 72) * 4);
         sizes
     }
 
@@ -208,6 +217,7 @@ impl Graph {
             output: f(&[rows, WIDTH])?,
             scores: f(&[rows, shared.head_columns()?])?,
             status: alloc(d, DType::U32, &[1])?,
+            stage: f(&[3 * rows, 2 * WIDTH + 72])?,
             experts: std::array::from_fn(|_| None),
             steering: match glp {
                 Some(plan) => plan
@@ -267,31 +277,43 @@ impl Graph {
         query: Option<&str>,
         norms: &[&str],
     ) -> Result<()> {
-        let mut buffers = [&self.planes[0]; 23];
+        let [paths, rows] = [norms.len(), params.rows as usize];
+        let mut buffers = [&self.planes[0]; 11];
         for (to, &from) in buffers.iter_mut().zip(planes) {
             *to = &self.planes[from];
         }
         if let Some(query) = query {
-            buffers[7] = w.get(query)?;
-        }
-        for (path, norm) in norms.iter().enumerate() {
-            buffers[9 + path] = w.get(norm)?;
+            buffers[5] = w.get(query)?;
         }
         if let Some(bank) = bank {
-            buffers[5] = &self.planes[bank[0]];
-            buffers[6] = &self.planes[bank[1]];
-            buffers[8] = w.get("message_query")?;
-            for path in 0..norms.len() {
-                let i = params.message as usize + path;
-                buffers[12 + path] = w.get(DOWN[i])?;
-                buffers[15 + path] = w.get(FORGET_GAIN[2 * i])?;
-                buffers[18 + path] = w.get(FORGET_GAIN[2 * i + 1])?;
-            }
+            let query = query.context("an Inkling message without a blend")?;
+            let mut message = buffers[..5].to_vec();
+            message.extend(bank.map(|i| &self.planes[i]));
+            message.extend([w.get(query)?, w.get("message_query")?, &self.stage]);
+            self.run(e, Kernel::Message, &params, &message, [paths, rows, 1]);
+            e.memory_barrier();
+            // With one path, the shader reads only the first of three.
+            let at = |i: usize| params.message as usize + i.min(paths - 1);
+            let mut control = (0..3)
+                .map(|i| w.get(DOWN[at(i)]))
+                .collect::<Result<Vec<_>>>()?;
+            control.push(&self.stage);
+            self.run(e, Kernel::Control, &params, &control, [16, paths, rows]);
+            e.memory_barrier();
+            let mut forget = (0..6)
+                .map(|i| w.get(FORGET_GAIN[2 * at(i % 3) + i / 3]))
+                .collect::<Result<Vec<_>>>()?;
+            forget.extend([&self.stage, &self.status]);
+            self.run(e, Kernel::Forget, &params, &forget, [9, paths, rows]);
+            e.memory_barrier();
+            buffers[0] = &self.stage;
         }
-        buffers[21] = &self.inputs;
-        buffers[22] = &self.status;
-        let groups = [norms.len(), params.rows as usize, 1];
-        self.run(e, Kernel::Depth, &params, &buffers, groups);
+        for (path, norm) in norms.iter().enumerate() {
+            buffers[6 + path] = w.get(norm)?;
+        }
+        buffers[9] = &self.inputs;
+        buffers[10] = &self.status;
+        self.run(e, Kernel::Depth, &params, &buffers, [paths, rows, 1]);
         e.memory_barrier();
         Ok(())
     }
