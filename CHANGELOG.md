@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Qwen4-35B-A3B: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, video, tool calls, drafting, `--glp` and a cache that survives a restart.
+- Inkling 2 Mini: `serve`, `generate` and `convert`, for GGUF files from any publisher, with pictures, tool calls, `--glp` and a cache that survives a restart. It runs without a drafter for now.
+
 ### Changed
 
 - Qwen 3.6 mixture-of-experts files that keep small matrices in F32, such as Unsloth's UD-IQ2_M and bartowski's IQ1_M, answer 45-50% faster with one agent and about twice as fast with four, before drafting. hf2q converted those matrices to BF16 for every token; it now uses them as stored, which is also more exact, so text can differ from earlier versions.
@@ -19,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--glp` on Qwen 3.5, 3.6 and 3.8 runs at full speed. The drafter and shared steps for several agents now work with steering. On an M5 Ultra, a Qwen3.8 27B Q4_K_M file decodes at 41 to 88 tokens per second instead of 23 to 25.
 - A new picture in a conversation keeps the cached prompt before it on Qwen3.5/3.8, Gemma 4 and DeepSeek V4.1. Every earlier turn was read again before.
 - DeepSeek V4.1 takes as many pictures as fit in the context. A fifth picture was refused before.
+- DeepSeek V4.1 answers questions about pictures without a flag. hf2q finds the projector next to the model or in its repository and uses it when it fits in memory beside the model. `HF2Q_DEEPSEEK41_VISION` is gone; `--mmproj` names another projector.
+- `--kv-persist` has a disk limit now. Without `--kv-persist-budget`, hf2q keeps at most 64 GiB per model family, and at most half of the free space plus what the directory already holds. A larger directory is trimmed, older conversations first. `--kv-persist-budget 0` keeps everything.
+- When `--kv-persist` cannot save, for example on a full disk, hf2q says so once and goes on in memory.
+- Tool calls are written faster, because tokens the call cannot contain are now skipped early. On an M5 Ultra, a coding task on Qwen4 went from 71 to 82 tokens per second with one agent and from 124 to 140 with four.
 
 ### Fixed
 

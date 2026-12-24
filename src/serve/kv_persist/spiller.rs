@@ -330,13 +330,6 @@ impl<E> BlockPrefixCacheSpiller<E> {
     /// jobs that have been accepted by the channel but whose
     /// `write_block_sync` may or may not have completed.
     ///
-    /// This accessor is the methodologically-clean replacement for
-    /// the iter-15 `force_eviction_via_symlink` cadence trick — tests
-    /// that need writer-thread pressure can probe depth here while
-    /// injecting work via [`Self::test_only_inject_pending_spill`]
-    /// (cfg(test) only) WITHOUT incurring test-driver FS I/O on every
-    /// trigger (see ADR-017 iter-15 v2 measurement caveat-closure).
-    ///
     /// Production callers may use this for back-pressure diagnostics
     /// (e.g. shed lower-priority spill jobs when depth > N), but the
     /// trait surface is intentionally small: just a depth read. A
@@ -438,92 +431,6 @@ impl<E> BlockPrefixCacheSpiller<E> {
     /// in-tree Gemma 4 + Qwen 3.5 configs without runaway iteration.
     /// At alignment = 256 this caps at 128 ranges per layer.
     const MAX_PER_LAYER_TOKENS: u32 = 32768;
-}
-
-// ---------------------------------------------------------------------------
-// ADR-017 iter-16 — `#[cfg(test)]` direct spill-job injection hook.
-//
-// `test_only_inject_pending_spill(N)` queues `N` synthetic spill jobs
-// directly into the writer queue, BYPASSING the `pre_evict` /
-// `KvCacheSpill::snapshot_block` lifecycle. This is the
-// methodologically-clean replacement for iter-15's
-// `force_eviction_via_symlink` cadence trick: writer-thread pressure
-// can be applied without test-driver FS I/O contaminating the signal.
-//
-// **Production isolation guarantee**: the `impl` block is gated under
-// `#[cfg(test)]`, so production builds (`cargo build --release --bin
-// hf2q` without `--tests`) never link the symbol. Tests + dev-deps
-// see the method; production callers cannot, even if they tried.
-//
-// **Synthetic envelope strategy**:
-//   - distinct `payload_kind = "kv-spiller-test-K2"` so injected
-//     blocks cannot collide with production `"kv-spiller-l<N>"` blocks
-//     in any cache scan (the recovery / index code paths key off
-//     payload_kind for routing where applicable);
-//   - unique block_hash via incrementing seed bytes hashed → no dedup;
-//   - body sha256 == header.block_hash (envelope contract);
-//   - parent_block_hash = None for every job (no chain linkage —
-//     these are throwaway test jobs);
-//   - `n_tokens = BLOCK_TOKENS` (one full block);
-//   - `model_fingerprint` is a fixed test fingerprint so the writer
-//     drops them under a stable `_test/K2` repo namespace path on
-//     disk; operators can `rm -rf <store_root>/_test/` to clean up.
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-impl<E> BlockPrefixCacheSpiller<E> {
-    /// Queue `n` synthetic spill jobs into the writer's pending
-    /// queue. Returns immediately after enqueue (does NOT wait for
-    /// the writer to process them). Per-job back-pressure follows the
-    /// writer's configured channel capacity: if the queue fills mid-
-    /// inject, surplus jobs are silently dropped (the test has
-    /// already proved depth>0; further pressure was the point).
-    ///
-    /// **`#[cfg(test)]` ONLY** — production builds do not link this
-    /// symbol. The synthetic envelopes use a distinct
-    /// `payload_kind = "kv-spiller-test-K2"` and a fixed
-    /// `_test/K2` model_fingerprint namespace so they cannot pollute
-    /// any production cache scan.
-    pub fn test_only_inject_pending_spill(&self, n: usize) {
-        // Fixed test fingerprint — every injected job shares this so
-        // they all land in the `_test/K2` namespace dir on disk.
-        let test_fp = compute_model_fingerprint(
-            "_test/K2",
-            "test-quant",
-            "iter-16-infra",
-            "0000000000000000000000000000000000000000000000000000000000000000",
-            "<|test|>",
-        );
-        // Small body so even at the writer's configured ceiling the
-        // synthetic job never trips MAX_BLOCK_BYTES. 64 bytes per job
-        // keeps the test_only path lightweight.
-        for seed in 0..n {
-            // Unique body per seed → unique block_hash → no dedup
-            // collision in BlockIndex.
-            let body: Vec<u8> = (0..64u32)
-                .flat_map(|i| (i.wrapping_add(seed as u32).wrapping_mul(0x9E3779B1)).to_le_bytes())
-                .collect();
-            let bh: [u8; 32] = Sha256::digest(&body).into();
-            let header = EnvelopeHeader {
-                format_version: CURRENT_FORMAT_VERSION.0,
-                model_fingerprint: test_fp,
-                block_hash: BlockHash(bh),
-                parent_block_hash: ParentBlockHash(None),
-                payload_kind: "kv-spiller-test-K2".into(),
-                codec_version: 1,
-                n_tokens: BLOCK_TOKENS,
-            };
-            let job = WriteJob {
-                header,
-                body,
-                completion_tx: None,
-            };
-            // try_send: at writer capacity we silently drop. The
-            // contract is "queue UP TO n"; the depth probe will
-            // observe whatever the channel + worker drained to.
-            let _ = self.writer.enqueue(job);
-        }
-    }
 }
 
 impl<E> KvSpiller<E> for BlockPrefixCacheSpiller<E>
@@ -1807,38 +1714,6 @@ mod tests {
             0,
             "fresh spiller must report zero pending writer jobs"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_only_inject_pending_spill_is_cfg_test_only() {
-        // Compile-time check: this test exists ONLY in test builds,
-        // proving the symbol it references is also gated under
-        // cfg(test). If `test_only_inject_pending_spill` ever leaked
-        // into production builds, the inject-impl block's gating
-        // would have to be loosened — at which point this test's
-        // existence is a tripwire (the compilation of the symbol
-        // path is itself the assertion).
-        //
-        // Production isolation is verified at build time by:
-        //   1. The `#[cfg(test)] impl<E> BlockPrefixCacheSpiller<E>`
-        //      block in spiller.rs (search "iter-16 — `#[cfg(test)]`
-        //      direct spill-job injection hook" in this file).
-        //   2. `cargo build --release --bin hf2q` succeeds without
-        //      `--tests` and the resulting binary does not contain
-        //      the `test_only_inject_pending_spill` symbol (the
-        //      expected behavior; verified externally by `nm` or a
-        //      CI check).
-        //
-        // The test body itself is a smoke compile + a simple call
-        // site that proves the function is reachable from THIS
-        // (cfg(test)) compilation unit.
-        let (store, writer, dir) = fresh_substrate("k2v3_cfg");
-        let spiller: BlockPrefixCacheSpiller<TestEngine> =
-            BlockPrefixCacheSpiller::new(Arc::clone(&store), writer);
-        spiller.test_only_inject_pending_spill(0); // 0 jobs = no-op
-                                                   // Depth still 0 after a 0-job inject.
-        assert_eq!(spiller.pending_writer_queue_depth(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

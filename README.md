@@ -71,9 +71,8 @@ hf2q doctor
 
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
-`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. The audited
-**DeepSeek-V4.1-Flash-1214 lossless** profile supports native chat serving,
-including checkpoint-bound GLP; standalone generation remains unsupported.
+`qwen35` graph**, **DeepSeek-V4-Flash-0731**, **DeepSeek-V4.1-Flash-1214**,
+**Qwen4-35B-A3B** and **Inkling 2 Mini**.
 **BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
 Qwen3-VL, Llama 3, and MiniMax M2.7 artifacts.
 Standalone Qwen3-VL generation and serving fail closed before model load
@@ -300,7 +299,8 @@ A projector (`mmproj`) next to the model, or at the root of its Hugging Face
 snapshot, turns images and video on; `--mmproj` chooses one. The model's draft
 (MTP) block makes answers faster when it is in the model or in a file next to
 it; without one hf2q says so at startup and runs plainly. Qwen4 runs alone:
-other models, `hf2q chat`, GLP and grafts do not work with it yet.
+other models, `hf2q chat` and grafts do not work with it yet. `--glp` needs a
+file you name, because there is no tested default for it.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every

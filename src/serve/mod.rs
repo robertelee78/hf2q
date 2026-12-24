@@ -4739,14 +4739,11 @@ pub fn cmd_serve(
     )
     .map_err(anyhow::Error::msg)?;
     let kv_persist_budget_bytes = kv_persist_budget.bytes.unwrap_or(0);
-    if let Some(directory) = &args.planning.kv_persist_path {
-        eprintln!(
-            "{}",
-            operator_settings::describe_kv_persist(directory, kv_persist_budget)
-        );
+    let saved_conversations = args.planning.kv_persist_path.as_ref().map(|directory| {
         // Qwen4 reads the arguments again; free space may have changed by then.
         args.planning.kv_persist_budget = Some(kv_persist_budget_bytes.to_string());
-    }
+        operator_settings::describe_kv_persist(directory, kv_persist_budget)
+    });
     let slot_spill_budget = operator_settings::resolve_slot_spill_budget(
         args.planning.slot_spill_budget.as_deref(),
         operator_defaults,
@@ -4820,6 +4817,9 @@ pub fn cmd_serve(
         gcd_schema_locked: args.gcd_schema_locked,
     };
     if args.planning.experimental_qwen4_ple.is_some() && args.model.is_some() {
+        if let Some(line) = &saved_conversations {
+            eprintln!("{line}");
+        }
         return qwen4_admission::serve(&args, config, operator_defaults);
     }
     anyhow::ensure!(
@@ -5052,6 +5052,9 @@ pub fn cmd_serve(
             drop(load_progress_observer);
             drop(direct_startup_ui);
             drop(startup_log_capture);
+            if let Some(line) = &saved_conversations {
+                eprintln!("{line}");
+            }
             return qwen4_admission::serve(&args, config, operator_defaults);
         }
     }
@@ -5130,6 +5133,9 @@ pub fn cmd_serve(
             if let Some((error, _)) = automatic_projector_fallback.take() {
                 eprintln!("Inkling companions: projector=unavailable, drafter=not loaded (text-only): {error:#}");
             }
+            if let Some(line) = &saved_conversations {
+                eprintln!("{line}");
+            }
             return inkling_public::serve(
                 &args,
                 state,
@@ -5150,14 +5156,18 @@ pub fn cmd_serve(
                 log_format,
             );
         }
-        // Its store is written only when a running server unloads the model.
-        if args.planning.kv_persist_path.is_some()
-            && file.metadata_string("general.architecture") == Some("gemma4")
-        {
-            tracing::warn!(
-                "--kv-persist saves nothing for this model yet: conversations stay in memory and \
-                 are read again after a restart"
-            );
+        if let Some(line) = &saved_conversations {
+            match file.metadata_string("general.architecture") {
+                // Its store is written only when a running server unloads the model.
+                Some("gemma4") => tracing::warn!(
+                    "--kv-persist saves nothing for this model yet: conversations stay in memory \
+                     and are read again after a restart"
+                ),
+                // The engine says the same for these.
+                Some("qwen35" | "qwen35moe")
+                    if matches!(engine_mode, api::engine::EngineMode::SlotAware { .. }) => {}
+                _ => eprintln!("{line}"),
+            }
         }
     }
 
