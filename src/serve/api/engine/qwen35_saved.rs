@@ -415,7 +415,7 @@ impl Qwen35Saver {
                 .filter(usable)
                 .map(|cut| cut.tokens)
                 .max()?;
-            let fits = ledger.key == self.key && ledger.tokens.len() <= kv.max_seq_len as usize;
+            let fits = ledger.key == self.key && kv.fa_backing_fits(ledger.tokens.len());
             (fits && longest >= cached + WORTH).then_some(longest)
         };
         // A damaged one is removed, so the next best has its turn.

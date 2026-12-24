@@ -268,7 +268,7 @@ impl Conversations {
             );
             Ok(state)
         });
-        if refused.get() {
+        if refused.get() || result.as_ref().is_err_and(|error| !damaged(error)) {
             if let Some(saved) = lock(&self.store.saved).get_mut(&id) {
                 saved.refused = true;
             }
@@ -309,6 +309,14 @@ fn uncached(file: &File) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Not when the system could not open or read it now.
+fn damaged(error: &anyhow::Error) -> bool {
+    use std::io::{Error, ErrorKind};
+    let open = error.downcast_ref::<rustix::io::Errno>().map(|e| e.kind());
+    let kind = open.or_else(|| error.downcast_ref::<Error>().map(Error::kind));
+    kind.is_none_or(|kind| matches!(kind, ErrorKind::NotFound | ErrorKind::UnexpectedEof))
 }
 
 fn read_exact(file: &mut File, bytes: u64, hash: &Hash) -> Result<Vec<u8>> {
@@ -353,7 +361,8 @@ impl Store {
                 Ok(Some(saved)) => drop(lock(&self.saved).insert(id, saved)),
                 // Another hf2q wrote it and may want it back.
                 Ok(None) => {}
-                Err(_) => self.unlink(id),
+                Err(error) if damaged(&error) => self.unlink(id),
+                Err(_) => {}
             }
         }
         Ok(())
