@@ -43,7 +43,7 @@ fn inkling_native_inventory() -> anyhow::Result<()> {
 
 pub mod vision;
 
-// Per request, in addition to the admitted text-plus-image context.
-pub(crate) const MAX_IMAGES: usize = 8;
+/// Of one picture; a larger one is scaled down. All pictures of a
+/// conversation together are limited by its context only.
 pub(crate) const MAX_IMAGE_TOKENS: usize = 4096;
-pub(crate) const MAX_IMAGE_PIXELS: usize = 4_194_304;
+

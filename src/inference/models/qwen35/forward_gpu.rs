@@ -235,6 +235,43 @@ fn prefill_layers_prepared(
     })
 }
 
+/// Whether no layer of a prompt prefill asks for more scratch than the bound
+/// derived for the prepared route. A product on the stock kernel writes into
+/// the forward's arenas and asks for less; only an F32 weight, which is cast
+/// into scratch of its own, and the F32 FFNs are outside the bound.
+fn prefill_scratch_bounded(layers: &[LayerWeightsGpu], cfg: &Qwen35Config) -> bool {
+    let native = |weight: &MlxBuffer| weight.dtype() != DType::F32;
+    cfg.head_dim == 256
+        && layers.iter().all(|layer| {
+            let (ffn, projections) = match layer {
+                LayerWeightsGpu::FullAttn { attn, ffn } => (
+                    ffn,
+                    native(&attn.wk) && native(&attn.wv) && native(&attn.wo)
+                        && match &attn.q_gate {
+                            super::gpu_full_attn::FullAttnQGateWeightsGpu::Fused { weight, .. } => native(weight),
+                            super::gpu_full_attn::FullAttnQGateWeightsGpu::Split { wq, w_gate, .. } => {
+                                native(wq) && native(w_gate)
+                            }
+                        },
+                ),
+                LayerWeightsGpu::LinearAttn { attn, ffn } => (
+                    ffn,
+                    [&attn.attn_qkv, &attn.attn_gate, &attn.ssm_alpha, &attn.ssm_beta, &attn.ssm_out]
+                        .into_iter()
+                        .all(native),
+                ),
+            };
+            projections
+                && match ffn {
+                    FfnWeightsGpu::DenseQ(weights) => {
+                        native(&weights.gate_q) && native(&weights.up_q) && native(&weights.down_q)
+                    }
+                    FfnWeightsGpu::MoeQ(_) => true,
+                    FfnWeightsGpu::Dense(_) | FfnWeightsGpu::Moe(_) => false,
+                }
+        })
+}
+
 /// Whether a multi-row forward takes its pooled scratch back at a layer's
 /// host wait. `HF2Q_DENSE_Q_ARENA_RESET=0` (a diagnostic) turns that off:
 /// scratch then stays out for the whole forward, so nothing that relies on
@@ -5638,9 +5675,8 @@ impl Qwen35Model {
         // a forward keeps its waits there.
         // Without the scratch reset at a layer's host wait nothing bounds
         // what skipped waits accumulate: such a forward keeps its waits too.
-        // And only on the prepared route with every layer's products on the
-        // prepared kernel: the route its scratch bound is derived for. A
-        // route switch that takes a forward off it (a dump, a profile)
+        // And only where a layer's scratch is bounded, in the prepared
+        // scope. A route switch that takes a forward off it (a dump, a profile)
         // leaves the forward its waits.
         let pipelined_layers = configured_wait_layers > 1
             && super::decode_pool::default_pool()
@@ -5648,7 +5684,12 @@ impl Qwen35Model {
             && super::prefill_prepared::route_in_scope()
             && {
                 let routes = self.unfolded_routes();
-                !routes.any() && prefill_layers_prepared(layer_weights_gpu, cfg, routes)
+                !routes.any()
+                    && if joint.is_some() {
+                        prefill_layers_prepared(layer_weights_gpu, cfg, routes)
+                    } else {
+                        prefill_scratch_bounded(layer_weights_gpu, cfg)
+                    }
             };
         // A joint forward, and a forward that skips host waits, pool more
         // scratch than a single slot's forward that waits at every layer.
