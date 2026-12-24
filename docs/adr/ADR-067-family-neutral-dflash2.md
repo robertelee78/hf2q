@@ -4407,7 +4407,7 @@ compatible-target recognition and automatic-default requirements of that amendme
   hf2q provenance and the `target_source_sha256` of a pinned Qwen descriptor
   of its architecture. A target with the *same architecture and shapes* as a
   pinned descriptor's target has its architecture string, hidden size, layer
-  count, vocabulary size, tokenizer identity, attention and DeltaNet head
+  count, vocabulary size, attention and DeltaNet head
   counts and dimensions, FFN width, MoE expert count, routed experts per
   token and expert widths, and embedding and output-head tensor shapes;
   hf2q provenance is not required. The descriptor is chosen from the target;
@@ -4418,9 +4418,9 @@ compatible-target recognition and automatic-default requirements of that amendme
   checkpoint is bound to the target by the adapter's own shape check
   (`DFlash2Config::validate_target`, what `DFlash2TargetFamily::validate`
   runs), on the header before the load and on the loaded model at
-  provisioning. Every D0 checkpoint identity check still runs when the
-  checkpoint is provisioned; the target-source identity check runs for a
-  pinned pair. Auto never fails startup: a target in neither class, a
+  provisioning. A drafter from the cache or from the path variables is checked
+  by its settings and by the name, shape and type of every tensor, not by a
+  digest; the target-source identity check runs for a pinned pair. Auto never fails startup: a target in neither class, a
   drafter that cannot be obtained or bound, too little memory and a load
   that fails with DFlash2 selected all end on the prior route with the
   reason logged.

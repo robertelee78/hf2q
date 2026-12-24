@@ -239,9 +239,6 @@ fn read_geometry(
         embedding_shape: shape("token_embd.weight")?,
         // A target without `output.weight` ties its head to the embedding.
         head_shape: shape("output.weight").or_else(|| shape("token_embd.weight"))?,
-        tokenizer_sha256: crate::inference::models::qwen35::tokenizer::tokenizer_identity(gguf)
-            .ok()?
-            .into(),
     })
 }
 
@@ -1750,13 +1747,9 @@ fn decide_route(
                     descriptor.id
                 );
             }
-            return Ok(withdrawn(
-                format!(
-                    "DFlash2 checkpoint {} does not bind to this target: {reason}",
-                    descriptor.id
-                ),
-                warnings,
-            ));
+            let reason = format!("the DFlash2 drafter does not fit this model: {reason}");
+            warnings.push(format!("{reason}; the model runs without it"));
+            return Ok(withdrawn(reason, warnings));
         }
     }
 

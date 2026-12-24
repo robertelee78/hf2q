@@ -147,83 +147,6 @@ pub(crate) fn serving_stop_token_ids(gguf: &GgufFile) -> Vec<u32> {
     ids
 }
 
-/// SHA-256 of the effective GGUF-built tokenizer and serving stop membership.
-///
-/// Includes supported pre-type, vocabulary after the builder's empty-token
-/// normalization, ordered merges and atomic special-token membership. Special
-/// ids affect atomic membership only without a token-type array; EOS/EOT also
-/// affect the serving stop set. Unused typed PAD/BOS/UNK/EOM metadata does not
-/// change these semantics. The chat template is not part of this identity.
-///
-/// Layout: length-prefixed `pre`, `tokens`, `merges`, `special` sections (counts
-/// and lengths little-endian u64), then `stops`, its u64 count and sorted unique
-/// little-endian u32 ids. This is distinct from runtime tokenizer-JSON hashes.
-pub(crate) fn tokenizer_identity(gguf: &GgufFile) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
-    fn section(hasher: &mut Sha256, name: &str, count: usize) {
-        hasher.update(name.as_bytes());
-        hasher.update((count as u64).to_le_bytes());
-    }
-    fn entry(hasher: &mut Sha256, bytes: &[u8]) {
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    }
-
-    let pre = read_pre_type(gguf)?;
-    let tokens = read_array(gguf, "tokenizer.ggml.tokens")?;
-    let merges = read_array(gguf, "tokenizer.ggml.merges")?;
-    let token_types = read_array(gguf, "tokenizer.ggml.token_type")
-        .ok()
-        .filter(|types| types.iter().all(|value| integer_value(value).is_some()));
-    if let Some(types) = token_types {
-        if types.len() != tokens.len() {
-            bail!(
-                "tokenizer.ggml.token_type length {} != tokens length {}",
-                types.len(),
-                tokens.len()
-            );
-        }
-    }
-
-    let mut hasher = Sha256::new();
-    section(&mut hasher, "pre", 1);
-    entry(&mut hasher, pre.as_bytes());
-    for (name, key, values) in [
-        ("tokens", "tokenizer.ggml.tokens", tokens),
-        ("merges", "tokenizer.ggml.merges", merges),
-    ] {
-        section(&mut hasher, name, values.len());
-        for (index, value) in values.iter().enumerate() {
-            let text = string_entry(value, key, index)?;
-            if name == "tokens" && text.is_empty() {
-                entry(&mut hasher, format!("[EMPTY_{index}]").as_bytes());
-            } else {
-                entry(&mut hasher, text.as_bytes());
-            }
-        }
-    }
-    section(&mut hasher, "special", 1);
-    hasher.update((tokens.len() as u64).to_le_bytes());
-    if let Some(types) = token_types {
-        for value in types {
-            hasher.update([u8::from(integer_value(value).is_some_and(is_atomic_special))]);
-        }
-    } else {
-        let ids = SPECIAL_TOKEN_ID_KEYS.map(|key| gguf.metadata_u32(key));
-        for index in 0..tokens.len() {
-            hasher.update([u8::from(ids.contains(&Some(index as u32)))]);
-        }
-    }
-    let mut stops = serving_stop_token_ids(gguf);
-    stops.sort_unstable();
-    section(&mut hasher, "stops", stops.len());
-    for id in stops {
-        hasher.update(id.to_le_bytes());
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 fn read_pre_type(gguf: &GgufFile) -> Result<&str> {
     let pre = gguf
         .metadata_string("tokenizer.ggml.pre")
@@ -471,10 +394,6 @@ fn read_i32_array(gguf: &GgufFile, key: &str) -> Result<Vec<i32>> {
         })
         .collect()
 }
-
-#[cfg(test)]
-#[path = "tokenizer_identity_tests.rs"]
-mod identity_tests;
 
 #[cfg(test)]
 mod tests {
