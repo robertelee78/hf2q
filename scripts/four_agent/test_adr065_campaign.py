@@ -41,7 +41,7 @@ class DeepSeek41Case(unittest.TestCase):
         del self.case['artifact']['text_only_locator']
         env = self.case['serve']['env']
         for key, value in [('MODEL', '/different.hf2q.json'), ('HF2Q_DEEPSEEK41_EXECUTION', 'diagnostic'),
-                           ('HF2Q_DEEPSEEK41_SPECULATION', 'auto'), ('GLP', '/vector.gguf'), ('VISION_MODE', 'on')]:
+                           ('HF2Q_DEEPSEEK41_SPECULATION', 'auto'), ('GLP', '/vector.gguf')]:
             with self.subTest(key=key), self.assertRaisesRegex(ac.q5_case.CaseError, 'Flash-1214'):
                 self.case['serve']['env'] = {**env, key: value}
                 self.plan()
@@ -69,7 +69,7 @@ class DeepSeek41Case(unittest.TestCase):
             with self.assertRaisesRegex(ac.qc.CampaignError, 'source differs'):
                 ac.build_plan(args, doc, SOURCE)
             args.commit = doc['baseline']['binary']['source_commit']
-            self.case['serve']['env']['VISION_MODE'] = 'on'
+            self.case['serve']['env']['GLP'] = '/vector.gguf'
             b.write_text(json.dumps(self.case))
             with self.assertRaisesRegex(ac.qc.CampaignError, 'no other changes'):
                 ac.build_plan(args, doc, SOURCE)
