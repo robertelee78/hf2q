@@ -465,16 +465,11 @@ impl Recovery {
         let (mut source, lcp, parent, held) =
             self.lookup(t, session, ids, |i, stamp| media.get(i) == Some(stamp));
         // No lane was free for another conversation, so it takes this one.
-        if self
+        let displaces = self
             .shared(t, session, ids, |i, stamp| media.get(i) == Some(stamp))
-            .is_some()
-        {
-            if self.deferred {
-                self.flush(t)?;
-            }
-            if let Some(ledger) = &mut self.committed {
-                ledger.opening = ids.len();
-            }
+            .is_some();
+        if displaces && self.deferred {
+            self.flush(t)?;
         }
         // Direct Recovery retains its immediate divergent-branch policy.
         // The native worker only writes here on actual slot displacement,
@@ -606,6 +601,7 @@ impl Recovery {
             controls: Sha256::digest(bytemuck::cast_slice(ids)).into(),
             media,
             anchor: None,
+            displaces,
             last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
         })
@@ -630,6 +626,8 @@ pub struct Turn<'a, 'd> {
     controls: Hash,
     media: Vec<Stamp>,
     anchor: Option<Anchor>,
+    /// Another conversation, which had this lane, ends with this turn.
+    displaces: bool,
     last_message: Option<usize>,
     pending: Option<Pending>,
 }
@@ -861,7 +859,9 @@ impl<'a, 'd> Turn<'a, 'd> {
                         .map(|(_, saved)| saved);
                     anchor_publication = old.anchor_publication.or(saved_parent);
                     self.anchor = old.anchor;
-                    opening = old.opening;
+                    if !self.displaces {
+                        opening = old.opening;
+                    }
                     trail = old.trail;
                 }
             }

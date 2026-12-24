@@ -94,7 +94,9 @@ impl Turn<'_, '_> {
         let old = self.owner.committed.take();
         let (anchor, opening, mut trail, anchor_publication) = match old {
             Some(old) if self.receipt.preserved => {
-                (old.anchor, old.opening, old.trail, old.anchor_publication)
+                let displaced = self.displaces.then_some(self.receipt.prompt);
+                let opening = displaced.unwrap_or(old.opening);
+                (old.anchor, opening, old.trail, old.anchor_publication)
             }
             _ => (self.anchor.take(), self.receipt.prompt, Vec::new(), None),
         };
