@@ -118,7 +118,9 @@ def turn(client, name, prompt, expected, evidence, tool=None):
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
-    require(text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
+    # After the restart the code is what counts: only the saved conversation holds it. A small model may
+    # repeat its last answer, which contains the code too.
+    require(expected in text if name == 'restarted' else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
     usage = replies[0]['usage']
     require(name == 'start' or usage['cacheRead'] > usage['input'],
             f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
