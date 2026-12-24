@@ -61,7 +61,7 @@ impl<'a> Target<'a> {
         let (targets, tower) = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<_> {
             let (shared, layers, mut rounded) = load::public::place(d, file)?;
             let tower = match projector
-                .map(|file| Tower::from_public(file, weight_identity))
+                .map(|file| Tower::from_public(file, &load::public::identity(file)?))
                 .transpose()
             {
                 Ok(tower) => tower,

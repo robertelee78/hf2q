@@ -42,7 +42,7 @@ fn reject_dangling_results_and_unsupported_media_even_alongside_text() {
         json!({"role":"user", "content":[{"type":"text","text":"look"},{"type":"video_url"}]}),
     ] {
         let chat: Chat = serde_json::from_str(&json!({"messages":[message]}).to_string()).unwrap();
-        assert!(chat.image_urls(8).unwrap().is_none());
+        assert!(chat.image_urls().is_none());
     }
 }
 
@@ -385,7 +385,7 @@ async fn inkling_bound_triggers_and_retired_masks() -> Result<()> {
     let token = |s: &str| vocab.tokenizer.ordinary(s).unwrap()[0];
     let (x, y, z) = (token("X"), token("Y"), token("Z"));
     let prepare = |fields: Value| {
-        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Letters"}],"temperature":0.7,"reasoning_effort":"none"});
+        let mut body = json!({"model":ALIAS,"messages":[{"role":"user","content":"Letters"}],"temperature":0.7,"top_p":0.99,"reasoning_effort":"none"});
         body.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());

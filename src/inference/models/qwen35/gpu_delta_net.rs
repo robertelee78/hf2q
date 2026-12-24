@@ -820,51 +820,9 @@ pub fn apply_proj_with_ggml_type(
             }
         }
         DType::F32 => {
-            // Legacy inline cast path.
-            //
-            // ADR-015 iter14: lift `weight_bf16` cast scratch to the
-            // per-decode-token pool — function-local scratch consumed by the
-            // matmul dispatch in the SAME encoder; encoder is not committed
-            // here (caller commits).  Pool ARC anchor required under
-            // unretained refs; safe and a no-op under retained refs.
-            // Branch unused on Qwen3.6 dwq46 (Q4_0 takes the U8 path) but
-            // lifted for hygiene.
-            let n_w = (out_features * in_features) as usize;
-            let weight_bf16 = super::decode_pool::pooled_alloc_buffer(
-                device,
-                n_w * 2,
-                DType::BF16,
-                vec![out_features as usize, in_features as usize],
-            )
-            .map_err(|e| anyhow!("alloc weight_bf16 (pooled): {e}"))?;
-            cast(
-                encoder,
-                registry,
-                device.metal_device(),
-                weight,
-                &weight_bf16,
-                n_w,
-                CastDirection::F32ToBF16,
-            )
-            .context("cast weight F32→BF16")?;
-            encoder.memory_barrier();
-            let params = DenseMmBf16F32Params {
-                m: seq_len,
-                n: out_features,
-                k: in_features,
-                src0_batch: 1,
-                src1_batch: 1,
-            };
-            dense_matmul_bf16_f32_tensor(
-                encoder,
-                registry,
-                device,
-                &weight_bf16,
-                input,
-                &mut dst,
-                &params,
-            )
-            .context("dense_matmul_bf16_f32_tensor proj (F32 legacy)")?;
+            crate::inference::native_codecs::project_f32(
+                encoder, registry, device, input, weight, &dst, seq_len, in_features, out_features,
+            )?;
         }
         other => {
             return Err(anyhow!("apply_proj: unsupported weight dtype {:?}", other));
@@ -1203,47 +1161,9 @@ pub fn apply_proj_into_with_ggml_type(
             }
         }
         DType::F32 => {
-            // Legacy inline cast path — same as `apply_proj`. The
-            // `weight_bf16` scratch is per-layer per-call, and lifting it
-            // into the arena is impractical (one slot per F32 weight tensor
-            // would multiply slot count by 5). The F32 branch is unused on
-            // Qwen3.6 dwq46 (Q4_0 takes the U8 path); pooled is fine here.
-            let n_w = (out_features * in_features) as usize;
-            let weight_bf16 = super::decode_pool::pooled_alloc_buffer(
-                device,
-                n_w * 2,
-                DType::BF16,
-                vec![out_features as usize, in_features as usize],
-            )
-            .map_err(|e| anyhow!("alloc weight_bf16 (pooled, arena F32 fallback): {e}"))?;
-            cast(
-                encoder,
-                registry,
-                device.metal_device(),
-                weight,
-                &weight_bf16,
-                n_w,
-                CastDirection::F32ToBF16,
-            )
-            .context("cast weight F32→BF16 (arena F32 fallback)")?;
-            encoder.memory_barrier();
-            let params = DenseMmBf16F32Params {
-                m: seq_len,
-                n: out_features,
-                k: in_features,
-                src0_batch: 1,
-                src1_batch: 1,
-            };
-            dense_matmul_bf16_f32_tensor(
-                encoder,
-                registry,
-                device,
-                &weight_bf16,
-                input,
-                dst,
-                &params,
-            )
-            .context("dense_matmul_bf16_f32_tensor proj (arena F32 fallback)")?;
+            crate::inference::native_codecs::project_f32(
+                encoder, registry, device, input, weight, dst, seq_len, in_features, out_features,
+            )?;
         }
         other => {
             return Err(anyhow!(

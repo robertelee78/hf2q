@@ -172,6 +172,7 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         let persist = operator_settings::resolve_kv_persist_budget(
             args.planning.kv_persist_budget.as_deref(),
             defaults,
+            args.planning.kv_persist_path.as_deref(),
         )
         .map_err(anyhow::Error::msg)?;
         operator_settings::validate_kv_persist_plan(
@@ -180,6 +181,9 @@ fn inspect_inkling(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         )
         .map_err(anyhow::Error::msg)?;
         println!("Model: {}\nArchitecture: Inkling 2 Mini", args.model.display());
+        if let Some(directory) = &args.planning.kv_persist_path {
+            println!("{}", operator_settings::describe_kv_persist(directory, persist));
+        }
         // As serve does: without --mmproj, one that lies beside the model.
         let (projector, automatic) = match &args.mmproj {
             Some(path) => (Some(path.clone()), false),
@@ -308,6 +312,7 @@ fn inspect(
         operator_defaults,
     )
     .map_err(anyhow::Error::msg)?;
+    let named_projector = args.mmproj.clone().map(super::api::engine_deepseek41::ProjectorPath::Named);
     let mut engine_config = super::multi_model::EngineConfig {
         engine_mode: operator_settings::resolve_scheduler(&args.planning, operator_defaults)
             .map_err(anyhow::Error::msg)?,
@@ -315,7 +320,7 @@ fn inspect(
         requested_context: requested,
         kv_cache_budget_bytes: kv_budget.bytes,
         kv_persist_dir: args.planning.kv_persist_path.clone(),
-        mmproj_path: args.mmproj.clone(),
+        mmproj_path: named_projector.clone(),
         glp_reference: args.glp.clone(),
         glp_alpha: args.glp_alpha,
         kv_graft_path: args.kv_graft.clone(),
@@ -329,6 +334,7 @@ fn inspect(
     let kv_persist_budget = operator_settings::resolve_kv_persist_budget(
         args.planning.kv_persist_budget.as_deref(),
         operator_defaults,
+        args.planning.kv_persist_path.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;
     operator_settings::validate_kv_persist_plan(
@@ -385,7 +391,7 @@ fn inspect(
             &gguf,
             &args.model,
             context.effective_tokens,
-            args.mmproj.as_deref(),
+            named_projector.as_ref(),
         )
         .and_then(|prepared| {
             prepared.with_graft(args.kv_graft.as_deref(), &gguf).map_err(|error| {
@@ -423,6 +429,7 @@ fn inspect(
     let mut fits: Result<()> = Ok(());
     let mut speed = None;
     let mut v41_vision = None;
+    let mut v41_images_off = None;
     let mut graft = None;
     let resource_report = if matches!(architecture.as_str(), "deepseek4" | "deepseek41") {
         let report = (|| -> Result<String> {
@@ -449,6 +456,7 @@ fn inspect(
                     *max_slots = plan.envelope.slots;
                 }
                 v41_vision = prepared.vision_summary(&plan.envelope);
+                v41_images_off = prepared.images_off.clone();
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));
             }
             let capacity = host.capacity(&plan)?;
@@ -607,7 +615,10 @@ fn inspect(
         None
     };
     let vision = if architecture == "deepseek41" {
-        v41_vision.unwrap_or_else(|| "off; name a projector file with --mmproj to answer image questions".to_owned())
+        v41_vision.unwrap_or_else(|| match v41_images_off {
+            Some(reason) => format!("off; {reason}"),
+            None => "off".to_owned(),
+        })
     } else {
         match (vision_contract.is_some(), projector.is_some()) {
             (true, true) if args.mmproj.is_none() => {

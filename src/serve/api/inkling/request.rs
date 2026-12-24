@@ -1,6 +1,6 @@
 mod media;
 
-pub(crate) use media::{EncodedMedia, Media};
+pub(crate) use media::{Picture, Pixels};
 
 use super::{constraints::Constraints, Vocabulary};
 use crate::core::inkling_encoding::{parse_effort, Chat, Fields, TOKENS};
@@ -165,6 +165,23 @@ impl Controls {
     }
 }
 
+/// Agents send one set of template settings to every model. The Inkling format
+/// always keeps earlier thinking, and reads no setting that is not handled
+/// elsewhere. Refuse only what would ask for a different prompt.
+fn template_setting(field: &str, value: &RawValue) -> Result<(), ApiError> {
+    let param = format!("chat_template_kwargs.{field}");
+    if crate::serve::api::engine::RESERVED_TEMPLATE_KWARGS.contains(&field) {
+        return Err(invalid(&param, "this name belongs to the request itself"));
+    }
+    if field == "preserve_thinking" && !matches!(value.get(), "true" | "null") {
+        return Err(invalid(
+            &param,
+            "Inkling always keeps earlier thinking in the prompt; send true or omit this setting",
+        ));
+    }
+    Ok(())
+}
+
 // Keep messages on S1's raw, duplicate-checking path (including object arguments
 // and integers wider than u64). Do not round-trip history through Value.
 fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiError> {
@@ -200,10 +217,13 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiEr
                                 | "thinking_token_budget"
                         )
                     };
-                    if !known {
+                    if known {
+                        controls.set(&field, value)?;
+                    } else if key == "chat_template_kwargs" {
+                        template_setting(&field, value)?;
+                    } else {
                         return Err(unsupported(&format!("{key}.{field}")));
                     }
-                    controls.set(&field, value)?;
                 }
             }
             _ => {
@@ -234,7 +254,7 @@ fn options(body: &[u8]) -> Result<(ChatCompletionRequest, Controls, Chat), ApiEr
 
 pub(super) struct Request {
     pub prompt: Vec<u32>,
-    pub images: Vec<EncodedMedia>,
+    pub images: Vec<Picture>,
     pub prior_calls: usize,
     pub model: String,
     pub stream: bool,
@@ -302,7 +322,15 @@ pub(super) fn prepare(
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
 ) -> Result<Request, ApiError> {
-    prepare_named(body, context, defaults, vocab, config, super::known_model)
+    prepare_named(
+        body,
+        context,
+        defaults,
+        vocab,
+        config,
+        true,
+        super::known_model,
+    )
 }
 
 pub(super) fn prepare_named(
@@ -311,6 +339,7 @@ pub(super) fn prepare_named(
     defaults: &Defaults,
     vocab: &Vocabulary,
     config: &crate::serve::api::state::ServerConfig,
+    projector: bool,
     accepts: impl FnOnce(&str) -> bool,
 ) -> Result<Request, ApiError> {
     let (mut req, mut controls, mut chat) = options(body)?;
@@ -346,7 +375,7 @@ pub(super) fn prepare_named(
     let constraints = Constraints::compile(&req, vocab)?;
     chat.prepare_completion(controls.level(), !constraints.tools.is_empty())
         .map_err(|e| invalid("messages", e))?;
-    let media = media::inspect(&chat)?;
+    let media = media::inspect(&chat, projector)?;
     let prompt = vocab
         .tokenizer
         .render(&chat, &media.sizes)

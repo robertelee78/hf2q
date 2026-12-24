@@ -101,17 +101,25 @@ impl Target<'_> {
 
     // The projection replaces embedding lookup only. Keep the causal grid,
     // journal and stage boundaries identical to text, and leave the head to END.
-    pub(crate) fn begin_image_prefill(&mut self, remaining: &[f32]) -> Result<()> {
-        use sha2::{Digest, Sha256};
+    // `span` names the rows; `remaining` are those from the cursor on.
+    pub(crate) fn begin_image_prefill(
+        &mut self,
+        span: &cache::recovery::ImageSpan,
+        remaining: &[f32],
+    ) -> Result<()> {
         let rows = remaining.len() / WIDTH;
         ensure!(
-            rows > 0 && rows * WIDTH == remaining.len() && rows <= self.capacity - self.cursor,
+            rows > 0
+                && rows * WIDTH == remaining.len()
+                && rows <= self.capacity - self.cursor
+                && self.cursor + rows == span.start + span.tokens,
             "invalid Inkling projected span"
         );
         let n = self.tile_width(rows);
+        let first = self.cursor - span.start;
         let values = &remaining[..n * WIDTH];
         if n == 1 {
-            return self.begin_image_row(values, false);
+            return self.begin_image_row(span.key(first), values, false);
         }
         self.state.check(&self.slots, self.cursor)?;
         ensure!(
@@ -126,9 +134,7 @@ impl Target<'_> {
             .live
             .as_logical_mut_slice::<f32>()?
             .copy_from_slice(values);
-        let keys = values
-            .chunks_exact(WIDTH)
-            .map(|row| InputKey::Image(Sha256::digest(bytemuck::cast_slice(row)).into()));
+        let keys = (first..first + n).map(|row| InputKey::Image(span.key(row)));
         self.begin_tile(space, keys, false)
     }
 

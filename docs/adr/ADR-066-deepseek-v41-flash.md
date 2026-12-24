@@ -1640,7 +1640,7 @@ verdict. Neither this replay nor the observer measures throughput.
 
 ```sh
 HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_DEEPSEEK41_EXECUTION=served \
-  HF2Q_DEEPSEEK41_SPECULATION=dspark HF2Q_DEEPSEEK41_VISION=on \
+  HF2Q_DEEPSEEK41_SPECULATION=dspark \
   HF2Q_DEEPSEEK_PREFILL_WINDOWS=64 MODEL="$MODEL" \
   HF2Q_G7_LEDGER="$ROOT/teacher.json" HF2Q_G7_SHA256="$SHA256" HF2Q_G7_OUTPUT="$OUT" \
   cargo test --release --locked --bin hf2q trained_served_logits -- --ignored --test-threads=1
@@ -2096,8 +2096,7 @@ Acceptance:
 - Collected from `deepseek41-mxfp4-lossless` after Q2a qualified it; per-expert statistics; receipt with corpus identity. Q2a qualifies C9a, not the reduced C9d profile.
 
 Run `hf2q imatrix <1214-lossless.hf2q.json> --out <new.imatrix.gguf>`
-with `HF2Q_UNSAFE_EXPERIMENTS=1`, `HF2Q_DEEPSEEK41_EXECUTION=served`,
-`HF2Q_DEEPSEEK41_SPECULATION=off` and `HF2Q_DEEPSEEK41_VISION=off`.
+with `HF2Q_UNSAFE_EXPERIMENTS=1`. It leaves drafter and projector out by itself.
 The collector uses the audited 1214 text shards and the pinned, baked `cdv3`
 corpus, without chat framing or added BOS. Each cold window contains
 128–256 corpus tokens plus one uncounted recovery EOS. Rebalance a short
@@ -2600,8 +2599,10 @@ Acceptance:
 - Synthetic parity for mixed text/image prompts; image-bearing prefixes never collide with text-only prefixes.
 - The reference's single-chunk image prefill constraint (`model.py:1258`) is either preserved or lifted with its own parity proof.
 
-Execution policy: the lossless experimental server opts into its generation's
-projector with `VISION_MODE=on`. Images may cross prefill chunks. The mixed
+Execution policy: `serve` uses the projector next to the model or in its
+repository without a flag. Context, slots and drafting are settled first; the
+projector, with the memory for encoding, is added only if it still fits.
+`--mmproj` names another one. Images may cross prefill chunks. The mixed
 oracle (`scripts/adr066_replay/mixed.py`) compares one-shot, serial and
 3/2/3-token appends, splitting before the image end, with flash attention
 both off and on for matrix and chunked runs. Prefix reuse is memory-only
@@ -3050,10 +3051,10 @@ Acceptance:
 
 Extended qualification procedure retained for Q5p (v0.1.38):
 
-Dispatch `cache-lifecycle.yml` with `flash1214_only=true` for each signed
-candidate on the Q1 host. This records a separate `flash1214-<commit>`
-artifact, not a four-family lifecycle result. The default dispatch still
-runs the existing lifecycle; neither receipt substitutes for the other.
+Dispatch `cache-lifecycle.yml` for each signed candidate on the Q1 host. It
+runs the Gemma and Qwen lifecycle and then this check, which records a separate
+`flash1214-<commit>` artifact; neither receipt substitutes for the other. The
+earlier 0731 part of the lifecycle was removed for v0.1.40.
 The Flash-1214 check runs
 `scripts/deepseek41_release_gate.py --output NEW_PRIVATE_DIRECTORY` from the
 packed candidate against the same sealed binary. Prepare `uv` with Python

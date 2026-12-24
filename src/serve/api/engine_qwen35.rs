@@ -718,8 +718,7 @@ impl Qwen35LoadedModel {
                         tracing::info!(
                             cache_dir = %cache_dir.display(),
                             budget_bytes = budget_bytes,
-                            "ADR-027 iter-6b.2 + 23d-γ: Qwen35DiskPersistor constructed; \
-                             cold-process LCP resume enabled"
+                            "Qwen conversation store opened"
                         );
                         Some(std::sync::Arc::new(p))
                     }
@@ -2631,62 +2630,6 @@ fn qwen35_reported_cached_tokens(
     }
 }
 
-/// `true` when the running text ends with any of the registered stop
-/// strings.  Mirrors `engine::hit_stop_string` (kept private to that
-/// module for Gemma; replicated here so the Qwen35 path stays
-/// self-contained without cross-module coupling).
-fn qwen35_hit_stop_string(text: &str, stops: &[String]) -> bool {
-    if stops.is_empty() {
-        return false;
-    }
-    stops
-        .iter()
-        .any(|s| !s.is_empty() && text.ends_with(s.as_str()))
-}
-
-/// Strip the first matching trailing stop string from `text`.  Mirrors
-/// `engine::strip_trailing_stop`.
-fn qwen35_strip_trailing_stop(text: &mut String, stops: &[String]) {
-    for s in stops {
-        if !s.is_empty() && text.ends_with(s) {
-            let new_len = text.len() - s.len();
-            text.truncate(new_len);
-            return;
-        }
-    }
-}
-
-/// The part of `text` behind `sent` that may be shown now, and whether a stop
-/// string ends the answer. `text` is cut before the earliest stop; an ending
-/// that could still become one is held back until the next call.
-fn qwen35_visible_until_stop(
-    text: &mut String,
-    sent: &mut usize,
-    stops: &[String],
-) -> (String, bool) {
-    let stops = || stops.iter().filter(|stop| !stop.is_empty());
-    let hit = stops().filter_map(|stop| text[*sent..].find(stop.as_str())).min();
-    if let Some(at) = hit {
-        text.truncate(*sent + at);
-    }
-    let held = if hit.is_some() {
-        0
-    } else {
-        stops()
-            .filter_map(|stop| {
-                (1..stop.len()).rev().find(|&n| {
-                    stop.is_char_boundary(n) && text[*sent..].ends_with(&stop[..n])
-                })
-            })
-            .max()
-            .unwrap_or(0)
-    };
-    let end = text.len() - held;
-    let visible = text[*sent..end].to_owned();
-    *sent = end;
-    (visible, hit.is_some())
-}
-
 /// Reasoning token count: rerun the splitter token-by-token over the same
 /// UTF-8-safe text the decode loop emits (#553), attributing each completion
 /// token to the slot the splitter is in after its fragment.
@@ -3553,9 +3496,10 @@ fn generate_qwen35_once_ordinary(
     // Early EOS check on the prefill-emitted first token.
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
-        qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         text_decoder.discard();
     } else {
         for step in 1..max_tokens {
@@ -3636,9 +3580,8 @@ fn generate_qwen35_once_ordinary(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             decoded_text.push_str(&fragment);
-            if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
-                qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }
@@ -4127,8 +4070,7 @@ pub fn generate_qwen35_once_slot_aware(
         decoded_text.clear();
         text_decoder.discard();
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, stops) {
-        qwen35_strip_trailing_stop(&mut decoded_text, stops);
+    } else if super::token_text::cut_at_stop(&mut decoded_text, stops) {
         text_decoder.discard();
         finish_reason = "stop";
     }
@@ -4197,8 +4139,7 @@ pub fn generate_qwen35_once_slot_aware(
         generated_tokens.push(tok);
         let frag = text_decoder.push(&qwen.tokenizer, tok);
         decoded_text.push_str(&frag);
-        if qwen35_hit_stop_string(&decoded_text, stops) {
-            qwen35_strip_trailing_stop(&mut decoded_text, stops);
+        if super::token_text::cut_at_stop(&mut decoded_text, stops) {
             text_decoder.discard();
             finish_reason = "stop";
             break;
@@ -6779,7 +6720,13 @@ impl Qwen35DecodeState {
             decoded_text.clear();
             text_decoder.discard();
             finish_reason = "stop";
-        } else if qwen35_visible_until_stop(&mut decoded_text, &mut sent_text, &stop_strings).1 {
+        } else if super::token_text::visible_until_stop(
+            &mut decoded_text,
+            &mut sent_text,
+            &stop_strings,
+        )
+        .1
+        {
             text_decoder.discard();
             finish_reason = "stop";
         }
@@ -7367,7 +7314,7 @@ impl Qwen35DecodeState {
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.observe_generated(&self.generated_tokens, tool_opened);
         }
-        let (frag, stopped) = qwen35_visible_until_stop(
+        let (frag, stopped) = super::token_text::visible_until_stop(
             &mut self.decoded_text,
             &mut self.sent_text,
             &self.stop_strings,
@@ -8111,7 +8058,7 @@ impl Qwen35DecodeState {
         }
         // The rest of the verified window is behind the stop and not emitted;
         // `retained_prefix` still counts it, because the cache holds it.
-        let (fragment, stopped) = qwen35_visible_until_stop(
+        let (fragment, stopped) = super::token_text::visible_until_stop(
             &mut self.decoded_text,
             &mut self.sent_text,
             &self.stop_strings,
@@ -8701,11 +8648,18 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
     let mut reasoning_token_count = 0usize;
     let mut finish_reason: &'static str = "length";
 
+    let mut sent_text = 0;
+    let mut stopped = false;
     let mut text_decoder = super::token_text::TokenTextDecoder::default();
-    let first_text = text_decoder.push(&qwen.tokenizer, next_token);
+    let mut first_text = text_decoder.push(&qwen.tokenizer, next_token);
     let mut is_eos_first = qwen.eos_token_ids.contains(&next_token);
     if !is_eos_first && !first_text.is_empty() {
         accumulated_text.push_str(&first_text);
+        (first_text, stopped) = super::token_text::visible_until_stop(
+            &mut accumulated_text,
+            &mut sent_text,
+            &params.stop_strings,
+        );
         if !emit_fragment_qwen35_slot_aware(
             &mut reasoning_splitter,
             &mut tool_splitter,
@@ -8737,7 +8691,7 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
     if is_eos_first {
         finish_reason = "stop";
         text_decoder.discard();
-    } else if qwen35_hit_stop_string(&accumulated_text, &params.stop_strings) {
+    } else if stopped {
         finish_reason = "stop";
         is_eos_first = true;
         text_decoder.discard();
@@ -8814,6 +8768,11 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
             completion_tokens += 1;
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             accumulated_text.push_str(&fragment);
+            let (fragment, stopped) = super::token_text::visible_until_stop(
+                &mut accumulated_text,
+                &mut sent_text,
+                &params.stop_strings,
+            );
             if !emit_fragment_qwen35_slot_aware(
                 &mut reasoning_splitter,
                 &mut tool_splitter,
@@ -8838,7 +8797,7 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
             {
                 reasoning_token_count += 1;
             }
-            if qwen35_hit_stop_string(&accumulated_text, &params.stop_strings) {
+            if stopped {
                 finish_reason = "stop";
                 text_decoder.discard();
                 break;
@@ -8846,9 +8805,9 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
         }
     }
     // Flush an incomplete UTF-8 tail held back at EOS / max_tokens.
-    let tail = text_decoder.finish();
+    accumulated_text.push_str(&text_decoder.finish());
+    let tail = &accumulated_text[sent_text..];
     if !tail.is_empty() {
-        accumulated_text.push_str(&tail);
         if !emit_fragment_qwen35_slot_aware(
             &mut reasoning_splitter,
             &mut tool_splitter,
@@ -8858,7 +8817,7 @@ pub fn generate_stream_qwen35_once_extended_slot_aware(
             registration,
             params.tool_argument_wire_kinds.as_deref(),
             events,
-            &tail,
+            tail,
         ) {
             if let Some(c) = cancellation_counter {
                 c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9148,9 +9107,10 @@ pub(super) fn generate_qwen35_once_with_soft_tokens(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
-        qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         text_decoder.discard();
     } else {
         for step in 1..max_tokens {
@@ -9226,9 +9186,8 @@ pub(super) fn generate_qwen35_once_with_soft_tokens(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             decoded_text.push_str(&fragment);
-            if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
-                qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }
@@ -9475,9 +9434,10 @@ pub(super) fn generate_qwen35_once_with_soft_tokens_and_deepstack(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
-        qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         text_decoder.discard();
     } else {
         for step in 1..max_tokens {
@@ -9555,9 +9515,8 @@ pub(super) fn generate_qwen35_once_with_soft_tokens_and_deepstack(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             decoded_text.push_str(&fragment);
-            if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
-                qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }
@@ -10557,8 +10516,10 @@ pub(super) fn generate_stream_qwen35_once_extended(
     let mut finish_reason: &'static str = "length";
     let mut generated_tokens: Vec<u32> = Vec::with_capacity(max_tokens);
 
+    let mut sent_text = 0;
+    let mut stopped = false;
     let mut text_decoder = super::token_text::TokenTextDecoder::default();
-    let first_text = text_decoder.push(&qwen.tokenizer, next_token);
+    let mut first_text = text_decoder.push(&qwen.tokenizer, next_token);
     let mut is_eos_first = qwen.eos_token_ids.contains(&next_token);
     if !is_eos_first && qwen35_grammar_terminal_token(grammar_runtime.as_ref(), params, next_token)
     {
@@ -10567,6 +10528,11 @@ pub(super) fn generate_stream_qwen35_once_extended(
     }
     if !is_eos_first && !first_text.is_empty() {
         accumulated_text.push_str(&first_text);
+        (first_text, stopped) = super::token_text::visible_until_stop(
+            &mut accumulated_text,
+            &mut sent_text,
+            &params.stop_strings,
+        );
         if !emit_fragment_qwen35(
             &mut reasoning_splitter,
             &mut tool_splitter,
@@ -10599,7 +10565,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
     if is_eos_first {
         finish_reason = "stop";
         text_decoder.discard();
-    } else if qwen35_hit_stop_string(&accumulated_text, &params.stop_strings) {
+    } else if stopped {
         finish_reason = "stop";
         is_eos_first = true;
         text_decoder.discard();
@@ -10679,6 +10645,11 @@ pub(super) fn generate_stream_qwen35_once_extended(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             accumulated_text.push_str(&fragment);
+            let (fragment, stopped) = super::token_text::visible_until_stop(
+                &mut accumulated_text,
+                &mut sent_text,
+                &params.stop_strings,
+            );
             if !emit_fragment_qwen35(
                 &mut reasoning_splitter,
                 &mut tool_splitter,
@@ -10703,7 +10674,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
             {
                 reasoning_token_count += 1;
             }
-            if qwen35_hit_stop_string(&accumulated_text, &params.stop_strings) {
+            if stopped {
                 finish_reason = "stop";
                 text_decoder.discard();
                 break;
@@ -10711,9 +10682,9 @@ pub(super) fn generate_stream_qwen35_once_extended(
         }
     }
     // Flush an incomplete UTF-8 tail held back at EOS / max_tokens.
-    let tail = text_decoder.finish();
+    accumulated_text.push_str(&text_decoder.finish());
+    let tail = &accumulated_text[sent_text..];
     if !tail.is_empty() {
-        accumulated_text.push_str(&tail);
         if !emit_fragment_qwen35(
             &mut reasoning_splitter,
             &mut tool_splitter,
@@ -10724,7 +10695,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
             registration,
             params.tool_argument_wire_kinds.as_deref(),
             events,
-            &tail,
+            tail,
         ) {
             if let Some(c) = cancellation_counter {
                 c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11377,9 +11348,10 @@ pub fn generate_qwen35_once_with_soft_tokens_slot_aware(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
-        qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         text_decoder.discard();
     } else {
         for step in 1..max_tokens {
@@ -11454,9 +11426,8 @@ pub fn generate_qwen35_once_with_soft_tokens_slot_aware(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             decoded_text.push_str(&fragment);
-            if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
-                qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }
@@ -11713,9 +11684,10 @@ pub fn generate_qwen35_once_with_soft_tokens_and_deepstack_slot_aware(
 
     if qwen.eos_token_ids.contains(&next_token) {
         finish_reason = "stop";
-    } else if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+        decoded_text.clear();
+        text_decoder.discard();
+    } else if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
         finish_reason = "stop";
-        qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
         text_decoder.discard();
     } else {
         for step in 1..max_tokens {
@@ -11787,9 +11759,8 @@ pub fn generate_qwen35_once_with_soft_tokens_and_deepstack_slot_aware(
             generated_tokens.push(next_token);
             let fragment = text_decoder.push(&qwen.tokenizer, next_token);
             decoded_text.push_str(&fragment);
-            if qwen35_hit_stop_string(&decoded_text, &params.stop_strings) {
+            if super::token_text::cut_at_stop(&mut decoded_text, &params.stop_strings) {
                 finish_reason = "stop";
-                qwen35_strip_trailing_stop(&mut decoded_text, &params.stop_strings);
                 text_decoder.discard();
                 break;
             }

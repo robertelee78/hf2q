@@ -692,9 +692,6 @@ pub(super) fn vit_attention_flash_d72_gpu(
     alloc: &mut dyn FnMut(DType, Vec<usize>) -> Result<MlxBuffer>,
 ) -> Result<MlxBuffer> {
     const HEAD_DIM: u32 = 72;
-    const BQ: u32 = 32;
-    const BK: u32 = 16;
-    const WM: u32 = 4;
 
     let elements = (batch as usize)
         .checked_mul(num_heads as usize)
@@ -746,64 +743,17 @@ pub(super) fn vit_attention_flash_d72_gpu(
     encoder.memory_barrier();
 
     let out_f16 = alloc(DType::F16, head_shape.clone())?;
-    let nq = batch.div_ceil(BQ);
-    let nk = batch.div_ceil(BK);
-    let ql_rem = batch % BQ;
-    let kl_rem = batch % BK;
-    let pipeline = registry
-        .get_pipeline_with_bool_constants(
-            VIT_FLASH_ATTN_F16_D72,
-            device.metal_device(),
-            &[
-                (200, ql_rem == 0),
-                (201, kl_rem == 0),
-                (300, false),
-                (301, false),
-                (303, false),
-            ],
-        )
-        .map_err(|error| anyhow!("vit_attention_flash_d72_gpu: compile pipeline: {error}"))?;
-
-    let seq_stride = i64::from(HEAD_DIM);
-    let head_stride = i64::from(batch) * seq_stride;
-    let batch_stride = i64::from(num_heads) * head_stride;
-    let params = AttnParamsGpu {
-        b: 1,
-        h: num_heads as i32,
-        d: HEAD_DIM as i32,
-        ql: batch as i32,
-        kl: batch as i32,
-        gqa_factor: 1,
+    vit_flash_attention_f16(
+        encoder,
+        registry,
+        device,
+        [&q_f16, &k_f16, &v_f16],
+        &out_f16,
+        batch,
+        num_heads,
+        HEAD_DIM,
         scale,
-        softcapping: 1.0,
-        nq: nq as i32,
-        nk: nk as i32,
-        nq_aligned: (batch / BQ) as i32,
-        nk_aligned: (batch / BK) as i32,
-        ql_rem: ql_rem as i32,
-        kl_rem: kl_rem as i32,
-        ql_off: 0,
-        _pad: 0,
-        q_strides: [batch_stride, head_stride, seq_stride],
-        k_strides: [batch_stride, head_stride, seq_stride],
-        v_strides: [batch_stride, head_stride, seq_stride],
-        o_strides: [batch_stride, head_stride, seq_stride],
-    };
-    encoder.encode_threadgroups_with_args(
-        pipeline,
-        &[
-            (0, KernelArg::Buffer(&q_f16)),
-            (1, KernelArg::Buffer(&k_f16)),
-            (2, KernelArg::Buffer(&v_f16)),
-            (3, KernelArg::Buffer(&out_f16)),
-            (
-                4,
-                KernelArg::Bytes(mlx_native::ops::encode_helpers::as_bytes(&params)),
-            ),
-        ],
-        MTLSize::new(nq as u64, num_heads as u64, 1),
-        MTLSize::new(32, WM as u64, 1),
-    );
+    )?;
     encoder.memory_barrier();
 
     let out_head_f32 = alloc(DType::F32, head_shape.clone())?;
@@ -835,6 +785,89 @@ pub(super) fn vit_attention_flash_d72_gpu(
     )
     .context("vit_attention_flash_d72_gpu: permute output")?;
     Ok(output)
+}
+
+/// The tiled kernel itself: every row attends to all rows of `batch`. Queries,
+/// keys, values and the result are F16 and lie head by head.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vit_flash_attention_f16(
+    encoder: &mut CommandEncoder,
+    registry: &mut KernelRegistry,
+    device: &MlxDevice,
+    [q, k, v]: [&MlxBuffer; 3],
+    out: &MlxBuffer,
+    batch: u32,
+    num_heads: u32,
+    head_dim: u32,
+    scale: f32,
+) -> Result<()> {
+    const BQ: u32 = 32;
+    const BK: u32 = 16;
+    const WM: u32 = 4;
+    let name = match head_dim {
+        64 => "flash_attn_prefill_f16_d64",
+        72 => VIT_FLASH_ATTN_F16_D72,
+        _ => anyhow::bail!("vit_flash_attention_f16: no kernel for heads of {head_dim}"),
+    };
+    let nq = batch.div_ceil(BQ);
+    let nk = batch.div_ceil(BK);
+    let ql_rem = batch % BQ;
+    let kl_rem = batch % BK;
+    let pipeline = registry
+        .get_pipeline_with_bool_constants(
+            name,
+            device.metal_device(),
+            &[
+                (200, ql_rem == 0),
+                (201, kl_rem == 0),
+                (300, false),
+                (301, false),
+                (303, false),
+            ],
+        )
+        .map_err(|error| anyhow!("vit_flash_attention_f16: compile pipeline: {error}"))?;
+
+    let seq_stride = i64::from(head_dim);
+    let head_stride = i64::from(batch) * seq_stride;
+    let batch_stride = i64::from(num_heads) * head_stride;
+    let params = AttnParamsGpu {
+        b: 1,
+        h: num_heads as i32,
+        d: head_dim as i32,
+        ql: batch as i32,
+        kl: batch as i32,
+        gqa_factor: 1,
+        scale,
+        softcapping: 1.0,
+        nq: nq as i32,
+        nk: nk as i32,
+        nq_aligned: (batch / BQ) as i32,
+        nk_aligned: (batch / BK) as i32,
+        ql_rem: ql_rem as i32,
+        kl_rem: kl_rem as i32,
+        ql_off: 0,
+        _pad: 0,
+        q_strides: [batch_stride, head_stride, seq_stride],
+        k_strides: [batch_stride, head_stride, seq_stride],
+        v_strides: [batch_stride, head_stride, seq_stride],
+        o_strides: [batch_stride, head_stride, seq_stride],
+    };
+    encoder.encode_threadgroups_with_args(
+        pipeline,
+        &[
+            (0, KernelArg::Buffer(q)),
+            (1, KernelArg::Buffer(k)),
+            (2, KernelArg::Buffer(v)),
+            (3, KernelArg::Buffer(out)),
+            (
+                4,
+                KernelArg::Bytes(mlx_native::ops::encode_helpers::as_bytes(&params)),
+            ),
+        ],
+        MTLSize::new(nq as u64, num_heads as u64, 1),
+        MTLSize::new(32, WM as u64, 1),
+    );
+    Ok(())
 }
 
 /// Large-sequence bidirectional attention without a quadratic score tensor.
