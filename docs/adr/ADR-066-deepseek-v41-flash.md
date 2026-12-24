@@ -3797,12 +3797,12 @@ How the check works (2026-12-22, `src/inference/glp/checkpoint.rs`): hf2q carrie
 | Inkling 2 Mini | `attn_output`, `attn_q`, `attn_v` |
 
 - Distance: for each sampled matrix, the relative error against the original, divided by the error its storage type usually causes. Every scalar type, IQ1, IQ2 and IQ3 are compared this way.
-- Rounding: for types that code each value on its own (F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K), whether each value is the level nearest to the original among the levels its block uses. The publisher's choice of scales does not matter.
+- Rounding: for types that code each value on its own (F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_1, Q4_0, IQ4_NL, IQ4_XS, Q3_K, Q2_K), whether each value is the level nearest to the original among the levels seen in its group of 16 values. A value counts as off when another of those levels is nearer by more than 0.05 of the step between them. A float value counts as off when it differs by more than a thousandth of itself plus 1e-7. The publisher's choice of scales does not matter.
 - **Differs**: three or more matrices are over 2 times the usual error. A float matrix counts when its error is over 2%.
-- **Matches**: otherwise, when at most 3 values in 25,000 are off their nearest level; or when such values appear in at least 95% of the matrices, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value changed, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
+- **Matches**: otherwise, when at most 3 of 25,000 values compared for rounding are off; or when such values appear in at least 95% of the matrices compared for rounding, at least a tenth of them are over 0.4 steps off, and the mean distance is at most 1.2. That second pattern is what a quantizer that adjusts its rounding (GSQ) leaves. It never applies when a float value is off, because nothing is rounded there. A file with over half of the sampled matrices in types that code groups of values is never called a match.
 - **Close**: everything else near the original, such as many low-bit files and light fine-tunes.
 - **Cannot tell**: no reference of this shape, or hf2q can compare fewer than half of the sampled matrices.
-- What it cannot see: a match says only that all compared tensors are equal to the original within the rounding of their storage type. Changes only in tensors or rows that are not compared (experts, norms, routers, embeddings and rows outside the sample), and changes smaller than the rounding step, are not seen: such a file gets the same result as the original in the same storage types, which can be a match.
+- What it cannot see: a match says only that the compared samples stay within the limits above. Up to two matrices may be over 2 times the usual error. Changes only in tensors or rows that are not compared (experts, norms, routers, embeddings and rows outside the sample), and changes too small to push the sampled values past the limits above, are not seen: such a file gets the same result as the original in the same storage types, which can be a match.
 
 Survey behind the limits (2026-12-23, samples read from published files):
 
@@ -3855,7 +3855,7 @@ Acceptance:
 - The published `hademarus-dsv41-had-work-oblique` v4 file no longer fails as damaged. It lists the features hf2q lacks.
 - A corrupted direction or probe is still refused.
 - A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
-- The proof for each default is a real cached omp session with the direction shown active in response counters.
+- The proof for each default is a real cached omp session with the direction shown by the start line that names the bound file, the server's GLP report, a dose that is not 0, and cached tokens per response. (Reworded 2026-12-24: hf2q has no GLP counter in a response, and `--glp` applies to every request of a server. The report alone also says active at dose 0.)
 
 Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
 
@@ -3898,11 +3898,15 @@ Tested default for Qwen3.8-27B (2026-12-23): `msuiche/Qwen3.8-27B-abliterated-cy
 
 | Model file | Thinking | 1 agent | 4 agents |
 |---|---|---|---|
-| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | off | pass, 196 s | 4 of 4, 675 s |
+| Unsloth UD-Q4_K_XL, renamed, server without network, before steering ran at full speed | on (off was requested, see below) | pass, 196 s | 4 of 4, 675 s |
 | same | on | pass, 156 s | 4 of 4, 618 s |
 | ggml-org Q4_K_M, steering at full speed (PR #1442) | on | pass, 63 s | 4 of 4, 116 s |
+| same, later build with PR #1449 | on | pass, 41 s | 4 of 4, 90 s |
+| same | off, requested in both fields | pass, 23 s | 4 of 4, 55 s |
 
-GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the last row had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
+The first row was meant to have thinking off. The test client's request carried both hf2q's own `hf2q_enable_thinking: false` and `chat_template_kwargs.enable_thinking: true`; hf2q followed the second, so the model was thinking, and the row counts as a second run with thinking on. PR #1492 fixed that: hf2q now obeys its own off field. For the last row the client sent `enable_thinking: false` in both places; its 70 answers held no thinking, and every follow-up reused the cache.
+
+GLP was active in every run and no reasoning appeared as answer text. In the first two rows ten follow-ups read an answer again, each after a thinking limit; PR #1439 fixed that, and the later rows had none. An exact URL and a local path to the file also steered. `OWNER/REPO` stops, because that repository holds two GLP files, and lists both URLs. A fine-tune with light changes was called close, and the default was used with the line that says so. A copy with one damaged direction was refused.
 
 Decode speed on Q4_K_M, three prompts: 88, 92 and 48 tokens/s without `--glp`, and 87, 84 and 41 with it. One draft round takes the same time in both; the steered answers accept fewer drafts.
 

@@ -24,7 +24,7 @@ pub enum Compatibility {
     Undeclared,
     /// Names agree, but the vector declares no commit or another one.
     Named,
-    /// Repository/name and the declared immutable commit agree.
+    /// Names and the declared immutable commit agree.
     Checkpoint,
 }
 
@@ -76,12 +76,7 @@ impl CheckpointIdentity {
         if let Some(name) = identity.name.as_deref().filter(|name| name.contains('/')) {
             let reference = HfModelReference::parse(name, None)
                 .context("invalid repository-qualified base model name")?;
-            if let Some(repository) = identity.repository.as_deref() {
-                if !repository.eq_ignore_ascii_case(reference.repo_id()) {
-                    bail!("base model name and repo_url declare different repositories");
-                }
-            }
-            identity.repository = Some(reference.repo_id().to_owned());
+            identity.repository.get_or_insert_with(|| reference.repo_id().to_owned());
         }
         if let (Some(name), Some(repository)) = (&identity.name, &identity.repository) {
             if normalize_name(name.rsplit('/').next().unwrap_or(name))
@@ -106,28 +101,12 @@ impl CheckpointIdentity {
     }
 
     pub fn validate_for(&self, model: &Self) -> Result<Compatibility> {
-        if let Some(repository) = self.repository.as_deref() {
-            let served = model.repository.as_deref()
-                .context("GLP declares a base repository but the model has no verifiable repository metadata")?;
-            if !repository.eq_ignore_ascii_case(served) {
-                bail!("GLP base repository mismatch: vector={repository}, model={served}");
-            }
-        }
-        if let Some(name) = self.name.as_deref() {
-            let expected = name.rsplit('/').next().unwrap_or(name);
-            let served = model
-                .slug()
-                .context("GLP declares a base name but the model has no base name metadata")?;
+        // Only another model name shows another model. Copies of a model live
+        // under other owners.
+        if let Some(expected) = self.slug() {
+            let served = model.slug().context("GLP declares a base model but the model has no name")?;
             if normalize_name(expected) != normalize_name(served) {
-                bail!("GLP base model mismatch: vector={name}, model={served}");
-            }
-        }
-        // Organization is descriptive GGUF provenance, not necessarily an HF
-        // account handle. Compare it when supplied by both sides, and never
-        // manufacture a repository ID from it.
-        if let (Some(expected), Some(served)) = (&self.organization, &model.organization) {
-            if normalize_name(expected) != normalize_name(served) {
-                bail!("GLP base organization mismatch: vector={expected}, model={served}");
+                bail!("GLP base model mismatch: vector={expected}, model={served}");
             }
         }
         Ok(if self.name.is_none() && self.repository.is_none() {
@@ -141,7 +120,7 @@ impl CheckpointIdentity {
     }
 }
 
-fn normalize_name(name: &str) -> String {
+pub(super) fn normalize_name(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .flat_map(char::to_lowercase)

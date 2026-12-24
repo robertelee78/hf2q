@@ -10,6 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::compatibility::normalize_name;
 use super::{
     BoundGlp, CheckpointIdentity, Compatibility, GlpError, GlpHookPoint, GlpMode, GlpResidualSite,
     GlpVector,
@@ -227,9 +228,12 @@ impl Family {
         coords: &Coordinates,
     ) -> Result<()> {
         fits(
-            // Only another repository shows another model. A missing or other
+            // Only another model name shows another model. A missing or other
             // revision gets a warning at admission.
-            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository)),
+            checkpoint.slug().is_none_or(|own| {
+                let ours = self.repository.rsplit('/').next().unwrap_or(self.repository);
+                normalize_name(own) == normalize_name(ours)
+            }),
             || self.other_checkpoint().0,
         )?;
         self.validate_coordinates(target, vector, coords)
