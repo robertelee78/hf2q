@@ -161,17 +161,73 @@ async fn resolve_local(
     }
 }
 
+/// The server's own final `Error:` line, as one bounded terminal-safe line.
+///
+/// Only the log's last line is considered, and only when it begins exactly
+/// with `Error: ` at column zero: that is the message hf2q itself wrote right
+/// before exiting, and without it an early exit tells the user nothing but a
+/// file name. Every other line stays private, because loader output can carry
+/// local paths or credentials. A last line that does not fit the bounded tail
+/// read is treated as absent rather than shown as a fragment.
+fn server_error_line(path: &std::path::Path) -> Option<String> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    const PREFIX: &str = "Error: ";
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    // One byte before the window says whether the window starts at a line
+    // start, so a complete last line is never mistaken for a fragment.
+    let start = length.saturating_sub(TAIL_BYTES);
+    let probe = start.saturating_sub(1);
+    if probe > 0 || start > 0 {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(probe)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, TAIL_BYTES.saturating_add(1)),
+        &mut bytes,
+    )
+    .ok()?;
+    if start > 0 {
+        // Drop the partial first line unless the window began at a line start.
+        let at_line_start = bytes.first() == Some(&b'\n');
+        let cut = if at_line_start {
+            1
+        } else {
+            bytes.iter().position(|byte| *byte == b'\n')? + 1
+        };
+        bytes.drain(..cut);
+    }
+    let tail = String::from_utf8_lossy(&bytes);
+    // Strictly the last line: anything earlier is private, whatever it says.
+    let reason = tail.lines().next_back()?.strip_prefix(PREFIX)?;
+    let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rendered = super::control::terminal_safe(&one_line);
+    (!rendered.is_empty()).then_some(rendered)
+}
+
+/// The retained log path, and the server's own reason when it wrote one.
+fn retained_log_note(path: &std::path::Path) -> String {
+    let location = format!(
+        "private chat-owned server log retained at {}",
+        path.display()
+    );
+    match server_error_line(path) {
+        Some(reason) => format!("{reason}\n{location}"),
+        None => location,
+    }
+}
+
 fn finalize_failed_startup(error: anyhow::Error, child: &mut OwnedServerProcess) -> anyhow::Error {
     let cleanup = stop_failed_child(child);
     let retained_log = child.retain_log();
     match (cleanup, retained_log) {
-        (Ok(()), Ok(path)) => anyhow::anyhow!(
-            "{error:#}; private chat-owned server log retained at {}",
-            path.display()
-        ),
+        (Ok(()), Ok(path)) => {
+            anyhow::anyhow!("{error:#}: {}", retained_log_note(&path))
+        }
         (Err(stop_error), Ok(path)) => anyhow::anyhow!(
-            "{error:#}; cleanup failed: {stop_error:#}; private chat-owned server log retained at {}",
-            path.display()
+            "{error:#}; cleanup failed: {stop_error:#}: {}",
+            retained_log_note(&path)
         ),
         (Ok(()), Err(log_error)) => anyhow::anyhow!(
             "{error:#}; additionally failed to retain the private chat-owned server log: {log_error:#}"
@@ -765,6 +821,91 @@ mod tests {
             .any(|pair| pair == ["--kv-graft", "/tmp/graft.gguf"]));
     }
 
+    #[test]
+    fn an_earlier_error_line_and_a_partial_tail_line_stay_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let earlier = directory.path().join("earlier.log");
+        std::fs::write(
+            &earlier,
+            "Error: token=hf_secret\nstartup aborted while reading /private/operator/model.gguf\n",
+        )
+        .unwrap();
+        assert_eq!(server_error_line(&earlier), None);
+        let note = retained_log_note(&earlier);
+        assert!(!note.contains("hf_secret"));
+        assert!(!note.contains("/private/operator"));
+        assert_eq!(note.lines().count(), 1);
+
+        // A trailing blank line must not let an earlier error line through.
+        let blank = directory.path().join("blank.log");
+        std::fs::write(&blank, "Error: token=hf_secret\n\n").unwrap();
+        assert_eq!(server_error_line(&blank), None);
+
+        // A fragment that happens to start the window on "Error: " is not a
+        // line: the byte before the window is not a newline.
+        const WINDOW: usize = 64 * 1024;
+        let suffix = |head: &str| {
+            let mut line = String::from(head);
+            line.push_str(&"x".repeat(WINDOW - head.len() - 1));
+            line.push('\n');
+            assert_eq!(line.len(), WINDOW);
+            line
+        };
+        let fragment = directory.path().join("fragment.log");
+        std::fs::write(
+            &fragment,
+            format!("prelude Z{}", suffix("Error: token=hf_secret ")),
+        )
+        .unwrap();
+        assert_eq!(server_error_line(&fragment), None);
+
+        // The same suffix preceded by a newline is a complete last line.
+        let exact = directory.path().join("exact.log");
+        std::fs::write(
+            &exact,
+            format!("prelude\n{}", suffix("Error: the model file ends early ")),
+        )
+        .unwrap();
+        let reason = server_error_line(&exact).expect("a complete last line");
+        assert!(reason.starts_with("the model file ends early"));
+        assert!(reason.chars().count() <= 257, "bounded: {}", reason.len());
+
+        // Invalid UTF-8 earlier in the log must not hide a valid last line.
+        let mixed = directory.path().join("mixed.log");
+        let mut raw = b"loading \xff\xfe model\n".to_vec();
+        raw.extend_from_slice("Error: hf2q cannot read this file\n".as_bytes());
+        std::fs::write(&mixed, raw).unwrap();
+        assert_eq!(
+            server_error_line(&mixed).as_deref(),
+            Some("hf2q cannot read this file")
+        );
+
+        let indented = directory.path().join("indented.log");
+        std::fs::write(&indented, "   Error: token=hf_secret\n").unwrap();
+        assert_eq!(server_error_line(&indented), None);
+    }
+
+    #[test]
+    fn failed_startup_shows_the_server_s_own_error_line_and_nothing_else() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.log");
+        std::fs::write(
+            &path,
+            "loading /private/operator/model.gguf token=hf_secret\n\
+             Error: hf2q has no tested GLP file for Qwen4-35B-A3B yet; name one with --glp PATH\n",
+        )
+        .unwrap();
+        let note = retained_log_note(&path);
+        let (reason, location) = note.split_once('\n').expect("reason, then the log path");
+        assert_eq!(
+            reason,
+            "hf2q has no tested GLP file for Qwen4-35B-A3B yet; name one with --glp PATH"
+        );
+        assert!(location.contains(&path.display().to_string()));
+        assert!(!note.contains("hf_secret"));
+        assert!(!note.contains("/private/operator/model.gguf"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_startup_stops_child_and_retains_path_without_echoing_private_log() {
@@ -791,6 +932,7 @@ mod tests {
         assert!(rendered.contains(&log_path.display().to_string()));
         assert!(!rendered.contains("/private/operator/model.gguf"));
         assert!(!rendered.contains("hf_secret"));
+        assert!(!rendered.contains("token="));
         assert!(log_path.exists());
         assert_eq!(unsafe { libc::kill(child_pid, 0) }, -1);
         assert_eq!(
