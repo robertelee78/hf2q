@@ -366,7 +366,6 @@ pub(crate) fn read_inkling_glp(bytes: &[u8], dose: Option<f32>) -> Result<Envelo
 }
 
 fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> Result<Envelope> {
-    ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     // Published files number Inkling's 48 passes through 24 layers in different
     // ways and do not say which, so a guess could steer the wrong passes.
     super::envelope::fits(super::flash1017::native_namespace(bytes)?, || {
@@ -374,6 +373,7 @@ fn read_inkling_for(bytes: &[u8], dose: Option<f32>, weights: Option<&str>) -> R
          for Inkling hf2q runs files made by `hf2q calibrate`"
             .into()
     })?;
+    ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
     let target = Target {
         architecture: inkling2_loop::ENTRY.arch,
         checkpoint: &checkpoint::named(inkling2_loop::REPO).identity(),
