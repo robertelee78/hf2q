@@ -981,11 +981,11 @@ Delivery boundary: Merged to main.
 
 Outcome: The operator can distinguish actual startup work from an opaque elapsed loading/warmup timer.
 
-Requirement: For corrective v0.1.38, replace the reported 2m41s opaque wait with the actual current stage, completed work where measurable, and age of the last real progress update. Unknown work totals or remaining time MUST be identified honestly; elapsed time, heartbeats and invented percentages MUST NOT masquerade as completed work.
+Requirement: For corrective v0.1.38, replace the reported 2m41s opaque wait with the actual current stage, completed work where measurable, and age of the last real progress update. Unknown work totals or remaining time MUST be left out, never guessed (changed 2026-12-23; they were shown as "unknown" before); elapsed time, heartbeats and invented percentages MUST NOT masquerade as completed work.
 
 Acceptance:
 - Direct serve and owned-chat startup show real stage transitions and measured completed work when available, including loading and warmup, and never drop the real Flash-1214 `TextLoad` event because its quant is `MXFP4_MOE`.
-- Work without measurable progress remains explicitly unknown and exposes the age of the last real progress event; readiness is not announced before the actual ready event.
+- Work without measurable progress shows no total or remaining time and exposes the age of the last real progress event; readiness is not announced before the actual ready event.
 
 Repository ownership: hf2q.
 

@@ -401,9 +401,8 @@ impl<'a, W: Write> StartupUi<'a, W> {
             output,
             bar,
             use_color,
-            current_phase: "waiting for the owned server's first preparation event".into(),
-            current_detail: "waiting for the first preparation event; work unknown; ETA unknown"
-                .into(),
+            current_phase: String::new(),
+            current_detail: String::new(),
             current_event: None,
             timing_known: false,
             last_sequence: 0,
@@ -425,9 +424,8 @@ impl<'a, W: Write> StartupUi<'a, W> {
             output,
             bar: Some(bar),
             use_color,
-            current_phase: "waiting for the owned server's first preparation event".into(),
-            current_detail: "waiting for the first preparation event; work unknown; ETA unknown"
-                .into(),
+            current_phase: String::new(),
+            current_detail: String::new(),
             current_event: None,
             timing_known: false,
             last_sequence: 0,
@@ -547,7 +545,11 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 self.last_download_line_state = None;
             }
             let status = self.activity_status(Instant::now());
-            writeln!(self.output, "{} ({status})", event.render())?;
+            if status.is_empty() {
+                writeln!(self.output, "{}", event.render())?;
+            } else {
+                writeln!(self.output, "{} ({})", event.render(), status.join("; "))?;
+            }
             self.output.flush()?;
             return Ok(());
         };
@@ -740,7 +742,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 history(
                     bar,
                     format!(
-                        "loading {} `{}` • {} • work and ETA unknown",
+                        "loading {} `{}` • {}",
                         clean(&quant), clean(&filename), human_bytes(bytes)
                     ),
                     HistoryKind::Found,
@@ -834,31 +836,25 @@ impl<'a, W: Write> StartupUi<'a, W> {
             StartupEvent::LoadProgress { .. }
             | StartupEvent::VerifyProgress { .. }
             | StartupEvent::HostedDownloadProgress { .. } => event.render(),
-            _ => format!("{}; work unknown; ETA unknown", self.current_phase),
+            _ => self.current_phase.clone(),
         };
     }
 
-    fn activity_status(&self, now: Instant) -> String {
-        let age = self.last_real_update.map_or_else(
-            || "last real update unknown".to_owned(),
-            |last| {
-                format!(
-                    "last real update {} ago",
-                    format_duration(now.duration_since(last))
-                )
-            },
-        );
-        let eta = self
-            .file_check_eta()
-            .map_or_else(String::new, |eta| format!("{eta}; "));
-        format!(
-            "{eta}stage elapsed {}; {age}",
-            if self.timing_known {
+    fn activity_status(&self, now: Instant) -> Vec<String> {
+        let mut known: Vec<String> = self.file_check_eta().into_iter().collect();
+        if self.timing_known {
+            known.push(format!(
+                "stage elapsed {}",
                 format_duration(now.duration_since(self.stage_started))
-            } else {
-                "unknown".into()
-            }
-        )
+            ));
+        }
+        if let Some(last) = self.last_real_update {
+            known.push(format!(
+                "last real update {} ago",
+                format_duration(now.duration_since(last))
+            ));
+        }
+        known
     }
 
     /// Only file checks have uniform work, so only they get an estimate. It
@@ -884,28 +880,33 @@ impl<'a, W: Write> StartupUi<'a, W> {
 
     fn update_live_row(&self, now: Instant) {
         let Some(bar) = self.bar.as_ref() else { return };
-        let age = self.last_real_update.map_or_else(
-            || "unknown".to_owned(),
-            |last| format!("{}s", now.saturating_duration_since(last).as_secs()),
-        );
-        let stage = if self.timing_known {
-            format!("{}s", now.saturating_duration_since(self.stage_started).as_secs())
-        } else {
-            "unknown".into()
+        let Some(event) = self.current_event.as_ref() else {
+            bar.set_style(spinner_style(self.use_color));
+            bar.set_prefix("Still preparing the model");
+            bar.set_message(format!(
+                "({} so far)",
+                format_duration(now.saturating_duration_since(self.started))
+            ));
+            return;
         };
-        let (work, eta, detail) = match self.current_event.as_ref() {
-            Some(StartupEvent::LoadProgress { stage, completed_tensors, total_tensors }) => (
-                total_tensors.map_or_else(|| "work unknown".into(), |total| match stage {
+        let age = self
+            .last_real_update
+            .map(|last| format!("last real {}s", now.saturating_duration_since(last).as_secs()));
+        let stage = self.timing_known.then(|| {
+            format!("stage {}s", now.saturating_duration_since(self.stage_started).as_secs())
+        });
+        let (work, eta, detail) = match event {
+            StartupEvent::LoadProgress { stage, completed_tensors, total_tensors } => (
+                total_tensors.map(|total| match stage {
                     LoadStage::ModelVerification => stage.amount(*completed_tensors, total),
                     _ => format!("{completed_tensors}/{total}"),
                 }),
-                self.file_check_eta().unwrap_or_else(|| "ETA unknown".into()),
+                self.file_check_eta(),
                 stage.compact_label().into(),
             ),
-            Some(StartupEvent::HostedDownloadProgress { completed_bytes, total_bytes, estimate, .. }) => (
-                format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes)),
-                estimate.eta_seconds.map_or_else(
-                    || "ETA unknown".into(),
+            StartupEvent::HostedDownloadProgress { completed_bytes, total_bytes, estimate, .. } => (
+                Some(format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes))),
+                estimate.eta_seconds.map(
                     |eta| if eta >= MAX_ETA_SECONDS {
                         "ETA >24h".into()
                     } else {
@@ -914,24 +915,25 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 ),
                 compact_download_status(estimate),
             ),
-            Some(StartupEvent::VerifyProgress { completed_bytes, total_bytes, elapsed_ms, .. }) => {
+            StartupEvent::VerifyProgress { completed_bytes, total_bytes, elapsed_ms, .. } => {
                 let eta = if *completed_bytes > 0 && *elapsed_ms > 0 {
                     let remaining_ms = u128::from(total_bytes.saturating_sub(*completed_bytes))
                         * u128::from(*elapsed_ms) / u128::from(*completed_bytes);
-                    if remaining_ms >= u128::from(MAX_ETA_SECONDS) * 1000 {
+                    Some(if remaining_ms >= u128::from(MAX_ETA_SECONDS) * 1000 {
                         "ETA >24h".into()
                     } else {
                         format!("ETA {}", format_duration(Duration::from_millis(remaining_ms as u64)))
-                    }
-                } else { "ETA unknown".into() };
-                (format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes)), eta, self.current_phase.clone())
+                    })
+                } else { None };
+                (Some(format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes))), eta, self.current_phase.clone())
             }
-            _ => ("work unknown".into(), "ETA unknown".into(), self.current_phase.clone()),
+            _ => (None, None, self.current_phase.clone()),
         };
         bar.set_style(spinner_style(self.use_color));
         // Essential evidence precedes the only truncatable field. This stays
         // visible at 80 columns even when the stage description is long.
-        bar.set_prefix(format!("last real {age} | stage {stage} | {work} | {eta}"));
+        let known: Vec<String> = [age, stage, work, eta].into_iter().flatten().collect();
+        bar.set_prefix(known.join(" | "));
         bar.set_message(detail);
     }
 
@@ -950,16 +952,23 @@ impl<'a, W: Write> StartupUi<'a, W> {
     fn heartbeat_at(&mut self, elapsed: Duration, now: Instant) -> Result<()> {
         // A liveness tick only reads clocks. It never changes stage start,
         // completed work, or the timestamp of the last actual producer update.
-        let status = self.activity_status(now);
         if self.bar.is_some() {
             self.update_live_row(now);
-        } else {
+        } else if self.current_event.is_none() {
             writeln!(
                 self.output,
-                "still {} ({}; startup {} elapsed)",
-                self.current_detail,
-                status,
+                "Still preparing the model ({} so far)",
                 format_duration(elapsed)
+            )?;
+            self.output.flush()?;
+        } else {
+            let mut status = self.activity_status(now);
+            status.push(format!("startup {} elapsed", format_duration(elapsed)));
+            writeln!(
+                self.output,
+                "still {} ({})",
+                self.current_detail,
+                status.join("; ")
             )?;
             self.output.flush()?;
         }
@@ -1455,7 +1464,7 @@ mod tests {
         let mut lines = text.lines();
         let unchanged = lines.next().unwrap();
         assert!(unchanged.contains("32/80 tensors completed"), "{unchanged}");
-        assert!(unchanged.contains("ETA unknown"), "{unchanged}");
+        assert!(!text.contains("unknown"), "{text}");
         assert!(unchanged.contains("stage elapsed 8s"), "{unchanged}");
         assert!(unchanged.contains("last real update 8s ago"), "{unchanged}");
         let heartbeat = lines.next().unwrap();
@@ -1467,8 +1476,6 @@ mod tests {
         assert!(advanced.contains("last real update 2s ago"), "{advanced}");
         let warmup = lines.next().unwrap();
         assert!(warmup.contains("warming inference kernels"), "{warmup}");
-        assert!(warmup.contains("work unknown"), "{warmup}");
-        assert!(warmup.contains("ETA unknown"), "{warmup}");
         assert!(warmup.contains("stage elapsed 4s"), "{warmup}");
         assert!(warmup.contains("last real update 4s ago"), "{warmup}");
         assert!(!text.contains("ready: verified"), "{text}");
@@ -1586,7 +1593,6 @@ mod tests {
         assert!(last_row.contains("last real 8s"), "{text}");
         assert!(last_row.contains("1024/1043"), "{text}");
         assert!(last_row.contains("resident tensors"), "{text}");
-        assert!(last_row.contains("ETA unknown"), "{text}");
         assert!(console::measure_text_width(last_row) <= 80, "{last_row}");
         ui.heartbeat(Duration::from_secs(12)).unwrap();
         assert!(ui.bar.as_ref().unwrap().prefix().contains("last real 8s"));
@@ -1605,8 +1611,7 @@ mod tests {
         let text = terminal.contents();
         let warmup = text.lines().last().unwrap();
         assert!(warmup.contains("last real 7s"), "{text}");
-        assert!(warmup.contains("work unknown"), "{text}");
-        assert!(warmup.contains("ETA unknown"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
         assert!(warmup.contains("kernel warmup"), "{text}");
         assert!(console::measure_text_width(warmup) <= 80, "{warmup}");
     }
@@ -1662,8 +1667,7 @@ mod tests {
             .filter(|line| line.contains("last real") && line.contains("1024/1043"))
             .collect();
         assert!(!rows.is_empty(), "{text:?}");
-        assert!(rows.iter().any(|line| line.contains("ETA unknown")
-            && line.contains("resident tensors")), "{text:?}");
+        assert!(rows.iter().any(|line| line.contains("resident tensors")), "{text:?}");
         for row in rows {
             assert!(console::measure_text_width(row) <= 80, "{row:?}");
         }
@@ -1751,7 +1755,7 @@ mod tests {
         let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_NONBLOCK, 0);
         terminal.write_bytes_to(
-            b"fallback startup stage; work unknown; ETA unknown\n", slave.as_raw_fd(),
+            b"fallback startup stage\n", slave.as_raw_fd(),
         ).unwrap();
         let after = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
         let mutable_flags = libc::O_NONBLOCK | libc::O_APPEND | libc::O_ASYNC;
@@ -1759,7 +1763,7 @@ mod tests {
         let mut bytes = [0_u8; 256];
         let read = master.read(&mut bytes).unwrap();
         let text = std::str::from_utf8(&bytes[..read]).unwrap();
-        assert!(text.contains("fallback startup stage; work unknown; ETA unknown"), "{text}");
+        assert!(text.contains("fallback startup stage"), "{text}");
         assert!(!text.contains('\x1b'), "{text}");
     }
 
