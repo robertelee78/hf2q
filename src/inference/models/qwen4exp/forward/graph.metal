@@ -1,8 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Activations are F32. Everything a later window can read again (keys,
-// values, index pools, convolution tails) is BF16, and is rounded before its
+// Activations and convolution tails are F32. Keys, values and index pools,
+// which a later window can read again, are BF16 and are rounded before their
 // first use, so a row does not depend on how many rows share its window.
 struct Params { uint rows, a, b, c; };
 

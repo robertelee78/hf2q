@@ -5,7 +5,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // Kernels for the matrix units of newer GPUs. Without them the graph uses
-// the ones in graph.metal.
+// the ones in graph.metal, or those of mlx-native for a product.
 struct Params { uint rows, a, b, c; };
 
 constant uint LIST = 2056;

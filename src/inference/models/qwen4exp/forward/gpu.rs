@@ -229,8 +229,9 @@ impl Pass<'_, '_> {
                 let product = match rows {
                     1 => dense_gemv_bf16_f32,
                     2..=ROWWISE => dense_gemv_bf16_f32_tiled4,
-                    // Without matrix units: rounds the rows to BF16. The exact
-                    // kernel would read a prompt 40% slower there.
+                    // Without matrix units: rounds the rows to BF16. With this path
+                    // forced on an M5 Ultra, the exact kernel read prompts 40%
+                    // slower.
                     _ => dense_matmul_bf16_f32_tensor,
                 };
                 product(
