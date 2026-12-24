@@ -184,11 +184,14 @@ def main():
                 assert control['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==0,'ordinary first read was not cold'
                 compare(out,server,cold_server,control,cold,prefix+'/cold-read',receipts)
                 server.discard(control); cold_server.discard(cold)
+                server.stop()
                 cases=[('ordinary-'+str(n)+'-'+order,n,order,'native') for n in range(1,5) for order in (('forward',) if n==1 else ('forward','reverse'))]
                 cases += [('oracle-'+mode.replace(' ','-'),1,'forward',mode) for mode in ('1 none','1 refuse','2 none','2 half','2 refuse')]
                 cases += [('ring-wrap',1,'forward','native'),('cached-suffix',1,'forward','native'),('cancel-retry',1,'forward','native')]
                 for name,n,order,arm in cases:
                     root=out/(prefix+'-'+name); root.mkdir()
+                    # No old case may evict this case's one-to-four prompt anchors.
+                    server=Server(args,root/'runtime',glp); stack.callback(server.stop)
                     server.mode.write_text('0')
                     # Unique case prefixes prevent oracle coverage from being inferred from another case.
                     prompts=[f'{name}, conversation {i}. '+('The scheduler commits one row and retains its history. '*(12+17*i))+'Explain the scheduler in great detail, with numbered examples.' for i in range(n)]
@@ -213,9 +216,11 @@ def main():
                         prompts[0]+='\nThen explain cancellation.'
                     # Match the cached prompt route in both decode arms. Cold/cached
                     # equality is an independently exposed defect, not a drafting claim.
-                    for text in prompts:
+                    baseline=[]
+                    for text,maximum in zip(prompts,limits):
                         warm=server.ask(text,1); server.discard(warm)
-                    baseline=[server.ask(t,m) for t,m in zip(prompts,limits)]
+                        baseline.append(server.ask(text,maximum))
+                    assert all(r['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)>0 for r in baseline),'ordinary control lost its prepared prefix'
                     if name=='cached-suffix':
                         assert baseline[0]['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)>0
                     with server.condition:
@@ -239,6 +244,7 @@ def main():
                             futures.append((i,pool.submit(server.ask,prompts[i],limits[i],event)))
                             assert event.wait(args.timeout),'request arrival timeout'
                         for i,future in futures: actual[i]=future.result()
+                    assert all(a['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0)==b['usage'].get('prompt_tokens_details',{}).get('cached_tokens',0) for a,b in zip(baseline,actual)),'control and trial used different cached prompt routes'
                     if cancelled:
                         for kind in ('scores','tokens'):
                             row=exact_prefix(server.raw/f'{baseline[0]["id"]}.{kind}',server.raw/f'{cancelled["id"]}.{kind}','cancel-prefix-'+kind)
@@ -278,7 +284,7 @@ def main():
                         server.discard(a); server.discard(b)
                     if cancelled: server.discard(cancelled)
                     (server.raw/'restored.state').unlink(missing_ok=True)
-                server.stop()
+                    server.stop()
     (out/'complete.json').write_text(json.dumps(dict(schema=2,status='PASS-reachable-matrix',boundary='Observed HTTP writer arrivals, exact decode crossing of 1024, cancellation settlement plus retained-anchor restore and retry; oracle evidence remains mechanical.'))+'\n')
 
 if __name__=='__main__': main()
