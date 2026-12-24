@@ -87,7 +87,8 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         if active == 0 {
             return Ok(());
         }
-        let each = graph::ROWS / active - 1;
+        // Longer blocks cost more than their extra accepted tokens save.
+        let each = (graph::ROWS / active - 1).min(2);
         let mut requests = Vec::with_capacity(active);
         let mut speeds = Vec::with_capacity(active);
         for lane in &mut self.lanes {

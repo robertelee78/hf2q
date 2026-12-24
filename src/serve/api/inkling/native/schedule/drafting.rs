@@ -1,6 +1,13 @@
 //! Eight-round net-time trials, with eight target steps between losing trials.
 use std::time::Duration;
 
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    steps: usize,
+    accepted: usize,
+    seconds: f64,
+}
+
 pub(super) struct Speed {
     cooldown: usize,
     trial_rounds: usize,
@@ -20,6 +27,8 @@ pub(super) struct Speed {
     rounds: usize,
     target_seconds: f64,
     draft_seconds: f64,
+    shapes: [Shape; 5],
+    accepted_lengths: [usize; 8],
 }
 
 impl Default for Speed {
@@ -43,6 +52,8 @@ impl Default for Speed {
             rounds: 0,
             target_seconds: 0.,
             draft_seconds: 0.,
+            shapes: [Shape::default(); 5],
+            accepted_lengths: [0; 8],
         }
     }
 }
@@ -102,7 +113,12 @@ impl Speed {
     }
 
     pub(super) fn finish_window(&mut self) {
+        let shape = &mut self.shapes[self.offered.min(4)];
+        shape.steps += 1;
+        shape.accepted += self.last_accepted;
+        shape.seconds += self.last_target;
         if self.offered != 0 {
+            self.accepted_lengths[self.last_accepted] += 1;
             self.trial_rounds += 1;
             self.trial_cost += self.last_target + self.last_draft;
             self.trial_saved += self.baseline * (self.last_accepted + 1) as f64;
@@ -133,7 +149,13 @@ impl Speed {
 
     pub(super) fn report(&self) {
         if self.rounds != 0 {
+            let pending = self.shapes.iter().map(|s| s.steps).sum::<usize>() < self.steps;
+            let mut accepted_lengths = self.accepted_lengths;
+            if pending && self.offered != 0 {
+                accepted_lengths[self.last_accepted] += 1;
+            }
             tracing::info!(
+                ?accepted_lengths,
                 accepted = self.accepted,
                 verified = self.verified,
                 generated = self.generated,
@@ -144,6 +166,24 @@ impl Speed {
                 retry_after_steps = self.cooldown,
                 "Inkling draft (cohort times are shared, not additive across conversations)"
             );
+            // A terminal sample retires its lane before finish_window runs.
+            let mut shapes = self.shapes;
+            if pending {
+                let shape = &mut shapes[self.offered.min(4)];
+                shape.steps += 1;
+                shape.accepted += self.last_accepted;
+                shape.seconds += self.last_target;
+            }
+            for (i, shape) in shapes.iter().enumerate().filter(|(_, s)| s.steps != 0) {
+                tracing::info!(
+                    rows = i + 1,
+                    includes_larger = i == 4,
+                    target_steps = shape.steps,
+                    accepted = shape.accepted,
+                    target_cohort_ms_per_step = shape.seconds * 1000. / shape.steps as f64,
+                    "Inkling verification shape (cohort times are shared)"
+                );
+            }
         }
     }
 }
