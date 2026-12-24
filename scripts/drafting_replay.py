@@ -19,7 +19,7 @@ from omp_matched_pairs import Server
 
 # How to turn drafting off, and what the server says at the start when it is on and off.
 FAMILIES = {'inkling': ({'HF2Q_DFLASH2': '0'}, r'Inkling drafter: /', r'Inkling drafter: off'),
-            'deepseek41': ({'HF2Q_DEEPSEEK41_SPECULATION': 'off'}, r'DSpark drafter', r'HF2Q_DEEPSEEK41_SPECULATION is off'),
+            'deepseek41': ({'HF2Q_DEEPSEEK41_SPECULATION': 'off'}, r'Speed: DSpark drafter', r'HF2Q_DEEPSEEK41_SPECULATION is off'),
             'qwen4': ({}, r'\A(?![\s\S]*Drafting: off)', r'Drafting: off')}
 ASK = ['Write a Python LRU cache class with tests.', 'Explain how TCP congestion control works.',
        'Write a Rust function that parses a semantic version string.', 'Explain what a B-tree is and when a database uses one.']
@@ -102,7 +102,9 @@ def faults(cells):
     """What is wrong in one pass, whatever the other servers say."""
     def valid(text):
         try:
-            return len(json.loads(text)['functions']) == 3
+            found = json.loads(text)['functions']
+            return len(found) == 3 and all(set(f) == {'name', 'purpose', 'arguments'} and isinstance(f['name'], str) and isinstance(f['purpose'], str)
+                                           and len(f['arguments']) <= 4 and all(isinstance(x, str) for x in f['arguments']) for f in found)
         except (ValueError, KeyError, TypeError):
             return False
     wrong = [k for k in ('JSON, one agent', 'JSON, four agents') if not all(valid(r['text']) for r in cells[k])]

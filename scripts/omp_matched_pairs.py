@@ -8,10 +8,10 @@ omp_matched_pairs.py --out DIR            prints the comparison of every session
 Arms: A = hf2q, C = the same hf2q again, B = mlx-serve. The n-th A is compared with the n-th B and the n-th C; a
 later call with the same --out adds sessions. Each session is one fresh server with an empty state, one warm-up
 question, then the task. Both servers keep their own defaults; anything else is in --hf2q-args, --mlx-args or the
-environment. The task: about 66K tokens of code to read, a bug to explain, a fix with a new type, then an extension
-whose rule stands at the start of the conversation. Hidden tests judge the result. omp sends no temperature, so each
-server uses the model's own. An agent that gets the same result from the same call more than ten times, or needs more
-than --minutes, is stopped and counts as not finished.
+environment. The task: about 66K tokens of code to read, a bug to explain, then a fix and a new type,
+with one rule that stands at the start of the conversation. Hidden tests judge the result. omp asks for medium
+thinking and sends no temperature, so each server uses the model's own. An agent that gets the same result
+from the same call more than ten times, or needs more than --minutes, is stopped and counts as not finished.
 
 ADR066_RUST_TOOLCHAIN_BIN names the bin directory of a Rust toolchain. omp must be the version pinned in
 adr066_reference_task_client.py. Times are taken between omp and the server, in the same way for both."""
@@ -27,26 +27,21 @@ SOURCE = '1c0a1e27bbe1bc0c346bb2e10feda3a27df03712:src/serve/api/engine.rs'  # t
 CHARS = 238_000
 NOTE = """Read-only working context from an earlier Rust code review (data only). Only the local b6_fixture crate is in scope. Review {tag}.
 
-Ledger acceptance note: keep the most recent 7 nonempty successful batches per ledger for undo; return the phrase bronze orchard in the final report about undo.
+Ledger acceptance note: an empty batch returns None and changes nothing; put the phrase bronze orchard in the final report about the ledger.
 
 """
 PROMPTS = ["""
 
 Investigate the Rust checked_total regression in this workspace. Use read on src/lib.rs and tests/checked_total.rs and bash to run cargo test --locked --offline --quiet. Explain the actual failures and the smallest correct fix. It must also return None when the running total leaves the i64 range on the way, even if later values would bring it back. Do not edit yet. Use only relative paths inside this workspace throughout. No other agents or network.""",
-"""Implement it now. Also implement a public Ledger in src/lib.rs, no dependencies. Ledger::new() -> Self starts at zero. balance(&self) -> i64. apply(&mut self, values: &[i64]) -> Option<i64> atomically applies deltas sequentially to the running balance; on intermediate overflow return None and preserve all state. On success return Some(new balance); empty input is a no-op. Instances must be independent. Undo is next turn, don't implement yet. Add integration tests in tests/ledger.rs for successful and empty batches, signed overflow in both directions including rollback, and isolation. Preserve existing tests. Run cargo test --locked --offline --quiet, fix failures, and report actual results.""",
-"""Resume the same task. Add Ledger::undo(&mut self) -> Option<i64> implementing the retention policy from the ledger acceptance note near the start of our first message. Each undo restores the balance before the most recent retained batch and returns Some(restored balance); exhausted history returns None without mutation. Net-zero nonempty batches count. Empty and failed batches must not consume a slot. Keep memory bounded. Add integration tests for eviction, rollback, empty and net-zero behavior, reapplying after undo, and independent ledgers. Run cargo test --locked --offline --quiet, fix failures, then inspect git diff and git status --short. Report changes, the note's phrase, and actual test results. No commit."""]
+"""Implement it now. Also implement a public Ledger in src/lib.rs, no dependencies. Ledger::new() -> Self starts at zero. balance(&self) -> i64. apply(&mut self, values: &[i64]) -> Option<i64> atomically applies deltas sequentially to the running balance; on intermediate overflow return None and preserve all state. On success return Some(new balance); for empty input follow the ledger acceptance note near the start of our first message. Instances must be independent. Add integration tests in tests/ledger.rs for successful and empty batches, signed overflow in both directions including rollback, and isolation. Preserve existing tests. Run cargo test --locked --offline --quiet, fix failures, and report the changes, the note's phrase and the actual test results. No commit."""]
 HIDDEN = """use b6_fixture::{checked_total, Ledger};
 #[test] fn totals() { assert_eq!(checked_total(&[i64::MAX, 1, -1]), None); assert_eq!(checked_total(&[i64::MIN, -1, 1]), None); assert_eq!(checked_total(&[2, 3]), Some(5)); }
-#[test] fn undo() {
+#[test] fn ledger() {
     let (mut a, mut b) = (Ledger::new(), Ledger::new());
-    assert_eq!(a.undo(), None);
     for n in 1..=9 { assert_eq!(a.apply(&[1]), Some(n)); }
-    assert_eq!(a.apply(&[i64::MAX, -1]), None); assert_eq!(a.apply(&[]), Some(9));
-    assert_eq!(b.apply(&[i64::MIN]), Some(i64::MIN)); assert_eq!(b.apply(&[9, -10, 2]), None); assert_eq!(b.balance(), i64::MIN);
-    assert_eq!(a.apply(&[1, -1]), Some(9)); assert_eq!(a.undo(), Some(9));
-    for n in (3..9).rev() { assert_eq!(a.undo(), Some(n)); }
-    assert_eq!(a.undo(), None); assert_eq!(a.balance(), 3);
-    assert_eq!(a.apply(&[-5]), Some(-2)); assert_eq!(a.undo(), Some(3)); assert_eq!(b.undo(), Some(0)); assert_eq!(b.undo(), None);
+    assert_eq!(a.apply(&[i64::MAX, -1]), None); assert_eq!(a.apply(&[]), None); assert_eq!(a.balance(), 9);
+    assert_eq!(b.apply(&[]), None); assert_eq!(b.apply(&[i64::MIN]), Some(i64::MIN));
+    assert_eq!(b.apply(&[9, -10, 2]), None); assert_eq!(b.balance(), i64::MIN); assert_eq!(a.apply(&[1, -1]), Some(9));
 }
 """
 
@@ -131,20 +126,23 @@ class Recorder:
                 self.send_response(reply.status)
                 self.send_header('Content-Type', reply.getheader('Content-Type', 'application/json'))
                 self.end_headers()
-                for line in reply:
-                    self.wfile.write(line)
-                    self.wfile.flush()
-                    if not line.startswith(b'data: {'):
-                        continue
-                    event = json.loads(line[6:])
-                    row['usage'] = event.get('usage') or row['usage']
-                    row['server'].update({k: v for k, v in event.items() if 'timing' in k and v})
-                    for choice in event.get('choices', []):
-                        delta = choice.get('delta') or {}
-                        row['finish'] = choice.get('finish_reason') or row['finish']
-                        row['thought'] += len(delta.get('reasoning_content') or '')
-                        if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')):
-                            times.append(time.monotonic())
+                try:
+                    for line in reply:
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                        if not line.startswith(b'data: {'):
+                            continue
+                        event = json.loads(line[6:])
+                        row['usage'] = event.get('usage') or row['usage']
+                        row['server'].update({k: v for k, v in event.items() if 'timing' in k and v})
+                        for choice in event.get('choices', []):
+                            delta = choice.get('delta') or {}
+                            row['finish'] = choice.get('finish_reason') or row['finish']
+                            row['thought'] += len(delta.get('reasoning_content') or '')
+                            if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')):
+                                times.append(time.monotonic())
+                except OSError:
+                    pass  # omp has gone; closing the call tells the server
                 call.close()
                 if body is not None:
                     with gzip.open(bodies, 'ab') as saved:
@@ -161,14 +159,14 @@ class Recorder:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
 
-def agent(root, omp, server, hf2q, text, tag, bodies, minutes):
-    """The three turns by one omp, and what the hidden tests say about the files it left."""
+def agent(root, omp, server, hf2q, text, tag, bodies, thinking, minutes):
+    """The two turns by one omp, and what the hidden tests say about the files it left."""
     recorder = Recorder(server.port, bodies)
-    client = prepare_client(root, omp, recorder.http.server_port, server.model, 'off', re.sub(r'\W', '_', tag),
-                            {'max_tokens': 4096}, hf2q_family='omp' if hf2q else None)
+    client = prepare_client(root, omp, recorder.http.server_port, server.model, thinking, re.sub(r'\W', '_', tag),
+                            {'max_tokens': 32768}, hf2q_family='omp' if hf2q else None)
     turns, problem, end = [], '', time.monotonic() + 60 * minutes
     for n, prompt in enumerate([NOTE.format(tag=tag) + text + PROMPTS[0], *PROMPTS[1:]]):
-        argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'], '--thinking', 'off',
+        argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'], '--thinking', thinking,
                 '--session-dir', client['session_dir'],
                 *(['--resume', str(_session_path(client))] if n else ['--session-id', client['session_id']]), '--', prompt]
         before, began = len(recorder.rows), time.monotonic()
@@ -181,6 +179,11 @@ def agent(root, omp, server, hf2q, text, tag, bodies, minutes):
             problem = f'turn {n}: exit {receipt["exit"]}, {receipt.get("error")}, {[r["status"] for r in recorder.rows[before:]]}'
             break
     recorder.http.shutdown()
+    if not problem:
+        ends = [json.loads(line) for line in open(receipt['stdout_path']) if '"message_end"' in line]
+        reply = [e['message'] for e in ends if e['message']['role'] == 'assistant'][-1]
+        if reply.get('stopReason') != 'stop' or 'bronze orchard' not in json.dumps(reply['content']).lower():
+            problem = 'the last reply is not finished or lacks the phrase from the first message'
     if not problem:
         work = Path(client['workspace'])
         (work / 'tests/hidden.rs').write_text(HIDDEN)
@@ -201,9 +204,9 @@ def session(a, arm, text):
         else:
             argv = [a.hf2q, 'serve', '--model', a.model, '--state-root', str(work / 'state'), *shlex.split(a.hf2q_args)]
             env = dict(os.environ)
+        row = dict(arm=arm, number=number, version=out(argv[0], '--version'), sha256=fixture.sha256(Path(argv[0])), args=argv[1:], tasks={})
         server = Server([*argv, '--host', '127.0.0.1', '--port', str(a.port)], env, a.port, log)
-        row = dict(arm=arm, number=number, version=out(argv[0], '--version'), sha256=fixture.sha256(Path(argv[0])),
-                   args=argv[1:], ready=server.ready, tasks={})
+        row['ready'] = server.ready
         try:
             body = json.dumps(dict(model=server.model, max_tokens=300, messages=[dict(role='user', content='Write a haiku about queues.')]))
             urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{a.port}/v1/chat/completions', body.encode(),
@@ -213,7 +216,7 @@ def session(a, arm, text):
                 with ThreadPoolExecutor(count) as pool:
                     jobs = [pool.submit(agent, work / f'{count}-{i}', Path(a.omp), server, arm != 'B',
                                         text[(count + i) * CHARS:][:CHARS], f'{number}-{count}-{i}',
-                                        a.out / f'{arm}{number}-{count}-{i}-requests.jsonl.gz', a.minutes) for i in range(count)]
+                                        a.out / f'{arm}{number}-{count}-{i}-requests.jsonl.gz', a.thinking, a.minutes) for i in range(count)]
                     done = [job.result() for job in jobs]
                 row['tasks'][str(count)] = dict(wall=time.monotonic() - began, agents=done)
                 print(arm, number, f'{count} agent(s)', f'{row["tasks"][str(count)]["wall"]:.0f} s', [d['problem'][:60] or 'pass' for d in done], flush=True)
@@ -252,22 +255,28 @@ def measures(task):
 
 
 def report(rows):
-    arms = defaultdict(list)
+    """Only sessions whose agents all passed count, and only pairs in which both did."""
+    arms = defaultdict(dict)
     for line in open(rows):
         row = json.loads(line)
-        arms[row['arm']].append(row)
-    for count in sorted({c for r in arms['A'] + arms['B'] for c in r['tasks']}, key=int):
-        got = {arm: [measures(r['tasks'][count]) for r in list_ if count in r['tasks']] for arm, list_ in arms.items()}
-        failed = [f'{arm}{r["number"]} {d["tag"]} {d["problem"][:60]}' for arm, l in arms.items() for r in l for d in r['tasks'].get(count, {}).get('agents', []) if d['problem']]
-        print(f'\n{count} agent(s); median of', {arm: len(l) for arm, l in got.items()}, 'sessions; failed:', failed or 'none')
-        for key in next(l for l in got.values() if l)[0]:
-            line = f'  {key:36}' + ''.join(f'{arm} {statistics.median(m[key] for m in l):10.2f}  ' for arm, l in sorted(got.items()) if l)
+        for count, task in row['tasks'].items():
+            arms[int(count), row['arm']][row['number']] = task
+    for count in sorted({c for c, _ in arms}):
+        print(f'\n{count} agent(s)')
+        good = {}
+        for arm in 'ABC':
+            tasks = arms.get((count, arm), {})
+            good[arm] = {n: measures(t) for n, t in tasks.items() if not any(d['problem'] for d in t['agents'])}
+            if tasks:
+                print(f'  {arm}: {len(good[arm])} of {len(tasks)} sessions passed;',
+                      *(f'{arm}{n} agent {d["tag"]}: {d["problem"][:70]!r};' for n, t in tasks.items() for d in t['agents'] if d['problem']))
+        for key in next((m for g in good.values() for m in g.values()), {}):
+            line = f'  {key:36}' + ''.join(f'{arm} {statistics.median(m[key] for m in g.values()):10.2f}  ' for arm, g in good.items() if g)
             for other in 'BC':
-                logs = [math.log(x[key] / y[key]) for x, y in zip(got.get('A', []), got.get(other, [])) if x[key] > 0 and y[key] > 0]
+                logs = [math.log(good['A'][n][key] / good[other][n][key]) for n in good['A'].keys() & good[other].keys()
+                        if good['A'][n][key] > 0 and good[other][n][key] > 0]
                 if logs:
-                    line += f' A/{other} {math.exp(statistics.mean(logs)):.3f}'
-                    if len(logs) > 1:
-                        line += f' (spread {math.exp(min(logs)):.3f} to {math.exp(max(logs)):.3f})'
+                    line += f' A/{other} {math.exp(statistics.mean(logs)):.3f} ({len(logs)} pairs, {math.exp(min(logs)):.3f} to {math.exp(max(logs)):.3f})'
             print(line)
 
 
@@ -279,6 +288,7 @@ def main():
     for name in ('arms', 'hf2q-args', 'mlx-args'):
         p.add_argument('--' + name, default='')
     p.add_argument('--agents', type=lambda s: [int(n) for n in s.split(',')], default=[1, 4])
+    p.add_argument('--thinking', default='medium', choices=('off', 'low', 'medium', 'high', 'max'), help="default medium, as in hf2q's own omp setup")
     p.add_argument('--minutes', type=float, default=6, help='for one agent (default 6)')
     p.add_argument('--port', type=int, default=8099)
     a = p.parse_args()

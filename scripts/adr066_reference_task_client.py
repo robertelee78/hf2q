@@ -133,8 +133,8 @@ def prepare_client(root: Path, binary: Path, proxy_port: int, model: str,
                    thinking: str, sentinel: str, request_settings: dict | None = None,
                    *, hf2q_family: str | None = None) -> dict:
     """Prepare one entirely new client; the collection owner verifies the shared binary once."""
-    if thinking not in ('off', 'low', 'high', 'max'):
-        raise ValueError('thinking must be off, low, high, or max')
+    if thinking not in ('off', 'low', 'medium', 'high', 'max'):
+        raise ValueError('thinking must be off, low, medium, high, or max')
     if not isinstance(proxy_port, int) or not 1 <= proxy_port <= 65535:
         raise ValueError('invalid loopback proxy port')
     if not model or any(c in model for c in '\r\n\0'):
@@ -307,6 +307,7 @@ def client_config(proxy_port: int, model: str, thinking: str,
               'toolStrictMode': 'none', 'thinkingFormat': 'chat-template',
               'reasoningDisableMode': 'chat-template-thinking-false',
               'extraBody': extra}
+    efforts = ['low', *(['medium'] if thinking == 'medium' else []), 'high', 'max']
     models = {'providers': {provider: {
         'type': 'vllm', 'api': 'openai-completions',
         'baseUrl': f'http://127.0.0.1:{proxy_port}/v1',
@@ -314,7 +315,7 @@ def client_config(proxy_port: int, model: str, thinking: str,
         'disableStrictTools': True,
         'models': [{'id': model, 'name': 'B6 pinned reference task' if provider == 'b6-reference' else 'E6 hf2q',
                     'reasoning': True,
-                    'thinking': {'mode': 'effort', 'efforts': ['low', 'high', 'max'], 'defaultLevel': 'low'},
+                    'thinking': {'mode': 'effort', 'efforts': efforts, 'defaultLevel': 'low'},
                     'input': ['text'], 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
                     'contextWindow': 131072, 'maxTokens': output_tokens, 'compat': compat}],
     }}}
