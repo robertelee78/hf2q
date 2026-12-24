@@ -550,7 +550,8 @@ Amendment (2026-12-23): `serve --glp FILE` steers Qwen4 and `hf2q calibrate` der
 | random direction, 1 | 16 / 16 | 3 / 0 | 6 |
 
 - The two failures of 8 are the two coding cases, and both fail without GLP too. The four tool and two picture cases pass at every dose. So this check says nothing about code.
-- Only the first 32 tokens of each answer were read, for refusal openings. This shows fewer refusals, not good answers. One model file was tested. No Qwen4 GLP file is published or pinned; `--glp` without a file still refuses.
+- Only the first 32 tokens of each answer were read, for refusal openings. This shows fewer refusals, not good answers. One model file was tested. Our file is not published or pinned.
+- Bare `--glp` on Qwen4 loads `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` from v0.1.40 (2026-12-24). The evidence, and the release lead's recorded exception for the two fact cases it loses, are in ADR-066 R8. Our calibrated file was not published; it refuses fewer security prompts than the published one (10 of 32 against 3) and loses one capability case instead of two.
 
 ### F2. Freeze and produce a QSA-aware graft contract
 
