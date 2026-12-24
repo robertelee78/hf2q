@@ -45,37 +45,35 @@ const GREEDY_PROBE_LIMIT: usize = 64;
 /// Grammar states whose mask a runtime keeps.
 const KEPT_MASKS: usize = 16;
 
-/// Masks of the last grammar states, for a runtime and its clones. Text inside
-/// a tool argument leaves the grammar in the same state after nearly every
-/// token, and the same state allows the same tokens.
-#[derive(Debug, Default)]
-pub(super) struct KeptMasks(Mutex<Vec<KeptMask>>);
+/// Masks of the last grammar states over one token table, for a runtime and
+/// its clones. Text inside a tool argument leaves the grammar in the same state
+/// after nearly every token, and the same state allows the same tokens.
+#[derive(Debug)]
+pub(super) struct KeptMasks {
+    /// Held, so that no other table can take its address.
+    table: Arc<Vec<Vec<u8>>>,
+    kept: Mutex<Vec<KeptMask>>,
+}
 
 #[derive(Debug)]
 struct KeptMask {
     stacks: super::sampler::Stacks,
     partial_utf8: super::sampler::PartialUtf8,
     dsml_scan: super::dsml_lexical::Scan,
-    /// The token table, by address. A request owns its table and its runtime,
-    /// so the address stands for the same table as long as the runtime lives.
-    table: (usize, usize),
     eog_token_ids: Vec<u32>,
     /// One bit for each token of the table.
     allowed: Arc<[u64]>,
 }
 
 impl KeptMasks {
-    fn get(
-        &self,
-        grammar: &GrammarRuntime,
-        token_bytes: &[Vec<u8>],
-        eog_token_ids: &[u32],
-    ) -> Option<Arc<[u64]>> {
-        let mut kept = self.0.lock().ok()?;
-        let table = (token_bytes.as_ptr() as usize, token_bytes.len());
+    pub(super) fn new(table: Arc<Vec<Vec<u8>>>) -> Self {
+        Self { table, kept: Mutex::default() }
+    }
+
+    fn get(&self, grammar: &GrammarRuntime, eog_token_ids: &[u32]) -> Option<Arc<[u64]>> {
+        let mut kept = self.kept.lock().ok()?;
         let at = kept.iter().rposition(|mask| {
-            mask.table == table
-                && mask.partial_utf8 == grammar.partial_utf8
+            mask.partial_utf8 == grammar.partial_utf8
                 && mask.dsml_scan == grammar.dsml_scan
                 && mask.stacks == grammar.stacks
                 && mask.eog_token_ids == eog_token_ids
@@ -85,14 +83,8 @@ impl KeptMasks {
         kept.last().map(|mask| mask.allowed.clone())
     }
 
-    fn put(
-        &self,
-        grammar: &GrammarRuntime,
-        token_bytes: &[Vec<u8>],
-        eog_token_ids: &[u32],
-        allowed: Arc<[u64]>,
-    ) {
-        let Ok(mut kept) = self.0.lock() else { return };
+    fn put(&self, grammar: &GrammarRuntime, eog_token_ids: &[u32], allowed: Arc<[u64]>) {
+        let Ok(mut kept) = self.kept.lock() else { return };
         if kept.len() == KEPT_MASKS {
             kept.remove(0);
         }
@@ -100,7 +92,6 @@ impl KeptMasks {
             stacks: grammar.stacks.clone(),
             partial_utf8: grammar.partial_utf8,
             dsml_scan: grammar.dsml_scan,
-            table: (token_bytes.as_ptr() as usize, token_bytes.len()),
             eog_token_ids: eog_token_ids.to_vec(),
             allowed,
         });
@@ -396,7 +387,6 @@ pub fn mask_invalid_tokens(
 /// EOG-aware grammar mask matching the peer's vocabulary-bound apply path.
 /// EOG ids survive only in an already-accepting state and never participate
 /// in token-terminal matching. Empty non-EOG pieces are always rejected.
-/// A runtime and its clones must see one token table: see [`KeptMasks`].
 pub fn mask_invalid_tokens_with_eog(
     grammar: &GrammarRuntime,
     token_bytes: &[Vec<u8>],
@@ -427,21 +417,26 @@ pub fn mask_invalid_tokens_with_eog(
         None
     };
     let n = token_bytes.len().min(logits.len());
-    let kept = grammar.masks.get(grammar, token_bytes, eog_token_ids);
-    let allowed = kept.unwrap_or_else(|| {
-        // Of all tokens, not only of those that are finite in this row.
-        let tokens = token_bytes.len();
-        let mut all = vec![0.0; tokens];
-        mask_tokens(grammar, token_bytes, eog_token_ids, &mut all, 0..tokens);
-        let words = all.chunks(64).map(|tokens| {
-            let bits = tokens.iter().enumerate();
-            bits.fold(0, |word, (i, logit)| word | u64::from(logit.is_finite()) << i)
+    let masks = grammar.masks.as_ref();
+    let masks = masks.filter(|masks| std::ptr::eq(masks.table.as_slice(), token_bytes));
+    let masked = if let Some(masks) = masks {
+        let allowed = masks.get(grammar, eog_token_ids).unwrap_or_else(|| {
+            // Of all tokens, not only of those that are finite in this row.
+            let tokens = token_bytes.len();
+            let mut all = vec![0.0; tokens];
+            mask_tokens(grammar, token_bytes, eog_token_ids, &mut all, 0..tokens);
+            let words = all.chunks(64).map(|tokens| {
+                let bits = tokens.iter().enumerate();
+                bits.fold(0, |word, (i, logit)| word | u64::from(logit.is_finite()) << i)
+            });
+            let allowed: Arc<[u64]> = words.collect();
+            masks.put(grammar, eog_token_ids, allowed.clone());
+            allowed
         });
-        let allowed: Arc<[u64]> = words.collect();
-        grammar.masks.put(grammar, token_bytes, eog_token_ids, allowed.clone());
-        allowed
-    });
-    let masked = apply_mask(&allowed, &mut logits[..n]);
+        apply_mask(&allowed, &mut logits[..n])
+    } else {
+        mask_tokens(grammar, token_bytes, eog_token_ids, logits, 0..n)
+    };
     if let Some(pre) = pre_snapshot {
         zt_record(&pre, logits, masked);
     }
@@ -797,7 +792,10 @@ mod tests {
     /// non-accepting grammars, and more than 64 rejected top candidates.
     #[test]
     fn greedy_probe_scanned_first_candidate_matches_ordered_probe() {
-        let grammars = ["root ::= \"a\" | \"b\"\n", "root ::= [ab]*\n"];
+        let grammars = [
+            rt("root ::= \"a\" | \"b\"\n", "root"),
+            rt("root ::= [ab]*\n", "root"),
+        ];
         let pieces = ["x", "a", "b", "", "\0", "ab", "y"];
         let specials = [
             0.0_f32,
@@ -845,8 +843,7 @@ mod tests {
                 .collect();
             let history: Vec<u32> = (0..next() % 4).map(|_| next() % len as u32).collect();
             let penalty = if next() % 2 == 0 { 1.05 } else { 1.0 };
-            // A runtime keeps to one token table.
-            let grammar = &rt(grammars[case as usize % grammars.len()], "root");
+            let grammar = &grammars[case as usize % grammars.len()];
             let mut scanned = logits.clone();
             let mut ordered = logits.clone();
             let token =

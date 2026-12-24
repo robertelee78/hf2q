@@ -898,7 +898,7 @@ pub struct GrammarRuntime {
     /// matched marker (or first non-empty capture) through the public grammar.
     public_lazy: Option<PublicLazyRuntime>,
     /// Masks that this runtime and its clones have computed.
-    pub(super) masks: Arc<super::mask::KeptMasks>,
+    pub(super) masks: Option<Arc<super::mask::KeptMasks>>,
 }
 
 impl GrammarRuntime {
@@ -966,8 +966,13 @@ impl GrammarRuntime {
             lazy_trigger: None,
             lazy_trigger_tail: Vec::new(),
             public_lazy: None,
-            masks: Arc::default(),
+            masks: None,
         })
+    }
+
+    /// Keep the masks this runtime and its clones compute for `table`.
+    pub fn keep_masks(&mut self, table: &Arc<Vec<Vec<u8>>>) {
+        self.masks = Some(Arc::new(super::mask::KeptMasks::new(table.clone())));
     }
 
     // -----------------------------------------------------------------
