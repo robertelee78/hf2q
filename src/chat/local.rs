@@ -174,22 +174,33 @@ fn server_error_line(path: &std::path::Path) -> Option<String> {
     const PREFIX: &str = "Error: ";
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    let truncated = length > TAIL_BYTES;
-    if truncated {
+    // One byte before the window says whether the window starts at a line
+    // start, so a complete last line is never mistaken for a fragment.
+    let start = length.saturating_sub(TAIL_BYTES);
+    let probe = start.saturating_sub(1);
+    if probe > 0 || start > 0 {
         use std::io::Seek;
-        file.seek(std::io::SeekFrom::Start(length - TAIL_BYTES))
-            .ok()?;
+        file.seek(std::io::SeekFrom::Start(probe)).ok()?;
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, TAIL_BYTES), &mut bytes).ok()?;
-    let mut tail = String::from_utf8_lossy(&bytes).into_owned();
-    if truncated {
-        // The window can start inside a line; that fragment is not a line.
-        let newline = tail.find('\n')?;
-        tail = tail.split_off(newline + 1);
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, TAIL_BYTES.saturating_add(1)),
+        &mut bytes,
+    )
+    .ok()?;
+    if start > 0 {
+        // Drop the partial first line unless the window began at a line start.
+        let at_line_start = bytes.first() == Some(&b'\n');
+        let cut = if at_line_start {
+            1
+        } else {
+            bytes.iter().position(|byte| *byte == b'\n')? + 1
+        };
+        bytes.drain(..cut);
     }
-    let last = tail.lines().rev().find(|line| !line.trim().is_empty())?;
-    let reason = last.strip_prefix(PREFIX)?;
+    let tail = String::from_utf8_lossy(&bytes);
+    // Strictly the last line: anything earlier is private, whatever it says.
+    let reason = tail.lines().next_back()?.strip_prefix(PREFIX)?;
     let one_line = reason.split_whitespace().collect::<Vec<_>>().join(" ");
     let rendered = super::control::terminal_safe(&one_line);
     (!rendered.is_empty()).then_some(rendered)
@@ -825,14 +836,34 @@ mod tests {
         assert!(!note.contains("/private/operator"));
         assert_eq!(note.lines().count(), 1);
 
-        // A last line longer than the bounded tail read is absent, never a fragment.
+        // A trailing blank line must not let an earlier error line through.
+        let blank = directory.path().join("blank.log");
+        std::fs::write(&blank, "Error: token=hf_secret\n\n").unwrap();
+        assert_eq!(server_error_line(&blank), None);
+
+        // A last line longer than the bounded tail read is absent, never a
+        // fragment — including when the window itself starts on "Error: ".
         let long = directory.path().join("long.log");
         std::fs::write(
             &long,
-            format!("prelude token=hf_secret\nError: {}\n", "x".repeat(70 * 1024)),
+            format!(
+                "prelude {}\nError: token=hf_secret {}\n",
+                "y".repeat(8 * 1024),
+                "x".repeat(70 * 1024)
+            ),
         )
         .unwrap();
         assert_eq!(server_error_line(&long), None);
+
+        // Invalid UTF-8 earlier in the log must not hide a valid last line.
+        let mixed = directory.path().join("mixed.log");
+        let mut raw = b"loading \xff\xfe model\n".to_vec();
+        raw.extend_from_slice("Error: hf2q cannot read this file\n".as_bytes());
+        std::fs::write(&mixed, raw).unwrap();
+        assert_eq!(
+            server_error_line(&mixed).as_deref(),
+            Some("hf2q cannot read this file")
+        );
 
         let indented = directory.path().join("indented.log");
         std::fs::write(&indented, "   Error: token=hf_secret\n").unwrap();
