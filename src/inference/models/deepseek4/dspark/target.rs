@@ -6,12 +6,9 @@ use mlx_native::MlxDevice;
 
 use super::catalog::validate_ranges;
 use super::metadata::{
-    expect_f32, expect_string, expect_u32, mismatch, validate_token_map, validate_token_settings,
-    Contract, TargetGeometry,
+    expect_f32, expect_string, expect_u32, mismatch, Contract, TargetGeometry,
 };
-use super::{
-    ArtifactRole, DsparkConfig, DsparkLoadError, DsparkTensorRef, Tensor, TokenMapIdentity,
-};
+use super::{ArtifactRole, DsparkConfig, DsparkLoadError, DsparkTensorRef, Tensor};
 
 /// Real native target embedding/head owner, not a reloaded drafter copy.
 ///
@@ -23,7 +20,6 @@ use super::{
 pub struct DsparkTargetWeights {
     config: DsparkConfig,
     target_geometry: TargetGeometry,
-    token_map: TokenMapIdentity,
     embedding: Tensor,
     head: Tensor,
     _device: MlxDevice,
@@ -38,7 +34,7 @@ impl DsparkTargetWeights {
         device: MlxDevice,
     ) -> anyhow::Result<Self> {
         let contract = Contract::reference();
-        let token_map = validate_target(gguf, &contract)?;
+        validate_target(gguf, &contract)?;
         let view = |name| -> anyhow::Result<Tensor> {
             let matrix = weights.raw_matrix_ref(name)?;
             anyhow::ensure!(
@@ -57,7 +53,6 @@ impl DsparkTargetWeights {
         Ok(Self {
             config: contract.config,
             target_geometry: contract.target,
-            token_map,
             embedding: view("token_embd.weight")?,
             head: view("output.weight")?,
             _device: device,
@@ -115,7 +110,7 @@ impl DsparkTargetWeights {
         device: MlxDevice,
         contract: &Contract,
     ) -> Result<Self, DsparkLoadError> {
-        let token_map = validate_target(gguf, contract)?;
+        validate_target(gguf, contract)?;
         let load = |name: &str| {
             let info = gguf
                 .tensor_info(name)
@@ -137,7 +132,6 @@ impl DsparkTargetWeights {
         Ok(Self {
             config: contract.config.clone(),
             target_geometry: contract.target,
-            token_map,
             embedding,
             head,
             _device: device,
@@ -150,9 +144,6 @@ impl DsparkTargetWeights {
     pub fn head(&self) -> DsparkTensorRef<'_> {
         self.head.view()
     }
-    pub fn token_map_identity(&self) -> &TokenMapIdentity {
-        &self.token_map
-    }
     pub fn logical_bytes(&self) -> usize {
         self.embedding.buffer.data_byte_len() + self.head.buffer.data_byte_len()
     }
@@ -160,7 +151,6 @@ impl DsparkTargetWeights {
     pub(super) fn check_compatible(
         &self,
         contract: &Contract,
-        token_map: &TokenMapIdentity,
         device: &MlxDevice,
     ) -> Result<(), DsparkLoadError> {
         if self.config != contract.config {
@@ -179,14 +169,6 @@ impl DsparkTargetWeights {
                 format!("{:?}", self.target_geometry),
             ));
         }
-        if self.token_map != *token_map {
-            return Err(mismatch(
-                ArtifactRole::Target,
-                "token-map identity",
-                format!("{token_map:?}"),
-                format!("{:?}", self.token_map),
-            ));
-        }
         if self._device.registry_id() != device.registry_id() {
             return Err(DsparkLoadError::DeviceMismatch {
                 target: self._device.registry_id(),
@@ -199,14 +181,14 @@ impl DsparkTargetWeights {
 
 /// Header-only target compatibility. A matching header is structural evidence,
 /// not source authentication and not a claim that V4.1 forward is implemented.
-pub fn inspect_target(gguf: &GgufFile) -> Result<TokenMapIdentity, DsparkLoadError> {
+pub fn inspect_target(gguf: &GgufFile) -> Result<(), DsparkLoadError> {
     validate_target(gguf, &Contract::reference())
 }
 
 pub(super) fn validate_target(
     gguf: &GgufFile,
     contract: &Contract,
-) -> Result<TokenMapIdentity, DsparkLoadError> {
+) -> Result<(), DsparkLoadError> {
     let role = ArtifactRole::Target;
     let c = &contract.config;
     expect_string(gguf, role, "general.architecture", "deepseek41")?;
@@ -246,8 +228,6 @@ pub(super) fn validate_target(
         expect_f32(gguf, role, &format!("deepseek41.{key}"), expected)?;
     }
     super::metadata::expect_bool(gguf, role, "deepseek41.expert_weights_norm", true)?;
-    validate_token_settings(gguf, role, contract.padding_token_id)?;
-    let token_map = validate_token_map(gguf, contract, role)?;
     if c.target_layers
         .iter()
         .any(|layer| *layer as usize >= contract.target.layers)
@@ -304,6 +284,5 @@ pub(super) fn validate_target(
             ));
         }
     }
-    validate_ranges(gguf, role)?;
-    Ok(token_map)
+    validate_ranges(gguf, role)
 }

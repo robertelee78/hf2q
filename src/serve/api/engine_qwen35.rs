@@ -31,7 +31,7 @@ use crate::inference::spec_decode::dflash2::{
     adapters::QwenDFlash2Adapter,
     route_profile,
     runtime::{DFlash2LaneCheckpoint, DFlash2Runtime},
-    schema::{DFlash2CheckpointDescriptor, DFlash2FamilyAdapter, KNOWN_DFLASH2_CHECKPOINTS},
+    schema::DFlash2CheckpointDescriptor,
 };
 use crate::inference::spec_decode::ngram_proposer::{HistoryLookupConfig, HistoryLookupIndex};
 use crate::serve::load_info::{
@@ -1137,7 +1137,7 @@ impl Qwen35LoadedModel {
             "DFlash2 supports 1..=4 physical slots, got {max_slots}"
         );
         let crate::serve::dflash2_policy::DFlash2Plan {
-            descriptor: planned,
+            descriptor,
             class,
             config_path,
             weights_path,
@@ -1145,27 +1145,7 @@ impl Qwen35LoadedModel {
         } = plan;
         let config_bytes = std::fs::read(&config_path)
             .with_context(|| format!("read DFlash2 config {}", config_path.display()))?;
-        let (descriptor, config) = KNOWN_DFLASH2_CHECKPOINTS
-            .iter()
-            .filter(|descriptor| {
-                matches!(
-                    descriptor.family_adapter,
-                    DFlash2FamilyAdapter::QwenDense | DFlash2FamilyAdapter::QwenMoe
-                )
-            })
-            .find_map(|descriptor| {
-                descriptor
-                    .parse_config(&config_bytes)
-                    .ok()
-                    .map(|config| (descriptor, config))
-            })
-            .context("DFlash2 config does not match a pinned Qwen checkpoint")?;
-        anyhow::ensure!(
-            descriptor.id == planned.id,
-            "DFlash2 config is checkpoint {}, the policy selected {} for this target",
-            descriptor.id,
-            planned.id
-        );
+        let config = descriptor.parse_config(&config_bytes)?;
         // A pinned pair is bound by its source identity. A target admitted
         // for having the pinned target's architecture and shapes is bound by
         // the adapter below, which validates the loaded model itself.
@@ -1175,7 +1155,7 @@ impl Qwen35LoadedModel {
         self.model.ensure_gpu_cache_primed()?;
         let runtime = self.model.with_gpu_cache_mut(|device, _registry| {
             let adapter = QwenDFlash2Adapter::new(&self.model, &config)?;
-            DFlash2Runtime::load_verified(
+            DFlash2Runtime::load(
                 device,
                 descriptor,
                 &config_path,

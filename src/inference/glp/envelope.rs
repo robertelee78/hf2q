@@ -81,8 +81,9 @@ pub struct Visit {
     pub pass: u32,
 }
 
-/// JSON value of [`METADATA_KEY`]. The two digests pin the reviewed family
-/// source inventory and oracle respectively, NOT GLP tensors or model weights.
+/// JSON value of [`METADATA_KEY`]. The two digests are constants of a family
+/// that say nothing about the user's weights. hf2q writes them because hf2q
+/// 0.1.39 and older ask for them, and does not read them.
 /// `visits` is empty for layer addressing; otherwise it is the entire ordered
 /// plan, even for a sparse intervention. It must match the trusted plan exactly.
 #[derive(Debug, Deserialize, Serialize)]
@@ -90,7 +91,9 @@ pub struct Visit {
 pub struct Coordinates {
     pub version: u32,
     pub architecture: String,
+    #[serde(default)]
     pub source_sha256: String,
+    #[serde(default)]
     pub oracle_sha256: String,
     pub streams: u32,
     pub layout: Layout,
@@ -165,7 +168,7 @@ pub(crate) fn flash1017_checkpoint() -> CheckpointIdentity {
     }
 }
 
-/// Use the same site whitelist and source locks as the production reader.
+/// Use the same site whitelist as the production reader.
 pub(crate) fn flash1214_coordinates(site: GlpHookPoint) -> Result<Coordinates> {
     let &(_, _, layout, index) = V41
         .permissions
@@ -188,7 +191,28 @@ pub(crate) fn flash1214_coordinates(site: GlpHookPoint) -> Result<Coordinates> {
     })
 }
 
+/// A readable GLP file for another shape of model. The text is written for the
+/// user and for clients: numbers from the file, but none of its strings.
+#[derive(Debug)]
+pub(super) struct Unfit(pub String);
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unfit {}
+
+fn fits(fit: bool, reason: impl FnOnce() -> String) -> Result<()> {
+    fit.then_some(()).ok_or_else(|| Unfit(reason()).into())
+}
+
 impl Family {
+    fn other_checkpoint(&self) -> Unfit {
+        Unfit(format!("it was not made for {} at revision {}", self.repository, self.revision))
+    }
+
     fn validate(
         &self,
         target: &Target<'_>,
@@ -196,14 +220,13 @@ impl Family {
         vector: &GlpVector,
         coords: &Coordinates,
     ) -> Result<()> {
-        ensure!(
-            // A file calibrated on weights hf2q could not identify says so by
-            // naming no checkpoint; admission warns about it.
-            *checkpoint == CheckpointIdentity::default()
-                || checkpoint.repository.as_deref() == Some(self.repository)
-                    && checkpoint.revision.as_deref() == Some(self.revision),
-            "GLP checkpoint or source/oracle lock mismatch"
-        );
+        fits(
+            // Only a stated origin that differs shows another model. What the
+            // file does not state gets a warning at admission.
+            checkpoint.repository.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.repository))
+                && checkpoint.revision.as_deref().is_none_or(|own| own.eq_ignore_ascii_case(self.revision)),
+            || self.other_checkpoint().0,
+        )?;
         self.validate_coordinates(target, vector, coords)
     }
 
@@ -213,48 +236,54 @@ impl Family {
         vector: &GlpVector,
         coords: &Coordinates,
     ) -> Result<()> {
-        ensure!(
-            target.architecture == self.architecture && coords.architecture == self.architecture,
-            "GLP envelope family mismatch"
-        );
-        ensure!(
-            coords.source_sha256 == self.source_sha256
-                && coords.oracle_sha256 == self.oracle_sha256,
-            "GLP source/oracle policy mismatch"
-        );
+        ensure!(target.architecture == self.architecture, "GLP envelope family mismatch");
+        fits(coords.architecture == self.architecture, || {
+            format!("made for another model family, this model is {}", self.architecture)
+        })?;
         ensure!(
             target.hidden == self.hidden && target.layers == self.layers
                 && target.residual_streams == self.residual_streams,
             "GLP target geometry disagrees with the locked family"
         );
         let site = vector.hook_point;
-        ensure!(
-            self.permissions.contains(&(site, vector.mode, coords.layout, coords.index)),
-            "undeclared {} GLP mapping: {} {:?} {:?} {:?}",
-            self.architecture, site.as_str(), vector.mode, coords.layout, coords.index
-        );
+        fits(self.permissions.contains(&(site, vector.mode, coords.layout, coords.index)), || {
+            format!(
+                "hf2q does not steer {} at {} with {:?}, {:?} directions per {:?}",
+                self.architecture, site.as_str(), vector.mode, coords.layout, coords.index
+            )
+        })?;
         ensure!(vector.derived_at.as_deref() == Some(site.as_str()), "GLP capture/apply site mismatch");
         let streams = if site == Residual { self.residual_streams } else { 1 };
-        ensure!(
-            coords.streams == streams && (coords.layout == Layout::Dense) == (streams == 1),
-            "GLP stream count/layout mismatch"
-        );
+        fits(coords.streams == streams, || {
+            format!("made for {} residual streams at its steering site, this model has {streams}", coords.streams)
+        })?;
+        ensure!((coords.layout == Layout::Dense) == (streams == 1), "GLP stream layout mismatch");
         let slices = if coords.layout == Layout::PerStream { streams } else { 1 };
+        let width = u64::from(self.hidden) * u64::from(slices);
+        fits(vector.width as u64 == width, || {
+            format!("made for directions of {} values, this model has {width}", vector.width)
+        })?;
         ensure!(
-            vector.width as u64 == u64::from(self.hidden) * u64::from(slices),
-            "GLP direction width mismatch at {}", site.as_str()
-        );
-        ensure!(
-            coords.visits == self.visits && (coords.index == Index::Layer) == self.visits.is_empty(),
+            !self.visits.is_empty() || coords.visits.is_empty(),
             "GLP visit/pass plan mismatch"
         );
+        fits(coords.visits.len() == self.visits.len(), || {
+            format!("made for {} layer passes, this model has {}", coords.visits.len(), self.visits.len())
+        })?;
+        fits(coords.visits == self.visits, || {
+            "made for other layer passes than this model's".into()
+        })?;
+        ensure!((coords.index == Index::Layer) == self.visits.is_empty(), "GLP visit/pass plan mismatch");
         for &key in vector.layers.keys() {
             let declared = match coords.index {
                 Index::Layer => key < self.layers,
                 Index::Visit => (key as usize) < self.visits.len(),
                 Index::Physical => self.visits.iter().any(|visit| visit.physical == key),
             };
-            ensure!(declared, "undeclared GLP direction coordinate {key}");
+            fits(declared, || match coords.index {
+                Index::Visit => format!("it steers layer pass {key}, this model has passes 0 to {}", self.visits.len() - 1),
+                _ => format!("it steers layer {key}, this model has layers 0 to {}", self.layers - 1),
+            })?;
         }
         ensure!(vector.alpha_default.is_finite() && vector.alpha_default >= 0.0, "invalid GLP default dose");
         Ok(())
@@ -321,7 +350,10 @@ impl Envelope {
         let compatibility = if public_weights.is_some() {
             Compatibility::Undeclared
         } else {
-            checkpoint.validate_for(target.checkpoint)?
+            checkpoint.validate_for(target.checkpoint).map_err(|error| match family {
+                Some(locked) => locked.other_checkpoint().into(),
+                None => anyhow::Error::from(error),
+            })?
         };
         let alpha = match (family, &coordinates) {
             (None, None) => legacy(target, &vector, dose)?,
@@ -434,6 +466,13 @@ impl Envelope {
 
     /// Mix into target, draft, snapshot and recovery fingerprints alongside
     /// the model content/profile. Not a replacement for model identity.
+    /// The warning for a file that names its model but not the revision.
+    pub(super) fn revision_warning(&self) -> Option<String> {
+        self.checkpoint().revision.is_none().then(|| {
+            "the file does not say which revision of the model it was made for, so its fit is unverified".into()
+        })
+    }
+
     pub fn cache_identity(&self) -> &[u8; 32] {
         &self.cache_identity
     }

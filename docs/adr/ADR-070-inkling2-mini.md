@@ -382,6 +382,8 @@ Requirement: Integrate K1+pending, ancestor/fork retention, meaningful suffix re
 
 Acceptance: Exact live append, echoed/omitted reasoning bridges, prediction/real-turn forks, slot reassignment, image insertion and persistence have explicit supported recovery behavior. Valid positive prefix reuse avoids full replay; incompatible state misses truthfully; required global/draft contexts cannot be replaced by a local ring. Existing quota and pending-owner conservation hold.
 
+Implementation note (2026-12-23): The model can write a text with other tokens than the tokenizer picks for it. A client sends back the text, so the whole answer was read again. The tokenizer therefore remembers the tokens of such an answer by all tokens before them and by their text, up to 16 MiB, and learns them again from the saved conversations at start. Two cases still read the last answer again: a client that drops the thought, and a call whose arguments come back in another order.
+
 Validation: Real cached-turn HTTP/omp consumers compare continuation against equivalent cold/reference state at matching partitions, report cached tokens, and reject forged model/mode/image/GLP/graft/draft identities. Interrupted persistence and over-budget snapshots neither poison another conversation nor silently enlarge retention.
 
 Ownership: hf2q prefix/recovery owner.
@@ -510,6 +512,8 @@ Requirement: Implement built-in family profile and precedence, numeric/named rea
 Acceptance: Use frozen effort contract (`none0,minimal.1,low.2,medium.7,high.9,xhigh/max.99`, absent.9) and reviewed numeric range; malformed/bool/out-of-range values are typed400. Correct tools/results/arguments, stop and length termination, one `[DONE]`, usage/model identity and structured truncation are observed. No unsupported embeddings/audio/video claim; model activation/reload applies configured policy every time.
 
 Validation: Real API/chat/omp consumers exercise mixed tools/reasoning, tool-result continuation, concurrent unary/SSE and failures with receipt-bound requests/responses, not launcher-flag forwarding alone.
+
+Implementation note (2026-12-23): At effort `none` and `minimal`, and with thinking disabled, the prompt is the template's own and the model still opens its thinking channel. Forcing that thought to be empty made it ignore clear tool requests (7 of 14 right with omp's tools, 14 of 14 with the thought and in llama.cpp). It may now write up to 512 tokens, returned as reasoning and counted. A request budget of 0 is the hard off, and a request for fewer than 256 tokens gets no thought unless it sets a budget.
 
 Ownership: hf2q serving/reasoning owner.
 

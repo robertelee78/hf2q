@@ -45,7 +45,6 @@ fn exact_reference_pair_loads_native_with_borrowed_target() {
         let draft = DsparkWeights::load_path(&path, Arc::clone(&target), device.clone()).unwrap();
         assert_eq!(draft.storage(), storage);
         assert_eq!(draft.config(), &DsparkConfig::reference());
-        assert_eq!(draft.token_map_identity(), target.token_map_identity());
         assert!(std::ptr::eq(
             draft.target_embedding().buffer,
             target.embedding().buffer
