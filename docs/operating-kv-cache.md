@@ -101,7 +101,7 @@ Saved conversations: /var/cache/hf2q/kv-persist, up to 64.0 GiB (default; change
 ```
 
 Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
-For the others the limit counts per model family. The oldest conversations go first; one that
+For the others the limit counts per model family. Older conversations go first; one that
 alone exceeds the limit cannot be fully continued after a restart. Qwen4 never
 removes a conversation that still has a slot; when these alone fill the limit, a
 new one is not saved and the log says so. When a save fails, for example on a

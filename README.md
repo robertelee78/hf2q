@@ -313,7 +313,7 @@ that no longer fit in the running slots stay in memory within
 `--slot-spill-budget`. Add `--kv-persist PATH` to continue after a restart too;
 hf2q then uses at most 64 GiB of disk, and never more than half of the free
 space plus what the directory already holds; `--kv-persist-budget SIZE` sets
-your own limit. The start line shows it. The oldest conversations go first; one
+your own limit. The start line shows it. Older conversations go first; one
 that alone exceeds the limit cannot be fully continued after a restart. The limit
 counts per model family, so two families in one directory can each reach it.
 Gemma 4 and Qwen 3.5, 3.6 and 3.8 save nothing yet with the default scheduler.
