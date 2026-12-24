@@ -5,7 +5,7 @@ mod admission;
 mod history;
 mod storage;
 
-use super::cache::{Cache, Component, Cursor, Ticket, Token};
+use super::cache::{Cache, Component, Cursor, Precision, Ticket, Token};
 use super::files::{integers, Files, Stored};
 use anyhow::{ensure, Context, Result};
 use mlx_native::{GgufFile, MlxDevice};
@@ -222,7 +222,7 @@ impl Reader<'_> {
             .context("missing G1 PLE plane")?;
         ensure!(
             plane.row_bytes == self.charge.history_bytes
-                && plane.precision == Some(self.charge.envelope.precision),
+                && plane.precision == Some(Precision::F32),
             "Qwen4 PLE cache geometry or precision mismatch"
         );
         self.source.hash.select(

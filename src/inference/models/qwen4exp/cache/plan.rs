@@ -273,6 +273,8 @@ impl Plan {
         let mtp = identity.native_mtp.is_some();
         let p = identity.precision;
         let mut planes = Vec::new();
+        // What the convolutions still need stays F32. Rounding it to BF16 makes
+        // tiny differences between two windows four times as large.
         let mut add = |component, stream, length, precision: Option<Precision>, width| {
             let row_bytes = width * precision.map_or(1, |p| p.dtype().size_of());
             planes.push(Plane {
@@ -299,7 +301,13 @@ impl Plan {
                 (Target, layers[i])
             };
             if i == qwen4::PLE_LAYER {
-                add(PleConvolution, Target, Fixed, Some(p), g.streams_width * 9);
+                add(
+                    PleConvolution,
+                    Target,
+                    Fixed,
+                    Some(Precision::F32),
+                    g.streams_width * 9,
+                );
             }
             match layer {
                 Layer::DeltaNet => {
@@ -310,7 +318,13 @@ impl Plan {
                         Some(Precision::F32),
                         g.value_heads * g.key_dim * g.value_dim,
                     );
-                    add(Convolution(i), stream, Fixed, Some(p), g.channels * 4);
+                    add(
+                        Convolution(i),
+                        stream,
+                        Fixed,
+                        Some(Precision::F32),
+                        g.channels * 4,
+                    );
                 }
                 Layer::Qsa => {
                     for key in [Keys(i), Values(i)] {

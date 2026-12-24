@@ -32,25 +32,25 @@ impl<'a> Batch<'a> {
         check(self.cancel)?;
         let initial = self.history(cache)?;
         let channels = 4 * self.values.len() / self.tokens.len();
-        let normalized: &[u16] = bytemuck::cast_slice(normalized);
+        let normalized: &[f32] = bytemuck::cast_slice(normalized);
         ensure!(
             normalized.len() == self.tokens.len() * channels
                 && (1..=self.tokens.len()).contains(&keep)
                 && self.tokens.iter().all(|t| t.valid && t.segment == 0),
             "wrong Qwen4 PLE normalized span"
         );
-        let initial: &[u16] = bytemuck::cast_slice(initial);
+        let initial: &[f32] = bytemuck::cast_slice(initial);
         let tails = std::mem::take(&mut self.tails);
-        let tails = &mut tails[..channels * TAIL * 2];
+        let tails = &mut tails[..channels * TAIL * 4];
         let old = TAIL.saturating_sub(keep);
         let first = keep.saturating_sub(TAIL);
-        for (ch, dst) in bytemuck::cast_slice_mut::<u8, u16>(tails)
+        for (ch, dst) in bytemuck::cast_slice_mut::<u8, f32>(tails)
             .chunks_exact_mut(TAIL)
             .enumerate()
         {
             let (kept, new) = dst.split_at_mut(old);
             if initial.is_empty() {
-                kept.fill(0);
+                kept.fill(0.0);
             } else {
                 kept.copy_from_slice(&initial[(ch + 1) * TAIL - old..][..old]);
             }
