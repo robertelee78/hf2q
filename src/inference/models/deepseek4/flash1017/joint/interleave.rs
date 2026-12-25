@@ -304,7 +304,8 @@ impl Flash1017 {
                 // Steered values are unrounded F32; see the joint compact path.
                 head.state = Some(if self.glp.is_some() {
                     let arena = graph.embed_steered(tokens, state, spare.text.take())?;
-                    head.text = Some([arena.ids, arena.gathered]);
+                    // Only a further span has a use for them.
+                    head.text = reading.is_some().then_some([arena.ids, arena.gathered]);
                     arena.state
                 } else {
                     graph.embed_compact(tokens, &mut upload, state)?
