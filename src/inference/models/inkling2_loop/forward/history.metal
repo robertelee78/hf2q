@@ -93,7 +93,6 @@ kernel void inkling_graph_history(
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             const uint pos = at + lane;
-            bool moved = false;
             for (int j = 0; j < rows; ++j) {
                 const bool live = pos <= start + j;
                 const uint age = start + j - pos;
@@ -112,7 +111,6 @@ kernel void inkling_graph_history(
                 if (top > peak[j] + 16.0f) {
                     shrunk = precise::exp(peak[j] - top);
                     peak[j] = top;
-                    moved = true;
                 }
                 const float e = live ? precise::exp(x - peak[j]) : 0.0f;
                 weight[j * IH_C + lane] = e;
@@ -120,13 +118,13 @@ kernel void inkling_graph_history(
                 if (lane == 0) shrink[j] = shrunk;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (moved) {
-                IH_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
-                    if (acc.is_valid_element(i)) {
-                        const int row = acc.get_multidimensional_index(i)[1];
-                        if (row < rows) acc[i] *= shrink[row];
-                    }
-            }
+            // One for a row that keeps its peak or is not there. No branch: see wide.metal.
+            // Every place below the capacity lies in the lane's own storage, so one without
+            // an element may be scaled too; it is never stored.
+            float shrunk[IH_Q];
+            IH_UNROLL (int j = 0; j < IH_Q; ++j) shrunk[j] = j < rows ? shrink[j] : 1.0f;
+            IH_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)
+                acc[i] *= shrunk[acc.get_multidimensional_index(i)[1] & (IH_Q - 1)];
             if (made) {
                 blend.run(tp, tn, acc);
             } else {
@@ -141,12 +139,13 @@ kernel void inkling_graph_history(
         if (acc.is_valid_element(i)) {
             const auto at = acc.get_multidimensional_index(i);
             const int row = at[1], c = at[0];
+            const float sum = acc[i];
             if (row >= rows) continue;
             // A later row can need more parts than this one has.
             const uint own = (start + row) / IH_CHUNK + 1, h = (first + row) * 24 + head;
             if (g.z >= own) continue;
-            if (own == 1) out[h * IH_D + c] = ig_gate(acc[i] / total[row], gate[h * IH_D + c]);
-            else scratch[(ulong(h) * IG_PARTS + g.z) * 130 + 2 + c] = acc[i];
+            if (own == 1) out[h * IH_D + c] = ig_gate(sum / total[row], gate[h * IH_D + c]);
+            else scratch[(ulong(h) * IG_PARTS + g.z) * 130 + 2 + c] = sum;
         }
     for (int j = lane; j < rows; j += 32) {
         device float *part = scratch + (ulong((first + j) * 24 + head) * IG_PARTS + g.z) * 130;
