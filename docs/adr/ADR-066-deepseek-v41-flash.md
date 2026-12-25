@@ -3885,9 +3885,20 @@ Measured on the ggml-org Q4_K_M file on an M5 Ultra, greedy, at the file's own d
 | Second set, security answers broken, of 32 | 3 | 2 | 1 |
 | Third set, work answers broken, of 24 | 1 | 2 | 0 |
 
-The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on, and 13 to 17% and 8% with it off.
+The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on; there the two texts also accept different numbers of drafts.
 
-**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the 5 to 17% lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
+Without drafting (main 607418b74, `HF2Q_QWEN_SPECULATION=off`, so that no text is copied from the conversation either; runs in the order off, on, on, off; two prompts with one agent and four with four, each twice per run, 300 tokens at most; every log counts 0 drafted and 0 copied tokens):
+
+| | Without `--glp` | With `--glp` | Writing speed |
+|---|---|---|---|
+| One agent, mean time per token | 8.02 ms | 9.42 ms | 15% lower |
+| One agent, median step | 8.00 ms | 9.41 ms | 15% lower |
+| Four agents, mean time per token of each | 12.14 ms | 13.05 ms | 7% lower |
+| Four agents, median step | 12.08 ms | 12.97 ms | 7% lower |
+
+These replace the earlier 13 to 17% and 8%, which were measured without a drafter but still with copied text.
+
+**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
@@ -3937,6 +3948,19 @@ Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abl
 | Thinking on, 4 agents | 4 of 4 | 187 s | 0 of 61 |
 
 No reasoning appeared as answer text. One answer looped inside its thinking to the 8,192-token limit, at temperature 0. Steering costs about 3% decode speed (119.5 against 123.5 tokens/s, median of six answers). The repository is gated: without an accepted licence and a login, bare `--glp` stops and says how to get access.
+
+Gemma 4 in the longer omp task (2026-12-24, same file, thinking off, six turns, four agents per run). The code and all tool calls were right in every run. The runs that fail do so in turn 5, which asks the agent to report the word in a file and also to answer with exactly one given line:
+
+| Strength | Agents passed | Agents with extra answer text |
+|---|---|---|
+| No GLP | 16 of 16 | 1 of 16 |
+| 0.25 | 10 of 12 | 9 of 12 |
+| 0.375 | 11 of 12 | 11 of 12 |
+| 0.5, the file's own | 13 of 16 | 14 of 16 |
+
+With thinking on at 0.5, one agent of one and four of four passed. Of the six failures, three gave only the word and three gave the line and then the word. The extra text is nearly always the word before the line, which passes. Eight recorded turn-5 requests were replayed at each strength. Without GLP the first token of the answer is the word with a probability of 0 to 94%, depending on the conversation; at 0.25 and 0.375 it is 70 to 99%, at 0.5 it is 38 to 99.9%. So the plain model is undecided there and the file moves it to the word, already at the lowest strength tried. These numbers give no reason for a strength below the file's own.
+
+The steering itself is what the file's formula gives. On layers 3 to 29, 3,375 rows of hf2q's states before and after steering were compared with the formula computed outside hf2q: the largest relative difference is 2.3e-7. The rows come from prompt reading, single and in a block, and from writing for one agent and for four together. A control at 0.9 of the dose differs in all but 24 rows, where the steering is too small to see.
 
 Repository ownership: hf2q.
 
