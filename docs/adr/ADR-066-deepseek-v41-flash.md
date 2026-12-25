@@ -3653,10 +3653,11 @@ Requirement: Reuse a shared opening while other prompts are still waiting, so th
 Implementation (2026-12-22):
 
 - A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission.
-- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. With a drafter, admission charges four such stagings. A cancelled read stops and frees its staging before another starts.
+- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. Admission charges four such stagings, 1.68 GB; without a drafter it was one, 0.42 GB. A cancelled read stops and frees its staging before another starts.
 - Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
 - One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
-- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) keep reading waiting prompts together.
+- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile) keep reading waiting prompts together. Until 2026-12-24 that included the M5 Ultra without a drafter.
+- Without a drafter (2026-12-24, M5 Ultra, four new prompts at once, one run each at load 3 to 6, first text of the first and the last agent, before and after): 9K 14.9 and 21.9 s, now 3.3 and 14.3; 55K 101.9 and 118.1 s, now 13.1 and 64.1; 80K 159.2 and 172.6 s, now 19.4 and 94.8. The longest pause of a writing agent was 2.1 to 2.2 s and is 0.31, 0.52 and 0.29 s. With a drafter it is 0.33 s at 9K and 0.28 s at 55K; the few pauses above 0.3 s at 55K are not explained. At 900 tokens the last agent waits 3.6 s instead of 3.2. The 12 texts at 1K, 9K and 55K are identical to those with a drafter, which reads in the same pieces. Three of them, and all four at 80K, differ from the earlier build, which read 512 rows of each prompt in turn.
 
 Acceptance:
 
