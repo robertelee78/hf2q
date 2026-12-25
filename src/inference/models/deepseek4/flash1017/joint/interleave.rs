@@ -32,6 +32,8 @@ struct Head {
     text: Option<[MlxBuffer; 2]>,
     // The wider of this span and the next one of the prompt.
     room: usize,
+    // `state` in that width, if it is the next one: a view cannot grow back.
+    wide_state: Option<MlxBuffer>,
     step: Step,
     seed: Option<draft::Seed>,
 }
@@ -262,14 +264,17 @@ impl Flash1017 {
             // reading for this one: new memory costs the host time, and
             // later the GPU would wait for it.
             let room = rows.max(ahead.len());
+            let mut wide_state = None;
             if room > rows && read.spare.state.is_none() {
                 let kind = if self.glp.is_some() { DType::F32 } else { DType::BF16 };
                 let shape = vec![room, 4, self.shape.hidden_dim()];
-                read.spare.state =
-                    Some(alloc_overwritten(device, None, kind, shape, "HC embeddings")?);
+                let state = alloc_overwritten(device, None, kind, shape, "HC embeddings")?;
+                read.spare.state = Some(state.clone());
+                wide_state = Some(state);
             }
             let head = Box::new(Head {
                 room,
+                wide_state,
                 step,
                 seed,
                 rotary: Rotary::for_forward(device, cfg, start, rows, true)?,
@@ -398,7 +403,8 @@ impl Flash1017 {
         if decoder {
             append.commit();
             if let Some(next) = reading {
-                let Head { scratch, state, gather, text, .. } = *head;
+                let Head { scratch, state, wide_state, gather, text, .. } = *head;
+                let state = wide_state.or(state);
                 next.spare = Spare { scratch, state, gather, text };
             } else {
                 *spent = Some(Spent(head));

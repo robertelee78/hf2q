@@ -430,7 +430,7 @@ impl Worker {
                 self.scheduler.advance_after_decode(slot.handle);
                 continue;
             }
-            let slot = lane.take().unwrap();
+            let mut slot = lane.take().unwrap();
             if self.draft.is_some() {
                 slot.spec.report(idx, &slot.decode);
             }
@@ -459,6 +459,8 @@ impl Worker {
                     },
                 )
             });
+            // Not while the conversation is saved, after an answer of one token.
+            slot.prompt.drop_spent();
             self.cohort.touch(idx);
             self.scheduler.release(slot.handle);
             if result.is_ok() && self.cohort.persistent() && slot.params.pictures.is_empty() {
