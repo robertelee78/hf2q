@@ -2649,7 +2649,7 @@ Acceptance:
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure.
+Validation: Hardware qualification closure. The [2026-12-25 M5 Max receipt](../research/adr066-m1-ista-max-2026-12-25.md) records both peers' unchanged-set load refusals as a Path B candidate, not an accepted memory or speed result.
 
 Predecessors: B5.
 
