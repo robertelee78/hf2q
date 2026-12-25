@@ -9,6 +9,7 @@ use crate::inference::models::qwen4exp::cache::{
 };
 use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::inference::models::qwen4exp::files;
+use crate::inference::models::qwen4exp::forward::{EMITTED, GROUP};
 use crate::serve::qwen4_admission::{Runtime, MARKS};
 use anyhow::{Context, Result};
 use mlx_native::MlxDevice;
@@ -213,6 +214,30 @@ impl Slot {
     }
 }
 
+/// Move the marks of a prompt that is read from `cached` to `limit`, so that
+/// its rows round the same with other marks: they lie between two groups of
+/// rows, counted from `cached` as the graph does, and what is read between
+/// them is more than a small window. None lies where `want` does not yet name
+/// its last picture in full: no prompt could continue there.
+fn whole_groups(want: &[u8], cuts: Vec<usize>, cached: usize, limit: usize) -> Vec<usize> {
+    let mut kept: Vec<usize> = Vec::new();
+    for n in cuts {
+        let n = n.min(limit.saturating_sub(EMITTED + 1)).max(cached);
+        let mut n = n - (n - cached) % GROUP;
+        while n > cached && !whole(want, n) {
+            n -= GROUP;
+        }
+        let last = kept.last().copied().unwrap_or(cached);
+        if n > last + EMITTED {
+            kept.push(n);
+        } else if kept.is_empty() && cached > 0 {
+            // It needs no window of its own there.
+            kept.push(cached);
+        }
+    }
+    kept
+}
+
 /// Forget the oldest copies until the rest take `budget` bytes at most.
 fn make_room(stash: &mut Vec<Stash>, budget: usize) {
     while stash.iter().map(Stash::bytes).sum::<usize>() > budget {
@@ -337,9 +362,12 @@ impl Conversations {
     ) -> Result<Option<(usize, usize)>> {
         let limit = req.prompt.len() - 1;
         let mut best = Match::default();
+        // The longest known beginning, also where it cannot be continued yet.
+        let mut known = 0;
         let mut own = None;
         for (i, slot) in self.slots.iter().enumerate() {
             let m = slot.matches(want)?;
+            known = known.max(m.common);
             // Prefer an idle slot: only that one can continue without a copy.
             if m.rows > best.rows || m.rows > 0 && m.rows == best.rows && !slot.busy {
                 (best, own) = (m, Some(i));
@@ -349,6 +377,7 @@ impl Conversations {
         for (i, stash) in self.stash.iter().enumerate() {
             let have = ledger(&self.plan, &stash.planes());
             let m = Match::new(have, &stash.marks, want);
+            known = known.max(m.common);
             if m.rows > best.rows {
                 (best, copied) = (m, Some(i));
             }
@@ -413,10 +442,10 @@ impl Conversations {
         // Mark where the next request may part from this one: at each user
         // message, and where this one parted from what was known.
         let mut cuts: Vec<_> = req.turns.clone();
-        cuts.push(best.common);
+        cuts.push(known);
         cuts.retain(|&n| n > cached && n < limit);
         cuts.sort_unstable();
-        cuts.dedup();
+        let mut cuts = whole_groups(want, cuts, cached, limit);
         if cuts.len() > MARKS - 2 {
             cuts.drain(1..cuts.len() - (MARKS - 3));
         }
