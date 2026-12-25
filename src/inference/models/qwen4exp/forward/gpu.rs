@@ -21,6 +21,7 @@ use mlx_native::{
 
 const SOURCE: &str = include_str!("graph.metal");
 const TENSOR: &str = include_str!("tensor.metal");
+const STEPS: &str = include_str!("step.metal");
 /// Up to this many rows a product treats each row by itself, so a verified
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
@@ -39,7 +40,13 @@ pub(super) struct Gpu<'d> {
     dense: Option<DenseMatmulIdScratch>,
     /// The GPU has matrix units.
     pub tensor: bool,
+    /// It can also run the kernels of `JOINED`.
+    pub joined: bool,
 }
+
+/// The kernels of step.metal, with the threads of a threadgroup. They do several
+/// steps for few rows at once and were measured on GPUs with matrix units only.
+const JOINED: &[(&str, u64)] = &[("q4_delta", 1024)];
 
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
@@ -47,12 +54,23 @@ impl<'d> Gpu<'d> {
         registry.register_source("q4_attend_tensor", TENSOR);
         let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
         let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        // Other GPUs keep the separate steps: nothing was measured there.
+        let missing = JOINED.iter().filter(|_| tensor).find(|&&(name, threads)| {
+            registry.register_source(name, STEPS);
+            let kernel = registry.get_pipeline(name, device.metal_device());
+            !kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= threads)
+        });
+        if let Some((name, _)) = missing {
+            tracing::warn!("Qwen4 writes more slowly: this GPU cannot run {name}");
+        }
+        let joined = tensor && missing.is_none();
         Self {
             device,
             registry,
             blocks: None,
             dense: None,
             tensor,
+            joined,
         }
     }
 
@@ -98,6 +116,10 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
+    pub fn joined(&self) -> bool {
+        self.gpu.joined
+    }
+
     /// Start what is encoded so far.
     pub fn send(&mut self) -> Result<()> {
         let next = self.gpu.device.command_encoder()?;
@@ -137,6 +159,7 @@ impl Pass<'_, '_> {
             let source = match name {
                 _ if name.starts_with("glp_") => GLP_PROJECTION_SHADER_SOURCE,
                 _ if name.ends_with("_tensor") => TENSOR,
+                _ if JOINED.iter().any(|step| step.0 == name) => STEPS,
                 _ => SOURCE,
             };
             registry.register_source(name, source);
