@@ -307,9 +307,9 @@ context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
 both stay down to 8K. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
-The same prompt can get a slightly different answer, depending on what is still
-in memory and what else is running, because the rounding depends on how the
-prompt is split for reading.
+The same prompt can get a different answer, depending on what is still in
+memory and what else is running, because the rounding depends on how the prompt
+is split for reading.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
