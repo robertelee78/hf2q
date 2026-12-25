@@ -195,8 +195,12 @@ impl Tile {
         budget: usize,
         has_time: impl FnMut() -> bool,
     ) -> Result<Slice> {
-        let result =
-            mlx_native::metal::objc::rc::autoreleasepool(|| self.evaluate(t, budget, has_time));
+        let result = mlx_native::metal::objc::rc::autoreleasepool(|| {
+            let mut flight = flight::Flight::default();
+            let result = self.evaluate(t, budget, has_time, &mut flight);
+            // An error of the GPU ends the worker, so it goes before any other.
+            result.map_err(|error| flight.settle().err().unwrap_or(error))
+        });
         match result {
             Ok(slice) => {
                 if slice.result.is_ready() {
@@ -264,16 +268,16 @@ impl Tile {
         t: &mut Target<'_>,
         budget: usize,
         mut has_time: impl FnMut() -> bool,
+        flight: &mut flight::Flight,
     ) -> Result<Slice> {
         let plan = VisitPlan::reference().0;
         let mut stages = 0;
-        let mut flight = flight::Flight::default();
         let ctl = t.bank.depth.as_ref().context("missing prompt controller")?;
         while stages < budget && has_time() {
             let logical = self.logical;
             stages += 1;
             if logical == plan.len() {
-                self.land(&mut t.ops, &mut t.state, &mut flight)?;
+                self.land(&mut t.ops, &mut t.state, flight)?;
                 // The writing graph has the head for the last row.
                 let rows = self.blocks.iter().chain([&self.space.write.live]);
                 let rows = rows.map(last_row).collect::<Result<Vec<_>>>()?;
@@ -285,7 +289,7 @@ impl Tile {
             let pair = !self.ffn && stages < budget;
             if !pair {
                 // Half a visit is checked on the CPU.
-                self.land(&mut t.ops, &mut t.state, &mut flight)?;
+                self.land(&mut t.ops, &mut t.state, flight)?;
             }
             let v = plan[logical];
             let w = &t.bank.layers[v.physical as usize];
@@ -385,7 +389,7 @@ impl Tile {
                         &mut self.space.scratch,
                         &mut has_time,
                         remember,
-                        &mut flight,
+                        flight,
                         (index, &trail),
                     )
                     .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
@@ -426,7 +430,7 @@ impl Tile {
                 }
                 self.logical += 1;
                 if self.logical == plan.len() && !self.emit {
-                    self.land(&mut t.ops, &mut t.state, &mut flight)?;
+                    self.land(&mut t.ops, &mut t.state, flight)?;
                     return Ok(Slice {
                         stages,
                         result: Poll::Ready(None),
@@ -438,7 +442,7 @@ impl Tile {
             std::mem::swap(&mut self.space.write.live, &mut self.space.write.result);
             self.ffn = !self.ffn && !joined;
         }
-        self.land(&mut t.ops, &mut t.state, &mut flight)?;
+        self.land(&mut t.ops, &mut t.state, flight)?;
         Ok(Slice {
             stages,
             result: Poll::Pending,

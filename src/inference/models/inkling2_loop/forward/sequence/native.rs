@@ -227,13 +227,14 @@ impl Half<'_> {
         flight: &mut flight::Flight,
         (index, trail): (usize, &MlxBuffer),
     ) -> Result<bool> {
-        let batch = self.visit_batch(write.live.as_logical_slice()?)?;
+        let batch = self.visit_batch(&write.live)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         std::mem::swap(&mut write.result, &mut follow.residual);
         self.encode_writer(o, w, batch, write, false, &mut e)?;
         if !has_time() {
-            e.commit_and_wait()?;
+            // An error of a visit before this one must not hide behind a check.
+            flight.finish(e)?;
             self.check_attention_output(o, gates)?;
             self.residual(w, batch, write.result.as_logical_slice()?)?;
             return Ok(false);

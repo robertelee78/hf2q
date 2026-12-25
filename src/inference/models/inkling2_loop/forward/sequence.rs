@@ -257,13 +257,17 @@ impl Slot {
 }
 
 impl Half<'_> {
-    fn visit_batch(&self, live: &[f32]) -> Result<state::Batch> {
+    fn visit_batch(&self, live: &MlxBuffer) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
         let rows = self.row.q.shape()[0];
-        ensure!(live.len() == rows * WIDTH, "incorrect visit width");
-        // A wide tile starts from the previous visit's checked output.
+        ensure!(
+            live.element_count() == rows * WIDTH,
+            "incorrect visit width"
+        );
+        // A wide tile starts from the previous visit's checked output, which
+        // the GPU may still be writing.
         if !self.row.wide {
-            finite("live", live)?;
+            finite("live", live.as_logical_slice()?)?;
         }
         let lane = state::Lane {
             start: self.cursor as u32,
@@ -284,7 +288,7 @@ impl Half<'_> {
         mut e: mlx_native::CommandEncoder,
         write: &mut native::Writeback,
     ) -> Result<()> {
-        let batch = self.visit_batch(write.live.as_logical_slice()?)?;
+        let batch = self.visit_batch(&write.live)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         self.encode_writer(o, w, batch, write, false, &mut e)?;
