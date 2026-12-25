@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Drafting must not change an answer: the same requests with drafting off and on, and again after a restart.
 
-drafting_replay.py FAMILY --hf2q BIN --model GGUF [--off-model GGUF] [--port 8099] [--out FILE] [-- SERVE OPTIONS]
+drafting_replay.py FAMILY --hf2q BIN --model GGUF [--port 8099] [--out FILE] [-- SERVE OPTIONS]
 
-FAMILY is inkling, qwen4 or deepseek41. Qwen4 has no switch for its draft block, so --off-model names the same model
-in a folder without the mtp- file. Serve options, such as --glp, go to every server.
+FAMILY is inkling, qwen4 or deepseek41. Serve options, such as --glp, go to every server.
 
 Each server gets text, JSON by schema, tool calls, a long prompt, a picture (if the model takes one), follow-ups, an
 answer cut by max_tokens, a cancelled request and a sampled answer, from one agent and from four, twice. The follow-ups
@@ -21,7 +20,7 @@ from omp_matched_pairs import Server
 # How to turn drafting off, and what the server says at the start when it is on and off.
 FAMILIES = {'inkling': ({'HF2Q_DFLASH2': '0'}, r'Inkling drafter: /', r'Inkling drafter: off'),
             'deepseek41': ({'HF2Q_DEEPSEEK41_SPECULATION': 'off'}, r'Speed: DSpark drafter', r'HF2Q_DEEPSEEK41_SPECULATION is off'),
-            'qwen4': ({}, r'\A(?![\s\S]*Drafting: off)', r'Drafting: off')}
+            'qwen4': ({'HF2Q_QWEN_SPECULATION': 'off'}, r'\A(?![\s\S]*Drafting: off)', r'Drafting: off')}
 ASK = ['Write a Python LRU cache class with tests.', 'Explain how TCP congestion control works.',
        'Write a Rust function that parses a semantic version string.', 'Explain what a B-tree is and when a database uses one.']
 LIBRARY = [f'Describe three functions of a small {x} library.' for x in ('date', 'matrix', 'text wrapping', 'colour')]
@@ -145,21 +144,18 @@ def main():
     p.add_argument('family', choices=FAMILIES)
     p.add_argument('--hf2q', required=True)
     p.add_argument('--model', required=True)
-    p.add_argument('--off-model')
     p.add_argument('--port', type=int, default=8099)
     p.add_argument('--out', type=Path)
     argv = sys.argv[1:]
     cut = argv.index('--') if '--' in argv else len(argv)
     a, options = p.parse_args(argv[:cut]), argv[cut + 1:]
     switch, on_line, off_line = FAMILIES[a.family]
-    if not switch and not a.off_model:
-        p.error(f'{a.family} needs --off-model')
     results, answers, bad = {}, {}, 0
     with tempfile.TemporaryDirectory(prefix='replay-') as work:
         for name, drafting, passes in (('off', False, ('first', 'again')), ('on', True, ('first', 'again')), ('on', True, ('restarted',))):
             state, log = Path(work) / name, Path(work) / f'{name}-{passes[0]}.log'
             env = {k: v for k, v in os.environ.items() if k not in switch} | ({} if drafting else switch)
-            server = Server([a.hf2q, 'serve', '--model', a.model if drafting else a.off_model or a.model, '--host', '127.0.0.1', '--port', str(a.port),
+            server = Server([a.hf2q, 'serve', '--model', a.model, '--host', '127.0.0.1', '--port', str(a.port),
                              '--state-root', str(state), '--kv-persist', str(state / 'saved'), *options], env, a.port, log)
             try:
                 said = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(errors='replace'))
