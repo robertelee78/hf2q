@@ -537,7 +537,7 @@ Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand
 
 No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
 
-Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. They run for tiles of more than eight full BF16 rows; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too.
+Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. They run for tiles of more than eight full BF16 rows; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case prints one line and has its own key for saved conversations. After the start nothing switches: a later failure is an error.
 
 | Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
 |---|---:|---:|---:|---:|
@@ -554,6 +554,15 @@ Rounding: a Q8_0 weight is rounded to half, and so is the input of the down prod
 |---|---:|---:|---:|---:|
 | 24K context | 0.00336 | 0.00341 | -0.00070 to 0.00105 | 19, now 11 |
 | 2K context | 0.00422 | 0.00424 | -0.00054 to 0.00058 | 33, now 31 |
+
+Each text alone, 512 positions, against the accepted limits of 0.005 and 96%:
+
+| | mean KL | same top token |
+|---|---:|---:|
+| 24K code | 0.00286 | 99.4% |
+| 24K prose | 0.00396 | 98.4% |
+| 2K code | 0.00431 | 96.5% |
+| 2K prose | 0.00416 | 97.5% |
 
 No change of quality is measurable; the 1% limit for the top token is still missed. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Known gap, older than this change: no NVFP4 kernel reports a block scale of 127 or more, which only a damaged file has; it is read as a number.
 

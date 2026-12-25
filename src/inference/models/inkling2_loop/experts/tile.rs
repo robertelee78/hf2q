@@ -71,23 +71,20 @@ pub(crate) struct Kernels {
 }
 
 impl Kernels {
-    /// None, with a line for the user, if they do not work here.
-    pub(super) fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Option<Self> {
-        Self::build(r, d)
-            .inspect_err(|error| {
-                eprintln!("Inkling: prompts are read more slowly here, the fast expert kernels do not work: {error:#}");
-            })
-            .ok()
+    /// Whether they work here. The registry keeps what is built, so that a
+    /// workspace later gets the same kernels.
+    pub(crate) fn check(r: &mut KernelRegistry, d: &MlxDevice) -> Result<()> {
+        places(r, d)?;
+        Self::new(r, d).map(drop)
     }
 
-    pub(crate) fn build(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
-        places(r, d)?;
-        let mut pipeline = |name: &str| -> Result<metal::ComputePipelineState> {
+    pub(super) fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
+        let mut pipeline = |name: &str, threads: u64| -> Result<metal::ComputePipelineState> {
             r.try_register_source(name, SHADER)?;
             let pipeline = r.get_pipeline(name, d.metal_device())?.clone();
             ensure!(
                 pipeline.thread_execution_width() == 32
-                    && pipeline.max_total_threads_per_threadgroup() >= 256,
+                    && pipeline.max_total_threads_per_threadgroup() >= threads,
                 "{name} does not fit this GPU"
             );
             Ok(pipeline)
@@ -95,14 +92,14 @@ impl Kernels {
         Ok(Self {
             // In the order of `kind`.
             routers: [
-                pipeline("inkling_tile_router_float")?,
-                pipeline("inkling_tile_router_half")?,
-                pipeline("inkling_tile_router_bfloat")?,
+                pipeline("inkling_tile_router_float", 256)?,
+                pipeline("inkling_tile_router_half", 256)?,
+                pipeline("inkling_tile_router_bfloat", 256)?,
             ],
-            picks: pipeline("inkling_tile_picks")?,
-            order: pipeline("inkling_tile_order")?,
-            ups: pipeline("inkling_tile_ups")?,
-            downs: pipeline("inkling_tile_downs")?,
+            picks: pipeline("inkling_tile_picks", 32)?,
+            order: pipeline("inkling_tile_order", 128)?,
+            ups: pipeline("inkling_tile_ups", 128)?,
+            downs: pipeline("inkling_tile_downs", 128)?,
         })
     }
 

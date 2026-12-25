@@ -626,12 +626,12 @@ struct Kernels {
     scale: metal::ComputePipelineState,
     /// The two joined launches, on a GPU that takes their groups.
     joined: Option<[metal::ComputePipelineState; 2]>,
-    /// For prompts that are read with the wide kernels.
+    /// For prompts that are read with them.
     tile: Option<tile::Kernels>,
 }
 
 impl Kernels {
-    fn new(r: &mut KernelRegistry, d: &MlxDevice, wide: bool) -> Result<Self> {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice, tiles: bool) -> Result<Self> {
         let mut pipeline = |name: &str| -> Result<metal::ComputePipelineState> {
             r.try_register_source(name, SHADER)?;
             Ok(r.get_pipeline(name, d.metal_device())?.clone())
@@ -657,7 +657,7 @@ impl Kernels {
                     .iter()
                     .all(|k| k.max_total_threads_per_threadgroup() >= S as u64 * 32)
             }),
-            tile: wide.then(|| tile::Kernels::new(r, d)).flatten(),
+            tile: tiles.then(|| tile::Kernels::new(r, d)).transpose()?,
         })
     }
 }
@@ -677,7 +677,7 @@ pub struct Workspace {
     scratch: IdMmScratch,
     rows: usize,
     /// Whether the kernels of `tile` may be used.
-    wide: bool,
+    tiles: bool,
     kernels: Option<Kernels>,
 }
 
@@ -698,7 +698,7 @@ impl Workspace {
         stride: u32,
         valid: &[u32],
         allowance: usize,
-        wide: bool,
+        tiles: bool,
     ) -> Result<Self> {
         ensure!(
             Self::bytes(stride, valid)? <= allowance,
@@ -718,7 +718,7 @@ impl Workspace {
             order: alloc(d, DType::U32, &[tile::words(rows)])?,
             scratch: IdMmScratch::alloc_with_top_k(d, E as u32, u32::try_from(rows * S)?, 1)?,
             rows,
-            wide,
+            tiles,
             kernels: None,
         })
     }
@@ -753,7 +753,7 @@ impl Workspace {
         p.valid[..valid.len()].copy_from_slice(valid);
         // Scratch and these retained pipelines belong to the same worker/device.
         if self.kernels.is_none() {
-            self.kernels = Some(Kernels::new(r, d, self.wide)?);
+            self.kernels = Some(Kernels::new(r, d, self.tiles)?);
         }
         let kernels = self
             .kernels

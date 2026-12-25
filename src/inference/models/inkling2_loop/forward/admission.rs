@@ -4,7 +4,7 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
-use super::{experts, VerifiedSet};
+use super::{experts, wide::Reading, VerifiedSet};
 use crate::serve::resident_memory::{self, Ledger, Reservation};
 use anyhow::{ensure, Context, Result};
 use mlx_native::{GgufFile, MlxDevice};
@@ -373,11 +373,11 @@ pub(super) fn reserve_public(
     has_glp: bool,
     projector: Option<&GgufFile>,
     automatic_projector: bool,
-    wide: bool,
+    reading: Reading,
 ) -> Result<(Lease, PublicGeometry)> {
     let request = preflight.request;
     // The wide kernels read the history in blocks of 64 rows.
-    let wide = wide && request.capacity >= 64;
+    let wide = reading != Reading::Narrow && request.capacity >= 64;
     let minimum_slots = if request.slots_explicit {
         request.slots
     } else {
@@ -511,7 +511,7 @@ pub(super) fn reserve_public(
             let mut drafter_constraint = None;
             if preflight.drafter.is_some() {
                 let projector = projector.filter(|_| selected_projector);
-                let rows = plan.wide.then_some(plan.prompt_rows);
+                let rows = (plan.reading != Reading::Narrow).then_some(plan.prompt_rows);
                 let shortest = plan.capacity.min(priority);
                 let least = build(projector, rows, preflight.drafter, shortest, plan.slots)?;
                 match check(&least) {
@@ -526,6 +526,9 @@ pub(super) fn reserve_public(
                     !preflight.drafter_required,
                     "Inkling required drafter cannot fit: {reason}"
                 );
+            }
+            if plan.reading != Reading::Narrow {
+                plan.reading = reading;
             }
             let commitment = plan.owners.commitment()?;
             Ok((
@@ -566,10 +569,10 @@ pub(super) fn reserve_public(
                 identity: identity.to_owned(),
                 // Part of the key of a saved conversation. The wide kernels
                 // round differently, so neither route may resume the other's.
-                arithmetic: if plan.wide {
-                    "inkling2-public-gguf-v4-wide-tiles"
-                } else {
-                    "inkling2-public-gguf-v3"
+                arithmetic: match plan.reading {
+                    Reading::Narrow => "inkling2-public-gguf-v3",
+                    Reading::Wide => "inkling2-public-gguf-v3-wide-tiles",
+                    Reading::Tiles => "inkling2-public-gguf-v4-wide-tiles",
                 },
                 qualified: false,
                 swap_warned: Cell::new(false),
