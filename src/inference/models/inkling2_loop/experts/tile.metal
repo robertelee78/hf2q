@@ -26,6 +26,7 @@ METAL_FUNC void it_weights(thread W &w, device const it_block *bank, const int b
 }
 
 struct InklingTile { uint rows; };
+constant int IW = 2 * IT; // picks of a tall tile
 
 // Scores of the experts, 16 rows by 32 experts. Eight SIMD groups share the
 // width: there are too few experts to keep the GPU busy otherwise.
@@ -84,14 +85,17 @@ kernel void inkling_tile_picks(constant InklingTile &p [[buffer(0)]],
     if (at < p.rows) lists[picks.own * p.rows + at] = row * IP_S + lane;
 }
 
-// The tiles of the lists: how many, then expert, first pick and number of
-// picks of each. Leaves the counts at zero for the next tile of the prompt.
+// The tiles of the lists: expert, first pick and number of picks of each, after
+// their number. An expert has tall tiles of 64 picks, and one short tile if up
+// to 32 are left; more than that make a tall one that is not full. Leaves the
+// counts at zero for the next tile of the prompt.
 kernel void inkling_tile_order(constant InklingTile &p [[buffer(0)]],
-        device uint *counts [[buffer(1)]], device uint *tiles [[buffer(2)]],
-        device atomic_uint *status [[buffer(3)]],
+        device uint *counts [[buffer(1)]], device uint *shorts [[buffer(2)]],
+        device uint *talls [[buffer(3)]], device atomic_uint *status [[buffer(4)]],
         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint expert = sg * 32 + lane;
-    threadgroup uint before[4], picks[4];
+    threadgroup uint picks[4];
+    threadgroup uint2 before[4];
     const uint found = counts[expert];
     counts[expert] = 0;
     // A command that stopped half-way leaves counts behind. No tile then.
@@ -100,18 +104,18 @@ kernel void inkling_tile_order(constant InklingTile &p [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool whole = picks[0] + picks[1] + picks[2] + picks[3] == p.rows * IP_S;
     if (!whole) ip_error(status);
-    const uint count = whole ? found : 0, own = (count + IT - 1) / IT;
-    uint first = simd_prefix_exclusive_sum(own);
+    const uint count = whole ? found : 0, left = count % IW;
+    const uint tall = count / IW + uint(left > uint(IT));
+    const uint2 own = uint2(left > 0 && left <= uint(IT), tall);
+    uint2 first = simd_prefix_exclusive_sum(own);
     if (lane == 31) before[sg] = first + own;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < sg; ++i) first += before[i];
-    if (expert == IP_E - 1) tiles[0] = first + own;
-    device uint *out = tiles + 1 + 3 * first;
-    for (uint i = 0; i < own; ++i) {
-        out[3 * i] = expert;
-        out[3 * i + 1] = expert * p.rows + i * IT;
-        out[3 * i + 2] = min(count - i * IT, uint(IT));
-    }
+    if (expert == IP_E - 1) { shorts[0] = first.x + own.x; talls[0] = first.y + own.y; }
+    const uint list = expert * p.rows;
+    if (own.x) *(device packed_uint3 *)(shorts + 1 + 3 * first.x) = {expert, list + count - left, left};
+    for (uint i = 0; i < tall; ++i)
+        *(device packed_uint3 *)(talls + 1 + 3 * (first.y + i)) = {expert, list + i * IW, min(count - i * IW, uint(IW))};
 }
 
 // The first of the lane's rows of an expert, from output `unit` on.
@@ -133,6 +137,35 @@ inline bool it_open(device const uint *tiles, device const uint *lists, uint ind
     return true;
 }
 
+// The activation for half of the picks and 32 hidden units, from the products of
+// gate and up. Its caps keep the values under 100, and the down product takes
+// them as half in any case. False if one was not finite.
+inline bool it_activate(threadgroup const float4 *gates, threadgroup const float4 *ups, const bool second,
+        thread const it_tile &tile, const int unit, device half *mid, const ushort lane) {
+    bool good = true;
+    IP_UNROLL (short r = second * 2; r < second * 2 + 2; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
+        if (r * 8 + it_row(lane) >= tile.picks) continue;
+        const int i = it_place(square, r) / 4 * 32 + lane;
+        const float4 gs = gates[i], us = ups[i];
+        float4 value;
+        IP_UNROLL (short j = 0; j < 4; ++j) {
+            value[j] = ip_mul(ip_mul(ip_cap(gs[j], 4), ip_sigmoid(gs[j])), ip_cap(us[j], 25));
+            if (!isfinite(gs[j]) || !isfinite(us[j]) || !isfinite(value[j])) { good = false; value[j] = 0; }
+        }
+        *(device half4 *)(mid + ulong(tile.at[r]) * IP_H + unit + square * 16 + it_column(lane)) = half4(value);
+    }
+    return good;
+}
+inline void it_store(thread const float *values, const float scale, thread const it_tile &tile,
+        const int unit, device float *out, const ushort lane) {
+    IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
+        if (r * 8 + it_row(lane) >= tile.picks) continue;
+        const short i = it_place(square, r);
+        *(device float4 *)(out + ulong(tile.at[r]) * IP_K + unit + square * 16 + it_column(lane)) =
+            float4(values[i], values[i + 1], values[i + 2], values[i + 3]) * scale;
+    }
+}
+
 // Gate, up and activation of 64 hidden units: two SIMD groups multiply for each
 // 32 of them, one by the gate and one by the up weights.
 kernel void inkling_tile_ups(constant InklingTile &p [[buffer(0)]],
@@ -140,7 +173,7 @@ kernel void inkling_tile_ups(constant InklingTile &p [[buffer(0)]],
         device const uint *lists [[buffer(3)]],
         device const uchar *gate [[buffer(4)]], device const uchar *up [[buffer(5)]],
         device const float *gate_scale [[buffer(6)]], device const float *up_scale [[buffer(7)]],
-        device float *mid [[buffer(8)]], device atomic_uint *status [[buffer(9)]],
+        device half *mid [[buffer(8)]], device atomic_uint *status [[buffer(9)]],
         constant ulong2 &stride [[buffer(10)]],
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
@@ -172,24 +205,12 @@ kernel void inkling_tile_ups(constant InklingTile &p [[buffer(0)]],
         parts[sg / 2][second][i * 32 + lane] =
             float4(sum[i * 4], sum[i * 4 + 1], sum[i * 4 + 2], sum[i * 4 + 3]) * scale;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    bool bad = false;
-    IP_UNROLL (short r = second * 2; r < second * 2 + 2; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
-        if (r * 8 + it_row(lane) >= tile.picks) continue;
-        const int i = it_place(square, r) / 4 * 32 + lane;
-        const float4 gs = parts[sg / 2][0][i], us = parts[sg / 2][1][i];
-        float4 value;
-        IP_UNROLL (short j = 0; j < 4; ++j) {
-            value[j] = ip_mul(ip_mul(ip_cap(gs[j], 4), ip_sigmoid(gs[j])), ip_cap(us[j], 25));
-            if (!isfinite(gs[j]) || !isfinite(us[j]) || !isfinite(value[j])) { bad = true; value[j] = 0; }
-        }
-        *(device float4 *)(mid + ulong(tile.at[r]) * IP_H + unit + square * 16 + it_column(lane)) = value;
-    }
-    if (bad) ip_error(status);
+    if (!it_activate(parts[sg / 2][0], parts[sg / 2][1], second, tile, unit, mid, lane)) ip_error(status);
 }
 
 // Down, for the picks of a tile and 128 outputs.
 kernel void inkling_tile_downs(constant InklingTile &p [[buffer(0)]],
-        device const float *mid [[buffer(1)]], device const uint *tiles [[buffer(2)]],
+        device const half *mid [[buffer(1)]], device const uint *tiles [[buffer(2)]],
         device const uint *lists [[buffer(3)]], device const uchar *down [[buffer(4)]],
         device const float *scales [[buffer(5)]], device float *out [[buffer(6)]],
         constant ulong &stride [[buffer(7)]],
@@ -199,7 +220,7 @@ kernel void inkling_tile_downs(constant InklingTile &p [[buffer(0)]],
     if (!it_open(tiles, lists, g.x, lane, tile)) return;
     const int unit = (int(g.y) * 4 + sg) * IT;
     device const it_block *bank = it_bank(down, stride, tile.expert, unit, IP_H / 64, lane);
-    device const float *rows[4];
+    device const half *rows[4];
     IP_UNROLL (int r = 0; r < 4; ++r) rows[r] = mid + ulong(tile.at[r]) * IP_H + it_column(lane);
     it_product product;
     auto x = product.get_left_input_cooperative_tensor<half, half, float>();
@@ -208,21 +229,14 @@ kernel void inkling_tile_downs(constant InklingTile &p [[buffer(0)]],
     IP_UNROLL (int i = 0; i < IT; ++i) sum[i] = 0;
     for (int at = 0; at < int(IP_H); at += IT) {
         IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
-            // At most 100 after the activation: half keeps three bits more
-            // than BF16.
-            const half4 value = half4(*(device const float4 *)(rows[r] + at + square * 16));
+            // Half keeps three bits more than BF16.
+            const half4 value = *(device const half4 *)(rows[r] + at + square * 16);
             IP_UNROLL (short i = 0; i < 4; ++i) x[it_place(square, r) + i] = value[i];
         }
         it_weights<half>(w, bank, IP_H / 64, at, lane);
         product.run(x, w, sum);
     }
-    const float scale = scales[tile.expert];
     float values[IT];
     IP_UNROLL (int i = 0; i < IT; ++i) values[i] = sum[i];
-    IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
-        if (r * 8 + it_row(lane) >= tile.picks) continue;
-        const short i = it_place(square, r);
-        *(device float4 *)(out + ulong(tile.at[r]) * IP_K + unit + square * 16 + it_column(lane)) =
-            float4(values[i], values[i + 1], values[i + 2], values[i + 3]) * scale;
-    }
+    it_store(values, scales[tile.expert], tile, unit, out, lane);
 }
