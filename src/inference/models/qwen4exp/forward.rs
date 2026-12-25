@@ -28,6 +28,7 @@ use mlx_native::{DType, MlxBuffer as B, MlxDevice};
 use std::{
     cell::RefCell,
     collections::HashMap,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -438,18 +439,21 @@ impl Graph<'_> {
         check(stop)?;
         let logits = s.b["logits"].as_logical_slice::<f32>()?;
         let flags = s.b["broken"].as_logical_slice::<u32>()?;
-        let mut at = 0;
-        let mut broken = Vec::new();
-        for (i, (span, range)) in spans.iter().zip(&emit).enumerate() {
-            // Every row: also one that no later row reads now is saved.
-            let row = |at: usize, n: usize| flags[at..][..n].iter().any(|&v| v != 0);
-            let row = row(span.start, span.rows) || row(rows + range.start, range.len());
-            let mut firsts = logits[at * VOCAB..].iter().step_by(VOCAB).take(range.len());
-            if row || !firsts.all(|v| v.is_finite()) {
-                broken.push(i);
-            }
-            at += range.len();
+        // Rows with a number that is too large. The head's own flags only count
+        // for the rows it is used for.
+        let mut bad: Vec<bool> = flags[..rows].iter().map(|&v| v != 0).collect();
+        for (at, row) in emit.iter().cloned().flatten().enumerate() {
+            bad[row] |= flags[rows + row] != 0 || !logits[at * VOCAB].is_finite();
         }
+        // Every row up to the first one that is sampled is needed or saved.
+        // Those after it are proposals, which may be wrong.
+        let needed = |s: &Span, sampled: &Range<usize>| match sampled.is_empty() {
+            true => s.start + s.rows,
+            false => sampled.start + 1,
+        };
+        let broken: Vec<_> = (0..spans.len())
+            .filter(|&i| bad[spans[i].start..needed(&spans[i], &emit[i])].contains(&true))
+            .collect();
         ensure!(broken.is_empty(), Overflow(broken));
         let mut kept = Vec::with_capacity(lanes.len());
         let mut next = Vec::with_capacity(lanes.len());
@@ -466,7 +470,11 @@ impl Graph<'_> {
                     last = next.as_ref().map(|n| n.0);
                     proposals = next.map_or_else(Vec::new, |n| n.1);
                     n += 1;
-                    open = last.is_some() && lane.tokens.get(n).map(|t| t.id) == last;
+                    // A broken proposal counts as a wrong one. If it was right,
+                    // the next window needs its row and finds it there.
+                    open = last.is_some()
+                        && lane.tokens.get(n).map(|t| t.id) == last
+                        && !bad[spans[i].start + n];
                 }
             }
             next.push(last);

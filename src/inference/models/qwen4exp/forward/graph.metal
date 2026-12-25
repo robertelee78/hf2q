@@ -409,7 +409,7 @@ kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [
 
 // The inputs of q4_score_tensor, each in three parts of F16: multiples of 1/128,
 // and the rest in units of 1/256 in one or two parts. Norms bound the values
-// (see "bounded" in block.rs), so nothing overflows. Values below 2^-24 are lost.
+// (see "bounded" in block.rs), so nothing overflows. Digits below 2^-24 are lost.
 kernel void q4_cut_query(device const float *q [[buffer(1)]], device half *qc [[buffer(2)]], device half *q1 [[buffer(3)]],
                          device half *q2 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     const float c = clamp(rint(q[i] * 128.0f), -2048.0f, 2048.0f) / 128.0f, r = (q[i] - c) * 256.0f;
