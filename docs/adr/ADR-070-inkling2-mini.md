@@ -74,7 +74,7 @@ One integration owner serializes shared-schema changes across ADR-066/069/070. T
 
 ## Work decomposition
 
-For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I2, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
+For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
 
 ## A. Ordinary files
 
@@ -967,6 +967,8 @@ Cross-ADR predecessor: ADR-069 A1.
 
 Priority: High.
 
+Scheduled release: v0.1.41 (owner decision 2026-12-25). It lands with the contrast calibration of ADR-071 (C11). In v0.1.40, Inkling runs published GLP files with `--glp`. The proof is a complete real run: calibrate, `serve --glp`, omp. The 100 judged pairs are required only for a file that hf2q publishes or uses as a default.
+
 Delivery boundary: Owned calibration/export and independently judged steering quality/performance verdicts integrated.
 
 ### I3. Inkling graft producer and visit/site schema
@@ -1043,7 +1045,7 @@ Validation: Independent consumer replay of raw requests/responses/SSE and task o
 
 Ownership: hf2q independent agentic acceptance owner; integration owner schedules model windows.
 
-Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I2, I5; cross-ADR predecessor ADR-066 R13.
+Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I5; cross-ADR predecessor ADR-066 R13.
 
 Priority: High.
 
