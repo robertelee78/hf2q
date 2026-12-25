@@ -7,20 +7,21 @@ use mlx_native::{metal, CommandEncoder, DType, KernelRegistry, MlxBuffer, MlxDev
 const SHADER: &str = concat!(
     include_str!("registers.metal"),
     include_str!("public.metal"),
-    include_str!("tile.metal")
+    include_str!("tile.metal"),
+    include_str!("tall.metal")
 );
-/// Picks of one expert that are multiplied together.
+/// A tall tile has more picks of an expert than this, a short one not.
 const PICKS: usize = 32;
 
-/// Tiles of `rows` rows at most: full ones, and one that is not for each expert.
-fn tiles(rows: usize) -> usize {
-    rows * S / PICKS + E
+/// Tall tiles of `rows` rows at most. There is one short tile for an expert.
+fn talls(rows: usize) -> usize {
+    rows * S / (PICKS + 1)
 }
 
 /// Words that hold the order of the picks: a count and a list for each
-/// expert, and the tiles with their number.
+/// expert, and the short and the tall tiles with their numbers.
 pub(super) fn words(rows: usize) -> usize {
-    E + 1 + 3 * tiles(rows) + E * rows
+    E + 1 + 3 * E + 1 + 3 * talls(rows) + E * rows
 }
 
 /// The kernels over registers.metal have to know which elements of a tile a
@@ -66,8 +67,9 @@ pub(crate) struct Kernels {
     routers: [metal::ComputePipelineState; 3],
     picks: metal::ComputePipelineState,
     order: metal::ComputePipelineState,
-    ups: metal::ComputePipelineState,
-    downs: metal::ComputePipelineState,
+    /// For short and for tall tiles.
+    ups: [metal::ComputePipelineState; 2],
+    downs: [metal::ComputePipelineState; 2],
 }
 
 impl Kernels {
@@ -98,8 +100,14 @@ impl Kernels {
             ],
             picks: pipeline("inkling_tile_picks", 32)?,
             order: pipeline("inkling_tile_order", 128)?,
-            ups: pipeline("inkling_tile_ups", 128)?,
-            downs: pipeline("inkling_tile_downs", 128)?,
+            ups: [
+                pipeline("inkling_tile_ups", 128)?,
+                pipeline("inkling_tall_ups", 128)?,
+            ],
+            downs: [
+                pipeline("inkling_tile_downs", 128)?,
+                pipeline("inkling_tall_downs", 128)?,
+            ],
         })
     }
 
@@ -140,10 +148,10 @@ impl Kernels {
         planes: &Planes<'_>,
     ) -> Result<()> {
         let part = |at: usize, n: usize| planes.order.slice_view((4 * at) as u64, n);
-        let (tile_words, all) = (1 + 3 * tiles(rows), tiles(rows));
+        let (short, tall) = (1 + 3 * E, 1 + 3 * talls(rows));
         let counts = part(0, E);
-        let order = part(E, tile_words);
-        let lists = part(E + tile_words, E * rows);
+        let tiles = [part(E, short), part(E + short, tall)];
+        let lists = part(E + short + tall, E * rows);
         let buffers = [
             planes.logits,
             bias,
@@ -158,41 +166,63 @@ impl Kernels {
             e,
             &self.order,
             rows,
-            &[&counts, &order, planes.status],
+            &[&counts, &tiles[0], &tiles[1], planes.status],
             &[],
             [1, 1],
             E,
         );
-        let buffers = [
-            input,
-            &order,
-            &lists,
-            gate.weights,
-            up.weights,
-            gate.scale,
-            up.scale,
-            planes.mid,
-            planes.status,
-        ];
+        // The tiles of one kind do not touch the rows of the other.
         let strides = [gate.stride, up.stride];
-        let groups = [all, H / 64];
-        launch(e, &self.ups, rows, &buffers, &strides, groups, 128);
-        let buffers = [
-            planes.mid,
-            &order,
-            &lists,
-            down.weights,
-            down.scale,
-            planes.down,
-        ];
-        let groups = [all, K / 128];
-        launch(e, &self.downs, rows, &buffers, &[down.stride], groups, 128);
+        let groups = [[E, H / 64], [talls(rows), H / 32]];
+        for ((kernel, tiles), groups) in self.ups.iter().zip(&tiles).zip(groups) {
+            let buffers = [
+                input,
+                tiles,
+                &lists,
+                gate.weights,
+                up.weights,
+                gate.scale,
+                up.scale,
+                planes.mid,
+                planes.status,
+            ];
+            encode(e, kernel, rows, &buffers, &strides, groups, 128);
+        }
+        e.memory_barrier();
+        let groups = [[E, K / 128], [talls(rows), K / 64]];
+        for ((kernel, tiles), groups) in self.downs.iter().zip(&tiles).zip(groups) {
+            let buffers = [
+                planes.mid,
+                tiles,
+                &lists,
+                down.weights,
+                down.scale,
+                planes.down,
+            ];
+            encode(e, kernel, rows, &buffers, &[down.stride], groups, 128);
+        }
+        e.memory_barrier();
         Ok(())
     }
 }
 
-/// Binds `rows`, the buffers, and the strides if there are any, in this order.
+/// A kernel that waits for those before it, and those after it for this one.
 fn launch(
+    e: &mut CommandEncoder,
+    kernel: &metal::ComputePipelineStateRef,
+    rows: usize,
+    buffers: &[&MlxBuffer],
+    strides: &[u64],
+    groups: [usize; 2],
+    threads: usize,
+) {
+    e.memory_barrier();
+    encode(e, kernel, rows, buffers, strides, groups, threads);
+    e.memory_barrier();
+}
+
+/// Binds `rows`, the buffers, and the strides if there are any, in this order.
+fn encode(
     e: &mut CommandEncoder,
     kernel: &metal::ComputePipelineStateRef,
     rows: usize,
@@ -208,12 +238,10 @@ fn launch(
         let at = args.len() as u64;
         args.push((at, KernelArg::Bytes(bytemuck::cast_slice(strides))));
     }
-    e.memory_barrier();
     e.encode_threadgroups_with_args(
         kernel,
         &args,
         metal::MTLSize::new(groups[0] as u64, groups[1] as u64, 1),
         metal::MTLSize::new(threads as u64, 1, 1),
     );
-    e.memory_barrier();
 }
