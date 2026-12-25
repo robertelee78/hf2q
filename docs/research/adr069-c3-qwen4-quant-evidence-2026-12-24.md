@@ -314,7 +314,8 @@ model's reasoning are left out.
 | Six separate checks of the final code | pass | pass | pass |
 
 The check stops at the first wrong step, so the other steps of `q4_k_m` did not run.
-Section 8 has the cause, and five later runs under a rule that was fixed first. An earlier build
+Section 8 looks at that step, without establishing its cause, and has five later runs
+under a rule that was fixed first. An earlier build
 had passed the check with this file, with one agent, with four, and after a restart;
 that run has no record that others can read.
 
@@ -325,9 +326,9 @@ total. One agent writes no slower.
 ## 8. The failed opening, and the final omp check
 
 The failed request ends with "Use no tools. Answer exactly: ...". `q4_k_m` started
-a tool call instead. The first word decides it, and there the two starts are close
-for a quantized file: the failure is one of rounding, not of the prompt. hf2q's
-prompt equals the output of Qwen's own encoder, token for token (4,344 tokens).
+a tool call instead. hf2q's prompt equals the output of Qwen's own encoder, token
+for token (4,344 tokens), so the encoder is not the reason. The cause is not
+established.
 
 **A first test and its withdrawn verdict.** The
 [first plan](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8059744645)
@@ -335,13 +336,23 @@ sent the same request with 100 random names. In hf2q `q4_k_m` called a tool 17
 times, Unsloth's file 4 times, our first recipe and the lossless file never. By that plan
 this was the fault of our recipe. The verdict is withdrawn, because the test was
 not what it claimed: all 100 prompts shared their first 4,221 tokens, so they were
-one rounding repeated 100 times. The same file gave 2 to 6 tool calls in llama.cpp
+close to one case repeated 100 times. The same file gave 2 to 6 tool calls in llama.cpp
 with four batch sizes, 19 with its flash attention off, and 6 in hf2q when it read
 row by row. An earlier pass with a wrong model name in the request gave no tool call
-in any file and was discarded. `q8_0` and ggml-org's file were not run in this test.
+in any file and was discarded. `q8_0` and ggml-org's file had no tool call in this
+test. In hf2q the counts of the six files come from the release-check binary (section 7),
+the row-by-row count from a diagnosis build of the same commit (SHA-256
+`a2b43dbc97a757c1c9c76ab9b808a2c02c92406e1df9bc324890c1723009f76b`).
 
-**The second test.** 100 openings, each with its own first line, so that nothing is
-shared. The rule was fixed before the first run: over three readings a recipe may
+**The second test.** 100 openings, each with its own first line after the tool
+definitions. They are not separate cases. Each has 4,347 to 4,361 tokens. The first
+1,762 are the same in all: the start of the prompt and the tool definitions, which come
+before the system text. After that only the first line ("Session", 12 random digits)
+and the agent and folder names differ, the names at four places near the end; the
+rest of the text is the same again. So the 100 vary less than 100 separate requests
+would, and the counts are less certain than their number suggests.
+
+The rule was fixed before the first run: over three readings a recipe may
 have no more tool calls than Unsloth's file, or an excess within chance. It must
 also meet the owner's four limits in section 5.
 
@@ -356,13 +367,32 @@ also meet the owner's four limits in section 5.
   lossless file in none.
 - The hf2q run of the lossless file ended at its time limit after 87 openings.
 - The first recipe does better here, but it misses three of the four loss limits. It is
-  not closer to the original either: the mean log score of the right start against a
-  tool call in hf2q is 10.2 for it, 6.5 for the lossless file, 6.2 for `q4_k_m` and
-  3.2 for Unsloth.
+  not closer to the original either. The mean log score of the right start minus that
+  of a tool call, in hf2q, is at least 10.2 for it, 6.5 for the lossless file (87
+  openings), at least 6.1 for `q4_k_m` and 3.2 for Unsloth. "At least": only the 40
+  best first tokens were recorded, and the tool call was not among them in 4 openings
+  of the first recipe and in 1 of `q4_k_m`. There the 40th score took its place.
 - While looking for the cause, a one-sided rounding in long windows of hf2q was found
   and removed (ADR-069, amendment of 2026-12-25). It is not shown to change this
   result: `q4_k_m` had 0 of 100 with a first version of that change and 3 of 100 with the
-  final one.
+  final one. The first version read row by row had 1 in 73, where the time limit ended
+  the run. The cause of the wrong tool calls is not established.
+
+**Which hf2q ran the openings.** The second test used diagnosis builds, not the binary of
+the release check. They have extra code that is switched on by environment variables. In
+these runs only `Q4DIAG_LOGITS` was set, which writes down the 40 best first tokens.
+
+| Result | Diagnosis build of | SHA-256 |
+|---|---|---|
+| The hf2q column of the table above | `01bbaf819` | `c2fbe954c4bf0d28c1276264c833e2c7e3758b25c6b56dc7eee39b6df5fe00fc` |
+| 0 of 100, first version of the change | `01bbaf819` with that change | `4254d50a5bc68e50b3162b1bc4342629f3bf41cece6fab1993b42040d3cdda9a` |
+| 3 of 100, final version | `835596bb4` | `81601e3bda0bee93d9d697d9ba3783f6ea0336c4585059e216c9fd49beaf3313` |
+
+None of the three was compared with a normal build of its commit. An earlier diagnosis
+build of `01bbaf819` with the same switch (SHA-256
+`cc39b2217268c0b59ad7849fa0d4c7da7e92ab4abf7632cf955631489810e4f1`) was: in the first
+test it gave the same 404 answers as the release-check binary, word for word (four
+files, the failed request and 100 names each).
 
 **The omp release check with five beginnings.** Rule, fixed before the first run: the
 complete check runs once for each of five beginnings, and all five must pass. Build
@@ -379,7 +409,8 @@ section 1.
 | one in German and English in front | right | right | right | right | passed |
 
 These are 25 openings and 150 task turns. With a rate of 3 in 100, 25 openings can pass
-by luck about half of the time. The five runs show that the whole task works, not
+by luck about half of the time; this is a rough figure, because the openings resemble each
+other. The five runs show that the whole task works, not
 that the wrong tool call is gone. The failed run of section 7 stays on record.
 [The record](adr069-c3-qwen4-omp-record-2026-12-25.txt) has every turn (part D) and
 the number of every opening that went wrong (part E).

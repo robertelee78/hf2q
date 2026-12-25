@@ -4174,10 +4174,12 @@ BEGINNING 4: PASS; picture answered 'red blue'
     read 23, reused 8176, wrote 267; says: The sentinel file contains `gatecc7cdc295b37`, matching this client's sentinel. /  / B6_gatecc7cdc295b37_TURN_5_OK
 
 ==============================================================================
-E. 100 independent openings: which ones did not end as asked
+E. 100 openings with different first lines: which ones did not end as asked
 ==============================================================================
 The request of "alone, turn start", as omp 19.4.10 sent it, with another random agent name, folder name and first line
 ("Session <12 random hex digits>.") each. The same token ids went to both engines. Openings are numbered from 0.
+All 100 prompts share their first 1,762 tokens (start of the prompt and tool definitions). Later only the first line and the
+names differ. All hf2q lines come from diagnosis builds; the note lists them in section 8.
 
 q4_k_m                 hf2q 01bbaf819     100 run, tool call in [30, 69, 85], other wrong answer in [62]
 q4_k_m                 llama.cpp          100 run, tool call in [24, 46, 59]
@@ -4193,3 +4195,4 @@ lossless               llama.cpp          100 run, tool call in none
 lossless               llama.cpp -fa off  100 run, tool call in none
 q4_k_m                 hf2q with the change of 8d2bda937, first version of the rounding fix: 100 run, tool call in none, other wrong answer in [68]
 q4_k_m                 hf2q with the change of 835596bb4, final version: 100 run, tool call in [27, 46, 68]
+q4_k_m                 hf2q with the first version of the rounding fix, matrix products, experts and attention row by row (Q4DIAG_SMALL=lxa): 73 run (time limit), tool call in [68]

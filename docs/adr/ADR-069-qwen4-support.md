@@ -242,7 +242,7 @@ Owner amendment (2026-12-24), limits and rounded values. The [decision](https://
 Amendment (2026-12-25), confirmation and use. Details, failures and the omp record are in the evidence note, sections 5, 7 and 8.
 
 - **Second text.** Rules, text and order were posted before the runs. `q8_0` and `q4_k_m` met all four limits that the rules gave for it. The owner's fixed limits belong to the first text; on this harder one `q4_k_m` would miss three of them.
-- **Openings that ask for no tool.** 100 independent ones in three readings (hf2q, llama.cpp with and without flash attention): `q4_k_m` called a tool in 9 of 300, Unsloth's UD-Q4_K_XL in 22, our first recipe in none, the lossless file in none of 287. The rule, fixed before, was to be no worse than Unsloth's file. An earlier verdict from 100 prompts that shared nearly all of their text is withdrawn.
+- **Openings that ask for no tool.** The same request with 100 different first lines and names, in three readings (hf2q in a diagnosis build, llama.cpp with and without flash attention): `q4_k_m` called a tool in 9 of 300, Unsloth's UD-Q4_K_XL in 22, our first recipe in none, the lossless file in none of 287. The rule, fixed before, was to be no worse than Unsloth's file. The 100 prompts share their first 1,762 tokens and most of the later text, so the counts are less certain than their number suggests. The cause of the wrong tool calls is not established. An earlier verdict from 100 prompts that shared nearly all of their text is withdrawn.
 - **omp release check.** `q8_0` and the lossless file passed. `q4_k_m` failed its first recorded run in such an opening. Under a rule fixed afterwards and before the next run, it then passed with five of five beginnings.
 
 ## N. Native primitives and loading
