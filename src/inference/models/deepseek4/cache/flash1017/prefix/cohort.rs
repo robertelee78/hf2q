@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::inference::models::deepseek4::flash1017::{
-    Draft, Flight, ImageSpan, SpanRead, MIN_SLICE,
+    Draft, Flight, ImageSpan, SpanRead, Spent, MIN_SLICE,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -32,6 +32,7 @@ pub(crate) struct Prompt {
     tokens: Vec<u32>,
     flight: Option<Flight>,
     reading: Option<SpanRead>,
+    spent: Option<Spent>,
 }
 
 impl Prompt {
@@ -40,6 +41,7 @@ impl Prompt {
             tokens,
             flight: None,
             reading: None,
+            spent: None,
         }
     }
     pub(crate) fn read_ahead(&self) -> bool {
@@ -47,6 +49,10 @@ impl Prompt {
     }
     pub(crate) fn drop_read(&mut self) {
         self.reading = None;
+    }
+    /// The first token is out: free what reading left behind.
+    pub(crate) fn drop_spent(&mut self) {
+        self.spent = None;
     }
     /// The GPU has nothing to do for this prompt yet.
     pub(crate) fn reading(&self) -> bool {
@@ -394,6 +400,7 @@ impl Cohort {
             &mut prompt.flight,
             &mut prompt.reading,
             &prompt.tokens[ahead],
+            &mut prompt.spent,
         )?;
         // An empty result means no slot is ready for Worker::tick to advance.
         Ok(if prompt.parked() {

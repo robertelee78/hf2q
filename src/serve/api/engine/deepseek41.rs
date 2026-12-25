@@ -426,6 +426,7 @@ impl Worker {
             };
             if let Ok(Some(token)) = sample {
                 slot.token = Some(token);
+                slot.prompt.drop_spent();
                 self.scheduler.advance_after_decode(slot.handle);
                 continue;
             }

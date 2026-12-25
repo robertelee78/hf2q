@@ -328,6 +328,30 @@ impl Encode<'_, '_> {
         self.vocabulary(&normalized, HeadOutput::Owned)
     }
 
+    /// Buffers for `rows` rows of what `inject_engram` allocates, so that a
+    /// layer which has none yet does not wait for new memory. `scratch` must
+    /// be between two layers.
+    pub(super) fn engram_room(
+        &self,
+        scratch: &mut MlxBufferPool,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        let hidden = self.shape.hidden_dim();
+        let (full, half) = (DType::F32.size_of(), DType::BF16.size_of());
+        let (stream, kv) = (LANES * hidden, (LANES + 1) * hidden);
+        for bytes in [width * full, kv * full, kv * half, stream * half] {
+            // The pool hands out powers of two.
+            let bytes = (rows * bytes).next_power_of_two();
+            // SAFETY: as for all layer scratch, producers write it first.
+            let buffer =
+                unsafe { self.device.alloc_buffer_for_overwrite(bytes, DType::U8, vec![bytes]) }?;
+            scratch.register_existing(self.device, &buffer)?;
+            scratch.release(buffer);
+        }
+        Ok(())
+    }
+
     pub(super) fn inject_engram(
         &mut self,
         layer: usize,
