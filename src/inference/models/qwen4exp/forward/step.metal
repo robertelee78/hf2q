@@ -247,3 +247,117 @@ kernel void q4_attend_sum(constant Params &p [[buffer(0)]], device const float *
     }
     out[head * 256 + i] = y / sum * logistic(gate[g.y * 9216 + g.x * 512 + 256 + i]);
 }
+
+// A lane has 16 of the 256 weights of a block: eight bytes, whose low halves
+// belong to the columns from `low` on and whose high halves to those from
+// `high` on. All eight weights share a scale.
+struct Columns { float4 low[2], high[2]; float2 sum; };
+struct Q4K {
+    static constant uint SIZE = 144, HIGH = 32;
+    static uint low(uint part) { return part / 4 * 64 + part % 4 * 8; }
+    static float dot16(device const uchar *b, uint part, uint2 low, uint2 high, thread const Columns &x) {
+        uint j = part / 4 * 2;
+        device const uchar *s = b + 4;
+        uint2 scale, least;
+        if (j < 4) {
+            scale = uint2(s[j], s[j + 1]) & 63;
+            least = uint2(s[j + 4], s[j + 5]) & 63;
+        } else {
+            uint2 rest = uint2(s[j + 4], s[j + 5]);
+            scale = (rest & 15) | ((uint2(s[j - 4], s[j - 3]) & 0xc0) >> 2);
+            least = (rest >> 4) | ((uint2(s[j], s[j + 1]) & 0xc0) >> 2);
+        }
+        float2 d = float2(*reinterpret_cast<device const half2 *>(b));
+        float2 y = float2(metal::dot(float4(as_type<uchar4>(low.x)), x.low[0]) + metal::dot(float4(as_type<uchar4>(low.y)), x.low[1]),
+                          metal::dot(float4(as_type<uchar4>(high.x)), x.high[0]) + metal::dot(float4(as_type<uchar4>(high.y)), x.high[1]));
+        return d.x * metal::dot(float2(scale), y) - d.y * metal::dot(float2(least), x.sum);
+    }
+    static float dot(device const uchar *b, uint part, thread const Columns &x) {
+        uint2 q = *reinterpret_cast<device const uint2 *>(b + 16 + part * 8);
+        return dot16(b, part, q & 0x0f0f0f0f, (q >> 4) & 0x0f0f0f0f, x);
+    }
+};
+// Q4_K with a fifth bit for every weight before the other four.
+struct Q5K {
+    static constant uint SIZE = 176, HIGH = 32;
+    static uint low(uint part) { return Q4K::low(part); }
+    static float dot(device const uchar *b, uint part, thread const Columns &x) {
+        uint2 q = *reinterpret_cast<device const uint2 *>(b + 48 + part * 8);
+        uint2 top = *reinterpret_cast<device const uint2 *>(b + 16 + part % 4 * 8) >> (part / 4 * 2);
+        uint2 low = (q & 0x0f0f0f0f) | ((top & 0x01010101) << 4);
+        uint2 high = ((q >> 4) & 0x0f0f0f0f) | (((top >> 1) & 0x01010101) << 4);
+        return Q4K::dot16(b, part, low, high, x);
+    }
+};
+struct Q6K {
+    static constant uint SIZE = 210, HIGH = 64;
+    static uint low(uint part) { return part / 8 * 128 + part % 8 * 8; }
+    static float dot(device const uchar *b, uint part, thread const Columns &x) {
+        uint2 q = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4 *>(b + part * 8)));
+        uint2 top = as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4 *>(b + 128 + part / 8 * 32 + part % 4 * 8)));
+        top >>= part % 8 / 4 * 2;
+        uint2 low = (q & 0x0f0f0f0f) | ((top & 0x03030303) << 4);
+        uint2 high = ((q >> 4) & 0x0f0f0f0f) | (((top >> 4) & 0x03030303) << 4);
+        device const char *s = reinterpret_cast<device const char *>(b + 192) + Q6K::low(part) / 16;
+        float2 y = float2(metal::dot(float4(as_type<uchar4>(low.x)), x.low[0]) + metal::dot(float4(as_type<uchar4>(low.y)), x.low[1]),
+                          metal::dot(float4(as_type<uchar4>(high.x)), x.high[0]) + metal::dot(float4(as_type<uchar4>(high.y)), x.high[1]));
+        float d = float(*reinterpret_cast<device const half *>(b + 208));
+        return d * metal::dot(float2(s[0], s[4]), y - 32.0f * x.sum);
+    }
+};
+
+// `part`: 16 columns of x, counted over all blocks of a row.
+template <typename W> static inline Columns columns(device const float *x, uint part) {
+    device const float4 *low = reinterpret_cast<device const float4 *>(x + part / 16 * 256 + W::low(part % 16));
+    device const float4 *high = low + W::HIGH / 4;
+    Columns v = {{low[0], low[1]}, {high[0], high[1]}, 0.0f};
+    v.sum = float2(dot(v.low[0] + v.low[1], 1.0f), dot(v.high[0] + v.high[1], 1.0f));
+    return v;
+}
+
+// For few rows: both products of an expert and their SwiGLU. One SIMD group
+// per output. a: bytes of one expert.
+template <typename W>
+kernel void q4_gate_up(constant Params &p [[buffer(0)]], device const uchar *gate [[buffer(1)]],
+                       device const uchar *up [[buffer(2)]], device const float *x [[buffer(3)]],
+                       device const uint *ids [[buffer(4)]], device float *out [[buffer(5)]],
+                       uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint i = g.x * 2 + sg;
+    ulong at = ulong(ids[g.y]) * p.a + i * 8 * W::SIZE;
+    float2 y = 0.0f;
+    for (uint part = lane; part < 128; part += 32) {
+        Columns v = columns<W>(x + g.y / 8 * 2048, part);
+        ulong block = at + part / 16 * W::SIZE;
+        y += float2(W::dot(gate + block, part % 16, v), W::dot(up + block, part % 16, v));
+    }
+    y = simd_sum(y);
+    if (lane == 0) out[g.y * 512 + i] = silu(y.x) * y.y;
+}
+
+// For few rows: the down product of all eight experts, and q4_sum.
+template <typename W>
+kernel void q4_down_sum(constant Params &p [[buffer(0)]], device const uchar *down [[buffer(1)]],
+                        device const float *x [[buffer(2)]], device const uint *ids [[buffer(3)]],
+                        device const float *weights [[buffer(4)]], device const float *shared [[buffer(5)]],
+                        device const float *logits [[buffer(6)]], device float *out [[buffer(7)]],
+                        uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint i = g.x * 2 + sg;
+    float y = 0;
+    for (uint r = g.y * 8; r < g.y * 8 + 8; ++r) {
+        Columns v = columns<W>(x + r * 512, lane);
+        device const uchar *b = down + ulong(ids[r]) * p.a + (i * 2 + lane / 16) * W::SIZE;
+        y += weights[r] * W::dot(b, lane % 16, v);
+    }
+    y = simd_sum(y);
+    if (lane == 0) out[g.y * 2048 + i] = y + logistic(logits[g.y * 257 + 256]) * shared[g.y * 2048 + i];
+}
+
+typedef decltype(q4_gate_up<Q4K>) GateUpKernel;
+typedef decltype(q4_down_sum<Q4K>) DownSumKernel;
+template [[host_name("q4_gate_up_q4k")]] kernel GateUpKernel q4_gate_up<Q4K>;
+template [[host_name("q4_gate_up_q5k")]] kernel GateUpKernel q4_gate_up<Q5K>;
+template [[host_name("q4_down_sum_q4k")]] kernel DownSumKernel q4_down_sum<Q4K>;
+template [[host_name("q4_down_sum_q5k")]] kernel DownSumKernel q4_down_sum<Q5K>;
+template [[host_name("q4_down_sum_q6k")]] kernel DownSumKernel q4_down_sum<Q6K>;

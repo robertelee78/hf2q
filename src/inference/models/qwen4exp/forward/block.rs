@@ -707,15 +707,61 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.barrier();
         self.pass.lin(w.get("ffn_down_shexp.weight")?, b("active"), b("base"), rows)?;
-        self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
+        // Kernels that join steps for few rows, by the types of the tensors.
+        let few = rows <= SMALL && self.pass.joined();
+        let joined = match (gate.ty, up.ty) {
+            _ if !few || gate.stride != up.stride => None,
+            (GgmlType::Q4_K, GgmlType::Q4_K) => Some("q4_gate_up_q4k"),
+            (GgmlType::Q5_K, GgmlType::Q5_K) => Some("q4_gate_up_q5k"),
+            _ => None,
+        };
+        let sum = match down.ty {
+            _ if !few => None,
+            GgmlType::Q4_K => Some("q4_down_sum_q4k"),
+            GgmlType::Q5_K => Some("q4_down_sum_q5k"),
+            GgmlType::Q6_K => Some("q4_down_sum_q6k"),
+            _ => None,
+        };
+        if let Some(name) = joined {
+            self.pass.run(
+                name,
+                [rows, gate.stride, 0, 0],
+                &[
+                    (1, &gate.data, 0),
+                    (2, &up.data, 0),
+                    (3, b("mixed"), 0),
+                    (4, b("ids"), 0),
+                    (5, b("gate"), 0),
+                ],
+                Size::Groups(256, rows * 8, 64),
+            )?;
+        } else {
+            self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
+            self.pass.barrier();
+            self.pass.run(
+                "q4_swiglu",
+                [rows, 512, 0, 0],
+                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, b("gate"), 0)],
+                Size::Threads(512, rows * 8, 256),
+            )?;
+        }
         self.pass.barrier();
-        self.pass.run(
-            "q4_swiglu",
-            [rows, 512, 0, 0],
-            &[(1, b("gate"), 0), (2, b("lift"), 0), (3, b("gate"), 0)],
-            Size::Threads(512, rows * 8, 256),
-        )?;
-        self.pass.barrier();
+        if let Some(name) = sum {
+            return self.pass.run(
+                name,
+                [rows, down.stride, 0, 0],
+                &[
+                    (1, &down.data, 0),
+                    (2, b("gate"), 0),
+                    (3, b("ids"), 0),
+                    (4, b("weights"), 0),
+                    (5, b("base"), 0),
+                    (6, b("router"), 0),
+                    (7, b("branch"), 0),
+                ],
+                Size::Groups(1024, rows, 64),
+            );
+        }
         self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
         self.pass.barrier();
         self.pass.run(

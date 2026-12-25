@@ -54,6 +54,11 @@ const JOINED: &[(&str, u64)] = &[
     ("q4_up_bf16", 256),
     ("q4_attend_parts", 256),
     ("q4_attend_sum", 256),
+    ("q4_gate_up_q4k", 64),
+    ("q4_gate_up_q5k", 64),
+    ("q4_down_sum_q4k", 64),
+    ("q4_down_sum_q5k", 64),
+    ("q4_down_sum_q6k", 64),
 ];
 
 impl<'d> Gpu<'d> {
