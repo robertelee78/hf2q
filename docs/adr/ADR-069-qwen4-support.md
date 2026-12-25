@@ -98,6 +98,22 @@ Predecessors: A1.
 Priority: High.
 Delivery boundary: Merged to main for v0.1.40.
 
+Amendment (2026-12-25), accuracy on the final graph and three owner decisions.
+
+- **B3's limits are replaced for this task.** llama.cpp mostly misses them against itself when only its batch size changes. The owner chose the rule posted on #1384 before the first 24-text run instead: the 95% range of the loss gap to llama.cpp ends at 0.05 or below, and the mean KL from llama.cpp is at most 1.25 times llama.cpp's own spread, with the range ending at 1.5 or below. It holds for normal reading and for one row at a time. The official model was not run as the judge.
+- **The nine norm values** that the shared layout cannot hold are accepted as listed. No separate exact control file is required.
+- **The peer command** was not recorded before the work started. The owner lets the later recorded run count.
+
+Result on commit e6d0b92ae, M5 Ultra, 24 texts with 17,201 tokens, each text read once per way. Both files pass:
+
+| | Limit | ggml-org Q4_K_M, normal | one row | our `q4_k_m`, normal | one row |
+|---|---|---|---|---|---|
+| Loss gap to llama.cpp | upper end 0.05 | -0.011 (-0.027 to 0.004) | 0.004 (-0.010 to 0.018) | 0.005 (-0.012 to 0.023) | 0.004 (-0.006 to 0.014) |
+| KL divided by llama.cpp's own | 1.25, upper end 1.5 | 1.00 (0.92 to 1.08) | 0.97 (0.89 to 1.05) | 1.00 (0.94 to 1.08) | 0.94 (0.90 to 0.99) |
+| *Not in the rule:* other best token than llama.cpp | | 11.1% | 11.0% | 10.7% | 10.3% |
+
+llama.cpp differs from itself in 11.4% (ggml-org's file) and 10.9% (ours) of the best tokens. Single texts vary: hf2q's KL is up to 1.46 times llama.cpp's own with ggml-org's file and up to 2.21 times with ours (a YAML file). A change of the Qwen4 graph needs a new run.
+
 ## B. References, oracle and frozen acceptance
 
 ### B1. Lock sources, companions and reference host
