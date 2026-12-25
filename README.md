@@ -1473,8 +1473,8 @@ measurements must still hold the actual grammar, model, prompts, sampling
 settings, and budget fixed while varying steering.
 
 **Calibration.** `hf2q calibrate <model.gguf>` works for the families with
-calibrate capture adapters — qwen35, qwen35moe, deepseek4 and experimental
-deepseek41 (same-site procedure below). Since the
+calibrate capture adapters — qwen35, qwen35moe, deepseek4, and experimental
+deepseek41, Qwen4 and Inkling 2 Mini (their procedures are below). Since the
 gemma4 GLP reopen (#299), gemma4 *serves* `--glp` (post-layer residual) but
 has no calibrate capture adapter, so it is refused at calibrate only, not at
 serve time. It exports a normalized
@@ -1510,19 +1510,24 @@ forced-prefix arms or refusal register. The report binds the selected pairs,
 site, normalizations and logit checks. A passing canary shows participation,
 not a quality improvement. No vector is enabled automatically.
 
-For **experimental Inkling 2 Mini**, use a verified split descriptor and the
-pinned tokenizer directory instead of a single GGUF:
+For **Qwen4 and Inkling 2 Mini**, give the GGUF that you serve and a new
+output path:
 
-```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
-  --layer 18 --capture-site residual --pairs 64 --out register.glp.gguf
+```bash
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate "$MODEL" --out my.glp.gguf
+HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model "$MODEL" --glp my.glp.gguf
 ```
 
-Here `--layer` selects a logical visit (0–47), not a physical weight. Choose
-`writer` or `residual`; the apply site must match. The additive vector contrasts
-casual and formal wording in paired benign prompts. Use fresh output names.
-The report records the visit, corpus, hashes, lexical probes and zero/live
-canaries. A logit change is not evidence that the style improved.
+This writes one direction for every layer that tells harmful from harmless
+prompts, at the end of the chat prompt with thinking off. A layer has to do
+that five times better than with shuffled labels, on prompts that its direction
+was not derived from. Inkling runs its 24 layers in 48 passes, and each pass
+gets its own direction, counted from 0. `--layer N` writes only that one, without the test.
+`--alpha` sets the dose that the file states; you can still change it with
+`--glp-alpha`. The report beside the file lists the layers and the margins.
+`calibrate` checks that dose 0 changes nothing and that the file changes the
+scores. Whether it steers well, you have to try. Bare `--glp` keeps using the
+tested file.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.

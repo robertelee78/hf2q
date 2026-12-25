@@ -228,7 +228,6 @@ impl Drop for Queue<'_> {
 
 pub(super) enum Route {
     Serial,
-    Calibration,
     Serving {
         queue: usize,
         glp: Option<super::steering::Plan>,
@@ -247,10 +246,7 @@ pub(super) fn reserve(
     if let Route::Serving { queue, .. } = route {
         plan.add_vision(*queue)?;
     }
-    if matches!(
-        route,
-        Route::Calibration | Route::Serving { glp: Some(_), .. }
-    ) {
+    if matches!(route, Route::Serving { glp: Some(_), .. }) {
         plan.add_glp()?;
     }
     acquire(
@@ -279,6 +275,7 @@ pub(crate) struct PublicPreflight<'a> {
     bank: plan::Bank,
     drafter: Option<plan::Drafter>,
     drafter_required: bool,
+    glp: bool,
     buffer_limit: u64,
     page: u64,
     registry: u64,
@@ -326,6 +323,7 @@ impl<'a> PublicPreflight<'a> {
             bank,
             drafter: None,
             drafter_required: false,
+            glp: false,
             buffer_limit: d.metal_device().max_buffer_length(),
             page,
             registry: d.registry_id(),
@@ -337,6 +335,12 @@ impl<'a> PublicPreflight<'a> {
         self.drafter = Some(plan::Drafter::read(file, self.page, self.buffer_limit)?);
         self.drafter_required = required;
         Ok(self)
+    }
+
+    /// Count the memory for a GLP file that is bound only after the start.
+    pub(crate) fn with_glp(mut self) -> Self {
+        self.glp = true;
+        self
     }
 
     pub(crate) fn weight_identity(&self) -> Result<String> {
@@ -423,7 +427,7 @@ pub(super) fn reserve_public(
                     projector,
                     rows,
                 )?;
-                if has_glp {
+                if has_glp || preflight.glp {
                     plan.add_glp()?;
                 }
                 if let Some(resources) = drafter {

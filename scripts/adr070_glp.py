@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
-"""ADR-070 I1/I2 mechanical canaries, not a quality gate.
+"""ADR-070 I1 mechanical canaries, not a quality gate.
 
 python3 scripts/adr070_glp.py --mode fixtures --out "$WORK/vectors"
 HF2Q_UNSAFE_EXPERIMENTS=1 python3 scripts/adr070_glp.py --binary "$HF2Q" \
     --model "$C2" --source "$H" --out "$WORK/replay"
-
-Add --calibrated /path/to/register.glp.gguf to the second invocation to
-replay a real calibrate export and its neighboring .report.json instead.
 
 Use an empty output directory. fixtures.json names immutable GGUFs; events.jsonl
 records commands, replacements, signals and verdicts. Each activation's wire
@@ -483,118 +480,14 @@ def exercise(control, expected):
     deferred(control, expected)
 
 
-def audit_export(control, expected, target):
-    """Bind and independently audit one real I2 export before server launch."""
-    from adr070_bundle.formats import gguf as inspect, load
-    from math import fsum, isclose
-
-    path = control.args.calibrated.absolute()
-    report = path.with_suffix('.report.json') if path.suffix == '.gguf' else Path(str(path) + '.report.json')
-    check(path.stat().st_size <= 1 << 20 and report.stat().st_size <= 2 << 20, 'unexpected export size')
-    ledger = load(report.read_bytes())
-    check(ledger['schema'] == 'hf2q.inkling.calibrate.v1' and ledger['qualified'] is False and
-          ledger['speculation'] == 'off' and ledger['canary']['passed'] is True and
-          ledger['canary']['zero_bitwise_equal'] is True and ledger['canary']['zero_max_abs_diff'] == 0 and
-          ledger['canary']['live_max_abs_diff'] > .001 and ledger['canary']['empty_thought']['live_max_abs_diff'] > .001 and
-          len(set(ledger['canary']['origins'])) == 3 and ledger['checkpoint'] == dict(repository=target['repo'],
-              revision=target['revision'], text_identity=expected['artifact']), 'wrong calibration provenance')
-    data = path.read_bytes()
-    tensors = {}
-    with path.open('rb') as f:
-        meta = inspect(f, path.name, tensors)
-        logical = ledger['logical']
-        name = f'direction.visit.{logical}'
-        check(list(tensors) == [(path.name, name)], 'wrong sparse direction')
-        t = tensors[path.name, name]
-        check(t.shape == (WIDTH,) and t.dtype == 'F32', name)
-        payload = t.read(0, t.nbytes)
-    check(sha(data) == ledger['artifact_sha256'] and sha(payload) == meta['glp.content_sha256'] == ledger['content_sha256']
-          and isclose(fsum(x*x for x, in struct.iter_unpack('<f', payload)), 1., abs_tol=1e-6), 'wrong direction bytes')
-    lock = load((control.args.out / 'fixtures.json').read_bytes())['coordinates']
-    coords = load(meta['hf2q.glp.envelope'])
-    check(coords == ledger['envelope'] == dict(lock, index='visit') and 0 <= logical < len(coords['visits']) and
-          coords['visits'][logical] == {'physical': ledger['physical'], 'pass': ledger['pass']}, 'wrong visit coordinate')
-    alpha, hook = meta['glp.alpha_default'], meta['glp.hook_point']
-    check(meta['general.base_model.0.repo_url'] == 'https://huggingface.co/' + target['repo'] and
-          meta['general.base_model.0.version'] == target['revision'] and meta['glp.mode'] == ledger['mode'] == 'add' and
-          hook == meta['glp.derived_at'] == ledger['derived_at'] == ledger['hook_point'] and hook in (WRITER, RESIDUAL)
-          and alpha > 0 and struct.pack('<f', ledger['alpha']) == struct.pack('<f', alpha), 'wrong site, model or dose')
-    info = dict(path=str(path), sha256=sha(data), identity=identity(data, target, alpha),
-                zero_identity=identity(data, target, 0.), hook=hook, mode='add', index='visit', alpha=alpha)
-    control.files['candidate'] = info
-    control.record('calibrated', report=str(report), report_sha256=digest(report), binding=info, tensor=name,
-                   content_sha256=sha(payload), logical=logical, **coords['visits'][logical])
-    return ledger
-
-
-def calibrated(control, expected, target):
-    ledger = audit_export(control, expected, target)
-    coords = ledger['envelope']
-    data = control.args.calibrated.read_bytes()
-    check(sha(data) == ledger['artifact_sha256'], 'changed calibration file')
-    # Alter declarations on the real export without changing its raw direction.
-    for key, original, error in [('ancestor', target['revision'], 'GLP base checkpoint mismatch'),
-                                 ('source', coords['source_sha256'], 'GLP checkpoint or source/oracle lock mismatch')]:
-        check(data.count(original.encode()) == 1, key)
-        changed = data.replace(original.encode(), b'0' * len(original))
-        bad = control.args.out / f'invalid-{key}.gguf'
-        bad.write_bytes(changed)
-        control.files[key] = dict(path=str(bad), sha256=sha(changed), error=error)
-        with control.server(key, key, zero=True):
-            control.load(key, reject=key)
-
-    def turn(api, label, *, disk=False):
-        api.client.label = label
-        start = time.monotonic_ns()
-        answer, finish, usage, settings = api.ask([user(ledger['canary']['prompt'])], stream=True,
-            session=control.session, reasoning_effort='none', temperature=0, max_tokens=96)
-        elapsed = time.monotonic_ns() - start
-        key = api.ids[label]
-        rows = traces(control.trace)[key]
-        prompt, output = rows
-        recovery = prompt['recovery']
-        check(recovery == output['recovery'] and recovery['decoder'] == 'serial-target' and
-              recovery['source'] == ('disk' if disk else 'cold') and
-              prompt['cached'] == (len(prompt['ids']) - 1 if disk else 0), recovery)
-        canary = ledger['canary']
-        check(prompt['ids'] + [200001, 200004] == canary['ids'], 'capture/header mismatch')
-        empty = canary['empty_thought']
-        check(empty['after_assistant'] == [200008, 200010, 200001, 200004], 'invalid empty thought')
-        framed = output['ids'][:2] == [200001, 200008]
-        header = [200001] + (empty['after_assistant'] if framed else [200004])
-        arm = 'live' if label in ('live', 'restored') else 'base'
-        ordinary = (empty if framed else canary)['first_ordinary'][arm]
-        check(output['ids'][:len(header)+1] == header + [ordinary['id']], 'first lexical token differs from the forced canary')
-        check(settings['temperature'] == settings['effort'] == settings['budget'] == 0 and
-              finish == 'stop' and answer.get('content') and not answer.get('reasoning_content'), answer)
-        control.record('canary', label=label, id=key, recovery=recovery, text=answer['content'], usage=usage,
-                       elapsed_ns=elapsed, semantic_ns=api.events[label][0], headers=output['headers'])
-        return signature(rows), output['headers'], answer, settings
-
-    for label, vector, zero in [('base', None, False), ('zero', 'candidate', True), ('live', 'candidate', False)]:
-        with control.server(label, vector, zero=zero):
-            with control.activation(label, expected, vector, zero=zero) as api:
-                result = turn(api, label)
-                if label == 'base':
-                    baseline = result
-                elif zero:
-                    check(result == baseline, 'calibrated zero-dose drift')
-            if label == 'live':
-                with control.activation('restored', expected, vector, hup=True) as api:
-                    check(turn(api, 'restored', disk=True) == result, 'calibrated disk replay drift')
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--mode', choices=('fixtures', 'negative', 'late', 'run'), default='run')
-    parser.add_argument('--calibrated', type=Path, help='I2: audit and exercise a calibrate export instead of I1 fixtures')
     for name in ('binary', 'model', 'source'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--timeout', type=int, default=600, help='seconds per activation or request')
     args = parser.parse_args()
-    if args.calibrated and args.mode != 'run':
-        parser.error('--calibrated requires run mode')
     if args.mode != 'fixtures':
         if not (args.binary and args.model and args.source and args.timeout > 0):
             parser.error('supply --binary, --model, --source and a positive timeout')
@@ -620,10 +513,7 @@ def main():
                             ('adr070_glp.py', 'adr070_protocol.py', 'adr070_recovery.py', 'adr070_schedule.py')})
             with tempfile.TemporaryDirectory(prefix='adr070-glp-') as private:
                 control = Control(args, Path(private).resolve(), files, record)
-                if args.calibrated:
-                    calibrated(control, expected, target)
-                else:
-                    exercise(control, expected)
+                exercise(control, expected)
         except Exception as error:
             record('failure', error=repr(error))
             raise

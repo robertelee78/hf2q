@@ -238,6 +238,7 @@ pub(crate) fn calibrate(cfg: &CalibrateConfig) -> Result<()> {
         hook,
         streams: Some("mean"),
         checkpoint: finding.label(),
+        passes: None,
     };
     qwen4::calibrate(runtime(decision, reservation, files)?, tokenizer, |model| {
         span::run(cfg, model, &target)

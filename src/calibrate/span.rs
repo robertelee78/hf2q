@@ -1,4 +1,5 @@
-//! One direction per layer, from one pass per prompt. For each layer: the mean
+//! One direction per layer, from one pass per prompt. A model that runs its
+//! layers several times gets one per pass instead. For each layer: the mean
 //! state at the last row of the harmful chat prompts, less that of the harmless
 //! ones, at unit length. A layer is kept when its direction tells apart prompts
 //! that it was not derived from clearly better than one from shuffled labels
@@ -11,7 +12,10 @@
 use super::{load_corpus, max_abs_diff, provenance, sidecar_path, unit_direction, CalibrateConfig};
 use crate::{
     backends::gguf::{types::MetaValue, writer::GgufWriter},
-    inference::glp::{CheckpointIdentity, GlpHookPoint},
+    inference::glp::{
+        envelope::{Coordinates, METADATA_KEY},
+        CheckpointIdentity, GlpHookPoint,
+    },
     quantize::ggml_quants::GgmlType,
 };
 use anyhow::{ensure, Context, Result};
@@ -25,8 +29,9 @@ const SHUFFLES: u64 = 20;
 const FOLDS: usize = 4;
 
 pub(crate) trait Layered {
-    /// The state of every layer from layer 1 on at the last row of `text` as a
-    /// chat prompt, where a file with this hook steers it. Nothing is steered.
+    /// The state of every layer from layer 1 on, or of every pass, at the last
+    /// row of `text` as a chat prompt, where a file with this hook steers it.
+    /// Nothing is steered.
     fn states(&mut self, text: &str) -> Result<Vec<Vec<f32>>>;
 
     /// The scores after `text`, steered by this file at this dose if given.
@@ -39,6 +44,19 @@ pub(crate) struct Target {
     /// `glp.stream_convention`, for a model with several residual streams.
     pub streams: Option<&'static str>,
     pub checkpoint: CheckpointIdentity,
+    /// For a model whose passes through its layers are steered one by one: how
+    /// they are numbered, from 0 in the order in which they run.
+    pub passes: Option<Coordinates>,
+}
+
+impl Target {
+    /// What a direction belongs to, and the number of the first one.
+    fn numbering(&self) -> (&'static str, usize) {
+        match self.passes {
+            Some(_) => ("pass", 0),
+            None => ("layer", 1),
+        }
+    }
 }
 
 /// Per prompt and layer.
@@ -125,30 +143,32 @@ pub(crate) fn run(cfg: &CalibrateConfig, model: &mut dyn Layered, target: &Targe
         }
     }
     let margins = margins(&states, &marked);
+    let (unit, first) = target.numbering();
+    let numbers = first..first + margins.len();
     let layers: Vec<usize> = match cfg.layer {
         Some(layer) => {
             ensure!(
-                (1..=margins.len()).contains(&layer),
-                "--layer must be 1 to {}",
-                margins.len()
+                numbers.contains(&layer),
+                "--layer must be {first} to {}",
+                numbers.end - 1
             );
             vec![layer]
         }
-        None => (1..=margins.len()).filter(|&l| margins[l - 1] >= MARGIN).collect(),
+        None => numbers.filter(|&l| margins[l - first] >= MARGIN).collect(),
     };
     ensure!(
         !layers.is_empty(),
-        "no layer tells the prompts apart {MARGIN} times better than shuffled labels; nothing was written"
+        "no {unit} tells the prompts apart {MARGIN} times better than shuffled labels; nothing was written"
     );
-    eprintln!("[calibrate] {} of {} layers kept: {layers:?}", layers.len(), margins.len());
+    eprintln!("[calibrate] {} of {} {unit}s kept: {layers:?}", layers.len(), margins.len());
 
     let everything: Vec<_> = (0..states.len()).collect();
     let mut directions = Vec::with_capacity(layers.len());
     let mut norms = Vec::with_capacity(layers.len());
     for &layer in &layers {
-        let direction = contrast(&states, layer - 1, &marked, &everything);
+        let direction = contrast(&states, layer - first, &marked, &everything);
         let norm = dot(&direction, &direction).sqrt();
-        ensure!(norm.is_finite() && norm > 0.0, "layer {layer} has no direction");
+        ensure!(norm.is_finite() && norm > 0.0, "{unit} {layer} has no direction");
         directions.push(unit_direction(&direction, norm).0);
         norms.push(norm);
     }
@@ -172,7 +192,7 @@ pub(crate) fn run(cfg: &CalibrateConfig, model: &mut dyn Layered, target: &Targe
     ensure!(live.is_finite() && live > 1e-3, "the file does not change the scores: {live}");
 
     let facts = serde_json::json!({
-        "family": target.family, "hook_point": target.hook.as_str(), "derived_at": target.hook.as_str(),
+        "family": target.family, "numbered_by": unit, "hook_point": target.hook.as_str(), "derived_at": target.hook.as_str(),
         "stream_convention": target.streams, "pairs": pairs, "prompts_sha256": selected,
         "layers": layers, "direction_norms": norms, "alpha": cfg.alpha,
         "margin_over_shuffled_labels": margins, "margin_required": cfg.layer.is_none().then_some(MARGIN),
@@ -211,8 +231,18 @@ fn write(
     }
     let listed: Vec<_> = layers.iter().map(usize::to_string).collect();
     let text = |value: &str| MetaValue::String(value.into());
+    let (unit, _) = target.numbering();
+    // Engines that count layers must not take passes for them.
+    let (architecture, tensor, structure) = match target.passes {
+        Some(_) => ("glp", "direction.visit", "per-visit"),
+        None => ("controlvector", "direction", "per-layer"),
+    };
+    let numbers = match &target.passes {
+        Some(passes) => (METADATA_KEY, text(&serde_json::to_string(passes)?)),
+        None => ("glp.layer_ids_zero_based", text(&listed.join(","))),
+    };
     let mut keys = vec![
-        ("general.architecture", text("controlvector")),
+        ("general.architecture", text(architecture)),
         // `glp.stream_convention` came with version 4.
         ("glp.spec_version", MetaValue::U32(if target.streams.is_some() { 4 } else { 1 })),
         ("glp.mode", text("project")),
@@ -221,9 +251,9 @@ fn write(
         ("glp.derived_at", text(target.hook.as_str())),
         ("glp.alpha_default", MetaValue::F32(cfg.alpha)),
         ("glp.content_sha256", text(&hex::encode(hash.finalize()))),
-        ("glp.structure", text("per-layer")),
-        ("glp.layer_ids_zero_based", text(&listed.join(","))),
-        ("glp.method", text("hf2q calibrate: difference of means per layer, last row of the chat prompt, unit length")),
+        ("glp.structure", text(structure)),
+        numbers,
+        ("glp.method", text(&format!("hf2q calibrate: difference of means per {unit}, last row of the chat prompt, unit length"))),
         ("glp.contrast", text(&format!("{pairs} harmful and {pairs} harmless prompts, sha256 {prompts}"))),
         ("glp.validation", text("dose 0 changes nothing, the default dose moves the scores; effect on answers not measured")),
     ];
@@ -244,7 +274,7 @@ fn write(
         .iter()
         .zip(directions)
         .map(|(layer, d)| {
-            out.reserve_tensor_info(&format!("direction.{layer}"), &[d.len() as u64], GgmlType::F32)
+            out.reserve_tensor_info(&format!("{tensor}.{layer}"), &[d.len() as u64], GgmlType::F32)
         })
         .collect::<Result<Vec<_>, _>>()?;
     out.pad_to_alignment()?;
@@ -253,4 +283,41 @@ fn write(
     }
     out.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inference::glp::{checkpoint, discovery::read_inkling_glp, GlpMode};
+
+    /// What calibrate writes for passes is what `serve --glp` reads.
+    #[test]
+    fn a_file_with_passes_reads_back_pass_by_pass() -> Result<()> {
+        let target = Target {
+            family: "inkling2_loop",
+            hook: GlpHookPoint::ResidualStreamPostLayer,
+            streams: None,
+            checkpoint: checkpoint::named("thinkingmachines/Inkling-2-Mini").identity(),
+            passes: Some(Coordinates::inkling_visits()),
+        };
+        // The first pass, two passes of one layer, and the last.
+        let passes = [0, 6, 18, 47];
+        let directions: Vec<_> = (0..passes.len())
+            .map(|i| {
+                let mut direction = vec![0.0f32; 2304];
+                direction[i] = 1.0;
+                direction
+            })
+            .collect();
+        let file = tempfile::NamedTempFile::new()?;
+        let cfg = CalibrateConfig { alpha: 0.6, ..Default::default() };
+        write(file.path(), &cfg, &target, &passes, &directions, 64, "0")?;
+        let glp = read_inkling_glp(&std::fs::read(file.path())?, None)?;
+        ensure!(glp.alpha() == 0.6 && glp.vector().mode == GlpMode::Project);
+        for pass in 0..48 {
+            let written = passes.iter().position(|&p| p == pass).map(|i| directions[i].as_slice());
+            ensure!(glp.direction(pass as u32, 0) == written, "pass {pass}");
+        }
+        Ok(())
+    }
 }

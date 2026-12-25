@@ -1374,27 +1374,21 @@ pub struct ChatArgs {
 /// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
-    /// descriptor, or a deepseek41 Flash-1214 lossless split document
-    /// (served execution, speculation and vision off), or a Qwen4 GGUF
-    /// (one direction per layer that tells the prompts apart).
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, a deepseek41 Flash-1214
+    /// lossless split document (served execution, speculation and vision off),
+    /// or a Qwen4 or Inkling 2 Mini GGUF (one direction per layer, for Inkling
+    /// per pass through a layer, that tells the prompts apart).
     /// Gemma4 serves GLP but cannot calibrate.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
-
-    /// Inkling only: pinned source directory for the tokenizer. Requires
-    /// HF2Q_UNSAFE_EXPERIMENTS=1, explicit --layer (logical visit 0..47)
-    /// and --capture-site. Exports a casual-minus-formal additive direction
-    /// at the same site; prefix overrides are not supported.
-    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
-    pub source: Option<PathBuf>,
 
     /// Output path for the calibrated GLP GGUF. Flash-1214 requires new
     /// paths for the GGUF and its .report.json sidecar.
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
-    /// Inkling requires a logical visit 0..47 (direction.visit.N).
+    /// Inkling counts its 48 passes from 0 (direction.visit.N; default every
+    /// pass that qualifies).
     /// Flash-1214 uses graph layers 1..39 (direction.layer.N; default 26).
     /// Other families use graph layers >= 1 (direction.N; deepseek4: 29;
     /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers;
@@ -1402,7 +1396,7 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub layer: Option<usize>,
 
-    /// Contrastive pairs from the embedded family corpus (Inkling: 1..64).
+    /// Contrastive pairs from the embedded corpus.
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 
