@@ -103,25 +103,36 @@ struct Bf16 {
     }
 };
 
+static inline float added(float x, float scale, float branch) { return x + scale * branch; }
+
+// The kernels of mlx-native that this stands for have no fast math.
+static inline float steered(float v, float dose, float direction) {
+#pragma clang fp contract(off) reassociate(off)
+    return v - fma(dose, direction, 0.0f);
+}
+
 // q4_streams, the down product and q4_low + up product + q4_mix in two steps
 // for windows of few rows. One threadgroup has one stream of one row and eight
-// outputs, a SIMD group each. a: outputs. b: add the pending branch.
+// outputs, a SIMD group each. a: outputs. b: add the pending branch. c: then
+// take the steering of the layer before, as glp_projection_apply_f32 does.
 template <typename W>
 kernel void q4_down(constant Params &p [[buffer(0)]], device const uchar *w [[buffer(1)]],
                     device const float *x [[buffer(2)]], device const float *coeff [[buffer(3)]],
                     device const float *branch [[buffer(4)]], device const float *wn [[buffer(5)]],
                     device float *out [[buffer(6)]], device float *norm [[buffer(7)]],
-                    device float *down [[buffer(8)]], uint2 g [[threadgroup_position_in_grid]],
+                    device float *down [[buffer(8)]], device const float *steer [[buffer(9)]],
+                    device const float *direction [[buffer(10)]], uint2 g [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float cells[8];
     threadgroup float4 shared[512];
     uint stream = g.y % 4, at = g.y * 2048 + tid;
-    float scale = p.b ? coeff[g.y] : 0.0f;
+    float scale = p.b ? coeff[g.y] : 0.0f, dose = p.c ? steer[g.y / 4] : 0.0f;
     float v[8], sum = 0;
     for (uint j = 0; j < 8; ++j) {
         v[j] = x[at + j * 256];
         if (p.b) v[j] += scale * branch[g.y / 4 * 2048 + tid + j * 256];
+        if (p.c) v[j] = steered(v[j], dose, direction[stream * 2048 + tid + j * 256]);
         sum += v[j] * v[j];
     }
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
@@ -130,7 +141,7 @@ kernel void q4_down(constant Params &p [[buffer(0)]], device const uchar *w [[bu
         reinterpret_cast<threadgroup float *>(shared)[tid + j * 256] = n;
         if (g.x == 0) {
             norm[at + j * 256] = n;
-            if (p.b) out[at + j * 256] = v[j];
+            if (p.b | p.c) out[at + j * 256] = v[j];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -141,6 +152,33 @@ kernel void q4_down(constant Params &p [[buffer(0)]], device const uchar *w [[bu
     for (uint k = lane * 64; k < lane * 64 + 64; k += 8) y += W::dot8(row, k, shared[k / 4], shared[k / 4 + 1]);
     y = simd_sum(y);
     if (lane == 0) down[g.y * p.a + i] = y;
+}
+
+// glp_projection_coeff_f32 for one direction over the four streams, before the
+// pending branch is added to them. a: there is one. b: no negative coefficient.
+kernel void q4_steer(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
+                     device const float *coeff [[buffer(2)]], device const float *branch [[buffer(3)]],
+                     device const float *probe [[buffer(4)]], device const float *bias [[buffer(5)]],
+                     device const float *strength [[buffer(6)]], device float *out [[buffer(7)]],
+                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off) reassociate(off)
+    threadgroup float cells[8];
+    float y = 0;
+    for (uint col = tid; col < 8192; col += 256) {
+        float v = x[row * 8192 + col];
+        if (p.a) v = added(v, coeff[row * 4 + col / 2048], branch[row * 2048 + col % 2048]);
+        y = fma(v, probe[col], y);
+    }
+    y = simd_sum(y);
+    if (lane == 0) cells[sg] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float sum = 0;
+    for (uint i = 0; i < 8; ++i) sum += cells[i];
+    float z = sum - bias[0];
+    if (p.b) z = max(z, 0.0f);
+    out[row] = strength[0] * z;
 }
 
 // A SIMD group has two columns; four lanes share the product of one stream.

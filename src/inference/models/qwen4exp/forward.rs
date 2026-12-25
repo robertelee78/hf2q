@@ -331,6 +331,7 @@ impl Graph<'_> {
         let mut x = Streams {
             at: "x0",
             pending: false,
+            steer: None,
         };
         let blocks = &self.blocks;
         // Only the first layer is independent of the n-gram rows.
@@ -401,7 +402,7 @@ impl Graph<'_> {
                     run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
                 }
             }
-            let mut x = Streams { at: x.other(), pending: false };
+            let mut x = Streams { at: x.other(), pending: false, steer: None };
             run.pass.barrier();
             run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
             let mut run = Run {
@@ -579,7 +580,7 @@ impl Graph<'_> {
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }
-            let mut x = Streams { at: "x0", pending: false };
+            let mut x = Streams { at: "x0", pending: false, steer: None };
             if let (Some(w), 1..) = (&self.draft, rows) {
                 run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
                 run.pass.barrier();

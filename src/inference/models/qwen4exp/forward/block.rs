@@ -219,12 +219,14 @@ impl Scratch {
     }
 }
 
-/// The residual streams between two mixers: a buffer, and whether the last
-/// branch still has to be added to it.
+/// The residual streams between two mixers: a buffer, whether the last branch
+/// still has to be added to it, and the layer whose steering, with its
+/// coefficients in "steer", then has to be taken from it.
 #[derive(Clone, Copy)]
 pub(super) struct Streams {
     pub at: &'static str,
     pub pending: bool,
+    pub steer: Option<usize>,
 }
 
 fn blocks(w: &super::load::Bank) -> bool {
@@ -256,6 +258,14 @@ pub(super) struct Run<'a, 'g, 'd> {
 impl Run<'_, '_, '_> {
     /// Add a pending branch and optionally normalize the streams.
     pub fn settle(&mut self, x: &mut Streams, norm: Option<&B>, cut: usize) -> Result<()> {
+        if let Some(layer) = x.steer.take() {
+            if x.pending {
+                self.settle(x, None, 0)?;
+            } else {
+                self.pass.barrier();
+            }
+            self.unsteer(layer, x.at)?;
+        }
         let s = self.s;
         let to = x.other();
         let flags = usize::from(x.pending) + 2 * usize::from(norm.is_some());
@@ -280,6 +290,7 @@ impl Run<'_, '_, '_> {
             *x = Streams {
                 at: to,
                 pending: false,
+                steer: None,
             };
         }
         self.pass.barrier();
@@ -301,10 +312,15 @@ impl Run<'_, '_, '_> {
         };
         if let Some((first, second)) = kernels {
             let to = x.other();
+            // Without steering the kernel reads neither of the two.
+            let (coefficients, direction) = match (self.glp, x.steer) {
+                (Some(glp), Some(layer)) => (&s.b["steer"], glp.direction(layer)?),
+                _ => (&s.b["coeff"], &norm.data),
+            };
             self.pass.barrier();
             self.pass.run(
                 first,
-                [rows, down.rows, usize::from(x.pending), 0],
+                [rows, down.rows, usize::from(x.pending), usize::from(x.steer.is_some())],
                 &[
                     (1, &down.data, 0),
                     (2, &s.b[x.at], 0),
@@ -314,11 +330,13 @@ impl Run<'_, '_, '_> {
                     (6, &s.b[to], 0),
                     (7, &s.b["norm"], 0),
                     (8, &s.b["down"], 0),
+                    (9, coefficients, 0),
+                    (10, direction, 0),
                 ],
                 Size::Groups(down.rows.div_ceil(8), 4 * rows, 256),
             )?;
-            if x.pending {
-                *x = Streams { at: to, pending: false };
+            if x.pending || x.steer.is_some() {
+                *x = Streams { at: to, pending: false, steer: None };
             }
             self.pass.barrier();
             self.pass.run(
