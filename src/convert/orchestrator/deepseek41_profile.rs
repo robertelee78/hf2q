@@ -38,9 +38,13 @@ impl Deepseek41Profile {
             } else {
                 // The hyper-connection and router matrices steer every layer
                 // and cost an IQ file only 0.2 GB more, so those keep them exact.
-                let steering = [".hc_attn_fn.weight", ".hc_ffn_fn.weight", ".ffn_gate_inp.weight"]
-                    .iter()
-                    .any(|name| entry.name.ends_with(name));
+                let steering = [
+                    ".hc_attn_fn.weight",
+                    ".hc_ffn_fn.weight",
+                    ".ffn_gate_inp.weight",
+                ]
+                .iter()
+                .any(|name| entry.name.ends_with(name));
                 match self {
                     Self::Reduced => GgmlType::Q8_0,
                     Self::Iq3 | Self::Iq2 if !steering => GgmlType::Q8_0,
