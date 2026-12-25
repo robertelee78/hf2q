@@ -229,6 +229,8 @@ def server(binary, first, slots, context, directory, guard):
             require(process.poll() is not None, 'could not reap peer')
             with socket.socket() as s:
                 require(s.connect_ex(('127.0.0.1', port)) != 0, 'peer listener survived shutdown')
+            save(directory / 'peer-lifecycle.json',
+                 dict(pid=process.pid, returncode=process.returncode, port=port, listener_closed=True))
     require_quiet_host()
 
 
@@ -512,11 +514,13 @@ def main():
     with capture_lock(args.claim), monitor(args.output, claim, args.session, args.room, receipt['state']) as guard:
         checked = verify_local(pack, root, allow_large=True)
         guard()
-        if args.run:
-            result = collect(args, root, pack, guard, checked, receipt['identity'])
-        check_files(root, checked)
-    # No result can be mistaken for success if even the final sample failed.
-    save(args.output / 'artifacts.json', checked)
+        save(args.output / 'artifacts.json', checked)
+        try:
+            if args.run:
+                result = collect(args, root, pack, guard, checked, receipt['identity'])
+        finally:
+            check_files(root, checked)
+    # Only a fully successful cell, including its final health sample, gets a result.
     if args.run:
         save(args.output / 'result.json', result)
         print(result['medians'], flush=True)
