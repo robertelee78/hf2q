@@ -90,11 +90,16 @@ kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
     c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
 }
 
-// See "fit" in graph.metal.
+// See "fit" and "narrow" in graph.metal.
 static inline float fit(float x, bool cut) {
     uint v = as_type<uint>(x);
     if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
     return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
+}
+
+static inline half narrow(float x, device atomic_uint *broken, uint row) {
+    if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
+    return half(x);
 }
 
 #define UNROLL _Pragma("clang loop unroll(full)")
@@ -104,7 +109,7 @@ static inline float fit(float x, bool cut) {
 kernel void q4_lift_tensor(constant Params &p [[buffer(0)]], device const bfloat *w [[buffer(1)]],
                            device const half *low [[buffer(2)]], device const half *norm [[buffer(3)]],
                            device float *out [[buffer(4)]], device half *halves [[buffer(5)]],
-                           uint2 g [[threadgroup_position_in_grid]]) {
+                           device atomic_uint *broken [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]]) {
     constexpr int M = 64, N = 128;
     const uint col = g.x * M, row = g.y * N;
     const int n = min(uint(N), p.rows - row);
@@ -129,7 +134,9 @@ kernel void q4_lift_tensor(constant Params &p [[buffer(0)]], device const bfloat
     auto rounded = product.template get_destination_cooperative_tensor<Rows, Columns, half>();
     UNROLL for (ushort i = 0; i < cells; ++i) {
         sum[i] = fit(sum[i] * 0.25f, p.a);
-        rounded[i] = half(sum[i]);
+        // Cells below the last row hold nothing.
+        const uint r = sum.get_multidimensional_index(i)[1];
+        rounded[i] = r < uint(n) ? narrow(sum[i], broken, row + r) : 0.0h;
     }
     sum.store(tensor<device float, Size, tensor_inline>(out + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
     rounded.store(Rows(halves + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
@@ -185,6 +192,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
                              device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
                              device const uint *list [[buffer(4)]], device const float *gate [[buffer(5)]],
                              device float *out [[buffer(6)]], threadgroup bfloat *stage [[threadgroup(0)]],
+                             device atomic_uint *broken [[buffer(7)]],
                              uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                              ushort lane [[thread_index_in_simdgroup]]) {
     constexpr ushort Q = 32, C = 64, W = 64, SGS = 8, OWN = Q / SGS;
@@ -300,7 +308,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
             const float z = gate[(row + r) * 9216 + head * 512 + 256 + d];
             const float y = fit(v[part] / (1.0f + exp(-z)), p.b);
             const uint at = (row + r) * 4096 + head * 256 + d;
-            if (p.b & 2) reinterpret_cast<device half *>(out)[at] = half(y);
+            if (p.b & 2) reinterpret_cast<device half *>(out)[at] = narrow(y, broken, row + r);
             else out[at] = y;
         }
     }

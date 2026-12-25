@@ -109,6 +109,7 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("opened", F32, 8192),
     ("normalized", F32, 8192),
     ("fused", F32, 4 * 4096),
+    ("broken", U32, 1),
 ];
 
 impl Scratch {
@@ -325,6 +326,7 @@ impl Run<'_, '_, '_> {
                 (4, norm.unwrap_or(&s.b["norm"]), 0),
                 (5, &s.b[to], 0),
                 (6, &s.b["norm"], 0),
+                (7, &s.b["broken"], 0),
             ],
             Size::Groups(4, self.rows, 256),
         )?;
@@ -410,7 +412,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_low",
             [rows, down.rows, self.pass.cut(&[up], rows), 0],
-            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0)],
+            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0), (4, &s.b["broken"], 0)],
             Size::Threads(down.rows, rows, 32),
         )?;
         self.pass.barrier();
@@ -425,6 +427,7 @@ impl Run<'_, '_, '_> {
                     (3, &s.b["norm"], 0),
                     (4, &s.b["mixed"], 0),
                     (5, &s.b["halves"], 0),
+                    (6, &s.b["broken"], 0),
                 ],
                 Size::Groups(32, rows.div_ceil(128), 128),
             )?;
@@ -436,7 +439,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_mix",
             [rows, cut, usize::from(half), 0],
-            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0), (4, &s.b["halves"], 0)],
+            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0), (4, &s.b["halves"], 0), (5, &s.b["broken"], 0)],
             Size::Threads(2048, rows, 256),
         )?;
         self.pass.barrier();
@@ -557,6 +560,7 @@ impl Run<'_, '_, '_> {
                 (2, &s.b["wide"], 0),
                 (3, &w.get("ssm_norm.weight")?.data, 0),
                 (4, &s.b["gated"], 0),
+                (5, &s.b["broken"], 0),
             ],
             Size::Threads(rows * 1024, 1, 32),
         )?;
@@ -762,6 +766,7 @@ impl Run<'_, '_, '_> {
                         (4, &s.b["tiles"], (span.start / 4 + span.lane) * TILE),
                         (5, &s.b["wide"], span.start * 9216),
                         (6, &s.b["gated"], gated(span)),
+                        (7, &s.b["broken"], span.start),
                     ],
                     Size::Groups(2, tiles, 256),
                 )?;
@@ -807,6 +812,7 @@ impl Run<'_, '_, '_> {
                     (4, &s.b["picks"], span.start * 512),
                     (5, &s.b["wide"], span.start * 9216),
                     (6, &s.b["gated"], gated(span)),
+                    (7, &s.b["broken"], span.start),
                 ],
                 size,
             )?;
@@ -848,7 +854,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_swiglu",
             [rows, 1024, self.pass.cut(&[w.get("ffn_down_shexp.weight")?], rows), 0],
-            &[(1, b("shared"), 0), (2, b("shared"), 512), (3, b("active"), 0)],
+            &[(1, b("shared"), 0), (2, b("shared"), 512), (3, b("active"), 0), (4, b("broken"), 0)],
             Size::Threads(512, rows, 256),
         )?;
         self.pass.barrier();

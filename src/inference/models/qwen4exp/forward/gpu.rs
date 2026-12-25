@@ -111,6 +111,7 @@ impl<'d> Gpu<'d> {
         Ok(Pass {
             encoder: self.device.command_encoder()?,
             sent: Vec::new(),
+            f16: self.tensor,
             gpu: self,
         })
     }
@@ -134,6 +135,8 @@ pub(super) struct Pass<'g, 'd> {
     gpu: &'g mut Gpu<'d>,
     encoder: CommandEncoder,
     sent: Vec<CommandEncoder>,
+    /// Whether products may read F16 rows, see "halves".
+    pub f16: bool,
 }
 
 impl Drop for Pass<'_, '_> {
@@ -151,7 +154,7 @@ impl Pass<'_, '_> {
 
     /// Whether this product reads its rows as F16, half the bytes of F32.
     pub fn halves(&self, w: &Lin, rows: usize) -> bool {
-        self.gpu.tensor && rows > SMALL && matches!(w.ty, GgmlType::Q8_0 | GgmlType::BF16)
+        self.f16 && rows > SMALL && matches!(w.ty, GgmlType::Q8_0 | GgmlType::BF16)
     }
 
     /// `lin` for rows that were stored as F16.

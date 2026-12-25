@@ -20,11 +20,17 @@ static inline float fit(float x, bool cut) {
     return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
 }
 
-// "cut" & 2: the products read F16. It holds the 11 bits of a rounded row;
-// only values below 2^-14 lose some.
-static inline void put(device float *out, uint at, float x, uint cut) {
+// F16 holds the 11 bits of a rounded row; only values below 2^-14 lose some. A
+// value that is too large sets the flag of its row, and the request ends.
+static inline half narrow(float x, device atomic_uint *broken, uint row) {
+    if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
+    return half(x);
+}
+
+// "cut" & 2: the products read F16.
+static inline void put(device float *out, uint at, float x, uint cut, device atomic_uint *broken, uint row) {
     x = fit(x, cut);
-    if (cut & 2) reinterpret_cast<device half *>(out)[at] = half(x);
+    if (cut & 2) reinterpret_cast<device half *>(out)[at] = narrow(x, broken, row);
     else out[at] = x;
 }
 
@@ -43,7 +49,7 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
                        device float *out [[buffer(5)]], device float *norm [[buffer(6)]],
-                       uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                       device atomic_uint *broken [[buffer(7)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float cells[8];
     uint at = (g.y * 4 + g.x) * 2048 + tid;
     float v[8], sum = 0;
@@ -59,18 +65,18 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
     if (!(p.a & 2)) return;
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j)
-        put(norm, (g.x * p.rows + g.y) * 2048 + tid + j * 256, v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b);
+        put(norm, (g.x * p.rows + g.y) * 2048 + tid + j * 256, v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b, broken, g.y);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
 // 256 without. b: cut.
 kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *low [[buffer(2)]], device float *coeff [[buffer(3)]],
-                   uint2 i [[thread_position_in_grid]]) {
+                   device atomic_uint *broken [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
     float z = 0;
     for (uint s = 0; s < 4; ++s) z += x[(s * p.rows + i.y) * p.a + i.x];
     z *= 0.25f;
-    if (i.x < 256) put(low, i.y * 256 + i.x, silu(z), p.b);
+    if (i.x < 256) put(low, i.y * 256 + i.x, silu(z), p.b, broken, i.y);
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
@@ -78,7 +84,7 @@ kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buf
 kernel void q4_mix(constant Params &p [[buffer(0)]],
                    device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
                    device float *out [[buffer(3)]], device half *halves [[buffer(4)]],
-                   uint2 i [[thread_position_in_grid]]) {
+                   device atomic_uint *broken [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
     float sum = 0;
     for (uint s = 0; s < 4; ++s) {
         uint at = (s * p.rows + i.y) * 2048 + i.x;
@@ -87,7 +93,16 @@ kernel void q4_mix(constant Params &p [[buffer(0)]],
     }
     sum = fit(sum * 0.25f, p.a);
     out[i.y * 2048 + i.x] = sum;
-    if (p.a & 2) halves[i.y * 2048 + i.x] = half(sum);
+    if (p.a & 2) halves[i.y * 2048 + i.x] = narrow(sum, broken, i.y);
+}
+
+// Set the flag of every row whose streams hold a NaN or an infinity, for what
+// "narrow" does not see: mlx-native rounds the experts' gate to F16 itself.
+kernel void q4_broken(device const uint *x [[buffer(1)]], device atomic_uint *flags [[buffer(2)]],
+                      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    bool broken = false;
+    for (uint j = 0; j < 8192; j += 256) broken |= (x[row * 8192 + j + tid] & 0x7f800000u) == 0x7f800000u;
+    if (broken) atomic_store_explicit(&flags[row], 1u, memory_order_relaxed);
 }
 
 // a: keep the tail after every row, not only after the last. b: has history.
@@ -264,17 +279,19 @@ constant float LOWEST = -FLT_MAX / 4;
 // a: cut.
 kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
                          device const float *w [[buffer(3)]], device float *out [[buffer(4)]],
-                         uint i [[thread_position_in_grid]]) {
+                         device atomic_uint *broken [[buffer(5)]], uint i [[thread_position_in_grid]]) {
     uint row = i / 1024, head = (i / 32) % 32, lane = i % 32;
     uint src = (row * 32 + head) * 128 + lane, z = row * 12288 + 8192 + head * 128 + lane;
     float4 v = float4(x[src], x[src + 32], x[src + 64], x[src + 96]);
     v *= rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
     for (uint j = 0; j < 4; ++j)
-        put(out, src + j * 32, v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a);
+        put(out, src + j * 32, v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a, broken, row);
 }
 
 // Eight best experts per row; equal probabilities go to the lower ID. The
-// 257th logit scales the shared expert.
+// 257th logit scales the shared expert. A row without eight numbers is broken
+// (see q4_broken): it still takes eight different experts, because the lists of
+// rows per expert have no room for the same one twice.
 kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids [[buffer(2)]],
                      device float *weights [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     uint row = i / 32, lane = i % 32;
@@ -288,6 +305,7 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
     for (uint j = 0; j < 8; ++j) v[j] = exp(v[j] - best);
     float top[8];
     float sum = 0;
+    bool broken = false;
     for (uint r = 0; r < 8; ++r) {
         float m = -1;
         uint at = 0;
@@ -295,18 +313,22 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
         float peak = simd_max(m);
         uint id = simd_min(m == peak ? at * 32 + lane : 0xffffu);
         if (id == at * 32 + lane) v[at] = -1;
+        broken |= peak < 0 || id > 255;
         top[r] = peak;
         sum += peak;
         if (lane == 0) ids[row * 8 + r] = id;
     }
-    if (lane == 0) for (uint r = 0; r < 8; ++r) weights[row * 8 + r] = top[r] / sum;
+    if (lane == 0) for (uint r = 0; r < 8; ++r) {
+        if (broken) ids[row * 8 + r] = r;
+        weights[row * 8 + r] = broken ? as_type<float>(0x7fc00000u) : top[r] / sum;
+    }
 }
 
 // a: 1024 when gate and up are halves of one row, else 512. b: cut.
 kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float *up [[buffer(2)]], device float *out [[buffer(3)]],
-                      uint2 i [[thread_position_in_grid]]) {
-    put(out, i.y * 512 + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b);
+                      device atomic_uint *broken [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+    put(out, i.y * 512 + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b, broken, i.y);
 }
 
 kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
@@ -481,6 +503,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
                       device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
                       device const uint *blocks [[buffer(4)]], device const float *gate [[buffer(5)]],
                       device float *out [[buffer(6)]], threadgroup float *parts [[threadgroup(0)]],
+                      device atomic_uint *broken [[buffer(7)]],
                       uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float2 heads[32];
@@ -515,7 +538,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
     for (uint d = sg * 32 + lane; d < 256; d += sgs * 32) {
         float y = 0;
         for (uint i = 0; i < sgs; ++i) y += parts[i * 256 + d] * exp(heads[i].x - peak);
-        put(out, row * 4096 + head * 256 + d, y / total * logistic(z[d]), p.c);
+        put(out, row * 4096 + head * 256 + d, y / total * logistic(z[d]), p.c, broken, row);
     }
 }
 

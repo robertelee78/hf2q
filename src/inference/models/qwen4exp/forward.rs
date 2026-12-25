@@ -20,7 +20,7 @@ use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
 pub use budget::{allot, Demand, GROUP};
-use gpu::{Gpu, SMALL};
+use gpu::{Gpu, Size, SMALL};
 use half::bf16;
 use load::{Block, Lin};
 pub use load::{Refusal, Source};
@@ -123,6 +123,12 @@ pub struct Kept {
     /// They came from `sample`.
     pub copied: bool,
 }
+
+/// A number of these lanes was too large for F16. Nothing of the
+/// window was sampled or published; it can run again without these lanes.
+#[derive(Debug, thiserror::Error)]
+#[error("a number in the Qwen4 model became too large")]
+pub struct Overflow(pub Vec<usize>);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Qwen4 cohort cancelled before publication")]
@@ -275,6 +281,7 @@ impl Graph<'_> {
         let mut embeds = Vec::with_capacity(rows * 2048);
         self.embeddings(lanes, &mut embeds)?;
         self.scratch.write("embeds", 0, &embeds)?;
+        self.scratch.write("broken", 0, &vec![0u32; rows])?;
         for (i, row) in embeds.chunks_exact(2048).enumerate() {
             for j in 0..4 {
                 self.scratch.write("x0", (4 * i + j) * 2048, row)?;
@@ -382,11 +389,15 @@ impl Graph<'_> {
         } else if self.draft.is_some() {
             run.settle(&mut x, None, 0)?;
         }
+        let hidden = x.at;
+        run.pass.run("q4_broken", [0], &[(1, &s.b[hidden], 0), (2, &s.b["broken"], 0)], Size::Groups(rows, 1, 256))?;
         run.pass.send()?;
         let target = run.pass.sent();
-        let hidden = x.at;
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
+            // Its keys and values are saved without a check like "q4_broken",
+            // so nothing in it may be too large: its rows stay F32.
+            run.pass.f16 = false;
             // The projection takes four rows for each token.
             let fuse = w.get("nextn.eh_proj.weight")?;
             let cut = run.pass.cut(&[fuse], 4 * trailing);
@@ -419,6 +430,20 @@ impl Graph<'_> {
         // The caller samples while the draft block catches up.
         pass.wait(target)?;
         check(stop)?;
+        let logits = s.b["logits"].as_logical_slice::<f32>()?;
+        let flags = s.b["broken"].as_logical_slice::<u32>()?;
+        let mut at = 0;
+        let mut broken = Vec::new();
+        for (i, (span, range)) in spans.iter().zip(&emit).enumerate() {
+            // Every row: also one that no later row reads now is saved.
+            let row = flags[span.start..][..span.rows].iter().any(|&v| v != 0);
+            let mut firsts = logits[at * VOCAB..].iter().step_by(VOCAB).take(range.len());
+            if row || !firsts.all(|v| v.is_finite()) {
+                broken.push(i);
+            }
+            at += range.len();
+        }
+        ensure!(broken.is_empty(), Overflow(broken));
         let mut kept = Vec::with_capacity(lanes.len());
         let mut next = Vec::with_capacity(lanes.len());
         let logits = self.scratch.b.get_mut("logits").context("Qwen4 scratch")?;
