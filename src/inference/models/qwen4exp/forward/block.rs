@@ -337,6 +337,33 @@ impl Run<'_, '_, '_> {
         self.pass.lin(w.get("attn_qkv_gate.weight")?, &s.b["mixed"], &s.b["wide"], rows)?;
         self.pass.lin(w.get("ssm_beta_alpha.weight")?, &s.b["mixed"], &s.b["rates"], rows)?;
         self.pass.barrier();
+        // Nothing of one row can be rejected, so it needs no "scans".
+        let one = self.spans.iter().all(|span| span.rows == 1 && span.prefix != 0);
+        if one && self.pass.joined() {
+            for span in self.spans {
+                let cache = self.caches[span.lane];
+                self.pass.run(
+                    "q4_delta",
+                    [0],
+                    &[
+                        (1, &s.b["wide"], span.start * 12288),
+                        (2, &w.get("ssm_conv1d.weight")?.data, 0),
+                        (3, cache.plane(Component::Convolution(layer))?, 0),
+                        (4, &s.tails[index], self.tail_row(*span, 0) * 32768),
+                        (5, &s.b["rates"], span.start * 64),
+                        (6, &w.get("ssm_a")?.data, 0),
+                        (7, &w.get("ssm_dt.bias")?.data, 0),
+                        (8, &w.get("ssm_norm.weight")?.data, 0),
+                        (9, cache.plane(Component::Recurrent(layer))?, 0),
+                        (10, &s.states[span.lane][index].1, 0),
+                        (11, &s.b["gated"], span.start * 4096),
+                    ],
+                    Size::Groups(32, 1, 1024),
+                )?;
+            }
+            self.pass.barrier();
+            return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["branch"], rows);
+        }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
             self.pass.run(
