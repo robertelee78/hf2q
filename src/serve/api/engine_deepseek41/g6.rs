@@ -61,7 +61,6 @@ pub(super) fn plan(
     plan: &mut ResourcePlan,
     cfg: &Deepseek4Config,
     wide: bool,
-    drafted: bool,
     loading: u64,
 ) -> Result<()> {
     let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
@@ -86,9 +85,9 @@ pub(super) fn plan(
             EngramReaderConfig::FLASH1017_WORKERS,
             EngramReaderConfig::default().io_policy,
         )?)?;
-        // Sliced prefill needs a drafter. It adds the span in use, the one
-        // read ahead of it and one for a short prompt that passes.
-        plan.engram_staging_bytes = if drafted { 4 * staging } else { staging };
+        // Sliced prefill adds the span in use, the one read ahead of it and
+        // one for a short prompt that passes.
+        plan.engram_staging_bytes = 4 * staging;
     }
     let rows = plan.envelope.prefill_rows;
     let mut scratch = pass(rows)?;
