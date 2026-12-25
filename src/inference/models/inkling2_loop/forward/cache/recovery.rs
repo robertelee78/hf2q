@@ -714,12 +714,20 @@ impl<'a, 'd> Turn<'a, 'd> {
         self.mark_inside(rows)
     }
 
-    /// The positions for which the border at `at` is the last one before them.
-    /// A picture may follow the last tile of a text; it has no borders to keep.
+    /// The positions for which the border at `at` is the last one before them,
+    /// with `rows` of text from there. No position is kept right after a
+    /// picture, so the next border may lie in the text that follows it.
     pub(super) fn near(&self, at: usize, rows: usize) -> std::ops::Range<usize> {
-        let cut = self.target.cut(at, rows);
-        let inside = cut < rows;
-        at..at + if inside { cut } else { self.target.prefill_rows() }
+        let mut next = at + self.target.cut(at, rows);
+        while let Some(image) = self.media.iter().find(|image| image.start == next) {
+            let starts = self.media.iter().map(|image| image.start);
+            let text = starts.filter(|&start| start > next).min();
+            let text = text
+                .unwrap_or(self.receipt.prompt)
+                .saturating_sub(image.end);
+            next = image.end + self.target.cut(image.end, text);
+        }
+        at..next
     }
 
     /// Whether a position may be kept at the border before these.

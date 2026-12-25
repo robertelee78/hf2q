@@ -100,7 +100,9 @@ impl Turn<'_, '_> {
     /// Whether the border at the start of `near` is the last one before one of
     /// the distances `INSIDE`.
     pub(super) fn wanted_inside(&self, near: std::ops::Range<usize>) -> bool {
-        let passed = INSIDE.iter().filter_map(|d| self.receipt.prompt.checked_sub(*d));
+        let passed = INSIDE
+            .iter()
+            .filter_map(|d| self.receipt.prompt.checked_sub(*d));
         near.start >= RINGS && passed.into_iter().any(|p| near.contains(&p))
     }
 
@@ -109,7 +111,6 @@ impl Turn<'_, '_> {
     /// later position takes more, and the end of the prompt needs a place too.
     pub(super) fn mark_inside(&mut self, rows: usize) -> Result<()> {
         let (at, end) = (self.target.cursor, self.receipt.prompt);
-        let step = self.target.prefill_rows();
         let tile = self.target.joined;
         let next = at + tile.unwrap_or_else(|| self.target.cut(at, rows));
         if at > self.receipt.cached && self.wanted_inside(self.near(at, rows)) && self.room()? > 1 {
@@ -118,7 +119,8 @@ impl Turn<'_, '_> {
         }
         // The end of a long read is kept as well.
         let long = end >= self.receipt.cached + STEP && end >= RINGS;
-        let soon = self.wanted_inside(next..next + step) || (next >= end && long);
+        let rest = (at + rows).saturating_sub(next);
+        let soon = rest > 0 && self.wanted_inside(self.near(next, rest)) || (next >= end && long);
         if self.session.is_some() && soon {
             let bytes = Anchor::extent(self.target, next.min(end))?;
             self.fresh.get_or_insert_with(|| Fresh::start(bytes));
