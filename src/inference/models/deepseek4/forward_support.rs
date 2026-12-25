@@ -49,7 +49,7 @@ thread_local! {
     // session. Separate arenas let serving release prefill scratch after TTFT
     // while preserving the small steady-state decode working set.
     static PREFILL_POOL: RefCell<MlxBufferPool> = RefCell::new(MlxBufferPool::new());
-    static DOUBLE_LEAD: Cell<bool> = const { Cell::new(false) };
+    static WIDE_LEAD: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     // Multi-layer recorded prefill may recycle GPU-only scratch between
     // layers, but CPU-written parameters must remain unique until the grouped
     // command buffer completes.
@@ -63,20 +63,21 @@ thread_local! {
     static DECODE_POOL_WAS_RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Issue the lead's GPU temporaries from successor-sized roots. Keep the
-/// wider buckets out of decode, host uploads and subsequent submissions.
+/// Issue the lead's GPU temporaries, `rows` wide, from roots that also fit
+/// `next` rows, its successor. Keep the wider buckets out of decode, host
+/// uploads and subsequent submissions.
 pub(super) struct WideLead;
 
 impl WideLead {
-    pub(super) fn enter() -> Self {
-        assert!(!DOUBLE_LEAD.replace(true));
+    pub(super) fn enter(rows: usize, next: usize) -> Self {
+        assert!(rows <= next && WIDE_LEAD.replace(Some((rows, next))).is_none());
         Self
     }
 }
 
 impl Drop for WideLead {
     fn drop(&mut self) {
-        DOUBLE_LEAD.set(false);
+        WIDE_LEAD.set(None);
     }
 }
 
@@ -266,12 +267,14 @@ pub(super) fn alloc(
     match TRANSIENT_POOL_PHASE.with(Cell::get) {
         TransientPoolPhase::Prefill => PREFILL_POOL
             .with(|pool| {
-                let buffer = if DOUBLE_LEAD.get() {
-                    // The checked byte product also bounds twice the element count.
+                let buffer = if let Some((rows, next)) = WIDE_LEAD.get() {
                     // Expose only the logical lead extent to graph kernels.
-                    let capacity = bytes.checked_mul(2).context("wide lead size overflow")?;
+                    let room = elements.checked_mul(next).context("wide lead size overflow")?;
+                    let room = room.div_ceil(rows);
+                    let capacity = room.checked_mul(dtype.size_of());
+                    let capacity = capacity.context("wide lead size overflow")?;
                     pool.borrow_mut()
-                        .alloc_uninitialized(device, capacity, dtype, vec![elements * 2])?
+                        .alloc_uninitialized(device, capacity, dtype, vec![room])?
                         .slice_view(0, elements)
                         .with_shape(shape)?
                 } else {

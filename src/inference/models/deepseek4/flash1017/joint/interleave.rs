@@ -4,6 +4,7 @@
 use super::super::super::{
     cache::flash1017::{arena::Cursor, Suspended},
     engram::reader::BackgroundRead,
+    forward_support::WideLead,
 };
 use super::*;
 
@@ -29,9 +30,17 @@ struct Head {
     read: SpanRead,
     gather: [Option<MlxBuffer>; 2],
     text: Option<[MlxBuffer; 2]>,
+    // The wider of this span and the next one of the prompt.
+    room: usize,
+    // `state` in that width, if it is the next one: a view cannot grow back.
+    wide_state: Option<MlxBuffer>,
     step: Step,
     seed: Option<draft::Seed>,
 }
+
+/// A finished prompt's wide buffers. Freeing them takes the host about 10 ms,
+/// so the caller does it once the first token is out.
+pub(crate) struct Spent(#[allow(dead_code)] Box<Head>);
 
 /// The buffers of a finished span, for the next span of the same prompt. They
 /// hold nothing that it reads: it writes them first. Every span ends drained,
@@ -155,6 +164,7 @@ impl Flash1017 {
         saved: &mut Option<Flight>,
         reading: &mut Option<SpanRead>,
         ahead: &[u32],
+        spent: &mut Option<Spent>,
     ) -> Result<Option<MlxBuffer>> {
         let rows = tokens.len();
         if saved.is_none() && reading.is_none() {
@@ -250,7 +260,21 @@ impl Flash1017 {
             let mut scratch = std::mem::take(&mut read.spare.scratch);
             // A shorter span needs smaller buffers: drop as much as it adds.
             scratch.carry_over()?;
+            // Make room for a wider next span now, while storage is still
+            // reading for this one: new memory costs the host time, and
+            // later the GPU would wait for it.
+            let room = rows.max(ahead.len());
+            let mut wide_state = None;
+            if room > rows && read.spare.state.is_none() {
+                let kind = if self.glp.is_some() { DType::F32 } else { DType::BF16 };
+                let shape = vec![room, 4, self.shape.hidden_dim()];
+                let state = alloc_overwritten(device, None, kind, shape, "HC embeddings")?;
+                read.spare.state = Some(state.clone());
+                wide_state = Some(state);
+            }
             let head = Box::new(Head {
+                room,
+                wide_state,
                 step,
                 seed,
                 rotary: Rotary::for_forward(device, cfg, start, rows, true)?,
@@ -281,7 +305,9 @@ impl Flash1017 {
         let mut session = executor
             .begin()
             .map(crate::inference::native_observation::session)?;
+        let first_span = first == 0 && head.scratch.free_count() == 0;
         let encoded = (|| -> Result<()> {
+            let _lead = (head.room > rows).then(|| WideLead::enter(rows, head.room));
             let mut graph = Encode {
                 session: &mut session,
                 registry,
@@ -346,9 +372,17 @@ impl Flash1017 {
                     None,
                     false,
                 )?);
+                if layer == 0 && first_span {
+                    // Get the memory of the next layer while the GPU computes
+                    // and storage reads.
+                    prefix = graph.submit_layer_prefix()?;
+                    graph.engram_room(&mut head.scratch, head.room, width)?;
+                }
                 if layer == 0 && head.read.tables[0].as_ref().is_some_and(BackgroundRead::ready) {
                     // Already there: copy them while the GPU computes.
-                    prefix = graph.submit_layer_prefix()?;
+                    if prefix.is_none() {
+                        prefix = graph.submit_layer_prefix()?;
+                    }
                     head.gather[0] = Some(head.read.upload(0, device, width)?);
                 }
             }
@@ -369,8 +403,11 @@ impl Flash1017 {
         if decoder {
             append.commit();
             if let Some(next) = reading {
-                let Head { scratch, state, gather, text, .. } = *head;
+                let Head { scratch, state, wide_state, gather, text, .. } = *head;
+                let state = wide_state.or(state);
                 next.spare = Spare { scratch, state, gather, text };
+            } else {
+                *spent = Some(Spent(head));
             }
         } else {
             *saved = Some(Flight {
