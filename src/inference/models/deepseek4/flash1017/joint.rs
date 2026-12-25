@@ -257,7 +257,39 @@ impl Flash1017 {
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
         draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
+        if let (&[(slot, &[token], &[], None)], None) = (lanes, draft) {
+            if self.served.is_some() && !self.identity.has_draft() {
+                return Ok(vec![self.decode_alone(slot, token)?]);
+            }
+        }
         self.forward_lanes(requests(lanes), draft, None, &[])
+    }
+
+    /// One conversation that writes without a drafter takes the single-slot
+    /// route: it starts layer zero before the Engram read and keeps its
+    /// buffers from token to token.
+    fn decode_alone(&mut self, slot: usize, token: u32) -> Result<Option<MlxBuffer>> {
+        self.encode_scratch = None;
+        self.swap_slot(slot)?;
+        let (embedding, pool) = std::mem::take(&mut self.alone);
+        let mut scratch = PromptScratch { rows: 1, embedding, pool, ..Default::default() };
+        let logits = self.forward_inner(&[token], &[], None, Step::All, None, &mut scratch);
+        self.swap_slot(slot)?;
+        if logits.is_ok() {
+            self.alone = (scratch.embedding, scratch.pool);
+        }
+        logits
+    }
+
+    /// Trade places with the slot that the single-slot route works on.
+    fn swap_slot(&mut self, slot: usize) -> Result<()> {
+        if slot > 0 {
+            let lane = self.extra_slots.get_mut(slot - 1);
+            let lane = lane.context("Flash-1017 slot is not provisioned")?;
+            std::mem::swap(&mut self.arena, &mut lane.arena);
+            std::mem::swap(&mut self.cache, &mut lane.cache);
+        }
+        Ok(())
     }
 
     /// A nonterminal solo Encode group cannot draw tokens or capture draft taps.
