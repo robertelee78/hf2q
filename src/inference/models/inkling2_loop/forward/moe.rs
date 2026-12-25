@@ -26,6 +26,8 @@ impl Scratch {
         })
     }
 
+    /// The kernels only set the flag. Whoever keeps the space after a fault
+    /// has to clear it.
     pub(super) fn status(&mut self) -> &mut MlxBuffer {
         &mut self.status
     }
@@ -109,7 +111,6 @@ pub(super) fn encode_tile(
 ) -> Result<()> {
     let registry = &mut *o.registry.borrow_mut();
     let status = o.scratch.status.clone();
-    o.scratch.status.as_mut_slice::<u32>()?[0] = 0;
     let n = raw.shape()[0] as u32;
     let output = o.scratch.encode(
         command,
@@ -126,6 +127,10 @@ pub(super) fn encode_tile(
         gate.encode_check(command, registry, o.device, &status)?;
     }
     Ok(())
+}
+
+pub(super) fn flagged(scratch: &Scratch) -> Result<bool> {
+    Ok(scratch.status.as_logical_slice::<u32>()?[0] != 0)
 }
 
 pub(super) fn check_tile(scratch: &Scratch, gate: &depth::Gate, w: &Weights) -> Result<()> {
