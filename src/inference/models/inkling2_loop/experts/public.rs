@@ -1,5 +1,5 @@
 //! Ordinary public GGUF experts: immutable mapped storage and lane-private F32 arithmetic.
-use super::{alloc, tile, E, H, K, S};
+use super::{alloc, tile, Whole, E, H, K, S};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ggml_capability::{
     ggml_capability, ggml_expert_bytes, ggml_matrix_bytes, ggml_packed_row_bytes, ExpertMmSchedule,
@@ -676,6 +676,9 @@ pub struct Workspace {
     order: MlxBuffer,
     scratch: IdMmScratch,
     rows: usize,
+    /// The rows it was made for, and the buffers for them.
+    full: usize,
+    whole: Whole,
     /// Whether the kernels of `tile` may be used.
     tiles: bool,
     kernels: Option<Kernels>,
@@ -718,9 +721,31 @@ impl Workspace {
             order: alloc(d, DType::U32, &[tile::words(rows)])?,
             scratch: IdMmScratch::alloc_with_top_k(d, E as u32, u32::try_from(rows * S)?, 1)?,
             rows,
+            full: rows,
+            whole: Whole::default(),
             tiles,
             kernels: None,
         })
+    }
+
+    /// Use the front of the planes for a tile of `rows` rows. The order of the
+    /// picks and the routing scratch may be larger than their tile.
+    pub(crate) fn fit(&mut self, rows: usize) -> Result<()> {
+        let planes = [
+            &mut self.input,
+            &mut self.logits,
+            &mut self.ids,
+            &mut self.weights,
+            &mut self.gate,
+            &mut self.up,
+            &mut self.mid,
+            &mut self.down,
+            &mut self.accumulated,
+        ];
+        let planes = planes.into_iter().map(|plane| (plane, false)).collect();
+        self.whole.fit(planes, self.full, rows)?;
+        self.rows = rows;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

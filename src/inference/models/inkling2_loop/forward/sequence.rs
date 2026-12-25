@@ -161,6 +161,22 @@ impl Row {
         Ok(row)
     }
 
+    /// Every plane that has a row for each row of a tile.
+    pub(super) fn planes(&mut self) -> impl Iterator<Item = experts::Plane<'_>> {
+        let one = [&mut self.q, &mut self.rel, &mut self.sink, &mut self.gate];
+        let one = one.into_iter().chain(self.dynamic.iter_mut().flatten());
+        let blocks = [
+            &mut self.query,
+            &mut self.relative,
+            &mut self.key,
+            &mut self.value,
+            &mut self.gated,
+            &mut self.kept,
+        ];
+        let one = one.chain(&mut self.raw).map(|plane| (plane, false));
+        one.chain(blocks.map(|plane| (plane, true)))
+    }
+
     // The local, non-messaged path broadcasts one input. Global and
     // messaged visits each have three independent normalized streams.
     fn projections(

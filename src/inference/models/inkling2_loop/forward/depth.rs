@@ -56,6 +56,9 @@ impl Mix {
             status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })
     }
+    fn planes(&mut self) -> [experts::Plane<'_>; 2] {
+        [(&mut self.values, false), (&mut self.stats, false)]
+    }
     fn plane(&self, i: usize) -> Result<MlxBuffer> {
         let n = self.rows * WIDTH;
         Ok(self
@@ -179,6 +182,15 @@ impl Gate {
             status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })
     }
+    fn planes(&mut self) -> [experts::Plane<'_>; 5] {
+        [
+            (&mut self.pair, true),
+            (&mut self.mid, true),
+            (&mut self.forget, false),
+            (&mut self.gain, false),
+            (&mut self.result, true),
+        ]
+    }
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
@@ -295,6 +307,12 @@ impl Follow {
             residual: alloc(d, DType::F32, &[n, WIDTH])?,
         })
     }
+    /// Use the front of every plane for a tile of `rows` rows.
+    pub(super) fn planes(&mut self, rows: usize) -> impl Iterator<Item = experts::Plane<'_>> {
+        self.mix.rows = rows;
+        let planes = self.mix.planes().into_iter().chain(self.gate.planes());
+        planes.chain([(&mut self.residual, false)])
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &mut self,
@@ -372,6 +390,16 @@ impl Gates {
             messages: Mix::new(d, rows, 4, 2, wide)?,
             paths: [gate()?, gate()?, gate()?],
         })
+    }
+
+    /// Use the front of every plane for a tile of `rows` rows.
+    pub(super) fn planes(&mut self, rows: usize) -> impl Iterator<Item = experts::Plane<'_>> {
+        let mixes = [&mut self.depth, &mut self.messages];
+        let mixes = mixes.into_iter().flat_map(move |mix| {
+            mix.rows = rows;
+            mix.planes()
+        });
+        mixes.chain(self.paths.iter_mut().flat_map(Gate::planes))
     }
 
     // Message four is consumed by FFN, potentially after a scheduler yield.

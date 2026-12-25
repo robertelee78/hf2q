@@ -14,9 +14,13 @@ pub(super) struct Tile {
     conditioned: bool,
 }
 
-/// The buffers of a tile, kept for the next tile of the same prompt.
-/// Allocating them zeroes hundreds of megabytes at the full width.
+/// The buffers of a tile, kept for the next tile, also of another prompt.
+/// Allocating them clears hundreds of megabytes.
 pub(super) struct Space {
+    /// The most rows it has room for.
+    full: usize,
+    whole: experts::Whole,
+    follow_whole: experts::Whole,
     // Live is the incoming depth plane at attention, then its residual at FFN.
     write: sequence::native::Writeback,
     planes: [sequence::Row; 2],
@@ -35,6 +39,9 @@ const TRAIL: usize = sequence::RING + 2 * (1024 + WIDTH);
 impl Space {
     fn new(d: &MlxDevice, n: usize, reading: Reading, slots: usize) -> Result<Self> {
         Ok(Self {
+            full: n,
+            whole: experts::Whole::default(),
+            follow_whole: experts::Whole::default(),
             write: sequence::native::Writeback::new(d, alloc(d, DType::F32, &[n, WIDTH])?)?,
             planes: [
                 sequence::Row::tile(d, n, false, reading)?,
@@ -46,6 +53,21 @@ impl Space {
             trail: alloc(d, DType::BF16, &[slots, TRAIL])?,
             saved: Vec::new(),
         })
+    }
+
+    /// Use the front of every plane for a tile of `rows` rows. Always all of
+    /// them: a tile that was given up can have left some in each other's place.
+    fn fit(&mut self, rows: usize) -> Result<()> {
+        let planes = self.planes.iter_mut().flat_map(sequence::Row::planes);
+        let planes = planes.chain(self.gates.planes(rows)).collect();
+        self.whole.fit(planes, self.full, rows)?;
+        self.scratch.fit(rows)?;
+        self.write.fit(rows)?;
+        if let Some(follow) = &mut self.follow {
+            let planes = follow.planes(rows).collect();
+            self.follow_whole.fit(planes, self.full, rows)?;
+        }
+        Ok(())
     }
 }
 
@@ -150,17 +172,44 @@ impl Target<'_> {
         self.begin_tile(space, keys, false)
     }
 
-    fn space(&mut self, n: usize) -> Result<Box<Space>> {
+    /// The prompt is read: leave the tile buffers to whoever reads next.
+    pub(super) fn give_space(&mut self) {
+        // The narrow tiles keep the workspace of their exact size.
         let kept = self.space.take();
-        match kept.filter(|space| space.write.live.shape()[0] == n) {
-            Some(space) => Ok(space),
-            None => Ok(Box::new(Space::new(
-                self.ops.device,
-                n,
-                self.reading,
-                self.slots.len(),
-            )?)),
+        if let Some(space) = kept.filter(|_| self.reading != Reading::Narrow) {
+            let mut kept = self.state.pool.space.borrow_mut();
+            if kept.as_ref().is_none_or(|kept| kept.full < space.full) {
+                *kept = Some(space);
+            }
         }
+    }
+
+    fn space(&mut self, n: usize) -> Result<Box<Space>> {
+        let (d, slots) = (self.ops.device, self.slots.len());
+        if self.reading == Reading::Narrow {
+            let kept = self.space.take();
+            return match kept.filter(|space| space.write.live.shape()[0] == n) {
+                Some(space) => Ok(space),
+                None => Ok(Box::new(Space::new(d, n, self.reading, slots)?)),
+            };
+        }
+        // Whatever is too small goes before a wider set is made.
+        let own = self.space.take().filter(|space| space.full >= n);
+        let kept = own.or_else(|| self.state.pool.space.take().filter(|space| space.full >= n));
+        let mut space = match kept {
+            Some(space) => space,
+            None => {
+                let most = if n > self.prompt_rows {
+                    self.widest_rows
+                } else {
+                    self.prompt_rows
+                };
+                let full = most.min(self.capacity).max(n);
+                Box::new(Space::new(d, full, self.reading, slots)?)
+            }
+        };
+        space.fit(n)?;
+        Ok(space)
     }
 
     fn begin_tile(
@@ -189,6 +238,10 @@ impl Target<'_> {
 
 impl Tile {
     pub(super) fn cancel(self, t: &mut Target<'_>) -> Result<()> {
+        // Visits under way ended before the tile gave its place to others.
+        if t.reading != Reading::Narrow {
+            t.space = Some(self.space);
+        }
         self.span.abort(t)?;
         t.rewind_drafts();
         // Its last visit may have left a flag for rows that are gone now.
@@ -215,10 +268,13 @@ impl Tile {
                     }
                     let mut space = self.space;
                     space.saved = self.span.publish(t);
-                    if !self.emit {
+                    if t.reading == Reading::Narrow {
                         space.write.spare.extend(self.blocks);
                         space.write.spare.extend(self.bank);
-                        t.space = Some(space);
+                    }
+                    t.space = Some(space);
+                    if self.emit {
+                        t.give_space();
                     }
                 } else {
                     t.tile = Some(self);
@@ -368,11 +424,14 @@ impl Tile {
                 // A one-credit FIFO turn needs no second controller workspace.
                 let follow = match &mut self.space.follow {
                     Some(f) => f,
-                    None => self.space.follow.insert(depth::Follow::new(
-                        t.ops.device,
-                        self.space.write.live.shape()[0],
-                        wide,
-                    )?),
+                    none => {
+                        let full = self.space.full;
+                        let f = none.insert(depth::Follow::new(t.ops.device, full, wide)?);
+                        let rows = self.space.write.live.shape()[0];
+                        let planes = f.planes(rows).collect();
+                        self.space.follow_whole.fit(planes, full, rows)?;
+                        f
+                    }
                 };
                 let index = v.cache_slot as usize;
                 let trail = self

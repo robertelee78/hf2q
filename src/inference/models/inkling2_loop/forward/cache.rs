@@ -38,6 +38,9 @@ impl InputKey {
 pub(super) struct Pool {
     available: Cell<usize>,
     lease: Option<admission::Lease>,
+    /// Tile buffers that nobody reads with, for the next prompt. Admission
+    /// counts one set for each lane, and the wider one once.
+    pub(super) space: RefCell<Option<Box<tile::Space>>>,
 }
 
 impl Pool {
@@ -46,6 +49,7 @@ impl Pool {
             // One more for the candidate from the disk of the lane at work.
             available: Cell::new(lanes * (1 + recovery::TRAIL) + 1),
             lease,
+            space: RefCell::default(),
         })
     }
 
