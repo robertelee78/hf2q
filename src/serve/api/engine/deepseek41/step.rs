@@ -133,7 +133,6 @@ impl Worker {
                 });
                 let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
                     let span = span.context("lost interrupted prompt span")?;
-                    let draft = draft.context("missing interrupted DSpark draft")?;
                     self.cohort
                         .prefill_slice(index, &slot.pending, &mut slot.prompt, span, draft)
                 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ADR-066 M1 • 1214 UD-IQ1_S, pinned upstream, never hf2q inference.
+"""ADR-066 M1 • ISTA 1214 IQ1_S plus Engram, pinned upstream, never hf2q inference.
 
 Inventory is metadata only. --verify reads and authenticates the entire pack;
 --run also needs the winning host claim and approval for the exact plan. No
@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / 'scripts/fixtures/adr066-reference-context.txt'
 PEER = json.loads((ROOT / 'docs/research/adr066-peer-fixture-receipt.json').read_bytes())['peer']
 WINDOW = 'Max-M1-peer-window'
-ROOM = 'fs7hbhpr3ulix72ojsruqd2tiyjvwrwb2txt6y7dhpth6l4pnskq'
+INVENTORY = ROOT / 'docs/research/adr066-m1-ista-inventory.json'
 THRESHOLDS = ROOT / 'docs/research/adr066-thresholds.json'
 MATRIX = json.loads(THRESHOLDS.read_bytes())['matrix']
 OUTPUT = MATRIX['output_tokens']
@@ -44,7 +44,7 @@ REPEATS = MATRIX['repeats']
 CLIENTS = (1, 4)
 CONTEXTS = tuple(8192 << i for i in range(8))
 SETTINGS = dict(MATRIX['sampling'], n_predict=OUTPUT, ignore_eos=True, stream=False)
-REVISION = 'd84dcdef7b153330554f89c54070152486b12b8f'
+REVISION = '02631ea947c2548e52b520d72a8fe63d43804bf5'
 PEER_PIN = '74bca3950054eed1795f525cb9cf06bfe796492d'
 PROBE = '''
 import Foundation
@@ -69,19 +69,24 @@ def save(path, value):
 
 def pinned_pack():
     lock = json.loads(DEFAULT_LOCK.read_bytes())
-    source = lock['hub']['unsloth']
+    source = json.loads(INVENTORY.read_bytes())
     name = 'DeepSeek-V4.1-Flash-1214'
-    require(source['repo'] == f'unsloth/{name}-GGUF' and source['revision'] == REVISION,
-            'wrong B2 checkpoint')
+    require(source['schema'] == 'hf2q.adr066-m1-ista-inventory.v1'
+            and source['repo'] == f'ISTA-DASLab/{name}-GSQ-RCO-GGUF'
+            and source['revision'] == REVISION, 'wrong M1 ISTA checkpoint')
     peer = lock['sources']['peer_merge']
     require(PEER_PIN == PEER['commit'] == peer['revision'] == (ROOT / 'data/llama_cpp_pin.txt').read_text().strip()
             and PEER['tree'] == peer['tree'], 'upstream peer pin mismatch')
-    files = {k: v for k, v in source['files'].items() if k.startswith('UD-IQ1_S/')}
-    expected = {f'UD-IQ1_S/{name}-UD-IQ1_S-{n:05}-of-00005.gguf' for n in range(1, 6)}
-    require(files.keys() == expected and all(v['size'] == v['lfs_size'] > 0 and
-            re.fullmatch('[0-9a-f]{64}', v['lfs_sha256']) for v in files.values()),
-            'incomplete or mixed B2 UD-IQ1_S pack')
-    return dict(repo=source['repo'], revision=source['revision'], files=files)
+    body = [f'{name}-GSQ-RCO-IQ1_S-{n:05}-of-00005.gguf' for n in range(1, 6)]
+    engram = f'{name}-Engram-IQ4_NL.gguf'
+    files = source['files']
+    require(source['body'] == body and source['engram'] == engram
+            and files.keys() == set(body + [engram])
+            and all(v['size'] == v['lfs_size'] > 0
+                    and re.fullmatch('[0-9a-f]{64}', v['lfs_sha256'])
+                    and re.fullmatch('[0-9a-f]{40}', v['git_blob_sha1']) for v in files.values()),
+            'incomplete or mixed M1 ISTA pack')
+    return dict(repo=source['repo'], revision=source['revision'], body=body, engram=engram, files=files)
 
 
 def inspect_host(root, pack):
@@ -94,6 +99,8 @@ def inspect_host(root, pack):
                 os=command('sw_vers', '-productVersion'), build=command('sw_vers', '-buildVersion'),
                 metal_compiler=[line for line in compiler if not line.startswith('InstalledDir:')],
                 free_disk_bytes=shutil.disk_usage(root).free, missing_or_wrong_size=missing,
+                unexpected_gguf_members=sorted(p.name for p in root.glob('*.gguf')
+                                               if not p.name.startswith('._') and p.name not in pack['files']),
                 missing_bytes=sum(pack['files'][name]['size'] for name in missing),
                 payload_bytes=sum(v['size'] for v in pack['files'].values()))
     return host
@@ -114,9 +121,9 @@ def kv_payload(context, slots):
 
 
 def capacity(host, pack):
-    # Keep the original conservative all-GPU file bound, not a claim about
-    # actual Metal mapping. Only shard 5 is the lazy Engram table.
-    body = [pack['files'][name]['size'] for name in sorted(pack['files'])[:-1]]
+    # All five body shards count; the separate sixth file is the lazy table.
+    # This conservative file bound is not a claim about actual Metal mapping.
+    body = [pack['files'][name]['size'] for name in pack['body']]
     headroom = host['recommended_working_set'] - sum(body)
     # Use the existing L4 reserve policy for preflight, not free RAM from a
     # second process. CPU MoE placement does not free unified memory.
@@ -144,14 +151,14 @@ def admit(host, pack, context, slots):
     require(room > 0, f'body and cache exceed recommended working set by {-room} bytes before scratch')
     physical = limits['physical_headroom_before_cache_bytes'] - kv_payload(context, slots)
     require(physical > 0, f'physical budget exceeded by {-physical} bytes before compute and lazy pages')
-    require(not host['missing_or_wrong_size'], 'incomplete B2 UD-IQ1_S payload')
+    require(not host['missing_or_wrong_size'], 'incomplete M1 ISTA body or Engram payload')
 
 
-def reserve(claim, session, now):
+def reserve(claim, session, room, now):
     state = claim['state']
     since, expires, ttl = state['since_millis'], state['expires_millis'], state['ttl_secs']
     require(all(type(x) is int for x in (since, expires, ttl)) and 0 < ttl and expires == since + ttl * 1000
-            and claim['room'] == ROOM and state['owner_fp'] and state['acquisition'] and session,
+            and room and claim['room'] == room and state['owner_fp'] and state['acquisition'] and session,
             'invalid Max reservation identity')
     require(claim['schema'] == 'vox.room.op/1' and claim['type'] == 'claim' and claim['ok'] is True
             and claim['status'] in ('posted', 'already-posted')
@@ -222,6 +229,8 @@ def server(binary, first, slots, context, directory, guard):
             require(process.poll() is not None, 'could not reap peer')
             with socket.socket() as s:
                 require(s.connect_ex(('127.0.0.1', port)) != 0, 'peer listener survived shutdown')
+            save(directory / 'peer-lifecycle.json',
+                 dict(pid=process.pid, returncode=process.returncode, port=port, listener_closed=True))
     require_quiet_host()
 
 
@@ -365,7 +374,7 @@ def measure(port, process, slots, context, directory, guard):
 
 
 @contextmanager
-def monitor(directory, claim, session, baseline):
+def monitor(directory, claim, session, room, baseline):
     # Keep sampling during blocking hash, HTTP and teardown calls too.
     with tempfile.TemporaryDirectory() as tmp, (directory / 'health.jsonl').open('x') as log:
         thermal = Path(tmp) / 'thermal'
@@ -376,7 +385,7 @@ def monitor(directory, claim, session, baseline):
         def sample():
             nonlocal last
             now = time.time_ns() // 10**6
-            reserve(claim, session, now)
+            reserve(claim, session, room, now)
             state = runtime_state()
             status = command(thermal)
             print(json.dumps(dict(time_ms=now, thermal=status, **state)), file=log, flush=True)
@@ -399,7 +408,7 @@ def monitor(directory, claim, session, baseline):
                 if health.done():
                     health.result()
                 now = time.time_ns() // 10**6
-                reserve(claim, session, now)
+                reserve(claim, session, room, now)
                 require(0 <= now - last < 5000, 'stale health observation')
 
             # Interrupt the main thread even in verify_local's shard loop or
@@ -432,7 +441,7 @@ def plan(host, pack):
                 scope='M1 peer text rate baseline only, not task, vision, cache reuse or latency qualification.',
                 corpus_sha256=digest(CORPUS), thresholds_sha256=digest(THRESHOLDS),
                 prompt='B6 no-thinking chat, unique context_head(sentinel_for(cell, repeat, rank)); exact token cut to slot minus output minus one.',
-                example_launch=launch_args('llama-server', min(pack['files']), 8080, 1, 8192),
+                example_launch=launch_args('llama-server', pack['body'][0], 8080, 1, 8192),
                 sampling=SETTINGS, warmups=1, measured=REPEATS, cache='cold, zero hits required',
                 metrics='Median by rank after warmup. Decode is 255 post-prefill steps; do not sum slot rates.',
                 capacity=capacity(host, pack))
@@ -456,12 +465,12 @@ def identity(binary):
     return dict(peer_commit=PEER_PIN, peer_tree=PEER['tree'], peer_version=version.strip(),
                 platform=platform.machine(), proposed_build_options='-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_ACCELERATE=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF',
                 binary_sha256=digest(binary), collector_sha256=digest(__file__),
-                inventory_sha256=digest(DEFAULT_LOCK))
+                inventory_sha256=digest(INVENTORY))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--root', type=Path, required=True, help='existing parent of UD-IQ1_S')
+    p.add_argument('--root', type=Path, required=True, help='directory containing five ISTA body shards and separate Engram')
     p.add_argument('--output', type=Path, required=True, help='fresh private receipt directory')
     p.add_argument('--binary', type=Path, help='pinned llama-server (inventory only requests --version)')
     mode = p.add_mutually_exclusive_group()
@@ -469,6 +478,7 @@ def main():
     mode.add_argument('--run', action='store_true', help='one independently approved cell only')
     p.add_argument('--claim', type=Path, help=f'Vox winning claim JSON: {WINDOW}')
     p.add_argument('--session')
+    p.add_argument('--room', help='current bound Vox room, required with a claim')
     p.add_argument('--approved-plan', help='owner-approved cell digest for this active Max claim')
     p.add_argument('--context', type=int, choices=CONTEXTS)
     p.add_argument('--slots', type=int, choices=CLIENTS)
@@ -485,7 +495,7 @@ def main():
         receipt['identity'] = identity(args.binary)
     claim = json.loads(args.claim.read_bytes()) if args.claim else None
     if claim and args.binary and args.slots and args.context:
-        reserve(claim, args.session, time.time_ns() // 10**6)
+        reserve(claim, args.session, args.room, time.time_ns() // 10**6)
         receipt['cell_digest'] = approval_key(receipt, claim, args.slots, args.context)
     save(args.output / 'preflight.json', receipt)
     print(json.dumps(receipt, indent=2), flush=True)
@@ -494,22 +504,23 @@ def main():
         require(args.binary, 'need pinned binary')
     if not (args.verify or args.run):
         return
-    require(args.claim and args.session, 'need reservation and session')
+    require(args.claim and args.session and args.room, 'need reservation, session and current room')
     if args.run:
         require(args.approved_plan == receipt['cell_digest'], 'missing or mismatched approval for this cell')
-    reserve(claim, args.session, time.time_ns() // 10**6)
+    reserve(claim, args.session, args.room, time.time_ns() // 10**6)
     save(args.output / 'reservation.json', claim)
     require_quiet_host()
-    require({p.relative_to(root).as_posix() for p in (root / 'UD-IQ1_S').glob('*.gguf')} == set(pack['files']),
-            'unexpected split set')
-    with capture_lock(args.claim), monitor(args.output, claim, args.session, receipt['state']) as guard:
+    require(not host['unexpected_gguf_members'], 'unexpected ISTA body or Engram set')
+    with capture_lock(args.claim), monitor(args.output, claim, args.session, args.room, receipt['state']) as guard:
         checked = verify_local(pack, root, allow_large=True)
         guard()
-        if args.run:
-            result = collect(args, root, pack, guard, checked, receipt['identity'])
-        check_files(root, checked)
-    # No result can be mistaken for success if even the final sample failed.
-    save(args.output / 'artifacts.json', checked)
+        save(args.output / 'artifacts.json', checked)
+        try:
+            if args.run:
+                result = collect(args, root, pack, guard, checked, receipt['identity'])
+        finally:
+            check_files(root, checked)
+    # Only a fully successful cell, including its final health sample, gets a result.
     if args.run:
         save(args.output / 'result.json', result)
         print(result['medians'], flush=True)
@@ -525,7 +536,7 @@ def collect(args, root, pack, guard, checked, build):
     save(args.output / 'source.json', dict(hf2q_commit=command('git', '-C', ROOT, 'rev-parse', 'HEAD')))
     check_files(root, checked)
     require(digest(args.binary) == build['binary_sha256'], 'peer binary changed')
-    first = root / min(pack['files'])
+    first = root / pack['body'][0]
     with server(args.binary, first, args.slots, args.context, args.output, guard) as (port, process):
         result = measure(port, process, args.slots, args.context, args.output, guard)
     guard()

@@ -552,7 +552,7 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
-        interleave: adaptive && model.draft.is_some() && cohort.can_interleave(),
+        interleave: (adaptive || model.draft.is_none()) && cohort.can_interleave(),
         owed: 0,
         passed: false,
         vision: model.vision,

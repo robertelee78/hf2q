@@ -9,25 +9,21 @@ import adr066_max_peer as peer
 
 class MaxPeerTests(unittest.TestCase):
     def test_mixed_checkpoint_shard_is_not_an_inventory_match(self):
-        lock = json.loads(peer.DEFAULT_LOCK.read_bytes())
-        files = lock['hub']['unsloth']['files']
-        last = max(peer.pinned_pack()['files'])
+        lock = json.loads(peer.INVENTORY.read_bytes())
+        files = lock['files']
+        last = peer.pinned_pack()['body'][-1]
         files[last.replace('1214', '1017')] = files.pop(last)
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'lock.json'
             path.write_text(json.dumps(lock))
-            with patch.object(peer, 'DEFAULT_LOCK', path):
-                with self.assertRaisesRegex(ValueError, 'mixed B2'):
+            with patch.object(peer, 'INVENTORY', path):
+                with self.assertRaisesRegex(ValueError, 'mixed M1 ISTA'):
                     peer.pinned_pack()
 
     def test_disallow_studio_and_insufficient_recommended_working_set(self):
         pack = peer.pinned_pack()
         host = dict(memory_bytes=128 * 2**30, device='Apple M5 Max', missing_or_wrong_size=[],
                     recommended_working_set=124 * 2**30, max_buffer_length=64 * 2**30)
-        # A smaller body isolates every other check from the actual Max refusal.
-        with self.assertRaisesRegex(ValueError, 'physical budget'):
-            peer.admit(host, pack, 8192, 1)
-        pack = dict(files={name: dict(spec, size=spec['size'] * 3 // 4) for name, spec in pack['files'].items()})
         peer.admit(host, pack, 8192, 1)
         for change in (dict(device='Apple M5 Ultra'), dict(memory_bytes=64 * 2**30),
                        dict(missing_or_wrong_size=['shard']), dict(max_buffer_length=32 * 2**30),
@@ -35,23 +31,26 @@ class MaxPeerTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 peer.admit(host | change, pack, 8192, 1)
 
-    def test_max_capacity_refuses_both_controls_and_larger_contexts(self):
+    def test_max_capacity_fits_controls_and_refuses_unsafe_larger_contexts(self):
         pack = peer.pinned_pack()
         host = dict(device='Apple M5 Max', memory_bytes=128 << 30, max_buffer_length=86586540032,
                     recommended_working_set=115448725504, missing_or_wrong_size=[])
         plan = peer.plan(host, pack)
-        self.assertEqual(plan['capacity']['body_headroom_bytes'], -6935596829)
-        self.assertEqual(plan['capacity']['physical_headroom_before_cache_bytes'], -14580643204)
+        body_bytes = sum(pack['files'][name]['size'] for name in pack['body'])
+        self.assertEqual(plan['capacity']['body_file_bytes'], body_bytes)
+        self.assertEqual(plan['capacity']['body_headroom_bytes'], host['recommended_working_set'] - body_bytes)
+        self.assertEqual(plan['example_launch'][2], pack['body'][0])
         self.assertEqual(peer.kv_payload(8192, 1), 57700352)
         self.assertEqual(peer.kv_payload(32768, 4), 545374208)
-        for c in (8192, 32768, 1048576):
+        for c in (8192, 32768):
             for s in (1, 4):
-                with self.subTest(c=c, s=s), self.assertRaisesRegex(ValueError, 'before scratch'):
+                with self.subTest(c=c, s=s):
                     peer.admit(host, pack, c, s)
+        with self.assertRaisesRegex(ValueError, 'before scratch'):
+            peer.admit(host, pack, 1048576, 4)
         # One client fits this synthetic Metal envelope; four must not.
         host['recommended_working_set'] = plan['capacity']['body_file_bytes'] + 200_000_000
-        with self.assertRaisesRegex(ValueError, 'physical budget'):
-            peer.admit(host, pack, 32768, 1)
+        peer.admit(host, pack, 32768, 1)
         with self.assertRaisesRegex(ValueError, 'recommended working set'):
             peer.admit(host, pack, 32768, 4)
 
@@ -79,17 +78,17 @@ class MaxPeerTests(unittest.TestCase):
         state = dict(resource=peer.WINDOW, mine=True, state='held', acquisition='winner',
                      owner_session='max', owner_fp='owner', since_millis=15, expires_millis=1015, ttl_secs=1)
         claim = dict(status='posted', schema='vox.room.op/1', type='claim', ok=True, outcome='applied', unagreed=[],
-                     room=peer.ROOM, resource=peer.WINDOW, state=state, session='max', entry_hash='winner')
-        peer.reserve(claim, 'max', 15)
+                     room='current-room', resource=peer.WINDOW, state=state, session='max', entry_hash='winner')
+        peer.reserve(claim, 'max', 'current-room', 15)
         for change in [dict(room='other'), dict(state=state | {'owner_fp': ''}),
                        dict(state=state | {'expires_millis': 1115})]:
             with self.assertRaises(ValueError):
-                peer.reserve(claim | change, 'max', 15)
+                peer.reserve(claim | change, 'max', 'current-room', 15)
         for session, now in [('max', 14), ('max', 1015), ('studio', 21)]:
             with self.assertRaises(ValueError):
-                peer.reserve(claim, session, now)
+                peer.reserve(claim, session, 'current-room', now)
         with self.assertRaises(ValueError):
-            peer.reserve(claim | {'unagreed': ['laptop']}, 'max', 21)
+            peer.reserve(claim | {'unagreed': ['laptop']}, 'max', 'current-room', 21)
 
     def test_context_fence_and_approval_bind_the_actual_cell(self):
         receipt = dict(identity=dict(binary_sha256='first'), plan=dict(clients=[1, 4]), revision=peer.REVISION)
