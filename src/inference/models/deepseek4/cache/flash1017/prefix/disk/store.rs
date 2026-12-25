@@ -147,7 +147,9 @@ impl Store {
         // A changed prompt matches no whole file, but it may share a long
         // beginning with one.
         let points = cache.point_limit > 0;
-        let same = |(_, e): &(usize, &Entry)| points && e.namespace == ns;
+        // Do not open files that cannot reach further than what is there.
+        let best = candidates.iter().map(|c| c.0).max().unwrap_or(0).max(above);
+        let same = |(_, e): &(usize, &Entry)| points && e.namespace == ns && e.len > best;
         candidates.extend(self.entries.iter().enumerate().filter(same).map(
             |(i, e)| {
                 let depth = super::changed_depth(&e.path, input, key, schedule);

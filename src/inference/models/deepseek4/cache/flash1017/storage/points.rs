@@ -156,10 +156,15 @@ impl Cache {
         })
     }
 
+    /// How far this slot's restore points reach into its opening.
+    pub(crate) fn opening_depth(&self) -> usize {
+        self.points.iter().map(|p| p.position).filter(|&n| n <= OPENING).max().unwrap_or(0)
+    }
+
     /// The deepest state of this slot that is still an opening.
     pub(crate) fn own_opening(&self) -> Result<Option<Opening>> {
-        let last = self.points.iter().rev().find(|p| p.position <= OPENING);
-        last.map(|p| self.opening(p.position)).transpose()
+        let depth = self.opening_depth();
+        (depth > 0).then(|| self.opening(depth)).transpose()
     }
 
     /// Replace this slot by another one's state at a point. The other may be

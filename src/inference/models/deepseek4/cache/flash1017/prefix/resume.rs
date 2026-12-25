@@ -85,7 +85,9 @@ impl Conversations {
         };
         // The slot's own opening may take the place of the saved one.
         let saved = self.saved(from);
-        if memory.is_none() && (shared == 0 || from != slot) {
+        // A rewind also drops what lies between the shared point and its end.
+        let replaced = shared == 0 || from != slot || cache.opening_depth() > shared;
+        if memory.is_none() && replaced {
             self.save_opening(model, slot)?;
         }
         let cache = model.cache_at(slot)?;
