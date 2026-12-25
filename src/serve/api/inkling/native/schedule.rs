@@ -45,7 +45,7 @@ struct Active<'v> {
     cached: usize,
     publish: bool,
     pending: bool,
-    /// Another conversation came while this one was read.
+    /// Another conversation was at work at some time since this one came.
     shared: bool,
     next: Option<u32>,
     /// Guessed tokens after `next`.
@@ -381,6 +381,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             },
             execution,
         ));
+        // A wide tile that has begun is finished when somebody comes. The rest
+        // of the prompt is read in shorter ones, so arrivals one after the
+        // other wait for a wide tile once.
+        if self.lanes.iter().filter(|l| l.active.is_some()).count() > 1 {
+            for (a, _) in self.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
+                a.shared = true;
+            }
+        }
         Ok(())
     }
 
@@ -422,10 +430,6 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             a.handle == handle && a.decode.is_none(),
             "stale Inkling turn"
         );
-        // The other lanes only: this one is taken. A wide tile that has begun is
-        // finished when somebody comes. The rest of the prompt is read in
-        // shorter ones, so arrivals one after the other wait for it once.
-        a.shared |= self.lanes.iter().any(|lane| lane.active.is_some());
         let before = execution.target().position();
         let next = a.images.iter().position(|s| before < s.start + s.tokens);
         let span = next.map(|i| a.images[i]);

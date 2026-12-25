@@ -628,7 +628,7 @@ Wider tiles for one reader: while no other conversation is at work, a prompt is 
 
 - When another conversation comes, a wide tile that has begun is finished, and the rest of that prompt is read in tiles of 1,024. Giving the tile up and reading it again was tried: both conversations waited longer for their first word.
 - The positions a long read keeps lie where they lay before. A tile that would pass one is not widened.
-- A tile longer than the ring of 1,024 keys and values replaces rows of its own. The journal then takes the row before the last from the tile, for keys and values too. After reads of 1,500, 2,048, 3,500, 7,500, 8,192 and 20,000 tokens from an empty cache, that record, and the scores of the last token taken back and given again, had the same bits as with tiles of 1,024.
+- A tile longer than the ring of 1,024 keys and values replaces rows of its own. To take its last token back, the journal needs the keys and values that this token replaced. They belong to the row 1,024 places before it, which is then a row of the same tile, and are taken from there. After reads of 1,500, 2,048, 3,500, 7,500, 8,192 and 20,000 tokens from an empty cache, that record, and the scores of the last token taken back and given again, had the same bits as with tiles of 1,024.
 - Memory on the M5 Ultra with four slots of 1,048,576 tokens: the start counts 307.0 GB instead of 305.3, with a drafter 325.5 instead of 323.7. The largest footprint seen was 133 to 134 GB with both builds, without a drafter.
 
 | Seconds to first token, M5 Ultra, no cache | tiles of 1,024 (first, last arm) | up to 2,048 (second, third arm) |
