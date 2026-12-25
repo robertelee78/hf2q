@@ -337,15 +337,17 @@ impl Half<'_> {
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], WIDTH];
-        let live = &data.live;
+        // An exposed writer of the experts leaves a plane that is no block.
+        data.spare.extend(data.save.take());
         data.save = if boundary {
             Some(match data.spare.pop() {
                 Some(plane) => plane,
-                None => alloc(d, DType::F32, &shape)?,
+                None => data.boundary(d, shape[0])?,
             })
         } else {
             None
         };
+        let live = &data.live;
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
         if expose_ffn {
@@ -396,15 +398,41 @@ pub(in super::super) struct Writeback {
     pub(in super::super) save: Option<MlxBuffer>,
     // Boundary planes of finished blocks, all of this tile's shape.
     pub(in super::super) spare: Vec<MlxBuffer>,
+    /// Every plane above at its full number of rows, wherever it is now.
+    whole: Vec<MlxBuffer>,
 }
 impl Writeback {
     pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
         let result = alloc(d, DType::F32, live.shape())?;
         Ok(Self {
+            whole: vec![live.clone(), result.clone()],
             live,
             result,
             save: None,
             spare: Vec::new(),
         })
     }
+
+    fn boundary(&mut self, d: &MlxDevice, rows: usize) -> Result<MlxBuffer> {
+        let whole = alloc(d, DType::F32, self.whole[0].shape())?;
+        self.whole.push(whole.clone());
+        front(&whole, rows)
+    }
+
+    /// Use the front of the planes for a new tile of `rows` rows. Nothing of
+    /// the last one may still be needed.
+    pub(in super::super) fn fit(&mut self, rows: usize) -> Result<()> {
+        let mut planes = self.whole.iter().map(|whole| front(whole, rows));
+        self.live = planes.next().context("missing Inkling live plane")??;
+        self.result = planes.next().context("missing Inkling result plane")??;
+        self.save = None;
+        self.spare = planes.collect::<Result<_>>()?;
+        Ok(())
+    }
+}
+
+fn front(whole: &MlxBuffer, rows: usize) -> Result<MlxBuffer> {
+    Ok(whole
+        .slice_view(0, rows * WIDTH)
+        .with_shape(vec![rows, WIDTH])?)
 }

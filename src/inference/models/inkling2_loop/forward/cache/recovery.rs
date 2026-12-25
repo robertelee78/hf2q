@@ -655,7 +655,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         mut self,
         generated: Option<&[u32]>,
     ) -> Result<(&'a mut Target<'d>, &'a mut Recovery)> {
-        self.target.space = None;
+        self.target.give_space();
         if let Some(ids) = generated {
             self.publish(ids)?;
         }

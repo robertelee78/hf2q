@@ -334,7 +334,7 @@ impl<'a> Target<'a> {
     }
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
-        self.space = None;
+        self.give_space();
         self.state.begin(&self.slots, self.cursor)?;
         self.ahead = Default::default();
         self.pending = Some(Pending {
