@@ -3,7 +3,7 @@
 //! draft block has no steered layer: it only proposes, and the steered target
 //! decides.
 use super::block::{Run, Streams};
-use super::gpu::Size;
+use super::gpu::{Size, SMALL};
 use super::*;
 use crate::inference::glp::{
     flash1017::{AdmittedStandard, BoundStandard},
@@ -35,6 +35,11 @@ impl Steering {
             },
             rank: file.rank as usize,
         })
+    }
+
+    pub fn direction(&self, layer: usize) -> Result<&B> {
+        let bank = self.bound.bank(layer as u32);
+        Ok(&bank.context("Qwen4 steering")?.directions)
     }
 }
 
@@ -76,6 +81,35 @@ impl Run<'_, '_, '_> {
         if glp.hook == Hook::FfnOutPreResidual {
             return Ok(());
         }
+        // For few rows the next layer adds the branch and takes the steering in
+        // one step. Only the coefficients need one of their own.
+        let one = glp.streams == Reduction::Concat && glp.rank == 1;
+        if one && self.rows <= SMALL && self.pass.joined() {
+            let bank = glp.bound.bank(layer as u32).context("Qwen4 steering")?;
+            let s = self.s;
+            self.pass.barrier();
+            self.pass.run(
+                "q4_steer",
+                [
+                    self.rows,
+                    usize::from(x.pending),
+                    usize::from(glp.bound.relu),
+                    0,
+                ],
+                &[
+                    (1, &s.b[x.at], 0),
+                    (2, &s.b["coeff"], 0),
+                    (3, &s.b["branch"], 0),
+                    (4, bank.probes.as_ref().unwrap_or(&bank.directions), 0),
+                    (5, &bank.biases, 0),
+                    (6, &bank.strengths, 0),
+                    (7, &s.b["steer"], 0),
+                ],
+                Size::Groups(self.rows, 1, 256),
+            )?;
+            x.steer = Some(layer);
+            return Ok(());
+        }
         self.settle(x, None)?;
         let (rows, width, streams) = match glp.streams {
             Reduction::Concat => (self.rows, WIDE, 1),
@@ -84,6 +118,25 @@ impl Run<'_, '_, '_> {
             _ => (self.rows, 2048, 4),
         };
         self.steer(layer, glp.hook, x.at, rows, width, streams)
+    }
+
+    /// Take a steering whose coefficients are known from settled streams.
+    pub fn unsteer(&mut self, layer: usize, plane: &'static str) -> Result<()> {
+        let glp = self.glp.context("Qwen4 steering")?;
+        let bank = glp.bound.bank(layer as u32).context("Qwen4 steering")?;
+        self.pass.run(
+            "glp_projection_apply_f32",
+            [self.rows, WIDE, 1, 1, usize::from(glp.bound.relu)],
+            &[
+                (1, &self.s.b[plane], 0),
+                (2, &bank.directions, 0),
+                (3, &bank.strengths, 0),
+                (4, &self.s.b["steer"], 0),
+            ],
+            Size::Groups(WIDE / 256, self.rows, 256),
+        )?;
+        self.pass.barrier();
+        Ok(())
     }
 
     fn steer(

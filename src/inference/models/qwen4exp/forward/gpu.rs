@@ -52,6 +52,7 @@ const JOINED: &[(&str, u64)] = &[
     ("q4_delta", 1024),
     ("q4_down_q8", 256),
     ("q4_down_bf16", 256),
+    ("q4_steer", 256),
     ("q4_up_q8", 256),
     ("q4_up_bf16", 256),
     ("q4_product_q8_1", 64),
