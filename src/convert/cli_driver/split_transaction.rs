@@ -555,10 +555,11 @@ fn prepare_output(parent: &Directory, output_name: &str) -> Result<Option<String
             let Ok(set) = logical.child(&name) else {
                 continue;
             };
-            if set
-                .names()?
+            let files = set.names()?;
+            let companions = set.apple_double_companions(&files)?;
+            if files
                 .iter()
-                .any(|file| file.ends_with(".gguf") && !file.starts_with("._"))
+                .any(|file| file.ends_with(".gguf") && !companions.contains(file))
             {
                 finished.push(set.path.display().to_string());
             }

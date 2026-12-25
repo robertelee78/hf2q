@@ -43,10 +43,9 @@
 //! permission, race, or I/O failure, contained by ownership markers, atomic
 //! replacement, and the best-effort failure boundary described above.
 
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -55,6 +54,7 @@ use clap::Parser as _;
 use clap_complete::env::{Bash, Elvish, EnvCompleter, Fish, Powershell, Shells, Zsh};
 
 use super::complete::public_completion_command;
+use crate::core::no_replace::rename_no_replace;
 
 /// Ownership marker inserted into every hf2q-provisioned completion file.
 /// An existing file that carries it at the shell's designated marker line is
@@ -619,7 +619,7 @@ impl FileIdentity {
 }
 
 /// The target state observed before rendering a replacement. Absent creation
-/// is committed with the OS's no-replace primitive; an existing managed file
+/// is committed with `core::no_replace`; an existing managed file
 /// is revalidated by type, identity, metadata, and bytes immediately before
 /// rename. Unix does not expose an atomic compare-and-replace-by-inode syscall,
 /// so an external writer in the final revalidation-to-rename interval remains
@@ -1488,7 +1488,13 @@ where
 
         before_commit();
         match expected {
-            ExpectedTarget::Absent => rename_no_replace(&temp, target),
+            ExpectedTarget::Absent => rename_no_replace(
+                rustix::fs::CWD,
+                temp.as_os_str(),
+                rustix::fs::CWD,
+                target.as_os_str(),
+            )
+            .map_err(Into::into),
             ExpectedTarget::Regular { .. } => {
                 expected.revalidate(target)?;
                 // There is no macOS/Linux compare-and-swap-by-inode rename for
@@ -1503,77 +1509,6 @@ where
         let _ = fs::remove_file(&temp);
     }
     result
-}
-
-fn c_path(path: &Path) -> std::io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
-}
-
-#[cfg(target_os = "linux")]
-fn rename_no_replace_platform(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = c_path(from)?;
-    let to = c_path(to)?;
-    // SAFETY: both C strings are NUL-terminated and live through the call;
-    // AT_FDCWD makes both paths relative to the process cwd as normal paths.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    (result == 0)
-        .then_some(())
-        .ok_or_else(std::io::Error::last_os_error)
-}
-
-#[cfg(target_os = "macos")]
-fn rename_no_replace_platform(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = c_path(from)?;
-    let to = c_path(to)?;
-    // SAFETY: both C strings are NUL-terminated and live through the call;
-    // RENAME_EXCL atomically refuses an existing destination.
-    let result = unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    (result == 0)
-        .then_some(())
-        .ok_or_else(std::io::Error::last_os_error)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_no_replace_platform(_from: &Path, _to: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no platform no-replace rename",
-    ))
-}
-
-fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    match rename_no_replace_platform(from, to) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if error.raw_os_error().is_some_and(|code| {
-                code == libc::ENOSYS || code == libc::EINVAL || code == libc::ENOTSUP
-            }) =>
-        {
-            // Same-directory hard-link creation is also atomic and refuses an
-            // existing name. It is the portable fallback for filesystems that
-            // do not implement the platform-specific exclusive rename.
-            fs::hard_link(from, to)?;
-            fs::remove_file(from)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(test)]

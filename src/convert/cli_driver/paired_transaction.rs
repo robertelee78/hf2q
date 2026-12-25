@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self as rustix_fs, RenameFlags};
+use rustix::fs as rustix_fs;
 
 use crate::core::paired_artifact::{
     canonical_parent, file_name, journal_path, path_entry_exists, read_pair_journal,
@@ -327,16 +327,15 @@ impl PairWorkspace {
                     })?;
                 }
                 if no_clobber {
-                    // Atomically remove the private name and create the final
-                    // name only when absent. A hard-link-then-unlink sequence
+                    // Move the private name to the final name only when that is
+                    // absent, in one step where the disk can (see the helper). A hard-link-then-unlink sequence
                     // would leave two names for one inode across a crash and
                     // make ownership-based recovery ambiguous.
-                    rustix_fs::renameat_with(
+                    crate::core::no_replace::rename_no_replace(
                         rustix_fs::CWD,
-                        &staged,
+                        staged.as_os_str(),
                         rustix_fs::CWD,
-                        &final_path,
-                        RenameFlags::NOREPLACE,
+                        final_path.as_os_str(),
                     )
                     .map_err(std::io::Error::from)
                     .map_err(|source| PairArtifactError::Io {
@@ -712,7 +711,11 @@ fn rollback(
                 })?;
                 sync_directory(parent)?;
             }
-            Some(identity) if member.prior.as_ref() == Some(&identity) => {}
+            Some(identity)
+                if member
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| prior.is_prior(Some(&identity))) => {}
             Some(_) => {
                 return Err(PairArtifactError::Invalid(format!(
                     "refusing to recover over an unknown pair member: {}",
@@ -728,10 +731,10 @@ fn rollback(
         let backup_path = journal.backup_path(parent, member.role);
         match member.prior.as_ref() {
             Some(prior) => {
-                if prior.matches_path(&final_path)? {
+                if prior.is_prior(FileIdentity::from_path(&final_path)?.as_ref()) {
                     continue;
                 }
-                if !prior.matches_path(&backup_path)? {
+                if !prior.is_prior(FileIdentity::from_path(&backup_path)?.as_ref()) {
                     return Err(PairArtifactError::Invalid(format!(
                         "pair recovery cannot find the prior {:?} member",
                         member.role

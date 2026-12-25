@@ -6,11 +6,12 @@ use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{invalid, io, validate_name, BundleFileRecord, SplitArtifactError};
+use crate::core::no_replace::rename_no_replace;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -365,17 +366,16 @@ impl Directory {
     ) -> Result<(), SplitArtifactError> {
         validate_name(name)?;
         validate_name(new_name)?;
-        rfs::renameat_with(
-            &self.file,
-            name,
-            &destination.file,
-            new_name,
-            if no_replace {
-                RenameFlags::NOREPLACE
-            } else {
-                RenameFlags::empty()
-            },
-        )
+        if no_replace {
+            rename_no_replace(
+                &self.file,
+                name.as_ref(),
+                &destination.file,
+                new_name.as_ref(),
+            )
+        } else {
+            rfs::renameat(&self.file, name, &destination.file, new_name)
+        }
         .map_err(|e| io(&destination.path.join(new_name), e.into()))
     }
 }

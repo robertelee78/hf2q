@@ -183,6 +183,7 @@ pub(crate) fn clear(
         let file = directory.open_file(&name)?;
         let bytes = file.identity.bytes;
         directory.unlink_file(&file)?;
+        directory.unlink_apple_double(&name)?;
         directory.sync()?;
         removed = removed
             .checked_add(bytes)

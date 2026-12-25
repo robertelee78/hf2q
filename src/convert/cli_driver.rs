@@ -1511,9 +1511,11 @@ fn publish_conversion_transaction(
     })?;
     let result = (|| {
         temporary_output.as_file().sync_all()?;
-        temporary_output
-            .persist_noclobber(workspace.staged_path(PairMemberRole::Text))
-            .map_err(|error| ConvertError::Io(error.error))?;
+        crate::core::no_replace::persist_no_replace(
+            temporary_output.into_temp_path(),
+            workspace.staged_path(PairMemberRole::Text),
+        )
+        .map_err(|error| ConvertError::Io(error.error))?;
 
         let mut destinations = Vec::new();
         if let Some(receipt) = success_receipt {
@@ -1605,8 +1607,7 @@ fn promote_temporary_output(
 ) -> Result<(), ConvertError> {
     temporary.as_file().sync_all()?;
     if no_clobber {
-        temporary
-            .persist_noclobber(output)
+        crate::core::no_replace::persist_no_replace(temporary.into_temp_path(), output)
             .map_err(|error| ConvertError::Io(error.error))?;
     } else {
         temporary

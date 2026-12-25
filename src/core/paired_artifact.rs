@@ -108,6 +108,19 @@ impl FileIdentity {
     pub(crate) fn matches_path(&self, path: &Path) -> Result<bool, PairArtifactError> {
         Ok(Self::from_path(path)?.as_ref() == Some(self))
     }
+
+    /// Whether `found` is the file recorded before a conversion moved it. exFAT
+    /// gives an empty file a placeholder inode that changes when the file is
+    /// renamed, so the inode of an empty one does not count here. Locks, which
+    /// are always empty, are never compared this way.
+    pub(crate) fn is_prior(&self, found: Option<&Self>) -> bool {
+        let Some(found) = found else { return false };
+        let mut prior = self.clone();
+        if prior.size == 0 {
+            prior.inode = found.inode;
+        }
+        prior == *found
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -231,7 +244,7 @@ impl PairTransactionJournal {
         for member in &self.members {
             let final_path = self.final_path(parent, member);
             let matches_prior = match member.prior.as_ref() {
-                Some(prior) => prior.matches_path(&final_path)?,
+                Some(prior) => prior.is_prior(FileIdentity::from_path(&final_path)?.as_ref()),
                 None => FileIdentity::from_path(&final_path)?.is_none(),
             };
             if !matches_prior {
@@ -295,7 +308,7 @@ impl ConversionOperationLock {
 }
 
 impl ConversionOperationLocks {
-    /// Acquire every destination lease in bytewise path order. Sorting makes
+    /// Acquire every destination lease in one path order. Sorting makes
     /// overlapping text/projector requests deadlock-free, and locking both
     /// members prevents two conversions with different text outputs from
     /// racing on one explicit projector destination.
@@ -303,7 +316,8 @@ impl ConversionOperationLocks {
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, PairArtifactError> {
         let mut paths = paths.into_iter().collect::<Vec<_>>();
-        paths.sort();
+        // macOS disks usually ignore case; `Model` and `model` lock in one order.
+        paths.sort_by_key(|path| (path.to_string_lossy().to_lowercase(), path.clone()));
         paths.dedup();
         let mut locks = Vec::with_capacity(paths.len());
         for path in paths {

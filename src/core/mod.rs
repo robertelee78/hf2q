@@ -59,6 +59,7 @@ pub mod kernel_parity;
 pub mod mlx_safetensors_loader;
 pub(crate) mod mode_support;
 pub mod model_arch;
+pub(crate) mod no_replace;
 pub(crate) mod paired_artifact;
 pub mod provenance;
 pub mod qwen4_encoding;

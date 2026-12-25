@@ -387,8 +387,7 @@ pub(super) fn write_binding(path: &Path, binding: &ManagedBinding) -> Result<()>
     if existing.is_some() {
         temporary.persist(path).map_err(|error| error.error)?;
     } else {
-        temporary
-            .persist_noclobber(path)
+        crate::core::no_replace::persist_no_replace(temporary.into_temp_path(), path)
             .map_err(|error| error.error)?;
     }
     Ok(())
