@@ -362,7 +362,7 @@ impl Envelope {
         let (vector, checkpoint, coordinates) = match published {
             Some(vector) => (vector, CheckpointIdentity::default(), Some(Coordinates::inkling_visits())),
             None if target.architecture == inkling::ARCH && !super::flash1017::native_namespace(bytes)? => {
-                let (vector, checkpoint) = inkling::read_standard(bytes)?;
+                let (vector, checkpoint) = inkling::read_standard(bytes, dose)?;
                 (vector, checkpoint, Some(Coordinates::inkling_visits()))
             }
             None if target.architecture == inkling::ARCH => {

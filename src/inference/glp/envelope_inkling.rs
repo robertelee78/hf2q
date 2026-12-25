@@ -4,7 +4,7 @@
 use super::*;
 use crate::arch::entries::inkling2_loop::{VisitPlan, ENTRY, REPO, REVISION};
 use crate::inference::glp::standard::support::{self, Geometry};
-use crate::inference::glp::standard::StandardGlp;
+use crate::inference::glp::standard::{Hook, Mode, StandardGlp};
 use std::sync::LazyLock;
 
 pub(super) const ARCH: &str = ENTRY.arch;
@@ -57,7 +57,7 @@ fn published(bytes: &[u8]) -> Option<&'static Published> {
 /// How a file steers, where its own declarations do not say so.
 pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
     let Some(file) = published(bytes) else {
-        return read_standard(bytes).ok().map(|_| "direction.N steers layer pass N-1, passes counted from 0".into());
+        return read_standard(bytes, None).ok().map(|_| "direction.N steers layer pass N-1, passes counted from 0".into());
     };
     let mode = match file.mode {
         Add => "add",
@@ -72,7 +72,7 @@ pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
 /// passes is `direction.48`. A file that counts stored layers ends at 24 at the
 /// latest, and one that counts passes from 0 at 47: `direction.48` rules both
 /// out. Without it nothing in the file tells the three apart.
-pub(super) fn read_standard(bytes: &[u8]) -> Result<(GlpVector, CheckpointIdentity)> {
+pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVector, CheckpointIdentity)> {
     let passes = VISITS.len() as u32;
     let shape = Geometry {
         architecture: ARCH.into(),
@@ -82,30 +82,46 @@ pub(super) fn read_standard(bytes: &[u8]) -> Result<(GlpVector, CheckpointIdenti
     };
     let mut private = Vec::new();
     let mut reasons = support::problems(bytes, &shape, &mut private)?;
-    let read = GlpVector::from_bytes(bytes);
-    let counted = match &read {
-        Ok(vector) => vector.layers.contains_key(&passes),
-        // Another reason already refuses the file. Add this one if it is known.
-        Err(_) => StandardGlp::from_bytes(bytes)
-            .map_or(true, |file| file.directions.iter().any(|row| row.coordinate.layer == passes)),
-    };
-    if !counted {
-        reasons.push(format!(
-            "it has no direction.{passes}, and without that hf2q cannot tell how the file counts Inkling's \
-             {passes} passes through 24 layers"
-        ));
+    // The same strict reader as glp-inspect, so the two always agree.
+    let file = StandardGlp::from_bytes(bytes);
+    if let Ok(file) = &file {
+        if !file.directions.iter().any(|row| row.coordinate.layer == passes) {
+            reasons.push(format!(
+                "it has no direction.{passes}, and without that hf2q cannot tell how the file counts Inkling's \
+                 {passes} passes through 24 layers"
+            ));
+        }
+        if file.alpha_default.or(dose).is_none() {
+            reasons.push("it states no dose (glp.alpha_default); give one with --glp-alpha".into());
+        }
     }
     ensure!(private.is_empty(), "{}", private.join("; "));
     fits(reasons.is_empty(), || reasons.join("; "))?;
 
-    let mut vector = read?;
-    vector.layers = vector.layers.into_iter().map(|(n, values)| (n - 1, values)).collect();
-    // The format lets a file steer at another site than the one it was measured at.
-    vector.derived_at = Some(vector.hook_point.as_str().into());
-    let mut names = support::declared_base(bytes)?.into_iter();
+    let file = file?;
+    let hook_point = match file.hook {
+        Hook::ResidualStreamPostLayer => Residual,
+        Hook::FfnOutPreResidual => Writer,
+        other => bail!("hf2q does not steer Inkling at {}", other.as_str()),
+    };
+    let vector = GlpVector {
+        mode: match file.mode {
+            Mode::Add => Add,
+            Mode::Project => Project,
+        },
+        hook_point,
+        // The format lets a file steer at another site than the one it was measured at.
+        derived_at: Some(hook_point.as_str().into()),
+        alpha_default: file.alpha_default.or(dose).context("the GLP file states no dose")?,
+        rank: file.rank,
+        width: file.width,
+        layers: file.directions.into_iter().map(|row| (row.coordinate.layer - 1, row.values)).collect(),
+        content_sha256: Some(file.content_sha256),
+        method: None,
+        base_model_name: None,
+    };
     let checkpoint = CheckpointIdentity {
-        repository: names.next(),
-        name: names.next(),
+        repository: support::declared_base(bytes)?.into_iter().next(),
         revision: support::declared_revision(bytes)?,
         ..Default::default()
     };

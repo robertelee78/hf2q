@@ -175,26 +175,23 @@ fn refuses_wrong_pass_sharing_site_width_and_checkpoint_even_at_zero_dose() {
 
 /// What a publisher ships: standard keys only, one unit direction per name.
 /// Component N of `direction.N` is one, so a direction shows its own name.
-fn standard(names: impl IntoIterator<Item = u32>, hook: &str) -> Vec<u8> {
-    let names: Vec<u32> = names.into_iter().collect();
+fn standard(names: &[&str], meta: &[(&str, MetaValue)]) -> Vec<u8> {
     let rows: Vec<Vec<f32>> = names
         .iter()
-        .map(|&name| (0..2304).map(|i| f32::from(i == name)).collect())
+        .map(|name| {
+            let one: usize = name.parse().unwrap();
+            (0..2304).map(|i| f32::from(i == one)).collect()
+        })
         .collect();
-    let mut meta = header(hook, "project");
-    meta.push((
-        "glp.base_model",
-        MetaValue::String("thinkingmachines/Inkling-2-Mini".into()),
-    ));
     let mut buf = Cursor::new(Vec::new());
     let mut writer = GgufWriter::new(&mut buf);
     writer
         .write_header(names.len() as u64, meta.len() as u64)
         .unwrap();
-    for (key, value) in &meta {
+    for (key, value) in meta {
         writer.write_metadata_kv(key, value).unwrap();
     }
-    for name in &names {
+    for name in names {
         writer
             .reserve_tensor_info(&format!("direction.{name}"), &[2304], GgmlType::F32)
             .unwrap();
@@ -212,27 +209,63 @@ fn standard(names: impl IntoIterator<Item = u32>, hook: &str) -> Vec<u8> {
 #[test]
 fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
     let (checkpoint, _) = fixture();
-    let read = |bytes: &[u8]| Envelope::read(bytes, &target(&checkpoint), None);
-    for names in [(1..=48).collect::<Vec<u32>>(), vec![7, 25, 48]] {
-        let envelope = read(&standard(names.clone(), RESIDUAL)).unwrap();
+    let count = |from: u32, to: u32| (from..=to).map(|n| n.to_string()).collect::<Vec<_>>();
+    let file = |names: &[String], meta: &[(&str, MetaValue)]| {
+        standard(&names.iter().map(String::as_str).collect::<Vec<_>>(), meta)
+    };
+    let read = |bytes: &[u8], dose| Envelope::read(bytes, &target(&checkpoint), dose);
+    let mut good = header(RESIDUAL, "project");
+    good.push((
+        "glp.base_model",
+        MetaValue::String("thinkingmachines/Inkling-2-Mini".into()),
+    ));
+    for names in [count(1, 48), ["7", "25", "48"].map(String::from).to_vec()] {
+        let envelope = read(&file(&names, &good), None).unwrap();
         assert_eq!(envelope.alpha(), 2.0);
+        assert_eq!(envelope.vector().mode, Project);
+        assert_eq!(envelope.vector().hook_point, Residual);
         assert_eq!(envelope.checkpoint().slug(), Some("Inkling-2-Mini"));
         for pass in 0..48 {
-            let one = envelope
+            let own = envelope
                 .direction(pass, 0)
-                .map(|values| values.iter().position(|&x| x == 1.).unwrap() as u32);
-            assert_eq!(one, names.contains(&(pass + 1)).then_some(pass + 1));
+                .map(|values| values.iter().position(|&x| x == 1.).unwrap().to_string());
+            let name = (pass + 1).to_string();
+            assert_eq!(own, names.contains(&name).then_some(name));
         }
     }
-    for (names, hook, reason) in [
-        ((1..=24).collect::<Vec<u32>>(), RESIDUAL, "no direction.48"),
-        ((1..=47).collect(), RESIDUAL, "no direction.48"),
-        ((0..=47).collect(), RESIDUAL, "layer 0"),
-        ((1..=49).collect(), RESIDUAL, "layer 49"),
-        ((1..=48).collect(), "attn_out_pre_residual", "glp.hook_point"),
+    let without = |key: &str| {
+        let mut meta = good.clone();
+        meta.retain(|(own, _)| *own != key);
+        meta
+    };
+    let with = |key: &'static str, value| {
+        let mut meta = without(key);
+        meta.push((key, value));
+        meta
+    };
+    let no_dose = without("glp.alpha_default");
+    assert_eq!(read(&file(&count(1, 48), &no_dose), Some(0.5)).unwrap().alpha(), 0.5);
+    for (names, meta, reason) in [
+        (count(1, 24), &good, "no direction.48"),
+        (count(1, 47), &good, "no direction.48"),
+        (count(0, 47), &good, "layer 0"),
+        (count(0, 48), &good, "layer 0"),
+        (count(1, 49), &good, "layer 49"),
+        (count(1, 48), &no_dose, "--glp-alpha"),
+        (count(1, 48), &with("glp.hook_point", MetaValue::String("attn_out_pre_residual".into())), "glp.hook_point"),
     ] {
-        let error = read(&standard(names, hook)).unwrap_err();
-        assert!(error.downcast_ref::<Unfit>().is_some());
+        let error = read(&file(&names, meta), None).unwrap_err();
+        assert!(error.downcast_ref::<Unfit>().is_some(), "{error}");
         assert!(error.to_string().contains(reason), "{error}");
+    }
+    // Not the format: nothing is read as absent or as a default.
+    for (names, meta) in [
+        (["7", "048"].map(String::from).to_vec(), &good),
+        (count(1, 48), &with("glp.alpha_default", MetaValue::String("0.5".into()))),
+        (count(1, 48), &with("glp.mode", MetaValue::U32(1))),
+        (count(1, 48), &with("glp.rank", MetaValue::String("2".into()))),
+        (count(1, 48), &with("glp.spec_version", MetaValue::U32(0))),
+    ] {
+        assert!(read(&file(&names, meta), None).is_err());
     }
 }

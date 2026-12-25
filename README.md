@@ -1515,7 +1515,7 @@ site, normalizations and logit checks. A passing canary shows participation,
 not a quality improvement. No vector is enabled automatically.
 
 `hf2q calibrate` does not support Inkling yet. To steer Inkling 2 Mini, use a
-published GLP file with `hf2q serve --glp FILE`.
+published GLP file with `hf2q serve --model MODEL --glp FILE`.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.

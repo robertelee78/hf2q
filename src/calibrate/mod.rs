@@ -206,7 +206,7 @@ pub fn cmd_calibrate(cfg: CalibrateConfig) -> Result<()> {
         return crate::serve::qwen4_admission::calibrate(&cfg);
     }
     if gguf.metadata_string("general.architecture") == Some(crate::arch::entries::inkling2_loop::ENTRY.arch) {
-        bail!("hf2q calibrate does not support Inkling yet; to steer it, use a published GLP file with `hf2q serve --glp FILE`");
+        bail!("hf2q calibrate does not support Inkling yet; to steer it, use a published GLP file with `hf2q serve --model MODEL --glp FILE`");
     }
     // Per-family dispatch (#300): the config-only facts probe refuses
     // unsupported architectures and validates the requested site/layer
