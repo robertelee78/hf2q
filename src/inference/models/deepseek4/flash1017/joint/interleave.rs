@@ -28,8 +28,21 @@ struct Head {
     state: Option<MlxBuffer>,
     read: SpanRead,
     gather: [Option<MlxBuffer>; 2],
+    text: Option<[MlxBuffer; 2]>,
     step: Step,
     seed: Option<draft::Seed>,
+}
+
+/// The buffers of a finished span, for the next span of the same prompt. They
+/// hold nothing that it reads: it writes them first. Every span ends drained,
+/// so the GPU no longer uses them either.
+#[derive(Default)]
+struct Spare {
+    scratch: MlxBufferPool,
+    state: Option<MlxBuffer>,
+    gather: [Option<MlxBuffer>; 2],
+    // Token IDs and plain embeddings, with steering only.
+    text: Option<[MlxBuffer; 2]>,
 }
 
 /// The layers that add table rows, one table each.
@@ -42,6 +55,9 @@ pub(crate) struct SpanRead {
     rows: usize,
     ids: Vec<u64>,
     tables: [Option<BackgroundRead>; 2],
+    // Goes with the prompt when it is cancelled or read another way. Never
+    // more than a parked span holds, which the memory plan counts.
+    spare: Spare,
 }
 
 impl SpanRead {
@@ -69,12 +85,14 @@ impl SpanRead {
             rows,
             tables: [Some(first), Some(second)],
             ids,
+            spare: Spare::default(),
         })
     }
 
     fn upload(&mut self, table: usize, device: &MlxDevice, width: usize) -> Result<MlxBuffer> {
         let read = self.tables[table].take().context("missing prompt Engram read")?;
-        gather::gather_rows(device, self.rows, width, table, read.wait()?.finished_rows())
+        let old = self.spare.gather[table].take();
+        gather::gather_rows(device, old, self.rows, width, table, read.wait()?.finished_rows())
     }
 }
 
@@ -229,15 +247,19 @@ impl Flash1017 {
                 let (start, rows) = (start + rows, ahead.len());
                 *reading = Some(SpanRead::begin(&self.reader, start, rows, next, Some(&mut read))?);
             }
+            let mut scratch = std::mem::take(&mut read.spare.scratch);
+            // A shorter span needs smaller buffers: drop as much as it adds.
+            scratch.carry_over()?;
             let head = Box::new(Head {
                 step,
                 seed,
                 rotary: Rotary::for_forward(device, cfg, start, rows, true)?,
                 invalid: device.alloc_buffer(4, DType::U32, vec![1])?,
-                scratch: MlxBufferPool::new(),
+                scratch,
                 state: None,
                 read,
                 gather: [None, None],
+                text: None,
             });
             (head, append, arena.begin_forward(start, rows)?, 0)
         };
@@ -277,17 +299,23 @@ impl Flash1017 {
             };
             if first == 0 {
                 graph.prepare_phases(&head.rotary, start)?;
+                let spare = &mut head.read.spare;
+                let state = spare.state.take();
                 // Steered values are unrounded F32; see the joint compact path.
                 head.state = Some(if self.glp.is_some() {
-                    graph.embed_target(tokens, None)?
+                    let arena = graph.embed_steered(tokens, state, spare.text.take())?;
+                    // Only a further span has a use for them.
+                    head.text = reading.is_some().then_some([arena.ids, arena.gathered]);
+                    arena.state
                 } else {
-                    graph.embed_compact(tokens, &mut upload, None)?
+                    graph.embed_compact(tokens, &mut upload, state)?
                 });
             }
             if decoder {
                 let input = head.state.take().unwrap();
-                graph.compress_split(split, append.storage(), &mut pass, &input)?;
+                graph.compress_split(split, append.storage(), &mut pass, &input, &mut head.scratch)?;
                 if step == Step::Encode {
+                    head.state = Some(input);
                     return Ok(());
                 }
                 head.state = Some(graph.replay_tail(&mut pass, &input, tail.as_ref().unwrap())?);
@@ -340,6 +368,10 @@ impl Flash1017 {
         );
         if decoder {
             append.commit();
+            if let Some(next) = reading {
+                let Head { scratch, state, gather, text, .. } = *head;
+                next.spare = Spare { scratch, state, gather, text };
+            }
         } else {
             *saved = Some(Flight {
                 revision,

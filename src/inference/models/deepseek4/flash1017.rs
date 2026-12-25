@@ -38,7 +38,7 @@ use super::engram::{
     MAX_ENGRAM_CHUNK_TOKENS,
 };
 use super::forward::EmbeddingArena;
-use super::forward_support::{alloc, alloc_persistent, LayerScratch};
+use super::forward_support::{alloc, alloc_overwritten, alloc_persistent, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
 use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
@@ -846,15 +846,14 @@ impl<'a> Encode<'a, '_> {
             )?),
         };
         ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
-        let state = match previous {
-            Some(state) => state,
-            None => alloc(
-                self.device,
-                DType::BF16,
-                vec![self.rows, 4, hidden],
-                "BF16 HC embeddings",
-            )?,
-        };
+        // The gather below writes all four streams of every row.
+        let state = alloc_overwritten(
+            self.device,
+            previous,
+            DType::BF16,
+            vec![self.rows, 4, hidden],
+            "BF16 HC embeddings",
+        )?;
         self.session
             .barrier_between(&[table.buffer, ids], &[&state]);
         embedding_gather_bf16_hc4(
@@ -872,6 +871,25 @@ impl<'a> Encode<'a, '_> {
         )
         .context("encode Flash-1214 BF16 HC embedding gather")?;
         Ok(state)
+    }
+
+    /// The wide embeddings of a steered prompt, in the span before's buffers.
+    /// The gather writes every plain row, the repeat all four streams.
+    fn embed_steered(
+        &mut self,
+        tokens: &[u32],
+        state: Option<MlxBuffer>,
+        text: Option<[MlxBuffer; 2]>,
+    ) -> Result<EmbeddingArena> {
+        let (rows, hidden) = (self.rows, self.shape.hidden_dim());
+        let [ids, gathered] = text.map_or([None, None], |old| old.map(Some));
+        let get = |old, kind, shape| alloc_overwritten(self.device, old, kind, shape, "embeddings");
+        let arena = EmbeddingArena {
+            ids: get(ids, DType::U32, vec![rows])?,
+            gathered: get(gathered, DType::F32, vec![rows, 1, hidden])?,
+            state: get(state, DType::F32, vec![rows, 4, hidden])?,
+        };
+        self.embed_into(tokens, Some(arena))
     }
 
     fn embed_into(
@@ -1065,7 +1083,7 @@ impl<'a> Encode<'a, '_> {
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
-                self.compress_split(layer, storage, pass, &state)?;
+                self.compress_split(layer, storage, pass, &state, &mut scratch.pool)?;
                 if step == Step::Encode {
                     if compact {
                         scratch.compact_state = Some(state);

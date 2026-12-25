@@ -123,13 +123,25 @@ impl<'a> Encode<'a, '_> {
         storage: &Storage,
         pass: &mut Forward<'_>,
         state: &MlxBuffer,
+        scratch: &mut MlxBufferPool,
     ) -> Result<()> {
+        // Everything allocated here is an input of the compressed rows, which
+        // live in the arena. Lend it the layers' buffers: fresh ones would be
+        // cleared by the host while the GPU waits.
+        #[cfg(not(test))]
+        let recycle = true;
+        #[cfg(test)]
+        let recycle = !trace::capturing();
+        let _layer = recycle.then(|| LayerScratch::enter(scratch));
         // Only the lagged mix feeds the compressor. The new HC coefficients
         // belong to the attention residual, so compute them on replayed rows only.
         let input = pass.attention_pre_mix(layer, |prev, _| self.collapse(state, prev))?;
         let x = self.norm(&input, &format!("blk.{layer}.attn_norm.weight"))?;
         let buffers = storage.layer(layer, self.start + self.rows)?;
-        self.publish_compressed_rows(layer, Compressor1017::Projection, &x, pass, &buffers)
+        self.publish_compressed_rows(layer, Compressor1017::Projection, &x, pass, &buffers)?;
+        // The next layer may write to the same buffers.
+        self.session.barrier();
+        Ok(())
     }
     pub(super) fn enter_tail(&mut self, rotary: &'a Rotary) {
         self.start += self.rows - WINDOW;

@@ -3653,6 +3653,7 @@ Implementation (2026-12-22):
 
 - A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are restore points in other slots (below).
 - Restore points (2026-12-24): while a prompt is read, the encoder's window rows before every 2,048th token are kept, about 2.6 MB each. The compressed rows are append-only and stay in the slot. A prompt that changes near its end continues from the last point before the change, and the exact encoder state there is restored; mlx-serve rebuilds that window approximately. Before, only the ends of recent prompts and a few openings up to 28,672 tokens were kept, so such a prompt was read again from there. The points replace those separate copies of openings and use the same 1 GiB, which admission now charges for one slot too. A new conversation copies the opening from another slot. The first 32K tokens of the last two replaced conversations (40K with fewer than four slots) are kept, so a side request with another system prompt does not cost the opening. Beyond the limit the oldest points after that opening go first. The saved cache holds a prompt's first and last eight points. One slot keeps points by the same rule as several. If a model does not fit with the 1 GiB, it runs without points before anything else is given up. A read that continues less than 128 tokens before a multiple of 2,048 in pieces of exactly 2,048 keeps no points for that stretch.
+- Pieces of one prompt share their wide buffers (2026-12-25). Each piece of up to 8,192 tokens allocated new ones, which the host cleared while the GPU waited: about 0.2 s per piece at 58K, in all most of the GPU idle time in reading. A finished piece now passes its embeddings, table rows and layer scratch to the next piece of the same prompt; they go when the prompt ends, is cancelled or is read another way. Each buffer is written in full before it is read, and cut to the rows of the new piece. One agent, no drafter, M5 Ultra, two runs in turns: 56K 13.43 and 13.16 s, now 12.02 and 12.01; 9.7K 2.48 and 2.46, now 2.40 and 2.40. Peak footprint does not rise (four 60K agents 43.2 GiB, now 42.9). With one agent and every reused buffer filled with NaN first, text and saved state stay the same byte for byte.
 - One route for every slot count (2026-12-25). One slot had its own serial worker, and pieces of up to 8,192 tokens were allowed only with four slots. Both are gone: any slot count uses the joint worker and, on an M5 Ultra, the wide pieces. `--scheduler fifo-serial` runs the same route with one slot. Calibration keeps the plain prompt loop. Lossless file, M5 Ultra, two alternating rounds, load 2 to 12, first text with one slot, `main` b23c4841c against this change: without a drafter 3.6 against 2.5 s at 9.7K tokens and 20.6 to 24.5 against 13.6 s at 57.8K; with it 2.8 against 2.5 s and 14.9 against 13.6 s. Writing without a drafter is the same, 17.3 to 18.1 ms per token. The text is now that of four slots; it differs from the old one-slot text because the router runs over other pieces, and where they part the two choices were an exact tie. If the wide pieces do not fit in memory, hf2q reads in pieces of 2,048 and says so; with four slots a default context shrinks to 128K first, as before. Images come before wide reading when not both fit.
 - A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. Admission charges four such stagings, 1.68 GB; without a drafter it was one, 0.42 GB. A cancelled read stops and frees its staging before another starts.
 - Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
@@ -3886,29 +3887,25 @@ Measured on the ggml-org Q4_K_M file on an M5 Ultra, greedy, at the file's own d
 | Second set, security answers broken, of 32 | 3 | 2 | 1 |
 | Third set, work answers broken, of 24 | 1 | 2 | 0 |
 
-The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on; there the two texts also accept different numbers of drafts.
+The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions.
 
-Without drafting (main 607418b74, `HF2Q_QWEN_SPECULATION=off`, so that no text is copied from the conversation either; runs in the order off, on, on, off; two prompts with one agent and four with four, each twice per run, 300 tokens at most; every log counts 0 drafted and 0 copied tokens):
+Speed (2026-12-25). Two changes made `--glp` cheaper for windows of few rows and files with one direction over the joined streams, with the same bits:
 
-| | Without `--glp` | With `--glp` | Writing speed |
-|---|---|---|---|
-| One agent, mean time per token | 8.02 ms | 9.42 ms | 15% lower |
-| One agent, median step | 8.00 ms | 9.41 ms | 15% lower |
-| Four agents, mean time per token of each | 12.14 ms | 13.05 ms | 7% lower |
-| Four agents, median step | 12.08 ms | 12.97 ms | 7% lower |
+1. One GPU step per steered layer instead of three. It computes the coefficient; the joined step that starts the next layer adds the experts' output and subtracts. `--glp` adds 39 steps and 39 barriers per window instead of 117 and 117. Other GLP files, longer windows, model files whose stream weights are neither Q8_0 nor BF16, and GPUs that cannot run the joined steps keep three.
+2. That step asks for all blocks of the direction and the streams at once. It used to read 32 blocks one after the other and wait for memory each time, which was about 0.8 of the 1.0 ms that `--glp` cost per token.
 
-These replace the earlier 13 to 17% and 8%, which were measured without a drafter but still with copied text.
+Bits: the steered states at all 39 layers match those of the three steps, in windows of one row (3,198 states) and of four (5,772 or more), and the texts are the same with drafting on and off, for one agent, four agents and a long prompt.
 
-Fewer steps (2026-12-25): for windows of few rows a file with one direction over the joined streams now adds one GPU step per steered layer instead of three. The step computes the coefficient; the joined step that starts the next layer adds the experts' output and subtracts. Other GLP files, longer windows, model files whose stream weights are neither Q8_0 nor BF16, and GPUs that cannot run the joined steps keep three. Per window, with one row and with four, `--glp` adds 39 steps and 39 barriers instead of 117 and 117. The steered states at all 39 layers have the same bits as before (3,198 states in windows of one row, 5,772 in windows of four), and the texts are the same with drafting on and off, for one agent, four agents and a long prompt.
+Cost on an M5 Ultra with the ggml-org Q4_K_M file (commit c2afb0c3b against main 7b42d1fe9, which has the first change; order off, before, after, after, before, off; two prompts with one agent and four with four, each twice per run, 300 tokens; mean time per token of each agent). Without drafting every log counts 0 drafted and 0 copied tokens:
 
-Cost on the same M5 Ultra and file, without drafting and copying (commit 942480fe0 against main 694b5826c; order off, before, after, after, before, off; every log counts 0 drafted and 0 copied tokens):
-
-| | Without `--glp` | Before | After | Writing speed, before and after |
+| | Without `--glp` | Before the second change | Now | Writing speed now |
 |---|---|---|---|---|
-| One agent, median step | 6.49 ms | 7.77 ms | 7.47 ms | 16% and 13% lower |
-| One agent, mean time per token | 6.56 ms | 7.80 ms | 7.49 ms | 16% and 12% lower |
-| Four agents, median step | 9.99 ms | 11.08 ms | 10.83 ms | 10% and 8% lower |
-| Four agents, mean time per token of each | 10.03 ms | 11.13 ms | 10.94 ms | 10% and 8% lower |
+| One agent, without drafting | 6.50 ms | 7.55 ms | 6.79 ms | 4% lower |
+| Four agents, without drafting | 10.12 ms | 10.92 ms | 10.29 ms | 2% lower |
+| One agent, drafting on | 3.93 ms | 4.17 ms | 3.98 ms | 1.2% lower |
+| Four agents, drafting on | 8.74 ms | 9.13 ms | 8.87 ms | 1.5% lower |
+
+With drafting on, the texts with and without `--glp` also accept different numbers of drafts. Two other ways to read at once gave the same bits. Computing the coefficient inside the next step (no extra step at all) was within noise of this one; splitting it over eight cores was slower.
 
 **Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
