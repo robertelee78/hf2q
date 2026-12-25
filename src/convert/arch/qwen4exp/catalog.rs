@@ -53,7 +53,8 @@ impl Profile {
 /// What `--quant` selects. Every type here opens in other engines too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Quant {
-    /// Every source value, unchanged.
+    /// No quantization. A few tiny norm values are rounded, nine in the official
+    /// source, because the shared layout stores a norm as F32(1 + w).
     Bf16,
     Q8_0,
     Q4KM,
@@ -65,7 +66,7 @@ impl Quant {
             "bf16" => Self::Bf16,
             "q8_0" => Self::Q8_0,
             "q4_k_m" => Self::Q4KM,
-            _ => anyhow::bail!("Qwen4 converts to --quant bf16 (every source value), q8_0 or q4_k_m, not {name}"),
+            _ => anyhow::bail!("Qwen4 converts to --quant bf16 (not quantized), q8_0 or q4_k_m, not {name}"),
         })
     }
 
