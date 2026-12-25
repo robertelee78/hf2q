@@ -129,19 +129,37 @@ impl Store {
         })
     }
 
+    /// Load the deepest saved state that reaches past `above` tokens.
     pub(in super::super) fn resume(
         &self,
         cache: &mut Cache,
         input: &[u32],
         key: &Key,
         schedule: Schedule,
+        above: usize,
     ) -> Result<Option<PrefixSource>> {
         if !key.pictures.is_empty() {
             return Ok(None);
         }
-        let candidates: Vec<_> = self.matching(namespace(schedule, key), input).collect();
-        for i in candidates.into_iter().rev() {
-            if let Some(hit) = super::resume(cache, &self.entries[i].path, input, key, schedule)? {
+        let ns = namespace(schedule, key);
+        let mut candidates: Vec<_> =
+            self.matching(ns, input).map(|i| (self.entries[i].len, i, None)).collect();
+        // A changed prompt matches no whole file, but it may share a long
+        // beginning with one.
+        let points = cache.point_limit > 0;
+        // Do not open files that cannot reach further than what is there.
+        let best = candidates.iter().map(|c| c.0).max().unwrap_or(0).max(above);
+        let same = |(_, e): &(usize, &Entry)| points && e.namespace == ns && e.len > best;
+        candidates.extend(self.entries.iter().enumerate().filter(same).map(
+            |(i, e)| {
+                let depth = super::changed_depth(&e.path, input, key, schedule);
+                (depth, i, Some(depth))
+            },
+        ));
+        candidates.retain(|&(depth, ..)| depth > above);
+        candidates.sort_unstable_by_key(|&(depth, _, at)| (depth, at.is_none()));
+        for (_, i, at) in candidates.into_iter().rev() {
+            if let Some(hit) = super::resume(cache, &self.entries[i].path, input, key, schedule, at)? {
                 return Ok(Some(hit));
             }
         }

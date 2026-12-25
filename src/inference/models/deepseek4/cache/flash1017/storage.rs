@@ -3,6 +3,7 @@
 //! entire slab and physical row indices, never an aliased writable view.
 
 pub(crate) mod cut;
+pub(crate) mod points;
 
 use std::ops::Range;
 
@@ -375,6 +376,7 @@ pub struct LayerBuffers<'a> {
     /// Only exposed to the producer, in KV, score order.
     pub pending: Option<[&'a MlxBuffer; 2]>,
     pub(crate) cut: Option<&'a cut::Cut>,
+    pub(crate) captures: &'a [points::Capture],
 }
 
 /// Owns every allocation exactly once. As with mlx-native CPU access,
@@ -383,6 +385,8 @@ pub struct Storage {
     plan: Plan,
     roots: Vec<MlxBuffer>,
     pub(super) cut: Option<cut::Cut>,
+    pub(super) captures: Vec<points::Capture>,
+    capture_split: usize,
 }
 
 impl Storage {
@@ -398,7 +402,7 @@ impl Storage {
             .iter()
             .map(|root| root.allocate(device))
             .collect::<Result<_>>()?;
-        Ok(Self { plan, roots, cut: None })
+        Ok(Self { plan, roots, cut: None, captures: Vec::new(), capture_split: 0 })
     }
 
     pub fn plan(&self) -> &Plan {
@@ -415,6 +419,7 @@ impl Storage {
         let compressed_rows = g.compressed_rows(position);
         Ok(LayerBuffers {
             cut: self.cut.as_ref().filter(|c| layer < c.split && c.end == position),
+            captures: if layer < self.capture_split { &self.captures } else { &[] },
             attention_kv: &self.roots[g.slab],
             window_offset: g.window_offset(layer),
             compressed_offset: (compressed_rows != 0).then(|| g.compressed_offset()),

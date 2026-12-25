@@ -198,7 +198,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
         } else {
             allocate(a)?
         };
-        assert_eq!(disk::resume(&mut target, &path, &input, &wrong, schedule)?, None);
+        assert_eq!(disk::resume(&mut target, &path, &input, &wrong, schedule, None)?, None);
         assert_eq!(target.position(), 0);
     }
     assert_eq!(image(&cache)?, live);
@@ -220,20 +220,20 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     assert_eq!(cache.mapped_history(), &[5, 3, 3]);
     assert_eq!(image(&cache)?, recovery_image);
     assert!(disk::persist(&cache, &path, &turn, schedule, 0).is_err()); // superseded snapshot
-    assert_eq!(disk::resume(&mut other, &path, &input, &foreign, schedule)?, None);
+    assert_eq!(disk::resume(&mut other, &path, &input, &foreign, schedule, None)?, None);
     let mut restart = allocate(a)?;
     let mut edited = input;
     edited[2] += 1;
-    assert_eq!(disk::resume(&mut restart, &path, &edited, &key, schedule)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &edited, &key, schedule, None)?, None);
     for wrong in [
         disk::Schedule::Serial { rows: 4 },
         disk::Schedule::Inflight { rows: 8, slots: 1 },
     ] {
-        assert_eq!(disk::resume(&mut restart, &path, &input, &key, wrong)?, None);
+        assert_eq!(disk::resume(&mut restart, &path, &input, &key, wrong, None)?, None);
         assert_eq!(restart.position(), 0);
     }
     assert_eq!(
-        disk::resume(&mut restart, &path, &input, &key, schedule)?,
+        disk::resume(&mut restart, &path, &input, &key, schedule, None)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(restart.mapped_history(), &[11, 9, 8]);
@@ -242,7 +242,7 @@ fn all_anchors_bind_wire_type_controls_and_three_token_history() -> Result<()> {
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     std::fs::write(&path, bytes)?;
-    assert_eq!(disk::resume(&mut restart, &path, &input, &key, schedule)?, None);
+    assert_eq!(disk::resume(&mut restart, &path, &input, &key, schedule, None)?, None);
     assert_eq!(image(&restart)?, prompt_image);
     Ok(())
 }
@@ -283,7 +283,7 @@ impl PrefixSession {
         pictures: &PromptPictures,
         cached: usize,
     ) -> Result<()> {
-        let Some(turn) = self.turn.as_ref() else {
+        let Some(turn) = self.kept.slots[0].turn.as_ref() else {
             return Ok(());
         };
         let Some(anchor) = turn.recovery.as_ref().filter(|x| x.position == cached) else {
@@ -313,7 +313,7 @@ impl PrefixSession {
         options: &EncodeOptions,
         draft: &Draft,
     ) -> Result<()> {
-        let turn = self.turn.take().context("teacher slice needs a donor")?;
+        let turn = self.kept.slots[0].turn.take().context("teacher slice needs a donor")?;
         let cache = self.model.cache();
         let key = Key::new(cache, options, &Default::default());
         ensure!(
@@ -337,7 +337,7 @@ impl PrefixSession {
         cache.restore_history()?;
         self.model.teacher_window(&input[start..cut], draft)?;
         let prompt = self.model.cache().snapshot()?;
-        self.turn = Some(Turn {
+        self.kept.slots[0].turn = Some(Turn {
             key,
             restore_only: false,
             prompt,

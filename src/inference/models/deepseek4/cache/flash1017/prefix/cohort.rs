@@ -10,8 +10,9 @@ use crate::inference::models::deepseek4::flash1017::{
 use anyhow::{ensure, Context, Result};
 use crate::inference::vision::PromptPictures;
 
+use super::resume::{copy_point, Conversations, Slot};
 use super::{
-    disk, next_chunk, shelf, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
+    disk, next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
     PrefixSource, Snapshot, Turn,
 };
 
@@ -21,25 +22,8 @@ mod tests;
 pub(crate) struct Cohort {
     model: Flash1017,
     max_rows: usize,
-    slots: Vec<Slot>,
+    kept: Conversations,
     clock: u64,
-    shelf: shelf::Shelf,
-    store: Option<disk::Store>,
-}
-
-#[derive(Default)]
-struct Slot {
-    revision: u64,
-    used: u64,
-    turn: Option<Turn>,
-}
-
-impl Slot {
-    // A cancelled request must not publish after this slot has been reassigned.
-    fn revoke(&mut self) -> Option<Turn> {
-        self.revision += 1;
-        self.turn.take()
-    }
 }
 
 // Keep the interrupted append and its immutable input in the same owner.
@@ -136,47 +120,36 @@ fn prompt_range(
 impl Cohort {
     pub(crate) fn new(session: PrefixSession) -> Result<Self> {
         let count = session.slot_count();
-        let PrefixSession {
-            mut model,
-            max_rows,
-            turn,
-            store,
-        } = session;
+        let PrefixSession { mut model, max_rows, mut kept } = session;
         let cache = model.cache();
         ensure!(
-            turn.is_none() && cache.position() == 0 && !cache.poisoned,
+            kept.slots[0].turn.is_none() && cache.position() == 0 && !cache.poisoned,
             "Flash-1017 cohort requires a cold session"
         );
         ensure!(
             count <= max_rows,
             "Flash-1017 row budget smaller than slot count"
         );
-        Ok(Self {
-            model,
-            max_rows,
-            slots: (0..count).map(|_| Slot::default()).collect(),
-            clock: 0,
-            shelf: Default::default(),
-            store,
-        })
+        kept.slots.resize_with(count, Slot::default);
+        Ok(Self { model, max_rows, kept, clock: 0 })
     }
 
     fn schedule(&self) -> disk::Schedule {
         disk::Schedule::Inflight {
             rows: self.max_rows,
-            slots: self.slots.len(),
+            slots: self.kept.slots.len(),
         }
     }
 
     pub(crate) fn persistent(&self) -> bool {
-        self.store.is_some()
+        self.kept.store.is_some()
     }
 
     pub(crate) fn save_prompt(&mut self, slot: usize) -> Result<()> {
         let schedule = self.schedule();
-        if let Some(store) = &mut self.store {
+        if let Some(store) = &mut self.kept.store {
             let cache = self.model.cache_at(slot)?;
-            if let Some(turn) = &self.slots[slot].turn {
+            if let Some(turn) = &self.kept.slots[slot].turn {
                 store.save(cache, turn, schedule)?;
             }
         }
@@ -196,7 +169,7 @@ impl Cohort {
     }
 
     pub(crate) fn lane_rows(&self) -> usize {
-        self.max_rows / self.slots.len()
+        self.max_rows / self.kept.slots.len()
     }
 
     pub(crate) fn predict(
@@ -239,17 +212,21 @@ impl Cohort {
         pictures: &PromptPictures,
     ) -> Result<usize> {
         let mut best = None;
+        let key = Key::new(self.model.cache(), options, pictures);
+        let (from, shared) = self.kept.deepest_point(&self.model, input, &key, None);
         for &slot in free {
             let cache = self.model.cache_at(slot)?;
-            let turn = self.slots[slot].turn.as_ref();
-            let key = Key::new(cache, options, pictures);
+            let turn = self.kept.slots[slot].turn.as_ref();
             let cached = turn
                 .and_then(|t| t.probe(cache, input, &key))
                 .map_or(0, |(_, position)| position);
             // Do not take over a conversation for less than any slot can load.
-            let cached = if cached > self.shelf.depth(input, &key) { cached } else { 0 };
-            let idle = std::cmp::Reverse(self.slots[slot].used);
-            let rank = (cached, turn.is_none(), idle);
+            let cached = if cached > shared { cached } else { 0 };
+            // A changed prompt shares most of its slot, a new conversation
+            // only an opening. With no empty slot, the first stays in place.
+            let changed = slot == from && shared > cache.position() / 2;
+            let idle = std::cmp::Reverse(self.kept.slots[slot].used);
+            let rank = (cached, turn.is_none(), changed, idle);
             if best.is_none_or(|(_, score)| rank > score) {
                 best = Some((slot, rank));
             }
@@ -267,7 +244,7 @@ impl Cohort {
     ) -> Result<Pending> {
         self.release_encode_scratch();
         let schedule = self.schedule();
-        let cache = self.model.cache_at(slot)?;
+        let cache = self.model.cache();
         ensure!(
             !input.is_empty() && input.len() <= cache.plan().context(),
             "invalid Flash-1017 prompt length"
@@ -277,44 +254,14 @@ impl Cohort {
             "invalid Flash-1017 prompt ID"
         );
         let key = Key::new(cache, options, pictures);
-        let state = &mut self.slots[slot];
         self.clock += 1;
-        state.used = self.clock;
-        let mut previous = state.revoke();
-        let memory = match &mut previous {
-            Some(turn) => {
-                let own = turn.probe(cache, input, &key).map_or(0, |(_, position)| position);
-                if own == 0 || own < self.shelf.depth(input, &key) {
-                    None
-                } else {
-                    turn.resume(cache, input, &key)?
-                }
-            }
-            None => None,
-        };
-        let source = match (memory, &self.store) {
-            (None, Some(store)) if previous.as_ref().is_none_or(|turn| turn.key.same_model(&key)) => {
-                store.resume(cache, input, &key, schedule)?
-            }
-            _ => memory,
-        };
-        // A slot or disk checkpoint is this conversation's own, so it reaches
-        // past the opening it shares with others.
-        let source = match source {
-            None if self.shelf.resume(cache, input, &key)? => Some(PrefixSource::Shared),
-            source => source,
-        };
-        let source = match source {
-            Some(hit) => hit,
-            None => {
-                cache.reset_text_slot()?;
-                PrefixSource::Cold
-            }
-        };
+        self.kept.slots[slot].used = self.clock;
+        let source = self.kept.resume(&mut self.model, slot, input, &key, schedule, None)?;
+        let cache = self.model.cache_at(slot)?;
+        let state = &mut self.kept.slots[slot];
         let cached_tokens = cache.position();
         let served = cache.identity.replay == super::super::identity::ReplayPolicy::CedLastWindow;
         let split = recovery_split(served, input.len(), cached_tokens);
-        state.turn = Turn::suspend(previous, source);
         let recovery = if split == cached_tokens {
             Turn::checkpoint(cache, &state.turn)?
         } else {
@@ -328,23 +275,23 @@ impl Cohort {
             key,
             cursor: cached_tokens,
             split,
-            served_lane_rows: served.then(|| self.max_rows / self.slots.len()),
+            served_lane_rows: served.then(|| self.max_rows / self.kept.slots.len()),
             end: input.len(),
             recovery,
         })
     }
 
-    /// Depth of the opening that a prompt which has not started could take.
-    fn opening(&self, pending: &Pending, prompt: &Prompt) -> usize {
+    /// The deepest opening that a prompt which has not started could take.
+    fn opening(&self, pending: &Pending, prompt: &Prompt) -> (usize, usize) {
         if pending.cursor != pending.cached_tokens || prompt.parked() {
-            return 0;
+            return (pending.slot, 0);
         }
-        self.shelf.depth(&prompt.tokens, &pending.key)
+        self.kept.deepest_point(&self.model, &prompt.tokens, &pending.key, Some(pending.slot))
     }
 
     /// Tokens left to read, counting an opening published since admission.
     pub(crate) fn uncached(&self, pending: &Pending, prompt: &Prompt) -> usize {
-        pending.end - pending.cursor.max(self.opening(pending, prompt))
+        pending.end - pending.cursor.max(self.opening(pending, prompt).1)
     }
 
     /// Another conversation may have read this prompt's opening while it
@@ -356,28 +303,26 @@ impl Cohort {
         pending: &mut Pending,
         prompt: &Prompt,
     ) -> Result<usize> {
-        let state = &self.slots[slot];
         ensure!(
-            pending.slot == slot && pending.revision == state.revision,
+            pending.slot == slot && pending.revision == self.kept.slots[slot].revision,
             "superseded or foreign waiting prompt"
         );
-        if self.opening(pending, prompt) <= pending.cursor {
+        let (from, depth) = self.opening(pending, prompt);
+        if depth <= pending.cursor {
             return Ok(0);
         }
         self.release_encode_scratch();
         // The copy overwrites whatever this slot's older anchors point into.
-        self.slots[slot].turn = None;
+        self.kept.slots[slot].turn = None;
         pending.recovery = None;
+        let saved = self.kept.saved(from);
+        copy_point(&mut self.model, from, saved, slot, depth)?;
         let cache = self.model.cache_at(slot)?;
-        ensure!(
-            self.shelf.resume(cache, &prompt.tokens, &pending.key)?,
-            "shared prompt opening disappeared"
-        );
         let gained = cache.position() - pending.cached_tokens;
         pending.source = PrefixSource::Shared;
         pending.cached_tokens = cache.position();
         pending.cursor = pending.cached_tokens;
-        // An opening always leaves a replay window, so the split is ahead.
+        // A point always leaves a replay window, so the split is ahead.
         pending.split =
             recovery_split(pending.served_lane_rows.is_some(), pending.end, pending.cursor);
         Ok(gained)
@@ -418,7 +363,7 @@ impl Cohort {
     ) -> Result<Vec<Option<MlxBuffer>>> {
         ensure!(
             pending.slot == slot
-                && pending.revision == self.slots[slot].revision
+                && pending.revision == self.kept.slots[slot].revision
                 && pending.key.pictures.is_empty(),
             "superseded or foreign prefill slice"
         );
@@ -488,7 +433,7 @@ impl Cohort {
     /// the graph's published position tells us how many rows actually ran.
     pub(crate) fn advance(&mut self, slot: usize, pending: &mut Pending) -> Result<bool> {
         let cache = self.model.cache_at(slot)?;
-        let state = &mut self.slots[slot];
+        let state = &mut self.kept.slots[slot];
         ensure!(
             pending.slot == slot && pending.revision == state.revision,
             "superseded or foreign Flash-1017 prefill"
@@ -498,10 +443,6 @@ impl Cohort {
             !cache.poisoned && position > pending.cursor && position <= pending.boundary(),
             "invalid Flash-1017 prefill progress"
         );
-        let opening = matches!(pending.source, PrefixSource::Cold | PrefixSource::Shared);
-        if opening && position < pending.split {
-            self.shelf.save(cache, &pending.key)?;
-        }
         if position == pending.split {
             pending.recovery = Turn::checkpoint(cache, &state.turn)?;
         }
@@ -516,7 +457,7 @@ impl Cohort {
     /// replaces the slot that has been idle longest.
     pub(crate) fn touch(&mut self, slot: usize) {
         self.clock += 1;
-        self.slots[slot].used = self.clock;
+        self.kept.slots[slot].used = self.clock;
     }
 
     pub(crate) fn release_encode_scratch(&mut self) {
@@ -526,7 +467,7 @@ impl Cohort {
     pub(crate) fn reset(&mut self, slot: usize) -> Result<()> {
         self.release_encode_scratch();
         let cache = self.model.cache_at(slot)?;
-        self.slots[slot].revoke();
+        self.kept.slots[slot].revoke();
         cache.reset_text_slot()
     }
 }

@@ -391,6 +391,7 @@ impl Flash1017 {
         Ok((logits, taps))
     }
 
+    #[cfg(test)]
     pub(crate) fn verify_block(
         &mut self,
         tokens: &[u32],
@@ -452,6 +453,11 @@ impl Flash1017 {
             tokens.len(),
             self.served.as_ref().filter(|_| capture).map(|s| s.split),
         )?;
+        self.cache.prepare_points(
+            self.ctx.device(),
+            tokens.len(),
+            self.served.as_ref().filter(|_| images.is_empty()).map(|s| s.split),
+        );
         tracing::debug!(
             start = self.cache.position(),
             rows = tokens.len(),

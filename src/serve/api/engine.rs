@@ -12283,19 +12283,14 @@ fn is_worker_fatal(supervisor: &EngineSupervisor, error: &anyhow::Error) -> bool
 /// prefill is resumable and decode-first scheduling remains observable.
 fn validate_serial_prefill_transaction(
     loaded: &LoadedModel,
-    mode: EngineMode,
     prompt_tokens: usize,
-    max_tokens: usize,
 ) -> Result<()> {
-    if let (EngineMode::SlotAware { .. }, LoadedModel::Deepseek41(model)) = (mode, loaded) {
-        return super::engine_deepseek41::check_inflight_context(
-            model.context_limit(),
-            prompt_tokens,
-            max_tokens,
-        )
-        .map_err(EngineRequestError::into_anyhow);
-    }
     validate_serial_prefill_family(loaded_model_family(loaded), prompt_tokens)
+}
+
+/// `load_engine` gives DeepSeek V4.1 the slot-aware worker for every setting.
+fn v41_needs_slots() -> anyhow::Error {
+    anyhow::anyhow!("DeepSeek V4.1 reached the serial worker, which does not run it")
 }
 
 fn validate_serial_prefill_family(family: &str, prompt_tokens: usize) -> Result<()> {
@@ -22469,25 +22464,20 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // Only the one-slot DSpark path uses serial anchor prefetch. Multi-slot
-    // speculation must preserve independent cache and sampler ownership.
-    let dspark = matches!(&loaded, LoadedModel::Deepseek41(d) if d.draft.is_some());
     if let EngineMode::SlotAware { max_slots } = mode {
-        if !dspark || max_slots > 1 {
-            worker_run_slot_aware(
-                loaded,
-                rx,
-                registration,
-                max_slots,
-                queue_capacity,
-                scheduler_stats_snapshot,
-                per_slot_kv_budget_bytes,
-                kv_bytes_per_token,
-                kv_fixed_bytes_per_slot,
-                supervisor,
-            );
-            return;
-        }
+        worker_run_slot_aware(
+            loaded,
+            rx,
+            registration,
+            max_slots,
+            queue_capacity,
+            scheduler_stats_snapshot,
+            per_slot_kv_budget_bytes,
+            kv_bytes_per_token,
+            kv_fixed_bytes_per_slot,
+            supervisor,
+        );
+        return;
     }
 
     // Per dossier §2.9 / §2.8: the `Scheduler` trait surface
@@ -22575,7 +22565,7 @@ fn worker_run(
                     // "model is loaded".
                     LoadedModel::Qwen3VlText(_) => Ok(()),
                     LoadedModel::Deepseek4(d) => d.warmup(&supervisor),
-                    LoadedModel::Deepseek41(d) => d.warmup(&supervisor),
+                    LoadedModel::Deepseek41(_) => Err(v41_needs_slots()),
                 };
                 let deepseek_warmup = matches!(
                     loaded,
@@ -22604,14 +22594,9 @@ fn worker_run(
                 params,
                 reply,
             } => {
-                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
-                    continue;
-                }
                 if let Err(error) = validate_serial_prefill_transaction(
                     &loaded,
-                    mode,
-                    prompt_tokens.len(),
-                    params.max_tokens,
+                    prompt_tokens.len()
                 ) {
                     let _ = reply.send(Err(error));
                     continue;
@@ -23037,7 +23022,6 @@ fn worker_run(
                 // allocated, so `advance_after_*` + `release` would all
                 // be no-ops.
                 let family = loaded_model_family(&loaded);
-                let mut v41_activity = super::engine_deepseek41::RequestActivity::default();
                 let result = match &mut loaded {
                     LoadedModel::Gemma(g) => generate_once(
                         g,
@@ -23074,15 +23058,7 @@ fn worker_run(
                         registration.as_ref(),
                         &supervisor,
                     ),
-                    LoadedModel::Deepseek41(d) => super::engine_deepseek41::generate_once(
-                        d,
-                        &prompt_tokens,
-                        &params,
-                        registration.as_ref(),
-                        &reply,
-                        &supervisor,
-                        &mut v41_activity,
-                    ),
+                    LoadedModel::Deepseek41(_) => Err(v41_needs_slots()),
                 };
                 let result = match result {
                     Err(error) if is_worker_fatal(&supervisor, &error) => {
@@ -23120,7 +23096,7 @@ fn worker_run(
                 }
                 publish_stats(&scheduler, &scheduler_stats_snapshot);
 
-                v41_activity.send_unary(reply, result);
+                let _ = reply.send(result);
             }
             Request::GenerateStream {
                 prompt_tokens,
@@ -23134,9 +23110,7 @@ fn worker_run(
             } => {
                 if let Err(error) = validate_serial_prefill_transaction(
                     &loaded,
-                    mode,
-                    prompt_tokens.len(),
-                    params.max_tokens,
+                    prompt_tokens.len()
                 ) {
                     reject_stream_before_sse(events, admission, error);
                     continue;
@@ -23737,26 +23711,7 @@ fn worker_run(
                             )
                         }
                     }
-                    LoadedModel::Deepseek41(d) => {
-                        if !injections.is_empty()
-                            || ds_borrow_stream.is_some()
-                            || positions_flat.is_some()
-                        {
-                            Err(anyhow::anyhow!(
-                                "DeepSeek-V4.1 does not support multimodal soft-token or DeepStack injections"
-                            ))
-                        } else {
-                            super::engine_deepseek41::generate_stream(
-                                d,
-                                &prompt_tokens,
-                                &params,
-                                &events,
-                                registration.as_ref(),
-                                cancellation_counter.as_deref(),
-                                &supervisor,
-                            )
-                        }
-                    }
+                    LoadedModel::Deepseek41(_) => Err(v41_needs_slots()),
                 };
 
                 match classify_serial_stream_result(&supervisor, stream_result) {
@@ -23815,7 +23770,7 @@ fn worker_run(
                 reply,
             } => {
                 if let Err(error) =
-                    validate_serial_prefill_transaction(&loaded, mode, prompt_tokens.len(), 0)
+                    validate_serial_prefill_transaction(&loaded, prompt_tokens.len())
                 {
                     let _ = reply.send(Err(error));
                     continue;
@@ -24243,14 +24198,9 @@ fn worker_run(
                 positions_flat,
                 reply,
             } => {
-                if matches!(&loaded, LoadedModel::Deepseek41(_)) && reply.is_closed() {
-                    continue;
-                }
                 if let Err(error) = validate_serial_prefill_transaction(
                     &loaded,
-                    mode,
-                    prompt_tokens.len(),
-                    params.max_tokens,
+                    prompt_tokens.len()
                 ) {
                     let _ = reply.send(Err(error));
                     continue;
@@ -24724,7 +24674,6 @@ fn worker_run(
                             chunks: d.chunks.iter().collect(),
                         });
                 let family = loaded_model_family(&loaded);
-                let mut v41_activity = super::engine_deepseek41::RequestActivity::default();
                 let result = match &mut loaded {
                     LoadedModel::Gemma(g) => {
                         // Gemma path doesn't consume deepstack / 3D
@@ -24831,25 +24780,7 @@ fn worker_run(
                             )
                         }
                     }
-                    LoadedModel::Deepseek41(d) => {
-                        if !injections.is_empty() || ds_borrow.is_some() || positions_flat.is_some()
-                        {
-                            Err(anyhow::anyhow!(
-                                "DeepSeek-V4.1 does not support multimodal soft-token or \
-                                 DeepStack injections"
-                            ))
-                        } else {
-                            super::engine_deepseek41::generate_once(
-                                d,
-                                &prompt_tokens,
-                                &params,
-                                registration.as_ref(),
-                                &reply,
-                                &supervisor,
-                                &mut v41_activity,
-                            )
-                        }
-                    }
+                    LoadedModel::Deepseek41(_) => Err(v41_needs_slots()),
                 };
                 let result = match result {
                     Err(error) if is_worker_fatal(&supervisor, &error) => {
@@ -24885,7 +24816,7 @@ fn worker_run(
                 }
                 publish_stats(&scheduler, &scheduler_stats_snapshot);
 
-                v41_activity.send_unary(reply, result);
+                let _ = reply.send(result);
             }
             Request::KvSnapshot {
                 layer_rank,

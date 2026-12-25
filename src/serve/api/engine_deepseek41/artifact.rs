@@ -54,6 +54,8 @@ pub(crate) struct Prepared {
     pub(super) vision: Option<Projector>,
     /// Why a model that takes images runs without them.
     pub(crate) images_off: Option<String>,
+    /// Memory allows restore points beside this shape.
+    pub(super) points: bool,
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
@@ -94,6 +96,10 @@ struct Shape {
     slots: u32,
     draft: bool,
     stored_dense: bool,
+    /// Restore points for changed prompts. Given up before anything else.
+    points: bool,
+    /// Read long prompts in pieces of up to 8192 tokens.
+    wide: bool,
 }
 
 pub(crate) struct Fit {
@@ -136,9 +142,11 @@ impl Prepared {
         Ok(())
     }
 
-    /// The shapes worth trying, best first. Defaults shrink to 128K and one
-    /// conversation before dense matrices stay as stored, and those before
-    /// drafting is given up. Shorter contexts are the last resort.
+    /// The shapes worth trying, best first. With four conversations a
+    /// default context shrinks to 128K before prompts are read in smaller
+    /// pieces; with fewer it keeps its length. Then one conversation remains
+    /// before dense matrices stay as stored, and those before drafting is
+    /// given up. Shorter contexts are the last resort.
     fn shapes(&self, want: &Request) -> Vec<Shape> {
         const LONG: u32 = 131_072;
         let context_set = want.context_set || self.graft.is_some();
@@ -162,18 +170,41 @@ impl Prepared {
         let mut shapes = Vec::new();
         for &(draft, stored_dense) in &modes {
             for &slots in &slots {
-                for &context in std::iter::once(&asked).chain(&long) {
-                    shapes.push(Shape { context, slots, draft, stored_dense });
+                let contexts = || std::iter::once(&asked).chain(&long);
+                for wide in [true, false] {
+                    let fits = |&&context: &&u32| {
+                        !wide || self.wide(context) && (slots == 4 || context == asked)
+                    };
+                    for &context in contexts().filter(fits) {
+                        for points in [true, false] {
+                            shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
+                        }
+                    }
                 }
             }
         }
         let slots = *slots.last().expect("the requested slots");
         for context in short {
             for &(draft, stored_dense) in &modes {
-                shapes.push(Shape { context, slots, draft, stored_dense });
+                for (points, wide) in self.extras(context) {
+                    shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
+                }
             }
         }
         shapes
+    }
+
+    /// This GPU reads prompts in pieces of up to 8192 tokens.
+    fn wide(&self, context: u32) -> bool {
+        self.gpu.wide && self.graft.is_none() && g6::retained() && context >= 8192
+    }
+
+    /// Restore points and wide reading, in the order they are given up.
+    fn extras(&self, context: u32) -> impl Iterator<Item = (bool, bool)> {
+        let wide = self.wide(context);
+        [(true, true), (false, true), (true, false), (false, false)]
+            .into_iter()
+            .filter(move |extra| wide || !extra.1)
     }
 
     /// One authority for `info` and the loader: settle on the first shape that
@@ -188,8 +219,8 @@ impl Prepared {
         if let Some(reason) = self.routes.exclusion(self.graft.is_some()) {
             self.without_draft(reason)?;
         }
-        // Images cost a text user nothing: the shape is settled without a
-        // projector that nobody asked for.
+        // Images cost a text user no context and no slot: the shape is settled
+        // without a projector that nobody asked for.
         let found = if self.vision.as_ref().is_some_and(|vision| vision.found) {
             self.vision.take()
         } else {
@@ -232,17 +263,28 @@ impl Prepared {
                 break;
             }
         }
-        let (shape, mut plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
+        let (mut shape, mut plan, refused) = last.context("DeepSeek-V4.1 has no serving shape")?;
         if found.is_some() && refused.is_some() {
             self.images_off = Some("the model itself does not fit in memory".to_owned());
         } else if let Some(projector) = found {
             let bytes = projector.resident_bytes
                 + vision_admission::scratch_bytes(shape.slots, plan.envelope.prefill_rows);
             self.vision = Some(projector);
-            let seeing = self.plan(gguf, shape, glp)?;
-            let weights = seeing.weight_commitment_bytes()?;
-            if want.pool_budget.is_none_or(|budget| weights <= budget) && admit(&seeing).is_ok() {
-                plan = seeing;
+            let mut seeing = None;
+            // Images come before restore points and wide reading when not all fit.
+            for (points, wide) in self.extras(shape.context) {
+                if (points && !shape.points) || (wide && !shape.wide) {
+                    continue;
+                }
+                let plan = self.plan(gguf, Shape { points, wide, ..shape }, glp)?;
+                let weights = plan.weight_commitment_bytes()?;
+                if want.pool_budget.is_none_or(|budget| weights <= budget) && admit(&plan).is_ok() {
+                    seeing = Some((points, wide, plan));
+                    break;
+                }
+            }
+            if let Some((points, wide, with_images)) = seeing {
+                (shape.points, shape.wide, plan) = (points, wide, with_images);
             } else {
                 self.vision = None;
                 self.images_off = Some(format!(
@@ -253,6 +295,7 @@ impl Prepared {
         }
         self.context = shape.context;
         self.routes.stored_dense = shape.stored_dense;
+        self.points = shape.points;
         if self.routes.speculation.value && !shape.draft {
             self.without_draft(drafting.unwrap_or("memory-capacity"))?;
         }
@@ -263,6 +306,9 @@ impl Prepared {
         }
         if shape.slots < want.slots {
             lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
+        }
+        if self.wide(shape.context) && !shape.wide {
+            lowered.push("slower reading of long prompts".to_owned());
         }
         let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
             let limit = limit.0;
@@ -321,9 +367,7 @@ impl Prepared {
             loading = loading.checked_add(u64::try_from(load)?).context("copied weights overflow")?;
         }
         if served && self.cfg.num_hidden_layers == 40 {
-            // Grouped prompts of 8192 rows are fitted to four slots.
-            let wide = self.gpu.wide && self.graft.is_none() && g6::retained()
-                && shape.slots == 4 && plan.envelope.prefill_rows == 2048 && shape.context >= 8192;
+            let wide = shape.wide && plan.envelope.prefill_rows == 2048;
             g6::plan(&mut plan, &self.cfg, wide, loading)?;
         }
         if let Some(vision) = &self.vision {
@@ -358,11 +402,11 @@ impl Prepared {
             );
             plan.include_dspark(self.cache_bytes_at(shape)?, draft.bytes, self.cfg.hidden_size)?;
         }
-        if shape.slots > 1 {
-            // The joint worker's shared openings live outside every slot.
-            use crate::inference::models::deepseek4::cache::flash1017::prefix::shelf::BUDGET;
+        if shape.points {
+            // Restore points and saved openings live outside every slot.
+            use crate::inference::models::deepseek4::cache::flash1017::storage::points::BUDGET;
             plan.runtime_reserve_bytes = plan.runtime_reserve_bytes.checked_add(BUDGET as u64)
-                .context("shared prompt opening reserve overflow")?;
+                .context("restore point reserve overflow")?;
         }
         if let Some(policy) = glp {
             let rows = plan.envelope.prefill_rows.min(u64::from(shape.context));
@@ -479,6 +523,7 @@ pub(super) fn inspect(
         gpu,
         vision,
         images_off,
+        points: false,
         draft,
     })
 }

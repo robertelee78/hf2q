@@ -439,9 +439,7 @@ fn inspect(
                 lowered = fit.lowered;
                 verdict = Some(fit.refused.map_or(Ok(()), Err));
                 context.effective_tokens = prepared.context;
-                if let super::api::engine::EngineMode::SlotAware { max_slots } = &mut engine_mode {
-                    *max_slots = plan.envelope.slots;
-                }
+                engine_mode = super::api::engine::EngineMode::SlotAware { max_slots: plan.envelope.slots };
                 v41_vision = prepared.vision_summary(&plan.envelope);
                 v41_images_off = prepared.images_off.clone();
                 speed = Some(super::speed_line::flash1214(&prepared.route_audit()));

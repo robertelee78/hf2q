@@ -4,7 +4,7 @@
 # CHECK_ONLY=1 runs the same host/header checks without loading the model.
 # Default: SCHEDULER=inflight-batched with four independent slots at the model's
 # full context, or less when memory is short. MAX_SLOTS and --ctx fix them.
-# SCHEDULER=fifo-serial selects the single-slot fallback. Flags override env.
+# SCHEDULER=fifo-serial means one slot. Flags override env.
 # Native info and serve select served execution and DSpark on qualified
 # Flash-1214 profiles. HF2Q_DEEPSEEK41_SPECULATION=off keeps target acceleration;
 # dspark requires the bound drafter and sufficient capacity. DSPARK alone inspects.
