@@ -209,12 +209,13 @@ Preliminary results (2026-12-23, M5 Ultra, one model loaded at a time). The qual
 - The Q4_K_M row above is the first recipe, with Q4_K experts; the amendment below replaces it.
 - The three conversions ran before the last changes to publishing and to source options. A later complete conversion by repository name was not done, because the 114 GB source had been removed; planning by repository name was repeated on the merged code.
 
-Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up experts in Q5_K and the down experts in Q6_K, both Q4_K before. The n-gram table stays IQ4_NL, the other matrices Q8_0, and what the converter keeps in BF16 or F32 does not change; `bf16` and `q8_0` are the same as before. The first recipe missed two of the three limits on loss that were frozen for C3. Qwen4 reacts strongly to rounding, and about half of that loss came from the experts; the n-gram table in Q8_0 instead would add 10 GB and take away 7 %.
+Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up experts in Q5_K and the down experts in Q6_K, both Q4_K before. The n-gram table stays IQ4_NL, the other matrices Q8_0, and what the converter keeps in BF16 or F32 does not change; `bf16` and `q8_0` are the same as before. The first recipe missed two of the three limits on loss that were frozen for C3 then. Qwen4 reacts strongly to rounding, and about half of that loss came from the experts; the n-gram table in Q8_0 instead would add 10 GB and take away 7 %.
 
 | Text part, against lossless in the peer engine | Limit | First recipe | New recipe |
 |---|---|---|---|
 | Mean KL divergence | at most 0.0151 | 0.0228 | 0.0134 |
 | Same best token | at least 94.85 % | 94.69 % | 96.04 % |
+| 99.9th percentile of KL (limit added later, see the owner amendment) | at most 0.60 | 0.6315 | 0.4158 |
 | Perplexity (lossless 3.3718) | at most 3.4055 | 3.3821 | 3.3741 |
 | Size | - | 33.6 GB | 39.2 GB |
 
@@ -223,6 +224,20 @@ Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up ex
 - An importance matrix changed the loss of this mix by less than its error, so conversion still needs no calibration text.
 - Quantizing the draft layer costs no measurable draft quality: 71.5 % of drafts are accepted in `q4_k_m`, 71.8 % in `q8_0` and 69.7 % in the lossless file, and the text is the same with and without the draft layer (12 requests per file).
 - Files, hashes, commands, controls and the source values that the shared layout rounds are in `docs/research/adr069-c3-qwen4-quant-evidence-2026-12-24.md`.
+
+Owner amendment (2026-12-24), limits and rounded values. The [decision](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8058941364) covers C3 and A2.
+
+- **Limits for hf2q's own quantized Qwen4 files.** Against the lossless file on the recorded 16-passage text, in the pinned peer engine, all four must hold. They replace B3's fixed limits here, because the original source fails those against itself when it is computed in F32 instead of BF16.
+
+| | Limit | `q8_0` | `q4_k_m` | Unsloth UD-Q4_K_XL | ggml-org Q4_K_M |
+|---|---|---|---|---|---|
+| Same best token | at least 94.85 % | 96.82 % | 96.04 % | 95.43 % | 94.67 % |
+| Mean KL divergence | at most 0.0151 | 0.0094 | 0.0134 | 0.0177 | 0.0227 |
+| Perplexity | at most 1 % above lossless (3.4055) | 3.3755 | 3.3741 | 3.3873 | 3.3826 |
+| 99.9th percentile of KL | at most 0.60 | 0.3056 | 0.4158 | 0.5986 | 0.6836 |
+
+- The first three were written down after the control runs and before `q8_0` and the first `q4_k_m` were run on this text. The fourth was added at the owner's request for a limit on the worst case. It is the figure of the better public file, and the results were known when it was chosen. The largest single KL is reported without a limit.
+- **Nine norm values.** The shared layout stores a norm weight `w` as F32 `1 + w`, and for nine of 56,823,261,843 values the source value cannot be recovered from that. The reference model computes the same rounded sum when it runs. The nine are accepted as listed, and no separate exact control file is required.
 
 ## N. Native primitives and loading
 
