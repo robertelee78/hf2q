@@ -70,6 +70,12 @@ impl Block {
             .get(key)
             .with_context(|| format!("missing Qwen4 weight {key}"))
     }
+
+    /// Long windows multiply with everything but F32 on the matrix units in
+    /// a way that cuts the rows.
+    pub fn cuts(&self) -> bool {
+        self.matrices.values().any(|w| w.ty != GgmlType::F32)
+    }
 }
 
 /// Vectors are read by the graph's own kernels, which take F32.

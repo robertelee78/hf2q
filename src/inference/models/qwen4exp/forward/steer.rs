@@ -57,7 +57,7 @@ impl Run<'_, '_, '_> {
         let Some(seen) = self.seen.filter(|_| (1..LAYERS).contains(&layer)) else {
             return Ok(());
         };
-        self.settle(x, None)?;
+        self.settle(x, None, 0)?;
         self.pass.send()?;
         self.pass.wait(usize::MAX)?;
         let streams = self.s.b[x.at].as_logical_slice::<f32>()?;
@@ -76,7 +76,7 @@ impl Run<'_, '_, '_> {
         if glp.hook == Hook::FfnOutPreResidual {
             return Ok(());
         }
-        self.settle(x, None)?;
+        self.settle(x, None, 0)?;
         let (rows, width, streams) = match glp.streams {
             Reduction::Concat => (self.rows, WIDE, 1),
             // Each stream loses its own component, not that of their mean.

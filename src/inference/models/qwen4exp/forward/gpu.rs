@@ -139,6 +139,12 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
+    /// Whether a product of the block will cut rows of a window of this size,
+    /// so that they have to be rounded first; see "fit" in graph.metal.
+    pub fn cut(&self, w: &Block, rows: usize) -> usize {
+        usize::from(self.gpu.tensor && rows > SMALL && w.cuts())
+    }
+
     pub fn joined(&self) -> bool {
         self.gpu.joined
     }

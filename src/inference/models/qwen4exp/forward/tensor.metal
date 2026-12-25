@@ -35,14 +35,15 @@ kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bflo
 }
 
 // See "fit" in graph.metal.
-static inline float fit(float x) {
+static inline float fit(float x, bool cut) {
     uint v = as_type<uint>(x);
+    if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
     return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
 }
 
 #define UNROLL _Pragma("clang loop unroll(full)")
 // Eight query heads of four rows against 64 keys of one key head at a time,
-// 64 dimensions at a time. a: committed rows. "list" has a tile's blocks in
+// 64 dimensions at a time. a: committed rows. b: cut. "list" has a tile's blocks in
 // ascending order, after their number: bits 28 and up tell which of its rows
 // may see the block.
 kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
@@ -162,7 +163,7 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
         UNROLL for (ushort part = 0; part < 4; ++part) {
             const uint d = part * W + cell[0];
             const float z = gate[(row + r) * 9216 + head * 512 + 256 + d];
-            out[(row + r) * 4096 + head * 256 + d] = fit(v[part] / (1.0f + exp(-z)));
+            out[(row + r) * 4096 + head * 256 + d] = fit(v[part] / (1.0f + exp(-z)), p.b);
         }
     }
 }

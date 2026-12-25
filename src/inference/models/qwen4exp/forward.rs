@@ -355,7 +355,7 @@ impl Graph<'_> {
         }
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
-            run.read(&self.head, OUTPUT, &mut x)?;
+            run.read(&self.head, OUTPUT, &mut x, emitted)?;
             let output = self.head.get("output.weight")?;
             let mut at = 0;
             let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
@@ -373,23 +373,25 @@ impl Graph<'_> {
                 at += n;
             }
         } else if self.draft.is_some() {
-            run.settle(&mut x, None)?;
+            run.settle(&mut x, None, 0)?;
         }
         run.pass.send()?;
         let target = run.pass.sent();
         let hidden = x.at;
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
+            // The projection takes four rows for each token.
+            let cut = run.pass.cut(w, 4 * trailing);
             for (span, t) in spans.iter().zip(&trail) {
                 let mut row = t.start;
                 if span.prefix != 0 {
                     let first = (&s.b["first"], span.lane);
-                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1)?;
+                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1, cut)?;
                     row += 1;
                 }
                 if span.rows > 1 {
                     let from = (&s.b[hidden], span.start);
-                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1)?;
+                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
                 }
             }
             let mut x = Streams { at: x.other(), pending: false };
@@ -403,7 +405,7 @@ impl Graph<'_> {
                 phase: rows,
                 ..run
             };
-            run.read(w, ATTN, &mut x)?;
+            run.read(w, ATTN, &mut x, trailing)?;
             run.heads(w, LAYERS)?;
             run.pass.send()?;
         }
@@ -573,11 +575,11 @@ impl Graph<'_> {
             }
             let mut x = Streams { at: "x0", pending: false };
             if let (Some(w), 1..) = (&self.draft, rows) {
-                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows)?;
+                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
                 run.pass.barrier();
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;
-                run.read(w, DRAFT, &mut x)?;
+                run.read(w, DRAFT, &mut x, rows)?;
                 let output = self.sketch.as_ref().unwrap_or(self.head.get("output.weight")?);
                 run.pass.lin(output, &s.b["mixed"], &s.b["logits"], rows)?;
             }

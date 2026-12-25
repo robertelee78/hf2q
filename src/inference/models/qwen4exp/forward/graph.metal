@@ -10,12 +10,14 @@ static inline float logistic(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float silu(float x) { return x * logistic(x); }
 
 // The matrix units cut an F32 input to 11 significant bits, always toward
-// zero, which made every product of a long window 0.035% too small. So its
-// inputs are rounded to 11 bits where they are written, and the cut finds
-// nothing. Unlike a trip through half, this keeps the range of F32.
-static inline float fit(float x, bool wide) {
+// zero, which made products of a long window 0.035% too small. If they will
+// read a row ("cut", see Pass::cut), it is rounded to 11 bits where it is
+// written, and they find nothing to cut. Unlike a trip through half, this keeps
+// the range of F32. A broken value stays as it is, so that it still shows.
+static inline float fit(float x, bool cut) {
     uint v = as_type<uint>(x);
-    return wide ? as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u) : x;
+    if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
+    return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
 }
 
 static inline float group_sum(float part, threadgroup float *cells, uint tid) {
@@ -28,7 +30,7 @@ static inline float group_sum(float part, threadgroup float *cells, uint tid) {
 }
 
 // a & 1: first add the pending branch to the streams. a & 2: normalize. The
-// normalized rows are in the order of the streams, for q4_low.
+// normalized rows are in the order of the streams, for q4_low. b: cut.
 kernel void q4_streams(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -49,21 +51,22 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
     if (!(p.a & 2)) return;
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j)
-        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = fit(v[j] * inv * w[g.x * 2048 + tid + j * 256], p.rows > 32);
+        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = fit(v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
-// 256 without.
+// 256 without. b: cut.
 kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                    device float *low [[buffer(2)]], device float *coeff [[buffer(3)]],
                    uint2 i [[thread_position_in_grid]]) {
     float z = 0;
     for (uint s = 0; s < 4; ++s) z += x[(s * p.rows + i.y) * p.a + i.x];
     z *= 0.25f;
-    if (i.x < 256) low[i.y * 256 + i.x] = fit(silu(z), p.rows > 32);
+    if (i.x < 256) low[i.y * 256 + i.x] = fit(silu(z), p.b);
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
+// a: cut.
 kernel void q4_mix(constant Params &p [[buffer(0)]],
                    device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
                    device float *out [[buffer(3)]], uint2 i [[thread_position_in_grid]]) {
@@ -71,7 +74,7 @@ kernel void q4_mix(constant Params &p [[buffer(0)]],
     for (uint s = 0; s < 4; ++s) {
         sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * norm[(s * p.rows + i.y) * 2048 + i.x];
     }
-    out[i.y * 2048 + i.x] = fit(sum * 0.25f, p.rows > 32);
+    out[i.y * 2048 + i.x] = fit(sum * 0.25f, p.a);
 }
 
 // a: keep the tail after every row, not only after the last. b: has history.
@@ -151,6 +154,7 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
 // differences of this stay finite.
 constant float LOWEST = -FLT_MAX / 4;
 
+// a: cut.
 kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
                          device const float *w [[buffer(3)]], device float *out [[buffer(4)]],
                          uint i [[thread_position_in_grid]]) {
@@ -159,7 +163,7 @@ kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x
     float4 v = float4(x[src], x[src + 32], x[src + 64], x[src + 96]);
     v *= rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
     for (uint j = 0; j < 4; ++j)
-        out[src + j * 32] = fit(v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.rows > 32);
+        out[src + j * 32] = fit(v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a);
 }
 
 // Eight best experts per row; equal probabilities go to the lower ID. The
@@ -191,11 +195,11 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
     if (lane == 0) for (uint r = 0; r < 8; ++r) weights[row * 8 + r] = top[r] / sum;
 }
 
-// a: 1024 when gate and up are halves of one row, else 512.
+// a: 1024 when gate and up are halves of one row, else 512. b: cut.
 kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float *up [[buffer(2)]], device float *out [[buffer(3)]],
                       uint2 i [[thread_position_in_grid]]) {
-    out[i.y * 512 + i.x] = fit(silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.rows > 32);
+    out[i.y * 512 + i.x] = fit(silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b);
 }
 
 kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
@@ -345,7 +349,7 @@ kernel void q4_select(constant Params &p [[buffer(0)]], device const float *scor
 }
 
 // One threadgroup per query head. a: committed rows. b: use the selection.
-// c: the window is long.
+// c: cut.
 kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[buffer(1)]],
                       device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
                       device const uint *blocks [[buffer(4)]], device const float *gate [[buffer(5)]],
@@ -479,7 +483,7 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
         for (uint d = lane; d < 256; d += 32) {
             float y = 0;
             for (uint i = 0; i < sgs; ++i) y += float(parts[(i * 8 + h) * 256 + d]) * share[i];
-            out[row * 4096 + head * 256 + d] = fit(y / total * logistic(z[d]), true);
+            out[row * 4096 + head * 256 + d] = y / total * logistic(z[d]);
         }
     }
 }
@@ -529,7 +533,8 @@ kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const float *x [
 }
 
 // Draft input: the next embedding and each stream of the target's last block.
-kernel void q4_fuse(device const float *next [[buffer(1)]], device const float *hidden [[buffer(2)]],
+// a: cut.
+kernel void q4_fuse(constant Params &p [[buffer(0)]], device const float *next [[buffer(1)]], device const float *hidden [[buffer(2)]],
                     device const float *we [[buffer(3)]], device const float *wh [[buffer(4)]],
                     device float *out [[buffer(5)]], uint g [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]]) {
@@ -541,7 +546,7 @@ kernel void q4_fuse(device const float *next [[buffer(1)]], device const float *
     float ih = rsqrt(group_sum(sh, cells, tid) / 8192.0f + 1e-6f);
     for (uint s = 0; s < 4; ++s) for (uint i = tid; i < 2048; i += 256) {
         uint row = (g * 4 + s) * 4096;
-        out[row + i] = next[g * 2048 + i] * ie * we[i];
-        out[row + 2048 + i] = hidden[g * 8192 + s * 2048 + i] * ih * wh[s * 2048 + i];
+        out[row + i] = fit(next[g * 2048 + i] * ie * we[i], p.a);
+        out[row + 2048 + i] = fit(hidden[g * 8192 + s * 2048 + i] * ih * wh[s * 2048 + i], p.a);
     }
 }
