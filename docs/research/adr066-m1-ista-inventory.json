@@ -1,0 +1,51 @@
+{
+  "schema": "hf2q.adr066-m1-ista-inventory.v1",
+  "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+  "revision": "02631ea947c2548e52b520d72a8fe63d43804bf5",
+  "body": [
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf",
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00002-of-00005.gguf",
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00003-of-00005.gguf",
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00004-of-00005.gguf",
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00005-of-00005.gguf"
+  ],
+  "engram": "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+  "files": {
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf": {
+      "size": 5779749,
+      "git_blob_sha1": "e786e480c36b7a80a61f1e7fb8ec459003706118",
+      "lfs_size": 5779749,
+      "lfs_sha256": "ff517301221edbf118db71da53ac416d99e2b0de1222eab9d75d633e1b44e3f2"
+    },
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00002-of-00005.gguf": {
+      "size": 20674880256,
+      "git_blob_sha1": "c4f4616548ebf25baa039167e110e910b166d67f",
+      "lfs_size": 20674880256,
+      "lfs_sha256": "57b587cdfea6fcb396cd8935a9accc7d696a062d7cf8c90e1861d28b364a806e"
+    },
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00003-of-00005.gguf": {
+      "size": 19119145088,
+      "git_blob_sha1": "fde696a086c62f4bd19598df364d47b58b75f9fe",
+      "lfs_size": 19119145088,
+      "lfs_sha256": "5579211f9f7efe8cbdeac62a7ddf322b614a2600f0dffb8a740be216036e30fe"
+    },
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00004-of-00005.gguf": {
+      "size": 39443632000,
+      "git_blob_sha1": "9c61c3ddd627bf1f1f4398711f9ca05d93e8573a",
+      "lfs_size": 39443632000,
+      "lfs_sha256": "888a290b3c3462187c3bd5ea44bc19c90c54f9e8decd8ebe8dad27ce1ec2e564"
+    },
+    "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00005-of-00005.gguf": {
+      "size": 24596993728,
+      "git_blob_sha1": "7e138729bdae378ff2042c9518ed1b3055c588eb",
+      "lfs_size": 24596993728,
+      "lfs_sha256": "d7b32ac2e780d6fe4ccd9785c41d380df6c7b003d7d737f4f72c301152a15db8"
+    },
+    "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf": {
+      "size": 110595290720,
+      "git_blob_sha1": "89c97ecb56b5ce1974c236402e07d767ec05bc85",
+      "lfs_size": 110595290720,
+      "lfs_sha256": "ddac0174e07f396ddf1933e651b6e595681cadee1bb8719179ccae79fd3c214a"
+    }
+  }
+}

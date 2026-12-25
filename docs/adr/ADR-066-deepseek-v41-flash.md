@@ -2638,7 +2638,7 @@ For this section, these rows replace the `M` entry of the B6 thresholds and rebi
 
 Outcome: The M5 Max speed bar is a measured peer result, or a record of why no peer can run the build.
 
-Requirement: The program MUST first point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table (today it accepts only Unsloth's five UD-IQ1_S shards), and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules.
+Requirement: The program MUST point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table, and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules. `docs/research/adr066-m1-ista-inventory.json` pins the five body shards and separate table without changing B2's Unsloth control. `--root` names their common directory; `--room` names the current bound Vox room when supplying a claim.
 
 Acceptance:
 
@@ -2649,7 +2649,7 @@ Acceptance:
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure.
+Validation: Hardware qualification closure. The [2026-12-25 M5 Max receipt](../research/adr066-m1-ista-max-2026-12-25.md) records Path A measurements with official llama.cpp b13708 and `--ple`; the B2 pin `74bca395` and mlx-serve 26.12.6 refuse for the recorded reasons. Capacity-only starts are distinguished from the genuinely filled 128K recall request. Independent acceptance remains required.
 
 Predecessors: B5.
 
