@@ -42,6 +42,8 @@ pub(super) struct Gpu<'d> {
     pub tensor: bool,
     /// It can also run the kernels of `JOINED`.
     pub joined: bool,
+    /// Threads that pick the attended blocks of a row.
+    picks: usize,
 }
 
 /// The kernels of step.metal, with the threads of a threadgroup. They do several
@@ -87,6 +89,12 @@ impl<'d> Gpu<'d> {
             tracing::warn!("Qwen4 writes more slowly: this GPU cannot run {name}");
         }
         let joined = tensor && missing.is_none();
+        // Any number from 256 picks the same blocks; 512 was the fastest.
+        let wide = joined && {
+            registry.register_source("q4_select", SOURCE);
+            let kernel = registry.get_pipeline("q4_select", device.metal_device());
+            kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 512)
+        };
         Self {
             device,
             registry,
@@ -94,6 +102,7 @@ impl<'d> Gpu<'d> {
             dense: None,
             tensor,
             joined,
+            picks: if wide { 512 } else { 256 },
         }
     }
 
@@ -147,6 +156,10 @@ impl Pass<'_, '_> {
 
     pub fn joined(&self) -> bool {
         self.gpu.joined
+    }
+
+    pub fn picks(&self) -> usize {
+        self.gpu.picks
     }
 
     /// Start what is encoded so far.

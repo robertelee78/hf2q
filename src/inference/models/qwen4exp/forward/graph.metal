@@ -294,54 +294,54 @@ kernel void q4_score(constant Params &p [[buffer(0)]], device const float *q [[b
 }
 
 // The 512 best complete blocks in ascending order; a tie at the cutoff goes
-// to the lower block. Four radix passes over nonnegative F32 scores.
+// to the lower block. Four radix passes over nonnegative F32 scores. SIMD
+// groups add up the counts: loops of one thread took most of the time.
 kernel void q4_select(constant Params &p [[buffer(0)]], device const float *scores [[buffer(1)]],
                       device uint *out [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]]) {
+                      uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint n = (p.a + row + 1) / 4;
     device const uint *s = reinterpret_cast<device const uint *>(scores) + ulong(row) * p.b;
     device uint *dst = out + row * 512;
     if (n <= 512) {
-        for (uint i = tid; i < n; i += 256) dst[i] = i;
+        for (uint i = tid; i < n; i += threads) dst[i] = i;
         return;
     }
     threadgroup atomic_uint hist[256];
-    threadgroup uint cutoff, remaining;
-    threadgroup uint2 starts[256];
-    if (tid == 0) { cutoff = 0; remaining = 512; }
-    uint mask = 0;
-    uint first = ulong(tid) * n / 256, end = ulong(tid + 1) * n / 256;
+    threadgroup uint next[2];
+    threadgroup uint2 sums[32];
+    uint cutoff = 0, remaining = 512, mask = 0;
+    uint first = ulong(tid) * n / threads, end = ulong(tid + 1) * n / threads;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+        if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint want = cutoff;
         for (uint i = first; i < end; ++i)
-            if ((s[i] & mask) == want)
+            if ((s[i] & mask) == cutoff)
                 atomic_fetch_add_explicit(&hist[(s[i] >> shift) & 255], 1u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint k = remaining;
-            for (int bin = 255; bin >= 0; --bin) {
-                uint size = atomic_load_explicit(&hist[bin], memory_order_relaxed);
-                if (k <= size) { cutoff |= uint(bin) << shift; break; }
-                k -= size;
-            }
-            remaining = k;
+        // The first bin from the top that brings the count to `remaining`.
+        uint size = tid < 256 ? atomic_load_explicit(&hist[255 - tid], memory_order_relaxed) : 0;
+        uint upto = simd_prefix_inclusive_sum(size);
+        if (lane == 31) sums[sg].x = upto;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0; g < min(sg, 8u); ++g) upto += sums[g].x;
+        if (upto >= remaining && upto - size < remaining && tid < 256) {
+            next[0] = cutoff | (255 - tid) << shift;
+            next[1] = remaining - (upto - size);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff = next[0];
+        remaining = next[1];
         mask |= 255u << shift;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint2 mine(0);
     for (uint i = first; i < end; ++i) mine += uint2(s[i] > cutoff, s[i] == cutoff);
-    starts[tid] = mine;
+    uint2 before = simd_prefix_exclusive_sum(mine);
+    if (lane == 31) sums[sg] = before + mine;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint2 sum(0);
-        for (uint i = 0; i < 256; ++i) { uint2 c = starts[i]; starts[i] = sum; sum += c; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint ties = starts[tid].y;
-    uint at = starts[tid].x + min(ties, remaining);
+    for (uint g = 0; g < sg; ++g) before += sums[g];
+    uint ties = before.y, at = before.x + min(ties, remaining);
     for (uint i = first; i < end; ++i) {
         if (s[i] > cutoff) dst[at++] = i;
         else if (s[i] == cutoff && ties++ < remaining) dst[at++] = i;

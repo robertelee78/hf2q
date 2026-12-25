@@ -576,6 +576,7 @@ impl Run<'_, '_, '_> {
                 let width = end / 4;
                 let pools = self.caches[span.lane].plane(Component::Pools(layer))?;
                 let step = (SHEET / width).min(span.rows);
+                let threads = self.pass.picks();
                 for at in (0..span.rows).step_by(step) {
                     let (rows, row) = (step.min(span.rows - at), span.start + at);
                     self.pass.run(
@@ -589,7 +590,7 @@ impl Run<'_, '_, '_> {
                         "q4_select",
                         [rows, span.prefix + at, width, 0],
                         &[(1, sheet, 0), (2, &s.b["picks"], row * 512)],
-                        Size::Groups(rows, 1, 256),
+                        Size::Groups(rows, 1, threads),
                     )?;
                     self.pass.barrier();
                 }
