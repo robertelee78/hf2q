@@ -107,11 +107,12 @@ impl Turn<'_, '_> {
     /// Keep the last borders of a long read before the distances `INSIDE`.
     /// They count only when the turn does. The rings must be full, so that no
     /// later position takes more, and the end of the prompt needs a place too.
-    pub(super) fn mark_inside(&mut self) -> Result<()> {
+    pub(super) fn mark_inside(&mut self, rows: usize) -> Result<()> {
         let (at, end) = (self.target.cursor, self.receipt.prompt);
         let step = self.target.prefill_rows();
-        let next = at + self.target.tile_rows;
-        if at > self.receipt.cached && self.wanted_inside(at..at + step) && self.room()? > 1 {
+        let tile = self.target.joined;
+        let next = at + tile.unwrap_or_else(|| self.target.cut(at, rows));
+        if at > self.receipt.cached && self.wanted_inside(self.near(at, rows)) && self.room()? > 1 {
             let point = self.mark(STEP)?;
             self.points.extend(point);
         }
