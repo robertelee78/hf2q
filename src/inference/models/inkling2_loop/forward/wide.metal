@@ -284,8 +284,8 @@ inline float ita_scale(float squares) { return precise::rsqrt(squares / float(IT
 // run time the same work takes twice as long.
 template <int N>
 METAL_FUNC void ita_mix(constant InkRows &p, thread device const float *(&planes)[5],
-        device const float *query, device float2 *stats, device float *dest, uint row, uint tid,
-        threadgroup float *t) {
+        device const float *query, device float2 *stats, device float *dest,
+        device atomic_uint *status, uint row, uint tid, threadgroup float *t) {
     float x[N][9], scale[N], score[N];
     ITA_UNROLL (int j = 0; j < N; ++j) {
         scale[j] = 0;
@@ -306,7 +306,11 @@ METAL_FUNC void ita_mix(constant InkRows &p, thread device const float *(&planes
     const uint to = p.query * p.rows + row;
     float peak = -INFINITY, sum = 0;
     ITA_UNROLL (int j = 0; j < N; ++j) {
-        if (tid == 0) stats[to * N + j] = float2(scale[j], score[j]);
+        if (tid == 0) {
+            stats[to * N + j] = float2(scale[j], score[j]);
+            if (ita_bad(scale[j]) || ita_bad(score[j]) || scale[j] <= 0)
+                atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        }
         peak = max(peak, score[j]);
     }
     ITA_UNROLL (int j = 0; j < N; ++j) {
@@ -326,10 +330,11 @@ kernel void NAME(                                                               
         device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],                  \
         device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],              \
         device float2 *stats [[buffer(7)]], device float *dest [[buffer(8)]],                      \
+        device atomic_uint *status [[buffer(9)]],                                                  \
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {     \
     threadgroup float t[8 * N];                                                                    \
     device const float *planes[5] = {a, b, c, d, e};                                               \
-    ita_mix<N>(p, planes, query, stats, dest, row, tid, t);                                        \
+    ita_mix<N>(p, planes, query, stats, dest, status, row, tid, t);                                \
 }
 ITA_MIX(inkling_tile_mix_1, 1)
 ITA_MIX(inkling_tile_mix_2, 2)
@@ -450,4 +455,19 @@ kernel void inkling_tile_norm(
         dest[row * ITW + i * 256 + tid] = bfloat(y);
     }
     if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
+
+// The raw key, value and writers of row `query`, one after the other and
+// rounded as in the caches. `width` is that of a key.
+kernel void inkling_tile_trail(
+        constant InkRows &p [[buffer(0)]],
+        device const float *key [[buffer(1)]], device const float *value [[buffer(2)]],
+        device const float *attention [[buffer(3)]], device const float *experts [[buffer(4)]],
+        device bfloat *dest [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    const uint both = 2 * p.width;
+    const bool kv = i < both;
+    const uint width = kv ? p.width : ITW, at = kv ? i : i - both;
+    if (at >= 2 * width) return;
+    const uint from = p.query * width + at % width;
+    dest[i] = bfloat(at < width ? (kv ? key : attention)[from] : (kv ? value : experts)[from]);
 }

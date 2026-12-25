@@ -261,7 +261,7 @@ impl Graph<'_> {
             Refusal::History
         );
         let device = self.gpu.device;
-        self.scratch.reserve(device, rows, lanes.len())?;
+        self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
         self.scratch.sheet(device, &spans)?;
         if let Some(glp) = &self.glp {
             self.scratch.steering(device, rows, glp.rank)?;

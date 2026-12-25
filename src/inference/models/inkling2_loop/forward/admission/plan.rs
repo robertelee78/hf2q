@@ -436,6 +436,9 @@ impl Lane {
                 grouped,
                 gates,
                 f(rows * 10)?,
+                // One row of each visit, and the flags of the three blends.
+                b(2 * n * (K + W))?,
+                times(3, f(1)?)?,
             ])?
         };
         // A full host snapshot per lane, including the four histories. Allow
