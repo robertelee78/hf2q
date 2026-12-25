@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Qwen4 with `--kv-persist`: a saved conversation could contain up to about 8 KB of an earlier conversation of the same server that had used the same place in memory. Only the user who runs hf2q can read these files. The bytes were rounded numbers from the attention index, no text and no tokens, and they never reached an answer. hf2q now saves only what the conversation itself has written. No release contained this fault. Qwen4 conversations saved by earlier development builds are read again once.
 - Qwen4: other agents that work at the same time no longer change the rounding of a long prompt by splitting it at other places. The answer can still differ with what hf2q remembers of the prompt: after a restart without `--kv-persist`, when a conversation no longer fits in memory, when another conversation has read the same beginning, or when the last answer was changed or left out.
 - Qwen4: hf2q can now remember a long beginning that several requests share even when it had no restore point before it.
 - Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.

@@ -142,8 +142,8 @@ impl Plane {
         }
     }
 
-    /// Consecutive unpacked appends may begin in a partial group. Each
-    /// additional cut can also republish the preceding provisional pool row.
+    /// The most rows that these appends can bring. Consecutive unpacked ones
+    /// may begin in a partial group.
     pub(crate) fn pending_rows(self, tokens: usize, cuts: usize) -> usize {
         match self.length {
             Length::Fixed => cuts,
@@ -152,15 +152,17 @@ impl Plane {
         }
     }
 
+    /// The graph writes a pool when its group is complete. The one after them
+    /// is old memory, perhaps of another conversation, and must not be saved.
     pub fn rows(self, cursor: Cursor) -> usize {
         match self.length {
             Length::Physical => cursor.physical,
-            Length::Groups => cursor.complete() + usize::from(cursor.phase() != 0),
+            Length::Groups => cursor.complete(),
             Length::Fixed => usize::from(cursor.physical != 0),
         }
     }
 
-    // Only the last, still-open pool and fixed states can be overwritten.
+    // Only fixed states can be overwritten.
     fn stable_rows(self, cursor: Cursor) -> usize {
         match self.length {
             Length::Physical => cursor.physical,
@@ -349,7 +351,7 @@ impl Plan {
             add(Extension(ext.kind), Target, Fixed, None, ext.bytes as usize);
         }
         let mut digest = Sha256::new();
-        digest.update(b"hf2q.qwen4exp.exact.v4");
+        digest.update(b"hf2q.qwen4exp.exact.v5");
         serde_json::to_writer(&mut digest, &(identity, g, &planes))?;
         Ok(Self {
             planes: planes.into(),
