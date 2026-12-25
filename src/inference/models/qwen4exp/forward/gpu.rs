@@ -180,10 +180,10 @@ impl Pass<'_, '_> {
 
     /// The first `count` commands are complete and their results can be read.
     pub fn wait(&mut self, count: usize) -> Result<()> {
-        for command in self.sent.drain(..count.min(self.sent.len())) {
-            command.wait_until_completed()?;
-        }
-        Ok(())
+        // Also after an error: later commands still use the scratch.
+        let done = self.sent.drain(..count.min(self.sent.len()));
+        let done = done.map(|command| command.wait_until_completed());
+        Ok(done.fold(Ok(()), |first, next| first.and(next))?)
     }
 
     pub fn barrier(&mut self) {
