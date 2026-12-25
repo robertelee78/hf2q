@@ -274,14 +274,14 @@ impl Graph<'_> {
         );
         let device = self.gpu.device;
         self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
-        self.scratch.sheet(device, &spans)?;
+        self.scratch.sheet(device, &spans, self.gpu.tensor)?;
         if let Some(glp) = &self.glp {
             self.scratch.steering(device, rows, glp.rank)?;
         }
         let mut embeds = Vec::with_capacity(rows * 2048);
         self.embeddings(lanes, &mut embeds)?;
         self.scratch.write("embeds", 0, &embeds)?;
-        self.scratch.write("broken", 0, &vec![0u32; rows])?;
+        self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
         for (i, row) in embeds.chunks_exact(2048).enumerate() {
             for j in 0..4 {
                 self.scratch.write("x0", (4 * i + j) * 2048, row)?;
@@ -345,7 +345,7 @@ impl Graph<'_> {
         let batches = {
             let s = &self.scratch;
             table.gather_lanes(&inputs, stop, || {
-                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
+                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
                     .layer(&blocks[0], 0, &mut x)?;
                 pass.send()
             })?
@@ -356,7 +356,7 @@ impl Graph<'_> {
         }
         self.scratch.write("ngram", 0, &ngrams)?;
         let s = &self.scratch;
-        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
+        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().skip(1) {
             if layer == PLE_LAYER {
                 run.ngrams(block, &mut x)?;
@@ -370,7 +370,10 @@ impl Graph<'_> {
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
             let output = self.head.get("output.weight")?;
+            // The head reads every row, but only some of them are used.
+            run.flags = rows;
             run.read(&self.head, OUTPUT, &mut x, run.pass.cut(&[output], emitted))?;
+            run.flags = 0;
             let mut at = 0;
             let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
             while let Some(mut range) = ranges.next() {
@@ -386,10 +389,13 @@ impl Graph<'_> {
                 )?;
                 at += n;
             }
-        } else if self.draft.is_some() {
+        } else {
+            // Also without a reader: "q4_broken" then finds the same rows
+            // whether or not another lane ends its prompt here.
             run.settle(&mut x, None, 0)?;
         }
         let hidden = x.at;
+        run.pass.barrier();
         run.pass.run("q4_broken", [0], &[(1, &s.b[hidden], 0), (2, &s.b["broken"], 0)], Size::Groups(rows, 1, 256))?;
         run.pass.send()?;
         let target = run.pass.sent();
@@ -436,7 +442,8 @@ impl Graph<'_> {
         let mut broken = Vec::new();
         for (i, (span, range)) in spans.iter().zip(&emit).enumerate() {
             // Every row: also one that no later row reads now is saved.
-            let row = flags[span.start..][..span.rows].iter().any(|&v| v != 0);
+            let row = |at: usize, n: usize| flags[at..][..n].iter().any(|&v| v != 0);
+            let row = row(span.start, span.rows) || row(rows + range.start, range.len());
             let mut firsts = logits[at * VOCAB..].iter().step_by(VOCAB).take(range.len());
             if row || !firsts.all(|v| v.is_finite()) {
                 broken.push(i);
@@ -607,11 +614,11 @@ impl Graph<'_> {
                 self.scratch.write("carry", row * 8192, &l.hidden)?;
                 self.scratch.phases(row, std::iter::once(l.token))?;
             }
-            self.scratch.sheet(self.gpu.device, &spans)?;
+            self.scratch.sheet(self.gpu.device, &spans, self.gpu.tensor)?;
             let s = &self.scratch;
             let rows = lead.len();
             let mut pass = self.gpu.pass()?;
-            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
+            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }

@@ -109,7 +109,8 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("opened", F32, 8192),
     ("normalized", F32, 8192),
     ("fused", F32, 4 * 4096),
-    ("broken", U32, 1),
+    // For the rows of the model and for those of the output head.
+    ("broken", U32, 2),
 ];
 
 impl Scratch {
@@ -294,6 +295,8 @@ pub(super) struct Run<'a, 'g, 'd> {
     pub rows: usize,
     /// First row in "phase".
     pub phase: usize,
+    /// First row in "broken" for the flags of `settle` and `read`.
+    pub flags: usize,
     pub glp: Option<&'a super::steer::Steering>,
     pub seen: Option<&'a RefCell<Vec<Vec<f32>>>>,
 }
@@ -326,7 +329,7 @@ impl Run<'_, '_, '_> {
                 (4, norm.unwrap_or(&s.b["norm"]), 0),
                 (5, &s.b[to], 0),
                 (6, &s.b["norm"], 0),
-                (7, &s.b["broken"], 0),
+                (7, &s.b["broken"], self.flags),
             ],
             Size::Groups(4, self.rows, 256),
         )?;
@@ -412,7 +415,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_low",
             [rows, down.rows, self.pass.cut(&[up], rows), 0],
-            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0), (4, &s.b["broken"], 0)],
+            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0), (4, &s.b["broken"], self.flags)],
             Size::Threads(down.rows, rows, 32),
         )?;
         self.pass.barrier();
@@ -432,7 +435,7 @@ impl Run<'_, '_, '_> {
                     (3, &s.b["norm"], 0),
                     (4, &s.b["mixed"], 0),
                     (5, &s.b["halves"], 0),
-                    (6, &s.b["broken"], 0),
+                    (6, &s.b["broken"], self.flags),
                 ],
                 Size::Groups(2048 / columns, rows.div_ceil(128), 128),
             )?;
@@ -444,7 +447,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_mix",
             [rows, cut, usize::from(half), 0],
-            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0), (4, &s.b["halves"], 0), (5, &s.b["broken"], 0)],
+            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0), (4, &s.b["halves"], 0), (5, &s.b["broken"], self.flags)],
             Size::Threads(2048, rows, 256),
         )?;
         self.pass.barrier();
@@ -898,7 +901,7 @@ impl Run<'_, '_, '_> {
             self.pass.run(
                 "q4_swiglu",
                 [rows, 512, 0, 0],
-                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, b("gate"), 0)],
+                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, b("gate"), 0), (4, b("broken"), 0)],
                 Size::Threads(512, rows * 8, 256),
             )?;
         }
@@ -1003,8 +1006,9 @@ impl Run<'_, '_, '_> {
 }
 
 impl Scratch {
-    /// Room for the index scores of streams that are `end` rows long.
-    pub fn sheet(&mut self, device: &MlxDevice, spans: &[Span]) -> Result<()> {
+    /// Room for the index scores of streams that are `end` rows long. The
+    /// blocks in three parts are for the matrix units only.
+    pub fn sheet(&mut self, device: &MlxDevice, spans: &[Span], tensor: bool) -> Result<()> {
         let need = spans
             .iter()
             .filter(|s| s.prefix + s.rows > ALL)
@@ -1017,10 +1021,11 @@ impl Scratch {
         if self.scores.as_ref().is_none_or(|b| b.element_count() < need) && need != 0 {
             self.scores = Some(Self::plane(device, F32, need.next_power_of_two())?);
         }
-        let long = spans.iter().filter(|s| s.prefix + s.rows > ALL && s.rows > SMALL);
-        let need = long.map(|s| (s.prefix + s.rows) / 4 * 3 * 128).max().unwrap_or(0);
-        if self.pools.as_ref().is_none_or(|b| b.element_count() < need) && need != 0 {
-            self.pools = Some(Self::plane(device, F16, need.next_power_of_two())?);
+        let long = spans.iter().filter(|s| tensor && s.prefix + s.rows > ALL && s.rows > SMALL);
+        let need = long.map(|s| (s.prefix + s.rows) / 4).max().unwrap_or(0);
+        if self.pools.as_ref().is_none_or(|b| b.element_count() < need * 3 * 128) && need != 0 {
+            // qwen4_admission counts these bytes.
+            self.pools = Some(Self::plane(device, F16, need.next_power_of_two() * 3 * 128)?);
         }
         Ok(())
     }

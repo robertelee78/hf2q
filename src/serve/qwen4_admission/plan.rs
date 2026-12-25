@@ -246,7 +246,8 @@ impl Profile<'_> {
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
-            graph_scratch: 3 << 30,
+            // The index blocks in three parts grow with the context.
+            graph_scratch: (3 << 30) + (self.context as u64 / 4).next_power_of_two() * 768,
             media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,

@@ -1,7 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Activations and convolution tails are F32. Keys, values and index pools,
+// Convolution tails are F32, and so are activations, unless a product of many
+// rows reads them as F16 (see "put"). Keys, values and index pools,
 // which a later window can read again, are BF16 and are rounded before their
 // first use, so a row does not depend on how many rows share its window.
 struct Params { uint rows, a, b, c; };
@@ -12,8 +13,8 @@ static inline float silu(float x) { return x * logistic(x); }
 // The matrix units cut an F32 input to 11 significant bits, always toward
 // zero, which made products of a long window 0.035% too small on average. If
 // they will read a row ("cut", see Pass::cut), it is rounded to 11 bits where it is
-// written, and they find nothing to cut. Unlike a trip through half, this keeps
-// the range of F32. A broken value stays as it is, so that it still shows.
+// written, and they find nothing to cut. This keeps the range of F32;
+// "narrow" checks that of F16. A broken value stays as it is, so that it still shows.
 static inline float fit(float x, bool cut) {
     uint v = as_type<uint>(x);
     if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
@@ -178,7 +179,8 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
     for (uint i = 0; i < 4; ++i) state[base + i * 32] = packed_float4(s[i]);
 }
 
-// q4_scan for many rows, with the same bits. A lane holds 16 key dimensions of
+// q4_scan for many rows. It gave the same bits on the GPUs tested (M5), which
+// the compiler does not promise. A lane holds 16 key dimensions of
 // one value column, so that a sum over 128 dimensions takes three exchanges
 // between lanes, not five for each of four columns. simd_sum adds lanes 0+1,
 // 2+3, then pairs of pairs; the same tree is kept here, its first half inside
@@ -407,7 +409,7 @@ kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [
 
 // The inputs of q4_score_tensor, each in three parts of F16: multiples of 1/128,
 // and the rest in units of 1/256 in one or two parts. Norms bound the values
-// (see "bounded" in block.rs), so nothing overflows.
+// (see "bounded" in block.rs), so nothing overflows. Values below 2^-24 are lost.
 kernel void q4_cut_query(device const float *q [[buffer(1)]], device half *qc [[buffer(2)]], device half *q1 [[buffer(3)]],
                          device half *q2 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     const float c = clamp(rint(q[i] * 128.0f), -2048.0f, 2048.0f) / 128.0f, r = (q[i] - c) * 256.0f;

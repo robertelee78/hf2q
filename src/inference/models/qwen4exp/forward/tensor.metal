@@ -189,8 +189,9 @@ kernel void q4_lift_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
 }
 
 // Index scores of many rows, from what q4_cut_query and q4_cut_pools wrote:
-// "qc" and "kc" are multiples of 1/128, so that their products and the sums of
-// them are exact in F32. The other products are small, and so are their errors.
+// "qc" and "kc" are multiples of 1/128, so that their products are exact in F32,
+// and so are sums of them up to 1024. The other products are small, and so are
+// their errors.
 // a: committed rows. b: width of the score sheet.
 kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *qc [[buffer(1)]], device half *q1 [[buffer(2)]],
                             device half *q2 [[buffer(3)]], device half *k [[buffer(4)]], device half *kc [[buffer(5)]],
