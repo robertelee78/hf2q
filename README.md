@@ -1381,10 +1381,9 @@ own dose of 1: it refuses 3 of 32 security prompts where the plain model
 refuses all 32, and it answers 18 of 24 short knowledge and tool questions
 where the plain model answers 20. The two it loses are plain facts, not
 refusals: it puts the end of the twentieth century at 1999 and names the second
-as the SI unit written S. Without drafting, writing is about 13% slower with one
-agent and 8% with four. With the drafter on it was 6 to 10% slower with one
-agent and 5% with four; there the two texts also accept different numbers of
-drafts. Steering is still off unless you pass `--glp`.
+as the SI unit written S. Writing is about 1 to 2% slower with the drafter on;
+without it, 4% slower with one agent and 2% with four. Steering is still off
+unless you pass `--glp`.
 
 What the tested Gemma 4 file costs at its own dose of 0.5, measured with
 thinking off on an Unsloth UD-IQ2_XXS file: when a request asks for an exact
