@@ -4,8 +4,8 @@ use super::*;
 
 pub(super) enum LayerRows<'a> {
     Ready(&'a [half::bf16]),
-    // Both tables, uploaded before other slots use the GPU between slices.
-    Retained(&'a [MlxBuffer; 2]),
+    // This layer's table, uploaded by an interrupted prompt.
+    Retained(&'a MlxBuffer),
     Deferred(&'a mut TailRows),
     // Both uploads are already populated before an earlier group submits.
     Prepared(&'a TailRows),
@@ -79,7 +79,6 @@ impl Encode<'_, '_> {
                 &gathered
             }
             LayerRows::Retained(rows) => {
-                let rows = &rows[slot];
                 ensure!(
                     rows.shape() == [self.rows, width],
                     "invalid retained Engram rows"

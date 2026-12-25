@@ -42,6 +42,8 @@ const MAX_WORKERS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngramIoPolicy {
+    /// Through the file cache, unless this machine is short of memory. Asked
+    /// again for every prompt, so the cache never competes with a model.
     Buffered,
     /// Darwin F_NOCACHE, explicitly refused on other platforms.
     NoCache,
@@ -64,7 +66,7 @@ impl Default for EngramReaderConfig {
         Self {
             max_selected_rows: 2048 * 24,
             workers: 4,
-            io_policy: EngramIoPolicy::NoCache,
+            io_policy: EngramIoPolicy::Buffered,
         }
     }
 }
@@ -192,7 +194,9 @@ fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let no_cache = i32::from(policy == EngramIoPolicy::NoCache);
+        let short = crate::core::hardware::memory_is_short();
+        let no_cache = i32::from(short || policy == EngramIoPolicy::NoCache);
+        tracing::debug!(memory_is_short = short, no_cache, "Engram table reads");
         // F_NOCACHE affects the retained open file description; explicitly set
         // either policy rather than assuming a cloned FD has fresh flags.
         let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, no_cache) };
@@ -413,6 +417,11 @@ impl EngramReader {
         Some(&self.output[..rows.len() * self.decoder.width()])
     }
 
+    /// All rows of the last finished job, in selection order.
+    pub(in crate::inference::models::deepseek4) fn finished_rows(&self) -> &[bf16] {
+        &self.output[..self.selected_rows * self.decoder.width()]
+    }
+
     /// Copies only the bounded selection; the caller's slice need not outlive
     /// this call. The returned guard exclusively borrows the reader, not the
     /// independent layer computation with which this job may overlap.
@@ -479,6 +488,7 @@ impl EngramReader {
         // Never charge two reader stacks to one admitted partition.
         if !PARKED {
             self.shutdown_lanes();
+            apply_policy(&self.file, self.config.io_policy)?;
         }
         if rows.len() > self.config.max_selected_rows {
             return Err(EngramReadError::Capacity {

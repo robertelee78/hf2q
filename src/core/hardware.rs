@@ -191,29 +191,46 @@ pub fn available_memory_bytes(system: &sysinfo::System) -> u64 {
 /// after a restart that copy still held the stopped server's model.
 #[cfg(target_os = "macos")]
 fn reclaimable_bytes() -> Option<u64> {
-    let count = |name: &std::ffi::CStr| {
-        let mut value = 0_u64;
-        let mut size = std::mem::size_of_val(&value);
-        // SAFETY: the kernel writes at most `size` bytes into `value`; these
-        // counters have four or eight, and the rest stays zero.
-        let result = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&mut value as *mut u64).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (result == 0).then_some(value)
-    };
     // SAFETY: sysconf takes no pointers.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
     // Pages read ahead are file cache here and not free.
-    let pages = count(c"vm.page_free_count")?
-        + count(c"vm.page_pageable_external_count")?
-        + count(c"vm.page_purgeable_count")?;
+    let pages = sysctl_count(c"vm.page_free_count")?
+        + sysctl_count(c"vm.page_pageable_external_count")?
+        + sysctl_count(c"vm.page_purgeable_count")?;
     Some(pages * page)
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl_count(name: &std::ffi::CStr) -> Option<u64> {
+    let mut value = 0_u64;
+    let mut size = std::mem::size_of_val(&value);
+    // SAFETY: the kernel writes at most `size` bytes into `value`; these
+    // counters have four or eight, and the rest stays zero.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut value as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0).then_some(value)
+}
+
+/// Less than an eighth of this machine's memory is free or file cache.
+/// A few sysctls, cheap enough to ask before every prompt.
+#[cfg(target_os = "macos")]
+pub fn memory_is_short() -> bool {
+    match (reclaimable_bytes(), sysctl_count(c"hw.memsize")) {
+        (Some(free), Some(total)) => free < total / 8,
+        _ => true,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn memory_is_short() -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -66,7 +66,7 @@ impl Prompt {
     }
     /// The GPU has nothing to do for this prompt yet.
     pub(crate) fn reading(&self) -> bool {
-        !self.parked() && self.reading.as_ref().is_some_and(|r| !r.ready())
+        self.flight.as_ref().is_some_and(Flight::reading)
     }
     pub(crate) fn parked(&self) -> bool {
         self.flight.is_some()
@@ -432,9 +432,6 @@ impl Cohort {
             let current = prompt.reading.as_ref();
             if !current.is_some_and(|r| r.covers(span.start, span.len())) {
                 prompt.reading = Some(self.model.read_prompt(slot, &prompt.tokens[span.clone()])?);
-            }
-            if prompt.reading() {
-                return Ok(Vec::new());
             }
         }
         let remaining = pending.remaining_after(span.len());
