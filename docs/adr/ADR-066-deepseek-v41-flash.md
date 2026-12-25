@@ -4005,7 +4005,7 @@ Predecessors: R8.
 
 Priority: High.
 
-Delivery boundary: Merged to main for v0.1.40 if the author's rule arrives in time; otherwise re-planned to v0.1.41. It does not block the release.
+Delivery boundary: Merged to main for v0.1.40. The owner decided on 2026-12-25 that the GLP files in Matt Suiche's Hugging Face account need to work in v0.1.40; this file is one of them, so the freeze waits for this story.
 
 ### R10. Convert any Flash-1214-shaped source
 

@@ -187,8 +187,7 @@ impl Cache {
             .context("short Qwen4 state plane")
     }
 
-    /// Only initialized bytes. Pools include the provisional row, if any;
-    /// the cursor defines their smaller attention-visible range.
+    /// Only what this conversation has written.
     pub fn read(&self, component: Component) -> Result<&[u8]> {
         self.visible(self.index(component)?)
     }
