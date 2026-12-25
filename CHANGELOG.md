@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Inkling 2 Mini wrote wrong text after a prompt on an M5 Max with macOS 27.3. Only development builds after 0.1.39 had this fault, no release.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.
 - hf2q no longer starts with less than fits after a large file was read. It left out most of the file cache when it asked how much memory is free, so a restarted Qwen4 server could get one slot instead of four on a 128 GB Mac. It could also see memory as it was up to a second earlier, with the stopped server's model still in it. Qwen4 and Inkling now also say in one line why they start with fewer slots or a shorter context than usual.
 - DeepSeek V4.1 Flash: about 1 in 85 long prompts ended with an error instead of an answer, always the same ones, depending only on their length. Versions 0.1.37 to 0.1.39 have this fault.
