@@ -354,7 +354,8 @@ impl Lane {
         let local_kv = times(2 * locals, b(K * WINDOW)?)?;
         let conv = times(2 * n, sum(&[b(4 * K)?, b(4 * W)?])?)?;
         // Planes of one row of a prompt tile: projected Q/relative/sink/gate,
-        // raw K,V and two writers, normalized Q/relative/K/V, gated output.
+        // raw K,V and two writers, normalized Q/relative/K/V, gated output,
+        // peak and sum of the weights.
         let q = 24 * 128;
         let rel = 24 * 16;
         let row = sum(&[
@@ -371,6 +372,7 @@ impl Lane {
             b(K)?,
             b(K)?,
             f(q)?,
+            f(24 * 2)?,
         ])?;
         // The journal of the row or tile under way, and the one that can
         // take back the last committed row.

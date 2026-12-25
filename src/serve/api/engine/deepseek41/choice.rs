@@ -127,7 +127,8 @@ impl Worker {
             return turn;
         }
         // Use the GPU for something else until the storage read is done.
-        if let Some(index) = (0..self.slots.len()).find(|&i| prompt(i).is_some_and(Prompt::parked)) {
+        if let Some(index) = (0..self.slots.len())
+            .find(|&i| prompt(i).is_some_and(|p| p.parked() && !p.reading())) {
             return Turn::Prompt { index, live };
         }
         if live > 0 {

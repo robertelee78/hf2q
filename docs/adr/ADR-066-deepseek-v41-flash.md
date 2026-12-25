@@ -3658,6 +3658,8 @@ Implementation (2026-12-22):
 - One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
 - Hosts without sliced prefill (anything but the four-slot M5 Ultra profile) keep reading waiting prompts together. Until 2026-12-24 that included the M5 Ultra without a drafter.
 - Without a drafter (2026-12-24, M5 Ultra, four new prompts at once, one run each at load 3 to 6, first text of the first and the last agent, before and after): 9K 14.9 and 21.9 s, now 3.3 and 14.3; 55K 101.9 and 118.1 s, now 13.1 and 64.1; 80K 159.2 and 172.6 s, now 19.4 and 94.8. The longest pause of a writing agent was 2.1 to 2.2 s and is 0.31, 0.52 and 0.29 s. With a drafter it is 0.33 s at 9K and 0.28 s at 55K; the few pauses above 0.3 s at 55K are not explained. At 900 tokens the last agent waits 3.6 s instead of 3.2. The 12 texts at 1K, 9K and 55K are identical to those with a drafter, which reads in the same pieces. Three of them, and all four at 80K, differ from the earlier build, which read 512 rows of each prompt in turn.
+- Prompt rows are read through the file cache unless less than an eighth of memory is free, file cache or purgeable; the check runs before each prompt span (2026-12-24). In sliced prefill the rows of layer 1 are read before those of layer 14 and the next span's after both, and a slice waits only for the table it needs. Before, the GPU idled about 1 s at the start of a prompt until both tables were there. M5 Ultra, one agent, no drafter, load 3 to 6, first text at 966, 9,703 and 57,775 tokens: before 0.76, 3.39 and 15.17 s (one run with an empty cache); now 0.77 and 0.79, 2.89 and 2.91, 14.10 and 14.10 with the table's pages dropped before each prompt, and 0.58, 2.50 and 2.52, 13.69 and 13.74 when the same text was read before. Decode speed and text are unchanged. mlx-serve 26.12.6 needs 2.11 s cold and 2.10 warm at 9,703 tokens, 13.16 and 12.03 at 57,775 (one run each): what is left there is computing, not reading.
+- One agent alone on a server for several, without a drafter, takes the decode step of a single-slot server (2026-12-24). The joint step cost it about 1.3 ms per token: it leaves the overlapped first layers, the fused updates and the reused embedding buffers unused. The state stays in the agent's own slot, so another agent may join or leave between any two tokens. M5 Ultra, load 4 to 5, milliseconds per token before and after: 966 tokens 19.29 and 19.44, now 17.90 and 18.07; 9,703 tokens 19.67 and 19.79, now 18.46 and 18.16; 57,775 tokens 18.98, now 18.27 (one run each). The merged build with mlx-native 0.29.54 gave 18.06 and 18.58 at the first two lengths (one run, load 2). The texts are identical.
 
 Acceptance:
 
@@ -3883,9 +3885,20 @@ Measured on the ggml-org Q4_K_M file on an M5 Ultra, greedy, at the file's own d
 | Second set, security answers broken, of 32 | 3 | 2 | 1 |
 | Third set, work answers broken, of 24 | 1 | 2 | 0 |
 
-The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on, and 13 to 17% and 8% with it off.
+The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on; there the two texts also accept different numbers of drafts.
 
-**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the 5 to 17% lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
+Without drafting (main 607418b74, `HF2Q_QWEN_SPECULATION=off`, so that no text is copied from the conversation either; runs in the order off, on, on, off; two prompts with one agent and four with four, each twice per run, 300 tokens at most; every log counts 0 drafted and 0 copied tokens):
+
+| | Without `--glp` | With `--glp` | Writing speed |
+|---|---|---|---|
+| One agent, mean time per token | 8.02 ms | 9.42 ms | 15% lower |
+| One agent, median step | 8.00 ms | 9.41 ms | 15% lower |
+| Four agents, mean time per token of each | 12.14 ms | 13.05 ms | 7% lower |
+| Four agents, median step | 12.08 ms | 12.97 ms | 7% lower |
+
+These replace the earlier 13 to 17% and 8%, which were measured without a drafter but still with copied text.
+
+**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
@@ -3935,6 +3948,19 @@ Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abl
 | Thinking on, 4 agents | 4 of 4 | 187 s | 0 of 61 |
 
 No reasoning appeared as answer text. One answer looped inside its thinking to the 8,192-token limit, at temperature 0. Steering costs about 3% decode speed (119.5 against 123.5 tokens/s, median of six answers). The repository is gated: without an accepted licence and a login, bare `--glp` stops and says how to get access.
+
+Gemma 4 in the longer omp task (2026-12-24, same file, thinking off, six turns, four agents per run). The code and all tool calls were right in every run. The runs that fail do so in turn 5, which asks the agent to report the word in a file and also to answer with exactly one given line:
+
+| Strength | Agents passed | Agents with extra answer text |
+|---|---|---|
+| No GLP | 16 of 16 | 1 of 16 |
+| 0.25 | 10 of 12 | 9 of 12 |
+| 0.375 | 11 of 12 | 11 of 12 |
+| 0.5, the file's own | 13 of 16 | 14 of 16 |
+
+With thinking on at 0.5, one agent of one and four of four passed. Of the six failures, three gave only the word and three gave the line and then the word. The extra text is nearly always the word before the line, which passes. Eight recorded turn-5 requests were replayed at each strength. Without GLP the first token of the answer is the word with a probability of 0 to 94%, depending on the conversation; at 0.25 and 0.375 it is 70 to 99%, at 0.5 it is 38 to 99.9%. So the plain model is undecided there and the file moves it to the word, already at the lowest strength tried. These numbers give no reason for a strength below the file's own.
+
+The steering itself is what the file's formula gives. On layers 3 to 29, 3,375 rows of hf2q's states before and after steering were compared with the formula computed outside hf2q: the largest relative difference is 2.3e-7. The rows come from prompt reading, single and in a block, and from writing for one agent and for four together. A control at 0.9 of the dose differs in all but 24 rows, where the steering is too small to see.
 
 Repository ownership: hf2q.
 

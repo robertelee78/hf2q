@@ -47,6 +47,19 @@ writes its own id into the header. Tensors are therefore compared one by one.
 No record shows which binary wrote the measured `q8_0` file. The second Mac's
 conversion, from a recorded commit and binary, equals it in all 1,246 tensors.
 
+Two public files serve as a comparison in section 5:
+
+| File | Revision | Member | Bytes | SHA-256 |
+|---|---|---|---:|---|
+| `unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_XL | `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | 00001-of-00002 | 24,719,106,144 | `df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6` |
+| | | 00002-of-00002 | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| `ggml-org/Qwen4-35B-A3B-GGUF`, Q4_K_M | `3491e7cd686ae33d406931faf76db98fc6cb9c06` | 00001-of-00003 | 10,948,032 | `3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c` |
+| | | 00002-of-00003 | 27,989,660,224 | `5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634` |
+| | | 00003-of-00003 | 4,897,230,240 | `70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7` |
+
+Their SHA-256 values are the names under which the Hugging Face cache stores them;
+they were not computed again for this note.
+
 ## 2. Conversion
 
 ```sh
@@ -77,7 +90,7 @@ in a real payload and named its exact place
 
 **Nine values cannot be read back.** The layout that other engines read stores a
 norm weight `w` as F32 `1 + w`. For nine very small weights that sum has too few
-digits left. The stored value is the correctly rounded sum in all nine.
+digits left: F32 holds about seven, and 1.00000281632 becomes 1.00000286. The stored value is the correctly rounded sum in all nine.
 
 | Tensor | Index | Source `w` (BF16) | Stored `1 + w` (F32) | Read back (BF16) | Rounding |
 |---|---:|---|---|---|---:|
@@ -91,8 +104,12 @@ digits left. The stored value is the correctly rounded sum in all nine.
 | `blk.36.hc_ffn_norm.weight` | 2678 | -2.83122e-06 (`0xb63e`) | 0.999997139 (`0x3f7fffd0`) | -2.86102e-06 (`0xb640`) | 3.0e-08 |
 | `blk.37.hc_attn_norm.weight` | 2931 | 1.09076e-05 (`0x3737`) | 1.00001097 (`0x3f80005c`) | 1.09673e-05 (`0x3738`) | 6.0e-08 |
 
-For a user this has no visible effect: the model multiplies by a number near 1
-that is off by at most 0.00000006. The same nine are stored in `bf16`, `q8_0`
+This is neither quantization nor a conversion fault. The reference model computes
+the same sum, `1 + weight.float()`, with the same rounding each time it runs (see
+`adr069-qwen4-graph-contract.md`), so the file holds the number that the reference
+multiplies by. Only the original `w` can no longer be recovered; the sum is off by
+at most 0.00000006. The owner accepted the nine values as listed on 2026-12-24,
+without a separate exact file. The same nine are stored in `bf16`, `q8_0`
 and `q4_k_m`. `convert` names their tensors.
 
 **Two values differ from an exact calculation but read back exactly.** The
@@ -135,26 +152,36 @@ llama-perplexity -m FILE     -f TEXT -c 2048 --chunks 16 -ngl 999 --kl-divergenc
 16 passages of 2,048 tokens. Text SHA-256
 `ffbe07d5481d0ce515a5897f9f33c5891f988355bdffe76ae1620a2594fb6f88`, stored
 reference SHA-256
-`324179fc28e2de73f71483c5e3fd375b3ec93fd47f2ff303b966d8812a9c1eda`. All rows are
-from one session on 2026-12-24.
+`324179fc28e2de73f71483c5e3fd375b3ec93fd47f2ff303b966d8812a9c1eda`. The runs are
+from two sessions on 2026-12-24. The second one ran the public files, wrote the
+same reference again, byte for byte, and repeated `q8_0` and `q4_k_m` with the
+same figures. "99.9 %" is the KL that 99.9 % of the tokens stay below.
 
-| Run | Mean KL | Worst KL | Same best token | Perplexity |
-|---|---:|---:|---:|---:|
-| **Limit** | **0.0151** | none | **94.85 %** | **3.4055** |
-| Lossless, repeated twice | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 128 | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 2048 | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 32 | 0.004413 | 0.8488 | 97.929 % | 3.3711 |
-| Lossless, flash attention off, twice | 0.005049 | 0.5447 | 97.849 % | 3.3745 |
-| `q8_0` | 0.009421 | 2.2247 | 96.823 % | 3.3755 |
-| `q4_k_m` | 0.013442 | 2.0707 | 96.035 % | 3.3741 |
-| `q4_k_m`, first recipe | **0.022777, missed** | 3.6799 | **94.685 %, missed** | 3.3821 |
+| Run | Mean KL | KL, 99.9 % | Largest KL | Same best token | Perplexity |
+|---|---:|---:|---:|---:|---:|
+| **Limit** | **0.0151** | **0.60** | none | **94.85 %** | **3.4055** |
+| Lossless, repeated twice | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 128 | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 2048 | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 32 | 0.004413 | 0.1459 | 0.8488 | 97.929 % | 3.3711 |
+| Lossless, flash attention off, twice | 0.005049 | 0.1781 | 0.5447 | 97.849 % | 3.3745 |
+| `q8_0` | 0.009421 | 0.3056 | 2.2247 | 96.823 % | 3.3755 |
+| `q4_k_m` | 0.013442 | 0.4158 | 2.0707 | 96.035 % | 3.3741 |
+| `q4_k_m`, first recipe | **0.022777, missed** | **0.6315, missed** | 3.6799 | **94.685 %, missed** | 3.3821 |
+| Unsloth UD-Q4_K_XL, for comparison | 0.017724 | 0.5986 | 2.2648 | 95.430 % | 3.3873 |
+| ggml-org Q4_K_M, for comparison | 0.022687 | 0.6836 | 2.4420 | 94.666 % | 3.3826 |
 
+- Our `q8_0` and `q4_k_m` are within all four limits, and closer to the lossless
+  file than both public Q4 files in every column. The limits are for our own files;
+  the public ones are not judged by them. By the same figures Unsloth's file would
+  be over the mean KL, and ggml-org's over everything but the perplexity.
 - Repeats give the same figures, digit for digit. What varies is the path through
   the engine: another attention kernel or a very small batch moves the lossless
   file by a mean KL of 0.004 to 0.005 and changes about 2 % of the best tokens.
 - `q8_0` is at about twice that ordinary variation, `q4_k_m` at under three times.
-- The worst KL has no limit and is higher for both files than in any control.
+- The single largest KL is reported without a limit. It is mostly chance: on another
+  text the lossless file reached 3.94 against itself with flash attention off. On
+  this text it is higher for every quantized file than in any control.
 - **Two perplexities for the lossless file.** 3.3718 is computed from the full
   output. 3.3705 is computed from the stored reference, which keeps
   log-probabilities in 16-bit steps and cuts off everything more than 16 below
@@ -162,14 +189,22 @@ from one session on 2026-12-24.
   above 3.3718. With 3.3705 it would be 3.4042, and every file here stays below
   that too.
 
-**Where the limits come from.** The controls ran on 2026-12-23 at 16:45 to 16:47.
-The limits were written down at 16:48: three times the largest control mean,
+**Where the limits come from.** The owner set all four on 2026-12-24
+([decision](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8058941364)).
+
+The first three are older. Their controls ran on 2026-12-23 at 16:45 to 16:47.
+They were written down at 16:48: three times the largest control mean,
 three points below the lowest control and 1 % above the perplexity. `q8_0` and
 the first `q4_k_m` ran at 22:21. The factors are judgement, not statistics, and
 they were chosen when results of the same files on another text were known; that
-text predicted that the first `q4_k_m` would miss. The limits were not changed
+text predicted that the first `q4_k_m` would miss. They were not changed
 afterwards. The batch-32 control is new and would not have changed them. The new
-recipe was chosen on other text and then run once on this one.
+recipe was chosen on other text and first run on this one with the limits fixed.
+
+The fourth, 0.60 for the 99.9th percentile, is new. The owner asked for a limit on
+the worst case. It is the figure of the better of the two public Q4 files on this
+text, rounded. **The results of all files here were known when it was chosen**, and
+it does not come from the controls.
 
 ## 6. Loss of the draft layer
 
@@ -216,7 +251,7 @@ total. One agent writes no slower.
 ## 8. Limits of this evidence
 
 - The loss was measured on one text of 32,768 tokens, in llama.cpp and not in hf2q.
-- The limits still need the owner's decision. The first recipe stays recorded as
-  not passed.
+- One of the four limits was chosen after the results were known. The first recipe
+  stays recorded as not passed.
 - The readers, the byte comparison and the request script are not in the
   repository. The commands above and the hashes are.

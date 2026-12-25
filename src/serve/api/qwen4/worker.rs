@@ -31,6 +31,8 @@ pub(super) struct Lane<'d> {
     pub conversations: Conversations,
     pub vision: Vision<'d>,
     pub pending: usize,
+    /// Propose what followed the same tokens earlier in the conversation.
+    pub copies: bool,
 }
 
 /// Where one request stands in its slot.
@@ -71,6 +73,7 @@ impl<'d> Lane<'d> {
             conversations: Conversations::new(runtime, source.descriptor())?,
             vision: Vision::new(source.files().projector()),
             pending: runtime.pending,
+            copies: source.files().drafting(),
         };
         lane.warm(runtime.context, shutdown)
             .context("the first Qwen4 windows failed on this GPU")?;
