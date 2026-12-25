@@ -1,5 +1,6 @@
 //! Descriptor-relative, no-follow filesystem operations shared by resolver and publisher.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -45,6 +46,12 @@ impl Identity {
             && self.mode == other.mode
     }
 }
+
+/// macOS writes `._NAME` beside `NAME` on a disk that cannot store extended
+/// attributes. The file begins with the AppleDouble magic and is small.
+pub(crate) const APPLE_DOUBLE_PREFIX: &str = "._";
+pub(crate) const APPLE_DOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+pub(crate) const MAX_APPLE_DOUBLE_BYTES: u64 = 1 << 20;
 
 pub(crate) struct Directory {
     pub(crate) file: File,
@@ -266,6 +273,69 @@ impl Directory {
         }
         self.validate_root()?;
         Ok(names)
+    }
+
+    /// The names in this directory that macOS wrote itself beside an entry of
+    /// ours, not members of anything hf2q made.
+    ///
+    /// A disk without extended attributes, such as the exFAT of many external
+    /// drives, cannot store an attribute like `com.apple.provenance`, which
+    /// macOS attaches to files as they are created. It puts the attribute in a
+    /// companion file named `._NAME` instead, 4 KiB and beginning with the
+    /// AppleDouble magic, beside files, directories and lock files alike, and
+    /// it may appear at any moment after its partner. hf2q accepts such a name
+    /// only when all of that holds: the partner `NAME` exists in this same
+    /// directory, and the companion is a small regular file that begins with
+    /// the magic. Anything else unlisted is still refused.
+    pub(crate) fn apple_double_companions(
+        &self,
+        names: &[String],
+    ) -> Result<HashSet<String>, SplitArtifactError> {
+        let present: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut companions = HashSet::new();
+        for name in names {
+            let Some(partner) = name.strip_prefix(APPLE_DOUBLE_PREFIX) else {
+                continue;
+            };
+            if partner.is_empty() || !present.contains(partner) {
+                continue;
+            }
+            let Ok(mut file) = self.open_file(name) else {
+                continue;
+            };
+            if file.identity.bytes > MAX_APPLE_DOUBLE_BYTES {
+                continue;
+            }
+            let mut magic = [0_u8; 4];
+            if std::io::Read::read_exact(&mut file.file, &mut magic).is_ok()
+                && magic == APPLE_DOUBLE_MAGIC
+            {
+                companions.insert(name.clone());
+            }
+        }
+        Ok(companions)
+    }
+
+    /// Remove the companion macOS wrote beside a name of ours, if one is still
+    /// there. Called after the partner has been removed, so the partner test
+    /// cannot apply any more; the magic and the bound size are what identify it,
+    /// and the caller has just proved the partner was ours. macOS usually takes
+    /// the companion away with its partner, so finding none is the normal case
+    /// and not an error.
+    pub(crate) fn unlink_apple_double(&self, partner: &str) -> Result<(), SplitArtifactError> {
+        let name = format!("{APPLE_DOUBLE_PREFIX}{partner}");
+        let Ok(mut file) = self.open_file(&name) else {
+            return Ok(());
+        };
+        if file.identity.bytes > MAX_APPLE_DOUBLE_BYTES {
+            return Ok(());
+        }
+        let mut magic = [0_u8; 4];
+        if std::io::Read::read_exact(&mut file.file, &mut magic).is_err() || magic != APPLE_DOUBLE_MAGIC
+        {
+            return Ok(());
+        }
+        self.unlink_file(&file)
     }
 
     pub(crate) fn unlink_file(&self, file: &OpenedFile) -> Result<(), SplitArtifactError> {

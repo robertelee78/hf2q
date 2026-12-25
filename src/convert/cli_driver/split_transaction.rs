@@ -341,10 +341,29 @@ impl GenerationWorkspace {
             names.insert(SPLIT_CONVERSION_RECEIPT_FILE);
         }
         let actual = self.stage.names()?;
-        if actual.len() != names.len() || actual.iter().any(|name| !names.contains(name.as_str())) {
-            return Err(invalid(
-                "generation contains unlisted files (including converter lock leftovers)",
-            ));
+        // macOS writes a `._NAME` companion beside anything it creates on a
+        // disk that cannot store extended attributes; those belong to the
+        // filesystem, not to the generation, and may appear at any time.
+        let companions = self.stage.apple_double_companions(&actual)?;
+        if let Some(missing) = names.iter().find(|name| {
+            !actual.iter().any(|present| present == *name)
+        }) {
+            return Err(invalid(format!(
+                "generation is missing the listed file {missing}"
+            )));
+        }
+        let unlisted: Vec<&str> = actual
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !names.contains(name) && !companions.contains(*name))
+            .collect();
+        if !unlisted.is_empty() {
+            let named: Vec<&str> = unlisted.iter().copied().take(5).collect();
+            return Err(invalid(format!(
+                "generation contains {} file(s) that are not members of it: {}",
+                unlisted.len(),
+                named.join(", ")
+            )));
         }
         self.stage.sync()?;
         let publication = SplitBundlePublication {
@@ -536,7 +555,11 @@ fn prepare_output(parent: &Directory, output_name: &str) -> Result<Option<String
             let Ok(set) = logical.child(&name) else {
                 continue;
             };
-            if set.names()?.iter().any(|file| file.ends_with(".gguf")) {
+            if set
+                .names()?
+                .iter()
+                .any(|file| file.ends_with(".gguf") && !file.starts_with("._"))
+            {
                 finished.push(set.path.display().to_string());
             }
         }
@@ -582,10 +605,21 @@ fn remove_unfinished(parent: &Directory, output_name: &str) -> Result<()> {
 
 fn remove_files(logical: &Directory, set: &Directory) -> Result<()> {
     let mut kept = false;
-    for file in set.names()? {
+    let names = set.names()?;
+    // A `._NAME` companion macOS wrote beside one of our files is never counted
+    // as a file of the user's that must be kept. macOS usually removes it with
+    // its partner on these disks; where it does not, we remove it ourselves.
+    let companions = set.apple_double_companions(&names)?;
+    for file in names {
+        if companions.contains(&file) {
+            continue;
+        }
         // Links and directories do not open as a file, so they stay too.
         match set.open_file(&file).ok().filter(|_| written_by_hf2q(&file)) {
-            Some(file) => set.unlink_file(&file)?,
+            Some(opened) => {
+                set.unlink_file(&opened)?;
+                set.unlink_apple_double(&file)?;
+            }
             None => kept = true,
         }
     }

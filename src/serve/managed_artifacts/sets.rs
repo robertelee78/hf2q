@@ -705,16 +705,23 @@ pub(crate) fn list(cache_root: &Path, repository: Option<&str>) -> Result<Vec<Se
     let root = Arc::new(Directory::open_root(cache_root)?);
     let store = Arc::new(root.child(STORE)?);
     let mut entries = Vec::new();
-    for slug in store.names()? {
-        if requested_slug
-            .as_ref()
-            .is_some_and(|requested| requested != &slug)
+    let slugs = store.names()?;
+    // `._NAME` companions macOS wrote on a disk without extended attributes are
+    // not cache entries; everything else unexpected is still an error.
+    let slug_companions = store.apple_double_companions(&slugs)?;
+    for slug in slugs {
+        if slug_companions.contains(&slug)
+            || requested_slug
+                .as_ref()
+                .is_some_and(|requested| requested != &slug)
         {
             continue;
         }
         let repository = store::Repository::in_store(Arc::clone(&root), Arc::clone(&store), &slug)?;
-        for name in repository.directory.names()? {
-            if name.starts_with(".hf2q-set-") {
+        let names = repository.directory.names()?;
+        let companions = repository.directory.apple_double_companions(&names)?;
+        for name in names {
+            if name.starts_with(".hf2q-set-") || companions.contains(&name) {
                 continue;
             }
             let authority = repository.entry(&name)?;
@@ -794,8 +801,15 @@ fn clear_with_hook(
             .map(|member| leaf(member).to_owned())
             .chain([BINDING.to_owned(), verification::LOCK.to_owned()])
             .collect();
+        let present = directory.names()?;
+        let companions = directory.apple_double_companions(&present)?;
         anyhow::ensure!(
-            directory.names()?.into_iter().collect::<BTreeSet<_>>() == expected,
+            present
+                .iter()
+                .filter(|name| !companions.contains(*name))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                == expected,
             "refusing to clear set directory containing unrelated files"
         );
         for member in binding.members() {
@@ -814,9 +828,12 @@ fn clear_with_hook(
         proof_lock.validate_at(directory)?;
         for member in binding.members() {
             rustix::fs::unlinkat(&directory.file, leaf(member), rustix::fs::AtFlags::empty())?;
+            directory.unlink_apple_double(leaf(member))?;
         }
         directory.unlink_file(&binding_file)?;
+        directory.unlink_apple_double(BINDING)?;
         directory.unlink_file(&proof_lock)?;
+        directory.unlink_apple_double(verification::LOCK)?;
         entry
             .authority
             .repository
