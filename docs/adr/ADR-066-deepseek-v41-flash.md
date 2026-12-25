@@ -3899,6 +3899,17 @@ Without drafting (main 607418b74, `HF2Q_QWEN_SPECULATION=off`, so that no text i
 
 These replace the earlier 13 to 17% and 8%, which were measured without a drafter but still with copied text.
 
+Fewer steps (2026-12-25): for windows of few rows a file with one direction over the joined streams now adds one GPU step per steered layer instead of three. The step computes the coefficient; the joined step that starts the next layer adds the experts' output and subtracts. Other files, longer windows and GPUs that cannot run the joined steps keep the three. Per window, with one row and with four, `--glp` adds 39 steps and 39 barriers instead of 117 and 117. The steered states at all 39 layers have the same bits as before (3,198 states in windows of one row, 5,772 in windows of four), and the texts are the same with drafting on and off, for one agent, four agents and a long prompt.
+
+Cost on the same M5 Ultra and file, without drafting and copying (commit 2b8625837 against main 03f2cc45f; order off, before, after, after, before, off; mean time per token):
+
+| | Without `--glp` | Before | After | Writing speed, before and after |
+|---|---|---|---|---|
+| One agent | 6.52 ms | 7.73 ms | 7.50 ms | 16% and 13% lower |
+| Four agents, each | 10.15 ms | 11.14 ms | 10.85 ms | 9% and 6% lower |
+
+The one-agent time before is from the first of its two runs. The second rose from 7.77 to 8.37 ms during the run and is left out; with it the gain would look twice as large. The median steps give 13% and 7% after the change.
+
 **Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
