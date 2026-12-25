@@ -537,6 +537,17 @@ Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand
 
 No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
 
+Wrong scores on macOS 27.3: the kernel for global attention while reading gave wrong values on an M5 Max with macOS 27.3: about half of its output values in a stand-alone test, also without any history. It was right on an M5 Ultra with macOS 27.2.1. mlx-serve describes the likely cause (its commit 50a4a9e6): the compiler of macOS 27.3 makes wrong code when a branch stands around the elements of a cooperative tensor, even one that is never taken. The kernel had a separate path for keys past the last learned distance, and skipped rows that are not there while it read the elements. Now the elements are copied into ordinary variables before any decision and written without one, and the separate path is gone, because the mask covers those keys. Three other kernels had such a branch and are changed the same way as a precaution; they were right on macOS 27.3 before: the down product of the experts, the Q8_0 projections, and global attention while writing.
+
+| 512 positions against llama.cpp, mean KL and same top token | M5 Max, macOS 27.3, before | M5 Max, macOS 27.3, now | M5 Ultra, macOS 27.2.1, before and now |
+|---|---:|---:|---:|
+| code, 2K | 2.39788, 51.6% | 0.00431, 96.5% | 0.00431, 96.5% |
+| prose, 2K | 2.173, 54.3% | 0.00416, 97.5% | 0.00416, 97.5% |
+| code, 24K | 2.393, 54.7% | 0.00286, 99.4% | 0.00286, 99.4% |
+| prose, 24K | 2.714, 46.3% | 0.00396, 98.4% | 0.00396, 98.4% |
+
+In a stand-alone test of 37 cases both Macs give the same bits now, and 300 greedy tokens after 2,048 and after 10,240 tokens have the same scores bit by bit on both. On the Ultra global attention takes 2 to 7% less time than before. On the Max, while reading, it takes up to 14% more than the wrong kernel did (0.73 ms instead of 0.64 for 200 rows after 6,000), and 1 to 7% less while writing. The start-up check only asks where the registers' elements lie; it computes no product, so it did not notice.
+
 Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
 
 | Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
