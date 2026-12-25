@@ -163,6 +163,100 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
     for (uint i = 0; i < 4; ++i) state[base + i * 32] = packed_float4(s[i]);
 }
 
+// q4_scan for many rows, with the same bits. A lane holds 16 key dimensions of
+// one value column, so that a sum over 128 dimensions takes three exchanges
+// between lanes, not five for each of four columns. simd_sum adds lanes 0+1,
+// 2+3, then pairs of pairs; the same tree is kept here, its first half inside
+// the lane. The eight SIMD groups share what STEPS steps need and read it for
+// the next ones while the present ones run, so that no step waits for memory.
+#define LOOP _Pragma("clang loop unroll(full)")
+kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *qkv [[buffer(1)]],
+                         device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
+                         device const float *initial [[buffer(4)]], device float *state [[buffer(5)]],
+                         device float *out [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint GROUPS = 8, STEPS = 16, OWN = STEPS / GROUPS;
+    threadgroup float ks[STEPS][8][4][4], qs[STEPS][8][4][4], vs[STEPS][32], ds[STEPS], bs[STEPS];
+    const uint head = g.y, seg = lane % 8, col = (g.x * GROUPS + sg) * 4 + lane / 8;
+    float4 s[4], nq[OWN], nk[OWN];
+    float nv[OWN], nd[OWN], nb[OWN];
+    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j)
+        s[i][j] = p.b ? initial[(head * 128 + (seg * 4 + j) * 4 + i) * 128 + col] : 0.0f;
+    auto fetch = [&](uint t0) {
+        LOOP for (uint o = 0; o < OWN; ++o) {
+            const uint r = sg + o * GROUPS;
+            if (t0 + r >= p.rows) continue;
+            const uint at = (t0 + r) * 8192 + (head % 16) * 128 + lane * 4;
+            float4 q = float4(qkv[at], qkv[at + 1], qkv[at + 2], qkv[at + 3]);
+            float4 k = float4(qkv[at + 2048], qkv[at + 2049], qkv[at + 2050], qkv[at + 2051]);
+            float2 m = rsqrt(simd_sum(float2(dot(q, q), dot(k, k))) + 1e-6f);
+            nq[o] = q * (m.x * 0.08838834764831845f);
+            nk[o] = k * m.y;
+            nv[o] = qkv[(t0 + r) * 8192 + 4096 + head * 128 + g.x * 32 + lane];
+            nd[o] = decay[(t0 + r) * 32 + head];
+            nb[o] = beta[(t0 + r) * 32 + head];
+        }
+    };
+    fetch(0);
+    for (uint t0 = 0; t0 < p.rows; t0 += STEPS) {
+        const uint n = min(STEPS, p.rows - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        LOOP for (uint o = 0; o < OWN; ++o) {
+            const uint r = sg + o * GROUPS;
+            if (r >= n) continue;
+            vs[r][lane] = nv[o];
+            if (lane == 0) {
+                ds[r] = nd[o];
+                bs[r] = nb[o];
+            }
+            LOOP for (uint i = 0; i < 4; ++i) {
+                qs[r][lane / 4][i][lane % 4] = nq[o][i];
+                ks[r][lane / 4][i][lane % 4] = nk[o][i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        fetch(t0 + STEPS);
+        float y[8] = {};
+        LOOP for (uint r = 0; r < STEPS; ++r) {
+            if (r < n) {
+                #pragma METAL fp math_mode(safe)
+                const float d = ds[r], b = bs[r];
+                float4 k[4], q[4];
+                LOOP for (uint i = 0; i < 4; ++i) {
+                    k[i] = *reinterpret_cast<threadgroup const float4 *>(&ks[r][seg][i][0]);
+                    q[i] = *reinterpret_cast<threadgroup const float4 *>(&qs[r][seg][i][0]);
+                }
+                LOOP for (uint i = 0; i < 4; ++i) s[i] *= d;
+                float4 pred = k[0] * s[0];
+                LOOP for (uint i = 1; i < 4; ++i) pred = fma(k[i], s[i], pred);
+                float2 h = pred.xz + pred.yw;
+                float v = h.x + h.y;
+                v += simd_shuffle_xor(v, 1);
+                v += simd_shuffle_xor(v, 2);
+                v += simd_shuffle_xor(v, 4);
+                const float delta = vs[r][col % 32] - v;
+                LOOP for (uint i = 0; i < 4; ++i) s[i] = fma(k[i] * b, float4(delta), s[i]);
+                float4 z = q[0] * s[0];
+                LOOP for (uint i = 1; i < 4; ++i) z = fma(q[i], s[i], z);
+                h = z.xz + z.yw;
+                y[r % 8] = h.x + h.y;
+            }
+            if (r % 8 == 7) {
+                // Eight steps are added up together; lane "seg" ends with one of them.
+                float a[4], c[2];
+                const bool b0 = seg & 1, b1 = seg & 2, b2 = seg & 4;
+                LOOP for (uint i = 0; i < 4; ++i) a[i] = (b0 ? y[i + 4] : y[i]) + simd_shuffle_xor(b0 ? y[i] : y[i + 4], 1);
+                LOOP for (uint i = 0; i < 2; ++i) c[i] = (b1 ? a[i + 2] : a[i]) + simd_shuffle_xor(b1 ? a[i] : a[i + 2], 2);
+                const float e = (b2 ? c[1] : c[0]) + simd_shuffle_xor(b2 ? c[0] : c[1], 4);
+                const uint step = r - 7 + 4 * b0 + 2 * b1 + b2;
+                if (step < n && !p.a) out[((t0 + step) * 32 + head) * 128 + col] = e;
+            }
+        }
+    }
+    for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j)
+        state[(head * 128 + (seg * 4 + j) * 4 + i) * 128 + col] = s[i][j];
+}
+
 // Below every score. The compiler may assume that nothing is infinite, and
 // differences of this stay finite.
 constant float LOWEST = -FLT_MAX / 4;

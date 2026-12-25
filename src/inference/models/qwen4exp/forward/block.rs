@@ -583,8 +583,10 @@ impl Run<'_, '_, '_> {
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
+        // Written for the GPUs that have matrix units; no other was measured.
+        let wide = self.pass.tensor() && rows > SMALL;
         self.pass.run(
-            "q4_scan",
+            if wide { "q4_scan_wide" } else { "q4_scan" },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
             &[
                 (1, qkv, span.start * 8192),
@@ -594,7 +596,7 @@ impl Run<'_, '_, '_> {
                 (5, state, 0),
                 (6, &self.s.b["core"], span.start * 4096),
             ],
-            Size::Groups(8, 32, 128),
+            if wide { Size::Groups(4, 32, 256) } else { Size::Groups(8, 32, 128) },
         )
     }
 
