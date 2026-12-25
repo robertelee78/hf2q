@@ -239,6 +239,12 @@ Owner amendment (2026-12-24), limits and rounded values. The [decision](https://
 - The first three were written down after the control runs and before `q8_0` and the first `q4_k_m` were run on this text. The fourth was added at the owner's request for a limit on the worst case. It is the figure of the better public file, and the results were known when it was chosen. The largest single KL is reported without a limit.
 - **Nine norm values.** The shared layout stores a norm weight `w` as F32 `1 + w`, and for nine of 56,823,261,843 values the source value cannot be recovered from that. The reference model computes the same rounded sum when it runs. The nine are accepted as listed, and no separate exact control file is required.
 
+Amendment (2026-12-25), confirmation and use. Details, failures and the omp record are in the evidence note, sections 5, 7 and 8.
+
+- **Second text.** Rules, text and order were posted before the runs. `q8_0` and `q4_k_m` met all four limits that the rules gave for it. The owner's fixed limits belong to the first text; on this harder one `q4_k_m` would miss three of them.
+- **Openings that ask for no tool.** The same request with 100 different first lines and names, in three readings (hf2q in a diagnosis build, llama.cpp with and without flash attention): `q4_k_m` called a tool in 9 of 300, Unsloth's UD-Q4_K_XL in 22, our first recipe in none, the lossless file in none of 287. The rule, fixed before, was to be no worse than Unsloth's file. The 100 prompts share their first 1,762 tokens and most of the later text, so the counts are less certain than their number suggests. The cause of the wrong tool calls is not established. An earlier verdict from 100 prompts that shared nearly all of their text is withdrawn.
+- **omp release check.** `q8_0` and the lossless file passed. `q4_k_m` failed its first recorded run in such an opening. Under a rule fixed afterwards and before the next run, it then passed with five of five beginnings.
+
 ## N. Native primitives and loading
 
 ### N1. Provide QSA index and sparse attention primitives
