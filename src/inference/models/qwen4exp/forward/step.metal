@@ -177,6 +177,43 @@ template [[host_name("q4_down_bf16")]] kernel DownKernel q4_down<Bf16>;
 template [[host_name("q4_up_q8")]] kernel UpKernel q4_up<Q8>;
 template [[host_name("q4_up_bf16")]] kernel UpKernel q4_up<Bf16>;
 
+// out[R, a] = x[R, b] * w. One SIMD group per output, which reads its weights
+// once for all rows. A row's sum does not depend on R. The number of rows is
+// compiled in: with a loop to p.rows, four rows took 40% longer.
+template <uint R>
+kernel void q4_product_q8(constant Params &p [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                          device const float4 *x [[buffer(2)]], device float *out [[buffer(3)]],
+                          uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    uint i = g * 2 + sg;
+    if (i >= p.a) return;
+    device const uchar *row = w + ulong(i) * Q8::bytes(p.b);
+    float y[R] = {};
+    for (uint k = lane * 8; k < p.b; k += 256) {
+        device const uchar *block = row + Q8::bytes(k);
+        device const packed_char4 *q = reinterpret_cast<device const packed_char4 *>(block + 2 + k % 32);
+        float d = float(*reinterpret_cast<device const half *>(block));
+        float4 q0 = float4(char4(q[0])), q1 = float4(char4(q[1]));
+        for (uint r = 0; r < R; ++r) {
+            device const float4 *v = x + (r * p.b + k) / 4;
+            y[r] += d * (dot(q0, v[0]) + dot(q1, v[1]));
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        float sum = simd_sum(y[r]);
+        if (lane == 0) out[r * p.a + i] = sum;
+    }
+}
+typedef decltype(q4_product_q8<1>) ProductKernel;
+template [[host_name("q4_product_q8_1")]] kernel ProductKernel q4_product_q8<1>;
+template [[host_name("q4_product_q8_2")]] kernel ProductKernel q4_product_q8<2>;
+template [[host_name("q4_product_q8_3")]] kernel ProductKernel q4_product_q8<3>;
+template [[host_name("q4_product_q8_4")]] kernel ProductKernel q4_product_q8<4>;
+template [[host_name("q4_product_q8_5")]] kernel ProductKernel q4_product_q8<5>;
+template [[host_name("q4_product_q8_6")]] kernel ProductKernel q4_product_q8<6>;
+template [[host_name("q4_product_q8_7")]] kernel ProductKernel q4_product_q8<7>;
+template [[host_name("q4_product_q8_8")]] kernel ProductKernel q4_product_q8<8>;
+
 // Below every score, as in graph.metal.
 constant float LOWEST = -FLT_MAX / 4;
 
