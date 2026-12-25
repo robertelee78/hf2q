@@ -150,12 +150,6 @@ impl Target<'_> {
         self.begin_tile(space, keys, false)
     }
 
-    /// Whether the tile under way is one that others must not wait for.
-    pub(crate) fn reads_alone(&self) -> bool {
-        let tile = self.tile.as_ref();
-        tile.is_some_and(|tile| tile.space.write.live.shape()[0] > self.prompt_rows)
-    }
-
     fn space(&mut self, n: usize) -> Result<Box<Space>> {
         let kept = self.space.take();
         match kept.filter(|space| space.write.live.shape()[0] == n) {

@@ -571,8 +571,8 @@ pub(super) fn reserve_public(
                 // round differently, so neither route may resume the other's.
                 arithmetic: match plan.reading {
                     Reading::Narrow => "inkling2-public-gguf-v3",
-                    Reading::Wide => "inkling2-public-gguf-v3-wide-tiles",
-                    Reading::Tiles => "inkling2-public-gguf-v4-wide-tiles",
+                    Reading::Wide => "inkling2-public-gguf-v4-wide",
+                    Reading::Tiles => "inkling2-public-gguf-v5-wide-tiles",
                 },
                 qualified: false,
                 swap_warned: Cell::new(false),
