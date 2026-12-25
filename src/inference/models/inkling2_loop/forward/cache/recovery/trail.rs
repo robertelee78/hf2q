@@ -97,23 +97,27 @@ impl Turn<'_, '_> {
         Anchor::capture(self.target, usize::MAX, self.fresh.take())
     }
 
+    /// Whether the border at the start of `near` is the last one before one of
+    /// the distances `INSIDE`.
+    pub(super) fn wanted_inside(&self, near: std::ops::Range<usize>) -> bool {
+        let passed = INSIDE.iter().filter_map(|d| self.receipt.prompt.checked_sub(*d));
+        near.start >= RINGS && passed.into_iter().any(|p| near.contains(&p))
+    }
+
     /// Keep the last borders of a long read before the distances `INSIDE`.
     /// They count only when the turn does. The rings must be full, so that no
     /// later position takes more, and the end of the prompt needs a place too.
     pub(super) fn mark_inside(&mut self) -> Result<()> {
         let (at, end) = (self.target.cursor, self.receipt.prompt);
-        let next = at + self.target.prefill_rows();
-        let wanted = |at: usize, next: usize| {
-            let passed = INSIDE.iter().filter_map(|d| end.checked_sub(*d));
-            at >= RINGS && passed.into_iter().any(|p| (at..next).contains(&p))
-        };
-        if at > self.receipt.cached && wanted(at, next) && self.room()? > 1 {
+        let step = self.target.prefill_rows();
+        let next = at + self.target.tile_rows;
+        if at > self.receipt.cached && self.wanted_inside(at..at + step) && self.room()? > 1 {
             let point = self.mark(STEP)?;
             self.points.extend(point);
         }
         // The end of a long read is kept as well.
         let long = end >= self.receipt.cached + STEP && end >= RINGS;
-        let soon = wanted(next, next + self.target.prefill_rows()) || (next >= end && long);
+        let soon = self.wanted_inside(next..next + step) || (next >= end && long);
         if self.session.is_some() && soon {
             let bytes = Anchor::extent(self.target, next.min(end))?;
             self.fresh.get_or_insert_with(|| Fresh::start(bytes));

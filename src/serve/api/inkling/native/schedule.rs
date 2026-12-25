@@ -45,6 +45,8 @@ struct Active<'v> {
     cached: usize,
     publish: bool,
     pending: bool,
+    /// Another conversation came during a wide tile of this one.
+    shared: bool,
     next: Option<u32>,
     /// Guessed tokens after `next`.
     draft: Vec<u32>,
@@ -368,6 +370,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 cached,
                 publish: false,
                 pending: false,
+                shared: false,
                 next: None,
                 draft: Vec::new(),
                 draft_accepted: 0,
@@ -419,6 +422,16 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             a.handle == handle && a.decode.is_none(),
             "stale Inkling turn"
         );
+        // The other lanes only: this one is taken.
+        let alone = self.lanes.iter().all(|lane| lane.active.is_none());
+        if !alone && a.pending && execution.target().reads_alone() {
+            // The visits of such a tile would hold up whoever came. It is read
+            // again in shorter ones, as is the rest of this prompt: arrivals
+            // one after the other must not cost it a tile each.
+            execution.target().cancel_row()?;
+            a.pending = false;
+            a.shared = true;
+        }
         let before = execution.target().position();
         let next = a.images.iter().position(|s| before < s.start + s.tokens);
         let span = next.map(|i| a.images[i]);
@@ -469,7 +482,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
-                    execution.before_text()?;
+                    execution.before_text(alone && !a.shared)?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;

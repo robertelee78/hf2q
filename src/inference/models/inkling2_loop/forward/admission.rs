@@ -511,7 +511,7 @@ pub(super) fn reserve_public(
             let mut drafter_constraint = None;
             if preflight.drafter.is_some() {
                 let projector = projector.filter(|_| selected_projector);
-                let rows = (plan.reading != Reading::Narrow).then_some(plan.prompt_rows);
+                let rows = (plan.reading != Reading::Narrow).then_some(plan.widest_rows);
                 let shortest = plan.capacity.min(priority);
                 let least = build(projector, rows, preflight.drafter, shortest, plan.slots)?;
                 match check(&least) {

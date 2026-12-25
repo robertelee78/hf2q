@@ -28,8 +28,9 @@ pub(super) struct Space {
     saved: Vec<u16>,
 }
 
-/// Width of a raw key, value and both writers of one row.
-const TRAIL: usize = 2 * (1024 + WIDTH);
+/// What one row leaves: its key and value for the ring, then the raw key,
+/// value and both writers.
+const TRAIL: usize = sequence::RING + 2 * (1024 + WIDTH);
 
 impl Space {
     fn new(d: &MlxDevice, n: usize, reading: Reading, slots: usize) -> Result<Self> {
@@ -58,11 +59,14 @@ impl Target<'_> {
     pub(crate) const PREFILL_ROWS: usize = 128;
 
     /// Tiles for the wide kernels, best first; admission takes the first that
-    /// fits. The undo record of a tile holds one row for each slot of the
-    /// local history, so 1024 is the limit.
-    pub(super) const WIDE_ROWS: [usize; 4] = [1024, 512, 256, Self::PREFILL_ROWS];
+    /// fits. The first is only for a conversation that nobody waits for.
+    pub(super) const WIDE_ROWS: [usize; 5] = [2048, 1024, 512, 256, Self::PREFILL_ROWS];
+    /// The most rows of a tile while other conversations are at work: they
+    /// wait for whole visits.
+    pub(super) const SHARED_ROWS: usize = 1024;
 
-    /// The most prompt tokens one tile of this target can hold.
+    /// The most prompt tokens of a tile while other conversations are at work.
+    /// Positions are saved at multiples of it.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
     }
@@ -73,7 +77,7 @@ impl Target<'_> {
 
     fn tile_width(&self, available: usize) -> usize {
         if self.reading != Reading::Narrow {
-            return available.min(self.prompt_rows);
+            return available.min(self.tile_rows);
         }
         let blocks = self.cursor / 1024 + 1;
         available
@@ -88,6 +92,7 @@ impl Target<'_> {
             "invalid Inkling prompt extent"
         );
         let n = self.tile_width(remaining.len());
+        self.tile_rows = self.prompt_rows;
         let emit = final_span && n == remaining.len();
         if n == 1 {
             return self.begin_row(remaining[0], emit);
@@ -145,6 +150,12 @@ impl Target<'_> {
         self.begin_tile(space, keys, false)
     }
 
+    /// Whether the tile under way is one that others must not wait for.
+    pub(crate) fn reads_alone(&self) -> bool {
+        let tile = self.tile.as_ref();
+        tile.is_some_and(|tile| tile.space.write.live.shape()[0] > self.prompt_rows)
+    }
+
     fn space(&mut self, n: usize) -> Result<Box<Space>> {
         let kept = self.space.take();
         match kept.filter(|space| space.write.live.shape()[0] == n) {
@@ -186,7 +197,8 @@ impl Tile {
     pub(super) fn cancel(self, t: &mut Target<'_>) -> Result<()> {
         self.span.abort(t)?;
         t.rewind_drafts();
-        Ok(())
+        // Its last visit may have left a flag for rows that are gone now.
+        draft::cache::clear_tile(t)
     }
 
     pub(super) fn resume(

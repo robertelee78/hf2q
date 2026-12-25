@@ -471,3 +471,12 @@ kernel void inkling_tile_trail(
     const uint from = p.query * width + at % width;
     dest[i] = bfloat(at < width ? (kv ? key : attention)[from] : (kv ? value : experts)[from]);
 }
+
+// The key and value of row `query`, one after the other.
+kernel void inkling_tile_ring(
+        constant InkRows &p [[buffer(0)]],
+        device const bfloat *key [[buffer(1)]], device const bfloat *value [[buffer(2)]],
+        device bfloat *dest [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= 2 * p.width) return;
+    dest[i] = (i < p.width ? key : value)[p.query * p.width + i % p.width];
+}

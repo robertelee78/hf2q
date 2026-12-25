@@ -86,6 +86,9 @@ pub struct Target<'a> {
     // Prompt tiles use the tensor attention.
     reading: Reading,
     prompt_rows: usize,
+    // Of the next text tile, and the most that memory is reserved for.
+    tile_rows: usize,
+    widest_rows: usize,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -273,9 +276,12 @@ impl<'a> Target<'a> {
         let plan = pool.plan();
         let reading = plan.map_or(Reading::Narrow, |plan| plan.reading);
         let prompt_rows = plan.map_or(Self::PREFILL_ROWS, |plan| plan.prompt_rows);
+        let widest_rows = plan.map_or(prompt_rows, |plan| plan.widest_rows);
         Ok(Self {
             reading,
             prompt_rows,
+            tile_rows: prompt_rows,
+            widest_rows,
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,
             slots,

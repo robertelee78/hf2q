@@ -655,6 +655,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         mut self,
         generated: Option<&[u32]>,
     ) -> Result<(&'a mut Target<'d>, &'a mut Recovery)> {
+        self.target.space = None;
         if let Some(ids) = generated {
             self.publish(ids)?;
         }
@@ -692,19 +693,32 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// that this message can be changed. The end of the prompt and its journals
     /// must still fit beside it. An earlier turn has left such a position
     /// already, unless much of the conversation is read new. A long read keeps
-    /// more borders on its way.
-    pub(crate) fn before_text(&mut self) -> Result<()> {
+    /// more borders on its way. `alone`: nobody waits for the next tile, so it
+    /// may be a wide one, unless that passes a border to keep.
+    pub(crate) fn before_text(&mut self, alone: bool) -> Result<()> {
         let at = self.target.cursor;
+        let step = self.target.prefill_rows();
+        if alone && !self.keeps(at + step) {
+            self.target.tile_rows = self.target.widest_rows;
+        }
         if self.media.iter().any(|image| image.cuts(at)) {
             return Ok(());
         }
-        let near = at..at + self.target.prefill_rows();
+        let near = at..at + step;
         if at >= self.receipt.cached + trail::STEP
             && self.last_message.is_some_and(|start| near.contains(&start))
         {
             self.keep(3)?;
         }
         self.mark_inside()
+    }
+
+    /// Whether a position may be kept at this border.
+    fn keeps(&self, at: usize) -> bool {
+        let near = at..at + self.target.prefill_rows();
+        self.session.is_some()
+            && (self.last_message.is_some_and(|start| near.contains(&start))
+                || self.wanted_inside(near))
     }
 
     /// Capture the settled position of a new prompt, if it is the first.
