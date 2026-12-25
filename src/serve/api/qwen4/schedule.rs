@@ -170,6 +170,7 @@ impl Schedule<'_, '_> {
             return Ok(());
         }
 
+        let copies = lane.copies;
         let mut caches = lane.conversations.caches();
         // Rows of one request take time from the others, so several look less
         // far ahead: three tokens for two of them, one for four.
@@ -225,7 +226,7 @@ impl Schedule<'_, '_> {
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some((id, turn.follow())),
+                    Ok((id, None)) => Some((id, if copies { turn.follow() } else { Vec::new() })),
                     Ok((_, done)) => {
                         *end = Some(done);
                         None
