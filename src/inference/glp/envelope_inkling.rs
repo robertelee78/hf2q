@@ -3,6 +3,7 @@
 //! stream before the next visit's depth, restart or message-bank reads.
 use super::*;
 use crate::arch::entries::inkling2_loop::{VisitPlan, ENTRY, REPO, REVISION};
+use crate::inference::glp::standard::support::{self, Geometry};
 use crate::inference::glp::standard::StandardGlp;
 use std::sync::LazyLock;
 
@@ -23,8 +24,9 @@ static VISITS: LazyLock<[Visit; 48]> = LazyLock::new(|| {
     })
 });
 
-/// Published files do not say how they number the 48 passes. These are read the
-/// way the engine they were made for applies them; the hash names the file.
+/// These files leave open how they steer. They are read the way the engine they
+/// were made for applies them; the hash names the file. Its `direction.N`
+/// belongs to pass N, counted from 0.
 struct Published {
     sha256: &'static str,
     hook_point: GlpHookPoint,
@@ -52,18 +54,65 @@ fn published(bytes: &[u8]) -> Option<&'static Published> {
     PUBLISHED.iter().find(|file| file.sha256 == sha256)
 }
 
-/// How such a file steers, where its own declarations do not say so.
+/// How a file steers, where its own declarations do not say so.
 pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
-    published(bytes).map(|file| {
-        let mode = match file.mode {
-            Add => "add",
-            Project => "project",
-        };
-        format!("mode {mode}, alpha {}, hook {}", file.dose, file.hook_point.as_str())
-    })
+    let Some(file) = published(bytes) else {
+        return read_standard(bytes).ok().map(|_| "direction.N steers layer pass N-1, passes counted from 0".into());
+    };
+    let mode = match file.mode {
+        Add => "add",
+        Project => "project",
+    };
+    Some(format!("mode {mode}, alpha {}, hook {}", file.dose, file.hook_point.as_str()))
 }
 
-/// Read such a file. `None` for any other: its numbering is unknown.
+/// Read a standard file that has a direction for the last pass. The format has
+/// no key for the numbering of a model that repeats layers. Weightless, which
+/// defines the format, writes pass N-1 as `direction.N` there, so the last of 48
+/// passes is `direction.48`. A file that counts stored layers ends at 24 at the
+/// latest, and one that counts passes from 0 at 47: `direction.48` rules both
+/// out. Without it nothing in the file tells the three apart.
+pub(super) fn read_standard(bytes: &[u8]) -> Result<(GlpVector, CheckpointIdentity)> {
+    let passes = VISITS.len() as u32;
+    let shape = Geometry {
+        architecture: ARCH.into(),
+        layers: passes + 1,
+        hidden: 2304,
+        streams: 1,
+    };
+    let mut private = Vec::new();
+    let mut reasons = support::problems(bytes, &shape, &mut private)?;
+    let read = GlpVector::from_bytes(bytes);
+    let counted = match &read {
+        Ok(vector) => vector.layers.contains_key(&passes),
+        // Another reason already refuses the file. Add this one if it is known.
+        Err(_) => StandardGlp::from_bytes(bytes)
+            .map_or(true, |file| file.directions.iter().any(|row| row.coordinate.layer == passes)),
+    };
+    if !counted {
+        reasons.push(format!(
+            "it has no direction.{passes}, and without that hf2q cannot tell how the file counts Inkling's \
+             {passes} passes through 24 layers"
+        ));
+    }
+    ensure!(private.is_empty(), "{}", private.join("; "));
+    fits(reasons.is_empty(), || reasons.join("; "))?;
+
+    let mut vector = read?;
+    vector.layers = vector.layers.into_iter().map(|(n, values)| (n - 1, values)).collect();
+    // The format lets a file steer at another site than the one it was measured at.
+    vector.derived_at = Some(vector.hook_point.as_str().into());
+    let mut names = support::declared_base(bytes)?.into_iter();
+    let checkpoint = CheckpointIdentity {
+        repository: names.next(),
+        name: names.next(),
+        revision: support::declared_revision(bytes)?,
+        ..Default::default()
+    };
+    Ok((vector, checkpoint))
+}
+
+/// Read a file of the table above. `None` for any other.
 pub(super) fn read_published(bytes: &[u8]) -> Result<Option<GlpVector>> {
     let Some(file) = published(bytes) else {
         return Ok(None);

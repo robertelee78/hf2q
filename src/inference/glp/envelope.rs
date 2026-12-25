@@ -361,14 +361,11 @@ impl Envelope {
         };
         let (vector, checkpoint, coordinates) = match published {
             Some(vector) => (vector, CheckpointIdentity::default(), Some(Coordinates::inkling_visits())),
+            None if target.architecture == inkling::ARCH && !super::flash1017::native_namespace(bytes)? => {
+                let (vector, checkpoint) = inkling::read_standard(bytes)?;
+                (vector, checkpoint, Some(Coordinates::inkling_visits()))
+            }
             None if target.architecture == inkling::ARCH => {
-                // A standard file does not say how it numbers Inkling's 48 passes
-                // through 24 layers, and a guess could steer the wrong passes.
-                fits(super::flash1017::native_namespace(bytes)?, || {
-                    "this file is in the standard GLP format, which does not say how Inkling's repeated layers are numbered; \
-                     for Inkling use bare --glp, or a file made by `hf2q calibrate`"
-                        .into()
-                })?;
                 ensure!(bytes.len() <= 1024 * 1024, "Inkling GLP file exceeds 1 MiB");
                 GlpVector::read_envelope(bytes)?
             }

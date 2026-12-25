@@ -172,3 +172,67 @@ fn refuses_wrong_pass_sharing_site_width_and_checkpoint_even_at_zero_dose() {
     )
     .is_err());
 }
+
+/// What a publisher ships: standard keys only, one unit direction per name.
+/// Component N of `direction.N` is one, so a direction shows its own name.
+fn standard(names: impl IntoIterator<Item = u32>, hook: &str) -> Vec<u8> {
+    let names: Vec<u32> = names.into_iter().collect();
+    let rows: Vec<Vec<f32>> = names
+        .iter()
+        .map(|&name| (0..2304).map(|i| f32::from(i == name)).collect())
+        .collect();
+    let mut meta = header(hook, "project");
+    meta.push((
+        "glp.base_model",
+        MetaValue::String("thinkingmachines/Inkling-2-Mini".into()),
+    ));
+    let mut buf = Cursor::new(Vec::new());
+    let mut writer = GgufWriter::new(&mut buf);
+    writer
+        .write_header(names.len() as u64, meta.len() as u64)
+        .unwrap();
+    for (key, value) in &meta {
+        writer.write_metadata_kv(key, value).unwrap();
+    }
+    for name in &names {
+        writer
+            .reserve_tensor_info(&format!("direction.{name}"), &[2304], GgmlType::F32)
+            .unwrap();
+    }
+    writer.pad_to_alignment().unwrap();
+    for (at, row) in rows.iter().enumerate() {
+        writer
+            .stream_tensor_payload(at, bytemuck::cast_slice(row))
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    buf.into_inner()
+}
+
+#[test]
+fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
+    let (checkpoint, _) = fixture();
+    let read = |bytes: &[u8]| Envelope::read(bytes, &target(&checkpoint), None);
+    for names in [(1..=48).collect::<Vec<u32>>(), vec![7, 25, 48]] {
+        let envelope = read(&standard(names.clone(), RESIDUAL)).unwrap();
+        assert_eq!(envelope.alpha(), 2.0);
+        assert_eq!(envelope.checkpoint().slug(), Some("Inkling-2-Mini"));
+        for pass in 0..48 {
+            let one = envelope
+                .direction(pass, 0)
+                .map(|values| values.iter().position(|&x| x == 1.).unwrap() as u32);
+            assert_eq!(one, names.contains(&(pass + 1)).then_some(pass + 1));
+        }
+    }
+    for (names, hook, reason) in [
+        ((1..=24).collect::<Vec<u32>>(), RESIDUAL, "no direction.48"),
+        ((1..=47).collect(), RESIDUAL, "no direction.48"),
+        ((0..=47).collect(), RESIDUAL, "layer 0"),
+        ((1..=49).collect(), RESIDUAL, "layer 49"),
+        ((1..=48).collect(), "attn_out_pre_residual", "glp.hook_point"),
+    ] {
+        let error = read(&standard(names, hook)).unwrap_err();
+        assert!(error.downcast_ref::<Unfit>().is_some());
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}

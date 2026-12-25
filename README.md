@@ -1400,10 +1400,12 @@ line, and 3 of 16 agents did not end with the asked line (0 of 16 without
 A file you name is your choice. If it does not say which model it is for, you
 get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
 model, or needs something hf2q lacks, and then lists everything missing.
-Inkling 2 Mini passes several times through the same layers, and a standard GLP
-file does not say how it counts them; there hf2q runs only the tested file and
-files made by `hf2q calibrate`. To see
-what is published for your model:
+Inkling 2 Mini runs 24 layers in 48 passes, and the GLP format has no field that
+says how a file counts them. hf2q runs a standard file that goes up to
+`direction.48`: there `direction.N` steers pass N, counted from 1, as in Matt
+Suiche's files for models that repeat layers. It refuses other standard files
+for Inkling and says why; the tested file is known by its content. To see what
+is published for your model:
 
 ```bash
 hf2q glp-inspect --published --model ./model.gguf
@@ -1512,19 +1514,8 @@ forced-prefix arms or refusal register. The report binds the selected pairs,
 site, normalizations and logit checks. A passing canary shows participation,
 not a quality improvement. No vector is enabled automatically.
 
-For **experimental Inkling 2 Mini**, use a verified split descriptor and the
-pinned tokenizer directory instead of a single GGUF:
-
-```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q calibrate inkling.hf2q.json --source "$INKLING_SOURCE" \
-  --layer 18 --capture-site residual --pairs 64 --out register.glp.gguf
-```
-
-Here `--layer` selects a logical visit (0–47), not a physical weight. Choose
-`writer` or `residual`; the apply site must match. The additive vector contrasts
-casual and formal wording in paired benign prompts. Use fresh output names.
-The report records the visit, corpus, hashes, lexical probes and zero/live
-canaries. A logit change is not evidence that the style improved.
+`hf2q calibrate` does not support Inkling yet. To steer Inkling 2 Mini, use a
+published GLP file with `hf2q serve --glp FILE`.
 
 The corresponding `hf2q chat` flags configure a server that chat starts;
 they do not reconfigure an existing endpoint selected with `--url` or discovery.
