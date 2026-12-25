@@ -312,9 +312,11 @@ def publication(files, path, *, profile=PROFILE):
     for job in evidence.values():
         verify_hash(job)
     stored = document(evidence['conversion.tensor-receipt.json'][0], 256 * MIB)
+    # The receipt lists experts copied as raw FP4. An IQ profile encodes them anew: check_receipt
+    # covers their 120 calibration bindings, and the audit compares every value with C9a.
     require(stored['schema_version'] == 1 and stored['kind'] == 'hf2q.split-gguf.stored-evidence'
             and stored['quant_selector'] == profile and stored['shards'] == shards
-            and len(stored['experts']) == 40 * 384 * 3 and len(stored['engram']) == 2,
+            and len(stored['experts']) == (0 if is_iq else 40 * 384 * 3) and len(stored['engram']) == 2,
             'text tensor receipt does not cover this publication')
     del stored
     draft = document(evidence['dspark.gguf.tensor-conversion.json'][0])
