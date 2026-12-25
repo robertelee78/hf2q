@@ -41,7 +41,7 @@ network reader checks format and extents; it does not define kernel support.
 
 mlx-native owns GGUF storage loading, Metal buffers, operation capabilities,
 kernels, and command submission. The exact published pin is authoritative in
-`Cargo.toml`; v0.1.40 uses 0.29.54, including the FP32 raw-bank standard-GLP
+`Cargo.toml`; v0.1.40 uses 0.29.55, including the FP32 raw-bank standard-GLP
 projection primitive, native BF16 dense matmul and F32/F16/BF16 expert-ID matmul. hf2q's shared dense
 and expert dispatchers select those operations from actual tensor storage.
 Block-quantized tensors retain their quantized routes. No publisher label is
