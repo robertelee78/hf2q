@@ -511,7 +511,7 @@ pub(super) fn reserve_public(
             let mut drafter_constraint = None;
             if preflight.drafter.is_some() {
                 let projector = projector.filter(|_| selected_projector);
-                let rows = (plan.reading != Reading::Narrow).then_some(plan.prompt_rows);
+                let rows = (plan.reading != Reading::Narrow).then_some(plan.widest_rows);
                 let shortest = plan.capacity.min(priority);
                 let least = build(projector, rows, preflight.drafter, shortest, plan.slots)?;
                 match check(&least) {
@@ -571,8 +571,8 @@ pub(super) fn reserve_public(
                 // round differently, so neither route may resume the other's.
                 arithmetic: match plan.reading {
                     Reading::Narrow => "inkling2-public-gguf-v3",
-                    Reading::Wide => "inkling2-public-gguf-v3-wide-tiles",
-                    Reading::Tiles => "inkling2-public-gguf-v4-wide-tiles",
+                    Reading::Wide => "inkling2-public-gguf-v4-wide",
+                    Reading::Tiles => "inkling2-public-gguf-v5-wide-tiles",
                 },
                 qualified: false,
                 swap_warned: Cell::new(false),

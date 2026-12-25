@@ -219,12 +219,19 @@ impl Drafter {
             layer.context_k.encode(e, r, d, &x, &k, &x)?;
             layer.context_v.encode(e, r, d, &x, &v, &x)?;
             e.memory_barrier();
+            // Of a tile longer than the ring only the last rows stay, and no
+            // two rows may write one place.
             let ring = planes[0].shape()[0];
-            let store = [kept.rows, 8, start, ring].map(|n| n as u32);
+            let skip = kept.rows.saturating_sub(ring);
+            let stored = kept.rows - skip;
+            let from = (skip * KV * k.dtype().size_of()) as u64;
+            let k = k.slice_view(from, stored * KV);
+            let v = v.slice_view(from, stored * KV);
+            let store = [stored, 8, start + skip, ring].map(|n| n as u32);
             let gain = &layer.context_k_norm;
             let buffers = [&k, gain, &self.frequency, &planes[0]];
-            self.run(e, Kernel::Rope, &store, &buffers, [8, kept.rows, 1]);
-            let groups = [KV / 256, kept.rows, 1];
+            self.run(e, Kernel::Rope, &store, &buffers, [8, stored, 1]);
+            let groups = [KV / 256, stored, 1];
             self.run(e, Kernel::Store, &store, &[&v, &planes[1]], groups);
             e.memory_barrier();
         }
@@ -484,7 +491,7 @@ impl Target<'_> {
         let first = targets.first().context("no Inkling conversation")?;
         let (d, bank) = (first.ops.device, Rc::clone(&first.bank));
         let columns = bank.shared.head_columns()?;
-        let prompt_rows = first.prefill_rows();
+        let prompt_rows = first.widest_rows;
         let registry = &mut first.ops.registry.borrow_mut();
         let drafter = Drafter::load(d, registry, file, lanes, columns, prompt_rows)?;
         let memories = targets.iter()

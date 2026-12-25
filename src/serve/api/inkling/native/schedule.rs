@@ -45,6 +45,8 @@ struct Active<'v> {
     cached: usize,
     publish: bool,
     pending: bool,
+    /// Another conversation was at work at some time since this one came.
+    shared: bool,
     next: Option<u32>,
     /// Guessed tokens after `next`.
     draft: Vec<u32>,
@@ -368,6 +370,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 cached,
                 publish: false,
                 pending: false,
+                shared: false,
                 next: None,
                 draft: Vec::new(),
                 draft_accepted: 0,
@@ -378,6 +381,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             },
             execution,
         ));
+        // A wide tile that has begun is finished when somebody comes. The rest
+        // of the prompt is read in shorter ones, so arrivals one after the
+        // other wait for a wide tile once.
+        if self.lanes.iter().filter(|l| l.active.is_some()).count() > 1 {
+            for (a, _) in self.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
+                a.shared = true;
+            }
+        }
         Ok(())
     }
 
@@ -469,7 +480,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
-                    execution.before_text()?;
+                    execution.before_text(!a.shared)?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;
