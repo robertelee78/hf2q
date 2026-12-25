@@ -10,7 +10,7 @@ use super::*;
 pub(super) const SHORT: usize = 2048;
 
 /// Running agents write again once this many tokens of undivided prompts were
-/// read. A smaller rest of a prompt follows at once: its first text is near.
+/// read.
 pub(super) const PAUSE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +116,16 @@ impl Worker {
             } else {
                 q.offer(i, slot.arrival, slot.prompt.parked());
             }
+        }
+        // The small rest of an undivided prompt that was just read goes first.
+        let next = q.head.and_then(|(_, i)| self.slots[i].as_ref());
+        if self.read > 0
+            && next.is_some_and(|s| {
+                let at = s.pending.cursor();
+                at > s.pending.cached_tokens && s.prompt.tokens().len() - at < PAUSE
+            })
+        {
+            self.owed = 0;
         }
         let turn = q.pick(&mut self.owed);
         let Turn::Prompt { index, live } = turn else {

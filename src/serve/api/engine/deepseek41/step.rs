@@ -349,13 +349,8 @@ impl Worker {
             (Err(error), _) => return Err(error),
         };
         if let choice::Turn::Prompt { index, .. } = turn {
-            let slot = self.slots[index].as_ref().context("missing prompt slot")?;
             self.read += sizes[index];
-            let end = slot.pending.cursor() + sizes[index];
-            let rest = slot.prompt.tokens().len() - end;
-            // Bounded, or prompts cancelled before their rest could hold up writing.
-            let finish = self.read <= choice::SHORT && (1..choice::PAUSE).contains(&rest);
-            self.owed = usize::from(self.read >= choice::PAUSE && !finish);
+            self.owed = usize::from(self.read >= choice::PAUSE);
         }
         let verify_time = start.elapsed();
         for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
