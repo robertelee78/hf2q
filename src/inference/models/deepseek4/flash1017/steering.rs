@@ -35,7 +35,9 @@ impl<'a> Hook<'a> {
     /// The same for the FFN output.
     pub(super) fn steers_ffn(self, layer: usize) -> bool {
         matches!(self, Self::Apply(bound)
-            if bound.steers_ffn_output() && bound.direction_for(layer as u32).is_some())
+            if bound.alpha != 0.0
+                && bound.steers_ffn_output()
+                && bound.direction_for(layer as u32).is_some())
     }
 }
 
