@@ -308,9 +308,10 @@ both stay down to 8K. Qwen4 runs alone:
 other models, `hf2q chat`, GLP and grafts do not work with it yet.
 
 In our tests a Qwen4 answer did not depend on what other agents did at the same
-time. It can differ after a restart without `--kv-persist`, when a conversation
-no longer fits in memory, or when the last answer was changed or left out,
-because hf2q then reads earlier answers in larger pieces than it wrote them.
+time. It can differ with what hf2q remembers of the prompt: after a restart
+without `--kv-persist`, when a conversation no longer fits in memory, when
+another conversation has read the same beginning, or when the last answer was
+changed or left out. The rounding depends on how the rows are read.
 
 Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
