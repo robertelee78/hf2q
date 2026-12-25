@@ -217,8 +217,8 @@ impl Slot {
 /// Move the marks of a prompt that is read from `cached` to `limit`, so that
 /// its rows round the same with other marks: they lie between two groups of
 /// rows, counted from `cached` as the graph does, and what is read between
-/// them is more than a small window. None lies inside a picture of `want`,
-/// where no prompt could continue.
+/// them is more than a small window. None lies where `want` does not yet name
+/// its last picture in full: no prompt could continue there.
 fn whole_groups(want: &[u8], cuts: Vec<usize>, cached: usize, limit: usize) -> Vec<usize> {
     let mut kept: Vec<usize> = Vec::new();
     for n in cuts {

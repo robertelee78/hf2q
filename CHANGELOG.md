@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Qwen4: other agents that work at the same time no longer change the rounding of a long prompt by splitting it at other places. The answer can still differ with what hf2q remembers of the prompt: after a restart without `--kv-persist`, when a conversation no longer fits in memory, when another conversation has read the same beginning, or when the last answer was changed or left out.
-- Qwen4: a long beginning that several requests share is now remembered even when hf2q had no restore point before it.
+- Qwen4: hf2q can now remember a long beginning that several requests share even when it had no restore point before it.
 - Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.
 - Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.
