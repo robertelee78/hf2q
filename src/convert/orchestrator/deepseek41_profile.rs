@@ -35,23 +35,13 @@ impl Deepseek41Profile {
             // The folded Engram q*k gate is elementwise state, even at rank 2.
             if rank == 1 || entry.name.ends_with(".engram_gate.weight") {
                 GgmlType::F32
+            } else if self.rounds_dense(&entry.name) {
+                GgmlType::Q8_0
+            } else if entry.source_dtype == SourceDtype::BF16 {
+                GgmlType::BF16
             } else {
-                // The hyper-connection and router matrices steer every layer
-                // and cost an IQ file only 0.2 GB more, so those keep them exact.
-                let steering = [
-                    ".hc_attn_fn.weight",
-                    ".hc_ffn_fn.weight",
-                    ".ffn_gate_inp.weight",
-                ]
-                .iter()
-                .any(|name| entry.name.ends_with(name));
-                match self {
-                    Self::Reduced => GgmlType::Q8_0,
-                    Self::Iq3 | Self::Iq2 if !steering => GgmlType::Q8_0,
-                    _ if entry.source_dtype == SourceDtype::BF16 => GgmlType::BF16,
-                    // Neither F16 mantissas nor all scaled FP8 subnormals fit BF16.
-                    _ => GgmlType::F32,
-                }
+                // Neither F16 mantissas nor all scaled FP8 subnormals fit BF16.
+                GgmlType::F32
             }
         };
         if n_per_row % ty.block_size() != 0 {

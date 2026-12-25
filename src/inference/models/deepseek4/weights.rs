@@ -397,6 +397,8 @@ pub fn validate_profile_storage(
                     && gguf.metadata_string("deepseek41.engram.encoding") == Some(encoding.name())
             }
             TensorRole::RawMatrix if lossless => matches!(ty, GgmlType::BF16 | GgmlType::F32),
+            TensorRole::RawMatrix if profile.rounds_dense(&entry.name) => ty == GgmlType::Q8_0,
+            // Q8_0 up to v0.1.39.
             TensorRole::RawMatrix => {
                 matches!(ty, GgmlType::Q8_0 | GgmlType::BF16 | GgmlType::F32)
             }
