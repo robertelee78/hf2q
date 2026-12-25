@@ -30,18 +30,37 @@ const GATE: [&str; 4] = [
 const LAYOUT: &str = "inkling_tile_layout";
 const TRAIL: &str = "inkling_tile_trail";
 
-/// Whether this host can run the kernels. The probe covers both a compiler
+/// How this host reads prompts. The wide kernels and those for tiles round
+/// differently from the ones they replace, so the route is part of the key of
+/// a saved conversation and holds as long as the model is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Reading {
+    Narrow,
+    /// Attention and blends of this file.
+    Wide,
+    /// Also the experts and projections for tiles.
+    Tiles,
+}
+
+/// The first line of an error; the Metal compiler writes many.
+pub(super) fn reason(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+/// Which kernels this host can run. The probe covers both a compiler
 /// without the tensor headers and a GPU outside the Metal 4 family. The
 /// kernels are then built here, so that a system which cannot build one of
 /// them reads prompts with the narrow tiles instead of failing the first.
-pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
+pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading> {
     const SLOW: &str = "Inkling: long prompts are read slowly here, the fast kernels do not build";
     match flash_attn_prefill_tensor_available(r, d, 256) {
         Ok(true) => {}
-        Ok(false) => return Ok(false),
+        Ok(false) => return Ok(Reading::Narrow),
         Err(error) => {
-            eprintln!("{SLOW}: {error:#}");
-            return Ok(false);
+            eprintln!("{SLOW}: {}", reason(&error.into()));
+            return Ok(Reading::Narrow);
         }
     }
     let mut kernels = ATTENTION
@@ -61,14 +80,19 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
         );
         Ok(())
     });
-    let built = built
-        .and_then(|()| layout(r, d))
-        .and_then(|()| experts::tile::Kernels::build(r, d).map(drop))
-        .and_then(|()| load::public::tiles(r, d));
-    if let Err(error) = &built {
-        eprintln!("{SLOW}: {error:#}");
+    if let Err(error) = built.and_then(|()| layout(r, d)) {
+        eprintln!("{SLOW}: {}", reason(&error));
+        return Ok(Reading::Narrow);
     }
-    Ok(built.is_ok())
+    let tiles = experts::tile::Kernels::check(r, d).and_then(|()| load::public::tiles(r, d));
+    if let Err(error) = tiles {
+        eprintln!(
+            "Inkling: prompts are read more slowly here, the kernels for experts and projections do not work: {}",
+            reason(&error)
+        );
+        return Ok(Reading::Wide);
+    }
+    Ok(Reading::Tiles)
 }
 
 /// The attention keeps its tiles in registers and has to know which elements

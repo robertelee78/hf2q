@@ -153,7 +153,8 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState
     );
     const _: () = assert!(ROWS <= BLOCK);
     let build = |r: &mut KernelRegistry| -> Result<Option<ComputePipelineState>> {
-        if !flash_attn_prefill_tensor_available(r, d, 256)? {
+        // `wide::available` asked first and has told of an error.
+        if !flash_attn_prefill_tensor_available(r, d, 256).unwrap_or(false) {
             return Ok(None);
         }
         r.try_register_source(NAME, HISTORY_SHADER)?;
@@ -169,7 +170,8 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState
     };
     build(r).unwrap_or_else(|error| {
         eprintln!(
-            "Inkling: long conversations are written slowly here, the fast kernel does not build: {error:#}"
+            "Inkling: long conversations are written slowly here, the fast kernel does not build: {}",
+            wide::reason(&error)
         );
         None
     })

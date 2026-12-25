@@ -32,15 +32,15 @@ pub(super) struct Space {
 const TRAIL: usize = 2 * (1024 + WIDTH);
 
 impl Space {
-    fn new(d: &MlxDevice, n: usize, wide: bool, slots: usize) -> Result<Self> {
+    fn new(d: &MlxDevice, n: usize, reading: Reading, slots: usize) -> Result<Self> {
         Ok(Self {
             write: sequence::native::Writeback::new(d, alloc(d, DType::F32, &[n, WIDTH])?)?,
             planes: [
-                sequence::Row::tile(d, n, false, wide)?,
-                sequence::Row::tile(d, n, true, wide)?,
+                sequence::Row::tile(d, n, false, reading)?,
+                sequence::Row::tile(d, n, true, reading)?,
             ],
-            scratch: moe::Scratch::allocate(d, n, wide)?,
-            gates: depth::Gates::new(d, n, wide)?,
+            scratch: moe::Scratch::allocate(d, n, reading == Reading::Tiles)?,
+            gates: depth::Gates::new(d, n, reading != Reading::Narrow)?,
             follow: None,
             trail: alloc(d, DType::BF16, &[slots, TRAIL])?,
             saved: Vec::new(),
@@ -72,7 +72,7 @@ impl Target<'_> {
     pub(super) const PREFILL_PARTITIONS: usize = 1024;
 
     fn tile_width(&self, available: usize) -> usize {
-        if self.wide {
+        if self.reading != Reading::Narrow {
             return available.min(self.prompt_rows);
         }
         let blocks = self.cursor / 1024 + 1;
@@ -152,7 +152,7 @@ impl Target<'_> {
             None => Ok(Box::new(Space::new(
                 self.ops.device,
                 n,
-                self.wide,
+                self.reading,
                 self.slots.len(),
             )?)),
         }
@@ -330,7 +330,7 @@ impl Tile {
             let memory = &mut t.memory;
             let kept = &mut t.kept;
             let end = t.cursor + self.space.write.live.shape()[0];
-            let wide = t.wide;
+            let wide = t.reading != Reading::Narrow;
             let blocks = &self.blocks;
             let conditioned = &mut self.conditioned;
             let remember = |ops: &Ops<'_>,
@@ -361,7 +361,7 @@ impl Tile {
                     None => self.space.follow.insert(depth::Follow::new(
                         t.ops.device,
                         self.space.write.live.shape()[0],
-                        t.wide,
+                        wide,
                     )?),
                 };
                 let index = v.cache_slot as usize;
