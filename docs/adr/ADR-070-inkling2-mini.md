@@ -624,6 +624,31 @@ Main `01a41ac0d` against this change on top of it, both with the attention repai
 
 A real run of both builds: an 89,000-token read was cancelled after 1.0, 4.3, 9.1 and 14.6 seconds, and a short prompt sent right after each had its first token within 0.11 s. Ctrl-C in a read ended the server in 1.0 s. The cancelled prompt read again, and the long one before it, gave the same 40 tokens as the build that waits. The memory of the process was the same, 130 to 132 GB. In the 13 recorded requests, text, thinking and tool calls were equal to that build, with drafting on and off.
 
+Wider tiles for one reader: while no other conversation is at work, a prompt is read in tiles of up to 2,048 tokens instead of 1,024. Fewer tiles mean fewer waits, and the kernels cost less per row. There is no setting. Admission still takes the largest tile that fits; one lane at a time uses the wider space, so it is counted once.
+
+- When another conversation comes, a wide tile that has begun is finished, and the rest of that prompt is read in tiles of 1,024. Giving the tile up and reading it again was tried: both conversations waited longer for their first word.
+- The positions a long read keeps lie where they lay before. A tile that would pass one is not widened.
+- A tile longer than the ring of 1,024 keys and values replaces rows of its own. The journal then takes the row before the last from the tile, for keys and values too. After reads of 1,500, 2,048, 3,500, 7,500, 8,192 and 20,000 tokens from an empty cache, that record, and the scores of the last token taken back and given again, had the same bits as with tiles of 1,024.
+- Memory on the M5 Ultra with four slots of 1,048,576 tokens: the start counts 307.0 GB instead of 305.3, with a drafter 325.5 instead of 323.7. The largest footprint seen was 133 to 134 GB with both builds, without a drafter.
+
+| Seconds to first token, M5 Ultra, no cache | tiles of 1,024 (first, last arm) | up to 2,048 (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.281, 0.279 | 0.288, 0.280 |
+| 1,111 tokens | 0.352, 0.346 | 0.296, 0.296 |
+| 1,224 tokens | 0.375, 0.370 | 0.319, 0.319 |
+| 10,297 tokens | 2.16, 2.17 | 2.06, 2.07 |
+| 10,551 tokens | 2.20, 2.19 | 2.15, 2.11 |
+| 86,289 tokens | 23.0, 23.0 | 20.4, 20.4 |
+| 87,048 tokens | 23.3, 23.4 | 20.8, 20.8 |
+
+Merge commit `ca4918249` against this change; public NVFP4 file, no drafter, one server start per arm. The Mac was not quiet: the load average fell from 24 to 13 in the first arm and was 2 to 10 in the others. The longest prompts take about 11% less, those a little over 1,024 tokens about 15% less, because they need one tile instead of two. The prompt of 983 tokens gained nothing. Every answer about a fact in the long prompts was right. mlx-serve is still faster (figures above, not measured beside these runs). An M5 Max was not timed.
+
+The four long texts against llama.cpp, wide tiles: mean KL 0.0043, 0.0042, 0.0029 and 0.0040, the same next token in 96.5, 97.5, 99.4 and 98.4% of the positions, the same figures as with tiles of 1,024. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off.
+
+@@START@@
+
+Two agents, M5 Ultra, no drafter, against #1536. A second agent came at five moments of a single tile (about 1,900 tokens) and at five of a longer read, three times each. The first agent was as fast or faster at each: 0.51 to 0.56 s to its first word instead of 0.53 to 0.62 in the single tile, 3.59 to 3.69 instead of 3.62 to 3.69 in the longer read (means of three). The second agent waited up to 0.07 s longer, for the tile that had begun, and was level or a little earlier when that tile was nearly done. Beside an 87K read, 17 short requests sent one after the other had their first word after 0.57 s on average instead of 0.55, at most 0.64 with both; the long read took 28.4 s instead of 28.5.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
