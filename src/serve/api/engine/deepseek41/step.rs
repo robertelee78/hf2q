@@ -163,6 +163,7 @@ impl Worker {
                 // One decoder round is substantially shorter than a layer slice.
                 // At higher occupancy one round suffices; never nest GPU calls.
                 self.owed = if live == 1 { 2 } else { 1 };
+                self.read = 0;
                 return Ok(Step {
                     sizes,
                     indices: [index, 0, 0, 0],
