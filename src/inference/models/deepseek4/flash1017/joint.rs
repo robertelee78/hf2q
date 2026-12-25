@@ -807,6 +807,7 @@ impl Flash1017 {
                                 lane.append.storage(),
                                 &mut lane.pass,
                                 &input,
+                                &mut scratch,
                             )?;
                             if lane.step == Step::Encode {
                                 if compact && whole {
