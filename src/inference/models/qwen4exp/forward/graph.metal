@@ -283,6 +283,7 @@ kernel void q4_score(constant Params &p [[buffer(0)]], device const float *q [[b
 // The 512 best complete blocks in ascending order; a tie at the cutoff goes
 // to the lower block. Four radix passes over nonnegative F32 scores. SIMD
 // groups add up the counts: loops of one thread took most of the time.
+[[max_total_threads_per_threadgroup(512)]]
 kernel void q4_select(constant Params &p [[buffer(0)]], device const float *scores [[buffer(1)]],
                       device uint *out [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
