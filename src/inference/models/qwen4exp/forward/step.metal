@@ -176,3 +176,74 @@ template [[host_name("q4_down_q8")]] kernel DownKernel q4_down<Q8>;
 template [[host_name("q4_down_bf16")]] kernel DownKernel q4_down<Bf16>;
 template [[host_name("q4_up_q8")]] kernel UpKernel q4_up<Q8>;
 template [[host_name("q4_up_bf16")]] kernel UpKernel q4_up<Bf16>;
+
+// Below every score, as in graph.metal.
+constant float LOWEST = -FLT_MAX / 4;
+
+// q4_attend for few rows in two steps. A SIMD group has one query head and
+// KEYS keys, so the parts of a row depend on its own key count only. A
+// threadgroup has the eight query heads of one key head. a: committed rows.
+// b: use the selection.
+constant uint KEYS = 32, PARTS = 65;
+static inline uint attended(constant Params &p, uint count) {
+    return p.b ? min(count / 4, 512u) * 4 + count % 4 : count;
+}
+kernel void q4_attend_parts(constant Params &p [[buffer(0)]], device const float *q [[buffer(1)]],
+                      device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
+                      device const uint *blocks [[buffer(4)]], device float *parts [[buffer(5)]],
+                      device float2 *weights [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = g.y / 2, side = g.y % 2, head = row * 16 + side * 8 + sg, count = p.a + row + 1;
+    uint len = attended(p, count), complete = p.b ? len - count % 4 : count;
+    device const uint *pick = blocks + row * 512;
+    float2x4 x, o = float2x4(0.0f);
+    for (uint i = 0; i < 8; ++i) x[i / 4][i % 4] = q[head * 256 + lane + i * 32] * 0.0625f;
+    float top = LOWEST, sum = 0;
+    uint first = g.x * KEYS, end = min(first + KEYS, len);
+    for (uint i = first; i < end; i += 4) {
+        uint n = min(end - i, 4u);
+        uint col = !p.b ? i : i < complete ? pick[i / 4] * 4 : count - count % 4;
+        float4 score = LOWEST;
+        float2x4 v[4];
+        for (uint j = 0; j < 4; ++j) {
+            ulong at = (ulong(col + min(j, n - 1)) * 2 + side) * 256 + lane;
+            device const bfloat *k = keys + at, *w = values + at;
+            score[j] = dot(x[0], float4(float(k[0]), float(k[32]), float(k[64]), float(k[96])))
+                     + dot(x[1], float4(float(k[128]), float(k[160]), float(k[192]), float(k[224])));
+            v[j] = float2x4(float4(float(w[0]), float(w[32]), float(w[64]), float(w[96])),
+                            float4(float(w[128]), float(w[160]), float(w[192]), float(w[224])));
+        }
+        score = simd_sum(score);
+        for (uint j = n; j < 4; ++j) score[j] = LOWEST;
+        float next = max(top, max(max(score.x, score.y), max(score.z, score.w)));
+        float old = exp(top - next);
+        float4 e = exp(score - next);
+        for (uint j = n; j < 4; ++j) e[j] = 0;
+        top = next;
+        sum = sum * old + e.x + e.y + e.z + e.w;
+        for (uint h = 0; h < 2; ++h)
+            o[h] = o[h] * old + e.x * v[0][h] + e.y * v[1][h] + e.z * v[2][h] + e.w * v[3][h];
+    }
+    uint at = head * PARTS + g.x;
+    for (uint i = 0; i < 8; ++i) parts[at * 256 + i * 32 + lane] = o[i / 4][i % 4];
+    if (lane == 0) weights[at] = float2(top, sum);
+}
+
+// Add the parts of one head and row, and gate the result.
+kernel void q4_attend_sum(constant Params &p [[buffer(0)]], device const float *parts [[buffer(1)]],
+                          device const float2 *weights [[buffer(2)]], device const float *gate [[buffer(3)]],
+                          device float *out [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                          uint i [[thread_index_in_threadgroup]]) {
+    uint head = g.y * 16 + g.x;
+    uint n = (attended(p, p.a + g.y + 1) + KEYS - 1) / KEYS;
+    weights += head * PARTS;
+    parts += head * PARTS * 256 + i;
+    float top = LOWEST, sum = 0, y = 0;
+    for (uint k = 0; k < n; ++k) top = max(top, weights[k].x);
+    for (uint k = 0; k < n; ++k) {
+        float e = exp(weights[k].x - top);
+        sum += e * weights[k].y;
+        y += e * parts[k * 256];
+    }
+    out[head * 256 + i] = y / sum * logistic(gate[g.y * 9216 + g.x * 512 + 256 + i]);
+}

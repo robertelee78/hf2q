@@ -52,6 +52,8 @@ const JOINED: &[(&str, u64)] = &[
     ("q4_down_bf16", 256),
     ("q4_up_q8", 256),
     ("q4_up_bf16", 256),
+    ("q4_attend_parts", 256),
+    ("q4_attend_sum", 256),
 ];
 
 impl<'d> Gpu<'d> {
@@ -184,7 +186,7 @@ impl Pass<'_, '_> {
                 self.encoder
                     .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
             }
-            Size::Groups(w, h, group) if name.starts_with("q4_attend") => {
+            Size::Groups(w, h, group) if matches!(name, "q4_attend_tensor" | "q4_attend_wide" | "q4_attend") => {
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,

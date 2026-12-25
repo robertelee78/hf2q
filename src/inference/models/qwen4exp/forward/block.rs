@@ -40,6 +40,9 @@ pub(super) const RAW_SLACK: usize = 16;
 const ALL: usize = 512 * 4 + 3;
 /// Room for the blocks that four rows attend to; see q4_tiles.
 const TILE: usize = 2056;
+/// q4_attend: keys of one partial sum, and the most sums of a row and head.
+const KEYS: usize = 32;
+const PARTS: usize = ALL.div_ceil(KEYS);
 /// Scores of one selection pass.
 const SHEET: usize = 32 << 20;
 
@@ -108,7 +111,13 @@ impl Scratch {
     }
 
     /// Room for `rows` packed rows. Contents do not survive a growth.
-    pub fn reserve(&mut self, device: &MlxDevice, rows: usize, lanes: usize) -> Result<()> {
+    pub fn reserve(
+        &mut self,
+        device: &MlxDevice,
+        rows: usize,
+        lanes: usize,
+        joined: bool,
+    ) -> Result<()> {
         if self.rows < rows {
             let rows = if rows <= SMALL { SMALL } else { rows };
             for &(name, ty, width) in PLANES {
@@ -125,6 +134,11 @@ impl Scratch {
                 self.b.insert(name, Self::plane(device, F32, 4 * 8192)?);
             }
             self.b.insert("logits", Self::plane(device, F32, SMALL * VOCAB)?);
+            if joined {
+                let parts = SMALL * 16 * PARTS;
+                self.b.insert("parts", Self::plane(device, F32, parts * 256)?);
+                self.b.insert("sums", Self::plane(device, F32, parts * 2)?);
+            }
             for _ in 0..LAYERS - QSA {
                 self.scans.push(Scan {
                     qkv: Self::plane(device, F32, SMALL * 8192)?,
@@ -579,6 +593,7 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
+        let mut parts = Vec::new();
         for span in self.spans {
             let cache = self.caches[span.lane];
             let selected = usize::from(span.prefix + span.rows > ALL);
@@ -606,6 +621,31 @@ impl Run<'_, '_, '_> {
                 )?;
                 continue;
             }
+            let params = [span.rows, span.prefix, selected, 0];
+            let keys = cache.plane(Component::Keys(layer))?;
+            let values = cache.plane(Component::Values(layer))?;
+            // By the length of the window: a short span can start late in a
+            // long one, and "parts" has room for a short window only.
+            if self.rows <= SMALL && self.pass.joined() {
+                // Above ALL keys a row sees 2,048 of them and its open block.
+                let count = (span.prefix + span.rows).min(ALL).div_ceil(KEYS);
+                let at = span.start * 16 * PARTS;
+                self.pass.run(
+                    "q4_attend_parts",
+                    params,
+                    &[
+                        (1, &s.b["query"], span.start * 4096),
+                        (2, keys, 0),
+                        (3, values, 0),
+                        (4, &s.b["picks"], span.start * 512),
+                        (5, &s.b["parts"], at * 256),
+                        (6, &s.b["sums"], at * 2),
+                    ],
+                    Size::Groups(count, 2 * span.rows, 256),
+                )?;
+                parts.push((span, params));
+                continue;
+            }
             let (name, size) = if span.rows <= SMALL {
                 ("q4_attend", Size::Groups(16, span.rows, 256))
             } else {
@@ -613,16 +653,33 @@ impl Run<'_, '_, '_> {
             };
             self.pass.run(
                 name,
-                [span.rows, span.prefix, selected, 0],
+                params,
                 &[
                     (1, &s.b["query"], span.start * 4096),
-                    (2, cache.plane(Component::Keys(layer))?, 0),
-                    (3, cache.plane(Component::Values(layer))?, 0),
+                    (2, keys, 0),
+                    (3, values, 0),
                     (4, &s.b["picks"], span.start * 512),
                     (5, &s.b["wide"], span.start * 9216),
                     (6, &s.b["gated"], span.start * 4096),
                 ],
                 size,
+            )?;
+        }
+        if !parts.is_empty() {
+            self.pass.barrier();
+        }
+        for (span, params) in parts {
+            let at = span.start * 16 * PARTS;
+            self.pass.run(
+                "q4_attend_sum",
+                params,
+                &[
+                    (1, &s.b["parts"], at * 256),
+                    (2, &s.b["sums"], at * 2),
+                    (3, &s.b["wide"], span.start * 9216),
+                    (4, &s.b["gated"], span.start * 4096),
+                ],
+                Size::Groups(16, span.rows, 256),
             )?;
         }
         self.pass.barrier();
