@@ -1386,6 +1386,12 @@ agent and 7% with four. With the drafter on it was 6 to 10% slower with one
 agent and 5% with four; there the two texts also accept different numbers of
 drafts. Steering is still off unless you pass `--glp`.
 
+What the tested Gemma 4 file costs at its own dose of 0.5, measured with
+thinking off on an Unsloth UD-IQ2_XXS file: when a request asks for an exact
+closing line and also for something else, the answer often has a short extra
+line, and 3 of 16 agents did not end with the asked line (0 of 16 without
+`--glp`). Their code and tool calls were right. Lower doses did not remove it.
+
 A file you name is your choice. If it does not say which model it is for, you
 get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
 model, or needs something hf2q lacks, and then lists everything missing.
