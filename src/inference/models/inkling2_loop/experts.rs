@@ -6,6 +6,7 @@ use mlx_native::ops::{inkling_activation as aq, inkling_expert as op};
 use mlx_native::{CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice};
 
 pub mod public;
+pub(super) mod tile;
 
 pub const CONTROL: &str = "inkling2-a566b244-pdecode-t-eager-cpu-v1";
 pub(super) const K: usize = 2304;

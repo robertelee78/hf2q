@@ -30,6 +30,7 @@ mod wide;
 use load::Weights;
 use ops::*;
 use sequence::Slot;
+use wide::Reading;
 
 const WIDTH: usize = 2304;
 const VOCAB: usize = 200058;
@@ -82,7 +83,7 @@ pub struct Target<'a> {
     tile: Option<Box<tile::Tile>>,
     space: Option<Box<tile::Space>>,
     // Prompt tiles use the tensor attention.
-    wide: bool,
+    reading: Reading,
     prompt_rows: usize,
 }
 
@@ -269,10 +270,10 @@ impl<'a> Target<'a> {
         // Admission allowed for the tiles of the wide kernels, or for the
         // narrow ones where the kernels cannot run.
         let plan = pool.plan();
-        let wide = plan.is_some_and(|plan| plan.wide);
+        let reading = plan.map_or(Reading::Narrow, |plan| plan.reading);
         let prompt_rows = plan.map_or(Self::PREFILL_ROWS, |plan| plan.prompt_rows);
         Ok(Self {
-            wide,
+            reading,
             prompt_rows,
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,

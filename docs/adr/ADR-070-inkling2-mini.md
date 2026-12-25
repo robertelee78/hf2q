@@ -537,6 +537,44 @@ Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand
 
 No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
 
+Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
+
+| Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
+|---|---:|---:|---:|---:|
+| about 1,150 tokens | 0.49 to 0.51 | 0.36 to 0.37 | 0.41 to 0.42 | 0.23 |
+| about 10,000 tokens | 3.11 | 2.28 | 2.25 to 2.74 | 1.29 to 1.31 |
+| 62,382 to 63,543 tokens | 19.4 to 19.8 | 15.5 to 15.9 | 18.0 to 18.7 | 10.0 to 10.2 |
+| 86,626 to 88,524 tokens | 28.2 to 28.9 | 22.6 to 23.5 | 24.6 to 29.4 | 15.2 to 15.6 |
+
+"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns; they are still to be repeated on a quiet machine. Reading is still slower than mlx-serve at every length.
+
+Rounding: a Q8_0 weight is rounded to half, and so is the input of the down product. Stand-alone against exact values, a projection differs by at most 2.0e-4 and the down product by 8.7e-4 relative, gate and up with their activation by 4.3e-6 (60 sampled values). In a real prompt, on the 1,024 rows and 8 picks of the second visit, new and earlier kernels are equally close to exact F64 values. Per pick, gate and up with their activation differ by 6.5e-7 at most (earlier: 8.1e-7). The down product, for the picks of every sixth expert, differs by 3.4e-4 at most (earlier: 3.3e-4), all but 4e-7 of it because both round their input to half. Against llama.cpp with 512-token batches, on the same 1,024 positions as above:
+
+| | mean KL before both changes | now | 95% interval of the change | different top token |
+|---|---:|---:|---:|---:|
+| 24K context | 0.00336 | 0.00341 | -0.00070 to 0.00105 | 19, now 11 |
+| 2K context | 0.00422 | 0.00424 | -0.00054 to 0.00058 | 33, now 31 |
+
+Each text alone, 512 positions, against the accepted limits of 0.005 and 96%:
+
+| | mean KL | same top token |
+|---|---:|---:|
+| 24K code | 0.00286 | 99.4% |
+| 24K prose | 0.00396 | 98.4% |
+| 2K code | 0.00431 | 96.5% |
+| 2K prose | 0.00416 | 97.5% |
+
+All four texts are within the accepted limits; the 2K texts are close to them. No change of quality is measurable; the older 1% limit for the top token is still missed. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Known gap, older than this change: no NVFP4 kernel reports a block scale of 127 or more, which only a damaged file has; it is read as a number.
+
+One position of the 24K prose text, token 22,200, has a KL of 0.452 with the new experts and 0.039 with the earlier ones; the projections do not matter. It was run again with every input value changed at random by 1/16,384, six times each (512 positions of that text):
+
+| | KL at token 22,200 | mean KL of the text | different top token |
+|---|---:|---:|---:|
+| earlier experts | 0.000 to 0.283 | 0.00333 to 0.00369 | 9 to 14 |
+| new experts | 0.001 to 0.354 | 0.00304 to 0.00733 | 11 to 14 |
+
+The medians of the mean are level, 0.00338 and 0.00334. In tiles of 700, 900 and 1,000 rows the position stays at or below 0.016 with either. Token 20,448 jumps in the same way: 1.686 in one run of the new experts, 1.047 in one of the earlier ones. The states first differ after the second visit, by 0.00045 relative, less than a BF16 rounding step, and the earlier down product after the new gate and up gives the same bits. The same experts are picked in the first twelve visits, while the difference of the experts' input grows from 0 to 0.067. In the thirteenth visit it is 0.089, and one of the eight experts changes: the eighth and ninth score are only 0.0020 apart with the new experts and 0.0002 with the earlier ones. From there on more picks change, up to five of eight. So these positions react to tiny changes, and nothing here points to a systematic fault of the new experts. This is evidence, not proof. The limit for a jump, 0.25, was set after the runs had ended and before they were evaluated; the reviewer had suggested "near 0.45", which no run of the earlier experts reached. The accepted limit for the mean KL of a text is 0.005: a single run can exceed it through one such position, as 0.00733 did (new experts, changed input) and 0.00521 (earlier experts, tiles of 700 rows).
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.

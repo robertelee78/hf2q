@@ -37,6 +37,22 @@ impl Weights {
     pub(super) fn narrow(&self) -> bool {
         self.expert.is_some()
     }
+    /// One matrix by the rows of a wide prompt tile, without a barrier. False
+    /// if there is no fast kernel for its storage; nothing is encoded then.
+    pub(super) fn project_tile(
+        &self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        name: &str,
+        x: &MlxBuffer,
+        y: &MlxBuffer,
+    ) -> Result<bool> {
+        match self.matrices.get(name) {
+            Some(matrix) => matrix.tile(e, r, d, x, y),
+            None => Ok(false),
+        }
+    }
     pub(super) fn project_output(
         &self,
         e: &mut mlx_native::CommandEncoder,
