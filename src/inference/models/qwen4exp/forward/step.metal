@@ -156,6 +156,8 @@ kernel void q4_down(constant Params &p [[buffer(0)]], device const uchar *w [[bu
 
 // glp_projection_coeff_f32 for one direction over the four streams, before the
 // pending branch is added to them. a: there is one. b: no negative coefficient.
+// A thread asks for all its values before the first sum: reading them one by one
+// in the sum waited for memory 32 times and was most of what --glp cost.
 kernel void q4_steer(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                      device const float *coeff [[buffer(2)]], device const float *branch [[buffer(3)]],
                      device const float *probe [[buffer(4)]], device const float *bias [[buffer(5)]],
@@ -164,12 +166,22 @@ kernel void q4_steer(constant Params &p [[buffer(0)]], device const float *x [[b
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
 #pragma clang fp contract(off) reassociate(off)
     threadgroup float cells[8];
-    float y = 0;
-    for (uint col = tid; col < 8192; col += 256) {
-        float v = x[row * 8192 + col];
-        if (p.a) v = added(v, coeff[row * 4 + col / 2048], branch[row * 2048 + col % 2048]);
-        y = fma(v, probe[col], y);
+    float v[32], d[32], add[8], scale[4], y = 0;
+#pragma unroll
+    for (uint k = 0; k < 32; ++k) {
+        v[k] = x[row * 8192 + tid + k * 256];
+        d[k] = probe[tid + k * 256];
     }
+    if (p.a) {
+#pragma unroll
+        for (uint k = 0; k < 8; ++k) add[k] = branch[row * 2048 + tid + k * 256];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) scale[s] = coeff[row * 4 + s];
+#pragma unroll
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], scale[k / 8], add[k % 8]);
+    }
+#pragma unroll
+    for (uint k = 0; k < 32; ++k) y = fma(v[k], d[k], y);
     y = simd_sum(y);
     if (lane == 0) cells[sg] = y;
     threadgroup_barrier(mem_flags::mem_threadgroup);
