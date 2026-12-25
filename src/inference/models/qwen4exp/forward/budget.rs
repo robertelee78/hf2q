@@ -6,6 +6,10 @@ use anyhow::{ensure, Result};
 /// Max, 1,024 rows stopped the answers for up to 0.45 seconds, 512 for 0.27.
 const PIECE: usize = 512;
 
+/// Attention answers the rows of a large window in groups of this size, from
+/// the lane's first row on, and rounds by group.
+pub const GROUP: usize = 4;
+
 /// Windows for the answers between two such pieces.
 const ANSWERS: usize = 2;
 
@@ -13,7 +17,21 @@ const ANSWERS: usize = 2;
 pub enum Demand {
     /// The last sampled token and the proposals after it.
     Decode(usize),
-    Prefill(usize),
+    /// So many rows from this one on.
+    Prefill(usize, usize),
+}
+
+/// How many of `rows` prompt rows to read at once where `room` fit. The same
+/// prompt must not round differently because of what else is running, so a
+/// part of it ends at a whole group, and neither the part nor the rest is a
+/// small window. 0: not worth a part.
+fn part(from: usize, rows: usize, room: usize) -> usize {
+    if rows <= room {
+        return rows;
+    }
+    let end = from + room.min(rows.saturating_sub(SMALL + 1));
+    let n = (end - end % GROUP).saturating_sub(from);
+    if n > SMALL { n } else { 0 }
 }
 
 /// In windows of up to `SMALL` rows no row depends on the others, larger ones
@@ -35,7 +53,7 @@ pub fn allot(
     for (lane, &d) in demand.iter().enumerate() {
         match d {
             Demand::Decode(n) => answers.push((n, lane)),
-            Demand::Prefill(n) => prompts.push((first != Some(lane), n, lane)),
+            Demand::Prefill(from, n) => prompts.push((first != Some(lane), n, lane, from)),
         }
     }
     prompts.sort_unstable();
@@ -46,22 +64,26 @@ pub fn allot(
             rows[lane] = n;
             left -= n;
         }
-    } else if prompts.first().is_some_and(|&(_, n, _)| n > SMALL) {
+    } else if prompts.first().is_some_and(|&(_, n, ..)| n > SMALL) {
         if answers.is_empty() {
             left = capacity;
         } else {
             left = PIECE.min(capacity);
             prompts.truncate(1);
         }
-        prompts.retain(|&(_, n, _)| n > SMALL);
-        for (_, n, lane) in prompts {
-            rows[lane] = n.min(left);
+        prompts.retain(|&(_, n, ..)| n > SMALL);
+        for (i, (_, n, lane, from)) in prompts.into_iter().enumerate() {
+            rows[lane] = match part(from, n, left) {
+                // Only a very small context has no room for a part.
+                0 if i == 0 => n.min(left),
+                n => n,
+            };
             left -= rows[lane];
         }
         return Ok(rows);
     }
     // Short prompts come along where they fit.
-    for (_, n, lane) in prompts {
+    for (_, n, lane, _) in prompts {
         if n <= left {
             rows[lane] = n;
             left -= n;

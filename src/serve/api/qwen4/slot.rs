@@ -9,6 +9,7 @@ use crate::inference::models::qwen4exp::cache::{
 };
 use crate::inference::glp::flash1017::AdmittedStandard;
 use crate::inference::models::qwen4exp::files;
+use crate::inference::models::qwen4exp::forward::{EMITTED, GROUP};
 use crate::serve::qwen4_admission::{Runtime, MARKS};
 use anyhow::{Context, Result};
 use mlx_native::MlxDevice;
@@ -211,6 +212,26 @@ impl Slot {
             }
         }
     }
+}
+
+/// Move the marks of a prompt that is read from `cached` to `limit`, so that
+/// its rows round the same with other marks: they end a whole group of rows,
+/// and what is read between them is more than a small window. A mark moves back
+/// by fewer rows than a small window and a group have, at most to the start.
+fn whole_groups(cuts: Vec<usize>, cached: usize, limit: usize) -> Vec<usize> {
+    let mut kept: Vec<usize> = Vec::new();
+    for n in cuts {
+        let n = n.min(limit.saturating_sub(EMITTED + 1));
+        let n = n - n % GROUP;
+        let last = kept.last().copied().unwrap_or(cached);
+        if n > last + EMITTED {
+            kept.push(n);
+        } else if kept.is_empty() && cached > 0 {
+            // It needs no window of its own there.
+            kept.push(cached);
+        }
+    }
+    kept
 }
 
 /// Forget the oldest copies until the rest take `budget` bytes at most.
@@ -416,7 +437,7 @@ impl Conversations {
         cuts.push(best.common);
         cuts.retain(|&n| n > cached && n < limit);
         cuts.sort_unstable();
-        cuts.dedup();
+        let mut cuts = whole_groups(cuts, cached, limit);
         if cuts.len() > MARKS - 2 {
             cuts.drain(1..cuts.len() - (MARKS - 3));
         }
