@@ -279,7 +279,14 @@ impl Half<'_> {
             // without a wait. The tile reads the flags when it lands.
             let row = write.live.shape()[0] - 5;
             let registry = &mut o.registry.borrow_mut();
-            wide::trail(&mut e, registry, o.device, row, &self.row.raw, trail)?;
+            let width = trail.element_count() - RING;
+            let writers = trail.slice_view((RING * 2) as u64, width);
+            wide::trail(&mut e, registry, o.device, row, &self.row.raw, &writers)?;
+            if write.live.shape()[0] > self.capacity() {
+                let row = write.live.shape()[0] - 1 - WINDOW;
+                let ring = [&self.row.key, &self.row.value];
+                wide::ring(&mut e, registry, o.device, row, ring, trail)?;
+            }
             write.spare.extend(ffn_save);
             flight.send(e, index)?;
             return Ok(true);

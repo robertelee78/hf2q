@@ -401,7 +401,8 @@ impl Lane {
                     times(40, f(W)?)?,
                 ])?,
             )?;
-            let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
+            // No visit displaces more keys and values than its ring holds.
+            let saved = b(2 * locals * K * rows.min(WINDOW) + 8 * n * (K + W))?;
             let grouped = if public {
                 // One F32 public workspace belongs to each suspended tile.
                 public_routing(rows, page)?.0
@@ -437,7 +438,7 @@ impl Lane {
                 gates,
                 f(rows * 10)?,
                 // One row of each visit, and the flags of the three blends.
-                b(2 * n * (K + W))?,
+                b(2 * n * (2 * K + W))?,
                 times(3, f(1)?)?,
             ])?
         };
@@ -463,6 +464,8 @@ pub(crate) struct Plan {
     pub(crate) slots: usize,
     /// Rows of a full prompt tile, and the kernels that run it.
     pub(crate) prompt_rows: usize,
+    /// Rows of the tile for a conversation that reads alone, one at a time.
+    pub(crate) widest_rows: usize,
     pub(crate) reading: Reading,
     pub(crate) page: u64,
     head_columns: usize,
@@ -482,7 +485,7 @@ impl Plan {
             times(4, p(2 * K * WINDOW)?)?,
             times(2, p(2 * K * self.capacity as u64)?)?,
         ])?)?;
-        let prompt_rows = self.prompt_rows as u64;
+        let prompt_rows = self.widest_rows as u64;
         let context_rows = prompt_rows.max(graph::ROWS as u64);
         // Memory::feature, input block, output token IDs, five independent
         // prompt captures (three taps, terminal mix, normalized terminal),
@@ -520,15 +523,16 @@ impl Plan {
 
     pub(super) fn add_glp(&mut self) -> Result<()> {
         // One bounded GGUF, 48 shared F32 vectors, one boundary save per lane.
-        let rows = self.capacity.min(self.prompt_rows) as u64;
-        let plane = round(4 * W * rows, self.page)?;
+        let plane = |rows: usize| round(4 * W * self.capacity.min(rows) as u64, self.page);
+        let (plane, widest) = (plane(self.prompt_rows)?, plane(self.widest_rows)?);
         self.owners.modifiers = sum(&[
             round(1 << 20, self.page)?,
             times(48, round(4 * W, self.page)?)?,
             times(self.slots as u64, plane)?,
+            widest - plane,
         ])?;
         self.charge = sum(&[self.charge, self.owners.modifiers])?;
-        self.largest_buffer = self.largest_buffer.max(plane);
+        self.largest_buffer = self.largest_buffer.max(widest);
         Ok(())
     }
 
@@ -622,11 +626,13 @@ impl Plan {
         public: bool,
         wide_rows: Option<usize>,
     ) -> Result<Self> {
-        let prompt_rows = wide_rows.unwrap_or(super::super::Target::PREFILL_ROWS);
+        let widest_rows = wide_rows.unwrap_or(super::super::Target::PREFILL_ROWS);
+        let prompt_rows = widest_rows.min(super::super::Target::SHARED_ROWS);
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
         ensure!((1..=8).contains(&slots), "invalid Inkling slot count");
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
         let lane = Lane::new(capacity as u32, page, public, prompt_rows)?;
+        let widest = Lane::new(capacity as u32, page, public, widest_rows)?;
         let count = slots as u64;
         let p = |bytes| round(bytes, page);
         let owners = Owners {
@@ -666,6 +672,7 @@ impl Plan {
                     .into_iter()
                     .try_fold(0, |total, bytes| sum(&[total, p(bytes as u64)?]))?,
                 times(count, sum(&[p(4 * bank.columns as u64)?, lane.prompt_scratch])?)?,
+                widest.prompt_scratch - lane.prompt_scratch,
             ])?,
             // Separate provisional margin for driver, allocator caches,
             // pipeline registries, descriptors, metadata and host containers.
@@ -680,7 +687,7 @@ impl Plan {
             .max(2 * K * WINDOW.max(capacity as u64))
             .max(graph_largest);
         if public {
-            let rows = capacity.min(prompt_rows) as u64;
+            let rows = capacity.min(widest_rows) as u64;
             largest_buffer = largest_buffer
                 .max(public_routing(rows, page)?.1)
                 .max(public_routing(graph::LANES as u64, page)?.1);
@@ -698,6 +705,7 @@ impl Plan {
             capacity,
             slots,
             prompt_rows,
+            widest_rows,
             reading: wide_rows.map_or(Reading::Narrow, |_| Reading::Wide),
             page,
             head_columns: bank.columns,

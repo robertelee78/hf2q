@@ -5,13 +5,16 @@ use super::*;
 mod history;
 pub(super) mod native;
 
-const WINDOW: usize = 1024;
+/// Keys and values that a local visit keeps.
+pub(super) const WINDOW: usize = 1024;
 
 const HEADS: usize = 24;
 const KV_HEADS: usize = 8;
 const DIM: usize = 128;
 const KV: usize = KV_HEADS * DIM;
 const RELATIVE: usize = 16;
+/// Width of one place of such a ring: a key and a value.
+pub(super) const RING: usize = 2 * KV;
 
 pub(super) struct Slot {
     owner: Visit,
@@ -130,6 +133,15 @@ impl Row {
                 *dst = bf16::from_f32(src).to_bits();
             }
             dest = rest;
+        }
+        Ok(())
+    }
+
+    /// Key and value of one row, as the ring holds them.
+    pub(super) fn ring_at(&self, index: usize, dest: &mut [u16]) -> Result<()> {
+        let planes = [&self.key, &self.value];
+        for (plane, part) in planes.into_iter().zip(dest.chunks_exact_mut(KV)) {
+            part.copy_from_slice(&plane.as_logical_slice::<u16>()?[index * KV..(index + 1) * KV]);
         }
         Ok(())
     }

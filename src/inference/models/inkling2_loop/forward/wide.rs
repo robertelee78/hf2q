@@ -37,6 +37,7 @@ const GATE: [&str; 4] = [
 ];
 const LAYOUT: &str = "inkling_tile_layout";
 const TRAIL: &str = "inkling_tile_trail";
+const RING: &str = "inkling_tile_ring";
 
 /// How this host reads prompts. The wide kernels and those for tiles round
 /// differently from the ones they replace, so the route is part of the key of
@@ -85,7 +86,7 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
         .iter()
         .chain(&MIX)
         .chain(&GATE)
-        .chain([&LAYOUT, &TRAIL]);
+        .chain([&LAYOUT, &TRAIL, &RING]);
     let built = kernels.try_for_each(|&name| -> Result<()> {
         r.try_register_source(name, SHADER)?;
         let pipeline = r.get_pipeline(name, d.metal_device())?;
@@ -279,6 +280,29 @@ pub(super) fn trail(
     let groups = dest.element_count().div_ceil(256);
     e.memory_barrier();
     encode(e, r, d, TRAIL, &params, &buffers, [groups, 1], 256)
+}
+
+/// Keep the key and value of `row`, one after the other at the start of `dest`.
+pub(super) fn ring(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    row: usize,
+    [key, value]: [&MlxBuffer; 2],
+    dest: &MlxBuffer,
+) -> Result<()> {
+    let width = key.shape()[1..].iter().product::<usize>();
+    ensure!(
+        dest.element_count() >= 2 * width && row < key.shape()[0],
+        "invalid Inkling ring row"
+    );
+    let params = Rows {
+        query: row as u32,
+        width: width as u32,
+        ..Rows::new(1, 1)
+    };
+    let groups = (2 * width).div_ceil(256);
+    encode(e, r, d, RING, &params, &[key, value, dest], [groups, 1], 256)
 }
 
 /// The learned RMS norm alone.

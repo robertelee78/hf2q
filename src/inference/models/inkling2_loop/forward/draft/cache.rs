@@ -231,3 +231,11 @@ pub(in super::super) fn check_tile(t: &Target<'_>) -> Result<()> {
     }
     Ok(())
 }
+
+/// Forget what a tile that was given up reported. Its commands have ended.
+pub(in super::super) fn clear_tile(t: &mut Target<'_>) -> Result<()> {
+    if let Some(memory) = &mut t.memory {
+        memory.prompt.status.as_mut_slice::<u32>()?[0] = 0;
+    }
+    Ok(())
+}
