@@ -22469,11 +22469,11 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // One Flash slot uses the serial route, which reads the Engram table
-    // ahead. Several slots need independent cache and sampler ownership.
-    let flash = matches!(&loaded, LoadedModel::Deepseek41(_));
+    // Only the one-slot DSpark path uses serial anchor prefetch. Multi-slot
+    // speculation must preserve independent cache and sampler ownership.
+    let dspark = matches!(&loaded, LoadedModel::Deepseek41(d) if d.draft.is_some());
     if let EngineMode::SlotAware { max_slots } = mode {
-        if !flash || max_slots > 1 {
+        if !dspark || max_slots > 1 {
             worker_run_slot_aware(
                 loaded,
                 rx,
