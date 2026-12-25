@@ -175,6 +175,7 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
             ita_step<true, GLOBAL>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv,
                 table, {at, at, 0, false, false}, start, lane);
         acc.store(handed);
+        if (ita_column(lane) != 0) return; // four lanes hold the same two rows
         ITA_UNROLL (int r = 0; r < 2; ++r) {
             device float *own = kept + (rows.row[r] * 24 + head) * 2;
             own[0] = rows.peak[r];
