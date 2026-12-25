@@ -1,7 +1,7 @@
 //! Allocation bounds, not H payload estimates. Shared Metal storage counts
 //! once in unified memory. The pread page cache is distinct from those roots.
 use super::super::{graph, state, VisitPlan, WIDTH};
-use super::{experts, Context, VerifiedSet};
+use super::{super::wide::Reading, experts, Context, VerifiedSet};
 use crate::serve::resident_memory::Commitment;
 use anyhow::{ensure, Result};
 use mlx_native::{GgmlType, GgufFile};
@@ -456,9 +456,9 @@ impl Lane {
 pub(crate) struct Plan {
     pub(crate) capacity: usize,
     pub(crate) slots: usize,
-    /// Rows of a full prompt tile, and whether the wide kernels run it.
+    /// Rows of a full prompt tile, and the kernels that run it.
     pub(crate) prompt_rows: usize,
-    pub(crate) wide: bool,
+    pub(crate) reading: Reading,
     pub(crate) page: u64,
     head_columns: usize,
     pub(crate) largest_buffer: u64,
@@ -693,7 +693,7 @@ impl Plan {
             capacity,
             slots,
             prompt_rows,
-            wide: wide_rows.is_some(),
+            reading: wide_rows.map_or(Reading::Narrow, |_| Reading::Wide),
             page,
             head_columns: bank.columns,
             largest_buffer,
@@ -758,9 +758,10 @@ fn public_routing(rows: u64, page: u64) -> Result<(u64, u64)> {
         total = sum(&[total, round(bytes, page)?])?;
         largest = largest.max(bytes);
     }
-    // Workspace::bytes includes both IdMmScratch roots. Rounding their sum
-    // plus one page bounds independent rounding without copying native policy.
-    total = sum(&[total, round(remaining, page)?, page])?;
+    // Workspace::bytes includes both IdMmScratch roots and the order of the
+    // picks. Rounding their sum plus two pages bounds independent rounding
+    // without copying native policy.
+    total = sum(&[total, round(remaining, page)?, page, page])?;
     largest = largest.max(remaining);
     Ok((total, largest))
 }

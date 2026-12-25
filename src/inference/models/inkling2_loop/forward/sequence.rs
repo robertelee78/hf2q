@@ -59,6 +59,8 @@ pub(super) struct Row {
     scratch: Option<MlxBuffer>,
     // Use the tensor attention, whose planes are padded to whole blocks.
     wide: bool,
+    // Also the projections for tiles.
+    tiles: bool,
 }
 
 // Scan finite tiles as an integer maximum so the CPU can check whole vectors.
@@ -113,6 +115,7 @@ impl Row {
             gated: f(&[rows, heads, dim])?,
             scratch: None,
             wide: false,
+            tiles: false,
         })
     }
 
@@ -129,14 +132,15 @@ impl Row {
         Ok(())
     }
 
-    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool, wide: bool) -> Result<Self> {
+    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool, reading: Reading) -> Result<Self> {
         let mut row = Self::new(d, rows, global)?;
-        if wide {
+        if reading != Reading::Narrow {
             row.query = wide::padded(d, DType::BF16, &[rows, HEADS, DIM])?;
             row.relative = wide::padded(d, DType::BF16, &[rows, HEADS, RELATIVE])?;
             row.key = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
             row.value = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
             row.wide = true;
+            row.tiles = reading == Reading::Tiles;
         }
         Ok(row)
     }
@@ -178,10 +182,18 @@ impl Row {
     ) -> Result<()> {
         let rows = self.q.shape()[0];
         let widening = self.gated.slice_view(0, self.gated.element_count());
+        let (wide, tiles) = (self.wide, self.tiles);
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            if tiles && w.project_tile(cmd, r, d, name, streams[i], &flat)? {
+                return Ok(());
+            }
             w.project_input(cmd, r, d, name, streams[i], &flat, &widening)
-        })
+        })?;
+        if wide {
+            cmd.memory_barrier();
+        }
+        Ok(())
     }
 }
 

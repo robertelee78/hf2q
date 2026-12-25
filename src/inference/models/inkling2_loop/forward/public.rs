@@ -14,7 +14,7 @@ impl<'a> Target<'a> {
         projector: Option<&GgufFile>,
         automatic_projector: bool,
     ) -> Result<admission::PublicGeometry> {
-        let wide = wide::available(&mut KernelRegistry::new(), d)?;
+        let reading = wide::available(&mut KernelRegistry::new(), d)?;
         let plan = admission::reserve_public(
             d,
             path,
@@ -23,7 +23,7 @@ impl<'a> Target<'a> {
             has_glp,
             projector,
             automatic_projector,
-            wide,
+            reading,
         )?;
         Ok(plan.1)
     }
@@ -42,7 +42,7 @@ impl<'a> Target<'a> {
         let file = preflight.file;
         let d = worker.device;
         let glp = glp.map(steering::Plan::new).transpose()?;
-        let wide = wide::available(&mut worker.registry.borrow_mut(), d)?;
+        let reading = wide::available(&mut worker.registry.borrow_mut(), d)?;
         let (lease, mut geometry) = admission::reserve_public(
             d,
             path,
@@ -51,7 +51,7 @@ impl<'a> Target<'a> {
             glp.is_some(),
             projector,
             automatic_projector,
-            wide,
+            reading,
         )?;
         let capacity = geometry.capacity;
         let lanes = geometry.slots;

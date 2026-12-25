@@ -27,15 +27,15 @@ pub(super) struct Space {
 }
 
 impl Space {
-    fn new(d: &MlxDevice, n: usize, wide: bool) -> Result<Self> {
+    fn new(d: &MlxDevice, n: usize, reading: Reading) -> Result<Self> {
         Ok(Self {
             write: sequence::native::Writeback::new(d, alloc(d, DType::F32, &[n, WIDTH])?)?,
             planes: [
-                sequence::Row::tile(d, n, false, wide)?,
-                sequence::Row::tile(d, n, true, wide)?,
+                sequence::Row::tile(d, n, false, reading)?,
+                sequence::Row::tile(d, n, true, reading)?,
             ],
-            scratch: moe::Scratch::allocate(d, n)?,
-            gates: depth::Gates::new(d, n, wide)?,
+            scratch: moe::Scratch::allocate(d, n, reading == Reading::Tiles)?,
+            gates: depth::Gates::new(d, n, reading != Reading::Narrow)?,
             follow: None,
             saved: Vec::new(),
         })
@@ -66,7 +66,7 @@ impl Target<'_> {
     pub(super) const PREFILL_PARTITIONS: usize = 1024;
 
     fn tile_width(&self, available: usize) -> usize {
-        if self.wide {
+        if self.reading != Reading::Narrow {
             return available.min(self.prompt_rows);
         }
         let blocks = self.cursor / 1024 + 1;
@@ -143,7 +143,7 @@ impl Target<'_> {
         let kept = self.space.take();
         match kept.filter(|space| space.write.live.shape()[0] == n) {
             Some(space) => Ok(space),
-            None => Ok(Box::new(Space::new(self.ops.device, n, self.wide)?)),
+            None => Ok(Box::new(Space::new(self.ops.device, n, self.reading)?)),
         }
     }
 
@@ -266,7 +266,9 @@ impl Tile {
             if !self.ffn {
                 if let Some(memory) = t.memory.as_mut().filter(|memory| memory.active) {
                     if let Err(error) =
-                        memory.prompt.record(&t.ops, &mut cmd, logical, &self.space.write.live)
+                        memory
+                            .prompt
+                            .record(&t.ops, &mut cmd, logical, &self.space.write.live)
                     {
                         memory.disable(&error);
                         t.kept = None;
@@ -277,7 +279,7 @@ impl Tile {
             let memory = &mut t.memory;
             let kept = &mut t.kept;
             let end = t.cursor + self.space.write.live.shape()[0];
-            let wide = t.wide;
+            let wide = t.reading != Reading::Narrow;
             let blocks = &self.blocks;
             let conditioned = &mut self.conditioned;
             let remember = |ops: &Ops<'_>,
@@ -308,7 +310,7 @@ impl Tile {
                     None => self.space.follow.insert(depth::Follow::new(
                         t.ops.device,
                         self.space.write.live.shape()[0],
-                        t.wide,
+                        wide,
                     )?),
                 };
                 let mut half = sequence::Half { slot, row: plane };
