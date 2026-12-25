@@ -19,7 +19,7 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand};
+pub use budget::{allot, Demand, GROUP};
 use gpu::{Gpu, SMALL};
 use half::bf16;
 use load::{Block, Lin};
