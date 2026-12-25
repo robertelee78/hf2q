@@ -98,7 +98,7 @@ struct Shape {
     stored_dense: bool,
     /// Restore points for changed prompts. Given up before anything else.
     points: bool,
-    /// Read long prompts in pieces of up to 8192 tokens. Given up next.
+    /// Read long prompts in pieces of up to 8192 tokens.
     wide: bool,
 }
 
@@ -142,9 +142,10 @@ impl Prepared {
         Ok(())
     }
 
-    /// The shapes worth trying, best first. Defaults shrink to 128K and one
-    /// conversation before dense matrices stay as stored, and those before
-    /// drafting is given up. Shorter contexts are the last resort.
+    /// The shapes worth trying, best first. A default context shrinks to 128K
+    /// before prompts are read in smaller pieces, then to one conversation
+    /// before dense matrices stay as stored, and those before drafting is
+    /// given up. Shorter contexts are the last resort.
     fn shapes(&self, want: &Request) -> Vec<Shape> {
         const LONG: u32 = 131_072;
         let context_set = want.context_set || self.graft.is_some();
@@ -168,9 +169,12 @@ impl Prepared {
         let mut shapes = Vec::new();
         for &(draft, stored_dense) in &modes {
             for &slots in &slots {
-                for &context in std::iter::once(&asked).chain(&long) {
-                    for (points, wide) in self.extras(context) {
-                        shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
+                let contexts = || std::iter::once(&asked).chain(&long);
+                for wide in [true, false] {
+                    for &context in contexts().filter(|&&context| !wide || self.wide(context)) {
+                        for points in [true, false] {
+                            shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
+                        }
                     }
                 }
             }
@@ -186,9 +190,14 @@ impl Prepared {
         shapes
     }
 
+    /// This GPU reads prompts in pieces of up to 8192 tokens.
+    fn wide(&self, context: u32) -> bool {
+        self.gpu.wide && self.graft.is_none() && g6::retained() && context >= 8192
+    }
+
     /// Restore points and wide reading, in the order they are given up.
     fn extras(&self, context: u32) -> impl Iterator<Item = (bool, bool)> {
-        let wide = self.gpu.wide && self.graft.is_none() && g6::retained() && context >= 8192;
+        let wide = self.wide(context);
         [(true, true), (false, true), (true, false), (false, false)]
             .into_iter()
             .filter(move |extra| wide || !extra.1)
@@ -206,8 +215,8 @@ impl Prepared {
         if let Some(reason) = self.routes.exclusion(self.graft.is_some()) {
             self.without_draft(reason)?;
         }
-        // Images cost a text user nothing: the shape is settled without a
-        // projector that nobody asked for.
+        // Images cost a text user no context and no slot: the shape is settled
+        // without a projector that nobody asked for.
         let found = if self.vision.as_ref().is_some_and(|vision| vision.found) {
             self.vision.take()
         } else {
@@ -258,7 +267,7 @@ impl Prepared {
                 + vision_admission::scratch_bytes(shape.slots, plan.envelope.prefill_rows);
             self.vision = Some(projector);
             let mut seeing = None;
-            // Images come before restore points when both do not fit.
+            // Images come before restore points and wide reading when not all fit.
             for (points, wide) in self.extras(shape.context) {
                 if (points && !shape.points) || (wide && !shape.wide) {
                     continue;
@@ -293,6 +302,9 @@ impl Prepared {
         }
         if shape.slots < want.slots {
             lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
+        }
+        if self.wide(shape.context) && !shape.wide {
+            lowered.push("slower reading of long prompts".to_owned());
         }
         let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
             let limit = limit.0;

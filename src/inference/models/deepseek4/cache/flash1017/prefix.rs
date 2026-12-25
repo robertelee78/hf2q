@@ -348,10 +348,12 @@ impl PrefixSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn persistent(&self) -> bool {
         self.kept.store.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn save_prompt(&mut self) -> Result<()> {
         if let (Some(store), Some(turn)) = (&mut self.kept.store, &self.kept.slots[0].turn) {
             let schedule = disk::Schedule::Serial { rows: self.max_rows };
@@ -428,6 +430,7 @@ impl PrefixSession {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
         ensure!(
             self.kept.slots[0].turn.as_ref().is_some_and(|turn| !turn.restore_only),
@@ -519,6 +522,7 @@ impl PrefixSession {
 
     /// Advance only with a committed output token. G3 publishes its ledger
     /// after the GPU completes, never on a rejected or failed write.
+    #[cfg(test)]
     pub(crate) fn commit_token(
         &mut self,
         token: u32,

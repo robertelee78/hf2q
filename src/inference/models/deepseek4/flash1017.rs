@@ -391,6 +391,7 @@ impl Flash1017 {
         Ok((logits, taps))
     }
 
+    #[cfg(test)]
     pub(crate) fn verify_block(
         &mut self,
         tokens: &[u32],

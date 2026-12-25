@@ -11,7 +11,7 @@ mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
-pub(super) use generate::{generate_once, generate_stream, Block, Decode, solo_dice, JointSpec, RequestActivity};
+pub(super) use generate::{Block, Decode, solo_dice, JointSpec, RequestActivity};
 pub(in crate::serve) use artifact::Request;
 pub(crate) use vision_admission::ProjectorPath;
 use vision_admission::Request as Images;
@@ -108,7 +108,6 @@ pub(super) fn save_prompt(
 
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
-    plain_cost: Option<policy::PlainCost>,
     routes: routes::Routes,
     pub(super) draft: Option<crate::inference::models::deepseek4::flash1017::Draft>,
     pub(in crate::serve::api) vision: Option<crate::inference::vision::deepseek41::VisionEncoder>,
@@ -166,7 +165,7 @@ pub(crate) fn resident_weight_bytes(
 
 impl Deepseek41LoadedModel {
     pub(super) fn adaptive_draft(&self) -> bool {
-        self.plain_cost.is_some()
+        self.routes.execution.value == Execution::Served
     }
 
     pub(crate) fn load_with_context(
@@ -351,7 +350,6 @@ impl Deepseek41LoadedModel {
             session,
             draft,
             routes: prepared.routes,
-            plain_cost: (execution == Execution::Served).then(policy::PlainCost::default),
             vision,
             vision_projector,
             device,
