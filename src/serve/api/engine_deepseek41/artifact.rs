@@ -142,8 +142,9 @@ impl Prepared {
         Ok(())
     }
 
-    /// The shapes worth trying, best first. A default context shrinks to 128K
-    /// before prompts are read in smaller pieces, then to one conversation
+    /// The shapes worth trying, best first. With four conversations a
+    /// default context shrinks to 128K before prompts are read in smaller
+    /// pieces; with fewer it keeps its length. Then one conversation remains
     /// before dense matrices stay as stored, and those before drafting is
     /// given up. Shorter contexts are the last resort.
     fn shapes(&self, want: &Request) -> Vec<Shape> {
@@ -171,7 +172,10 @@ impl Prepared {
             for &slots in &slots {
                 let contexts = || std::iter::once(&asked).chain(&long);
                 for wide in [true, false] {
-                    for &context in contexts().filter(|&&context| !wide || self.wide(context)) {
+                    let fits = |&&context: &&u32| {
+                        !wide || self.wide(context) && (slots == 4 || context == asked)
+                    };
+                    for &context in contexts().filter(fits) {
                         for points in [true, false] {
                             shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
                         }

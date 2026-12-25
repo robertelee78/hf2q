@@ -146,6 +146,17 @@ impl ServingAdmission<'_> {
         )
     }
 
+    /// Whether `plan` fits now. Changes nothing, so any other plan may follow;
+    /// what [`Self::reserve`] has taken is never given back to a smaller one.
+    pub fn check(&self, plan: &ResourcePlan, device: &MlxDevice) -> Result<()> {
+        self.reservation.revalidate_loading_commitment(|other, current| {
+            let host = CapacitySnapshot::for_device(device)?;
+            require_fit(plan, &charge(plan, current, other, &host)?.1)?;
+            Ok(current)
+        })?;
+        Ok(())
+    }
+
     /// A refusal leaves the reservation as it was, so a smaller plan may follow.
     pub fn reserve(&mut self, plan: &ResourcePlan, device: &MlxDevice) -> Result<()> {
         let mut sampled = None;

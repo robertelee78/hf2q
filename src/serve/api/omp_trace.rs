@@ -147,9 +147,6 @@ impl Witness {
         self.restore.lock().expect("E6 restore lock").terminal_published = true;
     }
 
-    pub(super) fn set_action(&self, action: &'static str) {
-        self.restore.lock().expect("E6 restore lock").action = action;
-    }
     fn emit(&self, value: impl Serialize) -> Result<()> {
         let mut line = serde_json::to_vec(&value)?;
         line.push(b'\n');

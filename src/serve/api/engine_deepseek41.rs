@@ -267,14 +267,17 @@ impl Deepseek41LoadedModel {
         };
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
-        let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &mut admission {
-            Some(load) => load.reserve(plan, &device),
+        let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &admission {
+            Some(load) => load.check(plan, &device),
             None => plan.require_admission(&CapacitySnapshot::for_device(&device)?),
         })?;
         if let Some(error) = fit.refused {
             return Err(error);
         }
         let plan = fit.plan;
+        if let Some(load) = &mut admission {
+            load.reserve(&plan, &device)?;
+        }
         let context = prepared.context;
         let slots = plan.envelope.slots;
         if let Some(lowered) = &fit.lowered {
