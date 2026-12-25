@@ -217,10 +217,12 @@ kernel void inkling_tile_downs(constant InklingTile &p [[buffer(0)]],
         product.run(x, w, sum);
     }
     const float scale = scales[tile.expert];
+    float values[IT];
+    IP_UNROLL (int i = 0; i < IT; ++i) values[i] = sum[i];
     IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) {
         if (r * 8 + it_row(lane) >= tile.picks) continue;
         const short i = it_place(square, r);
         *(device float4 *)(out + ulong(tile.at[r]) * IP_K + unit + square * 16 + it_column(lane)) =
-            float4(sum[i], sum[i + 1], sum[i + 2], sum[i + 3]) * scale;
+            float4(values[i], values[i + 1], values[i + 2], values[i + 3]) * scale;
     }
 }

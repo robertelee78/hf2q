@@ -60,11 +60,12 @@ struct ita_block {
 };
 
 // The functions that take registers of the tensor units must be inlined: as a
-// call, the compiler of macOS 27.2 gave wrong values.
+// call, the compiler of macOS 27.2 gave wrong values. That of macOS 27.3 gives
+// wrong values when code with such registers branches. So their elements are
+// copied out before any decision, and written without one.
 //
-// One block for both rows of the lane. FAR: a full block past the last learned
-// distance, which needs no mask and no bias.
-template <bool FAR, bool GLOBAL, typename Query, typename Sum>
+// One block for both rows of the lane.
+template <bool GLOBAL, typename Query, typename Sum>
 METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread Query &query,
         thread Sum &acc, thread ita_rows &rows, device bfloat *k, device bfloat *v,
         device const bfloat *table, const ita_block b, const int start, const ushort lane) {
@@ -73,30 +74,28 @@ METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread 
     ita_plane values(v + b.base * 1024, ita_shape(ITA_D, ITA_C), across);
     auto score = dots.template get_destination_cooperative_tensor<Query, ita_plane, float>();
     dots.run(query, keys, score);
-    float top[2] = {ITA_NEVER, ITA_NEVER}, shrink[2], sum[2] = {0, 0};
+    float x[ITA_C / 2], top[2] = {ITA_NEVER, ITA_NEVER}, shrink[2], sum[2] = {0, 0};
+    ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) x[i] = score[i];
     ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) {
         const int r = (i >> 2) & 1;
-        float x = ita_b(ita_b(score[i]) * 0.08838834764831845f);
-        if (!FAR) {
-            const int c = b.base + ita_column(lane, i), pos = start + rows.row[r];
-            int age = pos - (b.origin + c);
-            bool live = rows.filled[r] && c >= b.at;
-            if (b.ring) {
-                age &= ITA_W - 1;
-                live = live && pos - age < start && pos - age >= 0;
-            } else {
-                live = live && age >= 0 && (b.own || c < start) && (GLOBAL || age < ITA_W);
-            }
-            if (live && age < ITA_W) {
-                float bias = 0;
-                ITA_UNROLL (int j = 0; j < 16; ++j)
-                    bias += rows.states[r][j / 4][j % 4] * float(table[j * ITA_W + age]);
-                x = ita_b(x + ita_b(bias));
-            }
-            x = live ? x : ITA_NEVER;
+        x[i] = ita_b(ita_b(x[i]) * 0.08838834764831845f);
+        const int c = b.base + ita_column(lane, i), pos = start + rows.row[r];
+        int age = pos - (b.origin + c);
+        bool live = rows.filled[r] && c >= b.at;
+        if (b.ring) {
+            age &= ITA_W - 1;
+            live = live && pos - age < start && pos - age >= 0;
+        } else {
+            live = live && age >= 0 && (b.own || c < start) && (GLOBAL || age < ITA_W);
         }
-        score[i] = x;
-        top[r] = max(top[r], x);
+        if (live && age < ITA_W) {
+            float bias = 0;
+            ITA_UNROLL (int j = 0; j < 16; ++j)
+                bias += rows.states[r][j / 4][j % 4] * float(table[j * ITA_W + age]);
+            x[i] = ita_b(x[i] + ita_b(bias));
+        }
+        x[i] = live ? x[i] : ITA_NEVER;
+        top[r] = max(top[r], x[i]);
     }
     ITA_UNROLL (int r = 0; r < 2; ++r) {
         top[r] = ita_row_max(top[r]);
@@ -107,7 +106,7 @@ METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread 
     auto weight = dots.template get_destination_cooperative_tensor<Query, ita_plane, bfloat>();
     ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) {
         const int r = (i >> 2) & 1;
-        const float e = fast::exp(score[i] - rows.peak[r]);
+        const float e = fast::exp(x[i] - rows.peak[r]);
         weight[i] = bfloat(e);
         sum[r] += e;
     }
@@ -153,18 +152,11 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
 
     const int kv = (head / 3) * ITA_D;
     const int low = start + first, high = start + min(first + ITA_Q, count) - 1;
-    int at = 0;
-    if (GLOBAL) {
-        const int far = min(start, low - ITA_W + 1);
-        for (; at + ITA_C <= far; at += ITA_C)
-            ita_step<true, true>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv, table,
-                {at, at, 0, false, false}, start, lane);
-    }
-    for (int part = 0; part < 2; ++part, at = 0) {
+    for (int part = 0; part < 2; ++part) {
         // The ring's slots stay in slot order; age comes from the slot.
         const bool ring = part == 0 && !GLOBAL;
         const int length = part ? high - start + 1 : (GLOBAL ? start : min(start, ITA_W));
-        for (; at < length; at += ITA_C) {
+        for (int at = 0; at < length; at += ITA_C) {
             // Never read past the end of a history that is not whole blocks.
             const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
             const int origin = part ? start : 0;
@@ -176,18 +168,20 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
             } else if (!GLOBAL && low - (origin + base + ITA_C - 1) >= ITA_W) {
                 continue;
             }
-            ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
+            ita_step<GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
                 (part ? v : prior_v) + kv, table, {base, at, origin, ring, part == 1}, start, lane);
         }
     }
 
     const float scale[2] = {1.0f / rows.total[0], 1.0f / rows.total[1]};
+    float sums[ITA_D / 2];
+    ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) sums[i] = acc[i];
     ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) {
         const int r = (i >> 2) & 1;
         if (!rows.filled[r]) continue;
         const int to = (rows.row[r] * 24 + head) * ITA_D + ita_column(lane, i);
         const float sigmoid = 1.0f / (1.0f + precise::exp(-ita_b(gate[to])));
-        out[to] = ita_b(ita_b(acc[i] * scale[r]) * sigmoid);
+        out[to] = ita_b(ita_b(sums[i] * scale[r]) * sigmoid);
     }
 }
 
