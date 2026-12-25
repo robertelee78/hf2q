@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::{
     identity::{AttentionPrecision, CacheIdentity, DraftPolicy, OutputHead, ReplayPolicy},
-    image::Decoded,
+    image::{self, Decoded},
 };
 use super::{Cache, Execution, Key, PrefixSource, Turn};
 use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
@@ -123,7 +123,7 @@ impl Schedule {
             Self::Inflight { rows, slots } => (1, rows, slots),
         };
         let mut bytes = [0; 28];
-        bytes[..8].copy_from_slice(b"D41PFX02");
+        bytes[..8].copy_from_slice(b"D41PFX03");
         bytes[8..11].copy_from_slice(&key.controls);
         bytes[11] = mode;
         bytes[12..20].copy_from_slice(&(rows as u64).to_le_bytes());
@@ -131,6 +131,9 @@ impl Schedule {
         bytes
     }
 }
+
+/// About 2.6 MB each, for the first and the last 16K tokens of a prompt.
+const SAVED_POINTS: usize = 8;
 
 struct Bounded<'a> {
     file: &'a mut std::fs::File,
@@ -167,11 +170,20 @@ pub(super) fn persist(
     );
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
-    let writer = Bounded {
+    let mut writer = Bounded {
         file: temp.as_file_mut(),
         left: if budget == 0 { u64::MAX } else { budget },
     };
-    cache.write_scoped_image(writer, &schedule.scope(&turn.key), Some(&turn.prompt))?;
+    let digest = cache.write_scoped_image(&mut writer, &schedule.scope(&turn.key), Some(&turn.prompt))?;
+    // The newest points let a changed prompt continue after a restart, the
+    // first ones a new conversation. The image holds the rows they need.
+    // A file that is nearly over the budget keeps fewer.
+    let room = usize::try_from(writer.left)?.saturating_sub(40) / (cache.plan().point_bytes() + 8);
+    let end = cache.points().partition_point(|p| p.position <= turn.prompt.position);
+    let first = SAVED_POINTS.min(end).min(room);
+    let last = end.saturating_sub(SAVED_POINTS.min(room - first)).max(first);
+    let points = &cache.points()[..end];
+    image::write_points(writer, points[..first].iter().chain(&points[last..]), &digest)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -191,12 +203,14 @@ fn map(path: &Path) -> Result<Mmap> {
     Ok(unsafe { Mmap::map(&file)? })
 }
 
+/// Continue the saved prompt, or a changed one from the saved point `at`.
 pub(super) fn resume(
     cache: &mut Cache,
     path: &Path,
     input: &[u32],
     key: &Key,
     schedule: Schedule,
+    at: Option<usize>,
 ) -> Result<Option<PrefixSource>> {
     // The on-disk text scope cannot authenticate image content.
     if !key.pictures.is_empty() {
@@ -209,16 +223,24 @@ pub(super) fn resume(
             return Ok(None);
         }
     };
-    let image = match Decoded::parse(
-        &mapped,
-        &schedule.scope(key),
-        Some(input),
-        &cache.config,
-        cache.plan(),
-        cache.identity,
-        &cache.fingerprint,
-    ) {
-        Ok(image) => image,
+    let decoded = image::split_points(&mapped).and_then(|(body, points)| {
+        let image = Decoded::parse(
+            body,
+            &schedule.scope(key),
+            Some((input, at)),
+            &cache.config,
+            cache.plan(),
+            cache.identity,
+            &cache.fingerprint,
+        )?;
+        let points = match cache.point_limit {
+            0 => Vec::new(),
+            _ => image::read_points(points, body, cache.plan(), image.position())?,
+        };
+        Ok((image, points))
+    });
+    let (image, points) = match decoded {
+        Ok(decoded) => decoded,
         Err(error) => {
             tracing::debug!(%error, "Flash-1017 checkpoint rejected");
             return Ok(None);
@@ -226,6 +248,20 @@ pub(super) fn resume(
     };
     // Do not turn an installation failure into a hit or run a partially
     // installed graph. Only validation failures above are ordinary misses.
-    image.install(cache)?;
+    match at {
+        Some(position) => image.install_point(cache, points, position)?,
+        None => image.install(cache, points)?,
+    }
     Ok(Some(PrefixSource::Disk))
+}
+
+/// Where `input` could continue from a point saved in this file, or zero.
+/// Only a hint: [`resume`] validates the whole file.
+pub(super) fn changed_depth(path: &Path, input: &[u32], key: &Key, schedule: Schedule) -> usize {
+    let depth = || -> Result<usize> {
+        let mapped = map(path)?;
+        let (body, points) = image::split_points(&mapped)?;
+        image::changed_depth(body, points, &schedule.scope(key), input)
+    };
+    depth().unwrap_or(0)
 }

@@ -1,4 +1,4 @@
-//! Request-local dashboard lifecycle, shared by serial and inflight decode.
+//! Request-local dashboard lifecycle.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;

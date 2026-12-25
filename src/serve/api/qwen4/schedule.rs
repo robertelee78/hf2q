@@ -114,6 +114,7 @@ impl Schedule<'_, '_> {
             .map(|a| match a.left() {
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
+                    a.place.cursor - a.place.cached,
                     lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor),
                 ),
             })
@@ -170,6 +171,7 @@ impl Schedule<'_, '_> {
             return Ok(());
         }
 
+        let copies = lane.copies;
         let mut caches = lane.conversations.caches();
         // Rows of one request take time from the others, so several look less
         // far ahead: three tokens for two of them, one for four.
@@ -189,13 +191,13 @@ impl Schedule<'_, '_> {
                 slot: caches[place.slot].take().context("Qwen4 slot not active")?,
                 tokens: &place.tokens,
                 media: match demand[i] {
-                    Demand::Prefill(_) => place.features.window(),
+                    Demand::Prefill(..) => place.features.window(),
                     Demand::Decode(_) => forward::Media::default(),
                 },
                 pending_limit: lane.pending,
                 proposed: match demand[i] {
                     Demand::Decode(_) => Some(grants[i] - 1),
-                    Demand::Prefill(_) => {
+                    Demand::Prefill(..) => {
                         (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
@@ -210,7 +212,7 @@ impl Schedule<'_, '_> {
             order.push(i);
             turn.window(place.copied, match demand[i] {
                 Demand::Decode(_) => &place.proposals[..grants[i] - 1],
-                Demand::Prefill(_) => &[],
+                Demand::Prefill(..) => &[],
             });
             turns.push((turn, None));
         }
@@ -225,7 +227,7 @@ impl Schedule<'_, '_> {
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
                 Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some((id, turn.follow())),
+                    Ok((id, None)) => Some((id, if copies { turn.follow() } else { Vec::new() })),
                     Ok((_, done)) => {
                         *end = Some(done);
                         None

@@ -19,7 +19,7 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand};
+pub use budget::{allot, Demand, GROUP};
 use gpu::{Gpu, SMALL};
 use half::bf16;
 use load::{Block, Lin};
@@ -67,6 +67,12 @@ const DRAFT: [&str; 3] = [
     "nextn.hc_head_down.weight",
     "nextn.hc_head_up.weight",
 ];
+
+/// The matrices that read "mixed" after ATTN, in the attention and in the
+/// DeltaNet layers, and after FFN.
+const QSA_IN: [&str; 2] = ["heads", "index"];
+const DELTA_IN: [&str; 2] = ["attn_qkv_gate.weight", "ssm_beta_alpha.weight"];
+const FFN_IN: [&str; 2] = ["router", "ffn_gate_up_shexp.weight"];
 
 pub struct Graph<'d> {
     gpu: Gpu<'d>,
@@ -261,7 +267,7 @@ impl Graph<'_> {
             Refusal::History
         );
         let device = self.gpu.device;
-        self.scratch.reserve(device, rows, lanes.len())?;
+        self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
         self.scratch.sheet(device, &spans)?;
         if let Some(glp) = &self.glp {
             self.scratch.steering(device, rows, glp.rank)?;
@@ -325,6 +331,7 @@ impl Graph<'_> {
         let mut x = Streams {
             at: "x0",
             pending: false,
+            steer: None,
         };
         let blocks = &self.blocks;
         // Only the first layer is independent of the n-gram rows.
@@ -355,8 +362,8 @@ impl Graph<'_> {
         }
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
-            run.read(&self.head, OUTPUT, &mut x)?;
             let output = self.head.get("output.weight")?;
+            run.read(&self.head, OUTPUT, &mut x, run.pass.cut(&[output], emitted))?;
             let mut at = 0;
             let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
             while let Some(mut range) = ranges.next() {
@@ -373,28 +380,30 @@ impl Graph<'_> {
                 at += n;
             }
         } else if self.draft.is_some() {
-            run.settle(&mut x, None)?;
+            run.settle(&mut x, None, 0)?;
         }
         run.pass.send()?;
         let target = run.pass.sent();
         let hidden = x.at;
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
+            // The projection takes four rows for each token.
+            let fuse = w.get("nextn.eh_proj.weight")?;
+            let cut = run.pass.cut(&[fuse], 4 * trailing);
             for (span, t) in spans.iter().zip(&trail) {
                 let mut row = t.start;
                 if span.prefix != 0 {
                     let first = (&s.b["first"], span.lane);
-                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1)?;
+                    run.fuse(w, (&s.b["embeds"], span.start), first, row, 1, cut)?;
                     row += 1;
                 }
                 if span.rows > 1 {
                     let from = (&s.b[hidden], span.start);
-                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1)?;
+                    run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
                 }
             }
-            let mut x = Streams { at: x.other(), pending: false };
+            let mut x = Streams { at: x.other(), pending: false, steer: None };
             run.pass.barrier();
-            let fuse = w.get("nextn.eh_proj.weight")?;
             run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
             let mut run = Run {
                 pass: &mut *run.pass,
@@ -403,7 +412,7 @@ impl Graph<'_> {
                 phase: rows,
                 ..run
             };
-            run.read(w, ATTN, &mut x)?;
+            run.read(w, ATTN, &mut x, run.pass.cut(&w.all(QSA_IN)?, trailing))?;
             run.heads(w, LAYERS)?;
             run.pass.send()?;
         }
@@ -505,11 +514,21 @@ impl Graph<'_> {
             .zip(&mut states)
             .zip(&kept)
         {
-            let at = span.start * 8192;
-            let normalized = bytes_of(&s.b["normalized"], at, span.rows * 8192)?;
+            // One row is always kept: its convolution tails are in the spares too.
+            let one = span.rows == 1;
+            let spares = state
+                .iter_mut()
+                .filter(|(c, _)| one || matches!(c, Component::Recurrent(_)))
+                .map(|(c, b)| (*c, b))
+                .collect();
+            let normalized = if one {
+                None
+            } else {
+                Some(bytes_of(&s.b["normalized"], span.start * 8192, span.rows * 8192)?)
+            };
             let tail = if rows <= SMALL { span.start + kept.rows - 1 } else { span.lane };
             let pending = batch.roll(lane.slot, normalized, kept.rows)?;
-            ready.push(pending.exchange(state).prepare(
+            ready.push(pending.exchange(spares).prepare(
                 lane.slot,
                 &stage.trail,
                 lane.pending_limit,
@@ -571,13 +590,13 @@ impl Graph<'_> {
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }
-            let mut x = Streams { at: "x0", pending: false };
+            let mut x = Streams { at: "x0", pending: false, steer: None };
             if let (Some(w), 1..) = (&self.draft, rows) {
-                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows)?;
+                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
                 run.pass.barrier();
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;
-                run.read(w, DRAFT, &mut x)?;
+                run.read(w, DRAFT, &mut x, 0)?;
                 let output = self.sketch.as_ref().unwrap_or(self.head.get("output.weight")?);
                 run.pass.lin(output, &s.b["mixed"], &s.b["logits"], rows)?;
             }

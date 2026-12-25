@@ -113,8 +113,10 @@ impl Worker {
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
-            // prompt that arrives. One agent's own short turns stay whole.
-            let divide = if live > 0 || slot.prompt.read_ahead() {
+            // prompt that arrives. A short prompt itself stays whole: in
+            // slices, every one waiting behind it would start later.
+            let short = self.cohort.uncached(&slot.pending, &slot.prompt) <= choice::SHORT;
+            let divide = if (live > 0 && !short) || slot.prompt.read_ahead() {
                 MIN_SLICE
             } else {
                 4096
@@ -133,7 +135,6 @@ impl Worker {
                 });
                 let logits = supervised_gpu_call(&self.supervisor, "deepseek41_joint", || {
                     let span = span.context("lost interrupted prompt span")?;
-                    let draft = draft.context("missing interrupted DSpark draft")?;
                     self.cohort
                         .prefill_slice(index, &slot.pending, &mut slot.prompt, span, draft)
                 });
@@ -162,6 +163,7 @@ impl Worker {
                 // One decoder round is substantially shorter than a layer slice.
                 // At higher occupancy one round suffices; never nest GPU calls.
                 self.owed = if live == 1 { 2 } else { 1 };
+                self.read = 0;
                 return Ok(Step {
                     sizes,
                     indices: [index, 0, 0, 0],
@@ -336,7 +338,21 @@ impl Worker {
                     keep
                 }
             })
-        })?;
+        });
+        let logits = match (logits, turn) {
+            (Ok(logits), _) => logits,
+            (Err(error), choice::Turn::Prompt { index, .. })
+                if !is_worker_fatal(&self.supervisor, &error) =>
+            {
+                self.fail_prompt(index, error);
+                return Ok(Step::idle(index));
+            }
+            (Err(error), _) => return Err(error),
+        };
+        if let choice::Turn::Prompt { index, .. } = turn {
+            self.read += sizes[index];
+            self.owed = usize::from(self.read >= choice::PAUSE);
+        }
         let verify_time = start.elapsed();
         for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
             if let Some(slot) = slot {

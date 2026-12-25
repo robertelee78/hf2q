@@ -25,11 +25,11 @@ fn trained_interleaved_prefill() -> Result<()> {
         restore(&mut model)?;
         let mut flight = None;
         assert!(model
-            .prefill_slice(slot, 1, tokens, left, &draft, &mut flight, &mut None, &[])?
+            .prefill_slice(slot, 1, tokens, left, Some(&draft), &mut flight, &mut None, &[], &mut None)?
             .is_none());
         assert!(flight.is_some());
         assert!(model
-            .prefill_slice(slot, 2, tokens, left, &draft, &mut flight, &mut None, &[])
+            .prefill_slice(slot, 2, tokens, left, Some(&draft), &mut flight, &mut None, &[], &mut None)
             .is_err());
         assert_eq!(model.cache_at(slot)?.position(), 512);
         assert!(model.cache_at(slot)?.snapshot().is_err());
@@ -70,11 +70,11 @@ fn trained_interleaved_prefill() -> Result<()> {
             };
             let logits = if interrupted {
                 let mut flight = None;
-                let first = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight, &mut None, &[])?;
+                let first = model.prefill_slice(slot, 3, tokens, left, Some(&draft), &mut flight, &mut None, &[], &mut None)?;
                 assert!(first.is_none() && flight.is_some());
                 tick(&mut model, &mut digest)?;
                 loop {
-                    let y = model.prefill_slice(slot, 3, tokens, left, &draft, &mut flight, &mut None, &[])?;
+                    let y = model.prefill_slice(slot, 3, tokens, left, Some(&draft), &mut flight, &mut None, &[], &mut None)?;
                     if flight.is_none() {
                         break y;
                     }

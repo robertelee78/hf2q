@@ -21,6 +21,7 @@ use mlx_native::{
 
 const SOURCE: &str = include_str!("graph.metal");
 const TENSOR: &str = include_str!("tensor.metal");
+const STEPS: &str = include_str!("step.metal");
 /// Up to this many rows a product treats each row by itself, so a verified
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
@@ -39,7 +40,37 @@ pub(super) struct Gpu<'d> {
     dense: Option<DenseMatmulIdScratch>,
     /// The GPU has matrix units.
     pub tensor: bool,
+    /// It can also run the kernels of `JOINED`.
+    pub joined: bool,
+    /// Threads that pick the attended blocks of a row.
+    picks: usize,
 }
+
+/// The kernels of step.metal, with the threads of a threadgroup. They do several
+/// steps for few rows at once and were measured on GPUs with matrix units only.
+const JOINED: &[(&str, u64)] = &[
+    ("q4_delta", 1024),
+    ("q4_down_q8", 256),
+    ("q4_down_bf16", 256),
+    ("q4_steer", 256),
+    ("q4_up_q8", 256),
+    ("q4_up_bf16", 256),
+    ("q4_product_q8_1", 64),
+    ("q4_product_q8_2", 64),
+    ("q4_product_q8_3", 64),
+    ("q4_product_q8_4", 64),
+    ("q4_product_q8_5", 64),
+    ("q4_product_q8_6", 64),
+    ("q4_product_q8_7", 64),
+    ("q4_product_q8_8", 64),
+    ("q4_attend_parts", 256),
+    ("q4_attend_sum", 256),
+    ("q4_gate_up_q4k", 64),
+    ("q4_gate_up_q5k", 64),
+    ("q4_down_sum_q4k", 64),
+    ("q4_down_sum_q5k", 64),
+    ("q4_down_sum_q6k", 64),
+];
 
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
@@ -47,12 +78,32 @@ impl<'d> Gpu<'d> {
         registry.register_source("q4_attend_tensor", TENSOR);
         let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
         let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        // Other GPUs keep the separate steps: nothing was measured there.
+        let missing = JOINED.iter().filter(|_| tensor).find(|&&(name, threads)| {
+            registry.register_source(name, STEPS);
+            let kernel = registry.get_pipeline(name, device.metal_device());
+            !kernel.is_ok_and(|p| {
+                p.max_total_threads_per_threadgroup() >= threads && p.thread_execution_width() == 32
+            })
+        });
+        if let Some((name, _)) = missing {
+            tracing::warn!("Qwen4 writes more slowly: this GPU cannot run {name}");
+        }
+        let joined = tensor && missing.is_none();
+        // Any number from 256 picks the same blocks; 512 was the fastest.
+        let wide = joined && {
+            registry.register_source("q4_select", SOURCE);
+            let kernel = registry.get_pipeline("q4_select", device.metal_device());
+            kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 512)
+        };
         Self {
             device,
             registry,
             blocks: None,
             dense: None,
             tensor,
+            joined,
+            picks: if wide { 512 } else { 256 },
         }
     }
 
@@ -98,6 +149,22 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
+    /// Whether one of the matrices that read a buffer will cut its rows, so
+    /// that they have to be rounded first; see "fit" in graph.metal. mlx-native
+    /// keeps Q5_0 off the matrix units, and the F32 product does not cut.
+    pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
+        let cuts = readers.iter().any(|w| !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
+        usize::from(self.gpu.tensor && rows > SMALL && cuts)
+    }
+
+    pub fn joined(&self) -> bool {
+        self.gpu.joined
+    }
+
+    pub fn picks(&self) -> usize {
+        self.gpu.picks
+    }
+
     /// Start what is encoded so far.
     pub fn send(&mut self) -> Result<()> {
         let next = self.gpu.device.command_encoder()?;
@@ -113,10 +180,10 @@ impl Pass<'_, '_> {
 
     /// The first `count` commands are complete and their results can be read.
     pub fn wait(&mut self, count: usize) -> Result<()> {
-        for command in self.sent.drain(..count.min(self.sent.len())) {
-            command.wait_until_completed()?;
-        }
-        Ok(())
+        // Also after an error: later commands still use the scratch.
+        let done = self.sent.drain(..count.min(self.sent.len()));
+        let done = done.map(|command| command.wait_until_completed());
+        Ok(done.fold(Ok(()), |first, next| first.and(next))?)
     }
 
     pub fn barrier(&mut self) {
@@ -137,6 +204,7 @@ impl Pass<'_, '_> {
             let source = match name {
                 _ if name.starts_with("glp_") => GLP_PROJECTION_SHADER_SOURCE,
                 _ if name.ends_with("_tensor") => TENSOR,
+                _ if JOINED.iter().any(|step| step.0 == name) => STEPS,
                 _ => SOURCE,
             };
             registry.register_source(name, source);
@@ -153,7 +221,7 @@ impl Pass<'_, '_> {
                 self.encoder
                     .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
             }
-            Size::Groups(w, h, group) if name.starts_with("q4_attend") => {
+            Size::Groups(w, h, group) if matches!(name, "q4_attend_tensor" | "q4_attend_wide" | "q4_attend") => {
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,
@@ -199,6 +267,24 @@ impl Pass<'_, '_> {
                 [rows, w.width, w.rows, 0],
                 &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
                 Size::Groups(w.rows.div_ceil(64), rows.div_ceil(128), 128),
+            );
+        }
+        if self.gpu.joined && w.ty == GgmlType::Q8_0 && rows <= ROWWISE {
+            const KERNELS: [&str; ROWWISE] = [
+                "q4_product_q8_1",
+                "q4_product_q8_2",
+                "q4_product_q8_3",
+                "q4_product_q8_4",
+                "q4_product_q8_5",
+                "q4_product_q8_6",
+                "q4_product_q8_7",
+                "q4_product_q8_8",
+            ];
+            return self.run(
+                KERNELS[rows - 1],
+                [rows, w.rows, w.width, 0],
+                &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+                Size::Groups(w.rows.div_ceil(2), 1, 64),
             );
         }
         let Gpu {

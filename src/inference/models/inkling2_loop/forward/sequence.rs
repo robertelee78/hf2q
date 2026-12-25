@@ -5,13 +5,16 @@ use super::*;
 mod history;
 pub(super) mod native;
 
-const WINDOW: usize = 1024;
+/// Keys and values that a local visit keeps.
+pub(super) const WINDOW: usize = 1024;
 
 const HEADS: usize = 24;
 const KV_HEADS: usize = 8;
 const DIM: usize = 128;
 const KV: usize = KV_HEADS * DIM;
 const RELATIVE: usize = 16;
+/// Width of one place of such a ring: a key and a value.
+pub(super) const RING: usize = 2 * KV;
 
 pub(super) struct Slot {
     owner: Visit,
@@ -56,9 +59,12 @@ pub(super) struct Row {
     key: MlxBuffer,
     value: MlxBuffer,
     gated: MlxBuffer,
+    kept: MlxBuffer,
     scratch: Option<MlxBuffer>,
     // Use the tensor attention, whose planes are padded to whole blocks.
     wide: bool,
+    // Also the projections for tiles.
+    tiles: bool,
 }
 
 // Scan finite tiles as an integer maximum so the CPU can check whole vectors.
@@ -111,8 +117,10 @@ impl Row {
             key: b(&[rows, kv, dim])?,
             value: b(&[rows, kv, dim])?,
             gated: f(&[rows, heads, dim])?,
+            kept: f(&[rows, heads, 2])?,
             scratch: None,
             wide: false,
+            tiles: false,
         })
     }
 
@@ -129,16 +137,44 @@ impl Row {
         Ok(())
     }
 
-    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool, wide: bool) -> Result<Self> {
+    /// Key and value of one row, as the ring holds them.
+    pub(super) fn ring_at(&self, index: usize, dest: &mut [u16]) -> Result<()> {
+        let planes = [&self.key, &self.value];
+        for (plane, part) in planes.into_iter().zip(dest.chunks_exact_mut(KV)) {
+            part.copy_from_slice(&plane.as_logical_slice::<u16>()?[index * KV..(index + 1) * KV]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn tile(d: &MlxDevice, rows: usize, global: bool, reading: Reading) -> Result<Self> {
         let mut row = Self::new(d, rows, global)?;
-        if wide {
+        if reading != Reading::Narrow {
             row.query = wide::padded(d, DType::BF16, &[rows, HEADS, DIM])?;
             row.relative = wide::padded(d, DType::BF16, &[rows, HEADS, RELATIVE])?;
             row.key = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
             row.value = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
+            row.gated = wide::padded(d, DType::F32, &[rows, HEADS, DIM])?;
+            row.kept = wide::padded(d, DType::F32, &[rows, HEADS, 2])?;
             row.wide = true;
+            row.tiles = reading == Reading::Tiles;
         }
         Ok(row)
+    }
+
+    /// Every plane that has a row for each row of a tile.
+    pub(super) fn planes(&mut self) -> impl Iterator<Item = experts::Plane<'_>> {
+        let one = [&mut self.q, &mut self.rel, &mut self.sink, &mut self.gate];
+        let one = one.into_iter().chain(self.dynamic.iter_mut().flatten());
+        let blocks = [
+            &mut self.query,
+            &mut self.relative,
+            &mut self.key,
+            &mut self.value,
+            &mut self.gated,
+            &mut self.kept,
+        ];
+        let one = one.chain(&mut self.raw).map(|plane| (plane, false));
+        one.chain(blocks.map(|plane| (plane, true)))
     }
 
     // The local, non-messaged path broadcasts one input. Global and
@@ -178,10 +214,18 @@ impl Row {
     ) -> Result<()> {
         let rows = self.q.shape()[0];
         let widening = self.gated.slice_view(0, self.gated.element_count());
+        let (wide, tiles) = (self.wide, self.tiles);
         self.projections(|name, i, dst| {
             let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            if tiles && w.project_tile(cmd, r, d, name, streams[i], &flat)? {
+                return Ok(());
+            }
             w.project_input(cmd, r, d, name, streams[i], &flat, &widening)
-        })
+        })?;
+        if wide {
+            cmd.memory_barrier();
+        }
+        Ok(())
     }
 }
 
@@ -245,13 +289,17 @@ impl Slot {
 }
 
 impl Half<'_> {
-    fn visit_batch(&self, live: &[f32]) -> Result<state::Batch> {
+    fn visit_batch(&self, live: &MlxBuffer) -> Result<state::Batch> {
         ensure!(self.pending.is_none(), "attention row already pending");
         let rows = self.row.q.shape()[0];
-        ensure!(live.len() == rows * WIDTH, "incorrect visit width");
-        // A wide tile starts from the previous visit's checked output.
+        ensure!(
+            live.element_count() == rows * WIDTH,
+            "incorrect visit width"
+        );
+        // A wide tile starts from the previous visit's checked output, which
+        // the GPU may still be writing.
         if !self.row.wide {
-            finite("live", live)?;
+            finite("live", live.as_logical_slice()?)?;
         }
         let lane = state::Lane {
             start: self.cursor as u32,
@@ -272,7 +320,7 @@ impl Half<'_> {
         mut e: mlx_native::CommandEncoder,
         write: &mut native::Writeback,
     ) -> Result<()> {
-        let batch = self.visit_batch(write.live.as_logical_slice()?)?;
+        let batch = self.visit_batch(&write.live)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         self.encode_writer(o, w, batch, write, false, &mut e)?;

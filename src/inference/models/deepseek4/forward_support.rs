@@ -49,7 +49,7 @@ thread_local! {
     // session. Separate arenas let serving release prefill scratch after TTFT
     // while preserving the small steady-state decode working set.
     static PREFILL_POOL: RefCell<MlxBufferPool> = RefCell::new(MlxBufferPool::new());
-    static DOUBLE_LEAD: Cell<bool> = const { Cell::new(false) };
+    static WIDE_LEAD: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     // Multi-layer recorded prefill may recycle GPU-only scratch between
     // layers, but CPU-written parameters must remain unique until the grouped
     // command buffer completes.
@@ -63,20 +63,21 @@ thread_local! {
     static DECODE_POOL_WAS_RELEASED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Issue the lead's GPU temporaries from successor-sized roots. Keep the
-/// wider buckets out of decode, host uploads and subsequent submissions.
+/// Issue the lead's GPU temporaries, `rows` wide, from roots that also fit
+/// `next` rows, its successor. Keep the wider buckets out of decode, host
+/// uploads and subsequent submissions.
 pub(super) struct WideLead;
 
 impl WideLead {
-    pub(super) fn enter() -> Self {
-        assert!(!DOUBLE_LEAD.replace(true));
+    pub(super) fn enter(rows: usize, next: usize) -> Self {
+        assert!(rows <= next && WIDE_LEAD.replace(Some((rows, next))).is_none());
         Self
     }
 }
 
 impl Drop for WideLead {
     fn drop(&mut self) {
-        DOUBLE_LEAD.set(false);
+        WIDE_LEAD.set(None);
     }
 }
 
@@ -266,12 +267,14 @@ pub(super) fn alloc(
     match TRANSIENT_POOL_PHASE.with(Cell::get) {
         TransientPoolPhase::Prefill => PREFILL_POOL
             .with(|pool| {
-                let buffer = if DOUBLE_LEAD.get() {
-                    // The checked byte product also bounds twice the element count.
+                let buffer = if let Some((rows, next)) = WIDE_LEAD.get() {
                     // Expose only the logical lead extent to graph kernels.
-                    let capacity = bytes.checked_mul(2).context("wide lead size overflow")?;
+                    let room = elements.checked_mul(next).context("wide lead size overflow")?;
+                    let room = room.div_ceil(rows);
+                    let capacity = room.checked_mul(dtype.size_of());
+                    let capacity = capacity.context("wide lead size overflow")?;
                     pool.borrow_mut()
-                        .alloc_uninitialized(device, capacity, dtype, vec![elements * 2])?
+                        .alloc_uninitialized(device, capacity, dtype, vec![room])?
                         .slice_view(0, elements)
                         .with_shape(shape)?
                 } else {
@@ -351,6 +354,32 @@ pub(super) fn alloc_persistent(
     device
         .alloc_buffer(bytes, dtype, shape)
         .with_context(|| format!("allocate persistent DeepSeek-V4 {label}"))
+}
+
+/// A buffer whose producer writes every element before anything reads it, so
+/// neither an old content nor a fresh one needs clearing. `previous` must be
+/// settled: no GPU work may still use it. It may be larger; the result ends
+/// where the new shape does, so no reader can reach rows left behind it.
+pub(super) fn alloc_overwritten(
+    device: &MlxDevice,
+    previous: Option<MlxBuffer>,
+    dtype: DType,
+    shape: Vec<usize>,
+    label: &str,
+) -> Result<MlxBuffer> {
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))
+        .with_context(|| format!("DeepSeek-V4 {label} shape overflow"))?;
+    if let Some(old) = previous.filter(|b| b.dtype() == dtype && b.element_count() >= elements) {
+        return Ok(old.slice_view(0, elements).with_shape(shape)?);
+    }
+    let bytes = elements
+        .checked_mul(dtype.size_of())
+        .with_context(|| format!("DeepSeek-V4 {label} byte size overflow"))?;
+    // SAFETY: the caller's producer covers the whole shape.
+    unsafe { device.alloc_buffer_for_overwrite(bytes, dtype, shape) }
+        .with_context(|| format!("allocate DeepSeek-V4 {label}"))
 }
 
 pub(super) fn rms_params(

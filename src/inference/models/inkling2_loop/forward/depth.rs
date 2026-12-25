@@ -25,6 +25,14 @@ pub(super) const FORGET_GAIN: [&str; 8] = [
     "loop_mlp_gain.weight",
 ];
 
+/// Nothing clears a flag: a tile with one fails and gives up its buffers.
+fn flagged(status: &Option<MlxBuffer>) -> Result<bool> {
+    Ok(match status {
+        Some(status) => status.as_slice::<u32>()?[0] != 0,
+        None => false,
+    })
+}
+
 // Query-major planes keep every token of a stream contiguous for the
 // learned gates. Only the active prefix belongs to this half-visit.
 struct Mix {
@@ -33,7 +41,8 @@ struct Mix {
     rows: usize,
     used: usize,
     pairs: usize,
-    wide: bool,
+    // Set by the wide kernels themselves.
+    status: Option<MlxBuffer>,
 }
 
 impl Mix {
@@ -44,8 +53,11 @@ impl Mix {
             rows,
             used: 0,
             pairs: 0,
-            wide,
+            status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })
+    }
+    fn planes(&mut self) -> [experts::Plane<'_>; 2] {
+        [(&mut self.values, false), (&mut self.stats, false)]
     }
     fn plane(&self, i: usize) -> Result<MlxBuffer> {
         let n = self.rows * WIDTH;
@@ -74,13 +86,16 @@ impl Mix {
             .values
             .slice_view(0, self.used * WIDTH)
             .with_shape(vec![self.used, WIDTH])?;
-        if self.wide {
-            wide::mix(e, r, d, sources, query, &stats, &dest)
+        if let Some(status) = &self.status {
+            wide::mix(e, r, d, sources, query, &stats, &dest, status)
         } else {
             Ok(ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?)
         }
     }
     fn check_stats(&self) -> Result<()> {
+        if self.status.is_some() && !flagged(&self.status)? {
+            return Ok(());
+        }
         for pair in self.stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
             ensure!(
                 pair[0] > 0. && pair[0].is_finite() && pair[1].is_finite(),
@@ -162,10 +177,19 @@ impl Gate {
             mid: wide::padded(d, DType::F32, &[rows, 64])?,
             forget: alloc(d, DType::F32, &[rows, WIDTH])?,
             gain: alloc(d, DType::F32, &[rows, WIDTH])?,
-            result: alloc(d, DType::BF16, &[rows, WIDTH])?,
+            result: wide::padded(d, DType::BF16, &[rows, WIDTH])?,
             gated: false,
             status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
         })
+    }
+    fn planes(&mut self) -> [experts::Plane<'_>; 5] {
+        [
+            (&mut self.pair, true),
+            (&mut self.mid, true),
+            (&mut self.forget, false),
+            (&mut self.gain, false),
+            (&mut self.result, true),
+        ]
     }
     #[allow(clippy::too_many_arguments)]
     fn encode(
@@ -181,8 +205,7 @@ impl Gate {
         msg: Option<&MlxBuffer>,
     ) -> Result<()> {
         self.gated = msg.is_some();
-        if let Some(status) = &mut self.status {
-            status.as_mut_slice::<u32>()?[0] = 0;
+        if let Some(status) = &self.status {
             let Some(message) = msg else {
                 return wide::norm(e, r, d, x, gamma, &self.result, status);
             };
@@ -249,10 +272,8 @@ impl Gate {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
-        if let Some(status) = &self.status {
-            if status.as_slice::<u32>()?[0] == 0 {
-                return Ok(());
-            }
+        if self.status.is_some() && !flagged(&self.status)? {
+            return Ok(());
         }
         if self.gated {
             for buf in [&self.pair, &self.mid, &self.forget, &self.gain] {
@@ -285,6 +306,12 @@ impl Follow {
             gate: Gate::new(d, n, wide)?,
             residual: alloc(d, DType::F32, &[n, WIDTH])?,
         })
+    }
+    /// Use the front of every plane for a tile of `rows` rows.
+    pub(super) fn planes(&mut self, rows: usize) -> impl Iterator<Item = experts::Plane<'_>> {
+        self.mix.rows = rows;
+        let planes = self.mix.planes().into_iter().chain(self.gate.planes());
+        planes.chain([(&mut self.residual, false)])
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
@@ -328,12 +355,30 @@ impl Follow {
     pub(super) fn check_stats(&self) -> Result<()> {
         self.mix.check_stats()
     }
+    /// For visits that were not checked one by one.
+    pub(super) fn flagged(&self) -> Result<bool> {
+        Ok(flagged(&self.mix.status)? || flagged(&self.gate.status)?)
+    }
     pub(super) fn check_mix(&self) -> Result<()> {
         self.mix.check()
     }
 }
 
 impl Gates {
+    /// For visits that were not checked one by one.
+    pub(super) fn flagged(&self) -> Result<bool> {
+        let paths = self.paths.iter().map(|gate| &gate.status);
+        for status in [&self.depth.status, &self.messages.status]
+            .into_iter()
+            .chain(paths)
+        {
+            if flagged(status)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn ffn_message(&self) -> Result<MlxBuffer> {
         self.messages.plane(3)
     }
@@ -345,6 +390,16 @@ impl Gates {
             messages: Mix::new(d, rows, 4, 2, wide)?,
             paths: [gate()?, gate()?, gate()?],
         })
+    }
+
+    /// Use the front of every plane for a tile of `rows` rows.
+    pub(super) fn planes(&mut self, rows: usize) -> impl Iterator<Item = experts::Plane<'_>> {
+        let mixes = [&mut self.depth, &mut self.messages];
+        let mixes = mixes.into_iter().flat_map(move |mix| {
+            mix.rows = rows;
+            mix.planes()
+        });
+        mixes.chain(self.paths.iter_mut().flat_map(Gate::planes))
     }
 
     // Message four is consumed by FFN, potentially after a scheduler yield.

@@ -151,7 +151,7 @@ impl Capture {
         let query = shared.get("output_depth_query")?;
         let norm = shared.get("output_norm.weight")?;
         if wide_route {
-            wide::mix(e, r, d, sources, query, &stats, &mixed)?;
+            wide::mix(e, r, d, sources, query, &stats, &mixed, &self.status)?;
             wide::norm(e, r, d, &mixed, norm, &rounded, &self.status)?;
         } else {
             controller.chain_mix(e, r, d, sources, query, &stats, &mixed)?;
@@ -228,6 +228,14 @@ pub(in super::super) fn check_tile(t: &Target<'_>) -> Result<()> {
             memory.prompt.status.as_slice::<u32>()?[0] == 0,
             "nonfinite draft terminal capture"
         );
+    }
+    Ok(())
+}
+
+/// Forget what a tile that was given up reported. Its commands have ended.
+pub(in super::super) fn clear_tile(t: &mut Target<'_>) -> Result<()> {
+    if let Some(memory) = &mut t.memory {
+        memory.prompt.status.as_mut_slice::<u32>()?[0] = 0;
     }
     Ok(())
 }

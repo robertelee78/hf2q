@@ -1,7 +1,7 @@
 //! Allocation bounds, not H payload estimates. Shared Metal storage counts
 //! once in unified memory. The pread page cache is distinct from those roots.
 use super::super::{graph, state, VisitPlan, WIDTH};
-use super::{experts, Context, VerifiedSet};
+use super::{super::wide::Reading, experts, Context, VerifiedSet};
 use crate::serve::resident_memory::Commitment;
 use anyhow::{ensure, Result};
 use mlx_native::{GgmlType, GgufFile};
@@ -354,7 +354,8 @@ impl Lane {
         let local_kv = times(2 * locals, b(K * WINDOW)?)?;
         let conv = times(2 * n, sum(&[b(4 * K)?, b(4 * W)?])?)?;
         // Planes of one row of a prompt tile: projected Q/relative/sink/gate,
-        // raw K,V and two writers, normalized Q/relative/K/V, gated output.
+        // raw K,V and two writers, normalized Q/relative/K/V, gated output,
+        // peak and sum of the weights.
         let q = 24 * 128;
         let rel = 24 * 16;
         let row = sum(&[
@@ -371,6 +372,7 @@ impl Lane {
             b(K)?,
             b(K)?,
             f(q)?,
+            f(24 * 2)?,
         ])?;
         // The journal of the row or tile under way, and the one that can
         // take back the last committed row.
@@ -399,7 +401,8 @@ impl Lane {
                     times(40, f(W)?)?,
                 ])?,
             )?;
-            let saved = b(2 * locals * K * rows + 8 * n * (K + W))?;
+            // No visit displaces more keys and values than its ring holds.
+            let saved = b(2 * locals * K * rows.min(WINDOW) + 8 * n * (K + W))?;
             let grouped = if public {
                 // One F32 public workspace belongs to each suspended tile.
                 public_routing(rows, page)?.0
@@ -434,6 +437,9 @@ impl Lane {
                 grouped,
                 gates,
                 f(rows * 10)?,
+                // One row of each visit, and the flags of the three blends.
+                b(2 * n * (2 * K + W))?,
+                times(3, f(1)?)?,
             ])?
         };
         // A full host snapshot per lane, including the four histories. Allow
@@ -456,9 +462,11 @@ impl Lane {
 pub(crate) struct Plan {
     pub(crate) capacity: usize,
     pub(crate) slots: usize,
-    /// Rows of a full prompt tile, and whether the wide kernels run it.
+    /// Rows of a full prompt tile, and the kernels that run it.
     pub(crate) prompt_rows: usize,
-    pub(crate) wide: bool,
+    /// Rows of the tile for a conversation that reads alone, one at a time.
+    pub(crate) widest_rows: usize,
+    pub(crate) reading: Reading,
     pub(crate) page: u64,
     head_columns: usize,
     pub(crate) largest_buffer: u64,
@@ -477,7 +485,7 @@ impl Plan {
             times(4, p(2 * K * WINDOW)?)?,
             times(2, p(2 * K * self.capacity as u64)?)?,
         ])?)?;
-        let prompt_rows = self.prompt_rows as u64;
+        let prompt_rows = self.widest_rows as u64;
         let context_rows = prompt_rows.max(graph::ROWS as u64);
         // Memory::feature, input block, output token IDs, five independent
         // prompt captures (three taps, terminal mix, normalized terminal),
@@ -515,15 +523,16 @@ impl Plan {
 
     pub(super) fn add_glp(&mut self) -> Result<()> {
         // One bounded GGUF, 48 shared F32 vectors, one boundary save per lane.
-        let rows = self.capacity.min(self.prompt_rows) as u64;
-        let plane = round(4 * W * rows, self.page)?;
+        let plane = |rows: usize| round(4 * W * self.capacity.min(rows) as u64, self.page);
+        let (plane, widest) = (plane(self.prompt_rows)?, plane(self.widest_rows)?);
         self.owners.modifiers = sum(&[
             round(1 << 20, self.page)?,
             times(48, round(4 * W, self.page)?)?,
             times(self.slots as u64, plane)?,
+            widest - plane,
         ])?;
         self.charge = sum(&[self.charge, self.owners.modifiers])?;
-        self.largest_buffer = self.largest_buffer.max(plane);
+        self.largest_buffer = self.largest_buffer.max(widest);
         Ok(())
     }
 
@@ -617,11 +626,13 @@ impl Plan {
         public: bool,
         wide_rows: Option<usize>,
     ) -> Result<Self> {
-        let prompt_rows = wide_rows.unwrap_or(super::super::Target::PREFILL_ROWS);
+        let widest_rows = wide_rows.unwrap_or(super::super::Target::PREFILL_ROWS);
+        let prompt_rows = widest_rows.min(super::super::Target::SHARED_ROWS);
         ensure!((1..=1 << 20).contains(&capacity), "invalid Inkling context");
         ensure!((1..=8).contains(&slots), "invalid Inkling slot count");
         ensure!(page.is_power_of_two(), "invalid Inkling page size");
         let lane = Lane::new(capacity as u32, page, public, prompt_rows)?;
+        let widest = Lane::new(capacity as u32, page, public, widest_rows)?;
         let count = slots as u64;
         let p = |bytes| round(bytes, page);
         let owners = Owners {
@@ -661,6 +672,7 @@ impl Plan {
                     .into_iter()
                     .try_fold(0, |total, bytes| sum(&[total, p(bytes as u64)?]))?,
                 times(count, sum(&[p(4 * bank.columns as u64)?, lane.prompt_scratch])?)?,
+                widest.prompt_scratch - lane.prompt_scratch,
             ])?,
             // Separate provisional margin for driver, allocator caches,
             // pipeline registries, descriptors, metadata and host containers.
@@ -675,7 +687,7 @@ impl Plan {
             .max(2 * K * WINDOW.max(capacity as u64))
             .max(graph_largest);
         if public {
-            let rows = capacity.min(prompt_rows) as u64;
+            let rows = capacity.min(widest_rows) as u64;
             largest_buffer = largest_buffer
                 .max(public_routing(rows, page)?.1)
                 .max(public_routing(graph::LANES as u64, page)?.1);
@@ -693,7 +705,8 @@ impl Plan {
             capacity,
             slots,
             prompt_rows,
-            wide: wide_rows.is_some(),
+            widest_rows,
+            reading: wide_rows.map_or(Reading::Narrow, |_| Reading::Wide),
             page,
             head_columns: bank.columns,
             largest_buffer,
@@ -758,9 +771,10 @@ fn public_routing(rows: u64, page: u64) -> Result<(u64, u64)> {
         total = sum(&[total, round(bytes, page)?])?;
         largest = largest.max(bytes);
     }
-    // Workspace::bytes includes both IdMmScratch roots. Rounding their sum
-    // plus one page bounds independent rounding without copying native policy.
-    total = sum(&[total, round(remaining, page)?, page])?;
+    // Workspace::bytes includes both IdMmScratch roots and the order of the
+    // picks. Rounding their sum plus two pages bounds independent rounding
+    // without copying native policy.
+    total = sum(&[total, round(remaining, page)?, page, page])?;
     largest = largest.max(remaining);
     Ok((total, largest))
 }

@@ -69,6 +69,7 @@ impl Half<'_> {
                 &row.key,
                 &row.value,
                 &row.gated,
+                &row.kept,
             ];
             wide::attention(e, r, d, history, global, &buffers)?;
             return Ok(());
@@ -124,6 +125,10 @@ impl Half<'_> {
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
+        if row.tiles && w.project_tile(e, r, d, "attn_output.weight", &gated, &row.raw[2])? {
+            e.memory_barrier();
+            return Ok(());
+        }
         w.project_output(e, r, d, &gated, &row.raw[2])?;
         Ok(())
     }
@@ -141,13 +146,12 @@ impl Half<'_> {
         let r = &mut *registry;
         let row = &self.row;
         self.project_output(d, r, e, w)?;
-        // Each check ORs into one idle expert flag. Reset once, before the
-        // submission, and never reuse the flag until the attention fence.
+        // Each check ORs into the flag of the idle expert space, which the tile
+        // cleared when it began.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);
         let planes = self.device_attention_check();
         if gate_check || planes {
             let status = o.scratch.status();
-            status.as_logical_mut_slice::<u32>()?[0] = 0;
             if gate_check {
                 for gate in gates {
                     gate.encode_check(e, r, d, status)?;
@@ -221,14 +225,17 @@ impl Half<'_> {
         experts: &mut moe::Scratch,
         has_time: &mut impl FnMut() -> bool,
         finish: impl FnOnce(&Ops<'_>, &mut mlx_native::CommandEncoder, &Writeback),
+        flight: &mut flight::Flight,
+        (index, trail): (usize, &MlxBuffer),
     ) -> Result<bool> {
-        let batch = self.visit_batch(write.live.as_logical_slice()?)?;
+        let batch = self.visit_batch(&write.live)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
         self.encode_attention_output(batch, o, w, &mut e, gates)?;
         std::mem::swap(&mut write.result, &mut follow.residual);
         self.encode_writer(o, w, batch, write, false, &mut e)?;
         if !has_time() {
-            e.commit_and_wait()?;
+            // An error of a visit before this one must not hide behind a check.
+            flight.finish(e)?;
             self.check_attention_output(o, gates)?;
             self.residual(w, batch, write.result.as_logical_slice()?)?;
             return Ok(false);
@@ -267,6 +274,23 @@ impl Half<'_> {
             )?;
         }
         finish(o, &mut e, write);
+        if scan && self.row.wide {
+            // The GPU has all checks of this visit, so the next can follow
+            // without a wait. The tile reads the flags when it lands.
+            let row = write.live.shape()[0] - 5;
+            let registry = &mut o.registry.borrow_mut();
+            let width = trail.element_count() - RING;
+            let writers = trail.slice_view((RING * 2) as u64, width);
+            wide::trail(&mut e, registry, o.device, row, &self.row.raw, &writers)?;
+            if write.live.shape()[0] > self.capacity() {
+                let row = write.live.shape()[0] - 1 - WINDOW;
+                let ring = [&self.row.key, &self.row.value];
+                wide::ring(&mut e, registry, o.device, row, ring, trail)?;
+            }
+            write.spare.extend(ffn_save);
+            flight.send(e, index)?;
+            return Ok(true);
+        }
         e.commit_and_wait()?;
         // Consume just bit one. Revisit failed values on the CPU in original
         // diagnostic order, including any simultaneous attention failure.
@@ -313,15 +337,17 @@ impl Half<'_> {
         let d = o.device;
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], WIDTH];
-        let live = &data.live;
+        // An exposed writer of the experts leaves a plane that is no block.
+        data.spare.extend(data.save.take());
         data.save = if boundary {
             Some(match data.spare.pop() {
                 Some(plane) => plane,
-                None => alloc(d, DType::F32, &shape)?,
+                None => data.boundary(d, shape[0])?,
             })
         } else {
             None
         };
+        let live = &data.live;
         let raw = &self.row.raw[index];
         let mut cache = self.cache();
         if expose_ffn {
@@ -372,15 +398,41 @@ pub(in super::super) struct Writeback {
     pub(in super::super) save: Option<MlxBuffer>,
     // Boundary planes of finished blocks, all of this tile's shape.
     pub(in super::super) spare: Vec<MlxBuffer>,
+    /// Every plane above at its full number of rows, wherever it is now.
+    whole: Vec<MlxBuffer>,
 }
 impl Writeback {
     pub(in super::super) fn new(d: &MlxDevice, live: MlxBuffer) -> Result<Self> {
         let result = alloc(d, DType::F32, live.shape())?;
         Ok(Self {
+            whole: vec![live.clone(), result.clone()],
             live,
             result,
             save: None,
             spare: Vec::new(),
         })
     }
+
+    fn boundary(&mut self, d: &MlxDevice, rows: usize) -> Result<MlxBuffer> {
+        let whole = alloc(d, DType::F32, self.whole[0].shape())?;
+        self.whole.push(whole.clone());
+        front(&whole, rows)
+    }
+
+    /// Use the front of the planes for a new tile of `rows` rows. Nothing of
+    /// the last one may still be needed.
+    pub(in super::super) fn fit(&mut self, rows: usize) -> Result<()> {
+        let mut planes = self.whole.iter().map(|whole| front(whole, rows));
+        self.live = planes.next().context("missing Inkling live plane")??;
+        self.result = planes.next().context("missing Inkling result plane")??;
+        self.save = None;
+        self.spare = planes.collect::<Result<_>>()?;
+        Ok(())
+    }
+}
+
+fn front(whole: &MlxBuffer, rows: usize) -> Result<MlxBuffer> {
+    Ok(whole
+        .slice_view(0, rows * WIDTH)
+        .with_shape(vec![rows, WIDTH])?)
 }

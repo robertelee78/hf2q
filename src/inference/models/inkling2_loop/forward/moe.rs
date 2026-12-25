@@ -8,21 +8,39 @@ pub(super) struct Scratch {
     mx: Option<experts::Workspace>,
     public: Option<experts::public::Workspace>,
     rows: usize,
+    /// The rows a workspace is made for.
+    full: usize,
+    tiles: bool,
     status: MlxBuffer,
 }
 
 impl Scratch {
-    pub(super) fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
+    /// `tiles`: a prompt tile of a host that runs the tile kernels.
+    pub(super) fn allocate(device: &MlxDevice, rows: usize, tiles: bool) -> Result<Self> {
         u32::try_from(rows)?;
         Ok(Self {
             nv: None,
             mx: None,
             public: None,
             rows,
+            full: rows,
+            tiles,
             status: alloc(device, DType::U32, &[1])?,
         })
     }
 
+    /// Use the front of the workspace for a tile of `rows` rows.
+    pub(super) fn fit(&mut self, rows: usize) -> Result<()> {
+        ensure!(
+            self.nv.is_none() && self.mx.is_none(),
+            "only public experts share a workspace between tiles"
+        );
+        self.rows = rows;
+        self.public.as_mut().map_or(Ok(()), |space| space.fit(rows))
+    }
+
+    /// The kernels only set the flag. Whoever keeps the space after a fault
+    /// has to clear it.
     pub(super) fn status(&mut self) -> &mut MlxBuffer {
         &mut self.status
     }
@@ -47,12 +65,14 @@ impl Scratch {
             use experts::public::Workspace;
             let space = match &mut self.public {
                 Some(space) => space,
-                none => none.insert(Workspace::new(
-                    d,
-                    rows[0],
-                    &rows,
-                    Workspace::bytes(rows[0], &rows)?,
-                )?),
+                none => {
+                    let full = [self.full as u32];
+                    let bytes = Workspace::bytes(full[0], &full)?;
+                    let space = Workspace::new(d, full[0], &full, bytes, self.tiles)?;
+                    let space = none.insert(space);
+                    space.fit(self.rows)?;
+                    space
+                }
             };
             space.encode(e, r, d, layer, stride, lanes, input, status)?;
             return Ok(&mut space.accumulated);
@@ -105,7 +125,6 @@ pub(super) fn encode_tile(
 ) -> Result<()> {
     let registry = &mut *o.registry.borrow_mut();
     let status = o.scratch.status.clone();
-    o.scratch.status.as_mut_slice::<u32>()?[0] = 0;
     let n = raw.shape()[0] as u32;
     let output = o.scratch.encode(
         command,
@@ -122,6 +141,10 @@ pub(super) fn encode_tile(
         gate.encode_check(command, registry, o.device, &status)?;
     }
     Ok(())
+}
+
+pub(super) fn flagged(scratch: &Scratch) -> Result<bool> {
+    Ok(scratch.status.as_logical_slice::<u32>()?[0] != 0)
 }
 
 pub(super) fn check_tile(scratch: &Scratch, gate: &depth::Gate, w: &Weights) -> Result<()> {

@@ -14,31 +14,60 @@ pub(super) struct Tile {
     conditioned: bool,
 }
 
-/// The buffers of a tile, kept for the next tile of the same prompt.
-/// Allocating them zeroes hundreds of megabytes at the full width.
+/// The buffers of a tile, kept for the next tile, also of another prompt.
+/// Allocating them clears hundreds of megabytes.
 pub(super) struct Space {
+    /// The most rows it has room for.
+    full: usize,
+    whole: experts::Whole,
+    follow_whole: experts::Whole,
     // Live is the incoming depth plane at attention, then its residual at FFN.
     write: sequence::native::Writeback,
     planes: [sequence::Row; 2],
     scratch: moe::Scratch,
     gates: depth::Gates,
     follow: Option<depth::Follow>,
+    /// By cache slot, what one row of each visit left in the histories.
+    trail: MlxBuffer,
     saved: Vec<u16>,
 }
 
+/// What one row leaves: its key and value for the ring, then the raw key,
+/// value and both writers.
+const TRAIL: usize = sequence::RING + 2 * (1024 + WIDTH);
+
 impl Space {
-    fn new(d: &MlxDevice, n: usize, wide: bool) -> Result<Self> {
+    fn new(d: &MlxDevice, n: usize, reading: Reading, slots: usize) -> Result<Self> {
         Ok(Self {
+            full: n,
+            whole: experts::Whole::default(),
+            follow_whole: experts::Whole::default(),
             write: sequence::native::Writeback::new(d, alloc(d, DType::F32, &[n, WIDTH])?)?,
             planes: [
-                sequence::Row::tile(d, n, false, wide)?,
-                sequence::Row::tile(d, n, true, wide)?,
+                sequence::Row::tile(d, n, false, reading)?,
+                sequence::Row::tile(d, n, true, reading)?,
             ],
-            scratch: moe::Scratch::allocate(d, n)?,
-            gates: depth::Gates::new(d, n, wide)?,
+            scratch: moe::Scratch::allocate(d, n, reading == Reading::Tiles)?,
+            gates: depth::Gates::new(d, n, reading != Reading::Narrow)?,
             follow: None,
+            trail: alloc(d, DType::BF16, &[slots, TRAIL])?,
             saved: Vec::new(),
         })
+    }
+
+    /// Use the front of every plane for a tile of `rows` rows. Always all of
+    /// them: a tile that was given up can have left some in each other's place.
+    fn fit(&mut self, rows: usize) -> Result<()> {
+        let planes = self.planes.iter_mut().flat_map(sequence::Row::planes);
+        let planes = planes.chain(self.gates.planes(rows)).collect();
+        self.whole.fit(planes, self.full, rows)?;
+        self.scratch.fit(rows)?;
+        self.write.fit(rows)?;
+        if let Some(follow) = &mut self.follow {
+            let planes = follow.planes(rows).collect();
+            self.follow_whole.fit(planes, self.full, rows)?;
+        }
+        Ok(())
     }
 }
 
@@ -52,11 +81,14 @@ impl Target<'_> {
     pub(crate) const PREFILL_ROWS: usize = 128;
 
     /// Tiles for the wide kernels, best first; admission takes the first that
-    /// fits. The undo record of a tile holds one row for each slot of the
-    /// local history, so 1024 is the limit.
-    pub(super) const WIDE_ROWS: [usize; 4] = [1024, 512, 256, Self::PREFILL_ROWS];
+    /// fits. The first is only for a conversation that nobody waits for.
+    pub(super) const WIDE_ROWS: [usize; 5] = [2048, 1024, 512, 256, Self::PREFILL_ROWS];
+    /// The most rows of a tile while other conversations are at work: they
+    /// wait for whole visits.
+    pub(super) const SHARED_ROWS: usize = 1024;
 
-    /// The most prompt tokens one tile of this target can hold.
+    /// The most prompt tokens of a tile while other conversations are at work.
+    /// Positions are saved at multiples of it.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
     }
@@ -66,8 +98,8 @@ impl Target<'_> {
     pub(super) const PREFILL_PARTITIONS: usize = 1024;
 
     fn tile_width(&self, available: usize) -> usize {
-        if self.wide {
-            return available.min(self.prompt_rows);
+        if self.reading != Reading::Narrow {
+            return available.min(self.tile_rows);
         }
         let blocks = self.cursor / 1024 + 1;
         available
@@ -82,6 +114,7 @@ impl Target<'_> {
             "invalid Inkling prompt extent"
         );
         let n = self.tile_width(remaining.len());
+        self.tile_rows = self.prompt_rows;
         let emit = final_span && n == remaining.len();
         if n == 1 {
             return self.begin_row(remaining[0], emit);
@@ -139,12 +172,44 @@ impl Target<'_> {
         self.begin_tile(space, keys, false)
     }
 
-    fn space(&mut self, n: usize) -> Result<Box<Space>> {
+    /// The prompt is read: leave the tile buffers to whoever reads next.
+    pub(super) fn give_space(&mut self) {
+        // The narrow tiles keep the workspace of their exact size.
         let kept = self.space.take();
-        match kept.filter(|space| space.write.live.shape()[0] == n) {
-            Some(space) => Ok(space),
-            None => Ok(Box::new(Space::new(self.ops.device, n, self.wide)?)),
+        if let Some(space) = kept.filter(|_| self.reading != Reading::Narrow) {
+            let mut kept = self.state.pool.space.borrow_mut();
+            if kept.as_ref().is_none_or(|kept| kept.full < space.full) {
+                *kept = Some(space);
+            }
         }
+    }
+
+    fn space(&mut self, n: usize) -> Result<Box<Space>> {
+        let (d, slots) = (self.ops.device, self.slots.len());
+        if self.reading == Reading::Narrow {
+            let kept = self.space.take();
+            return match kept.filter(|space| space.write.live.shape()[0] == n) {
+                Some(space) => Ok(space),
+                None => Ok(Box::new(Space::new(d, n, self.reading, slots)?)),
+            };
+        }
+        // Whatever is too small goes before a wider set is made.
+        let own = self.space.take().filter(|space| space.full >= n);
+        let kept = own.or_else(|| self.state.pool.space.take().filter(|space| space.full >= n));
+        let mut space = match kept {
+            Some(space) => space,
+            None => {
+                let most = if n > self.prompt_rows {
+                    self.widest_rows
+                } else {
+                    self.prompt_rows
+                };
+                let full = most.min(self.capacity).max(n);
+                Box::new(Space::new(d, full, self.reading, slots)?)
+            }
+        };
+        space.fit(n)?;
+        Ok(space)
     }
 
     fn begin_tile(
@@ -153,6 +218,8 @@ impl Target<'_> {
         keys: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
         emit: bool,
     ) -> Result<()> {
+        // A tile that failed can have left its flag.
+        self.ops.scratch.status().as_mut_slice::<u32>()?[0] = 0;
         let saved = std::mem::take(&mut space.saved);
         let span = cache::span::Span::begin(self, keys, saved)?;
         self.tile = Some(Box::new(Tile {
@@ -171,9 +238,14 @@ impl Target<'_> {
 
 impl Tile {
     pub(super) fn cancel(self, t: &mut Target<'_>) -> Result<()> {
+        // Visits under way ended before the tile gave its place to others.
+        if t.reading != Reading::Narrow {
+            t.space = Some(self.space);
+        }
         self.span.abort(t)?;
         t.rewind_drafts();
-        Ok(())
+        // Its last visit may have left a flag for rows that are gone now.
+        draft::cache::clear_tile(t)
     }
 
     pub(super) fn resume(
@@ -182,8 +254,12 @@ impl Tile {
         budget: usize,
         has_time: impl FnMut() -> bool,
     ) -> Result<Slice> {
-        let result =
-            mlx_native::metal::objc::rc::autoreleasepool(|| self.evaluate(t, budget, has_time));
+        let result = mlx_native::metal::objc::rc::autoreleasepool(|| {
+            let mut flight = flight::Flight::default();
+            let result = self.evaluate(t, budget, has_time, &mut flight);
+            // An error of the GPU ends the worker, so it goes before any other.
+            result.map_err(|error| flight.settle().err().unwrap_or(error))
+        });
         match result {
             Ok(slice) => {
                 if slice.result.is_ready() {
@@ -192,10 +268,13 @@ impl Tile {
                     }
                     let mut space = self.space;
                     space.saved = self.span.publish(t);
-                    if !self.emit {
+                    if t.reading == Reading::Narrow {
                         space.write.spare.extend(self.blocks);
                         space.write.spare.extend(self.bank);
-                        t.space = Some(space);
+                    }
+                    t.space = Some(space);
+                    if self.emit {
+                        t.give_space();
                     }
                 } else {
                     t.tile = Some(self);
@@ -214,11 +293,44 @@ impl Tile {
         }
     }
 
+    /// Wait for the visits under way and take their results together.
+    fn land(
+        &mut self,
+        ops: &mut Ops<'_>,
+        state: &mut cache::State,
+        flight: &mut flight::Flight,
+    ) -> Result<()> {
+        let slots = flight.land()?;
+        if slots.is_empty() {
+            return Ok(());
+        }
+        let space = &self.space;
+        let follow = space.follow.as_ref().map(depth::Follow::flagged);
+        for (site, flagged) in [
+            ("attention or residual", moe::flagged(&ops.scratch)?),
+            ("experts", moe::flagged(&space.scratch)?),
+            ("blends", space.gates.flagged()?),
+            (
+                "message of the experts",
+                follow.transpose()?.unwrap_or(false),
+            ),
+        ] {
+            ensure!(
+                !flagged,
+                "nonfinite Inkling {site} in one of {} prompt visits before {}",
+                slots.len(),
+                self.logical
+            );
+        }
+        self.span.keep(&slots, state, &space.trail)
+    }
+
     fn evaluate(
         &mut self,
         t: &mut Target<'_>,
         budget: usize,
         mut has_time: impl FnMut() -> bool,
+        flight: &mut flight::Flight,
     ) -> Result<Slice> {
         let plan = VisitPlan::reference().0;
         let mut stages = 0;
@@ -227,6 +339,7 @@ impl Tile {
             let logical = self.logical;
             stages += 1;
             if logical == plan.len() {
+                self.land(&mut t.ops, &mut t.state, flight)?;
                 // The writing graph has the head for the last row.
                 let rows = self.blocks.iter().chain([&self.space.write.live]);
                 let rows = rows.map(last_row).collect::<Result<Vec<_>>>()?;
@@ -234,6 +347,11 @@ impl Tile {
                     stages,
                     result: Poll::Ready(Some(t.scores(&rows)?)),
                 });
+            }
+            let pair = !self.ffn && stages < budget;
+            if !pair {
+                // Half a visit is checked on the CPU.
+                self.land(&mut t.ops, &mut t.state, flight)?;
             }
             let v = plan[logical];
             let w = &t.bank.layers[v.physical as usize];
@@ -249,7 +367,6 @@ impl Tile {
                         .extend(std::mem::replace(&mut self.bank, bank));
                 }
             }
-            let pair = !self.ffn && stages < budget;
             let message = (pair && v.pass > 1)
                 .then(|| self.space.gates.ffn_message())
                 .transpose()?;
@@ -266,7 +383,9 @@ impl Tile {
             if !self.ffn {
                 if let Some(memory) = t.memory.as_mut().filter(|memory| memory.active) {
                     if let Err(error) =
-                        memory.prompt.record(&t.ops, &mut cmd, logical, &self.space.write.live)
+                        memory
+                            .prompt
+                            .record(&t.ops, &mut cmd, logical, &self.space.write.live)
                     {
                         memory.disable(&error);
                         t.kept = None;
@@ -277,7 +396,7 @@ impl Tile {
             let memory = &mut t.memory;
             let kept = &mut t.kept;
             let end = t.cursor + self.space.write.live.shape()[0];
-            let wide = t.wide;
+            let wide = t.reading != Reading::Narrow;
             let blocks = &self.blocks;
             let conditioned = &mut self.conditioned;
             let remember = |ops: &Ops<'_>,
@@ -305,12 +424,20 @@ impl Tile {
                 // A one-credit FIFO turn needs no second controller workspace.
                 let follow = match &mut self.space.follow {
                     Some(f) => f,
-                    None => self.space.follow.insert(depth::Follow::new(
-                        t.ops.device,
-                        self.space.write.live.shape()[0],
-                        t.wide,
-                    )?),
+                    none => {
+                        let full = self.space.full;
+                        let f = none.insert(depth::Follow::new(t.ops.device, full, wide)?);
+                        let rows = self.space.write.live.shape()[0];
+                        let planes = f.planes(rows).collect();
+                        self.space.follow_whole.fit(planes, full, rows)?;
+                        f
+                    }
                 };
+                let index = v.cache_slot as usize;
+                let trail = self
+                    .space
+                    .trail
+                    .slice_view((index * TRAIL * 2) as u64, TRAIL);
                 let mut half = sequence::Half { slot, row: plane };
                 joined = half
                     .paired_tile(
@@ -327,6 +454,8 @@ impl Tile {
                         &mut self.space.scratch,
                         &mut has_time,
                         remember,
+                        flight,
+                        (index, &trail),
                     )
                     .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
                 stages += usize::from(joined);
@@ -360,21 +489,25 @@ impl Tile {
                 );
             }
             if self.ffn || joined {
-                self.span
-                    .record(v.cache_slot as usize, &mut t.state, plane)?;
+                if !flight.holds(v.cache_slot as usize) {
+                    self.span
+                        .record(v.cache_slot as usize, &mut t.state, plane)?;
+                }
                 self.logical += 1;
                 if self.logical == plan.len() && !self.emit {
+                    self.land(&mut t.ops, &mut t.state, flight)?;
                     return Ok(Slice {
                         stages,
                         result: Poll::Ready(None),
                     });
                 }
             }
-            // The span owns rollback. Advance only after the fence and every
-            // check; a yield resumes on the new live plane, even mid-visit.
+            // The span owns rollback, and visits under way land before a yield,
+            // which resumes on the new live plane, even mid-visit.
             std::mem::swap(&mut self.space.write.live, &mut self.space.write.result);
             self.ffn = !self.ffn && !joined;
         }
+        self.land(&mut t.ops, &mut t.state, flight)?;
         Ok(Slice {
             stages,
             result: Poll::Pending,

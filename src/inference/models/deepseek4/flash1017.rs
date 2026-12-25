@@ -16,7 +16,7 @@ mod hc;
 pub(crate) mod imatrix;
  mod index;
 mod joint;
-pub(crate) use joint::{Flight, SpanRead, MIN_SLICE};
+pub(crate) use joint::{Flight, SpanRead, Spent, MIN_SLICE};
 #[cfg(test)]
 mod joint_tests;
 mod linear;
@@ -38,7 +38,7 @@ use super::engram::{
     MAX_ENGRAM_CHUNK_TOKENS,
 };
 use super::forward::EmbeddingArena;
-use super::forward_support::{alloc, alloc_persistent, LayerScratch};
+use super::forward_support::{alloc, alloc_overwritten, alloc_persistent, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
 use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
@@ -129,6 +129,7 @@ pub struct Flash1017 {
     cache: Cache,
     extra_slots: Vec<joint::Slot>,
     encode_scratch: Option<joint::EncodeScratch>,
+    alone: (Option<EmbeddingArena>, MlxBufferPool),
     identity: CacheIdentity,
     glp: Option<BoundPolicy>,
     max_rows: usize,
@@ -335,6 +336,7 @@ impl Flash1017 {
             cache,
             extra_slots: Vec::new(),
             encode_scratch: None,
+            alone: Default::default(),
             identity,
             glp,
             max_rows,
@@ -389,6 +391,7 @@ impl Flash1017 {
         Ok((logits, taps))
     }
 
+    #[cfg(test)]
     pub(crate) fn verify_block(
         &mut self,
         tokens: &[u32],
@@ -450,6 +453,11 @@ impl Flash1017 {
             tokens.len(),
             self.served.as_ref().filter(|_| capture).map(|s| s.split),
         )?;
+        self.cache.prepare_points(
+            self.ctx.device(),
+            tokens.len(),
+            self.served.as_ref().filter(|_| images.is_empty()).map(|s| s.split),
+        );
         tracing::debug!(
             start = self.cache.position(),
             rows = tokens.len(),
@@ -571,7 +579,6 @@ impl Flash1017 {
         // cache publication stay outside the submitted prefix.
         let overlap_first = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.glp.is_none()
             && scratch.calibration.is_none()
             && text_mask.is_none()
             && super::submission::retained_reference_pipeline_enabled()
@@ -678,6 +685,7 @@ impl Flash1017 {
             // The wide text encoder consumes four identical BF16 streams.
             // Keep the F32 path for image fusion, steering, tracing and decode.
             let direct = overlap_first
+                && self.glp.is_none()
                 && matches!(step, Step::Encode | Step::Replay)
                 && rows >= 2048
                 && device.name() == "Apple M5 Ultra"
@@ -709,7 +717,7 @@ impl Flash1017 {
                 && device.name() == "Apple M5 Ultra";
             let _lead = scratch
                 .wide_lead
-                .then(super::forward_support::WideLead::enter);
+                .then(|| super::forward_support::WideLead::enter(4096, 8192));
             // Join the reader at the first layer that depends on its rows.
             let logits = graph.layers(
                 storage,
@@ -838,15 +846,14 @@ impl<'a> Encode<'a, '_> {
             )?),
         };
         ids.as_mut_slice::<u32>()?.copy_from_slice(tokens);
-        let state = match previous {
-            Some(state) => state,
-            None => alloc(
-                self.device,
-                DType::BF16,
-                vec![self.rows, 4, hidden],
-                "BF16 HC embeddings",
-            )?,
-        };
+        // The gather below writes all four streams of every row.
+        let state = alloc_overwritten(
+            self.device,
+            previous,
+            DType::BF16,
+            vec![self.rows, 4, hidden],
+            "BF16 HC embeddings",
+        )?;
         self.session
             .barrier_between(&[table.buffer, ids], &[&state]);
         embedding_gather_bf16_hc4(
@@ -864,6 +871,25 @@ impl<'a> Encode<'a, '_> {
         )
         .context("encode Flash-1214 BF16 HC embedding gather")?;
         Ok(state)
+    }
+
+    /// The wide embeddings of a steered prompt, in the span before's buffers.
+    /// The gather writes every plain row, the repeat all four streams.
+    fn embed_steered(
+        &mut self,
+        tokens: &[u32],
+        state: Option<MlxBuffer>,
+        text: Option<[MlxBuffer; 2]>,
+    ) -> Result<EmbeddingArena> {
+        let (rows, hidden) = (self.rows, self.shape.hidden_dim());
+        let [ids, gathered] = text.map_or([None, None], |old| old.map(Some));
+        let get = |old, kind, shape| alloc_overwritten(self.device, old, kind, shape, "embeddings");
+        let arena = EmbeddingArena {
+            ids: get(ids, DType::U32, vec![rows])?,
+            gathered: get(gathered, DType::F32, vec![rows, 1, hidden])?,
+            state: get(state, DType::F32, vec![rows, 4, hidden])?,
+        };
+        self.embed_into(tokens, Some(arena))
     }
 
     fn embed_into(
@@ -944,12 +970,13 @@ impl<'a> Encode<'a, '_> {
         let served_main = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && text_mask.is_none()
-            && glp.is_none();
+            && !glp.is_some_and(steering::Hook::calibrates);
         #[cfg(test)]
         let served_main = served_main && !trace::capturing();
         let overlap = served_main && (prompt || decode);
-        // The fused producers keep the same rounded update. Steering and
-        // traces must see the update before expansion, so use served_main.
+        // The fused producers keep the same rounded update. Traces must see
+        // the update before expansion, so use served_main. A steered layer
+        // opts out below, only for the output its GLP file changes.
         let fuse = served_main
             && matches!(step, Step::All | Step::Last)
             && taps.is_none()
@@ -957,8 +984,10 @@ impl<'a> Encode<'a, '_> {
         let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
         // HC expansion already rounds to BF16. Keep that representation
         // between layers only when the initial embedding is exact too.
+        // Steering leaves an unrounded F32 residual.
         let compact = wide
             && served_main
+            && glp.is_none()
             && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                 == mlx_native::GgmlType::BF16;
         if compact && state.dtype() != DType::BF16 {
@@ -1003,7 +1032,7 @@ impl<'a> Encode<'a, '_> {
                 LayerRows::Ready(&[]),
                 width,
                 flash,
-                None,
+                glp,
                 taps,
                 None,
                 fuse,
@@ -1033,7 +1062,7 @@ impl<'a> Encode<'a, '_> {
                         LayerRows::Ready(rows),
                         width,
                         flash,
-                        None,
+                        glp,
                         taps,
                         None,
                         false,
@@ -1057,7 +1086,7 @@ impl<'a> Encode<'a, '_> {
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
-                self.compress_split(layer, storage, pass, &state)?;
+                self.compress_split(layer, storage, pass, &state, &mut scratch.pool)?;
                 if step == Step::Encode {
                     if compact {
                         scratch.compact_state = Some(state);
@@ -1114,7 +1143,7 @@ impl<'a> Encode<'a, '_> {
         reuse: Option<MlxBuffer>,
     ) -> Result<MlxBuffer> {
         // Standard projection steers completed output-B before HC expansion.
-        let fuse = fuse && !matches!(glp, Some(steering::Hook::Standard(_)));
+        let fuse = fuse && !glp.is_some_and(|hook| hook.steers_attention(layer));
         let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
         let state = injected.as_ref().unwrap_or(input);
         if let Some(taps) = taps {
@@ -1186,6 +1215,8 @@ impl<'a> Encode<'a, '_> {
             layer, storage, pass, &input, selected, width, flash, glp,
             glp_coefficients.as_ref(), taps, text_mask, fuse, None,
         )?;
+        // The residual is steered after expansion, the FFN output before it.
+        let fuse = fuse && !glp.is_some_and(|hook| hook.steers_ffn(layer));
         let mut queued = None;
         let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
             self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, input| {

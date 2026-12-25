@@ -246,6 +246,24 @@ impl<'a> Encode<'a, '_> {
                 false,
             )?;
         }
+        for point in buffers.captures {
+            // The encoder keys that a restore at this point needs in its ring.
+            let offset = ((point.position - WINDOW - self.start) * DIM * 2) as u64;
+            let rows = window.slice_view(offset, WINDOW * DIM);
+            self.session.barrier_between(&[&rows], &[&point.windows]);
+            dispatch_kv_cache_copy(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device.metal_device(),
+                &rows,
+                &point.windows,
+                (WINDOW * layer) as u32,
+                DIM as u32,
+                WINDOW as u32,
+                (point.windows.element_count() / DIM) as u32,
+                false,
+            )?;
+        }
         self.shared_attention(layer, x, &qr, arena, buffers, pending.is_some())?;
         if let Some(qb) = pending {
             // Selection reads the index query, not the main heads. The

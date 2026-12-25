@@ -8,11 +8,19 @@ use mlx_native::ops::{
 };
 use mlx_native::{metal::MTLSize, CommandEncoder};
 
-const SHADER: &str = include_str!("wide.metal");
-/// Tensor operands are read in whole blocks of rows.
-pub(super) const BLOCK: usize = 64;
+use experts::BLOCK;
 
-const ATTENTION: [&str; 2] = ["inkling_tile_local", "inkling_tile_global"];
+const SHADER: &str = include_str!("wide.metal");
+
+const ATTENTION: [&str; 4] = [
+    "inkling_tile_local",
+    "inkling_tile_global",
+    "inkling_tile_far",
+    "inkling_tile_near",
+];
+/// From this many tokens on, global attention first reads the keys past the
+/// last learned distance with a kernel of its own. The values are the same.
+const LONG: u32 = 2048;
 /// By the number of sources, from one on.
 const MIX: [&str; 5] = [
     "inkling_tile_mix_1",
@@ -28,16 +36,57 @@ const GATE: [&str; 4] = [
     "inkling_tile_norm",
 ];
 const LAYOUT: &str = "inkling_tile_layout";
+const TRAIL: &str = "inkling_tile_trail";
+const RING: &str = "inkling_tile_ring";
 
-/// Whether this host can run the kernels. The probe covers both a compiler
+/// How this host reads prompts. The wide kernels and those for tiles round
+/// differently from the ones they replace, so the route is part of the key of
+/// a saved conversation and holds as long as the model is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Reading {
+    Narrow,
+    /// Attention and blends of this file.
+    Wide,
+    /// Also the experts and projections for tiles.
+    Tiles,
+}
+
+/// The first line of an error; the Metal compiler writes many.
+pub(super) fn reason(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+/// Whether this GPU has tensor units. A check that fails counts as no and is
+/// reported once, whoever asks first.
+pub(super) fn tensor_units(r: &mut KernelRegistry, d: &MlxDevice) -> bool {
+    static REPORT: std::sync::Once = std::sync::Once::new();
+    flash_attn_prefill_tensor_available(r, d, 256).unwrap_or_else(|error| {
+        REPORT.call_once(|| {
+            eprintln!(
+                "Inkling: long prompts are read and long conversations written slowly here, the check for tensor units failed: {}",
+                reason(&error.into())
+            );
+        });
+        false
+    })
+}
+
+/// Which kernels this host can run. The probe covers both a compiler
 /// without the tensor headers and a GPU outside the Metal 4 family. The
 /// kernels are then built here, so that a system which cannot build one of
 /// them reads prompts with the narrow tiles instead of failing the first.
-pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
-    if !flash_attn_prefill_tensor_available(r, d, 256)? {
-        return Ok(false);
+pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading> {
+    const SLOW: &str = "Inkling: long prompts are read slowly here, the fast kernels do not build";
+    if !tensor_units(r, d) {
+        return Ok(Reading::Narrow);
     }
-    let mut kernels = ATTENTION.iter().chain(&MIX).chain(&GATE).chain([&LAYOUT]);
+    let mut kernels = ATTENTION
+        .iter()
+        .chain(&MIX)
+        .chain(&GATE)
+        .chain([&LAYOUT, &TRAIL, &RING]);
     let built = kernels.try_for_each(|&name| -> Result<()> {
         r.try_register_source(name, SHADER)?;
         let pipeline = r.get_pipeline(name, d.metal_device())?;
@@ -50,13 +99,19 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<bool> {
         );
         Ok(())
     });
-    let built = built.and_then(|()| layout(r, d));
-    if let Err(error) = &built {
-        eprintln!(
-            "Inkling: long prompts are read slowly here, the fast kernels do not build: {error:#}"
-        );
+    if let Err(error) = built.and_then(|()| layout(r, d)) {
+        eprintln!("{SLOW}: {}", reason(&error));
+        return Ok(Reading::Narrow);
     }
-    Ok(built.is_ok())
+    let tiles = experts::tile::Kernels::check(r, d).and_then(|()| load::public::tiles(r, d));
+    if let Err(error) = tiles {
+        eprintln!(
+            "Inkling: prompts are read more slowly here, the kernels for experts and projections do not work: {}",
+            reason(&error)
+        );
+        return Ok(Reading::Wide);
+    }
+    Ok(Reading::Tiles)
 }
 
 /// The attention keeps its tiles in registers and has to know which elements
@@ -121,24 +176,31 @@ pub(super) struct History {
 }
 
 /// Buffers in kernel order: query, relative, profile table, sink, gate, prior
-/// keys and values, incoming keys and values, gated output.
+/// keys and values, incoming keys and values, gated output, state between the
+/// two kernels for a long history.
 pub(super) fn attention(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
     d: &MlxDevice,
     history: History,
     global: bool,
-    buffers: &[&MlxBuffer; 10],
+    buffers: &[&MlxBuffer; 11],
 ) -> Result<()> {
     ensure!(
         history.capacity as usize >= BLOCK,
         "history shorter than one block"
     );
     let groups = [24, (history.rows as usize).div_ceil(64)];
-    let name = ATTENTION[usize::from(global)];
+    let names = match global {
+        false => &ATTENTION[..1],
+        true if history.start < LONG => &ATTENTION[1..2],
+        true => &ATTENTION[2..],
+    };
     e.memory_barrier();
-    encode(e, r, d, name, &history, buffers, groups, 128)?;
-    e.memory_barrier();
+    for name in names {
+        encode(e, r, d, name, &history, buffers, groups, 128)?;
+        e.memory_barrier();
+    }
     Ok(())
 }
 
@@ -165,6 +227,7 @@ impl Rows {
 }
 
 /// Outputs and statistics are query-major.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mix(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
@@ -173,12 +236,13 @@ pub(super) fn mix(
     query: &MlxBuffer,
     stats: &MlxBuffer,
     dest: &MlxBuffer,
+    status: &MlxBuffer,
 ) -> Result<()> {
     ensure!((1..=5).contains(&sources.len()), "invalid depth stack");
     let rows = sources[0].shape()[0];
-    let mut buffers = [sources[0]; 8];
+    let mut buffers = [sources[0]; 9];
     buffers[..sources.len()].copy_from_slice(sources);
-    buffers[5..].copy_from_slice(&[query, stats, dest]);
+    buffers[5..].copy_from_slice(&[query, stats, dest, status]);
     let name = MIX[sources.len() - 1];
     for query in 0..(query.element_count() / WIDTH) as u32 {
         let params = Rows {
@@ -189,6 +253,56 @@ pub(super) fn mix(
     }
     e.memory_barrier();
     Ok(())
+}
+
+/// Keep what `row` left in the convolution histories: raw key, value and the
+/// two writers, rounded, one after the other in `dest`.
+pub(super) fn trail(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    row: usize,
+    raw: &[MlxBuffer; 4],
+    dest: &MlxBuffer,
+) -> Result<()> {
+    let width = raw[0].shape()[1];
+    ensure!(
+        dest.element_count() == 2 * (width + WIDTH) && row < raw[0].shape()[0],
+        "invalid Inkling history row"
+    );
+    let params = Rows {
+        query: row as u32,
+        width: width as u32,
+        ..Rows::new(1, 1)
+    };
+    let [k, v, attention, experts] = raw;
+    let buffers = [k, v, attention, experts, dest];
+    let groups = dest.element_count().div_ceil(256);
+    e.memory_barrier();
+    encode(e, r, d, TRAIL, &params, &buffers, [groups, 1], 256)
+}
+
+/// Keep the key and value of `row`, one after the other at the start of `dest`.
+pub(super) fn ring(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    row: usize,
+    [key, value]: [&MlxBuffer; 2],
+    dest: &MlxBuffer,
+) -> Result<()> {
+    let width = key.shape()[1..].iter().product::<usize>();
+    ensure!(
+        dest.element_count() >= 2 * width && row < key.shape()[0],
+        "invalid Inkling ring row"
+    );
+    let params = Rows {
+        query: row as u32,
+        width: width as u32,
+        ..Rows::new(1, 1)
+    };
+    let groups = (2 * width).div_ceil(256);
+    encode(e, r, d, RING, &params, &[key, value, dest], [groups, 1], 256)
 }
 
 /// The learned RMS norm alone.

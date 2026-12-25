@@ -177,7 +177,7 @@ fn served_encoder_cut() -> Result<()> {
                 anyhow::bail!("cancel after overwrite")
             });
         assert_eq!(failed.err().unwrap().to_string(), "cancel after overwrite");
-        let suspended = session.turn.as_ref().unwrap();
+        let suspended = session.kept.slots[0].turn.as_ref().unwrap();
         let cache = session.model.cache();
         let key = Key::new(cache, &opts, &Default::default());
         assert_eq!(suspended.prompt.position, cut);

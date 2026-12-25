@@ -4254,7 +4254,8 @@ fn load_and_spawn_on_route(
     };
     let engine_mode = match (&loaded, config.engine_mode) {
         // The loader may have run fewer slots than the default to fit memory.
-        (api::engine::LoadedModel::Deepseek41(d), api::engine::EngineMode::SlotAware { .. }) => {
+        // It has one worker for every slot count, a serial setting included.
+        (api::engine::LoadedModel::Deepseek41(d), _) => {
             api::engine::EngineMode::SlotAware { max_slots: d.session.slot_count() as u32 }
         }
         (_, mode) => mode,

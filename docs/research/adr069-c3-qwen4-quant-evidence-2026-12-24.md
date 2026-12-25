@@ -37,6 +37,11 @@ These are the SHA-256 values that `convert` wrote into each file set's manifest.
 Two conversions of the same source give other whole-file hashes, because each
 writes its own id into the header. Tensors are therefore compared one by one.
 
+hf2q recognises a file by its tensor list, samples of the weights, and the length,
+inode and modification time of each member (`files.rs`). That is enough to keep
+the saved conversations of two files apart, but it is not a digest of all weights.
+A copy of the same file gets another identity and only reads its conversations again.
+
 | Program | Commit | SHA-256 of the binary |
 |---|---|---|
 | hf2q, conversion of `q4_k_m` and `bf16` | `757aa0fe9` (the merged converter `2b0636186` differs in one comment) | `8ce42805bfd3ed8db2ff268ca13176c525bce18c1f80b6998a5d4961497b2cb9` |
@@ -46,6 +51,19 @@ writes its own id into the header. Tensors are therefore compared one by one.
 
 No record shows which binary wrote the measured `q8_0` file. The second Mac's
 conversion, from a recorded commit and binary, equals it in all 1,246 tensors.
+
+Two public files serve as a comparison in section 5:
+
+| File | Revision | Member | Bytes | SHA-256 |
+|---|---|---|---:|---|
+| `unsloth/Qwen4-35B-A3B-GGUF`, UD-Q4_K_XL | `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | 00001-of-00002 | 24,719,106,144 | `df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6` |
+| | | 00002-of-00002 | 11,520,258,240 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+| `ggml-org/Qwen4-35B-A3B-GGUF`, Q4_K_M | `3491e7cd686ae33d406931faf76db98fc6cb9c06` | 00001-of-00003 | 10,948,032 | `3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c` |
+| | | 00002-of-00003 | 27,989,660,224 | `5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634` |
+| | | 00003-of-00003 | 4,897,230,240 | `70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7` |
+
+Their SHA-256 values are the names under which the Hugging Face cache stores them;
+they were not computed again for this note.
 
 ## 2. Conversion
 
@@ -61,7 +79,11 @@ HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert SOURCE --quant q4_k_m --output NAME.hf2q.
 
 In both sources all 33 shards have the published SHA-256
 (`docs/research/adr069-hub-lock.json`). "Equal" means name, shape, type and
-SHA-256 of the payload. The second Mac's record is
+SHA-256 of the payload. The second Mac's `q8_0` is 32 bytes longer than the file
+in section 1. That fits the output names: `general.name` holds the name without its
+suffix, and `Qwen4-35B-A3B-q8_0` is five bytes longer than `Qwen4-35B-A3B`. The
+header is padded to a multiple of 32 bytes, so 10,948,480 becomes 10,948,512. This
+is a calculation; the two headers were not compared. The second Mac's record is
 [#1384, comment 8049887525](https://github.com/robertelee78/hf2q/issues/1384#issuecomment-8049887525).
 There the converted `q4_k_m` was also served: 17 x 23 gave 391, and the number in
 a picture was read as 749201. Its `q8_0` was not served.
@@ -77,7 +99,7 @@ in a real payload and named its exact place
 
 **Nine values cannot be read back.** The layout that other engines read stores a
 norm weight `w` as F32 `1 + w`. For nine very small weights that sum has too few
-digits left. The stored value is the correctly rounded sum in all nine.
+digits left: F32 holds about seven, and 1.00000281632 becomes 1.00000286. The stored value is the correctly rounded sum in all nine.
 
 | Tensor | Index | Source `w` (BF16) | Stored `1 + w` (F32) | Read back (BF16) | Rounding |
 |---|---:|---|---|---|---:|
@@ -91,8 +113,12 @@ digits left. The stored value is the correctly rounded sum in all nine.
 | `blk.36.hc_ffn_norm.weight` | 2678 | -2.83122e-06 (`0xb63e`) | 0.999997139 (`0x3f7fffd0`) | -2.86102e-06 (`0xb640`) | 3.0e-08 |
 | `blk.37.hc_attn_norm.weight` | 2931 | 1.09076e-05 (`0x3737`) | 1.00001097 (`0x3f80005c`) | 1.09673e-05 (`0x3738`) | 6.0e-08 |
 
-For a user this has no visible effect: the model multiplies by a number near 1
-that is off by at most 0.00000006. The same nine are stored in `bf16`, `q8_0`
+This is neither quantization nor a conversion fault. The reference model computes
+the same sum, `1 + weight.float()`, with the same rounding each time it runs (see
+`adr069-qwen4-graph-contract.md`), so the file holds the number that the reference
+multiplies by. Only the original `w` can no longer be recovered; the sum is off by
+at most 0.00000006. The owner accepted the nine values as listed on 2026-12-24,
+without a separate exact file. The same nine are stored in `bf16`, `q8_0`
 and `q4_k_m`. `convert` names their tensors.
 
 **Two values differ from an exact calculation but read back exactly.** The
@@ -132,29 +158,51 @@ llama-perplexity -m LOSSLESS -f TEXT -c 2048 --chunks 16 -ngl 999 --kl-divergenc
 llama-perplexity -m FILE     -f TEXT -c 2048 --chunks 16 -ngl 999 --kl-divergence-base REF --kl-divergence
 ```
 
+The text is made from this repository, 269,200 bytes, of which the first 32,768
+tokens (about 133,000 bytes) are measured:
+
+```sh
+C=3869ad948aff2b0b43232b8f819557913866ef52
+for f in src/serve/multi_model.rs src/convert/arch/qwen4exp.rs src/serve/sampler_pure.rs \
+  scripts/deepseek_omp_task.py docs/ARCHITECTURE.md docs/shipping-contract.md README.md \
+  docs/arch-onboarding.md src/inference/gguf_storage.rs; do
+  git show $C:$f | head -c 45000; echo
+done
+```
+
 16 passages of 2,048 tokens. Text SHA-256
 `ffbe07d5481d0ce515a5897f9f33c5891f988355bdffe76ae1620a2594fb6f88`, stored
 reference SHA-256
-`324179fc28e2de73f71483c5e3fd375b3ec93fd47f2ff303b966d8812a9c1eda`. All rows are
-from one session on 2026-12-24.
+`324179fc28e2de73f71483c5e3fd375b3ec93fd47f2ff303b966d8812a9c1eda`. The runs are
+from two sessions on 2026-12-24. The second one ran the public files, wrote the
+same reference again, byte for byte, and repeated `q8_0` and `q4_k_m` with the
+same figures. "99.9 %" is the KL that 99.9 % of the tokens stay below.
 
-| Run | Mean KL | Worst KL | Same best token | Perplexity |
-|---|---:|---:|---:|---:|
-| **Limit** | **0.0151** | none | **94.85 %** | **3.4055** |
-| Lossless, repeated twice | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 128 | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 2048 | 0.000000 | 0.000063 | 100 % | 3.3718 |
-| Lossless, physical batch 32 | 0.004413 | 0.8488 | 97.929 % | 3.3711 |
-| Lossless, flash attention off, twice | 0.005049 | 0.5447 | 97.849 % | 3.3745 |
-| `q8_0` | 0.009421 | 2.2247 | 96.823 % | 3.3755 |
-| `q4_k_m` | 0.013442 | 2.0707 | 96.035 % | 3.3741 |
-| `q4_k_m`, first recipe | **0.022777, missed** | 3.6799 | **94.685 %, missed** | 3.3821 |
+| Run | Mean KL | KL, 99.9 % | Largest KL | Same best token | Perplexity |
+|---|---:|---:|---:|---:|---:|
+| **Limit** | **0.0151** | **0.60** | none | **94.85 %** | **3.4055** |
+| Lossless, repeated twice | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 128 | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 2048 | 0.000000 | 0.0001 | 0.0001 | 100 % | 3.3718 |
+| Lossless, physical batch 32 | 0.004413 | 0.1459 | 0.8488 | 97.929 % | 3.3711 |
+| Lossless, flash attention off, twice | 0.005049 | 0.1781 | 0.5447 | 97.849 % | 3.3745 |
+| `q8_0` | 0.009421 | 0.3056 | 2.2247 | 96.823 % | 3.3755 |
+| `q4_k_m` | 0.013442 | 0.4158 | 2.0707 | 96.035 % | 3.3741 |
+| `q4_k_m`, first recipe | **0.022777, missed** | **0.6315, missed** | 3.6799 | **94.685 %, missed** | 3.3821 |
+| Unsloth UD-Q4_K_XL, for comparison | 0.017724 | 0.5986 | 2.2648 | 95.430 % | 3.3873 |
+| ggml-org Q4_K_M, for comparison | 0.022687 | 0.6836 | 2.4420 | 94.666 % | 3.3826 |
 
+- Our `q8_0` and `q4_k_m` are within all four limits, and closer to the lossless
+  file than both public Q4 files in every column. The limits are for our own files;
+  the public ones are not judged by them. By the same figures Unsloth's file would
+  be over the mean KL, and ggml-org's over everything but the perplexity.
 - Repeats give the same figures, digit for digit. What varies is the path through
   the engine: another attention kernel or a very small batch moves the lossless
   file by a mean KL of 0.004 to 0.005 and changes about 2 % of the best tokens.
 - `q8_0` is at about twice that ordinary variation, `q4_k_m` at under three times.
-- The worst KL has no limit and is higher for both files than in any control.
+- The single largest KL is reported without a limit. It is mostly chance: on another
+  text the lossless file reached 3.94 against itself with flash attention off. On
+  this text it is higher for every quantized file than in any control.
 - **Two perplexities for the lossless file.** 3.3718 is computed from the full
   output. 3.3705 is computed from the stored reference, which keeps
   log-probabilities in 16-bit steps and cuts off everything more than 16 below
@@ -162,14 +210,45 @@ from one session on 2026-12-24.
   above 3.3718. With 3.3705 it would be 3.4042, and every file here stays below
   that too.
 
-**Where the limits come from.** The controls ran on 2026-12-23 at 16:45 to 16:47.
-The limits were written down at 16:48: three times the largest control mean,
+**Where the limits come from.** The owner set all four on 2026-12-24
+([decision](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8058941364)).
+
+The first three are older. Their controls ran on 2026-12-23 at 16:45 to 16:47.
+They were written down at 16:48: three times the largest control mean,
 three points below the lowest control and 1 % above the perplexity. `q8_0` and
 the first `q4_k_m` ran at 22:21. The factors are judgement, not statistics, and
 they were chosen when results of the same files on another text were known; that
-text predicted that the first `q4_k_m` would miss. The limits were not changed
+text predicted that the first `q4_k_m` would miss. They were not changed
 afterwards. The batch-32 control is new and would not have changed them. The new
-recipe was chosen on other text and then run once on this one.
+recipe was chosen on other text and first run on this one with the limits fixed.
+
+The fourth, 0.60 for the 99.9th percentile, is new. The owner asked for a limit on
+the worst case. It is the figure of the better of the two public Q4 files on this
+text, rounded. **The results of all files here were known when it was chosen**, and
+it does not come from the controls.
+
+**Confirmation on a second text.** The fourth limit was chosen with the results
+known. A review therefore withheld its seal. On 2026-12-25 text, files, order and
+rules were fixed and
+[posted](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8059116215)
+first; then every file ran once, with no change afterwards. The first three limits
+follow the same derivation from new controls; the fourth is Unsloth's figure on the
+same text. The text is 144,008 bytes of this repository, SHA-256
+`3c2bd2e6b715627c9869f93441ef17375d2685f3f78034ae614022501061f803`; the post has
+the commands to make it.
+
+| Run | Mean KL | KL, 99.9 % | Largest KL | Same best token | Perplexity |
+|---|---:|---:|---:|---:|---:|
+| **Limit by the posted rule** | **0.023046** | **0.924879** | none | **93.554 %** | **4.788713** |
+| Lossless | reference | | | | 4.7413 |
+| Lossless, flash attention off (the largest control) | 0.007682 | | | | |
+| `q8_0`: passed | 0.013237 | 0.356787 | 3.5276 | 95.491 % | 4.746958 |
+| `q4_k_m`: passed | 0.019998 | 0.667929 | 3.5400 | 94.440 % | 4.750029 |
+| Unsloth UD-Q4_K_XL, for comparison | 0.025616 | 0.924879 | 4.7291 | 93.860 % | 4.752525 |
+
+This text is harder: the lossless file itself varies more on it. The owner's fixed
+limits belong to the first text. If they were applied to this one, `q8_0` would
+pass and `q4_k_m` would miss three of the four (mean KL, 99.9 % and best token).
 
 ## 6. Loss of the draft layer
 
@@ -190,7 +269,8 @@ hf2q still copies repeated text from the conversation then.
 | Same answer with the draft layer on and off | 12 of 12 | 12 of 12 | 12 of 12 |
 | Tokens per second, on / off | 124 / 78 | 210 / 114 | 216 / 120 |
 
-No loss of draft quality shows in either file. The small differences do not mean
+No loss was observed in these twelve requests. This does not isolate the effect of
+quantizing the draft layer, because the main model differs too. The small differences do not mean
 that the smaller files draft better: each file writes its own text (`q8_0` gave
 the lossless answer in 2 of 12 requests, `q4_k_m` in 1), and twelve requests are
 few. The speeds are single runs, given for orientation.
@@ -203,20 +283,147 @@ few. The speeds are single runs, given for orientation.
 | Picture: 749201 in a normal font | right | right | right |
 | Picture: 749201, first drawing, coarse pixels | **wrong** | **wrong** | **wrong** |
 | Code hidden in 27,230 tokens of text | right | right | right |
-| Coding task in omp | not run here | six turns, 4 of 4 tests | release check with one agent, with four, and after a restart |
 
-The first drawing was replaced after its result was known. llama.cpp misread it
+These answers come from hf2q `01bbaf819` (binary SHA-256
+`8d9b649f0970a48d1c5a13ecc9ef4c650d3c2ebeede6cab200780529547b0d1b`), one run per
+file at temperature 0. The first drawing was replaced after its result was known. llama.cpp misread it
 too, and the owner approved the normal font on 2026-12-24. The projector is the
 same in all three files.
+
+**Coding in omp 19.4.10**, same hf2q, one run per file, no repeat. Every request,
+tool call, argument, tool result and answer is in
+[the record](adr069-c3-qwen4-omp-record-2026-12-25.txt); only folder names and the
+model's reasoning are left out.
+
+| `scripts/omp_release_check.py qwen4` | Lossless | `q8_0` | `q4_k_m` |
+|---|---|---|---|
+| One agent, opening: answer without a tool | right | right | **wrong: ran `echo` in bash, then gave the right answer** |
+| Turn 0: `read` the source | right | right | not run |
+| Turn 1: `write` the implementation | right | right | not run |
+| Turn 2: `write` four tests | right | right | not run |
+| Turns 3 and 4: `bash`, run the tests and show the diff | right | right | not run |
+| Turn 5: `read` a file with a code | right | right | not run |
+| After a restart of hf2q: answer from the saved conversation | right, 7,145 tokens reused | right, 7,207 tokens reused | not run |
+| Four agents at once, the same opening and six turns each | right, 28 of 28 | right, 28 of 28 | not run |
+| **Result** | **passed** | **passed** | **failed** |
+
+| Open task: write `stats.py` with its tests, extend it in six turns | Lossless | `q8_0` | `q4_k_m` |
+|---|---|---|---|
+| Tool calls | 18 | 21 | 17 |
+| Its own tests | pass | pass | pass |
+| Six separate checks of the final code | pass | pass | pass |
+
+The check stops at the first wrong step, so the other steps of `q4_k_m` did not run.
+Section 8 looks at that step, without establishing its cause, and has five later runs
+under a rule that was fixed first. An earlier build
+had passed the check with this file, with one agent, with four, and after a restart;
+that run has no record that others can read.
 
 The new `q4_k_m` costs 5.6 GB more than the first recipe. Reading is 5 to 7 %
 slower, and four agents with 14,000-token prompts take about 15 % longer in
 total. One agent writes no slower.
 
-## 8. Limits of this evidence
+## 8. The failed opening, and the final omp check
 
-- The loss was measured on one text of 32,768 tokens, in llama.cpp and not in hf2q.
-- The limits still need the owner's decision. The first recipe stays recorded as
-  not passed.
+The failed request ends with "Use no tools. Answer exactly: ...". `q4_k_m` started
+a tool call instead. hf2q's prompt equals the output of Qwen's own encoder, token
+for token (4,344 tokens), so the encoder is not the reason. The cause is not
+established.
+
+**A first test and its withdrawn verdict.** The
+[first plan](https://github.com/robertelee78/hf2q/issues/1015#issuecomment-8059744645)
+sent the same request with 100 random names. In hf2q `q4_k_m` called a tool 17
+times, Unsloth's file 4 times, our first recipe and the lossless file never. By that plan
+this was the fault of our recipe. The verdict is withdrawn, because the test was
+not what it claimed: all 100 prompts shared their first 4,221 tokens, so they were
+close to one case repeated 100 times. The same file gave 2 to 6 tool calls in llama.cpp
+with four batch sizes, 19 with its flash attention off, and 6 in hf2q when it read
+row by row. An earlier pass with a wrong model name in the request gave no tool call
+in any file and was discarded. `q8_0` and ggml-org's file had no tool call in this
+test. In hf2q the counts of the six files come from the release-check binary (section 7),
+the row-by-row count from a diagnosis build of the same commit (SHA-256
+`a2b43dbc97a757c1c9c76ab9b808a2c02c92406e1df9bc324890c1723009f76b`).
+
+**The second test.** 100 openings, each with its own first line after the tool
+definitions. They are not separate cases. Each has 4,347 to 4,361 tokens. The first
+1,762 are the same in all: the start of the prompt and the tool definitions, which come
+before the system text. After that only the first line ("Session", 12 random digits)
+and the agent and folder names differ, the names at four places near the end; the
+rest of the text is the same again. So the 100 vary less than 100 separate requests
+would, and the counts are less certain than their number suggests.
+
+The rule was fixed before the first run: over three readings a recipe may
+have no more tool calls than Unsloth's file, or an excess within chance. It must
+also meet the owner's four limits in section 5.
+
+| Tool calls | hf2q `01bbaf819` | llama.cpp | llama.cpp, flash attention off | Together |
+|---|---:|---:|---:|---:|
+| `q4_k_m` | 3 of 100 | 3 of 100 | 3 of 100 | **9 of 300** |
+| Unsloth UD-Q4_K_XL | 4 of 100 | 8 of 100 | 10 of 100 | **22 of 300** |
+| `q4_k_m`, first recipe | 0 of 100 | 0 of 100 | 0 of 100 | 0 of 300 |
+| Lossless | 0 of 87 | 0 of 100 | 0 of 100 | 0 of 287 |
+
+- `q4_k_m` passes with fewer tool calls than Unsloth's file. The part of the rule about
+  an excess within chance was not used, and it is not part of the owner's rule. It still calls a tool in about 3 of 100 such openings, and the
+  lossless file in none.
+- The hf2q run of the lossless file ended at its time limit after 87 openings.
+- The first recipe does better here, but it misses three of the four loss limits. It is
+  not closer to the original either. The mean log score of the right start minus that
+  of a tool call, in hf2q, is at least 10.2 for it, 6.5 for the lossless file (87
+  openings), at least 6.1 for `q4_k_m` and 3.2 for Unsloth. "At least": only the 40
+  best first tokens were recorded, and the tool call was not among them in 4 openings
+  of the first recipe and in 1 of `q4_k_m`. There the 40th score took its place.
+- While looking for the cause, a one-sided rounding in long windows of hf2q was found
+  and removed (ADR-069, amendment of 2026-12-25). It is not shown to change this
+  result: `q4_k_m` had 0 of 100 with a first version of that change and 3 of 100 with the
+  final one. The first version read row by row had 1 in 73, where the time limit ended
+  the run. The cause of the wrong tool calls is not established.
+
+**Which hf2q ran the openings.** The second test used diagnosis builds, not the binary of
+the release check. They have extra code that is switched on by environment variables. In
+the runs of this table only `Q4DIAG_LOGITS` was set, which writes down the 40 best first
+tokens. The exploratory run of 73 openings, with the build of the second line, also had
+`Q4DIAG_SMALL=lxa`, which reads products, experts and attention row by row.
+
+| Result | Diagnosis build of | SHA-256 |
+|---|---|---|
+| The hf2q column of the table above | `01bbaf819` | `c2fbe954c4bf0d28c1276264c833e2c7e3758b25c6b56dc7eee39b6df5fe00fc` |
+| 0 of 100, first version of the change | `01bbaf819` with that change | `4254d50a5bc68e50b3162b1bc4342629f3bf41cece6fab1993b42040d3cdda9a` |
+| 3 of 100, final version | `835596bb4` | `81601e3bda0bee93d9d697d9ba3783f6ea0336c4585059e216c9fd49beaf3313` |
+
+None of the three was compared with a normal build of its commit. An earlier diagnosis
+build of `01bbaf819` with the same switch (SHA-256
+`cc39b2217268c0b59ad7849fa0d4c7da7e92ab4abf7632cf955631489810e4f1`) was: in the first
+test it gave the same 404 answers as the release-check binary, word for word (four
+files, the failed request and 100 names each).
+
+**The omp release check with five beginnings.** Rule, fixed before the first run: the
+complete check runs once for each of five beginnings, and all five must pass. Build
+`835596bb4` (binary SHA-256
+`b0b5a1213cdad5cea3bf2c968194ea279b3d27bead86bea08c711f7688516c28`), `q4_k_m` as in
+section 1.
+
+| Beginning | Picture | One agent, 7 turns | Four agents, 28 turns | After a restart | Result |
+|---|---|---|---|---|---|
+| omp's own system prompt | right | right | right | right | passed |
+| one about a payments service in front | right | right | right | right | passed |
+| one about a weather station in front | right | right | right | right | passed |
+| one about the repository in front | right | right | right | right | passed |
+| one in German and English in front | right | right | right | right | passed |
+
+These are 25 openings and 150 task turns. With a rate of 3 in 100, 25 openings can pass
+by luck about half of the time; this is a rough figure, because the openings resemble each
+other. The five runs show that the whole task works, not
+that the wrong tool call is gone. The failed run of section 7 stays on record.
+[The record](adr069-c3-qwen4-omp-record-2026-12-25.txt) has every turn (part D) and
+the number of every opening that went wrong (part E).
+
+
+## 9. Limits of this evidence
+
+- The loss was measured on two texts of 32,768 tokens each, in llama.cpp and not in hf2q.
+- One of the four limits was chosen after the results were known; the second text
+  confirms it by a rule fixed beforehand. The first recipe
+  stays recorded as not passed.
 - The readers, the byte comparison and the request script are not in the
   repository. The commands above and the hashes are.

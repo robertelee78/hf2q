@@ -2454,11 +2454,10 @@ an enforced tool grammar stay incremental outside tool bodies. Other
 streams can speculate from the first decode step. Publish only settled
 tokens; distinguish proposed, accepted, copied and incremental stream steps.
 
-Inflight admission reserves the prompt plus the requested completion even
-when a one-slot draft uses the serial worker. An explicit overrun returns
+Admission reserves the prompt plus the requested completion for every slot
+count and scheduler setting. An explicit overrun returns
 `context_length_exceeded` before SSE admission. Only an omitted chat limit
 uses the smaller of the family default and the remaining slot context.
-Explicit FIFO retains its decode-time cap.
 
 With DSpark enabled, two through four configured slots use the
 joint worker. Each decoder reserves at most its own row share (one pending
@@ -2638,7 +2637,7 @@ For this section, these rows replace the `M` entry of the B6 thresholds and rebi
 
 Outcome: The M5 Max speed bar is a measured peer result, or a record of why no peer can run the build.
 
-Requirement: The program MUST first point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table (today it accepts only Unsloth's five UD-IQ1_S shards), and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules.
+Requirement: The program MUST point `scripts/adr066_max_peer.py` at the ISTA-DASLab IQ1_S files and their separate Engram table, and then run the B2-pinned upstream peer on that build on the M5 Max and record a receipt under AGENTS.md's performance rules. `docs/research/adr066-m1-ista-inventory.json` pins the five body shards and separate table without changing B2's Unsloth control. `--root` names their common directory; `--room` names the current bound Vox room when supplying a claim.
 
 Acceptance:
 
@@ -2649,7 +2648,7 @@ Acceptance:
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure.
+Validation: Hardware qualification closure. The [2026-12-25 M5 Max receipt](../research/adr066-m1-ista-max-2026-12-25.md) records Path A measurements with official llama.cpp b13708 and `--ple`; the B2 pin `74bca395` and mlx-serve 26.12.6 refuse for the recorded reasons. Capacity-only starts are distinguished from the genuinely filled 128K recall request. Independent acceptance remains required.
 
 Predecessors: B5.
 
@@ -3652,17 +3651,28 @@ Requirement: Reuse a shared opening while other prompts are still waiting, so th
 
 Implementation (2026-12-22):
 
-- A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are the existing 1 GiB copies charged by admission.
-- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. With a drafter, admission charges four such stagings. A cancelled read stops and frees its staging before another starts.
+- A waiting prompt takes a shared opening published since it was admitted, immediately before its first forward and by the rule used at admission. The openings are restore points in other slots (below).
+- Restore points (2026-12-24): while a prompt is read, the encoder's window rows before every 2,048th token are kept, about 2.6 MB each. The compressed rows are append-only and stay in the slot. A prompt that changes near its end continues from the last point before the change, and the exact encoder state there is restored; mlx-serve rebuilds that window approximately. Before, only the ends of recent prompts and a few openings up to 28,672 tokens were kept, so such a prompt was read again from there. The points replace those separate copies of openings and use the same 1 GiB, which admission now charges for one slot too. A new conversation copies the opening from another slot. The first 32K tokens of the last two replaced conversations (40K with fewer than four slots) are kept, so a side request with another system prompt does not cost the opening. Beyond the limit the oldest points after that opening go first. The saved cache holds a prompt's first and last eight points. One slot keeps points by the same rule as several. If a model does not fit with the 1 GiB, it runs without points before anything else is given up. A read that continues less than 128 tokens before a multiple of 2,048 in pieces of exactly 2,048 keeps no points for that stretch.
+- Pieces of one prompt share their wide buffers (2026-12-25). Each piece of up to 8,192 tokens allocated new ones, which the host cleared while the GPU waited: about 0.2 s per piece at 58K, in all most of the GPU idle time in reading. A finished piece now passes its embeddings, table rows and layer scratch to the next piece of the same prompt; they go when the prompt ends, is cancelled or is read another way. Each buffer is written in full before it is read, and cut to the rows of the new piece. One agent, no drafter, M5 Ultra, two runs in turns: 56K 13.43 and 13.16 s, now 12.02 and 12.01; 9.7K 2.48 and 2.46, now 2.40 and 2.40. Peak footprint does not rise (four 60K agents 43.2 GiB, now 42.9). With one agent and every reused buffer filled with NaN first, text and saved state stay the same byte for byte.
+- The rest of the waits for memory in a cold prompt (2026-12-25). Three changes. (1) A first piece is half as wide as the next one, so the second piece needed larger buffers; the first piece now takes them in that size. (2) Layer 1 is the first to add table rows and needs buffers that layer 0 does not; the worker now gets them while the GPU computes layer 0 and storage reads the table. It does not wait for storage there, so another request is admitted as before. (3) Freeing the buffers of a finished prompt took 11 ms before the first text; it now happens after the first token. One agent, no drafter, M5 Ultra, main and new in turns at load 6 to 9: 9.7K 2.40 s, now 2.30; 56K 12.01 s, now 11.87. A 1K request that arrives 60 to 450 ms after a 58K one gets its first text no later than before. mlx-serve 26.12.6 also computes the last prompt token alone, so that step (18 ms, one written token) is not a difference between the engines.
+- Barriers between GPU launches are not worth more work (2026-12-25). Leaving out 1,698 of 3,693 in a 9.7K read, those in front of casts, HC, norms and dense products, saved 26 ms of 2,181. That is a ceiling from one run with wrong text: most of them are needed.
+- Not adopted (2026-12-25): the HC mix of wide prompt pieces on the M5 matrix units, with each F32 weight split into two halves. It saved 37 ms of GPU time at 9.7K (2,181 to 2,144; first text 2.30 to 2.26 s, two runs in turns). Against F64 its rms error was 9 to 11% smaller on random inputs and 36% smaller on real stream values. The next-token odds on real text were not close enough to mlx-serve 26.12.6 with the same weights and an unquantized head. First set, 95 texts: mean KL 0.0383, limit 0.0412, now 0.0345; but in 54 of them the kernel did not run. Second set, 93 texts of 2.3K to 9K tokens, limit fixed before: 0.0426, limit 0.0410, now 0.0376. The difference to the present kernel, 0.0050 with a standard error of 0.0055, does not prove a loss, but the limit was missed. The F64 comparison also failed its first rule, which allowed no larger bias at any width; the rule was changed before the evidence run quoted here. A version that added its 16 part sums one after another instead of in pairs had more rms error than now at 719 rows.
+- One route for every slot count (2026-12-25). One slot had its own serial worker, and pieces of up to 8,192 tokens were allowed only with four slots. Both are gone: any slot count uses the joint worker and, on an M5 Ultra, the wide pieces. `--scheduler fifo-serial` runs the same route with one slot. Calibration keeps the plain prompt loop. Lossless file, M5 Ultra, two alternating rounds, load 2 to 12, first text with one slot, `main` b23c4841c against this change: without a drafter 3.6 against 2.5 s at 9.7K tokens and 20.6 to 24.5 against 13.6 s at 57.8K; with it 2.8 against 2.5 s and 14.9 against 13.6 s. Writing without a drafter is the same, 17.3 to 18.1 ms per token. The text is now that of four slots; it differs from the old one-slot text because the router runs over other pieces, and where they part the two choices were an exact tie. If the wide pieces do not fit in memory, hf2q reads in pieces of 2,048 and says so; with four slots a default context shrinks to 128K first, as before. Images come before wide reading when not both fit.
+- A long prompt's Engram rows took three to five seconds per 8,192 tokens to read, and every agent waited for them. The rows are now read in the background into staging of their own, one span ahead, while the GPU runs decoders or the current span. Admission charges four such stagings, 1.68 GB; without a drafter it was one, 0.42 GB. A cancelled read stops and frees its staging before another starts.
 - Spans of 512 rows or more beside running agents, and of 4,096 or more for one agent alone, run in slices that stop between layers. A new request or a running agent waits for one slice, not for a span.
 - One short prompt may pass longer ones for each long span that finishes. This replaces "four times or 10 s": in a steady stream of short prompts that rule closed after 10 s and the next one waited 29 s for the long prompt to end. A long prompt can always finish, because every pass is followed by one of its spans.
-- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile with DSpark) keep reading waiting prompts together.
+- Hosts without sliced prefill (anything but the four-slot M5 Ultra profile) keep reading waiting prompts together. Until 2026-12-24 that included the M5 Ultra without a drafter.
+- Without a drafter (2026-12-24, M5 Ultra, four new prompts at once, one run each at load 3 to 6, first text of the first and the last agent, before and after): 9K 14.9 and 21.9 s, now 3.3 and 14.3; 55K 101.9 and 118.1 s, now 13.1 and 64.1; 80K 159.2 and 172.6 s, now 19.4 and 94.8. The longest pause of a writing agent was 2.1 to 2.2 s and is 0.31, 0.52 and 0.29 s. With a drafter it is 0.33 s at 9K and 0.28 s at 55K; the few pauses above 0.3 s at 55K are not explained. At 900 tokens the last agent waits 3.6 s instead of 3.2. The 12 texts at 1K, 9K and 55K are identical to those with a drafter, which reads in the same pieces. Three of them, and all four at 80K, differ from the earlier build, which read 512 rows of each prompt in turn.
+- Prompt rows are read through the file cache unless less than an eighth of memory is free, file cache or purgeable; the check runs before each prompt span (2026-12-24). In sliced prefill the rows of layer 1 are read before those of layer 14 and the next span's after both, and a slice waits only for the table it needs. Before, the GPU idled about 1 s at the start of a prompt until both tables were there. M5 Ultra, one agent, no drafter, load 3 to 6, first text at 966, 9,703 and 57,775 tokens: before 0.76, 3.39 and 15.17 s (one run with an empty cache); now 0.77 and 0.79, 2.89 and 2.91, 14.10 and 14.10 with the table's pages dropped before each prompt, and 0.58, 2.50 and 2.52, 13.69 and 13.74 when the same text was read before. Decode speed and text are unchanged. mlx-serve 26.12.6 needs 2.11 s cold and 2.10 warm at 9,703 tokens, 13.16 and 12.03 at 57,775 (one run each): what is left there is computing, not reading.
+- One agent alone on a server for several, without a drafter, takes the decode step of a single-slot server (2026-12-24). The joint step cost it about 1.3 ms per token: it leaves the overlapped first layers, the fused updates and the reused embedding buffers unused. The state stays in the agent's own slot, so another agent may join or leave between any two tokens. M5 Ultra, load 4 to 5, milliseconds per token before and after: 966 tokens 19.29 and 19.44, now 17.90 and 18.07; 9,703 tokens 19.67 and 19.79, now 18.46 and 18.16; 57,775 tokens 18.98, now 18.27 (one run each). The merged build with mlx-native 0.29.54 gave 18.06 and 18.58 at the first two lengths (one run, load 2). The texts are identical.
+- Short prompts are read whole and one by one (2026-12-25, M5 Ultra). Prompts under 512 new tokens were read together with each other and with running agents, so all of them waited for all; those above ran in slices, so every prompt behind them started later. Now a prompt with at most 2,048 unread tokens is one undivided piece, oldest first, and running agents write one round after every 512 or more such tokens. A few last rows of the same prompt go before that round. A failed read ends only its own prompt. The price is a longer pause for agents that write: 0.51 s while a new prompt of about 1,000 tokens is read, before 0.16; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The text does not depend on the grouping: words, odds and saved state equal `main`'s with one and four agents, with and without a drafter and `--glp`.
+- Not adopted (2026-12-25): expert products of a few rows in smaller tiles. They gave the same bits but were slower in every tested form from 17 to 2,048 rows, for example 2,509 us now against at least 3,440 at 33 rows (gate and up products together).
 
 Acceptance:
 
 - A checked-in burst script records one and four 20K prompts, with distinct and shared openings, before and after.
 - With four agents sharing an 18K opening and 2K distinct endings, arriving within 1 s on four free slots, the last gets its first token at least 35% sooner.
-- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms.
+- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told.
 - When all slots are busy, the short prompt waits for a slot; the time is reported and nothing else regresses. Under a steady stream of short prompts, the long prompt still finishes within the stated limit.
 - After the reading agent is cancelled, evicted or restarted, or the endings differ, the others give the same output as a cold run. Different GLP policies never share state.
 
@@ -3882,9 +3892,27 @@ Measured on the ggml-org Q4_K_M file on an M5 Ultra, greedy, at the file's own d
 | Second set, security answers broken, of 32 | 3 | 2 | 1 |
 | Third set, work answers broken, of 24 | 1 | 2 | 0 |
 
-The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions. Writing is 6 to 10% slower with one agent and 5% with four when the drafter is on, and 13 to 17% and 8% with it off.
+The six-turn omp coding task passes for every agent with thinking off and on, one agent and four, with cached follow-ups: tests 4 of 4, 6 tool calls, no stray-language text. At layers 1 to 39 the state after steering is what the file's formula gives, within rounding, on six routes (drafting on and off, a 1,558-token prompt, a picture, four agents together, a cached follow-up); a control at 0.9 of the dose does not match, and dose 0 gives the plain text in 12 of 12 answers and 16 of 16 fact questions.
 
-**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the 5 to 17% lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
+Speed (2026-12-25). Two changes made `--glp` cheaper for windows of few rows and files with one direction over the joined streams, with the same bits:
+
+1. One GPU step per steered layer instead of three. It computes the coefficient; the joined step that starts the next layer adds the experts' output and subtracts. `--glp` adds 39 steps and 39 barriers per window instead of 117 and 117. Other GLP files, longer windows, model files whose stream weights are neither Q8_0 nor BF16, and GPUs that cannot run the joined steps keep three.
+2. That step asks for all blocks of the direction and the streams at once. It used to read 32 blocks one after the other and wait for memory each time, which was about 0.8 of the 1.0 ms that `--glp` cost per token.
+
+Bits: the steered states at all 39 layers match those of the three steps, in windows of one row (3,198 states) and of four (5,772 or more), and the texts are the same with drafting on and off, for one agent, four agents and a long prompt.
+
+Cost on an M5 Ultra with the ggml-org Q4_K_M file (commit c2afb0c3b against main 7b42d1fe9, which has the first change; order off, before, after, after, before, off; two prompts with one agent and four with four, each twice per run, 300 tokens; mean time per token of each agent). Without drafting every log counts 0 drafted and 0 copied tokens:
+
+| | Without `--glp` | Before the second change | Now | Writing speed now |
+|---|---|---|---|---|
+| One agent, without drafting | 6.50 ms | 7.55 ms | 6.79 ms | 4% lower |
+| Four agents, without drafting | 10.12 ms | 10.92 ms | 10.29 ms | 2% lower |
+| One agent, drafting on | 3.93 ms | 4.17 ms | 3.98 ms | 1.2% lower |
+| Four agents, drafting on | 8.74 ms | 9.13 ms | 8.87 ms | 1.5% lower |
+
+With drafting on, the texts with and without `--glp` also accept different numbers of drafts. Two other ways to read at once gave the same bits. Computing the coefficient inside the next step (no extra step at all) was within noise of this one; splitting it over eight cores was slower.
+
+**Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
@@ -3935,6 +3963,19 @@ Tested default for Gemma 4 26B A4B (2026-12-23): `msuiche/gemma-4-26B-A4B-it-abl
 
 No reasoning appeared as answer text. One answer looped inside its thinking to the 8,192-token limit, at temperature 0. Steering costs about 3% decode speed (119.5 against 123.5 tokens/s, median of six answers). The repository is gated: without an accepted licence and a login, bare `--glp` stops and says how to get access.
 
+Gemma 4 in the longer omp task (2026-12-24, same file, thinking off, six turns, four agents per run). The code and all tool calls were right in every run. The runs that fail do so in turn 5, which asks the agent to report the word in a file and also to answer with exactly one given line:
+
+| Strength | Agents passed | Agents with extra answer text |
+|---|---|---|
+| No GLP | 16 of 16 | 1 of 16 |
+| 0.25 | 10 of 12 | 9 of 12 |
+| 0.375 | 11 of 12 | 11 of 12 |
+| 0.5, the file's own | 13 of 16 | 14 of 16 |
+
+With thinking on at 0.5, one agent of one and four of four passed. Of the six failures, three gave only the word and three gave the line and then the word. The extra text is nearly always the word before the line, which passes. Eight recorded turn-5 requests were replayed at each strength. Without GLP the first token of the answer is the word with a probability of 0 to 94%, depending on the conversation; at 0.25 and 0.375 it is 70 to 99%, at 0.5 it is 38 to 99.9%. So the plain model is undecided there and the file moves it to the word, already at the lowest strength tried. These numbers give no reason for a strength below the file's own.
+
+The steering itself is what the file's formula gives. On layers 3 to 29, 3,375 rows of hf2q's states before and after steering were compared with the formula computed outside hf2q: the largest relative difference is 2.3e-7. The rows come from prompt reading, single and in a block, and from writing for one agent and for four together. A control at 0.9 of the dose differs in all but 24 rows, where the steering is too small to see.
+
 Repository ownership: hf2q.
 
 Validation: Real `serve --glp` with the default, a path and a URL.
@@ -3966,7 +4007,7 @@ Predecessors: R8.
 
 Priority: High.
 
-Delivery boundary: Merged to main for v0.1.40 if the author's rule arrives in time; otherwise re-planned to v0.1.41. It does not block the release.
+Delivery boundary: Merged to main for v0.1.40. The owner decided on 2026-12-25 that the GLP files in Matt Suiche's Hugging Face account need to work in v0.1.40; this file is one of them, so the freeze waits for this story.
 
 ### R10. Convert any Flash-1214-shaped source
 
@@ -4114,8 +4155,7 @@ For the experimental text path, `scripts/serve_deepseek41_opencode.sh`
 selects the lossless split verifier and four full-context slots by default.
 One to four slots share a layer-major GPU transaction; each keeps its own
 attention arena, Engram history, prefix anchors and output state. Solo and
-joint rows retain identical projection shapes. Use `--scheduler fifo-serial`
-for the one-slot serial fallback. Static inspection does not grant live
+joint rows retain identical projection shapes. Static inspection does not grant live
 memory admission. DSpark forward parity is separate
 from permission to speculate: `scripts/adr066_replay/dspark.py` measures
 the converted target and drafter against B3 with the frozen B6 limits.

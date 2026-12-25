@@ -71,6 +71,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 struct Worker {
     interleave: bool,
     owed: usize,
+    /// Tokens of undivided prompts read since the running agents last wrote.
+    read: usize,
     /// A short prompt went first since the last long span finished.
     passed: bool,
     cohort: Cohort,
@@ -426,10 +428,11 @@ impl Worker {
             };
             if let Ok(Some(token)) = sample {
                 slot.token = Some(token);
+                slot.prompt.drop_spent();
                 self.scheduler.advance_after_decode(slot.handle);
                 continue;
             }
-            let slot = lane.take().unwrap();
+            let mut slot = lane.take().unwrap();
             if self.draft.is_some() {
                 slot.spec.report(idx, &slot.decode);
             }
@@ -458,6 +461,8 @@ impl Worker {
                     },
                 )
             });
+            // Not while the conversation is saved, after an answer of one token.
+            slot.prompt.drop_spent();
             self.cohort.touch(idx);
             self.scheduler.release(slot.handle);
             if result.is_ok() && self.cohort.persistent() && slot.params.pictures.is_empty() {
@@ -552,8 +557,9 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
-        interleave: adaptive && model.draft.is_some() && cohort.can_interleave(),
+        interleave: (adaptive || model.draft.is_none()) && cohort.can_interleave(),
         owed: 0,
+        read: 0,
         passed: false,
         vision: model.vision,
         draft: model.draft,

@@ -11,7 +11,7 @@ mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
-pub(super) use generate::{generate_once, generate_stream, Block, Decode, solo_dice, JointSpec, RequestActivity};
+pub(super) use generate::{Block, Decode, solo_dice, JointSpec, RequestActivity};
 pub(in crate::serve) use artifact::Request;
 pub(crate) use vision_admission::ProjectorPath;
 use vision_admission::Request as Images;
@@ -30,7 +30,10 @@ use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::provenance;
 use crate::inference::gguf_storage;
 use crate::inference::models::deepseek4::{
-    cache::flash1017::prefix::{Execution, PrefixSession},
+    cache::flash1017::{
+        prefix::{Execution, PrefixSession},
+        storage::points,
+    },
     resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
@@ -105,7 +108,6 @@ pub(super) fn save_prompt(
 
 pub struct Deepseek41LoadedModel {
     pub session: PrefixSession,
-    plain_cost: Option<policy::PlainCost>,
     routes: routes::Routes,
     pub(super) draft: Option<crate::inference::models::deepseek4::flash1017::Draft>,
     pub(in crate::serve::api) vision: Option<crate::inference::vision::deepseek41::VisionEncoder>,
@@ -163,7 +165,7 @@ pub(crate) fn resident_weight_bytes(
 
 impl Deepseek41LoadedModel {
     pub(super) fn adaptive_draft(&self) -> bool {
-        self.plain_cost.is_some()
+        self.routes.execution.value == Execution::Served
     }
 
     pub(crate) fn load_with_context(
@@ -265,14 +267,17 @@ impl Deepseek41LoadedModel {
         };
         // Even a direct constructor without a serving ledger must pass the
         // same actual-device capacity gate before E5 fingerprints/maps the set.
-        let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &mut admission {
-            Some(load) => load.reserve(plan, &device),
+        let fit = prepared.fit(&gguf, glp.as_ref(), &want, |plan| match &admission {
+            Some(load) => load.check(plan, &device),
             None => plan.require_admission(&CapacitySnapshot::for_device(&device)?),
         })?;
         if let Some(error) = fit.refused {
             return Err(error);
         }
         let plan = fit.plan;
+        if let Some(load) = &mut admission {
+            load.reserve(&plan, &device)?;
+        }
         let context = prepared.context;
         let slots = plan.envelope.slots;
         if let Some(lowered) = &fit.lowered {
@@ -338,6 +343,9 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
+        if prepared.points {
+            session.keep_points(points::BUDGET)?;
+        }
         if plan.scratch_basis == (ScratchBasis::Flash1214Served { wide: true }) {
             session.bind_wide_solo()?;
         }
@@ -345,7 +353,6 @@ impl Deepseek41LoadedModel {
             session,
             draft,
             routes: prepared.routes,
-            plain_cost: (execution == Execution::Served).then(policy::PlainCost::default),
             vision,
             vision_projector,
             device,

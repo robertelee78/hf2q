@@ -472,6 +472,7 @@ impl Draft {
     /// The serving policy reads IDs and confidence only. Discard the full
     /// Markov logits after validation, before recycling the proposal arena.
     /// On a served slot this also stages the anchor for the ensuing verify.
+    #[cfg(test)]
     pub(crate) fn predict(
         &self,
         model: &mut Flash1017,

@@ -45,15 +45,11 @@ impl ResourcePlan {
         // At <=6 rows and <=1M keys, ratio-1 and ratio-2 score/merge roots
         // use at most 2 * (32 + 16) MiB per lane after bucket rounding.
         // Reserve 32 MiB more per lane for fixed roots and command state.
-        let extras = if slots > 1 {
-            add(
-                extras,
-                product(&[slots, 128 << 20], "DSpark verify tails")?,
-                "DSpark concurrent verification",
-            )?
-        } else {
-            extras
-        };
+        let extras = add(
+            extras,
+            product(&[slots, 128 << 20], "DSpark verify tails")?,
+            "DSpark concurrent verification",
+        )?;
         let scratch = self
             .prefill_scratch_bytes
             .context("missing DSpark target scratch plan")?;

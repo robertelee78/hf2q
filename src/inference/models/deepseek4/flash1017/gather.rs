@@ -4,8 +4,8 @@ use super::*;
 
 pub(super) enum LayerRows<'a> {
     Ready(&'a [half::bf16]),
-    // Both tables, uploaded before other slots use the GPU between slices.
-    Retained(&'a [MlxBuffer; 2]),
+    // This layer's table, uploaded by an interrupted prompt.
+    Retained(&'a MlxBuffer),
     Deferred(&'a mut TailRows),
     // Both uploads are already populated before an earlier group submits.
     Prepared(&'a TailRows),
@@ -75,11 +75,12 @@ impl Encode<'_, '_> {
         let gathered;
         let binding = match selected {
             LayerRows::Ready(rows) => {
-                gathered = gather_rows(self.device, self.rows, width, slot, rows)?;
+                let mut root = allocate(self.device, self.rows, width)?;
+                upload(&mut root, rows, slot, width)?;
+                gathered = root;
                 &gathered
             }
             LayerRows::Retained(rows) => {
-                let rows = &rows[slot];
                 ensure!(
                     rows.shape() == [self.rows, width],
                     "invalid retained Engram rows"
@@ -107,14 +108,18 @@ fn allocate(device: &MlxDevice, rows: usize, width: usize) -> Result<MlxBuffer> 
     alloc_persistent(device, DType::BF16, vec![rows, width], "Engram layer rows")
 }
 
+/// One table's rows for a wide prompt span, in the buffer of the span before.
 pub(super) fn gather_rows(
     device: &MlxDevice,
+    previous: Option<MlxBuffer>,
     rows: usize,
     width: usize,
     slot: usize,
     selected: &[half::bf16],
 ) -> Result<MlxBuffer> {
-    let mut buffer = allocate(device, rows, width)?;
+    // The upload below writes `width` values into every row.
+    let shape = vec![rows, width];
+    let mut buffer = alloc_overwritten(device, previous, DType::BF16, shape, "Engram layer rows")?;
     upload(&mut buffer, selected, slot, width)?;
     Ok(buffer)
 }

@@ -1,5 +1,5 @@
 //! Ordinary public GGUF experts: immutable mapped storage and lane-private F32 arithmetic.
-use super::{alloc, E, H, K, S};
+use super::{alloc, tile, Whole, E, H, K, S};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ggml_capability::{
     ggml_capability, ggml_expert_bytes, ggml_matrix_bytes, ggml_packed_row_bytes, ExpertMmSchedule,
@@ -24,7 +24,7 @@ use mlx_native::{
 };
 
 const SHADER: &str = concat!(include_str!("public.metal"), include_str!("step.metal"));
-/// Rows that take the two joined NVFP4 launches; prompts keep the matrix kernels.
+/// Rows that take the two joined NVFP4 launches; more are a prompt's.
 const STEP_ROWS: usize = 8;
 
 fn scalar(kind: GgmlType) -> Option<DType> {
@@ -557,7 +557,7 @@ struct Params {
     valid: [u32; 4],
 }
 
-fn kind(dtype: DType) -> Result<u32> {
+pub(super) fn kind(dtype: DType) -> Result<u32> {
     match dtype {
         DType::F32 => Ok(0),
         DType::F16 => Ok(1),
@@ -626,10 +626,12 @@ struct Kernels {
     scale: metal::ComputePipelineState,
     /// The two joined launches, on a GPU that takes their groups.
     joined: Option<[metal::ComputePipelineState; 2]>,
+    /// For prompts that are read with them.
+    tile: Option<tile::Kernels>,
 }
 
 impl Kernels {
-    fn new(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Self> {
+    fn new(r: &mut KernelRegistry, d: &MlxDevice, tiles: bool) -> Result<Self> {
         let mut pipeline = |name: &str| -> Result<metal::ComputePipelineState> {
             r.try_register_source(name, SHADER)?;
             Ok(r.get_pipeline(name, d.metal_device())?.clone())
@@ -655,6 +657,7 @@ impl Kernels {
                     .iter()
                     .all(|k| k.max_total_threads_per_threadgroup() >= S as u64 * 32)
             }),
+            tile: tiles.then(|| tile::Kernels::new(r, d)).transpose()?,
         })
     }
 }
@@ -669,9 +672,15 @@ pub struct Workspace {
     pub(crate) mid: MlxBuffer,
     pub(crate) down: MlxBuffer,
     pub(crate) accumulated: MlxBuffer,
+    /// The picks by expert, for the kernels of `tile`.
+    order: MlxBuffer,
     scratch: IdMmScratch,
     rows: usize,
-    trace_input: Option<MlxBuffer>,
+    /// The rows it was made for, and the buffers for them.
+    full: usize,
+    whole: Whole,
+    /// Whether the kernels of `tile` may be used.
+    tiles: bool,
     kernels: Option<Kernels>,
 }
 
@@ -683,11 +692,17 @@ impl Workspace {
             .checked_mul(4 * (2 * K + E + 2 * S + 3 * S * H + S * K))
             .context("public workspace size overflow")?;
         planes
-            .checked_add(schedule_bytes(rows)?)
+            .checked_add(schedule_bytes(rows)? + 4 * tile::words(rows))
             .context("public workspace size overflow")
     }
 
-    pub fn new(d: &MlxDevice, stride: u32, valid: &[u32], allowance: usize) -> Result<Self> {
+    pub fn new(
+        d: &MlxDevice,
+        stride: u32,
+        valid: &[u32],
+        allowance: usize,
+        tiles: bool,
+    ) -> Result<Self> {
         ensure!(
             Self::bytes(stride, valid)? <= allowance,
             "public expert workspace exceeds admission"
@@ -703,11 +718,34 @@ impl Workspace {
             mid: alloc(d, DType::F32, &[rows * S, H])?,
             down: alloc(d, DType::F32, &[rows * S, K])?,
             accumulated: alloc(d, DType::F32, &[rows, K])?,
+            order: alloc(d, DType::U32, &[tile::words(rows)])?,
             scratch: IdMmScratch::alloc_with_top_k(d, E as u32, u32::try_from(rows * S)?, 1)?,
             rows,
-            trace_input: None,
+            full: rows,
+            whole: Whole::default(),
+            tiles,
             kernels: None,
         })
+    }
+
+    /// Use the front of the planes for a tile of `rows` rows. The order of the
+    /// picks and the routing scratch may be larger than their tile.
+    pub(crate) fn fit(&mut self, rows: usize) -> Result<()> {
+        let planes = [
+            &mut self.input,
+            &mut self.logits,
+            &mut self.ids,
+            &mut self.weights,
+            &mut self.gate,
+            &mut self.up,
+            &mut self.mid,
+            &mut self.down,
+            &mut self.accumulated,
+        ];
+        let planes = planes.into_iter().map(|plane| (plane, false)).collect();
+        self.whole.fit(planes, self.full, rows)?;
+        self.rows = rows;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -740,13 +778,45 @@ impl Workspace {
         p.valid[..valid.len()].copy_from_slice(valid);
         // Scratch and these retained pipelines belong to the same worker/device.
         if self.kernels.is_none() {
-            self.kernels = Some(Kernels::new(r, d)?);
+            self.kernels = Some(Kernels::new(r, d, self.tiles)?);
         }
         let kernels = self
             .kernels
             .as_ref()
             .context("missing public MoE pipelines")?;
-        let input = if input.dtype() != DType::F32 || valid.iter().any(|&n| n != stride) {
+        let full = valid.iter().all(|&n| n == stride);
+        let tile = match (&kernels.tile, layer.packed()) {
+            (Some(tile), Some([gate, up, down]))
+                if full && self.rows > STEP_ROWS && input.dtype() == DType::BF16 =>
+            {
+                let planes = tile::Planes {
+                    logits: &self.logits,
+                    ids: &self.ids,
+                    weights: &self.weights,
+                    mid: &self.mid,
+                    down: &self.down,
+                    order: &self.order,
+                    status,
+                };
+                let banks = [(&layer.gate, gate), (&layer.up, up), (&layer.down, down)];
+                let banks = banks.map(|(bank, scale)| tile::Bank {
+                    weights: &bank.weights,
+                    scale,
+                    stride: bank.stride,
+                });
+                Some((tile, input, banks, planes))
+            }
+            _ => None,
+        };
+        let scored = match (&tile, scalar(layer.router_type)) {
+            (Some((tile, input, _, planes)), Some(dtype)) => {
+                tile.router(e, self.rows, input, (&layer.router, dtype), planes)?
+            }
+            _ => false,
+        };
+        let input = if scored {
+            input
+        } else if input.dtype() != DType::F32 || !full {
             dispatch(
                 e,
                 &kernels.input,
@@ -759,8 +829,9 @@ impl Workspace {
         } else {
             input
         };
-        self.trace_input = Some(input.clone());
-        if let Some(dtype) = scalar(layer.router_type) {
+        if scored {
+            // The tile's own router has run.
+        } else if let Some(dtype) = scalar(layer.router_type) {
             e.memory_barrier();
             e.encode_threadgroups_with_args(
                 &kernels.routers[kind(dtype)? as usize],
@@ -792,7 +863,12 @@ impl Workspace {
                 &layer.routing,
             )?;
         }
-        let full = valid.iter().all(|&n| n == stride);
+        if let Some((tile, input, banks, planes)) = tile {
+            e.memory_barrier(); // a quantized router leaves none behind it
+            tile.encode(e, self.rows, input, &layer.bias, banks, &planes)?;
+            let buffers = [&self.down, &self.weights, &self.accumulated, status];
+            return dispatch(e, &kernels.reduce, &p, &buffers, self.rows * K, 128);
+        }
         if let (true, Some(joined), Some(factors)) = (
             full && self.rows <= STEP_ROWS,
             &kernels.joined,

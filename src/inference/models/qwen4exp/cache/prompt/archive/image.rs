@@ -1,5 +1,5 @@
 //! The disk image partitions the existing G1 planes at complete QSA groups.
-//! Full pages never contain a provisional pool or a recurrent state. The
+//! Full pages never contain a recurrent state. The
 //! remainder and both undo journals belong to a single turn publication.
 use super::{Cache, Mark};
 use crate::inference::models::qwen4exp::cache::{

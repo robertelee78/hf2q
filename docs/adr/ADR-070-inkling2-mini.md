@@ -74,7 +74,7 @@ One integration owner serializes shared-schema changes across ADR-066/069/070. T
 
 ## Work decomposition
 
-For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I2, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
+For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
 
 ## A. Ordinary files
 
@@ -537,9 +537,183 @@ Attention sums in another order, so last bits change: 99.2 to 99.6% of the stand
 
 No change of quality is measurable. The 1% limit for the top token that an earlier kernel missed is still missed, before and now. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Not run: a Mac with an M5 Max, and GPUs before the M5, which keep the narrow tiles.
 
+Wrong scores on macOS 27.3: the kernel for global attention while reading gave wrong values on an M5 Max with macOS 27.3: about half of its output values in a stand-alone test, also without any history. It was right on an M5 Ultra with macOS 27.2.1. mlx-serve describes a fault like it (its commit 50a4a9e6): the compiler of macOS 27.3 makes wrong code when a branch stands around the elements of a cooperative tensor, even one that is never taken. The kernel had a separate path for keys past the last learned distance, and skipped rows that are not there while it read the elements. Now the elements are copied into ordinary variables before any decision and written without one, and the separate path is gone, because the mask covers those keys. Three other kernels had such a branch and are changed the same way as a precaution; they were right on macOS 27.3 before: the down product of the experts, the Q8_0 projections, and global attention while writing.
+
+| 512 positions against llama.cpp, mean KL and same top token | M5 Max, macOS 27.3, before | M5 Max, macOS 27.3, now | M5 Ultra, macOS 27.2.1, before and now |
+|---|---:|---:|---:|
+| code, 2K | 2.39788, 51.6% | 0.00431, 96.5% | 0.00431, 96.5% |
+| prose, 2K | 2.173, 54.3% | 0.00416, 97.5% | 0.00416, 97.5% |
+| code, 24K | 2.393, 54.7% | 0.00286, 99.4% | 0.00286, 99.4% |
+| prose, 24K | 2.714, 46.3% | 0.00396, 98.4% | 0.00396, 98.4% |
+
+In a stand-alone test of 37 cases both Macs give the same bits now, and 300 greedy tokens after 2,048 and after 10,240 tokens have the same scores bit by bit on both. This cost time in long conversations, which the tests at up to 6,000 tokens and 200 rows did not show; the next paragraph has the repair. The start-up check only asks where the registers' elements lie; it computes no product, so it did not notice.
+
+Global attention after a long history: without its separate path the kernel took 34.6 ms instead of 14.4 for 1,024 rows after 87,040 tokens on the Ultra, and a prompt of 86,000 tokens 28 s instead of 22. From 2,048 tokens of history on, two kernels now share the work: `inkling_tile_far` reads the keys past the last learned distance, `inkling_tile_near` the rest. The first leaves its sums in the output buffer, and each row's peak score and sum of weights in a small buffer of its own, 192 bytes for each row of a tile; the second goes on in the same order, so the result should keep its bits; the cases tested are below.
+
+One kernel with both paths was wrong on macOS 27.3 again, although it copied the elements out first. Another source gave the same number of wrong values on macOS 27.2.1, where the peak score of a row became a huge number. One SIMD-group barrier between the product and the first read of its elements gave the right values on both systems in the forms tried; another order of reading and a barrier at the end of the step did not help on 27.2.1. This points to elements that are read before the product has finished; the compiled code was not inspected. All kernels for attention while reading now have this barrier. It is a repair by experiment, not a promise of the compiler. The kernels of the experts and projections do not, and were right without it on both systems.
+
+| Kernel alone, 1,024 rows, ms, by tokens of history | 0 | 2,048 | 6,144 | 30,720 | 87,040 |
+|---|---:|---:|---:|---:|---:|
+| M5 Ultra, before | 0.26 | 0.88 | 2.20 | 11.2 | 34.6 |
+| M5 Ultra, now | 0.26 | 0.83 | 1.80 | 7.8 | 20.8 |
+| M5 Max, before | 0.51 | 1.62 | 4.00 | 19.8 | 90.6 |
+| M5 Max, a trial form of the two kernels | not used | 1.47 | 2.98 | 12.8 | 44.6 |
+
+One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 58 ms on the Max after 87,040 tokens; with the mask computed before the product it takes 18 and 85 to 87 ms. Local attention takes 0.45 ms instead of 0.41 on the Ultra. On the Ultra the bits are the same as before in 11 cases of 17 to 1,024 rows after 0 to 88,064 tokens, for global and local attention, and the four texts above have the same divergence.
+
+| M5 Ultra, public file, drafting off, seconds to the first token | before | now |
+|---|---:|---:|
+| 1,111 tokens | 0.39, 0.39 | 0.39, 0.39 |
+| 10,551 tokens | 2.40, 2.39 | 2.38, 2.38 |
+| 86,289 tokens | 28.1, 28.0 | 24.2, 24.2 |
+| 87,048 tokens | 28.5, 28.4 | 24.5, 24.5 |
+
+In the two long prompts a fact stood at the start of the text, and the answer had it right in every run.
+
+Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
+
+| Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
+|---|---:|---:|---:|---:|
+| about 1,150 tokens | 0.49 to 0.51 | 0.36 to 0.37 | 0.41 to 0.42 | 0.23 |
+| about 10,000 tokens | 3.11 | 2.28 | 2.25 to 2.74 | 1.29 to 1.31 |
+| 62,382 to 63,543 tokens | 19.4 to 19.8 | 15.5 to 15.9 | 18.0 to 18.7 | 10.0 to 10.2 |
+| 86,626 to 88,524 tokens | 28.2 to 28.9 | 22.6 to 23.5 | 24.6 to 29.4 | 15.2 to 15.6 |
+
+"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns. These times are from before the attention repair for macOS 27.3; the table under "Reading without waits" has newer ones. Reading is still slower than mlx-serve at every length.
+
+Rounding: a Q8_0 weight is rounded to half, and so is the input of the down product. Stand-alone against exact values, a projection differs by at most 2.0e-4 and the down product by 8.7e-4 relative, gate and up with their activation by 4.3e-6 (60 sampled values). In a real prompt, on the 1,024 rows and 8 picks of the second visit, new and earlier kernels are equally close to exact F64 values. Per pick, gate and up with their activation differ by 6.5e-7 at most (earlier: 8.1e-7). The down product, for the picks of every sixth expert, differs by 3.4e-4 at most (earlier: 3.3e-4), all but 4e-7 of it because both round their input to half. Against llama.cpp with 512-token batches, on the same 1,024 positions as above:
+
+| | mean KL before both changes | now | 95% interval of the change | different top token |
+|---|---:|---:|---:|---:|
+| 24K context | 0.00336 | 0.00341 | -0.00070 to 0.00105 | 19, now 11 |
+| 2K context | 0.00422 | 0.00424 | -0.00054 to 0.00058 | 33, now 31 |
+
+Each text alone, 512 positions, against the accepted limits of 0.005 and 96%:
+
+| | mean KL | same top token |
+|---|---:|---:|
+| 24K code | 0.00286 | 99.4% |
+| 24K prose | 0.00396 | 98.4% |
+| 2K code | 0.00431 | 96.5% |
+| 2K prose | 0.00416 | 97.5% |
+
+All four texts are within the accepted limits; the 2K texts are close to them. No change of quality is measurable; the older 1% limit for the top token is still missed. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off. Known gap, older than this change: no NVFP4 kernel reports a block scale of 127 or more, which only a damaged file has; it is read as a number.
+
+One position of the 24K prose text, token 22,200, has a KL of 0.452 with the new experts and 0.039 with the earlier ones; the projections do not matter. It was run again with every input value changed at random by 1/16,384, six times each (512 positions of that text):
+
+| | KL at token 22,200 | mean KL of the text | different top token |
+|---|---:|---:|---:|
+| earlier experts | 0.000 to 0.283 | 0.00333 to 0.00369 | 9 to 14 |
+| new experts | 0.001 to 0.354 | 0.00304 to 0.00733 | 11 to 14 |
+
+The medians of the mean are level, 0.00338 and 0.00334. In tiles of 700, 900 and 1,000 rows the position stays at or below 0.016 with either. Token 20,448 jumps in the same way: 1.686 in one run of the new experts, 1.047 in one of the earlier ones. The states first differ after the second visit, by 0.00045 relative, less than a BF16 rounding step, and the earlier down product after the new gate and up gives the same bits. The same experts are picked in the first twelve visits, while the difference of the experts' input grows from 0 to 0.067. In the thirteenth visit it is 0.089, and one of the eight experts changes: the eighth and ninth score are only 0.0020 apart with the new experts and 0.0002 with the earlier ones. From there on more picks change, up to five of eight. So these positions react to tiny changes, and nothing here points to a systematic fault of the new experts. This is evidence, not proof. The limit for a jump, 0.25, was set after the runs had ended and before they were evaluated; the reviewer had suggested "near 0.45", which no run of the earlier experts reached. The accepted limit for the mean KL of a text is 0.005: a single run can exceed it through one such position, as 0.00733 did (new experts, changed input) and 0.00521 (earlier experts, tiles of 700 rows).
+
+Reading without waits: with the wide kernels, in tiles of 60 rows or more, the CPU no longer waits for each of the 48 visits of a prompt tile. One visit runs and at most one waits behind it on the GPU. The checks for damaged values run on the GPU and only set flags. Before a tile gives its place to other work, returns a token or ends, the CPU waits for every visit it sent, looks at the error of each command buffer and at all flags, and only then takes over the rows the conversation needs to continue. A fault fails the tile and the conversation goes back to its state before it, also when the fault lies in an earlier visit than the last. A cancel takes effect when the running piece of reading ends, about 20 ms without writers beside it, and the visits already sent have finished. Each prompt tile space grows by 0.6 MB for one row of each visit. No CPU write can reach a buffer that a sent visit still uses: parameters travel inside the command buffer, the flags are cleared before the first visit of a tile, and everything else the CPU reads or writes only after waiting for all visits. The GPU keeps the order between visits itself, because their buffers are hazard-tracked. The narrow kernels and shorter tiles still wait after every visit. The arithmetic is the same.
+
+| Seconds to first token, M5 Ultra, no cache | waiting after each visit (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 1,111 tokens | 0.380, 0.391 | 0.348, 0.348 |
+| 1,224 tokens | 0.405, 0.419 | 0.373, 0.373 |
+| 10,551 tokens | 2.33, 2.41 | 2.19, 2.19 |
+| 10,297 tokens | 2.29, 2.37 | 2.17, 2.17 |
+| 86,289 tokens | 24.0, 24.5 | 23.1, 23.1 |
+| 87,048 tokens | 24.4, 24.5 | 23.5, 23.4 |
+| load average of the Mac | 5 to 6, 9 to 14 | 4 to 6, 6 to 10 |
+
+Main `01a41ac0d` against this change on top of it, both with the attention repair for macOS 27.3; public NVFP4 file, no drafter, one server start per arm. The longest prompts take about 4% less, and every answer about a fact in them was right. The last arm ran beside more other work, so the first is the fairer one. mlx-serve 26.12.6 was measured earlier, with other prompts and not beside these runs: 0.22 and 0.24 s at 1,129 and 1,315 tokens, 1.45 and 1.39 s at about 11,000, 15.3 and 15.5 s at about 87,000. Reading is still slower than mlx-serve at every length. This change was not timed on an M5 Max.
+
+A real run of both builds: an 89,000-token read was cancelled after 1.0, 4.3, 9.1 and 14.6 seconds, and a short prompt sent right after each had its first token within 0.11 s. Ctrl-C in a read ended the server in 1.0 s. The cancelled prompt read again, and the long one before it, gave the same 40 tokens as the build that waits. The memory of the process was the same, 130 to 132 GB. In the 13 recorded requests, text, thinking and tool calls were equal to that build, with drafting on and off.
+
+Wider tiles for one reader: while no other conversation is at work, a prompt is read in tiles of up to 2,048 tokens instead of 1,024. The same prompt then needs fewer tiles. There is no setting. Admission still takes the largest tile that fits. One conversation at a time uses the wider work space, so admission counts it once; a drafter's buffers for a tile are counted at the full width for each slot.
+
+- When another conversation comes, a wide tile that has begun is finished, and the rest of that prompt is read in tiles of 1,024. Giving the tile up and reading it again was tried: both conversations waited longer for their first word.
+- The positions a long read keeps lie where they lay before. A tile that would pass one is not widened.
+- A tile longer than the ring of 1,024 keys and values replaces rows of its own. To take its last token back, the journal needs the keys and values that this token replaced. They belong to the row 1,024 places before it, which is then a row of the same tile, and are taken from there. After reads of 1,500, 2,048, 3,500, 7,500, 8,192 and 20,000 tokens from an empty cache, that record, and the scores of the last token taken back and given again, had the same bits as with tiles of 1,024.
+- Memory on the M5 Ultra with four slots of 1,048,576 tokens: the start counts 307.0 GB instead of 305.3, with a drafter 325.5 instead of 323.7. The largest footprint seen was 133 to 134 GB with both builds, without a drafter.
+
+| Seconds to first token, M5 Ultra, no cache | tiles of 1,024 (first, last arm) | up to 2,048 (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.281, 0.279 | 0.288, 0.280 |
+| 1,111 tokens | 0.352, 0.346 | 0.296, 0.296 |
+| 1,224 tokens | 0.375, 0.370 | 0.319, 0.319 |
+| 10,297 tokens | 2.16, 2.17 | 2.06, 2.07 |
+| 10,551 tokens | 2.20, 2.19 | 2.15, 2.11 |
+| 86,289 tokens | 23.0, 23.0 | 20.4, 20.4 |
+| 87,048 tokens | 23.3, 23.4 | 20.8, 20.8 |
+
+Merge commit `ca4918249` against this change; public NVFP4 file, no drafter, one server start per arm. The Mac was not quiet: the load average fell from 24 to 13 in the first arm and was 2 to 10 in the others. The longest prompts take about 11% less, those a little over 1,024 tokens about 15% less, because they need one tile instead of two. The prompt of 983 tokens gained nothing. Every answer about a fact in the long prompts was right. mlx-serve is still faster (figures above, not measured beside these runs). An M5 Max was not timed.
+
+The four long texts against llama.cpp, wide tiles: mean KL 0.0043, 0.0042, 0.0029 and 0.0040, the same next token in 96.5, 97.5, 99.4 and 98.4% of the positions, the same figures as with tiles of 1,024. In the 13 recorded requests, text, thinking and tool calls were equal with drafting on and off.
+
+Rounding: reads from an empty cache (the six lengths above), and reads of two texts that went on at 7,168 tokens, a multiple of 32, gave the same bits with either width. A follow-up usually starts elsewhere. The keys of the tile under way are summed in blocks of 32 counted from its start, those of earlier tiles in blocks at fixed places, so a wider tile adds the same terms in other groups. 6 of the 13 recorded requests therefore end in another text than before. To see whether the wider tiles stray further, two texts were read from zero, and again after a first read of 3,333, 6,007, 9,001 or 10,515 tokens, with tiles of 1,024 and of 2,048. Compared are the scores of 1,024 later positions for each start with those of the read from zero. The rule was fixed before the runs: align the wide tiles if in either text they lie more than two standard errors, or more than 25%, above the narrow ones.
+
+| Against a read from zero, 4,096 positions per text | code, 1,024 | code, 2,048 | prose, 1,024 | prose, 2,048 |
+|---|---:|---:|---:|---:|
+| Mean KL | 0.00379 | 0.00302 | 0.00462 | 0.00475 |
+| Largest | 3.85 | 0.76 | 1.80 | 1.36 |
+| Same best token | 4,057 | 4,057 | 4,012 | 3,996 |
+
+The difference is -0.8 standard errors in the code text and +0.2 in the prose text, so the tiles stay unaligned. One position, 3.85, makes up about a quarter of the narrow mean in the code text. Two earlier starts per text (7,193 and 5,011, 512 positions each) had suggested the question: the wide mean was larger at both starts in the code text (0.0046 against 0.0036, 0.0041 against 0.0030), equal and smaller in the prose text. They were not judged. Saved conversations of the earlier tiles do not resume, because the arithmetic label in their key has changed.
+
+Two agents, M5 Ultra, no drafter, against #1536. A second agent came at five moments of a single tile (about 1,900 tokens) and at five of a longer read, three times each. The first agent was as fast or faster at each: 0.49 to 0.54 s to its first word instead of 0.53 to 0.62 in the single tile, 3.55 to 3.65 instead of 3.62 to 3.69 in the longer read (means of three). The second agent waited up to 0.07 s longer, for the tile that had begun, and was a little earlier when that tile was nearly done. Beside an 87K read, 17 short requests sent one after the other had their first word after 0.55 s on average before; now after 0.57 in one run and 0.56 in another, with a largest value of 0.63 to 0.64 in all three. The long read took 28.3 and 28.4 s instead of 28.5.
+
+Tile buffers kept between prompts: every prompt made its tile buffers new, and again for each other tile length: 0.6 to 1.1 GB that had to be cleared, 22 to 46 ms each time. A server now keeps one set, made for the longest tile it reads, and a shorter tile uses the front of each buffer. A prompt takes the set when it starts and gives it back when its last tile has ended. A cancelled prompt gives it back only after the GPU has finished the visit under way. A second prompt that begins while the set is in use makes its own. Macs without tensor units keep the old way.
+
+| Seconds to first token, M5 Ultra, no cache | new buffers (first, last arm) | kept buffers (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.292, 0.290 | 0.247, 0.247 |
+| 1,111 tokens | 0.309, 0.310 | 0.260, 0.261 |
+| 1,224 tokens | 0.329, 0.333 | 0.277, 0.278 |
+| 3,672 tokens | 0.847, 0.861 | 0.733, 0.732 |
+| 10,551 tokens | 2.18, 2.17 | 1.96, 1.96 |
+
+`632ce40d6` against this change; public NVFP4 file, no drafter, two reads per figure, load average about 3. An M5 Max was not timed.
+
+- Same results: 61 requests with a drafter (one agent, follow-ups, cancelled reads with the next prompt right behind, four agents with cancels among them, a picture between two texts) gave the same text and the same cached tokens in both builds. The 15 saved conversations before the first cancel had the same bytes. The same held with every buffer filled with NaN before each prompt that took the set, and with `--glp`. After cancels one build at times saves one or two conversations more. Their lengths, 934 and 890 tokens, are those of the two prompts cancelled last, just as their reading ended; whether such a prompt is saved depends on that moment.
+- Memory: the process keeps 1.44 GB more between prompts on this Mac with tiles of up to 2,048 tokens. This is the kept set: the memory map shows 78 more GPU regions, 1.43 GB together; the largest footprint rose by 0.3 GB, to 161.3 GB. Admission counts 2.16 GB for this set at the start, and did so before. On a Mac with less memory admission picks smaller tiles, and the set shrinks with them: it counts 1.16 GB at 1,024 tokens, 0.58 at 512 and 0.29 at 256.
+
+Experts of a prompt in taller tiles: the rows of a tile that chose the same expert were computed in tiles of up to 32 rows, so with 2,048 rows a SIMD group unpacked the same NVFP4 weights about four times. Now an expert's rows are cut into tall tiles of 33 to 64 rows and at most one short tile of up to 32. A threadgroup of four SIMD groups computes a tall tile: it unpacks each block of 64 by 64 weights once into threadgroup memory, and all four use it. Short tiles keep the kernels they had. No limit by prompt length is needed, because short prompts mostly give short tiles. The plane between the up and down products is now half instead of float. The new kernels have no branch around elements of a cooperative tensor: the version with one was 3% faster, but macOS 27.3 miscompiles that form.
+
+| One visit's experts alone, M5 Ultra, microseconds (gate and up + down) | before | after |
+|---|---:|---:|
+| 33 rows | 297 + 145 | 300 + 139 |
+| 128 rows | 390 + 195 | 413 + 169 |
+| 200 rows | 407 + 230 | 425 + 189 |
+| 400 rows | 611 + 315 | 569 + 259 |
+| 1,024 rows | 1,196 + 650 | 1,118 + 534 |
+| 2,048 rows | 2,136 + 1,174 | 1,987 + 920 |
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | after (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.246, 0.246 | 0.239, 0.238 |
+| 1,111 tokens | 0.256, 0.256 | 0.247, 0.248 |
+| 1,224 tokens | 0.271, 0.271 | 0.261, 0.263 |
+| 10,297 tokens | 1.91, 1.91 | 1.82, 1.83 |
+| 10,551 tokens | 1.95, 1.95 | 1.86, 1.85 |
+| 86,289 tokens | 20.24, 20.24 | 19.46, 19.44 |
+| 87,048 tokens | 20.57, 20.56 | 19.76, 19.76 |
+
+Main `56ca8a822` against this change; public NVFP4 file, drafting off, one read per figure, load average 2 to 3. An M5 Max was not timed.
+
+- Same results: in the stand-alone comparison every output bit was equal at all eleven row counts from 33 to 4,096. In the server, 61 requests with a drafter gave the same text and the same cached tokens, without and with `--glp`, and the 15 saved conversations before the first cancel had the same bytes. This was on macOS 27.2; the kernels were not yet run on macOS 27.3.
+- Memory: the largest footprint rose by about 0.1 GB.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
+
+The same comparison with the kernels of main `015c6fad9` (M5 Ultra, public NVFP4 file, no drafter, two texts per size). For each text the state for all tokens but the last was also built a second time, from nothing. The state from the live cache, and the one saved with `--kv-persist` and restored by a new server, had the same bits as that in every history, and then gave the same first scores and the same 150 tokens. So the cache is exact, and what differs is only the last row: one-row kernels compute it after a cached prompt, a tile's kernels in a cold one. Reading the same prompt cold in tiles of another size changes the scores about as much, and at 10K more:
+
+| Prompt tokens | cached against cold, largest / rms | cold in tiles of 1,000, 900 or 700 rows against 1,024, largest / rms |
+|---:|---:|---:|
+| 1,257 | 3.57 / 0.86 | 1.77 to 2.99 / 0.41 to 0.65 |
+| 1,413 | 1.71 / 0.28 | 2.34 to 4.27 / 0.47 to 0.86 |
+| 2,513 | 7.91 / 1.36 | 2.69 to 7.54 / 0.57 to 1.29 |
+| 2,746 | 0.40 / 0.11 | 1.40 to 7.72 / 0.33 to 1.73 |
+| 12,613 | 0.47 / 0.10 | 1.72 to 3.00 / 0.33 to 0.76 |
+| 14,006 | 0.28 / 0.06 | 1.72 to 3.00 / 0.30 to 1.01 |
+
+These are differences of raw scores at the first position after the prompt. The top token was the same in all of them and nearly certain, so they do not measure quality. All six cached texts part from the cold ones within 150 tokens.
 
 Validation: Direct primitive microbenchmarks explain actual target consumer traces; at least five matched warmed end-to-end pairs show latency/memory/fairness effects. Keep compatible-but-losing candidates unselected with negative verdict; indispensable graph/cache paths remain implemented.
 
@@ -793,6 +967,8 @@ Cross-ADR predecessor: ADR-069 A1.
 
 Priority: High.
 
+Scheduled release: v0.1.41 (owner decision 2026-12-25). It lands with the contrast calibration of ADR-071 (C11). In v0.1.40, Inkling runs published GLP files with `--glp`. The proof is a complete real run: calibrate, `serve --glp`, omp. The 100 judged pairs are required only for a file that hf2q publishes or uses as a default.
+
 Delivery boundary: Owned calibration/export and independently judged steering quality/performance verdicts integrated.
 
 ### I3. Inkling graft producer and visit/site schema
@@ -869,7 +1045,7 @@ Validation: Independent consumer replay of raw requests/responses/SSE and task o
 
 Ownership: hf2q independent agentic acceptance owner; integration owner schedules model windows.
 
-Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I2, I5; cross-ADR predecessor ADR-066 R13.
+Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I5; cross-ADR predecessor ADR-066 R13.
 
 Priority: High.
 

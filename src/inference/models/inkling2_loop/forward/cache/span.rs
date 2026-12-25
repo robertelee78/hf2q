@@ -2,12 +2,20 @@
 //! the older single-step trim point intact until all visits have finished.
 use super::*;
 use rayon::prelude::*;
+use sequence::RING;
+
+/// Where the rows of a slot that this tile itself displaced go in the journal.
+struct Journal {
+    at: usize,
+    /// The tile is longer than the ring of keys and values, so theirs too.
+    ring: bool,
+}
 
 pub(in super::super) struct Span {
     start: usize,
     end: usize,
     saved: Vec<u16>,
-    history: Vec<usize>,
+    history: Vec<Journal>,
     previous: [u8; 32],
     prefix: [u8; 32],
 }
@@ -47,9 +55,10 @@ impl Span {
         for slot in &mut t.slots {
             let bands = slot.overwritten(start, end);
             let undo = slot.regions(end - 1, true);
-            // Appended cells aren't live yet. A displaced key or value at
-            // the final step always predates the tile (tile <= KV window).
-            // The last four writers may instead come from this tile.
+            let ring = n > slot.capacity();
+            // Appended cells aren't live yet. What the final step displaced
+            // may come from this tile: always for one of the four writers,
+            // and for a key or value if the tile is longer than their ring.
             slot.destinations(end, false, &mut planes)?;
             for (i, ((plane, rs), r)) in planes.drain(..).zip(bands).zip(undo).enumerate() {
                 let plane: &[u16] = plane;
@@ -61,9 +70,10 @@ impl Span {
                     }
                 }
                 if i == 2 {
-                    history.push(trim.len());
+                    let at = trim.len() - if ring { RING } else { 0 };
+                    history.push(Journal { at, ring });
                 }
-                if i >= 2 && n > 4 {
+                if (i >= 2 && n > 4) || (i < 2 && ring) {
                     trim.resize(trim.len() + r.len(), 0);
                 } else if !r.is_empty() {
                     trim.extend_from_slice(&plane[r]);
@@ -92,7 +102,32 @@ impl Span {
     ) -> Result<()> {
         let rows = self.end - self.start;
         if rows > 4 {
-            row.history_at(rows - 5, &mut state.staging[self.history[index]..])?;
+            let Journal { at, ring } = self.history[index];
+            let mut dest = &mut state.staging[at..];
+            if ring {
+                let (front, rest) = dest.split_at_mut(RING);
+                row.ring_at(rows - 1 - sequence::WINDOW, front)?;
+                dest = rest;
+            }
+            row.history_at(rows - 5, dest)?;
+        }
+        Ok(())
+    }
+
+    /// The same for visits that left their rows in `trail`, by slot.
+    pub(in super::super) fn keep(
+        &self,
+        slots: &[usize],
+        state: &mut State,
+        trail: &MlxBuffer,
+    ) -> Result<()> {
+        let width = trail.shape()[1];
+        let trail = trail.as_slice::<u16>()?;
+        for &slot in slots {
+            let Journal { at, ring } = self.history[slot];
+            let left = &trail[slot * width..(slot + 1) * width];
+            let left = if ring { left } else { &left[RING..] };
+            state.staging[at..at + left.len()].copy_from_slice(left);
         }
         Ok(())
     }

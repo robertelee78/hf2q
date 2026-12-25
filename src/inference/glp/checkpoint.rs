@@ -173,8 +173,9 @@ static CHECKPOINTS: [Checkpoint; 8] = [
         "4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
         ["gemma4"],
         "gemma-4-26b-a4b-it",
-        // omp coding tasks with thinking on and off, one agent and four, on an
-        // Unsloth UD-IQ2_XXS file (ADR-066 R7).
+        // omp coding tasks on an Unsloth UD-IQ2_XXS file: all passed with
+        // thinking on. With it off, 3 of 16 agents missed the asked closing
+        // line once, though their code was right (ADR-066 R8).
         Some(Default {
             repository: "msuiche/gemma-4-26B-A4B-it-abliterated-GLP-27-L3-29-a0.5",
             revision: "07ce5ad44c1bac3bad6a117290b5ba8b451d2593",

@@ -18,6 +18,7 @@ pub(crate) use calibration::Calibration;
 
 mod depth;
 pub mod draft;
+mod flight;
 pub(crate) mod graph;
 mod load;
 mod moe;
@@ -30,6 +31,7 @@ mod wide;
 use load::Weights;
 use ops::*;
 use sequence::Slot;
+use wide::Reading;
 
 const WIDTH: usize = 2304;
 const VOCAB: usize = 200058;
@@ -82,8 +84,11 @@ pub struct Target<'a> {
     tile: Option<Box<tile::Tile>>,
     space: Option<Box<tile::Space>>,
     // Prompt tiles use the tensor attention.
-    wide: bool,
+    reading: Reading,
     prompt_rows: usize,
+    // Of the next text tile, and the most that memory is reserved for.
+    tile_rows: usize,
+    widest_rows: usize,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -269,11 +274,14 @@ impl<'a> Target<'a> {
         // Admission allowed for the tiles of the wide kernels, or for the
         // narrow ones where the kernels cannot run.
         let plan = pool.plan();
-        let wide = plan.is_some_and(|plan| plan.wide);
+        let reading = plan.map_or(Reading::Narrow, |plan| plan.reading);
         let prompt_rows = plan.map_or(Self::PREFILL_ROWS, |plan| plan.prompt_rows);
+        let widest_rows = plan.map_or(prompt_rows, |plan| plan.widest_rows);
         Ok(Self {
-            wide,
+            reading,
             prompt_rows,
+            tile_rows: prompt_rows,
+            widest_rows,
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,
             slots,
@@ -326,7 +334,7 @@ impl<'a> Target<'a> {
     }
 
     fn begin_input(&mut self, input: InputKey, live: Vec<f32>, emit: bool) -> Result<()> {
-        self.space = None;
+        self.give_space();
         self.state.begin(&self.slots, self.cursor)?;
         self.ahead = Default::default();
         self.pending = Some(Pending {

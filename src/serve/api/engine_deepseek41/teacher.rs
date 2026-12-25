@@ -118,7 +118,7 @@ fn trained_served_logits() -> Result<()> {
     };
     let _gpu = crate::inference::hf2q_gpu_test_lock();
     let mut loaded = Deepseek41LoadedModel::load_with_context(&options, Some(8192), None)?;
-    ensure!(loaded.plain_cost.is_some(), "expected a served target");
+    ensure!(loaded.adaptive_draft(), "expected a served target");
     let draft = loaded.draft.as_ref().context("expected DSpark")?;
     let mut session = None;
     for (i, case) in cases.iter().enumerate() {

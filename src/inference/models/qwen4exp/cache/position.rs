@@ -89,7 +89,7 @@ impl Default for Cursor {
 
 impl Cursor {
     /// Exclusive end of complete pools. Only first_group..complete() may
-    /// compete; the provisional pool at complete() is never a candidate.
+    /// compete; the pool at complete() is not written yet.
     pub fn complete(self) -> usize {
         self.first_group + self.segment_valid / 4
     }

@@ -2,7 +2,7 @@
 //! the post-prefix commands by lane group, but must drain every command and
 //! check all validation flags before publishing any append.
 mod interleave;
-pub(crate) use interleave::{Flight, SpanRead, MIN_SLICE};
+pub(crate) use interleave::{Flight, SpanRead, Spent, MIN_SLICE};
 mod packed;
 mod sweep;
 mod tails;
@@ -139,7 +139,7 @@ impl Flash1017 {
         self.grouped_encode_enabled().then_some(rows)
     }
 
-    // Called only after all four arenas have their measured physical capacity.
+    // Called only after every arena has its measured physical capacity.
     // Keep the normal lane budget for Last, verification and neighbours.
     pub(in super::super) fn bind_wide_solo(&mut self) -> Result<usize> {
         ensure!(self.max_rows == 8192, "unprovisioned wide solo arena");
@@ -150,7 +150,6 @@ impl Flash1017 {
 
     fn grouped_encode_enabled(&self) -> bool {
         self.max_rows == 2048
-            && self.slot_count() == MAX_SLOTS
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
@@ -182,6 +181,25 @@ impl Flash1017 {
             })
             .collect::<Result<_>>()?;
         Ok(())
+    }
+
+    /// One slot to copy from and another to copy to.
+    pub(crate) fn cache_pair(&mut self, from: usize, to: usize) -> Result<(&Cache, &mut Cache)> {
+        let lanes = self.extra_slots.iter_mut().map(|lane| &mut lane.cache);
+        let (mut source, mut target) = (None, None);
+        for (slot, cache) in std::iter::once(&mut self.cache).chain(lanes).enumerate() {
+            if slot == from {
+                source = Some(&*cache);
+            } else if slot == to {
+                target = Some(cache);
+            }
+        }
+        source.zip(target).context("Flash-1017 slot is not provisioned")
+    }
+
+    /// Every provisioned slot, in order.
+    pub(crate) fn caches(&self) -> impl Iterator<Item = &Cache> {
+        std::iter::once(&self.cache).chain(self.extra_slots.iter().map(|lane| &lane.cache))
     }
 
     pub(crate) fn cache_at(&mut self, slot: usize) -> Result<&mut Cache> {
@@ -238,7 +256,39 @@ impl Flash1017 {
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
         draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
+        if let (&[(slot, &[token], &[], None)], None) = (lanes, draft) {
+            if self.served.is_some() && !self.identity.has_draft() {
+                return Ok(vec![self.decode_alone(slot, token)?]);
+            }
+        }
         self.forward_lanes(requests(lanes), draft, None, &[])
+    }
+
+    /// One conversation that writes without a drafter takes the single-slot
+    /// route: it starts layer zero before the Engram read and keeps its
+    /// buffers from token to token.
+    fn decode_alone(&mut self, slot: usize, token: u32) -> Result<Option<MlxBuffer>> {
+        self.encode_scratch = None;
+        self.swap_slot(slot)?;
+        let (embedding, pool) = std::mem::take(&mut self.alone);
+        let mut scratch = PromptScratch { rows: 1, embedding, pool, ..Default::default() };
+        let logits = self.forward_inner(&[token], &[], None, Step::All, None, &mut scratch);
+        self.swap_slot(slot)?;
+        if logits.is_ok() {
+            self.alone = (scratch.embedding, scratch.pool);
+        }
+        logits
+    }
+
+    /// Trade places with the slot that the single-slot route works on.
+    fn swap_slot(&mut self, slot: usize) -> Result<()> {
+        if slot > 0 {
+            let lane = self.extra_slots.get_mut(slot - 1);
+            let lane = lane.context("Flash-1017 slot is not provisioned")?;
+            std::mem::swap(&mut self.arena, &mut lane.arena);
+            std::mem::swap(&mut self.cache, &mut lane.cache);
+        }
+        Ok(())
     }
 
     /// A nonterminal solo Encode group cannot draw tokens or capture draft taps.
@@ -332,7 +382,11 @@ impl Flash1017 {
                 verifier = Some((slot, self.cache_at(slot)?.position()));
             }
         }
-        let mut scratch = MlxBufferPool::new();
+        // Agents that write together keep their small buffers between tokens.
+        let writing = count > 1
+            && order.iter().flatten().all(|r| r.1.len() == 1 && matches!(r.3, Intent::All));
+        let mut scratch =
+            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::new() };
         let mut residual = None;
         let mut primed = false;
         let mut seed = None;
@@ -460,6 +514,12 @@ impl Flash1017 {
                 rows,
                 self.served.as_ref().filter(|_| capture).map(|s| s.split),
             )?;
+            let reads = matches!(intent, Intent::Prompt { .. }) && images.is_empty();
+            cache.prepare_points(
+                device,
+                rows,
+                self.served.as_ref().filter(|_| reads).map(|s| s.split),
+            );
             tracing::debug!(
                 slot,
                 start,
@@ -534,6 +594,28 @@ impl Flash1017 {
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let hashes = &self.hashes[..offset];
+        // A short prompt alone: the layers before the second table need only
+        // the first, so the GPU computes them while storage reads the other.
+        let mut staged = match (extra.engram.layers(), self.served.as_ref()) {
+            (&[1, later], Some(served))
+                if count == 1
+                    && !primed
+                    && lanes[0].image.is_none()
+                    && matches!(lanes[0].step, Step::Last | Step::Replay)
+                    && (32..=2048).contains(&total)
+                    && (2..served.split).contains(&(later as usize))
+                    && matches!(self.shape, DeepSeek41Shape::Main)
+                    && device.name() == "Apple M5 Ultra"
+                    && super::super::submission::retained_reference_pipeline_enabled() =>
+            {
+                Some((later as usize, Vec::new()))
+            }
+            _ => None,
+        };
+        #[cfg(test)]
+        if trace::capturing() {
+            staged = None;
+        }
         let (ready, prefetch) = if primed {
             // Recompute and compare every row in selection order, including
             // duplicates. Slot and position alone cannot authenticate a read.
@@ -552,6 +634,14 @@ impl Flash1017 {
                 &[][..],
                 Some(self.reader.prefetch_after_seed(hashes, first)?),
             )
+        } else if let Some((_, late)) = &mut staged {
+            // Layer-major order: the first table alone, then the second.
+            let cols = extra.engram.columns_per_layer();
+            let table = |t: usize| hashes.chunks_exact(cols).skip(t).step_by(2).flatten().copied();
+            late.extend(table(1));
+            (&[][..], Some(self.reader.prefetch_lead(&table(0).collect::<Vec<_>>())?))
+        } else if lanes.iter().all(|l| l.tokens.len() == 1) {
+            (&[][..], Some(self.reader.prefetch_decode(hashes)?))
         } else {
             (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
         };
@@ -656,7 +746,9 @@ impl Flash1017 {
                     prefetch.expect("packed decode starts a fresh gather"),
                     width,
                     &mut states,
+                    &mut first,
                     &mut prefix,
+                    &mut scratch,
                     bank.as_ref(),
                     self.glp.as_ref().map(steering::Hook::from_policy),
                 )?;
@@ -698,7 +790,7 @@ impl Flash1017 {
             }
             let (mut selected, mut pending) = match prefetch {
                 None => (ready, None),
-                Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
+                Some(read) if encode_lead || verify_lead || staged.is_some() => (&[][..], Some(read)),
                 Some(read) => (read.wait()?, None),
             };
             // Encode both Engram layers during the read. Their uploads must
@@ -721,7 +813,22 @@ impl Flash1017 {
             } else {
                 0
             };
+            let mut table = None;
             for layer in 0..cfg.layer_plans.len() {
+                if let Some((later, ids)) = &staged {
+                    let upload = |slot, rows: &[half::bf16]| {
+                        gather::gather_rows(device, None, total, width, slot, rows)
+                    };
+                    if layer == 1 {
+                        let read = pending.take().expect("first table");
+                        let (rows, next) = read.wait_then(ids, |rows| upload(0, rows))?;
+                        (table, pending) = (Some(rows), Some(next));
+                    } else if layer == *later {
+                        first = prefix.take();
+                        prefix = graph.submit_layer_prefix()?;
+                        table = Some(upload(1, pending.take().expect("second table").wait()?)?);
+                    }
+                }
                 if layer < sweep_layers {
                     graph.sweep_layer(
                         layer,
@@ -751,6 +858,7 @@ impl Flash1017 {
                                 lane.append.storage(),
                                 &mut lane.pass,
                                 &input,
+                                &mut scratch,
                             )?;
                             if lane.step == Step::Encode {
                                 if compact && whole {
@@ -779,7 +887,9 @@ impl Flash1017 {
                             lane.append.storage(),
                             &mut lane.pass,
                             state.take().expect("embedded lane"),
-                            if late {
+                            if let Some(rows) = &table {
+                                LayerRows::Retained(rows)
+                            } else if late {
                                 LayerRows::Deferred(&mut bindings[lane.order])
                             } else if pending.is_some() {
                                 LayerRows::Ready(&[])
@@ -809,7 +919,7 @@ impl Flash1017 {
                         graph.device.prepare_pending_residency();
                     }
                     prefix = graph.submit_layer_prefix()?;
-                    if !late && !primed {
+                    if !late && !primed && staged.is_none() {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
                 } else if submit_verify && layer == 14 {
@@ -920,7 +1030,9 @@ impl Flash1017 {
                 }
             }
         }
-        if let Some(next) = next {
+        if writing {
+            self.alone.1 = scratch;
+        } else if let Some(next) = next {
             self.encode_scratch = Some(EncodeScratch {
                 next,
                 primed: prime,

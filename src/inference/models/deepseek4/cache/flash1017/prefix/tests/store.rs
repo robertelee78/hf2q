@@ -45,22 +45,22 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
     Turn::publish(&mut turn, &mut cache, key.clone(), None)?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     let mut target = allocate()?;
-    assert_eq!(store.resume(&mut target, &ids[..8], &key, schedule)?, None);
-    assert_eq!(store.resume(&mut target, &ids[..9], &key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &ids[..8], &key, schedule, 0)?, None);
+    assert_eq!(store.resume(&mut target, &ids[..9], &key, schedule, 0)?, None);
     let mut wrong = ids;
     wrong[3] ^= 1;
-    assert_eq!(store.resume(&mut target, &wrong, &key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &wrong, &key, schedule, 0)?, None);
     for foreign in [
         disk::Schedule::Inflight { rows: 8, slots: 2 },
         disk::Schedule::Inflight { rows: 16, slots: 4 },
     ] {
-        assert_eq!(store.resume(&mut target, &ids, &key, foreign)?, None);
+        assert_eq!(store.resume(&mut target, &ids, &key, foreign, 0)?, None);
     }
     assert_eq!(target.position(), 0);
     drop(store);
     let mut store = disk::Store::open(dir.path(), 0)?;
     assert_eq!(
-        store.resume(&mut target, &ids, &key, schedule)?,
+        store.resume(&mut target, &ids, &key, schedule, 0)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(image(&target)?, image(&cache)?);
@@ -98,9 +98,9 @@ fn prompt_store_evicts_only_owned_images_and_rejects_wrong_geometry() -> Result<
     let mut store = disk::Store::open(dir.path(), bytes)?;
     store.save(&cache, turn.as_ref().unwrap(), schedule)?;
     assert!(!before[0].exists());
-    assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, None);
+    assert_eq!(store.resume(&mut target, &ids, &key, schedule, 0)?, None);
     assert_eq!(
-        store.resume(&mut target, &wrong, &key, schedule)?,
+        store.resume(&mut target, &wrong, &key, schedule, 0)?,
         Some(PrefixSource::Disk)
     );
     assert_eq!(std::fs::read(unrelated)?, b"keep");
@@ -136,12 +136,12 @@ fn restart_keeps_identical_glp_and_rejects_changed_policy_with_a_graft() -> Resu
         foreign.glp_sha256 = policy;
         let mut target = Cache::allocate(&device, cfg.clone(), 32, foreign)?;
         let key = Key::new(&target, &options, &Default::default());
-        assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, None);
+        assert_eq!(store.resume(&mut target, &ids, &key, schedule, 0)?, None);
         assert_eq!(target.position(), 0);
     }
     let mut target = Cache::allocate(&device, cfg, 32, identity)?;
     let key = Key::new(&target, &options, &Default::default());
-    assert_eq!(store.resume(&mut target, &ids, &key, schedule)?, Some(PrefixSource::Disk));
+    assert_eq!(store.resume(&mut target, &ids, &key, schedule, 0)?, Some(PrefixSource::Disk));
     assert_eq!(image(&target)?, image(&cache)?);
     Ok(())
 }
