@@ -60,12 +60,15 @@ struct ita_block {
 };
 
 // The functions that take registers of the tensor units must be inlined: as a
-// call, the compiler of macOS 27.2 gave wrong values. With a branch
-// around their elements the global kernel gave wrong values on macOS 27.3. So
-// these are copied out before any decision, and written without one.
+// call, the compiler of macOS 27.2 gave wrong values. Some forms of the global
+// kernel gave wrong scores, on macOS 27.3 and with other source on 27.2.1, as
+// if read before the product had finished; a barrier between the two repaired
+// those tried on both. The elements are copied out before any decision and
+// written without one.
 //
-// One block for both rows of the lane.
-template <bool GLOBAL, typename Query, typename Sum>
+// One block for both rows of the lane. FAR: every row sees all its keys, past
+// the last learned distance and so without a bias.
+template <bool FAR, bool GLOBAL, typename Query, typename Sum>
 METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread Query &query,
         thread Sum &acc, thread ita_rows &rows, device bfloat *k, device bfloat *v,
         device const bfloat *table, const ita_block b, const int start, const ushort lane) {
@@ -74,27 +77,30 @@ METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread 
     ita_plane values(v + b.base * 1024, ita_shape(ITA_D, ITA_C), across);
     auto score = dots.template get_destination_cooperative_tensor<Query, ita_plane, float>();
     dots.run(query, keys, score);
+    simdgroup_barrier(mem_flags::mem_none);
     float x[ITA_C / 2], top[2] = {ITA_NEVER, ITA_NEVER}, shrink[2], sum[2] = {0, 0};
     ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) x[i] = score[i];
     ITA_UNROLL (int i = 0; i < ITA_C / 2; ++i) {
         const int r = (i >> 2) & 1;
         x[i] = ita_b(ita_b(x[i]) * 0.08838834764831845f);
-        const int c = b.base + ita_column(lane, i), pos = start + rows.row[r];
-        int age = pos - (b.origin + c);
-        bool live = rows.filled[r] && c >= b.at;
-        if (b.ring) {
-            age &= ITA_W - 1;
-            live = live && pos - age < start && pos - age >= 0;
-        } else {
-            live = live && age >= 0 && (b.own || c < start) && (GLOBAL || age < ITA_W);
+        if (!FAR) {
+            const int c = b.base + ita_column(lane, i), pos = start + rows.row[r];
+            int age = pos - (b.origin + c);
+            bool live = rows.filled[r] && c >= b.at;
+            if (b.ring) {
+                age &= ITA_W - 1;
+                live = live && pos - age < start && pos - age >= 0;
+            } else {
+                live = live && age >= 0 && (b.own || c < start) && (GLOBAL || age < ITA_W);
+            }
+            if (live && age < ITA_W) {
+                float bias = 0;
+                ITA_UNROLL (int j = 0; j < 16; ++j)
+                    bias += rows.states[r][j / 4][j % 4] * float(table[j * ITA_W + age]);
+                x[i] = ita_b(x[i] + ita_b(bias));
+            }
+            x[i] = live ? x[i] : ITA_NEVER;
         }
-        if (live && age < ITA_W) {
-            float bias = 0;
-            ITA_UNROLL (int j = 0; j < 16; ++j)
-                bias += rows.states[r][j / 4][j % 4] * float(table[j * ITA_W + age]);
-            x[i] = ita_b(x[i] + ita_b(bias));
-        }
-        x[i] = live ? x[i] : ITA_NEVER;
         top[r] = max(top[r], x[i]);
     }
     ITA_UNROLL (int r = 0; r < 2; ++r) {
@@ -117,14 +123,21 @@ METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread 
     blend.run(left, values, acc);
 }
 
-// q, rel, k and v are allocated in whole blocks: a last partial block reads
-// finite padding, which the position mask gives weight zero. A rollback
+// Global attention after a long history takes two kernels, FAR and then NEAR:
+// one that computes the mask for all keys, or with a loop for each kind of key,
+// takes up to twice as long. FAR leaves its sums in
+// `out` and each row's peak and sum of weights in `kept`; NEAR goes on from
+// there, in the same order, so the values are those of ALL.
+enum ita_part { ITA_ALL, ITA_FAR, ITA_NEAR };
+
+// All buffers of rows but sink and gate are allocated in whole blocks: a last
+// partial block reads finite padding, which the position mask gives weight zero. A rollback
 // zeroes what it leaves behind the end of the history for that reason.
-template <bool GLOBAL>
+template <bool GLOBAL, ita_part PART>
 METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const bfloat *rel,
         device const bfloat *table, device const float *sink, device const float *gate,
         device bfloat *prior_k, device bfloat *prior_v, device bfloat *k, device bfloat *v,
-        device float *out, const int head, const int first, const ushort lane) {
+        device float *out, device float *kept, const int head, const int first, const ushort lane) {
     const int count = p.rows, start = p.start;
     if (first >= count) return;
     ita_dots dots;
@@ -137,26 +150,43 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
         bfloat, bfloat, float>(declval<thread decltype(dots.template
             get_destination_cooperative_tensor<Query, ita_plane, bfloat>()) &>()))> Left;
     auto acc = blend.template get_destination_cooperative_tensor<Left, ita_plane, float>();
-    ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) acc[i] = 0.0f;
+    tensor<device float, ita_shape, tensor_inline> handed(out + (first * 24 + head) * ITA_D,
+        ita_shape(ITA_D, ITA_Q), array<int, 2>({1, 24 * ITA_D}));
+    if (PART == ITA_NEAR) acc.load(handed);
+    else ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) acc[i] = 0.0f;
 
     ita_rows rows;
     ITA_UNROLL (int r = 0; r < 2; ++r) {
         rows.row[r] = first + ita_row(lane) + r * 8;
         rows.filled[r] = rows.row[r] < count;
         const int at = (rows.filled[r] ? rows.row[r] : first) * 24 + head;
-        rows.peak[r] = ita_b(sink[at]);
-        rows.total[r] = 1.0f; // the sink's own term
+        device const float *own = kept + (rows.row[r] * 24 + head) * 2;
+        rows.peak[r] = PART == ITA_NEAR ? own[0] : ita_b(sink[at]);
+        rows.total[r] = PART == ITA_NEAR ? own[1] : 1.0f; // the sink's own term
         ITA_UNROLL (int i = 0; i < 4; ++i)
             rows.states[r][i] = float4(((device const bfloat4 *)(rel + at * 16))[i]);
     }
 
     const int kv = (head / 3) * ITA_D;
     const int low = start + first, high = start + min(first + ITA_Q, count) - 1;
+    const int far = PART == ITA_ALL ? 0 : max(min(start, low - ITA_W + 1), 0) / ITA_C * ITA_C;
+    if (PART == ITA_FAR) {
+        for (int at = 0; at < far; at += ITA_C)
+            ita_step<true, GLOBAL>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv,
+                table, {at, at, 0, false, false}, start, lane);
+        acc.store(handed);
+        ITA_UNROLL (int r = 0; r < 2; ++r) {
+            device float *own = kept + (rows.row[r] * 24 + head) * 2;
+            own[0] = rows.peak[r];
+            own[1] = rows.total[r];
+        }
+        return;
+    }
     for (int part = 0; part < 2; ++part) {
         // The ring's slots stay in slot order; age comes from the slot.
         const bool ring = part == 0 && !GLOBAL;
         const int length = part ? high - start + 1 : (GLOBAL ? start : min(start, ITA_W));
-        for (int at = 0; at < length; at += ITA_C) {
+        for (int at = part ? 0 : far; at < length; at += ITA_C) {
             // Never read past the end of a history that is not whole blocks.
             const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
             const int origin = part ? start : 0;
@@ -168,7 +198,7 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
             } else if (!GLOBAL && low - (origin + base + ITA_C - 1) >= ITA_W) {
                 continue;
             }
-            ita_step<GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
+            ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
                 (part ? v : prior_v) + kv, table, {base, at, origin, ring, part == 1}, start, lane);
         }
     }
@@ -187,7 +217,7 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
 
 // Four SIMD groups take 64 rows of one head. One kernel with both cases takes
 // twice as long.
-#define ITA_KERNEL(NAME, GLOBAL)                                                                   \
+#define ITA_KERNEL(NAME, GLOBAL, PART)                                                             \
 kernel void NAME(                                                                                  \
         constant InkTile &p [[buffer(0)]],                                                         \
         device bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],                    \
@@ -195,14 +225,16 @@ kernel void NAME(                                                               
         device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],            \
         device bfloat *prior_k [[buffer(6)]], device bfloat *prior_v [[buffer(7)]],                \
         device bfloat *k [[buffer(8)]], device bfloat *v [[buffer(9)]],                            \
-        device float *out [[buffer(10)]],                                                          \
+        device float *out [[buffer(10)]], device float *kept [[buffer(11)]],                       \
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],       \
         ushort sg [[simdgroup_index_in_threadgroup]]) {                                            \
-    ita_attend<GLOBAL>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,                  \
+    ita_attend<GLOBAL, PART>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out, kept,      \
         g.x, int(g.y) * 64 + sg * ITA_Q, lane);                                                    \
 }
-ITA_KERNEL(inkling_tile_global, true)
-ITA_KERNEL(inkling_tile_local, false)
+ITA_KERNEL(inkling_tile_global, true, ITA_ALL)
+ITA_KERNEL(inkling_tile_far, true, ITA_FAR)
+ITA_KERNEL(inkling_tile_near, true, ITA_NEAR)
+ITA_KERNEL(inkling_tile_local, false, ITA_ALL)
 
 // How many elements of the attention's tiles a lane does not find where
 // ita_row and ita_column say.
