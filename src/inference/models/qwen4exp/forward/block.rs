@@ -621,7 +621,7 @@ impl Run<'_, '_, '_> {
                 )?;
                 continue;
             }
-            let params = [span.rows, span.prefix, selected, 0];
+            let params = [span.rows, span.prefix, selected, usize::from(self.rows > SMALL)];
             let keys = cache.plane(Component::Keys(layer))?;
             let values = cache.plane(Component::Values(layer))?;
             // By the length of the window: a short span can start late in a

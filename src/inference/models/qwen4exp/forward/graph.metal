@@ -9,6 +9,15 @@ struct Params { uint rows, a, b, c; };
 static inline float logistic(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float silu(float x) { return x * logistic(x); }
 
+// The matrix units cut an F32 input to 11 significant bits, always toward
+// zero, which made every product of a long window 0.035% too small. So its
+// inputs are rounded to 11 bits where they are written, and the cut finds
+// nothing. Unlike a trip through half, this keeps the range of F32.
+static inline float fit(float x, bool wide) {
+    uint v = as_type<uint>(x);
+    return wide ? as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u) : x;
+}
+
 static inline float group_sum(float part, threadgroup float *cells, uint tid) {
     float s = simd_sum(part);
     if ((tid & 31) == 0) cells[tid / 32] = s;
@@ -40,7 +49,7 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
     if (!(p.a & 2)) return;
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j)
-        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = v[j] * inv * w[g.x * 2048 + tid + j * 256];
+        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = fit(v[j] * inv * w[g.x * 2048 + tid + j * 256], p.rows > 32);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
@@ -51,7 +60,7 @@ kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buf
     float z = 0;
     for (uint s = 0; s < 4; ++s) z += x[(s * p.rows + i.y) * p.a + i.x];
     z *= 0.25f;
-    if (i.x < 256) low[i.y * 256 + i.x] = silu(z);
+    if (i.x < 256) low[i.y * 256 + i.x] = fit(silu(z), p.rows > 32);
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
@@ -62,7 +71,7 @@ kernel void q4_mix(constant Params &p [[buffer(0)]],
     for (uint s = 0; s < 4; ++s) {
         sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * norm[(s * p.rows + i.y) * 2048 + i.x];
     }
-    out[i.y * 2048 + i.x] = sum * 0.25f;
+    out[i.y * 2048 + i.x] = fit(sum * 0.25f, p.rows > 32);
 }
 
 // a: keep the tail after every row, not only after the last. b: has history.
@@ -142,7 +151,7 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
 // differences of this stay finite.
 constant float LOWEST = -FLT_MAX / 4;
 
-kernel void q4_delta_out(device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
+kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
                          device const float *w [[buffer(3)]], device float *out [[buffer(4)]],
                          uint i [[thread_position_in_grid]]) {
     uint row = i / 1024, head = (i / 32) % 32, lane = i % 32;
@@ -150,7 +159,7 @@ kernel void q4_delta_out(device const float *x [[buffer(1)]], device const float
     float4 v = float4(x[src], x[src + 32], x[src + 64], x[src + 96]);
     v *= rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
     for (uint j = 0; j < 4; ++j)
-        out[src + j * 32] = v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]);
+        out[src + j * 32] = fit(v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.rows > 32);
 }
 
 // Eight best experts per row; equal probabilities go to the lower ID. The
@@ -186,7 +195,7 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
 kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float *up [[buffer(2)]], device float *out [[buffer(3)]],
                       uint2 i [[thread_position_in_grid]]) {
-    out[i.y * 512 + i.x] = silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x];
+    out[i.y * 512 + i.x] = fit(silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.rows > 32);
 }
 
 kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
@@ -336,6 +345,7 @@ kernel void q4_select(constant Params &p [[buffer(0)]], device const float *scor
 }
 
 // One threadgroup per query head. a: committed rows. b: use the selection.
+// c: the window is long.
 kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[buffer(1)]],
                       device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
                       device const uint *blocks [[buffer(4)]], device const float *gate [[buffer(5)]],
@@ -374,7 +384,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
     for (uint d = sg * 32 + lane; d < 256; d += sgs * 32) {
         float y = 0;
         for (uint i = 0; i < sgs; ++i) y += parts[i * 256 + d] * exp(heads[i].x - peak);
-        out[row * 4096 + head * 256 + d] = y / total * logistic(z[d]);
+        out[row * 4096 + head * 256 + d] = fit(y / total * logistic(z[d]), p.c);
     }
 }
 
@@ -469,7 +479,7 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
         for (uint d = lane; d < 256; d += 32) {
             float y = 0;
             for (uint i = 0; i < sgs; ++i) y += float(parts[(i * 8 + h) * 256 + d]) * share[i];
-            out[row * 4096 + head * 256 + d] = y / total * logistic(z[d]);
+            out[row * 4096 + head * 256 + d] = fit(y / total * logistic(z[d]), true);
         }
     }
 }
