@@ -287,11 +287,7 @@ pub(crate) struct ConversionOperationLocks {
 
 impl ConversionOperationLock {
     pub(crate) fn exclusive(output: &Path) -> Result<Self, PairArtifactError> {
-        let parent = output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|source| io(parent, source))?;
+        create_parent(output)?;
         let operation_identity = append_suffix(output, ".conversion-operation");
         Ok(Self {
             // A split set takes long to write; say so instead of waiting silently.
@@ -315,13 +311,36 @@ impl ConversionOperationLocks {
     pub(crate) fn exclusive(
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, PairArtifactError> {
-        let mut paths = paths.into_iter().collect::<Vec<_>>();
-        // macOS disks usually ignore case; `Model` and `model` lock in one order.
-        paths.sort_by_key(|path| (path.to_string_lossy().to_lowercase(), path.clone()));
-        paths.dedup();
-        let mut locks = Vec::with_capacity(paths.len());
+        // One order for one file, however its path is spelled. macOS disks
+        // usually ignore case, so `Model` and `model` must sort alike too.
+        let mut members = Vec::new();
         for path in paths {
+            create_parent(&path)?;
+            let real = canonical_parent(&path)?.join(file_name(&path)?);
+            members.push((real.to_string_lossy().to_lowercase(), real, path));
+        }
+        members.sort();
+        members.dedup_by(|a, b| a.1 == b.1);
+        let lock_file = |path: &Path| {
+            let lock = lock_path(&append_suffix(path, ".conversion-operation"));
+            fs::metadata(lock).ok().map(|file| (file.dev(), file.ino()))
+        };
+        let mut held = Vec::<(PathBuf, PathBuf)>::new();
+        let mut locks = Vec::with_capacity(members.len());
+        for (_, real, path) in members {
+            // The disk may take two names for one, as by case or by accents.
+            // Waiting for a lock that this conversion holds would never end.
+            if let Some(file) = lock_file(&real) {
+                if let Some(other) = held.iter().find(|other| lock_file(&other.0) == Some(file)) {
+                    return Err(PairArtifactError::Invalid(format!(
+                        "two outputs of one conversion are the same file on this disk: {} and {}",
+                        other.1.display(),
+                        path.display()
+                    )));
+                }
+            }
             locks.push(ConversionOperationLock::exclusive(&path)?);
+            held.push((real, path));
         }
         Ok(Self { _locks: locks })
     }
@@ -774,6 +793,14 @@ fn validate_metadata_values_optional(
     }
 
     Ok(())
+}
+
+fn create_parent(path: &Path) -> Result<(), PairArtifactError> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| io(parent, source))
 }
 
 pub(crate) fn canonical_parent(path: &Path) -> Result<PathBuf, PairArtifactError> {
