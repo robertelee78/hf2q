@@ -119,6 +119,8 @@ kernel void inkling_graph_history(
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
             // One for a row that keeps its peak or is not there. No branch: see wide.metal.
+            // Every place below the capacity lies in the lane's own storage, so one without
+            // an element may be scaled too; it is never stored.
             float shrunk[IH_Q];
             IH_UNROLL (int j = 0; j < IH_Q; ++j) shrunk[j] = j < rows ? shrink[j] : 1.0f;
             IH_UNROLL (ushort i = 0; i < acc.get_capacity(); ++i)

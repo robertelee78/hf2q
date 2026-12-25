@@ -60,9 +60,9 @@ struct ita_block {
 };
 
 // The functions that take registers of the tensor units must be inlined: as a
-// call, the compiler of macOS 27.2 gave wrong values. On macOS 27.3 a
-// branch around their elements gave wrong values too. So these are copied out
-// before any decision, and written without one.
+// call, the compiler of macOS 27.2 gave wrong values. With a branch
+// around their elements the global kernel gave wrong values on macOS 27.3. So
+// these are copied out before any decision, and written without one.
 //
 // One block for both rows of the lane.
 template <bool GLOBAL, typename Query, typename Sum>
