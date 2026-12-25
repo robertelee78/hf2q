@@ -12,7 +12,15 @@ const SHADER: &str = include_str!("wide.metal");
 /// Tensor operands are read in whole blocks of rows.
 pub(super) const BLOCK: usize = 64;
 
-const ATTENTION: [&str; 2] = ["inkling_tile_local", "inkling_tile_global"];
+const ATTENTION: [&str; 4] = [
+    "inkling_tile_local",
+    "inkling_tile_global",
+    "inkling_tile_far",
+    "inkling_tile_near",
+];
+/// From this many tokens on, global attention first reads the keys past the
+/// last learned distance with a kernel of its own. The values are the same.
+const LONG: u32 = 2048;
 /// By the number of sources, from one on.
 const MIX: [&str; 5] = [
     "inkling_tile_mix_1",
@@ -162,24 +170,31 @@ pub(super) struct History {
 }
 
 /// Buffers in kernel order: query, relative, profile table, sink, gate, prior
-/// keys and values, incoming keys and values, gated output.
+/// keys and values, incoming keys and values, gated output, state between the
+/// two kernels for a long history.
 pub(super) fn attention(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
     d: &MlxDevice,
     history: History,
     global: bool,
-    buffers: &[&MlxBuffer; 10],
+    buffers: &[&MlxBuffer; 11],
 ) -> Result<()> {
     ensure!(
         history.capacity as usize >= BLOCK,
         "history shorter than one block"
     );
     let groups = [24, (history.rows as usize).div_ceil(64)];
-    let name = ATTENTION[usize::from(global)];
+    let names = match global {
+        false => &ATTENTION[..1],
+        true if history.start < LONG => &ATTENTION[1..2],
+        true => &ATTENTION[2..],
+    };
     e.memory_barrier();
-    encode(e, r, d, name, &history, buffers, groups, 128)?;
-    e.memory_barrier();
+    for name in names {
+        encode(e, r, d, name, &history, buffers, groups, 128)?;
+        e.memory_barrier();
+    }
     Ok(())
 }
 
