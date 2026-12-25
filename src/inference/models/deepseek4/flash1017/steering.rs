@@ -20,6 +20,23 @@ impl<'a> Hook<'a> {
             BoundPolicy::Standard(bound) => Self::Standard(bound),
         }
     }
+
+    /// Calibration observes the plain graph and never takes its fast paths.
+    pub(super) fn calibrates(self) -> bool {
+        matches!(self, Self::Capture(_) | Self::Imatrix(_))
+    }
+
+    /// Whether the loaded file changes this layer's attention output before
+    /// HC expansion. A joined kernel would leave no output to steer.
+    pub(super) fn steers_attention(self, layer: usize) -> bool {
+        matches!(self, Self::Standard(bound) if !bound.is_identity(layer as u32))
+    }
+
+    /// The same for the FFN output.
+    pub(super) fn steers_ffn(self, layer: usize) -> bool {
+        matches!(self, Self::Apply(bound)
+            if bound.steers_ffn_output() && bound.direction_for(layer as u32).is_some())
+    }
 }
 
 pub(crate) struct Capture {
