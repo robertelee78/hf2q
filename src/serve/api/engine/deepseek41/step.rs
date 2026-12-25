@@ -113,8 +113,10 @@ impl Worker {
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
-            // prompt that arrives. One agent's own short turns stay whole.
-            let divide = if live > 0 || slot.prompt.read_ahead() {
+            // prompt that arrives. A short prompt itself stays whole: in
+            // slices, every one waiting behind it would start later.
+            let short = self.cohort.uncached(&slot.pending, &slot.prompt) <= choice::SHORT;
+            let divide = if (live > 0 && !short) || slot.prompt.read_ahead() {
                 MIN_SLICE
             } else {
                 4096
@@ -335,7 +337,26 @@ impl Worker {
                     keep
                 }
             })
-        })?;
+        });
+        let logits = match (logits, turn) {
+            (Ok(logits), _) => logits,
+            (Err(error), choice::Turn::Prompt { index, .. })
+                if !is_worker_fatal(&self.supervisor, &error) =>
+            {
+                self.fail_prompt(index, error);
+                return Ok(Step::idle(index));
+            }
+            (Err(error), _) => return Err(error),
+        };
+        if let choice::Turn::Prompt { index, .. } = turn {
+            let slot = self.slots[index].as_ref().context("missing prompt slot")?;
+            self.read += sizes[index];
+            let end = slot.pending.cursor() + sizes[index];
+            let rest = slot.prompt.tokens().len() - end;
+            // Bounded, or prompts cancelled before their rest could hold up writing.
+            let finish = self.read <= choice::SHORT && (1..choice::PAUSE).contains(&rest);
+            self.owed = usize::from(self.read >= choice::PAUSE && !finish);
+        }
         let verify_time = start.elapsed();
         for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
             if let Some(slot) = slot {
