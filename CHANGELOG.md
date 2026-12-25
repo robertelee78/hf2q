@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Qwen4: the same prompt now gets the same answer when other agents work at the same time. Before, long prompts of several agents could be split at other places from run to run, and the rounding changed with them. The answer can still differ after a restart without `--kv-persist`, when a conversation no longer fits in memory, or when the last answer was changed or left out.
 - Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.
 - Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.

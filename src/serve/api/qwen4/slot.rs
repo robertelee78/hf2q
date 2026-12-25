@@ -217,8 +217,8 @@ impl Slot {
 /// Move the marks of a prompt that is read from `cached` to `limit`, so that
 /// its rows round the same with other marks: they lie between two groups of
 /// rows, counted from `cached` as the graph does, and what is read between
-/// them is more than a small window. A mark moves back
-/// by fewer rows than a small window and a group have, at most to the start.
+/// them is more than a small window. A mark moves back by fewer rows than a
+/// small window and a group have, at most to the start.
 fn whole_groups(cuts: Vec<usize>, cached: usize, limit: usize) -> Vec<usize> {
     let mut kept: Vec<usize> = Vec::new();
     for n in cuts {
