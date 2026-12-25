@@ -148,10 +148,11 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
-    /// Whether a product of the block will cut rows of a window of this size,
-    /// so that they have to be rounded first; see "fit" in graph.metal.
-    pub fn cut(&self, w: &Block, rows: usize) -> usize {
-        usize::from(self.gpu.tensor && rows > SMALL && w.cuts())
+    /// Whether one of the matrices that read a buffer will cut its rows, so
+    /// that they have to be rounded first; see "fit" in graph.metal.
+    pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
+        let cuts = readers.iter().any(|w| w.ty != GgmlType::F32);
+        usize::from(self.gpu.tensor && rows > SMALL && cuts)
     }
 
     pub fn joined(&self) -> bool {

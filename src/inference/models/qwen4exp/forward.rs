@@ -68,6 +68,12 @@ const DRAFT: [&str; 3] = [
     "nextn.hc_head_up.weight",
 ];
 
+/// The matrices that read "mixed" after ATTN, in the attention and in the
+/// DeltaNet layers, and after FFN.
+const QSA_IN: [&str; 2] = ["heads", "index"];
+const DELTA_IN: [&str; 2] = ["attn_qkv_gate.weight", "ssm_beta_alpha.weight"];
+const FFN_IN: [&str; 2] = ["router", "ffn_gate_up_shexp.weight"];
+
 pub struct Graph<'d> {
     gpu: Gpu<'d>,
     scratch: Scratch,
@@ -355,8 +361,8 @@ impl Graph<'_> {
         }
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
-            run.read(&self.head, OUTPUT, &mut x, emitted)?;
             let output = self.head.get("output.weight")?;
+            run.read(&self.head, OUTPUT, &mut x, run.pass.cut(&[output], emitted))?;
             let mut at = 0;
             let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
             while let Some(mut range) = ranges.next() {
@@ -381,7 +387,8 @@ impl Graph<'_> {
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
             // The projection takes four rows for each token.
-            let cut = run.pass.cut(w, 4 * trailing);
+            let fuse = w.get("nextn.eh_proj.weight")?;
+            let cut = run.pass.cut(&[fuse], 4 * trailing);
             for (span, t) in spans.iter().zip(&trail) {
                 let mut row = t.start;
                 if span.prefix != 0 {
@@ -396,7 +403,6 @@ impl Graph<'_> {
             }
             let mut x = Streams { at: x.other(), pending: false };
             run.pass.barrier();
-            let fuse = w.get("nextn.eh_proj.weight")?;
             run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
             let mut run = Run {
                 pass: &mut *run.pass,
@@ -405,7 +411,7 @@ impl Graph<'_> {
                 phase: rows,
                 ..run
             };
-            run.read(w, ATTN, &mut x, trailing)?;
+            run.read(w, ATTN, &mut x, run.pass.cut(&w.all(QSA_IN)?, trailing))?;
             run.heads(w, LAYERS)?;
             run.pass.send()?;
         }
@@ -579,7 +585,7 @@ impl Graph<'_> {
                 run.pass.barrier();
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;
-                run.read(w, DRAFT, &mut x, rows)?;
+                run.read(w, DRAFT, &mut x, 0)?;
                 let output = self.sketch.as_ref().unwrap_or(self.head.get("output.weight")?);
                 run.pass.lin(output, &s.b["mixed"], &s.b["logits"], rows)?;
             }

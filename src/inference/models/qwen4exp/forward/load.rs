@@ -71,10 +71,9 @@ impl Block {
             .with_context(|| format!("missing Qwen4 weight {key}"))
     }
 
-    /// Long windows multiply with everything but F32 on the matrix units in
-    /// a way that cuts the rows.
-    pub fn cuts(&self) -> bool {
-        self.matrices.values().any(|w| w.ty != GgmlType::F32)
+    pub fn all<const N: usize>(&self, keys: [&str; N]) -> Result<[&Lin; N]> {
+        let found = keys.iter().map(|key| self.get(key)).collect::<Result<Vec<_>>>()?;
+        Ok(std::array::from_fn(|i| found[i]))
     }
 }
 

@@ -286,9 +286,9 @@ impl Run<'_, '_, '_> {
         Ok(())
     }
 
-    /// Collapse the streams into "mixed" through one hyper-connection. `wide`:
-    /// the rows of "mixed" that one product takes.
-    pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams, wide: usize) -> Result<()> {
+    /// Collapse the streams into "mixed" through one hyper-connection. `cut`:
+    /// for the matrices that read "mixed".
+    pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams, cut: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let [norm, down, up] = [w.get(keys[0])?, w.get(keys[1])?, w.get(keys[2])?];
         let kernels = match (down.ty, up.ty) {
@@ -336,8 +336,7 @@ impl Run<'_, '_, '_> {
             self.pass.barrier();
             return Ok(());
         }
-        let cut = self.pass.cut(w, rows);
-        self.settle(x, Some(&norm.data), cut)?;
+        self.settle(x, Some(&norm.data), self.pass.cut(&[down], rows))?;
         // One product per stream, at the same time. A single product of 8192
         // inputs keeps only a few cores busy.
         for stream in 0..4 {
@@ -351,7 +350,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             "q4_low",
-            [rows, down.rows, cut, 0],
+            [rows, down.rows, self.pass.cut(&[up], rows), 0],
             &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0)],
             Size::Threads(down.rows, rows, 32),
         )?;
@@ -360,7 +359,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             "q4_mix",
-            [rows, self.pass.cut(w, wide), 0, 0],
+            [rows, cut, 0, 0],
             &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0)],
             Size::Threads(2048, rows, 256),
         )?;
@@ -369,8 +368,10 @@ impl Run<'_, '_, '_> {
     }
 
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
-        self.read(w, ATTN, x, self.rows)?;
-        if (layer + 1) % 4 == 0 || layer == LAYERS {
+        let attention = (layer + 1) % 4 == 0 || layer == LAYERS;
+        let readers = if attention { QSA_IN } else { DELTA_IN };
+        self.read(w, ATTN, x, self.pass.cut(&w.all(readers)?, self.rows))?;
+        if attention {
             self.heads(w, layer)?;
             self.attend(w, layer)?;
         } else {
@@ -378,7 +379,7 @@ impl Run<'_, '_, '_> {
         }
         self.steer_mixer(layer)?;
         x.pending = true;
-        self.read(w, FFN, x, self.rows)?;
+        self.read(w, FFN, x, self.pass.cut(&w.all(FFN_IN)?, self.rows))?;
         self.experts(w)?;
         self.steer_experts(layer)?;
         x.pending = true;
@@ -459,7 +460,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             "q4_delta_out",
-            [rows, self.pass.cut(w, rows), 0, 0],
+            [rows, self.pass.cut(&[w.get("ssm_out.weight")?], rows), 0, 0],
             &[
                 (1, &s.b["core"], 0),
                 (2, &s.b["wide"], 0),
@@ -596,6 +597,8 @@ impl Run<'_, '_, '_> {
                 }
             }
         }
+        let output = w.get("attn_output.weight")?;
+        let cut = self.pass.cut(&[output], self.rows);
         let mut parts = Vec::new();
         for span in self.spans {
             let cache = self.caches[span.lane];
@@ -611,7 +614,7 @@ impl Run<'_, '_, '_> {
                 self.pass.barrier();
                 self.pass.run(
                     "q4_attend_tensor",
-                    [span.rows, span.prefix, self.pass.cut(w, self.rows), 0],
+                    [span.rows, span.prefix, cut, 0],
                     &[
                         (1, &s.b["query"], span.start * 4096),
                         (2, cache.plane(Component::Keys(layer))?, 0),
@@ -624,7 +627,7 @@ impl Run<'_, '_, '_> {
                 )?;
                 continue;
             }
-            let params = [span.rows, span.prefix, selected, self.pass.cut(w, self.rows)];
+            let params = [span.rows, span.prefix, selected, cut];
             let keys = cache.plane(Component::Keys(layer))?;
             let values = cache.plane(Component::Values(layer))?;
             // By the length of the window: a short span can start late in a
@@ -686,7 +689,7 @@ impl Run<'_, '_, '_> {
             )?;
         }
         self.pass.barrier();
-        self.pass.lin(w.get("attn_output.weight")?, &s.b["gated"], &s.b["branch"], self.rows)
+        self.pass.lin(output, &s.b["gated"], &s.b["branch"], self.rows)
     }
 
     fn experts(&mut self, w: &Block) -> Result<()> {
@@ -704,7 +707,7 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.run(
             "q4_swiglu",
-            [rows, 1024, self.pass.cut(w, rows), 0],
+            [rows, 1024, self.pass.cut(&[w.get("ffn_down_shexp.weight")?], rows), 0],
             &[(1, b("shared"), 0), (2, b("shared"), 512), (3, b("active"), 0)],
             Size::Threads(512, rows, 256),
         )?;

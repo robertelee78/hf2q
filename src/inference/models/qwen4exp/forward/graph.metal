@@ -10,8 +10,8 @@ static inline float logistic(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float silu(float x) { return x * logistic(x); }
 
 // The matrix units cut an F32 input to 11 significant bits, always toward
-// zero, which made products of a long window 0.035% too small. If they will
-// read a row ("cut", see Pass::cut), it is rounded to 11 bits where it is
+// zero, which made products of a long window 0.035% too small on average. If
+// they will read a row ("cut", see Pass::cut), it is rounded to 11 bits where it is
 // written, and they find nothing to cut. Unlike a trip through half, this keeps
 // the range of F32. A broken value stays as it is, so that it still shows.
 static inline float fit(float x, bool cut) {
