@@ -203,7 +203,7 @@ Preliminary results (2026-12-23, M5 Ultra, one model loaded at a time). The qual
 | ggml-org Q4_K_M, for comparison | not measured | not converted here | not converted here | 0.0286 | 2.7486 | 95.1 % |
 
 - Loss was measured in the peer engine over 8 pieces of 2048 tokens of this repository's own source code and documentation, so these are small-sample figures. The three converted files load there and in hf2q.
-- An independent reader found all 912 tensors of the lossless output equal to the official source. The relative error of the routed experts is about 0.073 in Q4_K_M, of its n-gram table 0.076, and of Q8_0 tensors 0.005 to 0.011.
+- An independent reader found all 912 tensors of the lossless output equal to the official source, except nine norm values that the shared layout rounds. The relative error of the routed experts is about 0.073 in Q4_K_M, of its n-gram table 0.076, and of Q8_0 tensors 0.005 to 0.011.
 - No importance matrix is used, and none was collected.
 - At the time of these runs the converter accepted only the official source at its pinned revision. Since then it also takes fine-tunes and re-uploads.
 - The Q4_K_M row above is the first recipe, with Q4_K experts; the amendment below replaces it.
@@ -221,7 +221,8 @@ Amendment (2026-12-24), more accurate Q4_K_M: `q4_k_m` stores the gate and up ex
 - The recipe was chosen on another text and then run once on the frozen one (16 passages of 2,048 tokens). On the first text: Q4_K experts 0.0267, Q5_K 0.0165, this mix 0.0151, Q6_K 0.0149 (42.1 GB), Q8_0 0.0129 (50.1 GB); Unsloth's UD-Q4_K_XL 0.0185 (36.2 GB).
 - Cost in hf2q on an M5 Ultra: reading is 5 to 7 % slower, one agent writes no slower, and four agents with 14,000-token prompts take about 15 % longer in total.
 - An importance matrix changed the loss of this mix by less than its error, so conversion still needs no calibration text.
-- The loss of the draft layer is not measured.
+- Quantizing the draft layer costs no measurable draft quality: 71.5 % of drafts are accepted in `q4_k_m`, 71.8 % in `q8_0` and 69.7 % in the lossless file, and the text is the same with and without the draft layer (12 requests per file).
+- Files, hashes, commands, controls and the source values that the shared layout rounds are in `docs/research/adr069-c3-qwen4-quant-evidence-2026-12-24.md`.
 
 ## N. Native primitives and loading
 
