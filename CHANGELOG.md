@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inkling 2 Mini with NVFP4 experts writes about 12% faster with one agent and no drafter, because its experts need fewer steps on the GPU. The text is the same.
 - Inkling 2 Mini writes about another 10% faster with one agent and no drafter: its short-range attention no longer waits for every key. The text is the same.
 - Inkling 2 Mini writes another 6% faster with one agent and no drafter, and no longer slows down as much in long conversations. The text is the same.
+- DeepSeek V4.1 Flash writes about 4 to 8% faster without a drafter when one agent uses a server for several. On an M5 Ultra a token takes about 18 to 18.6 milliseconds instead of 19 to 19.8. The text is the same.
 - DeepSeek V4.1 Flash without a drafter reads several waiting long prompts one after the other on an M5 Ultra, as it already did with one, so the first agents get their answers much sooner. On an M5 Ultra with four new prompts of about 80,000 tokens, the first text comes after 19, 44, 68 and 95 seconds instead of 159 to 173, and an agent that is already writing pauses for at most 0.3 seconds instead of 2.2. The text can differ from earlier builds, because the prompt is read in other pieces; it is the same as with a drafter.
 - Inkling 2 Mini reads long prompts faster on Macs with an M5: 87K tokens in about 23 seconds instead of 35 on an M5 Ultra with the public NVFP4 file (measured without recording what else the Mac was doing). The text can differ from earlier builds.
 - Inkling 2 Mini reads several waiting prompts one after the other instead of in turns, so the first agents get their answers much sooner. Short follow-ups still pass a long read. While a prompt is read, agents that write get a quarter of the time instead of half.
@@ -43,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.
 - Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.
 - hf2q no longer starts with less than fits after a large file was read. It left out most of the file cache when it asked how much memory is free, so a restarted Qwen4 server could get one slot instead of four on a 128 GB Mac. It could also see memory as it was up to a second earlier, with the stopped server's model still in it. Qwen4 and Inkling now also say in one line why they start with fewer slots or a shorter context than usual.
