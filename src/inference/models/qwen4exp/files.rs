@@ -289,6 +289,8 @@ fn check_geometry(file: &Gguf) -> Result<()> {
 pub(crate) struct Files {
     text: Gguf,
     draft: Option<Gguf>,
+    /// False when the operator asks for no guessing ahead.
+    drafting: bool,
     projector: Option<Projector>,
     descriptor: Descriptor,
 }
@@ -333,6 +335,7 @@ impl Files {
         let files = Self {
             text,
             draft: None,
+            drafting: true,
             projector: None,
             descriptor,
         };
@@ -356,9 +359,22 @@ impl Files {
         Ok(self)
     }
 
+    /// Leave every draft block out, also one in the model file, and propose no
+    /// tokens from earlier in the conversation either.
+    pub fn without_drafting(mut self) -> Self {
+        self.drafting = false;
+        self.drop_draft();
+        self
+    }
+
+    pub fn drafting(&self) -> bool {
+        self.drafting
+    }
+
     /// Go on without a draft block that has a file of its own.
     pub fn drop_draft(&mut self) -> Option<Gguf> {
-        self.descriptor.draft = has_draft(&self.text).then_some(self.descriptor.model_set);
+        let inside = self.drafting && has_draft(&self.text);
+        self.descriptor.draft = inside.then_some(self.descriptor.model_set);
         self.draft.take()
     }
 
@@ -377,7 +393,7 @@ impl Files {
     pub fn draft(&self) -> Option<&Gguf> {
         self.draft
             .as_ref()
-            .or_else(|| has_draft(&self.text).then_some(&self.text))
+            .or_else(|| (self.drafting && has_draft(&self.text)).then_some(&self.text))
     }
 
     pub fn projector(&self) -> Option<&Projector> {

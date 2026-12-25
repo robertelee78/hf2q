@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.
 - Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.
 - hf2q no longer starts with less than fits after a large file was read. It left out most of the file cache when it asked how much memory is free, so a restarted Qwen4 server could get one slot instead of four on a 128 GB Mac. It could also see memory as it was up to a second earlier, with the stopped server's model still in it. Qwen4 and Inkling now also say in one line why they start with fewer slots or a shorter context than usual.
