@@ -349,7 +349,7 @@ impl Plan {
             add(Extension(ext.kind), Target, Fixed, None, ext.bytes as usize);
         }
         let mut digest = Sha256::new();
-        digest.update(b"hf2q.qwen4exp.exact.v3");
+        digest.update(b"hf2q.qwen4exp.exact.v4");
         serde_json::to_writer(&mut digest, &(identity, g, &planes))?;
         Ok(Self {
             planes: planes.into(),
