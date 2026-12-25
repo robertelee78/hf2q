@@ -286,10 +286,9 @@ fn quantize_block(
             }
             signs[k] = if full_signs { sign } else { sign & 127 };
         }
-        if xb.iter().all(|&x| x == 0.0) {
-            // The block's scale still applies to an empty group.
+        if xb.contains(&0.0) {
+            // The block's scale also applies to a group skipped below.
             write_signs(ty, ib, &signs, out);
-            continue;
         }
         let mut max = xval[0];
         for &value in &xval[1..group] {
@@ -442,8 +441,9 @@ pub(super) fn quantize(
         .for_each(|(dst, row)| {
             // Start opposite to the row's first nonzero weight, so that the
             // first zeros of the rows do not all share one sign either.
-            // Known limit: rows with one common pattern and first sign still
-            // give their zeros in a column one common sign.
+            // Known limits: rows with one common pattern and first sign still
+            // give their zeros in a column one common sign, and the parity of
+            // the XXS and XS types can force the sign of a lone zero.
             let mut zeros = ZeroSigns {
                 balance: 0,
                 start_negative: row.iter().find(|&&x| x != 0.0).is_some_and(|&x| x > 0.0),
