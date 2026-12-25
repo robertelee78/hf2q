@@ -84,7 +84,7 @@ impl Flash1017 {
         revision: u64,
         tokens: &[u32],
         remaining: usize,
-        draft: &Draft,
+        draft: Option<&Draft>,
         saved: &mut Option<Flight>,
         reading: &mut Option<SpanRead>,
         ahead: &[u32],
@@ -98,7 +98,13 @@ impl Flash1017 {
             self.can_interleave() && (MIN_SLICE..=8192).contains(&rows),
             "not a wide served prefill"
         );
-        draft.check_target(self)?;
+        ensure!(
+            self.identity.has_draft() == draft.is_some(),
+            "DSpark requires target capture"
+        );
+        if let Some(draft) = draft {
+            draft.check_target(self)?;
+        }
         let cfg = &self.cfg;
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
@@ -145,12 +151,11 @@ impl Flash1017 {
                 "ineligible prefill slice"
             );
             cache.prepare_cut(device, rows, (remaining == 0).then_some(split))?;
-            let seed = if step == Step::Replay {
-                Some(draft::Seed::prepare(
+            let seed = match draft {
+                Some(draft) if step == Step::Replay => Some(draft::Seed::prepare(
                     device, draft, cache, slot, step, rows, true, false, None,
-                )?)
-            } else {
-                None
+                )?),
+                _ => None,
             };
             let progress = Progress {
                 decoder: step.decoder(cache, start + rows),
@@ -276,10 +281,9 @@ impl Flash1017 {
                 }
             }
             if decoder {
-                head.seed
-                    .as_mut()
-                    .unwrap()
-                    .encode(draft, slot, &mut graph, false)?;
+                if let (Some(draft), Some(seed)) = (draft, head.seed.as_mut()) {
+                    seed.encode(draft, slot, &mut graph, false)?;
+                }
                 logits = Some(graph.logits(head.state.as_ref().unwrap(), &pass, step)?);
             }
             Ok(())

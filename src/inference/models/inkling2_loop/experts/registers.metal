@@ -2,6 +2,9 @@
 // both factors in the registers of a SIMD group. That lets a lane decode packed
 // weights itself; through threadgroup memory the same products take half as
 // long again.
+//
+// No branch may stand around the elements of such registers, see forward/wide.metal:
+// they are copied out before any decision.
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>

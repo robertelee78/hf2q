@@ -9,12 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Qwen4 35B starts to answer a long new prompt sooner: with a Q4_K_M file and 58,000 new tokens on an M5 Ultra, the first word comes after 9.1 seconds instead of 10.0 (mean of two runs). The answers in our comparison were the same.
 - Bare `--glp` now works on Qwen4 35B A3B files. It uses a pinned file that passed coding tasks with one and four agents. Its publisher asks you to accept the terms on Hugging Face and log in first. The file makes the model answer two of 24 short knowledge questions wrong that it gets right unsteered, and writing is 5 to 17% slower; the README says what it costs.
 - Inkling 2 Mini writes faster. Projections and the output head now read their weights once for up to four rows, so checking guessed tokens and writing for several agents cost less. One agent now checks three guessed tokens at a time instead of two.
 - Inkling 2 Mini writes much faster in long conversations on Macs with an M5: about 50% faster with a drafter and one agent at 80K tokens, about 5% without one. All guessed tokens of a conversation now share one read of its history. Text can differ from earlier builds, but not between drafting on and off.
 - Inkling 2 Mini with NVFP4 experts writes about 12% faster with one agent and no drafter, because its experts need fewer steps on the GPU. The text is the same.
 - Inkling 2 Mini writes about another 10% faster with one agent and no drafter: its short-range attention no longer waits for every key. The text is the same.
 - Inkling 2 Mini writes another 6% faster with one agent and no drafter, and no longer slows down as much in long conversations. The text is the same.
+- DeepSeek V4.1 Flash without a drafter reads several waiting long prompts one after the other on an M5 Ultra, as it already did with one, so the first agents get their answers much sooner. On an M5 Ultra with four new prompts of about 80,000 tokens, the first text comes after 19, 44, 68 and 95 seconds instead of 159 to 173, and an agent that is already writing pauses for at most 0.3 seconds instead of 2.2. The text can differ from earlier builds, because the prompt is read in other pieces; it is the same as with a drafter.
 - Inkling 2 Mini reads long prompts faster on Macs with an M5: 87K tokens in about 23 seconds instead of 35 on an M5 Ultra with the public NVFP4 file (measured without recording what else the Mac was doing). The text can differ from earlier builds.
 - Inkling 2 Mini reads several waiting prompts one after the other instead of in turns, so the first agents get their answers much sooner. Short follow-ups still pass a long read. While a prompt is read, agents that write get a quarter of the time instead of half.
 - Qwen4 answers sooner after new text such as a tool result: on an M5 Ultra about 0.03 seconds sooner for one agent, and up to 0.16 seconds sooner beside three writing agents, which also pause for less time. The text can differ from earlier versions in places where two words are almost equally likely.
@@ -41,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.
 - hf2q no longer starts with less than fits after a large file was read. It left out most of the file cache when it asked how much memory is free, so a restarted Qwen4 server could get one slot instead of four on a 128 GB Mac. It could also see memory as it was up to a second earlier, with the stopped server's model still in it. Qwen4 and Inkling now also say in one line why they start with fewer slots or a shorter context than usual.
 - DeepSeek V4.1 Flash: about 1 in 85 long prompts ended with an error instead of an answer, always the same ones, depending only on their length. Versions 0.1.37 to 0.1.39 have this fault.

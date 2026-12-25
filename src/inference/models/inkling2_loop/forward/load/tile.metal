@@ -40,9 +40,11 @@ template <typename T> kernel void inkling_tile_q8(constant TileRows &p [[buffer(
         }
         product.run(x, w, sum);
     }
+    float values[IT];
+    IP_UNROLL (int i = 0; i < IT; ++i) values[i] = sum[i];
     IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) IP_UNROLL (short i = 0; i < 4; ++i) {
         const int row = first + r * 8 + it_row(lane), column = unit + square * 16 + it_column(lane) + i;
-        if (row < rows && column < columns) out[row * columns + column] = sum[it_place(square, r) + i];
+        if (row < rows && column < columns) out[row * columns + column] = values[it_place(square, r) + i];
     }
 }
 template [[host_name("inkling_tile_q8_bfloat")]] kernel void inkling_tile_q8<bfloat>(
