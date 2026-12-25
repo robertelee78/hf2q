@@ -2,6 +2,12 @@
 //! 74bca3950054eed1795f525cb9cf06bfe796492d (MIT).
 //! Search coordinates and neighbour ordering match the pinned peer; the
 //! public Quantizer validates shape and required importance weights.
+//!
+//! One deliberate difference: the peer gives every exactly-zero weight a plus
+//! sign. These grids have no zero, so an MXFP4 source (about 12 % zeros) gets
+//! a constant positive offset in every matrix, and the model writes nonsense.
+//! Here the zeros of a row alternate in sign. Sources without exact zeros
+//! give the peer's bytes.
 
 use std::sync::LazyLock;
 
@@ -165,7 +171,14 @@ fn rounded_levels(x: &[f32], inverse: f32, max: i32, levels: &mut [u8]) {
     }
 }
 
-fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+fn quantize_block(
+    ty: GgmlType,
+    grid: &Grid,
+    x: &[f32],
+    qw: Option<&[f32]>,
+    zero_is_negative: &mut bool,
+    out: &mut [u8],
+) {
     let xxs2 = ty == GgmlType::IQ2_XXS;
     let iq3 = matches!(ty, GgmlType::IQ3_XXS | GgmlType::IQ3_S);
     let full_signs = matches!(ty, GgmlType::IQ2_S | GgmlType::IQ3_S);
@@ -205,12 +218,13 @@ fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out:
             let mut sign = 0u8;
             for i in 0..8 {
                 let j = 8 * k + i;
-                xval[j] = if xb[j] >= 0.0 {
-                    xb[j]
+                let negative = if xb[j] == 0.0 {
+                    std::mem::replace(zero_is_negative, !*zero_is_negative)
                 } else {
-                    sign |= 1 << i;
-                    -xb[j]
+                    xb[j] < 0.0
                 };
+                sign |= (negative as u8) << i;
+                xval[j] = xb[j].abs();
             }
             if !full_signs && sign.count_ones() % 2 != 0 {
                 let mut imin = 0;
@@ -388,10 +402,13 @@ pub(super) fn quantize(
     out.par_chunks_exact_mut(row_bytes)
         .zip(src.par_chunks_exact(n_per_row))
         .for_each(|(dst, row)| {
+            // Start opposite to the row's first nonzero weight, so that the
+            // first zeros of the rows do not all share one sign either.
+            let mut zero_is_negative = row.iter().find(|&&x| x != 0.0).is_some_and(|&x| x > 0.0);
             let blocks = row.chunks_exact(256).zip(dst.chunks_exact_mut(block_bytes));
             for (i, (block, encoded)) in blocks.enumerate() {
                 let qw = imatrix.map(|values| &values[i * 256..(i + 1) * 256]);
-                quantize_block(ty, grid, block, qw, encoded);
+                quantize_block(ty, grid, block, qw, &mut zero_is_negative, encoded);
             }
         });
     out

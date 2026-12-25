@@ -2157,7 +2157,7 @@ Delivery boundary: Merged to main.
 
 Outcome: Additional quantized conversion profiles load and meet their declared quality/interoperability thresholds.
 
-Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32). Their real conversion and Q2c qualification follow the primary full-quality milestone.
+Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32; since 2026-12-25 the `hc_attn_fn`, `hc_ffn_fn` and `ffn_gate_inp` matrices keep the source precision). The IQ encoder MUST alternate the sign of exact zeros within a row: the grids have no zero, and ggml's rule of always taking plus made the first real `deepseek41-iq2` file write nonsense in hf2q and in the peer (#625). Their real conversion and Q2c qualification follow the primary full-quality milestone.
 
 | Profile | Routed experts | Engram | Body GB | Total GB |
 |---|---|---|---:|---:|

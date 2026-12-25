@@ -165,7 +165,7 @@ def load_profile(binary, root, profile, imatrix):
             require(codecs.pop(name) == codec == binding["codec"].lower() and binding["n_mat"] == 2
                     and len(binding["counts"]) == 2 and min(binding["counts"]) > 0
                     and binding["disposition"] == "applied_tensor", f"wrong codec or calibration: {name}")
-    require(set(codecs.values()) == {"q8_0", "f32"}, "unexpected non-expert storage")
+    require(set(codecs.values()) == {"q8_0", "f32", "bf16"}, "unexpected non-expert storage")
     return {
         "profile": profile, "descriptor_sha256": hashlib.sha256(document).hexdigest(),
         "manifest_sha256": seal["sha256"], "receipt_sha256": receipt_seal["sha256"],

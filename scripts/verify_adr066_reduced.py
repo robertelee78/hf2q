@@ -13,6 +13,7 @@ import tempfile
 import numpy as np
 
 import adr066_lossless_dense as dense
+from adr066_iq_publication import STEERING
 from adr066_iq_values import measure_packed, packed_pairs
 from verify_adr066_iq_peer import PROFILES, build_peer
 from verify_adr066_lossless import Files, INVENTORY, MIB, REDUCED, load, publication, require
@@ -64,13 +65,14 @@ def compare(original, reduced, *, profile=REDUCED, decoder=None):
     exact, losses = {}, {}
     pairs = [] if profile == REDUCED else list(packed_pairs(original, reduced, profile))
     packed_keys = {key for key, _, _ in pairs}
+    unchanged = ('.engram_gate.weight',) if profile == REDUCED else ('.engram_gate.weight', *STEERING)
     for key, src in original.items():
         scope, name = key
         dst = reduced[key]
         require(src.shape == dst.shape, f'{key}: shape mismatch')
         if key in packed_keys:
             continue
-        if scope != 'text' or src.dtype == 'MXFP4' or len(src.shape) == 1 or name.endswith('.engram_gate.weight'):
+        if scope != 'text' or src.dtype == 'MXFP4' or len(src.shape) == 1 or name.endswith(unchanged):
             require((src.dtype, src.nbytes) == (dst.dtype, dst.nbytes), f'{key}: changed storage')
             for pos in range(0, src.nbytes, 8 * MIB):
                 length = min(8 * MIB, src.nbytes - pos)

@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hf2q convert`: IQ2 and IQ3 files made from sources with many exact zeros no longer drift into nonsense. These types cannot store a zero, and hf2q rounded every zero up, which added a small constant to each matrix. Zeros now go up and down in turn; the size is the same, and a source without exact zeros gives the same matrices as before. DeepSeek V4.1 Flash is such a source: about 12% of its expert weights are zero. If you made a `deepseek41-iq2` or `deepseek41-iq3` file with 0.1.37 to 0.1.39, convert it again. Other IQ2 and IQ3 files made with 0.1.36 to 0.1.39 can be affected if their source has many exact zeros, for example a model released in MXFP4. llama.cpp's quantizer has the same fault.
+- `hf2q convert --quant deepseek41-iq2` and `deepseek41-iq3` keep the small matrices that steer each layer and choose its experts at full precision. The files grow by about 190 MB.
 - Qwen4: `HF2Q_QWEN_SPECULATION=off` now really turns drafting off. It was accepted before, but a file with a draft block went on drafting.
 - Two matrix kernels could read past the end of a row when its width is not a multiple of 32. No supported model we checked uses them at such a width.
 - Qwen4: `--glp` now runs files whose directions cover all four streams of the model at once, such as `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39`. They were refused because of their width.

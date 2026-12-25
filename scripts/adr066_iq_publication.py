@@ -13,10 +13,12 @@ ORIGIN = ('https://github.com/robertelee78/hf2q/blob/192b4c55fba09170748ba9a59aa
           'docs/research/ADR-066-c7b-1214-results.json')
 TYPES = {0: ('F32', 1, 4), 8: ('Q8_0', 32, 34), 13: ('Q5_K', 256, 176), 14: ('Q6_K', 256, 210),
          16: ('IQ2_XXS', 256, 66), 18: ('IQ3_XXS', 256, 98), 21: ('IQ3_S', 256, 110),
-         22: ('IQ2_S', 256, 82)}
+         22: ('IQ2_S', 256, 82), 30: ('BF16', 1, 2)}
 ARRAYS = {'hf2q.imatrix.datasets': (8, 1), 'deepseek41.ple.layers': (4, 2),
           'deepseek41.engram.table_rows_per_layer': (4, 2)}
 TABLE = 'per_layer_token_embd.weight'
+# The IQ profiles keep these matrices as the source has them.
+STEERING = {'.hc_attn_fn.weight': 'F32', '.hc_ffn_fn.weight': 'F32', '.ffn_gate_inp.weight': 'BF16'}
 TABLE_ROWS = [384006168, 384016682]
 
 
@@ -160,8 +162,9 @@ def check_tensors(outputs, profile):
                 raise ValueError(f'wrong IQ codec or shape: {name}')
         else:
             control = len(tensor.shape) == 1 or name.endswith('.engram_gate.weight')
+            dense = next((ty for end, ty in STEERING.items() if name.endswith(end)), 'Q8_0')
             if (name.endswith('_exps.weight') or len(tensor.shape) not in (1, 2) or
-                    tensor.dtype != ('F32' if control else 'Q8_0')):
+                    tensor.dtype != ('F32' if control else dense)):
                 raise ValueError(f'unexpected IQ text storage: {name}')
     if selected:
         raise ValueError(f'missing IQ tensor: {next(iter(selected))}')
