@@ -235,25 +235,25 @@ impl Cache {
 
     /// Acquire every mutable mapping *before* the first live byte changes.
     fn destinations(&mut self) -> Result<Destinations<'_>> {
-        Ok(self.destinations_exchanging(&mut [])?.0)
+        Ok(self.destinations_exchanging(Vec::new())?.0)
     }
 
     // The ordered exchange list comes only from the settled serial graph.
     // Hold both roots exclusively, but don't change the owner until publish.
     fn destinations_exchanging<'c, 's>(
         &'c mut self,
-        rows: &'s mut [(usize, MlxBuffer)],
+        rows: Vec<Spare<'s>>,
     ) -> Result<(Destinations<'c>, Vec<Exchange<'c, 's>>)> {
         ensure!(self.ticket.revision < u64::MAX, "Qwen4 ticket exhausted");
         let mut slices = Vec::new();
         slices.try_reserve_exact(self.storage.len())?;
         let mut exchanges = Vec::new();
         exchanges.try_reserve_exact(rows.len())?;
-        let mut roots = rows.iter_mut().peekable();
+        let mut roots = rows.into_iter().peekable();
         for (storage, &plane) in self.storage.iter_mut().zip(self.plan.planes()) {
             if roots
                 .peek()
-                .is_some_and(|(layer, _)| plane.component == Component::Recurrent(*layer))
+                .is_some_and(|(component, _)| plane.component == *component)
             {
                 let (_, next) = roots.next().unwrap();
                 let Storage::Metal(old) = storage else {
@@ -270,7 +270,7 @@ impl Cache {
                         && old.contents_ptr() != next.contents_ptr()
                         && float_bytes_mut(old)?.len() == plane.row_bytes
                         && float_bytes_mut(next)?.len() == plane.row_bytes,
-                    "invalid Qwen4 recurrent destination"
+                    "invalid Qwen4 exchange destination"
                 );
                 exchanges.push(Exchange { old, next });
                 // No slice update for an exchanged plane, but indices must align.
@@ -286,7 +286,7 @@ impl Cache {
         }
         ensure!(
             roots.next().is_none(),
-            "unknown or unordered Qwen4 recurrent layer"
+            "unknown or unordered Qwen4 exchange"
         );
         Ok((
             Destinations {
@@ -355,6 +355,9 @@ impl Cache {
         Ok(())
     }
 }
+
+/// A buffer to swap with the one of a fixed plane, instead of a copy.
+pub(super) type Spare<'s> = (Component, &'s mut MlxBuffer);
 
 struct Exchange<'c, 's> {
     old: &'c mut MlxBuffer,

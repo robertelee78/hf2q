@@ -63,8 +63,9 @@ pub(super) struct Scratch {
     pub tails: Vec<B>,
     /// Per QSA layer, the draft block last.
     pub raw: Vec<B>,
-    /// Per lane and DeltaNet layer.
-    pub states: Vec<Vec<(usize, B)>>,
+    /// Per lane, in the order of the cache: the next recurrent states and, for
+    /// a span of one row, convolution tails. The cache takes them by a swap.
+    pub states: Vec<Vec<(Component, B)>>,
     scores: Option<B>,
 }
 
@@ -156,8 +157,16 @@ impl Scratch {
         while self.states.len() < lanes {
             self.states.push(
                 (0..LAYERS)
-                    .filter(|i| (i + 1) % 4 != 0)
-                    .map(|i| Ok((i, Self::plane(device, F32, 32 * 128 * 128)?)))
+                    .flat_map(|i| {
+                        let net = (i + 1) % 4 != 0;
+                        [
+                            (i == PLE_LAYER).then_some((Component::PleConvolution, 9 * 8192)),
+                            net.then_some((Component::Recurrent(i), 32 * 128 * 128)),
+                            net.then_some((Component::Convolution(i), 4 * 8192)),
+                        ]
+                    })
+                    .flatten()
+                    .map(|(c, n)| Ok((c, Self::plane(device, F32, n)?)))
                     .collect::<Result<_>>()?,
             );
         }
@@ -168,6 +177,21 @@ impl Scratch {
         let plane = self.b.get_mut(name).context("Qwen4 scratch")?;
         plane.as_logical_mut_slice::<T>()?[at..at + values.len()].copy_from_slice(values);
         Ok(())
+    }
+
+    fn spare(&self, lane: usize, component: Component) -> Result<&B> {
+        let mut all = self.states[lane].iter();
+        let found = all.find(|(c, _)| *c == component);
+        Ok(&found.context("Qwen4 scratch")?.1)
+    }
+
+    /// Where the convolution tails of a span go.
+    fn tail_at(&self, layer: usize, span: Span, row: usize) -> Result<(&B, usize)> {
+        Ok(if span.rows == 1 {
+            (self.spare(span.lane, Component::Convolution(layer))?, 0)
+        } else {
+            (&self.tails[layer - layer / 4], row * 32768)
+        })
     }
 
     /// One coefficient per steered row or stream, and direction.
@@ -422,6 +446,7 @@ impl Run<'_, '_, '_> {
         if one && self.pass.joined() {
             for span in self.spans {
                 let cache = self.caches[span.lane];
+                let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
                 self.pass.run(
                     "q4_delta",
                     [0],
@@ -429,13 +454,13 @@ impl Run<'_, '_, '_> {
                         (1, &s.b["wide"], span.start * 12288),
                         (2, &w.get("ssm_conv1d.weight")?.data, 0),
                         (3, cache.plane(Component::Convolution(layer))?, 0),
-                        (4, &s.tails[index], self.tail_row(*span, 0) * 32768),
+                        (4, tails, at),
                         (5, &s.b["rates"], span.start * 64),
                         (6, &w.get("ssm_a")?.data, 0),
                         (7, &w.get("ssm_dt.bias")?.data, 0),
                         (8, &w.get("ssm_norm.weight")?.data, 0),
                         (9, cache.plane(Component::Recurrent(layer))?, 0),
-                        (10, &s.states[span.lane][index].1, 0),
+                        (10, s.spare(span.lane, Component::Recurrent(layer))?, 0),
                         (11, &s.b["gated"], span.start * 4096),
                     ],
                     Size::Groups(32, 1, 1024),
@@ -446,6 +471,7 @@ impl Run<'_, '_, '_> {
         }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
+            let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
             self.pass.run(
                 "q4_conv",
                 [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
@@ -453,7 +479,7 @@ impl Run<'_, '_, '_> {
                     (1, &s.b["wide"], span.start * 12288),
                     (2, &w.get("ssm_conv1d.weight")?.data, 0),
                     (3, history, 0),
-                    (4, &s.tails[index], self.tail_row(*span, 0) * 32768),
+                    (4, tails, at),
                     (5, qkv, span.start * 8192),
                 ],
                 Size::Threads(8192, span.rows, 256),
@@ -508,7 +534,7 @@ impl Run<'_, '_, '_> {
         rows: usize,
         again: bool,
     ) -> Result<()> {
-        let (_, state) = &self.s.states[span.lane][layer - layer / 4];
+        let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
         self.pass.run(
             "q4_scan",
@@ -828,13 +854,14 @@ impl Run<'_, '_, '_> {
             let at = span.start * 8192;
             self.pass.run(
                 "q4_ple_add",
-                [span.rows, 0, usize::from(span.prefix != 0), 0],
+                [span.rows, 0, usize::from(span.prefix != 0), usize::from(span.rows == 1)],
                 &[
                     (1, b("normalized"), at),
                     (2, &w.get("ple_conv1d.weight")?.data, 0),
                     (3, self.caches[span.lane].plane(Component::PleConvolution)?, 0),
                     (4, b("opened"), at),
                     (5, b(x.at), at),
+                    (6, s.spare(span.lane, Component::PleConvolution)?, 0),
                 ],
                 Size::Threads(8192, span.rows, 256),
             )?;
