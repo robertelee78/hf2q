@@ -574,7 +574,7 @@ impl Run<'_, '_, '_> {
                 let width = end / 4;
                 let pools = self.caches[span.lane].plane(Component::Pools(layer))?;
                 let step = (SHEET / width).min(span.rows);
-                let threads = if self.pass.joined() { 512 } else { 256 };
+                let threads = self.pass.picks();
                 for at in (0..span.rows).step_by(step) {
                     let (rows, row) = (step.min(span.rows - at), span.start + at);
                     self.pass.run(
