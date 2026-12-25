@@ -17,20 +17,21 @@ const ANSWERS: usize = 2;
 pub enum Demand {
     /// The last sampled token and the proposals after it.
     Decode(usize),
-    /// So many rows from this one on.
+    /// How many rows of the prompt this request has read, and how many follow.
     Prefill(usize, usize),
 }
 
-/// How many of `rows` prompt rows to read at once where `room` fit. The same
-/// prompt must not round differently because of what else is running, so a
-/// part of it ends at a whole group, and neither the part nor the rest is a
-/// small window. 0: not worth a part.
-fn part(from: usize, rows: usize, room: usize) -> usize {
+/// How many of the next `rows` prompt rows to read at once where `room` fit,
+/// after `read` ones. The same prompt must not round differently because of
+/// what else is running, so a part ends where a group of the whole reading
+/// does, and neither the part nor the rest is a small window. 0: not worth a
+/// part.
+fn part(read: usize, rows: usize, room: usize) -> usize {
     if rows <= room {
         return rows;
     }
-    let end = from + room.min(rows.saturating_sub(SMALL + 1));
-    let n = (end - end % GROUP).saturating_sub(from);
+    let end = read + room.min(rows.saturating_sub(SMALL + 1));
+    let n = (end - end % GROUP).saturating_sub(read);
     if n > SMALL { n } else { 0 }
 }
 
@@ -53,7 +54,7 @@ pub fn allot(
     for (lane, &d) in demand.iter().enumerate() {
         match d {
             Demand::Decode(n) => answers.push((n, lane)),
-            Demand::Prefill(from, n) => prompts.push((first != Some(lane), n, lane, from)),
+            Demand::Prefill(read, n) => prompts.push((first != Some(lane), n, lane, read)),
         }
     }
     prompts.sort_unstable();
@@ -72,8 +73,8 @@ pub fn allot(
             prompts.truncate(1);
         }
         prompts.retain(|&(_, n, ..)| n > SMALL);
-        for (i, (_, n, lane, from)) in prompts.into_iter().enumerate() {
-            rows[lane] = match part(from, n, left) {
+        for (i, (_, n, lane, read)) in prompts.into_iter().enumerate() {
+            rows[lane] = match part(read, n, left) {
                 // Only a very small context has no room for a part.
                 0 if i == 0 => n.min(left),
                 n => n,

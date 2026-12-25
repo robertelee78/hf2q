@@ -114,7 +114,7 @@ impl Schedule<'_, '_> {
             .map(|a| match a.left() {
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
-                    a.place.cursor,
+                    a.place.cursor - a.place.cached,
                     lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor),
                 ),
             })
