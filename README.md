@@ -1382,7 +1382,7 @@ refuses all 32, and it answers 18 of 24 short knowledge and tool questions
 where the plain model answers 20. The two it loses are plain facts, not
 refusals: it puts the end of the twentieth century at 1999 and names the second
 as the SI unit written S. Without drafting, writing is about 13% slower with one
-agent and 7% with four. With the drafter on it was 6 to 10% slower with one
+agent and 8% with four. With the drafter on it was 6 to 10% slower with one
 agent and 5% with four; there the two texts also accept different numbers of
 drafts. Steering is still off unless you pass `--glp`.
 
