@@ -1333,7 +1333,7 @@ pub struct ChatArgs {
 
     /// ADR-053: steering dose override for --glp. Defaults to the vector's
     /// `glp.alpha_default` when present, else 1.0; the tested Inkling file uses 0.6, and another
-    /// Inkling file without one needs this option.
+    /// Inkling project file without one needs this option.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
@@ -1671,7 +1671,7 @@ pub struct ServeArgs {
     pub glp: Option<PathBuf>,
 
     /// Steering dose override. Standard Flash-1214 project policies require
-    /// a declared or explicit dose, and so do standard Inkling files (the
+    /// a declared or explicit dose, and so do Inkling ones (the
     /// tested one uses 0.6); legacy native policies retain their
     /// existing defaults. Raw projection banks are never normalized.
     #[arg(long, requires = "glp")]

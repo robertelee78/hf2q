@@ -120,8 +120,12 @@ pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVecto
         method: None,
         base_model_name: None,
     };
+    // A file may name its model in several keys; one that names this model counts.
+    let mut names = support::declared_base(bytes)?;
+    let plain = |name: &str| normalize_name(name.rsplit('/').next().unwrap_or(name));
+    let own = names.iter().position(|name| plain(name) == plain(REPO)).unwrap_or(0);
     let checkpoint = CheckpointIdentity {
-        repository: support::declared_base(bytes)?.into_iter().next(),
+        repository: (!names.is_empty()).then(|| names.swap_remove(own)),
         revision: support::declared_revision(bytes)?,
         ..Default::default()
     };

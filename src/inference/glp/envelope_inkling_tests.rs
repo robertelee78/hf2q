@@ -215,6 +215,7 @@ fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
     };
     let read = |bytes: &[u8], dose| Envelope::read(bytes, &target(&checkpoint), dose);
     let mut good = header(RESIDUAL, "project");
+    good.push(("general.base_model.0.name", MetaValue::String("Inkling 2 Mini Base Upload".into())));
     good.push((
         "glp.base_model",
         MetaValue::String("thinkingmachines/Inkling-2-Mini".into()),
@@ -263,6 +264,7 @@ fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
         (["7", "048"].map(String::from).to_vec(), &good),
         (count(1, 48), &with("glp.alpha_default", MetaValue::String("0.5".into()))),
         (count(1, 48), &with("glp.mode", MetaValue::U32(1))),
+        (count(1, 48), &with("glp.content_sha256", MetaValue::String("0".repeat(64)))),
         (count(1, 48), &with("glp.rank", MetaValue::String("2".into()))),
         (count(1, 48), &with("glp.spec_version", MetaValue::U32(0))),
     ] {
