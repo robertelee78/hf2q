@@ -5,7 +5,7 @@ use super::load::Block;
 use super::*;
 use mlx_native::GgmlType;
 use std::sync::LazyLock;
-use DType::{BF16, F32, U32};
+use DType::{BF16, F16, F32, U32};
 
 /// One lane's rows in a packed window.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +67,8 @@ pub(super) struct Scratch {
     /// a span of one row, convolution tails. The cache takes them by a swap.
     pub states: Vec<Vec<(Component, B)>>,
     scores: Option<B>,
+    /// The index blocks in the three parts that "q4_score_tensor" reads.
+    pools: Option<B>,
 }
 
 const PLANES: &[(&str, DType, usize)] = &[
@@ -78,6 +80,7 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("coeff", F32, 4),
     ("up", F32, 8192),
     ("mixed", F32, 2048),
+    ("halves", F16, 2048),
     ("branch", F32, 2048),
     ("wide", F32, 12288),
     ("rates", F32, 64),
@@ -86,6 +89,8 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("index", F32, 640),
     ("query", F32, 4096),
     ("ranker", F32, 512),
+    // The three parts of "ranker" that "q4_score_tensor" reads.
+    ("cuts", F16, 3 * 512),
     ("picks", U32, 512),
     // For the target rows and for the draft rows of a window.
     ("phase", BF16, 2 * 128),
@@ -253,6 +258,19 @@ pub(super) struct Streams {
     pub steer: Option<usize>,
 }
 
+/// Whether the index values of a layer are small enough for the parts that
+/// "q4_score_tensor" reads. A normalized and rotated value is at most 16 times
+/// the largest weight of its norm, and the parts hold values up to 271.
+fn bounded(w: &Block) -> Result<bool> {
+    for name in ["indexer.q_norm.weight", "indexer.k_norm.weight"] {
+        let weights = w.get(name)?.data.as_logical_slice::<f32>()?;
+        if !weights.iter().all(|v| v.abs() <= 16.0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn blocks(w: &super::load::Bank) -> bool {
     !matches!(w.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32)
 }
@@ -381,13 +399,12 @@ impl Run<'_, '_, '_> {
         self.settle(x, Some(&norm.data), self.pass.cut(&[down], rows))?;
         // One product per stream, at the same time. A single product of 8192
         // inputs keeps only a few cores busy.
+        let half = self.pass.halves(down, rows);
+        let size = if half { 2 } else { 4 };
         for stream in 0..4 {
-            self.pass.lin(
-                &down.stream(stream),
-                &s.b["norm"].slice_view((stream * rows * 2048 * 4) as u64, rows * 2048),
-                &s.b["down"].slice_view((stream * rows * down.rows * 4) as u64, rows * down.rows),
-                rows,
-            )?;
+            let x = s.b["norm"].slice_view((stream * rows * 2048 * size) as u64, rows * 2048);
+            let y = s.b["down"].slice_view((stream * rows * down.rows * 4) as u64, rows * down.rows);
+            self.product(&down.stream(stream), &x, &x, &y)?;
         }
         self.pass.barrier();
         self.pass.run(
@@ -397,16 +414,46 @@ impl Run<'_, '_, '_> {
             Size::Threads(down.rows, rows, 32),
         )?;
         self.pass.barrier();
-        self.pass.lin(up, &s.b["low"], &s.b["up"], rows)?;
+        // One kernel for both steps is faster only for the long windows.
+        if rows > 512 && half && self.pass.halves(up, rows) && up.ty == GgmlType::BF16 {
+            self.pass.run(
+                "q4_lift_tensor",
+                [rows, cut, 0, 0],
+                &[
+                    (1, &up.data, 0),
+                    (2, &s.b["low"], 0),
+                    (3, &s.b["norm"], 0),
+                    (4, &s.b["mixed"], 0),
+                    (5, &s.b["halves"], 0),
+                ],
+                Size::Groups(32, rows.div_ceil(128), 128),
+            )?;
+            self.pass.barrier();
+            return Ok(());
+        }
+        self.product(up, &s.b["low"], &s.b["low"], &s.b["up"])?;
         self.pass.barrier();
         self.pass.run(
             "q4_mix",
-            [rows, cut, 0, 0],
-            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0)],
+            [rows, cut, usize::from(half), 0],
+            &[(1, &s.b["up"], 0), (2, &s.b["norm"], 0), (3, &s.b["mixed"], 0), (4, &s.b["halves"], 0)],
             Size::Threads(2048, rows, 256),
         )?;
         self.pass.barrier();
         Ok(())
+    }
+
+    /// `y = x * w` for all rows, from "halves" if the product reads F16.
+    fn product(&mut self, w: &super::load::Lin, x: &B, halves: &B, y: &B) -> Result<()> {
+        if self.pass.halves(w, self.rows) {
+            self.pass.lin_half(w, halves, y, self.rows)
+        } else {
+            self.pass.lin(w, x, y, self.rows)
+        }
+    }
+
+    fn from_mixed(&mut self, w: &super::load::Lin, y: &B) -> Result<()> {
+        self.product(w, &self.s.b["mixed"], &self.s.b["halves"], y)
     }
 
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
@@ -438,8 +485,8 @@ impl Run<'_, '_, '_> {
         } else {
             (&s.b["conv"], &s.b["decay"], &s.b["beta"])
         };
-        self.pass.lin(w.get("attn_qkv_gate.weight")?, &s.b["mixed"], &s.b["wide"], rows)?;
-        self.pass.lin(w.get("ssm_beta_alpha.weight")?, &s.b["mixed"], &s.b["rates"], rows)?;
+        self.from_mixed(w.get("attn_qkv_gate.weight")?, &s.b["wide"])?;
+        self.from_mixed(w.get("ssm_beta_alpha.weight")?, &s.b["rates"])?;
         self.pass.barrier();
         // Nothing of one row can be rejected, so it needs no "scans".
         let one = self.spans.iter().all(|span| span.rows == 1 && span.prefix != 0);
@@ -514,7 +561,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(rows * 1024, 1, 32),
         )?;
         self.pass.barrier();
-        self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["branch"], rows)
+        self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["branch"])
     }
 
     /// Where the convolution tail after `row` of a span is.
@@ -563,9 +610,9 @@ impl Run<'_, '_, '_> {
     /// Project "mixed" to heads. Keys, values and completed index pools go
     /// to their final place, past the rows that the cache holds.
     pub fn heads(&mut self, w: &Block, layer: usize) -> Result<()> {
-        let (s, rows) = (self.s, self.rows);
-        self.pass.lin(w.get("heads")?, &s.b["mixed"], &s.b["wide"], rows)?;
-        self.pass.lin(w.get("index")?, &s.b["mixed"], &s.b["index"], rows)?;
+        let s = self.s;
+        self.from_mixed(w.get("heads")?, &s.b["wide"])?;
+        self.from_mixed(w.get("index")?, &s.b["index"])?;
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
         let tensor = self.pass.tensor();
@@ -622,14 +669,58 @@ impl Run<'_, '_, '_> {
                 let pools = self.caches[span.lane].plane(Component::Pools(layer))?;
                 let step = (SHEET / width).min(span.rows);
                 let threads = self.pass.picks();
+                let cuts = &s.b["cuts"];
+                let query = |part: usize, row: usize| (span.start * 3 + part * span.rows + row) * 512;
+                let ranks = self.pass.tensor() && span.rows > SMALL && bounded(w)?;
+                let parts = s.pools.as_ref().filter(|_| ranks);
+                if let Some(parts) = parts {
+                    self.pass.run(
+                        "q4_cut_query",
+                        [0],
+                        &[
+                            (1, &s.b["ranker"], span.start * 512),
+                            (2, cuts, query(0, 0)),
+                            (3, cuts, query(1, 0)),
+                            (4, cuts, query(2, 0)),
+                        ],
+                        Size::Threads(span.rows * 512, 1, 256),
+                    )?;
+                    let n = width * 128;
+                    self.pass.run(
+                        "q4_cut_pools",
+                        [0],
+                        &[(1, pools, 0), (2, parts, 0), (3, parts, n), (4, parts, 2 * n)],
+                        Size::Threads(n, 1, 256),
+                    )?;
+                    self.pass.barrier();
+                }
                 for at in (0..span.rows).step_by(step) {
                     let (rows, row) = (step.min(span.rows - at), span.start + at);
-                    self.pass.run(
-                        "q4_score",
-                        [rows, span.prefix + at, width, 0],
-                        &[(1, &s.b["ranker"], row * 512), (2, pools, 0), (3, sheet, 0)],
-                        Size::Groups(width.div_ceil(8), rows, 256),
-                    )?;
+                    let params = [rows, span.prefix + at, width, 0];
+                    if let Some(parts) = parts {
+                        let n = width * 128;
+                        self.pass.run(
+                            "q4_score_tensor",
+                            params,
+                            &[
+                                (1, cuts, query(0, at)),
+                                (2, cuts, query(1, at)),
+                                (3, cuts, query(2, at)),
+                                (4, parts, 0),
+                                (5, parts, n),
+                                (6, parts, 2 * n),
+                                (7, sheet, 0),
+                            ],
+                            Size::Groups(width.div_ceil(64), rows.div_ceil(64), 128),
+                        )?;
+                    } else {
+                        self.pass.run(
+                            "q4_score",
+                            params,
+                            &[(1, &s.b["ranker"], row * 512), (2, pools, 0), (3, sheet, 0)],
+                            Size::Groups(width.div_ceil(8), rows, 256),
+                        )?;
+                    }
                     self.pass.barrier();
                     self.pass.run(
                         "q4_select",
@@ -643,6 +734,9 @@ impl Run<'_, '_, '_> {
         }
         let output = w.get("attn_output.weight")?;
         let cut = self.pass.cut(&[output], self.rows);
+        // Where the rows of a span start in "gated", in F32 numbers: the product
+        // reads all rows of the window as one block, which is half as long in F16.
+        let gated = |span: &Span| span.start * if cut & 2 != 0 { 2048 } else { 4096 };
         let mut parts = Vec::new();
         for span in self.spans {
             let cache = self.caches[span.lane];
@@ -665,7 +759,7 @@ impl Run<'_, '_, '_> {
                         (3, cache.plane(Component::Values(layer))?, 0),
                         (4, &s.b["tiles"], (span.start / 4 + span.lane) * TILE),
                         (5, &s.b["wide"], span.start * 9216),
-                        (6, &s.b["gated"], span.start * 4096),
+                        (6, &s.b["gated"], gated(span)),
                     ],
                     Size::Groups(2, tiles, 256),
                 )?;
@@ -710,7 +804,7 @@ impl Run<'_, '_, '_> {
                     (3, values, 0),
                     (4, &s.b["picks"], span.start * 512),
                     (5, &s.b["wide"], span.start * 9216),
-                    (6, &s.b["gated"], span.start * 4096),
+                    (6, &s.b["gated"], gated(span)),
                 ],
                 size,
             )?;
@@ -727,21 +821,21 @@ impl Run<'_, '_, '_> {
                     (1, &s.b["parts"], at * 256),
                     (2, &s.b["sums"], at * 2),
                     (3, &s.b["wide"], span.start * 9216),
-                    (4, &s.b["gated"], span.start * 4096),
+                    (4, &s.b["gated"], gated(span)),
                 ],
                 Size::Groups(16, span.rows, 256),
             )?;
         }
         self.pass.barrier();
-        self.pass.lin(output, &s.b["gated"], &s.b["branch"], self.rows)
+        self.product(output, &s.b["gated"], &s.b["gated"], &s.b["branch"])
     }
 
     fn experts(&mut self, w: &Block) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let b = |name: &str| &s.b[name];
         let [gate, up, down] = w.experts.as_ref().context("missing Qwen4 experts")?;
-        self.pass.lin(w.get("router")?, b("mixed"), b("router"), rows)?;
-        self.pass.lin(w.get("ffn_gate_up_shexp.weight")?, b("mixed"), b("shared"), rows)?;
+        self.from_mixed(w.get("router")?, b("router"))?;
+        self.from_mixed(w.get("ffn_gate_up_shexp.weight")?, b("shared"))?;
         self.pass.barrier();
         self.pass.run(
             "q4_route",
@@ -756,7 +850,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(512, rows, 256),
         )?;
         self.pass.barrier();
-        self.pass.lin(w.get("ffn_down_shexp.weight")?, b("active"), b("base"), rows)?;
+        self.product(w.get("ffn_down_shexp.weight")?, b("active"), b("active"), b("base"))?;
         // Kernels that join steps for few rows, by the types of the tensors.
         let few = rows <= SMALL && self.pass.joined();
         let joined = match (gate.ty, up.ty) {
@@ -909,6 +1003,11 @@ impl Scratch {
             .unwrap_or(0);
         if self.scores.as_ref().is_none_or(|b| b.element_count() < need) && need != 0 {
             self.scores = Some(Self::plane(device, F32, need.next_power_of_two())?);
+        }
+        let long = spans.iter().filter(|s| s.prefix + s.rows > ALL && s.rows > SMALL);
+        let need = long.map(|s| (s.prefix + s.rows) / 4 * 3 * 128).max().unwrap_or(0);
+        if self.pools.as_ref().is_none_or(|b| b.element_count() < need) && need != 0 {
+            self.pools = Some(Self::plane(device, F16, need.next_power_of_two())?);
         }
         Ok(())
     }

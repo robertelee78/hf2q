@@ -20,6 +20,14 @@ static inline float fit(float x, bool cut) {
     return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
 }
 
+// "cut" & 2: the products read F16. It holds the 11 bits of a rounded row;
+// only values below 2^-14 lose some.
+static inline void put(device float *out, uint at, float x, uint cut) {
+    x = fit(x, cut);
+    if (cut & 2) reinterpret_cast<device half *>(out)[at] = half(x);
+    else out[at] = x;
+}
+
 static inline float group_sum(float part, threadgroup float *cells, uint tid) {
     float s = simd_sum(part);
     if ((tid & 31) == 0) cells[tid / 32] = s;
@@ -51,7 +59,7 @@ kernel void q4_streams(constant Params &p [[buffer(0)]],
     if (!(p.a & 2)) return;
     float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j)
-        norm[(g.x * p.rows + g.y) * 2048 + tid + j * 256] = fit(v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b);
+        put(norm, (g.x * p.rows + g.y) * 2048 + tid + j * 256, v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
@@ -62,19 +70,24 @@ kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buf
     float z = 0;
     for (uint s = 0; s < 4; ++s) z += x[(s * p.rows + i.y) * p.a + i.x];
     z *= 0.25f;
-    if (i.x < 256) low[i.y * 256 + i.x] = fit(silu(z), p.b);
+    if (i.x < 256) put(low, i.y * 256 + i.x, silu(z), p.b);
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
-// a: cut.
+// a: cut. With F16 the rows go to "halves" as well. b: "norm" is F16.
 kernel void q4_mix(constant Params &p [[buffer(0)]],
                    device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
-                   device float *out [[buffer(3)]], uint2 i [[thread_position_in_grid]]) {
+                   device float *out [[buffer(3)]], device half *halves [[buffer(4)]],
+                   uint2 i [[thread_position_in_grid]]) {
     float sum = 0;
     for (uint s = 0; s < 4; ++s) {
-        sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * norm[(s * p.rows + i.y) * 2048 + i.x];
+        uint at = (s * p.rows + i.y) * 2048 + i.x;
+        float v = p.b ? float(reinterpret_cast<device const half *>(norm)[at]) : norm[at];
+        sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * v;
     }
-    out[i.y * 2048 + i.x] = fit(sum * 0.25f, p.a);
+    sum = fit(sum * 0.25f, p.a);
+    out[i.y * 2048 + i.x] = sum;
+    if (p.a & 2) halves[i.y * 2048 + i.x] = half(sum);
 }
 
 // a: keep the tail after every row, not only after the last. b: has history.
@@ -163,7 +176,7 @@ kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x
     float4 v = float4(x[src], x[src + 32], x[src + 64], x[src + 96]);
     v *= rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
     for (uint j = 0; j < 4; ++j)
-        out[src + j * 32] = fit(v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a);
+        put(out, src + j * 32, v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a);
 }
 
 // Eight best experts per row; equal probabilities go to the lower ID. The
@@ -199,7 +212,7 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
 kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float *up [[buffer(2)]], device float *out [[buffer(3)]],
                       uint2 i [[thread_position_in_grid]]) {
-    out[i.y * 512 + i.x] = fit(silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b);
+    put(out, i.y * 512 + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b);
 }
 
 kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
@@ -274,6 +287,26 @@ kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [
     out[32] = bfloat(z[1] * c + z[0] * s);
     out[64] = bfloat(z[2]);
     out[96] = bfloat(z[3]);
+}
+
+// The inputs of q4_score_tensor, each in three parts of F16: multiples of 1/128,
+// and the rest in units of 1/256 in one or two parts. Norms bound the values
+// (see "bounded" in block.rs), so nothing overflows.
+kernel void q4_cut_query(device const float *q [[buffer(1)]], device half *qc [[buffer(2)]], device half *q1 [[buffer(3)]],
+                         device half *q2 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    const float c = clamp(rint(q[i] * 128.0f), -2048.0f, 2048.0f) / 128.0f, r = (q[i] - c) * 256.0f;
+    const half h = half(r);
+    qc[i] = half(c);
+    q1[i] = h;
+    q2[i] = half((r - float(h)) * 2048.0f);
+}
+
+kernel void q4_cut_pools(device const bfloat *k [[buffer(1)]], device half *all [[buffer(2)]], device half *kc [[buffer(3)]],
+                         device half *kr [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    const float v = float(k[i]), c = clamp(rint(v * 128.0f), -2048.0f, 2048.0f) / 128.0f;
+    all[i] = half(v);
+    kc[i] = half(c);
+    kr[i] = half((v - c) * 256.0f);
 }
 
 // a: committed rows. b: width of the score sheet.
@@ -388,7 +421,7 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
     for (uint d = sg * 32 + lane; d < 256; d += sgs * 32) {
         float y = 0;
         for (uint i = 0; i < sgs; ++i) y += parts[i * 256 + d] * exp(heads[i].x - peak);
-        out[row * 4096 + head * 256 + d] = fit(y / total * logistic(z[d]), p.c);
+        put(out, row * 4096 + head * 256 + d, y / total * logistic(z[d]), p.c);
     }
 }
 

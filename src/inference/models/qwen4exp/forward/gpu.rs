@@ -149,12 +149,33 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
-    /// Whether one of the matrices that read a buffer will cut its rows, so
-    /// that they have to be rounded first; see "fit" in graph.metal. mlx-native
+    /// Whether this product reads its rows as F16, half the bytes of F32.
+    pub fn halves(&self, w: &Lin, rows: usize) -> bool {
+        self.gpu.tensor && rows > SMALL && matches!(w.ty, GgmlType::Q8_0 | GgmlType::BF16)
+    }
+
+    /// `lin` for rows that were stored as F16.
+    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        let (name, columns) = match w.ty {
+            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32),
+            _ => ("q4_half_bf16_tensor", 64),
+        };
+        self.run(
+            name,
+            [rows, w.width, w.rows, 0],
+            &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+            Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(128), 128),
+        )
+    }
+
+    /// How a buffer is written for the matrices that read it. 1: they will cut
+    /// its rows, so that they have to be rounded first; see "fit" in
+    /// graph.metal. 2: one of them reads F16. mlx-native
     /// keeps Q5_0 off the matrix units, and the F32 product does not cut.
     pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
         let cuts = readers.iter().any(|w| !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
-        usize::from(self.gpu.tensor && rows > SMALL && cuts)
+        let half = readers.iter().any(|w| self.halves(w, rows));
+        usize::from(self.gpu.tensor && rows > SMALL && cuts) + 2 * usize::from(half)
     }
 
     pub fn joined(&self) -> bool {
