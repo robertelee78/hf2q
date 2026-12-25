@@ -1,4 +1,6 @@
-use super::{float_bytes, Cache, Component, Destinations, Plane, Progress, Stream, Ticket, Token};
+use super::{
+    float_bytes, Cache, Component, Destinations, Plane, Progress, Spare, Stream, Ticket, Token,
+};
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxBuffer;
 use std::borrow::Cow;
@@ -91,7 +93,7 @@ pub struct Transaction<'cache, 'source> {
     steps: Vec<Step<'source>>,
     limit: usize,
     pending: usize,
-    recurrent: &'source mut [(usize, MlxBuffer)],
+    spares: Vec<Spare<'source>>,
 }
 
 impl Cache {
@@ -106,18 +108,15 @@ impl Cache {
             steps: Vec::new(),
             limit: pending_limit,
             pending: 0,
-            recurrent: &mut [],
+            spares: Vec::new(),
         })
     }
 }
 
 impl<'cache, 'source> Transaction<'cache, 'source> {
-    pub(in super::super) fn exchange(
-        mut self,
-        rows: &'source mut [(usize, MlxBuffer)],
-    ) -> Result<Self> {
-        ensure!(self.steps.is_empty(), "recurrent exchange after staging");
-        self.recurrent = rows;
+    pub(in super::super) fn exchange(mut self, spares: Vec<Spare<'source>>) -> Result<Self> {
+        ensure!(self.steps.is_empty(), "exchange after staging");
+        self.spares = spares;
         Ok(self)
     }
 
@@ -169,7 +168,7 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         // A single settled state covers the entire chunk, not its interior.
         // prepare() accepts only zero or the exact staged boundary.
         ensure!(
-            self.recurrent.is_empty() || self.steps.is_empty(),
+            self.spares.is_empty() || self.steps.is_empty(),
             "exchange requires a single boundary"
         );
         ensure!(
@@ -178,7 +177,7 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         );
         let mut updates = Vec::new();
         updates.try_reserve_exact(planes.len())?;
-        let mut roots = self.recurrent.iter().peekable();
+        let mut roots = self.spares.iter().peekable();
         for (index, &plane) in planes.iter().enumerate() {
             let range = plane.change(from, next);
             if range.is_empty() {
@@ -188,7 +187,7 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
             // applies, and prepare validates both roots before publication.
             if roots
                 .peek()
-                .is_some_and(|(layer, _)| plane.component == Component::Recurrent(*layer))
+                .is_some_and(|(component, _)| plane.component == *component)
             {
                 roots.next();
                 continue;
@@ -248,9 +247,9 @@ impl<'cache, 'source> Transaction<'cache, 'source> {
         self.steps.truncate(count);
         let progress = self.progress();
         let retained = if count == 0 {
-            &mut [][..]
+            Vec::new()
         } else {
-            self.recurrent
+            self.spares
         };
         let (destinations, exchanges) = self.cache.destinations_exchanging(retained)?;
         Ok(Prepared {

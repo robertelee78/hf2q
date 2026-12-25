@@ -518,11 +518,12 @@ kernel void q4_ple_gate(device const float *x [[buffer(1)]],
     for (uint i = 0; i < 8; ++i) norm[base + i * 256] = k[i] * inv * wc[off + i * 256];
 }
 
-// Four taps at dilation three. b: has history.
+// Four taps at dilation three. b: has history. c: one row, whose next history
+// goes to `next`.
 kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                        device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
                        device const float *gated [[buffer(4)]], device float *streams [[buffer(5)]],
-                       uint2 i [[thread_position_in_grid]]) {
+                       device float *next [[buffer(6)]], uint2 i [[thread_position_in_grid]]) {
     float y = 0;
     for (int k = 0; k < 4; ++k) {
         int r = int(i.y) - 3 * (3 - k);
@@ -530,6 +531,10 @@ kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const float *x [
         y += v * w[i.x * 4 + k];
     }
     streams[i.y * 8192 + i.x] += silu(y) + gated[i.y * 8192 + i.x];
+    if (p.c) {
+        for (uint k = 0; k < 8; ++k) next[i.x * 9 + k] = p.b ? history[i.x * 9 + k + 1] : 0.0f;
+        next[i.x * 9 + 8] = x[i.x];
+    }
 }
 
 // Draft input: the next embedding and each stream of the target's last block.

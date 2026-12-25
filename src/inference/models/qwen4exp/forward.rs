@@ -514,11 +514,21 @@ impl Graph<'_> {
             .zip(&mut states)
             .zip(&kept)
         {
-            let at = span.start * 8192;
-            let normalized = bytes_of(&s.b["normalized"], at, span.rows * 8192)?;
+            // One row is always kept: its convolution tails are in the spares too.
+            let one = span.rows == 1;
+            let spares = state
+                .iter_mut()
+                .filter(|(c, _)| one || matches!(c, Component::Recurrent(_)))
+                .map(|(c, b)| (*c, b))
+                .collect();
+            let normalized = if one {
+                None
+            } else {
+                Some(bytes_of(&s.b["normalized"], span.start * 8192, span.rows * 8192)?)
+            };
             let tail = if rows <= SMALL { span.start + kept.rows - 1 } else { span.lane };
             let pending = batch.roll(lane.slot, normalized, kept.rows)?;
-            ready.push(pending.exchange(state).prepare(
+            ready.push(pending.exchange(spares).prepare(
                 lane.slot,
                 &stage.trail,
                 lane.pending_limit,

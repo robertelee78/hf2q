@@ -1,4 +1,4 @@
-use super::super::cache::{Payload, Prepared, Request};
+use super::super::cache::{Payload, Prepared, Request, Spare};
 use super::{check, Batch, Cache, Component, Ticket, Token, HEADS, TAIL};
 use anyhow::{ensure, Result};
 use std::sync::atomic::AtomicBool;
@@ -11,7 +11,7 @@ pub struct Pending<'a> {
     hashes: &'a [[u64; HEADS]],
     tail: &'a [u8],
     cancel: &'a AtomicBool,
-    recurrent: &'a mut [(usize, mlx_native::MlxBuffer)],
+    spares: Vec<Spare<'a>>,
 }
 
 impl<'a> Batch<'a> {
@@ -27,16 +27,28 @@ impl<'a> Batch<'a> {
 
     /// Normalized gated values are the settled `[T,4H]` producer, in G1's
     /// precision. Keep source bits, not the convolved output or gated values.
-    /// Only the first `keep` rows of the window become history.
-    pub fn roll(mut self, cache: &Cache, normalized: &[u8], keep: usize) -> Result<Pending<'a>> {
+    /// Only the first `keep` rows of the window become history. None: the
+    /// device already wrote the next history, and it comes with `exchange`.
+    pub fn roll(
+        mut self,
+        cache: &Cache,
+        normalized: Option<&[u8]>,
+        keep: usize,
+    ) -> Result<Pending<'a>> {
         check(self.cancel)?;
+        ensure!(
+            (1..=self.tokens.len()).contains(&keep)
+                && self.tokens.iter().all(|t| t.valid && t.segment == 0),
+            "wrong Qwen4 PLE span"
+        );
+        let Some(normalized) = normalized else {
+            return Ok(self.pend(&[], keep));
+        };
         let initial = self.history(cache)?;
         let channels = 4 * self.values.len() / self.tokens.len();
         let normalized: &[f32] = bytemuck::cast_slice(normalized);
         ensure!(
-            normalized.len() == self.tokens.len() * channels
-                && (1..=self.tokens.len()).contains(&keep)
-                && self.tokens.iter().all(|t| t.valid && t.segment == 0),
+            normalized.len() == self.tokens.len() * channels,
             "wrong Qwen4 PLE normalized span"
         );
         let initial: &[f32] = bytemuck::cast_slice(initial);
@@ -58,23 +70,24 @@ impl<'a> Batch<'a> {
                 *cell = normalized[row * channels + ch];
             }
         }
-        Ok(Pending {
+        Ok(self.pend(tails, keep))
+    }
+
+    fn pend(self, tail: &'a [u8], keep: usize) -> Pending<'a> {
+        Pending {
             ticket: self.ticket,
             tokens: &self.tokens[..keep],
             hashes: &self.hashes[..keep],
-            tail: tails,
+            tail,
             cancel: self.cancel,
-            recurrent: &mut [],
-        })
+            spares: Vec::new(),
+        }
     }
 }
 
 impl<'a> Pending<'a> {
-    pub(in super::super) fn exchange(
-        mut self,
-        rows: &'a mut [(usize, mlx_native::MlxBuffer)],
-    ) -> Self {
-        self.recurrent = rows;
+    pub(in super::super) fn exchange(mut self, spares: Vec<Spare<'a>>) -> Self {
+        self.spares = spares;
         self
     }
 
@@ -90,7 +103,7 @@ impl<'a> Pending<'a> {
     ) -> Result<Prepared<'c, 'a>> {
         let mut tx = slot
             .transaction(self.ticket, pending_limit)?
-            .exchange(self.recurrent)?;
+            .exchange(self.spares)?;
         let hashes = bytemuck::cast_slice(self.hashes);
         tx.stage(self.tokens, draft, |request| match request.plane.component {
             Component::PleHashes => Ok(Payload::Host(hashes)),
