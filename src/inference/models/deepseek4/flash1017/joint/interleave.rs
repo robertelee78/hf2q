@@ -26,16 +26,22 @@ struct Head {
     invalid: MlxBuffer,
     scratch: MlxBufferPool,
     state: Option<MlxBuffer>,
-    gather: Option<[MlxBuffer; 2]>,
+    read: SpanRead,
+    gather: [Option<MlxBuffer>; 2],
     step: Step,
     seed: Option<draft::Seed>,
 }
 
-/// Table rows of the next span, read while other slots use the GPU.
+/// The layers that add table rows, one table each.
+const TABLES: [usize; 2] = [1, 14];
+
+/// One span's table rows, read from storage while the GPU computes. The
+/// first table comes first: the layers before the second need nothing else.
 pub(crate) struct SpanRead {
     start: usize,
     rows: usize,
-    read: BackgroundRead,
+    ids: Vec<u64>,
+    tables: [Option<BackgroundRead>; 2],
 }
 
 impl SpanRead {
@@ -43,9 +49,55 @@ impl SpanRead {
         (self.start, self.rows) == (start, rows)
     }
 
-    pub(crate) fn ready(&self) -> bool {
-        self.read.ready()
+    /// Reads one table after the other, and both after `previous`.
+    fn begin(
+        reader: &EngramReader,
+        start: usize,
+        rows: usize,
+        ids: Vec<u64>,
+        previous: Option<&mut SpanRead>,
+    ) -> Result<Self> {
+        let table = |t: usize| {
+            let cols = ids.len() / rows / TABLES.len();
+            ids.chunks_exact(cols).skip(t).step_by(TABLES.len()).flatten().copied().collect()
+        };
+        let previous = previous.and_then(|span| span.tables[1].as_mut());
+        let mut first = reader.read_in_background(table(0), previous)?;
+        let second = reader.read_in_background(table(1), Some(&mut first))?;
+        Ok(Self {
+            start,
+            rows,
+            tables: [Some(first), Some(second)],
+            ids,
+        })
     }
+
+    fn upload(&mut self, table: usize, device: &MlxDevice, width: usize) -> Result<MlxBuffer> {
+        let read = self.tables[table].take().context("missing prompt Engram read")?;
+        gather::gather_rows(device, self.rows, width, table, read.wait()?.finished_rows())
+    }
+}
+
+impl Flight {
+    /// The next layers need table rows that storage has not delivered yet.
+    pub(crate) fn reading(&self) -> bool {
+        let first = self.pass.layer;
+        let layers = first..slice_end(first, self.rows);
+        let read = &self.head.read;
+        TABLES.iter().zip(&read.tables).any(|(layer, table)| {
+            layers.contains(layer) && table.as_ref().is_some_and(|read| !read.ready())
+        })
+    }
+}
+
+/// Leave a turn for verification between similarly priced chunks.
+fn slice_end(first: usize, rows: usize) -> usize {
+    first
+        + match (first, rows) {
+            (0, _) => 1,
+            (_, ..=4096) => 5,
+            _ => 2,
+        }
 }
 
 impl Flash1017 {
@@ -58,11 +110,8 @@ impl Flash1017 {
         let mut ids = self.selection(tokens.len())?;
         let cache = self.cache_at(slot)?;
         cache.preview_text(tokens, &mut ids)?;
-        Ok(SpanRead {
-            start: cache.position(),
-            rows: tokens.len(),
-            read: self.reader.read_in_background(ids)?,
-        })
+        let start = cache.position();
+        SpanRead::begin(&self.reader, start, tokens.len(), ids, None)
     }
 
     fn selection(&self, rows: usize) -> Result<Vec<u64>> {
@@ -111,7 +160,9 @@ impl Flash1017 {
         };
         let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
         let split = self.served.as_ref().unwrap().split;
-        ensure!(extra.engram.layers() == [1, 14] && split == 20);
+        ensure!(
+            extra.engram.layers().iter().map(|&l| l as usize).eq(TABLES) && split == 20
+        );
         let (arena, cache) = if slot == 0 {
             (&mut self.arena, &mut self.cache)
         } else {
@@ -124,8 +175,6 @@ impl Flash1017 {
         let (executor, registry) = self.ctx.split();
         let device = executor.device();
         let start = cache.position();
-        let mut finished = None;
-        let mut ready = &[][..];
         let (mut head, mut append, mut pass, first) = if let Some(old) = saved.take() {
             ensure!(
                 (slot, revision, start, rows, remaining)
@@ -167,6 +216,18 @@ impl Flash1017 {
             };
             let ids = &mut self.hashes[..extra.engram.output_len(rows)?];
             let append = cache.prepare_append(tokens, None, progress, ids)?;
+            let mut read = reading
+                .take()
+                .filter(|r| r.covers(start, rows))
+                .context("missing prompt Engram read")?;
+            ensure!(read.ids == *ids, "prompt Engram read mismatch");
+            read.ids = Vec::new();
+            if !ahead.is_empty() {
+                // The next span's rows follow this one's.
+                append.preview_text(ahead, &mut next)?;
+                let (start, rows) = (start + rows, ahead.len());
+                *reading = Some(SpanRead::begin(&self.reader, start, rows, next, Some(&mut read))?);
+            }
             let head = Box::new(Head {
                 step,
                 seed,
@@ -174,39 +235,16 @@ impl Flash1017 {
                 invalid: device.alloc_buffer(4, DType::U32, vec![1])?,
                 scratch: MlxBufferPool::new(),
                 state: None,
-                gather: None,
+                read,
+                gather: [None, None],
             });
-            let read = reading
-                .take()
-                .filter(|r| r.covers(start, rows))
-                .context("missing prompt Engram read")?;
-            let reader: &EngramReader = finished.insert(read.read.wait()?);
-            ready = reader
-                .prepared_rows(ids)
-                .context("prompt Engram read mismatch")?;
-            if !ahead.is_empty() {
-                // The next span reads while this one computes.
-                append.preview_text(ahead, &mut next)?;
-                *reading = Some(SpanRead {
-                    start: start + rows,
-                    rows: ahead.len(),
-                    read: self.reader.read_in_background(next)?,
-                });
-            }
             (head, append, arena.begin_forward(start, rows)?, 0)
         };
         let step = head.step;
         let stop = if first == split {
             cfg.layer_plans.len()
         } else {
-            // Leave a turn for verification between similarly priced chunks.
-            // The first slice also uploads the table rows.
-            let n = match (first, rows) {
-                (0, _) => 1,
-                (_, ..=4096) => 5,
-                _ => 2,
-            };
-            (first + n).min(split)
+            slice_end(first, rows).min(split)
         };
         let decoder = first == split;
         let mut prefix = None;
@@ -254,7 +292,14 @@ impl Flash1017 {
                 head.state = Some(graph.replay_tail(&mut pass, &input, tail.as_ref().unwrap())?);
             }
             for layer in first..stop {
-                let source = match &head.gather {
+                let table = TABLES.iter().position(|&l| l == layer);
+                if let Some(table) = table.filter(|&t| head.gather[t].is_none()) {
+                    if layer > first {
+                        prefix = graph.submit_layer_prefix()?;
+                    }
+                    head.gather[table] = Some(head.read.upload(table, device, width)?);
+                }
+                let source = match table.and_then(|t| head.gather[t].as_ref()) {
                     Some(rows) => LayerRows::Retained(rows),
                     None => LayerRows::Ready(&[]),
                 };
@@ -272,12 +317,10 @@ impl Flash1017 {
                     None,
                     false,
                 )?);
-                if layer == 0 {
+                if layer == 0 && head.read.tables[0].as_ref().is_some_and(BackgroundRead::ready) {
+                    // Already there: copy them while the GPU computes.
                     prefix = graph.submit_layer_prefix()?;
-                    head.gather = Some([
-                        gather::gather_rows(device, rows, width, 0, ready)?,
-                        gather::gather_rows(device, rows, width, 1, ready)?,
-                    ]);
+                    head.gather[0] = Some(head.read.upload(0, device, width)?);
                 }
             }
             if decoder {
