@@ -16,7 +16,7 @@ mod hc;
 pub(crate) mod imatrix;
  mod index;
 mod joint;
-pub(crate) use joint::{Flight, SpanRead, MIN_SLICE};
+pub(crate) use joint::{Flight, SpanRead, Spent, MIN_SLICE};
 #[cfg(test)]
 mod joint_tests;
 mod linear;
@@ -717,7 +717,7 @@ impl Flash1017 {
                 && device.name() == "Apple M5 Ultra";
             let _lead = scratch
                 .wide_lead
-                .then(super::forward_support::WideLead::enter);
+                .then(|| super::forward_support::WideLead::enter(4096, 8192));
             // Join the reader at the first layer that depends on its rows.
             let logits = graph.layers(
                 storage,

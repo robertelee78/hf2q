@@ -8,6 +8,8 @@ pub(super) struct Scratch {
     mx: Option<experts::Workspace>,
     public: Option<experts::public::Workspace>,
     rows: usize,
+    /// The rows a workspace is made for.
+    full: usize,
     tiles: bool,
     status: MlxBuffer,
 }
@@ -21,9 +23,20 @@ impl Scratch {
             mx: None,
             public: None,
             rows,
+            full: rows,
             tiles,
             status: alloc(device, DType::U32, &[1])?,
         })
+    }
+
+    /// Use the front of the workspace for a tile of `rows` rows.
+    pub(super) fn fit(&mut self, rows: usize) -> Result<()> {
+        ensure!(
+            self.nv.is_none() && self.mx.is_none(),
+            "only public experts share a workspace between tiles"
+        );
+        self.rows = rows;
+        self.public.as_mut().map_or(Ok(()), |space| space.fit(rows))
     }
 
     /// The kernels only set the flag. Whoever keeps the space after a fault
@@ -52,13 +65,14 @@ impl Scratch {
             use experts::public::Workspace;
             let space = match &mut self.public {
                 Some(space) => space,
-                none => none.insert(Workspace::new(
-                    d,
-                    rows[0],
-                    &rows,
-                    Workspace::bytes(rows[0], &rows)?,
-                    self.tiles,
-                )?),
+                none => {
+                    let full = [self.full as u32];
+                    let bytes = Workspace::bytes(full[0], &full)?;
+                    let space = Workspace::new(d, full[0], &full, bytes, self.tiles)?;
+                    let space = none.insert(space);
+                    space.fit(self.rows)?;
+                    space
+                }
             };
             space.encode(e, r, d, layer, stride, lanes, input, status)?;
             return Ok(&mut space.accumulated);

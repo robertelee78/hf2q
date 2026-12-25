@@ -8,9 +8,9 @@ use mlx_native::ops::{
 };
 use mlx_native::{metal::MTLSize, CommandEncoder};
 
+use experts::BLOCK;
+
 const SHADER: &str = include_str!("wide.metal");
-/// Tensor operands are read in whole blocks of rows.
-pub(super) const BLOCK: usize = 64;
 
 const ATTENTION: [&str; 4] = [
     "inkling_tile_local",

@@ -58,6 +58,48 @@ impl Format {
     }
 }
 
+/// Tensor operands of a tile are read in whole blocks of rows.
+pub(super) const BLOCK: usize = 64;
+
+/// A plane of a tile, and whether it is read to the end of its last block.
+pub(super) type Plane<'a> = (&'a mut MlxBuffer, bool);
+
+/// The buffers of a workspace at its full number of rows. A shorter tile uses
+/// the front of each, so nothing is allocated and cleared for it.
+#[derive(Default)]
+pub(super) struct Whole(Vec<MlxBuffer>);
+
+impl Whole {
+    /// Shorten `planes`, always the same ones, from `full` rows to `rows`. No
+    /// GPU work may still use them. What follows the last row in its block is
+    /// cleared where a kernel reads it.
+    pub(super) fn fit(
+        &mut self,
+        planes: Vec<Plane<'_>>,
+        full: usize,
+        rows: usize,
+    ) -> Result<()> {
+        ensure!((1..=full).contains(&rows), "invalid Inkling tile workspace");
+        if self.0.is_empty() {
+            self.0 = planes.iter().map(|(plane, _)| (**plane).clone()).collect();
+        }
+        ensure!(self.0.len() == planes.len(), "Inkling workspace changed");
+        let end = rows.next_multiple_of(BLOCK).min(full);
+        for (whole, (plane, blocks)) in self.0.iter().zip(planes) {
+            let mut shape = whole.shape().to_vec();
+            shape[0] = shape[0] / full * rows;
+            let row = whole.element_count() / full;
+            *plane = whole.slice_view(0, row * rows).with_shape(shape)?;
+            if blocks && end > rows {
+                let at = (row * rows * whole.dtype().size_of()) as u64;
+                let mut rest = whole.slice_view(at, row * (end - rows));
+                rest.as_logical_mut_slice::<u8>()?.fill(0);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn alloc(d: &MlxDevice, t: DType, shape: &[usize]) -> Result<MlxBuffer> {
     Ok(d.alloc_buffer(
         shape.iter().product::<usize>() * t.size_of(),
