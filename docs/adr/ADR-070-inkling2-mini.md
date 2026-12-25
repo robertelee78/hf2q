@@ -579,7 +579,7 @@ Experts and projections while reading: a prompt tile has kernels of its own for 
 | 62,382 to 63,543 tokens | 19.4 to 19.8 | 15.5 to 15.9 | 18.0 to 18.7 | 10.0 to 10.2 |
 | 86,626 to 88,524 tokens | 28.2 to 28.9 | 22.6 to 23.5 | 24.6 to 29.4 | 15.2 to 15.6 |
 
-"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns; the table under "Reading without waits" repeats them with it. Reading is still slower than mlx-serve at every length.
+"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns. These times are from before the attention repair for macOS 27.3; the table under "Reading without waits" has newer ones. Reading is still slower than mlx-serve at every length.
 
 Rounding: a Q8_0 weight is rounded to half, and so is the input of the down product. Stand-alone against exact values, a projection differs by at most 2.0e-4 and the down product by 8.7e-4 relative, gate and up with their activation by 4.3e-6 (60 sampled values). In a real prompt, on the 1,024 rows and 8 picks of the second visit, new and earlier kernels are equally close to exact F64 values. Per pick, gate and up with their activation differ by 6.5e-7 at most (earlier: 8.1e-7). The down product, for the picks of every sixth expert, differs by 3.4e-4 at most (earlier: 3.3e-4), all but 4e-7 of it because both round their input to half. Against llama.cpp with 512-token batches, on the same 1,024 positions as above:
 
@@ -610,15 +610,17 @@ The medians of the mean are level, 0.00338 and 0.00334. In tiles of 700, 900 and
 
 Reading without waits: with the wide kernels, in tiles of 60 rows or more, the CPU no longer waits for each of the 48 visits of a prompt tile. One visit runs and at most one waits behind it on the GPU. The checks for damaged values run on the GPU and only set flags. Before a tile gives its place to other work, returns a token or ends, the CPU waits for every visit it sent, looks at the error of each command buffer and at all flags, and only then takes over the rows the conversation needs to continue. A fault fails the tile and the conversation goes back to its state before it, also when the fault lies in an earlier visit than the last. A cancel takes effect when the running piece of reading ends, about 20 ms without writers beside it, and the visits already sent have finished. Each prompt tile space grows by 0.6 MB for one row of each visit. No CPU write can reach a buffer that a sent visit still uses: parameters travel inside the command buffer, the flags are cleared before the first visit of a tile, and everything else the CPU reads or writes only after waiting for all visits. The GPU keeps the order between visits itself, because their buffers are hazard-tracked. The narrow kernels and shorter tiles still wait after every visit. The arithmetic is the same.
 
-| Seconds to first token, M5 Ultra, no cache, two prompts each | waiting after each visit | now | mlx-serve 26.12.6 |
-|---|---:|---:|---:|
-| 1,129 and 1,315 tokens | 0.35 and 0.38 | 0.34 and 0.36 | 0.22 and 0.24 |
-| 11,171 and 10,384 tokens | 2.38 and 2.24 | 2.26 and 2.11 | 1.45 and 1.39 |
-| 64,173 and 62,055 tokens | 15.2 and 14.6 | 14.5 and 14.0 | 10.4 and 10.0 |
-| 86,583 and 86,912 tokens | 21.8 and 21.9 | 20.8 and 20.8 | 15.3 and 15.5 |
-| load average of the Mac | 2.3 to 3.6 | 9 to 26 | 4.3 to 7.8 |
+| Seconds to first token, M5 Ultra, no cache | waiting after each visit (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 1,111 tokens | 0.380, 0.391 | 0.348, 0.348 |
+| 1,224 tokens | 0.405, 0.419 | 0.373, 0.373 |
+| 10,551 tokens | 2.33, 2.41 | 2.19, 2.19 |
+| 10,297 tokens | 2.29, 2.37 | 2.17, 2.17 |
+| 86,289 tokens | 24.0, 24.5 | 23.1, 23.1 |
+| 87,048 tokens | 24.4, 24.5 | 23.5, 23.4 |
+| load average of the Mac | 5 to 6, 9 to 14 | 4 to 6, 6 to 10 |
 
-Preliminary: one run of each, not the five matched pairs that a final comparison needs. Public NVFP4 file, no drafter, mlx-serve with its own chat template (two tokens more). An earlier run in the other order, at a load of 5 to 8, gave 22.3, 21.0 and 16.0 s for the longest prompts. Both runs show about 5% less. Reading is still slower than mlx-serve at every length.
+Main `01a41ac0d` against this change on top of it, both with the attention repair for macOS 27.3; public NVFP4 file, no drafter, one server start per arm. The longest prompts take about 4% less, and every answer about a fact in them was right. The last arm ran beside more other work, so the first is the fairer one. mlx-serve 26.12.6 was measured earlier, with other prompts and not beside these runs: 0.22 and 0.24 s at 1,129 and 1,315 tokens, 1.45 and 1.39 s at about 11,000, 15.3 and 15.5 s at about 87,000. Reading is still slower than mlx-serve at every length. This change was not timed on an M5 Max.
 
 A real run of both builds: an 89,000-token read was cancelled after 1.0, 4.3, 9.1 and 14.6 seconds, and a short prompt sent right after each had its first token within 0.11 s. Ctrl-C in a read ended the server in 1.0 s. The cancelled prompt read again, and the long one before it, gave the same 40 tokens as the build that waits. The memory of the process was the same, 130 to 132 GB. In the 13 recorded requests, text, thinking and tool calls were equal to that build, with drafting on and off.
 
