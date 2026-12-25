@@ -19,7 +19,7 @@ use crate::inference::models::deepseek4::{
     Deepseek4Variant,
 };
 use identity::CacheIdentity;
-use storage::{Plan, Storage};
+use storage::{points::Point, Plan, Storage};
 
 /// The decoder can trail committed global rows only under the CED contract.
 /// A draft window advances from target inputs, not from speculative guesses.
@@ -56,6 +56,9 @@ pub struct Cache {
     // A rewind revokes descendants even if a new branch reaches the same
     // position. A matching model fingerprint alone cannot prove ancestry.
     anchors: Vec<Weak<()>>,
+    // In position order, and never past the ledger.
+    points: Vec<Point>,
+    point_limit: usize,
 }
 
 /// All fallible host work precedes the first GPU write. A cohort prepares
@@ -132,6 +135,7 @@ impl PendingAppend<'_> {
         cache.history = self.history;
         cache.progress = self.progress;
         cache.poisoned = false;
+        cache.publish_points();
     }
 }
 
@@ -213,6 +217,8 @@ impl Cache {
             },
             poisoned: false,
             anchors: Vec::new(),
+            points: Vec::new(),
+            point_limit: 0,
         })
     }
 
@@ -510,6 +516,8 @@ impl Cache {
         self.restore_history()?;
         self.progress = anchor.progress;
         self.anchors.truncate(index + 1);
+        self.points.retain(|p| p.position <= anchor.position);
+        self.storage.captures.clear();
         self.poisoned = false;
         Ok(())
     }

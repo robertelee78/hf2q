@@ -6,7 +6,10 @@ use std::io::Write;
 
 use sha2::{Digest, Sha256};
 
-use super::storage::Section;
+use super::storage::{
+    points::{deepest, Point, SPACING},
+    Section,
+};
 use super::*;
 
 fn magic(identity: &CacheIdentity) -> &'static [u8; 8] {
@@ -47,7 +50,7 @@ fn number(input: &mut &[u8]) -> Result<usize> {
 impl Cache {
     /// Call at a committed token boundary, after the encoder has completed.
     pub fn write_image(&self, out: impl Write) -> Result<()> {
-        self.write_scoped_image(out, &[], None)
+        self.write_scoped_image(out, &[], None).map(drop)
     }
 
     // A prompt checkpoint can precede committed output. Its append-only
@@ -58,7 +61,7 @@ impl Cache {
         mut out: impl Write,
         scope: &[u8],
         anchor: Option<&Snapshot>,
-    ) -> Result<()> {
+    ) -> Result<[u8; 32]> {
         ensure!(!self.poisoned, "cannot persist a poisoned V4.1 cache");
         let (position, progress, mut overwrite) = if let Some(anchor) = anchor {
             self.anchor_index(anchor)?;
@@ -111,8 +114,9 @@ impl Cache {
                 emit(self.storage.section(kind, position)?)
             }
         })?;
-        out.write_all(&hash.finalize())?;
-        Ok(())
+        let digest: [u8; 32] = hash.finalize().into();
+        out.write_all(&digest)?;
+        Ok(digest)
     }
 
     /// Recompute section ownership and lengths from trusted model geometry.
@@ -135,7 +139,7 @@ impl Cache {
             &identity.fingerprint(&config)?,
         )?;
         let mut cache = Self::allocate(device, config, context, identity)?;
-        decoded.install(&mut cache)?;
+        decoded.install(&mut cache, Vec::new())?;
         Ok(cache)
     }
 }
@@ -154,7 +158,8 @@ impl<'a> Decoded<'a> {
     pub(super) fn parse(
         image: &'a [u8],
         scope: &[u8],
-        text_prompt: Option<&[u32]>,
+        // The prompt, and how far it must match if it changed after that.
+        text_prompt: Option<(&[u32], Option<usize>)>,
         config: &Deepseek4Config,
         to: &Plan,
         identity: CacheIdentity,
@@ -191,14 +196,17 @@ impl<'a> Decoded<'a> {
         )?;
         // Reject a foreign conversation before touching the potentially
         // multi-GiB KV payload. A prompt hit must leave a suffix for logits.
-        if let Some(prompt) = text_prompt {
+        if let Some((prompt, shared)) = text_prompt {
+            let shared = shared.unwrap_or(position);
             // Disk checkpoints contain published prompts, never an encoder cut.
             ensure!(progress.decoder == position, "stale V4.1 prompt decoder");
             ensure!(
-                position != 0
-                    && position < prompt.len()
+                shared != 0
+                    && shared <= position
+                    && shared < prompt.len()
                     && ledger
                         .chunks_exact(5)
+                        .take(shared)
                         .zip(prompt)
                         .all(|(row, token)| row[4] == 0 && row[..4] == token.to_le_bytes()),
                 "incompatible Flash-1017 text ledger"
@@ -251,7 +259,11 @@ impl<'a> Decoded<'a> {
         })
     }
 
-    pub(super) fn install(self, cache: &mut Cache) -> Result<()> {
+    pub(super) fn position(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub(super) fn install(self, cache: &mut Cache, points: Vec<Point>) -> Result<()> {
         let Self {
             tokens,
             images,
@@ -262,6 +274,7 @@ impl<'a> Decoded<'a> {
         let position = tokens.len();
         cache.poisoned = true;
         cache.anchors.clear();
+        cache.points = points;
         cache.storage.sections_mut(position, true, |kind, dst| {
             ensure!(
                 take(&mut sections, 13)? == header(kind, dst.len())?,
@@ -277,4 +290,125 @@ impl<'a> Decoded<'a> {
         cache.poisoned = false;
         Ok(())
     }
+
+    /// Install only the state at a saved point inside the prompt.
+    pub(super) fn install_point(
+        self,
+        cache: &mut Cache,
+        mut points: Vec<Point>,
+        position: usize,
+    ) -> Result<()> {
+        let Self { mut tokens, mut images, mut sections, .. } = self;
+        ensure!(position <= tokens.len(), "V4.1 restore point past its prompt");
+        points.retain(|p| p.position <= position);
+        tokens.truncate(position);
+        images.truncate(position);
+        cache.install(tokens, images, points, |kind, dst| loop {
+            let head = take(&mut sections, 13)?;
+            let size = usize::try_from(u64::from_le_bytes(head[5..].try_into()?))?;
+            let rows = take(&mut sections, size)?;
+            if head[..5] == header(kind, size)?[..5] {
+                dst.copy_from_slice(rows.get(..dst.len()).context("short V4.1 section")?);
+                return Ok(());
+            }
+        })
+    }
+}
+
+/// Points follow the image: each position and its windows, a digest that also
+/// covers the image's own, and the length of all of it.
+pub(super) fn write_points<'a>(
+    mut out: impl Write,
+    points: impl Iterator<Item = &'a Point>,
+    image: &[u8; 32],
+) -> Result<()> {
+    let mut hash = Sha256::new();
+    hash.update(image);
+    let mut size = 32u64;
+    for point in points {
+        for part in [
+            &u32::try_from(point.position)?.to_le_bytes()[..],
+            &u32::try_from(point.windows.len())?.to_le_bytes()[..],
+            &point.windows[..],
+        ] {
+            out.write_all(part)?;
+            hash.update(part);
+            size += part.len() as u64;
+        }
+    }
+    out.write_all(&hash.finalize())?;
+    out.write_all(&size.to_le_bytes())?;
+    Ok(())
+}
+
+/// The image and the points after it.
+pub(super) fn split_points(file: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (rest, size) = file.split_last_chunk::<8>().context("truncated V4.1 points")?;
+    let size = usize::try_from(u64::from_le_bytes(*size))?;
+    let at = rest.len().checked_sub(size).context("truncated V4.1 points")?;
+    Ok(rest.split_at(at))
+}
+
+fn each_point<'a>(
+    mut input: &'a [u8],
+    mut visit: impl FnMut(usize, &'a [u8]),
+) -> Result<()> {
+    while !input.is_empty() {
+        let (position, size) = (number(&mut input)?, number(&mut input)?);
+        visit(position, take(&mut input, size)?);
+    }
+    Ok(())
+}
+
+/// The points of a prompt of `position` tokens, whose image has been checked.
+pub(super) fn read_points(
+    block: &[u8],
+    image: &[u8],
+    plan: &Plan,
+    position: usize,
+) -> Result<Vec<Point>> {
+    let (body, digest) = block.split_last_chunk::<32>().context("truncated V4.1 points")?;
+    let mut hash = Sha256::new();
+    hash.update(image.last_chunk::<32>().context("truncated V4.1 anchor")?);
+    hash.update(body);
+    ensure!(hash.finalize()[..] == digest[..], "V4.1 points checksum mismatch");
+    let mut points: Vec<Point> = Vec::new();
+    let mut valid = true;
+    each_point(body, |at, windows| {
+        valid &= at % SPACING == 0
+            && at > points.last().map_or(0, |p| p.position)
+            && at <= position
+            && windows.len() == plan.point_bytes();
+        if valid {
+            points.push(Point { position: at, windows: windows.into() });
+        }
+    })?;
+    ensure!(valid, "invalid V4.1 restore point");
+    Ok(points)
+}
+
+/// The deepest saved point that a changed text prompt shares, or zero.
+pub(super) fn changed_depth(
+    image: &[u8],
+    points: &[u8],
+    scope: &[u8],
+    input: &[u32],
+) -> Result<usize> {
+    let mut image = image;
+    // Scope, contract, model and context come before the position; the two
+    // cursors come after it.
+    ensure!(take(&mut image, scope.len())? == scope, "foreign V4.1 prompt controls");
+    take(&mut image, 8 + 32 + 4)?;
+    let position = number(&mut image)?;
+    take(&mut image, 8)?;
+    let ledger = take(&mut image, position.checked_mul(5).context("ledger overflow")?)?;
+    let shared = ledger
+        .chunks_exact(5)
+        .zip(input)
+        .take_while(|(row, token)| row[4] == 0 && row[..4] == token.to_le_bytes())
+        .count();
+    let mut positions = Vec::new();
+    let body = points.get(..points.len().saturating_sub(32)).unwrap_or(&[]);
+    each_point(body, |position, _| positions.push(position))?;
+    Ok(deepest(positions.into_iter(), shared, input.len()))
 }

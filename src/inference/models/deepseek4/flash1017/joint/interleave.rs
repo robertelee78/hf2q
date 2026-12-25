@@ -145,6 +145,7 @@ impl Flash1017 {
                 "ineligible prefill slice"
             );
             cache.prepare_cut(device, rows, (remaining == 0).then_some(split))?;
+            cache.prepare_points(device, rows, Some(split));
             let seed = if step == Step::Replay {
                 Some(draft::Seed::prepare(
                     device, draft, cache, slot, step, rows, true, false, None,

@@ -30,7 +30,10 @@ use crate::convert::quant_selector::Deepseek41Profile;
 use crate::core::provenance;
 use crate::inference::gguf_storage;
 use crate::inference::models::deepseek4::{
-    cache::flash1017::prefix::{Execution, PrefixSession},
+    cache::flash1017::{
+        prefix::{Execution, PrefixSession},
+        storage::points,
+    },
     resource_admission::{CapacitySnapshot, ResourcePlan, ScratchBasis, SharedKvPlan},
     Deepseek4Config, ARCH_DEEPSEEK41,
 };
@@ -338,6 +341,9 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
+        if prepared.points {
+            session.keep_points(points::BUDGET)?;
+        }
         if plan.scratch_basis == (ScratchBasis::Flash1214Served { wide: true }) {
             session.bind_wide_solo()?;
         }

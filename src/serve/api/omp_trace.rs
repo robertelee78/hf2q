@@ -134,6 +134,7 @@ pub(super) fn action(
         PrefixSource::Live => "live",
         PrefixSource::Recovery
         | PrefixSource::EncoderCut
+        | PrefixSource::Point
         | PrefixSource::Prompt
         | PrefixSource::Kept
         | PrefixSource::Shared

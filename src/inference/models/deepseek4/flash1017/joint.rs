@@ -184,6 +184,25 @@ impl Flash1017 {
         Ok(())
     }
 
+    /// One slot to copy from and another to copy to.
+    pub(crate) fn cache_pair(&mut self, from: usize, to: usize) -> Result<(&Cache, &mut Cache)> {
+        let lanes = self.extra_slots.iter_mut().map(|lane| &mut lane.cache);
+        let (mut source, mut target) = (None, None);
+        for (slot, cache) in std::iter::once(&mut self.cache).chain(lanes).enumerate() {
+            if slot == from {
+                source = Some(&*cache);
+            } else if slot == to {
+                target = Some(cache);
+            }
+        }
+        source.zip(target).context("Flash-1017 slot is not provisioned")
+    }
+
+    /// Every provisioned slot, in order.
+    pub(crate) fn caches(&self) -> impl Iterator<Item = &Cache> {
+        std::iter::once(&self.cache).chain(self.extra_slots.iter().map(|lane| &lane.cache))
+    }
+
     pub(crate) fn cache_at(&mut self, slot: usize) -> Result<&mut Cache> {
         if slot == 0 {
             return Ok(&mut self.cache);
@@ -460,6 +479,12 @@ impl Flash1017 {
                 rows,
                 self.served.as_ref().filter(|_| capture).map(|s| s.split),
             )?;
+            let reads = matches!(intent, Intent::Prompt { .. }) && images.is_empty();
+            cache.prepare_points(
+                device,
+                rows,
+                self.served.as_ref().filter(|_| reads).map(|s| s.split),
+            );
             tracing::debug!(
                 slot,
                 start,

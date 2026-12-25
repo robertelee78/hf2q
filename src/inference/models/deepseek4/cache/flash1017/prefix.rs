@@ -3,9 +3,9 @@
 //! well as a recovery point inside or before the assistant header. Neither is a
 //! speculative checkpoint or an HTTP admission path.
 
-pub(crate) mod shelf;
 pub(crate) mod cohort;
 mod disk;
+pub(crate) mod resume;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +19,8 @@ use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
 use crate::inference::vision::PromptPictures;
+use super::storage::points::OPENING_BYTES;
+use resume::Conversations;
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
 // At most Assistant + thinking delimiter + action, plus one plain BPE
@@ -75,6 +77,8 @@ pub enum PrefixSource {
     Kept,
     Recovery,
     EncoderCut,
+    /// A restore point inside an earlier prompt of this slot.
+    Point,
     Disk,
     /// Copied from another conversation with the same opening.
     Shared,
@@ -131,15 +135,13 @@ struct Turn {
 }
 
 const KEPT: usize = 2;
-// A restored encoder-only state must still replay one full decoder span.
-const WINDOW_REPLAY: usize = 512;
 
 impl Turn {
     fn suspend(previous: Option<Self>, source: PrefixSource) -> Option<Self> {
         let turn = previous?;
         let mut kept = turn.kept;
         let prompt = match source {
-            PrefixSource::Live | PrefixSource::Prompt => turn.prompt,
+            PrefixSource::Live | PrefixSource::Prompt | PrefixSource::Point => turn.prompt,
             // Resume dropped every later boundary; the last one was restored.
             PrefixSource::Kept => {
                 let restored = kept.pop()?;
@@ -156,6 +158,19 @@ impl Turn {
             key: turn.key,
             restore_only: true,
             prompt,
+            recovery: None,
+            kept,
+        })
+    }
+
+    /// Continue from a restore point. It has no decoder rows, so it is only a
+    /// rollback anchor until the next prompt commits.
+    fn rewind(cache: &mut Cache, key: Key, mut kept: Vec<Snapshot>, position: usize) -> Result<Self> {
+        kept.retain(|k| k.position <= position);
+        Ok(Self {
+            key,
+            restore_only: true,
+            prompt: cache.rewind(position)?,
             recovery: None,
             kept,
         })
@@ -286,7 +301,7 @@ impl Turn {
                 }
                 cache.restore(anchor)?;
             }
-            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => unreachable!(),
+            PrefixSource::Point | PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => unreachable!(),
         }
         // Anything past the restored cursor is about to be overwritten.
         self.kept.retain(|k| k.position <= position);
@@ -303,6 +318,8 @@ impl Cache {
         // unpublished ring bytes. Append-only sections are hidden at zero.
         self.poisoned = true;
         self.anchors.clear();
+        self.points.clear();
+        self.storage.captures.clear();
         self.storage.sections_mut(0, false, |_, bytes| {
             bytes.fill(0);
             Ok(())
@@ -322,24 +339,35 @@ impl Cache {
 pub struct PrefixSession {
     model: Flash1017,
     max_rows: usize,
-    turn: Option<Turn>,
-    store: Option<disk::Store>,
+    kept: Conversations,
 }
 
 impl PrefixSession {
     pub(crate) fn enable_persistence(&mut self, root: &Path, budget: u64) -> Result<()> {
-        self.store = Some(disk::Store::open(root, budget)?);
+        self.kept.store = Some(disk::Store::open(root, budget)?);
         Ok(())
     }
 
     pub(crate) fn persistent(&self) -> bool {
-        self.store.is_some()
+        self.kept.store.is_some()
     }
 
     pub(crate) fn save_prompt(&mut self) -> Result<()> {
-        if let (Some(store), Some(turn)) = (&mut self.store, &self.turn) {
+        if let (Some(store), Some(turn)) = (&mut self.kept.store, &self.kept.slots[0].turn) {
             let schedule = disk::Schedule::Serial { rows: self.max_rows };
             store.save(self.model.cache(), turn, schedule)?;
+        }
+        Ok(())
+    }
+
+    /// Allow `bytes` for restore points and openings.
+    pub(crate) fn keep_points(&mut self, bytes: usize) -> Result<()> {
+        let count = self.slot_count();
+        // A new opening is copied before the one it replaces is dropped.
+        let openings = (resume::OPENINGS + 1) * OPENING_BYTES;
+        let each = bytes.saturating_sub(openings) / count;
+        for slot in 0..count {
+            self.model.cache_at(slot)?.keep_points(each);
         }
         Ok(())
     }
@@ -394,8 +422,7 @@ impl PrefixSession {
             Self {
                 model,
                 max_rows,
-                turn: None,
-                store: None,
+                kept: Conversations::new(),
             },
             draft,
         ))
@@ -403,7 +430,7 @@ impl PrefixSession {
 
     pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
         ensure!(
-            self.turn.as_ref().is_some_and(|turn| !turn.restore_only),
+            self.kept.slots[0].turn.as_ref().is_some_and(|turn| !turn.restore_only),
             "Flash-1017 decode without a committed prompt"
         );
         Ok(&mut self.model)
@@ -424,7 +451,7 @@ impl PrefixSession {
     }
 
     pub(crate) fn reset(&mut self) -> Result<()> {
-        self.turn = None;
+        self.kept.forget();
         self.model.cache().reset_text_slot()
     }
 
@@ -453,30 +480,9 @@ impl PrefixSession {
         );
         let key = Key::new(cache, options, pictures);
         // Never publish partial prefill, including a stale CED decoder.
-        let mut previous = self.turn.take();
-        let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key.same_model(&key));
-        let memory = match &mut previous {
-            Some(turn) => turn.resume(cache, input, &key)?,
-            None => None,
-        };
         let schedule = disk::Schedule::Serial { rows: self.max_rows };
-        let source = match (memory, disk, &self.store) {
-            (None, Some(path), _) if disk_allowed => {
-                disk::resume(cache, path, input, &key, schedule)?
-            }
-            (None, None, Some(store)) if disk_allowed => {
-                store.resume(cache, input, &key, schedule)?
-            }
-            _ => memory,
-        };
-        let source = match source {
-            Some(hit) => hit,
-            None => {
-                cache.reset_text_slot()?;
-                PrefixSource::Cold
-            }
-        };
-        self.turn = Turn::suspend(previous, source);
+        let source = self.kept.resume(&mut self.model, 0, input, &key, schedule, disk)?;
+        let cache = self.model.cache();
         let cached_tokens = cache.position();
         let served = cache.identity.replay == super::identity::ReplayPolicy::CedLastWindow;
         let split = recovery_split(served, input.len(), cached_tokens);
@@ -492,7 +498,7 @@ impl PrefixSession {
             forward(&mut self.model, &input[cursor..end], split - end, &mut scratch)?;
             cursor = end;
         }
-        let recovery = Turn::checkpoint(self.model.cache(), &self.turn)?;
+        let recovery = Turn::checkpoint(self.model.cache(), &self.kept.slots[0].turn)?;
         let mut tail = input[split..].chunks(self.max_rows);
         let last = tail
             .next_back()
@@ -503,7 +509,7 @@ impl PrefixSession {
         }
         let logits = forward(&mut self.model, last, 0, &mut scratch)?
             .context("missing V4.1 final prompt row")?;
-        Turn::publish(&mut self.turn, self.model.cache(), key, recovery)?;
+        Turn::publish(&mut self.kept.slots[0].turn, self.model.cache(), key, recovery)?;
         Ok(Prefill {
             source,
             cached_tokens,
@@ -525,6 +531,7 @@ impl PrefixSession {
     /// directory. Persist the *prompt*, not mutable or re-tokenized output.
     pub fn persist(&mut self, path: &Path) -> Result<()> {
         let turn = self
+            .kept.slots[0]
             .turn
             .as_ref()
             .filter(|turn| !turn.restore_only)
