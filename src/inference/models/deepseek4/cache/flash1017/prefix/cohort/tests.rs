@@ -46,7 +46,7 @@ fn trained_prefill_recovers_across_changing_neighbours() -> Result<()> {
     let mut cohort = Cohort::new(session)?;
     // This test compares schedules from fixed starts.
     for slot in 0..4 {
-        cohort.model.cache_at(slot)?.keep_points(0);
+        cohort.model.cache_at(slot)?.keep_points(0, 0);
     }
     let chat = EncodeOptions::new(ThinkingMode::Chat);
     // Two prefills, then one neighbour decoding, then just one long
@@ -187,7 +187,7 @@ fn trained_wide_solo_resumes_after_join_and_cancellation() -> Result<()> {
     let mut cohort = Cohort::new(session)?;
     // This test compares schedules from fixed starts.
     for slot in 0..4 {
-        cohort.model.cache_at(slot)?.keep_points(0);
+        cohort.model.cache_at(slot)?.keep_points(0, 0);
     }
     assert_eq!((cohort.max_rows(), cohort.lane_rows()), (2048, 512));
     let chat = EncodeOptions::new(ThinkingMode::Chat);

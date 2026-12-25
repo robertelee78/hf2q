@@ -19,7 +19,7 @@ use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
 use crate::inference::vision::PromptPictures;
-use super::storage::points::OPENING_BYTES;
+use super::storage::points::{opening, OPENING_TOKEN_BYTES};
 use resume::Conversations;
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
@@ -361,10 +361,10 @@ impl PrefixSession {
     pub(crate) fn keep_points(&mut self, bytes: usize) -> Result<()> {
         let count = self.slot_count();
         // A new opening is copied before the one it replaces is dropped.
-        let openings = (resume::OPENINGS + 1) * OPENING_BYTES;
+        let openings = (resume::OPENINGS + 1) * opening(count) * OPENING_TOKEN_BYTES;
         let each = bytes.saturating_sub(openings) / count;
         for slot in 0..count {
-            self.model.cache_at(slot)?.keep_points(each);
+            self.model.cache_at(slot)?.keep_points(each, opening(count));
         }
         Ok(())
     }

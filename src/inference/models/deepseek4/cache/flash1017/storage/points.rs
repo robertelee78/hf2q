@@ -14,10 +14,13 @@ const _: () = assert!(SPACING % WINDOW == 0 && SPACING % 2 == 0);
 /// All slots' points and the saved openings. Charged by model admission.
 pub(crate) const BUDGET: usize = 1 << 30;
 /// Clients start every conversation with the same system prompt and tools.
-/// Points up to here are never dropped for newer ones.
-pub(crate) const OPENING: usize = 32_768;
-/// An upper bound for one [`Opening`] with its points.
-pub(crate) const OPENING_BYTES: usize = 150 << 20;
+/// Points up to here are never dropped for newer ones. Four slots leave less
+/// room for the points of each.
+pub(crate) const fn opening(slots: usize) -> usize {
+    if slots < 4 { 40_960 } else { 32_768 }
+}
+/// An upper bound for each token of an [`Opening`] with its points.
+pub(crate) const OPENING_TOKEN_BYTES: usize = 4800;
 
 #[derive(Clone)]
 pub(crate) struct Point {
@@ -54,7 +57,8 @@ impl Opening {
 }
 
 impl Cache {
-    pub(crate) fn keep_points(&mut self, bytes: usize) {
+    pub(crate) fn keep_points(&mut self, bytes: usize, opening: usize) {
+        self.opening = opening;
         self.point_limit = bytes / self.plan().point_bytes().max(1);
     }
 
@@ -93,7 +97,7 @@ impl Cache {
                 windows: bytemuck::cast_slice(windows).into(),
             });
             if self.points.len() > self.point_limit {
-                let oldest = self.points.partition_point(|p| p.position <= OPENING);
+                let oldest = self.points.partition_point(|p| p.position <= self.opening);
                 self.points.remove(oldest.min(self.points.len() - 1));
             }
         }
@@ -158,7 +162,7 @@ impl Cache {
 
     /// How far this slot's restore points reach into its opening.
     pub(crate) fn opening_depth(&self) -> usize {
-        self.points.iter().map(|p| p.position).filter(|&n| n <= OPENING).max().unwrap_or(0)
+        self.points.iter().map(|p| p.position).filter(|&n| n <= self.opening).max().unwrap_or(0)
     }
 
     /// The deepest state of this slot that is still an opening.

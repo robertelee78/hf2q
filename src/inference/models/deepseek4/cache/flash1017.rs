@@ -59,6 +59,8 @@ pub struct Cache {
     // In position order, and never past the ledger.
     points: Vec<Point>,
     point_limit: usize,
+    /// How deep the points of an opening reach.
+    opening: usize,
 }
 
 /// All fallible host work precedes the first GPU write. A cohort prepares
@@ -219,6 +221,7 @@ impl Cache {
             anchors: Vec::new(),
             points: Vec::new(),
             point_limit: 0,
+            opening: 0,
         })
     }
 
