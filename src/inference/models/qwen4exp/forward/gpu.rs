@@ -46,7 +46,13 @@ pub(super) struct Gpu<'d> {
 
 /// The kernels of step.metal, with the threads of a threadgroup. They do several
 /// steps for few rows at once and were measured on GPUs with matrix units only.
-const JOINED: &[(&str, u64)] = &[("q4_delta", 1024)];
+const JOINED: &[(&str, u64)] = &[
+    ("q4_delta", 1024),
+    ("q4_down_q8", 256),
+    ("q4_down_bf16", 256),
+    ("q4_up_q8", 256),
+    ("q4_up_bf16", 256),
+];
 
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
@@ -58,7 +64,9 @@ impl<'d> Gpu<'d> {
         let missing = JOINED.iter().filter(|_| tensor).find(|&&(name, threads)| {
             registry.register_source(name, STEPS);
             let kernel = registry.get_pipeline(name, device.metal_device());
-            !kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= threads)
+            !kernel.is_ok_and(|p| {
+                p.max_total_threads_per_threadgroup() >= threads && p.thread_execution_width() == 32
+            })
         });
         if let Some((name, _)) = missing {
             tracing::warn!("Qwen4 writes more slowly: this GPU cannot run {name}");

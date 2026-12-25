@@ -274,9 +274,54 @@ impl Run<'_, '_, '_> {
 
     /// Collapse the streams into "mixed" through one hyper-connection.
     pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams) -> Result<()> {
-        self.settle(x, Some(&w.get(keys[0])?.data))?;
         let (s, rows) = (self.s, self.rows);
-        let down = w.get(keys[1])?;
+        let [norm, down, up] = [w.get(keys[0])?, w.get(keys[1])?, w.get(keys[2])?];
+        let kernels = match (down.ty, up.ty) {
+            _ if rows > SMALL || !self.pass.joined() => None,
+            (GgmlType::Q8_0, GgmlType::Q8_0) => Some(("q4_down_q8", "q4_up_q8")),
+            (GgmlType::Q8_0, GgmlType::BF16) => Some(("q4_down_q8", "q4_up_bf16")),
+            (GgmlType::BF16, GgmlType::Q8_0) => Some(("q4_down_bf16", "q4_up_q8")),
+            (GgmlType::BF16, GgmlType::BF16) => Some(("q4_down_bf16", "q4_up_bf16")),
+            _ => None,
+        };
+        if let Some((first, second)) = kernels {
+            let to = x.other();
+            self.pass.barrier();
+            self.pass.run(
+                first,
+                [rows, down.rows, usize::from(x.pending), 0],
+                &[
+                    (1, &down.data, 0),
+                    (2, &s.b[x.at], 0),
+                    (3, &s.b["coeff"], 0),
+                    (4, &s.b["branch"], 0),
+                    (5, &norm.data, 0),
+                    (6, &s.b[to], 0),
+                    (7, &s.b["norm"], 0),
+                    (8, &s.b["down"], 0),
+                ],
+                Size::Groups(down.rows.div_ceil(8), 4 * rows, 256),
+            )?;
+            if x.pending {
+                *x = Streams { at: to, pending: false };
+            }
+            self.pass.barrier();
+            self.pass.run(
+                second,
+                [rows, down.rows, 0, 0],
+                &[
+                    (1, &up.data, 0),
+                    (2, &s.b["down"], 0),
+                    (3, &s.b["norm"], 0),
+                    (4, &s.b["coeff"], 0),
+                    (5, &s.b["mixed"], 0),
+                ],
+                Size::Groups(128, rows, 256),
+            )?;
+            self.pass.barrier();
+            return Ok(());
+        }
+        self.settle(x, Some(&norm.data))?;
         // One product per stream, at the same time. A single product of 8192
         // inputs keeps only a few cores busy.
         for stream in 0..4 {
@@ -295,7 +340,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(down.rows, rows, 32),
         )?;
         self.pass.barrier();
-        self.pass.lin(w.get(keys[2])?, &s.b["low"], &s.b["up"], rows)?;
+        self.pass.lin(up, &s.b["low"], &s.b["up"], rows)?;
         self.pass.barrier();
         self.pass.run(
             "q4_mix",
