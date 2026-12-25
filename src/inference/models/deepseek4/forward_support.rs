@@ -353,6 +353,32 @@ pub(super) fn alloc_persistent(
         .with_context(|| format!("allocate persistent DeepSeek-V4 {label}"))
 }
 
+/// A buffer whose producer writes every element before anything reads it, so
+/// neither an old content nor a fresh one needs clearing. `previous` must be
+/// settled: no GPU work may still use it. It may be larger; the result ends
+/// where the new shape does, so no reader can reach rows left behind it.
+pub(super) fn alloc_overwritten(
+    device: &MlxDevice,
+    previous: Option<MlxBuffer>,
+    dtype: DType,
+    shape: Vec<usize>,
+    label: &str,
+) -> Result<MlxBuffer> {
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))
+        .with_context(|| format!("DeepSeek-V4 {label} shape overflow"))?;
+    if let Some(old) = previous.filter(|b| b.dtype() == dtype && b.element_count() >= elements) {
+        return Ok(old.slice_view(0, elements).with_shape(shape)?);
+    }
+    let bytes = elements
+        .checked_mul(dtype.size_of())
+        .with_context(|| format!("DeepSeek-V4 {label} byte size overflow"))?;
+    // SAFETY: the caller's producer covers the whole shape.
+    unsafe { device.alloc_buffer_for_overwrite(bytes, dtype, shape) }
+        .with_context(|| format!("allocate DeepSeek-V4 {label}"))
+}
+
 pub(super) fn rms_params(
     device: &MlxDevice,
     epsilon: f32,
