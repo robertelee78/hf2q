@@ -2649,7 +2649,7 @@ Acceptance:
 
 Repository ownership: hf2q.
 
-Validation: Hardware qualification closure. The [2026-12-25 M5 Max receipt](../research/adr066-m1-ista-max-2026-12-25.md) records both peers' unchanged-set load refusals as a Path B candidate, not an accepted memory or speed result.
+Validation: Hardware qualification closure. The [2026-12-25 M5 Max receipt](../research/adr066-m1-ista-max-2026-12-25.md) records Path A measurements with official llama.cpp b13708 and `--ple`; the B2 pin `74bca395` and mlx-serve 26.12.6 refuse for the recorded reasons. Capacity-only starts are distinguished from the genuinely filled 128K recall request. Independent acceptance remains required.
 
 Predecessors: B5.
 
