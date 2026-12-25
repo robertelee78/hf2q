@@ -363,7 +363,8 @@ also meet the owner's four limits in section 5.
 | `q4_k_m`, first recipe | 0 of 100 | 0 of 100 | 0 of 100 | 0 of 300 |
 | Lossless | 0 of 87 | 0 of 100 | 0 of 100 | 0 of 287 |
 
-- `q4_k_m` passes. It still calls a tool in about 3 of 100 such openings, and the
+- `q4_k_m` passes with fewer tool calls than Unsloth's file. The part of the rule about
+  an excess within chance was not used, and it is not part of the owner's rule. It still calls a tool in about 3 of 100 such openings, and the
   lossless file in none.
 - The hf2q run of the lossless file ended at its time limit after 87 openings.
 - The first recipe does better here, but it misses three of the four loss limits. It is
@@ -380,7 +381,9 @@ also meet the owner's four limits in section 5.
 
 **Which hf2q ran the openings.** The second test used diagnosis builds, not the binary of
 the release check. They have extra code that is switched on by environment variables. In
-these runs only `Q4DIAG_LOGITS` was set, which writes down the 40 best first tokens.
+the runs of this table only `Q4DIAG_LOGITS` was set, which writes down the 40 best first
+tokens. The exploratory run of 73 openings, with the build of the second line, also had
+`Q4DIAG_SMALL=lxa`, which reads products, experts and attention row by row.
 
 | Result | Diagnosis build of | SHA-256 |
 |---|---|---|
