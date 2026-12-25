@@ -149,6 +149,14 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
+    /// Whether one of the matrices that read a buffer will cut its rows, so
+    /// that they have to be rounded first; see "fit" in graph.metal. mlx-native
+    /// keeps Q5_0 off the matrix units, and the F32 product does not cut.
+    pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
+        let cuts = readers.iter().any(|w| !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
+        usize::from(self.gpu.tensor && rows > SMALL && cuts)
+    }
+
     pub fn joined(&self) -> bool {
         self.gpu.joined
     }

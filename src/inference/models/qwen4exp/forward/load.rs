@@ -70,6 +70,11 @@ impl Block {
             .get(key)
             .with_context(|| format!("missing Qwen4 weight {key}"))
     }
+
+    pub fn all<const N: usize>(&self, keys: [&str; N]) -> Result<[&Lin; N]> {
+        let found = keys.iter().map(|key| self.get(key)).collect::<Result<Vec<_>>>()?;
+        Ok(std::array::from_fn(|i| found[i]))
+    }
 }
 
 /// Vectors are read by the graph's own kernels, which take F32.
