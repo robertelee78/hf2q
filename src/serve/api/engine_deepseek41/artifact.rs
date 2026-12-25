@@ -98,6 +98,8 @@ struct Shape {
     stored_dense: bool,
     /// Restore points for changed prompts. Given up before anything else.
     points: bool,
+    /// Read long prompts in pieces of up to 8192 tokens. Given up next.
+    wide: bool,
 }
 
 pub(crate) struct Fit {
@@ -167,8 +169,8 @@ impl Prepared {
         for &(draft, stored_dense) in &modes {
             for &slots in &slots {
                 for &context in std::iter::once(&asked).chain(&long) {
-                    for points in [true, false] {
-                        shapes.push(Shape { context, slots, draft, stored_dense, points });
+                    for (points, wide) in self.extras(context) {
+                        shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
                     }
                 }
             }
@@ -176,12 +178,20 @@ impl Prepared {
         let slots = *slots.last().expect("the requested slots");
         for context in short {
             for &(draft, stored_dense) in &modes {
-                for points in [true, false] {
-                    shapes.push(Shape { context, slots, draft, stored_dense, points });
+                for (points, wide) in self.extras(context) {
+                    shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
                 }
             }
         }
         shapes
+    }
+
+    /// Restore points and wide reading, in the order they are given up.
+    fn extras(&self, context: u32) -> impl Iterator<Item = (bool, bool)> {
+        let wide = self.gpu.wide && self.graft.is_none() && g6::retained() && context >= 8192;
+        [(true, true), (false, true), (true, false), (false, false)]
+            .into_iter()
+            .filter(move |extra| wide || !extra.1)
     }
 
     /// One authority for `info` and the loader: settle on the first shape that
@@ -249,16 +259,19 @@ impl Prepared {
             self.vision = Some(projector);
             let mut seeing = None;
             // Images come before restore points when both do not fit.
-            for points in [shape.points, false] {
-                let plan = self.plan(gguf, Shape { points, ..shape }, glp)?;
+            for (points, wide) in self.extras(shape.context) {
+                if (points && !shape.points) || (wide && !shape.wide) {
+                    continue;
+                }
+                let plan = self.plan(gguf, Shape { points, wide, ..shape }, glp)?;
                 let weights = plan.weight_commitment_bytes()?;
                 if want.pool_budget.is_none_or(|budget| weights <= budget) && admit(&plan).is_ok() {
-                    seeing = Some((points, plan));
+                    seeing = Some((points, wide, plan));
                     break;
                 }
             }
-            if let Some((points, with_images)) = seeing {
-                (shape.points, plan) = (points, with_images);
+            if let Some((points, wide, with_images)) = seeing {
+                (shape.points, shape.wide, plan) = (points, wide, with_images);
             } else {
                 self.vision = None;
                 self.images_off = Some(format!(
@@ -338,9 +351,7 @@ impl Prepared {
             loading = loading.checked_add(u64::try_from(load)?).context("copied weights overflow")?;
         }
         if served && self.cfg.num_hidden_layers == 40 {
-            // Grouped prompts of 8192 rows are fitted to four slots.
-            let wide = self.gpu.wide && self.graft.is_none() && g6::retained()
-                && shape.slots == 4 && plan.envelope.prefill_rows == 2048 && shape.context >= 8192;
+            let wide = shape.wide && plan.envelope.prefill_rows == 2048;
             g6::plan(&mut plan, &self.cfg, wide, loading)?;
         }
         if let Some(vision) = &self.vision {

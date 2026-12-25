@@ -22469,25 +22469,20 @@ fn worker_run(
         "hf2q-engine worker thread started"
     );
 
-    // One Flash slot uses the serial route, which reads the Engram table
-    // ahead. Several slots need independent cache and sampler ownership.
-    let flash = matches!(&loaded, LoadedModel::Deepseek41(_));
     if let EngineMode::SlotAware { max_slots } = mode {
-        if !flash || max_slots > 1 {
-            worker_run_slot_aware(
-                loaded,
-                rx,
-                registration,
-                max_slots,
-                queue_capacity,
-                scheduler_stats_snapshot,
-                per_slot_kv_budget_bytes,
-                kv_bytes_per_token,
-                kv_fixed_bytes_per_slot,
-                supervisor,
-            );
-            return;
-        }
+        worker_run_slot_aware(
+            loaded,
+            rx,
+            registration,
+            max_slots,
+            queue_capacity,
+            scheduler_stats_snapshot,
+            per_slot_kv_budget_bytes,
+            kv_bytes_per_token,
+            kv_fixed_bytes_per_slot,
+            supervisor,
+        );
+        return;
     }
 
     // Per dossier §2.9 / §2.8: the `Scheduler` trait surface

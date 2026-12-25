@@ -139,7 +139,7 @@ impl Flash1017 {
         self.grouped_encode_enabled().then_some(rows)
     }
 
-    // Called only after all four arenas have their measured physical capacity.
+    // Called only after every arena has its measured physical capacity.
     // Keep the normal lane budget for Last, verification and neighbours.
     pub(in super::super) fn bind_wide_solo(&mut self) -> Result<usize> {
         ensure!(self.max_rows == 8192, "unprovisioned wide solo arena");
@@ -150,7 +150,6 @@ impl Flash1017 {
 
     fn grouped_encode_enabled(&self) -> bool {
         self.max_rows == 2048
-            && self.slot_count() == MAX_SLOTS
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
