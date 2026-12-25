@@ -124,6 +124,10 @@ impl Half<'_> {
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
+        if row.tiles && w.project_tile(e, r, d, "attn_output.weight", &gated, &row.raw[2])? {
+            e.memory_barrier();
+            return Ok(());
+        }
         w.project_output(e, r, d, &gated, &row.raw[2])?;
         Ok(())
     }

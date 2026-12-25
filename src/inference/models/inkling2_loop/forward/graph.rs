@@ -14,10 +14,7 @@ use crate::arch::entries::inkling2_loop::TAPS;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::{
     metal::{ComputePipelineState, MTLSize},
-    ops::{
-        encode_helpers::{as_bytes, KernelArg},
-        flash_attn_prefill_tensor::flash_attn_prefill_tensor_available,
-    },
+    ops::encode_helpers::{as_bytes, KernelArg},
     CommandEncoder,
 };
 
@@ -143,7 +140,7 @@ fn dispatch<P: bytemuck::Pod>(
 }
 
 /// The global attention on the GPU's tensor units, for a host that has them.
-fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Result<Option<ComputePipelineState>> {
+fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState> {
     const NAME: &str = "inkling_graph_history";
     const HISTORY_SHADER: &str = concat!(
         "#include <metal_stdlib>\n#include <metal_tensor>\n",
@@ -152,10 +149,10 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Result<Option<ComputePipeli
         include_str!("history.metal"),
     );
     const _: () = assert!(ROWS <= BLOCK);
-    if !flash_attn_prefill_tensor_available(r, d, 256)? {
-        return Ok(None);
-    }
-    let build = |r: &mut KernelRegistry| -> Result<ComputePipelineState> {
+    let build = |r: &mut KernelRegistry| -> Result<Option<ComputePipelineState>> {
+        if !wide::tensor_units(r, d) {
+            return Ok(None);
+        }
         r.try_register_source(NAME, HISTORY_SHADER)?;
         let kernel = r.get_pipeline(NAME, d.metal_device())?;
         ensure!(
@@ -165,17 +162,15 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Result<Option<ComputePipeli
                     <= d.metal_device().max_threadgroup_memory_length(),
             "{NAME} does not fit this GPU"
         );
-        Ok(kernel.clone())
+        Ok(Some(kernel.clone()))
     };
-    match build(r) {
-        Ok(kernel) => Ok(Some(kernel)),
-        Err(error) => {
-            eprintln!(
-                "Inkling: long conversations are written slowly here, the fast kernel does not build: {error:#}"
-            );
-            Ok(None)
-        }
-    }
+    build(r).unwrap_or_else(|error| {
+        eprintln!(
+            "Inkling: long conversations are written slowly here, the fast kernel does not build: {}",
+            wide::reason(&error)
+        );
+        None
+    })
 }
 
 #[repr(C)]
@@ -318,7 +313,7 @@ impl Graph {
         Ok(Self {
             rows,
             kernels,
-            history: history(d, r)?,
+            history: history(d, r),
             planes: (0..PLANES)
                 .map(|_| f(&[rows, WIDTH]))
                 .collect::<Result<_>>()?,
@@ -652,7 +647,7 @@ impl Graph {
             to.copy_from_slice(from);
         }
         if self.experts[n - 1].is_none() {
-            self.experts[n - 1] = Some(moe::Scratch::allocate(d, n)?);
+            self.experts[n - 1] = Some(moe::Scratch::allocate(d, n, false)?);
         }
         let mut experts = self.experts[n - 1].take().unwrap();
         let result = self.encode(r, d, bank, lanes, rows, &mut experts, stop);

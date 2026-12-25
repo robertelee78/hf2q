@@ -359,7 +359,7 @@ impl Cohort {
         pending: &Pending,
         prompt: &mut Prompt,
         span: Range<usize>,
-        draft: &Draft,
+        draft: Option<&Draft>,
     ) -> Result<Vec<Option<MlxBuffer>>> {
         ensure!(
             pending.slot == slot

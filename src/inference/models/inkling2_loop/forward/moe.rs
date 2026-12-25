@@ -8,17 +8,20 @@ pub(super) struct Scratch {
     mx: Option<experts::Workspace>,
     public: Option<experts::public::Workspace>,
     rows: usize,
+    tiles: bool,
     status: MlxBuffer,
 }
 
 impl Scratch {
-    pub(super) fn allocate(device: &MlxDevice, rows: usize) -> Result<Self> {
+    /// `tiles`: a prompt tile of a host that runs the tile kernels.
+    pub(super) fn allocate(device: &MlxDevice, rows: usize, tiles: bool) -> Result<Self> {
         u32::try_from(rows)?;
         Ok(Self {
             nv: None,
             mx: None,
             public: None,
             rows,
+            tiles,
             status: alloc(device, DType::U32, &[1])?,
         })
     }
@@ -52,6 +55,7 @@ impl Scratch {
                     rows[0],
                     &rows,
                     Workspace::bytes(rows[0], &rows)?,
+                    self.tiles,
                 )?),
             };
             space.encode(e, r, d, layer, stride, lanes, input, status)?;
