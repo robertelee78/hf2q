@@ -112,7 +112,7 @@ Result on commit e6d0b92ae, M5 Ultra, 24 texts with 17,201 tokens, each text rea
 | KL divided by llama.cpp's own | 1.25, upper end 1.5 | 1.00 (0.92 to 1.08) | 0.97 (0.89 to 1.05) | 1.00 (0.94 to 1.08) | 0.94 (0.90 to 0.99) |
 | *Not in the rule:* other best token than llama.cpp | | 11.1% | 11.0% | 10.7% | 10.3% |
 
-llama.cpp differs from itself in 11.4% (ggml-org's file) and 10.9% (ours) of the best tokens. Single texts vary: hf2q's KL is up to 1.46 times llama.cpp's own with ggml-org's file and up to 2.21 times with ours (a YAML file). A change of the Qwen4 graph needs a new run.
+llama.cpp differs from itself in 11.4% (ggml-org's file) and 10.9% (ours) of the best tokens. Single texts vary: hf2q's KL is up to 1.46 times llama.cpp's own with ggml-org's file and up to 2.21 times with ours (a YAML file). The rule covers one agent, with full windows and with single rows. It does not cover prompts cut into mixed windows while several agents work. A change of the Qwen4 graph needs a new run.
 
 ## B. References, oracle and frozen acceptance
 
