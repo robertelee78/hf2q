@@ -546,7 +546,7 @@ Experts and projections while reading: a prompt tile has kernels of its own for 
 | 62,382 to 63,543 tokens | 19.4 to 19.8 | 15.5 to 15.9 | 18.0 to 18.7 | 10.0 to 10.2 |
 | 86,626 to 88,524 tokens | 28.2 to 28.9 | 22.6 to 23.5 | 24.6 to 29.4 | 15.2 to 15.6 |
 
-"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns; they are still to be repeated on a quiet machine. Reading is still slower than mlx-serve at every length.
+"Busy" is other work on the same Mac, load average 10 to 23. The load was not recorded for the other columns; the table under "Reading without waits" repeats them with it. Reading is still slower than mlx-serve at every length.
 
 Rounding: a Q8_0 weight is rounded to half, and so is the input of the down product. Stand-alone against exact values, a projection differs by at most 2.0e-4 and the down product by 8.7e-4 relative, gate and up with their activation by 4.3e-6 (60 sampled values). In a real prompt, on the 1,024 rows and 8 picks of the second visit, new and earlier kernels are equally close to exact F64 values. Per pick, gate and up with their activation differ by 6.5e-7 at most (earlier: 8.1e-7). The down product, for the picks of every sixth expert, differs by 3.4e-4 at most (earlier: 3.3e-4), all but 4e-7 of it because both round their input to half. Against llama.cpp with 512-token batches, on the same 1,024 positions as above:
 
@@ -575,9 +575,36 @@ One position of the 24K prose text, token 22,200, has a KL of 0.452 with the new
 
 The medians of the mean are level, 0.00338 and 0.00334. In tiles of 700, 900 and 1,000 rows the position stays at or below 0.016 with either. Token 20,448 jumps in the same way: 1.686 in one run of the new experts, 1.047 in one of the earlier ones. The states first differ after the second visit, by 0.00045 relative, less than a BF16 rounding step, and the earlier down product after the new gate and up gives the same bits. The same experts are picked in the first twelve visits, while the difference of the experts' input grows from 0 to 0.067. In the thirteenth visit it is 0.089, and one of the eight experts changes: the eighth and ninth score are only 0.0020 apart with the new experts and 0.0002 with the earlier ones. From there on more picks change, up to five of eight. So these positions react to tiny changes, and nothing here points to a systematic fault of the new experts. This is evidence, not proof. The limit for a jump, 0.25, was set after the runs had ended and before they were evaluated; the reviewer had suggested "near 0.45", which no run of the earlier experts reached. The accepted limit for the mean KL of a text is 0.005: a single run can exceed it through one such position, as 0.00733 did (new experts, changed input) and 0.00521 (earlier experts, tiles of 700 rows).
 
+Reading without waits: with the wide kernels, the CPU no longer waits for each of the 48 visits of a prompt tile. One visit runs and at most one waits behind it on the GPU. The checks for damaged values run on the GPU and only set flags. Before a tile gives its place to other work, returns a token or ends, the CPU waits for every visit it sent, looks at the error of each command buffer and at all flags, and only then takes over the rows the conversation needs to continue. A fault fails the tile and the conversation goes back to its state before it, also when the fault lies in an earlier visit than the last. A cancel waits for two visits at most. Each prompt tile space grows by 0.6 MB for one row of each visit. The narrow kernels still wait after every visit. The arithmetic is the same.
+
+| Seconds to first token, M5 Ultra, no cache, two prompts each | waiting after each visit | now | mlx-serve 26.12.6 |
+|---|---:|---:|---:|
+| 1,129 and 1,315 tokens | 0.35 and 0.38 | 0.34 and 0.36 | 0.22 and 0.24 |
+| 11,171 and 10,384 tokens | 2.38 and 2.24 | 2.26 and 2.11 | 1.45 and 1.39 |
+| 64,173 and 62,055 tokens | 15.2 and 14.6 | 14.5 and 14.0 | 10.4 and 10.0 |
+| 86,583 and 86,912 tokens | 21.8 and 21.9 | 20.8 and 20.8 | 15.3 and 15.5 |
+| load average of the Mac | 2.3 to 3.6 | 9 to 26 | 4.3 to 7.8 |
+
+One run of each, public NVFP4 file, no drafter, mlx-serve with its own chat template (two tokens more). An earlier run in the other order, at a load of 5 to 8, gave 22.3, 21.0 and 16.0 s for the longest prompts. So this saves about 5%, although its run had the busier machine. Reading is still slower than mlx-serve at every length.
+
+A real run of both builds: an 89,000-token read was cancelled after 1.0, 4.3, 9.1 and 14.6 seconds, and a short prompt sent right after each had its first token within 0.11 s. Ctrl-C in a read ended the server in 1.0 s. The cancelled prompt read again, and the long one before it, gave the same 40 tokens as the build that waits. The memory of the process was the same, 130 to 132 GB. In the 13 recorded requests, text, thinking and tool calls were equal to that build, with drafting on and off.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
+
+The same comparison with the kernels of main `015c6fad9` (M5 Ultra, public NVFP4 file, no drafter, two texts per size). For each text the state for all tokens but the last was also built a second time, from nothing. The state from the live cache, and the one saved with `--kv-persist` and restored by a new server, had the same bits as that in every history, and then gave the same first scores and the same 150 tokens. So the cache is exact, and what differs is only the last row: one-row kernels compute it after a cached prompt, a tile's kernels in a cold one. Reading the same prompt cold in tiles of another size changes the scores about as much, and at 10K more:
+
+| Prompt tokens | cached against cold, largest / rms | cold in tiles of 1,000, 900 or 700 rows against 1,024, largest / rms |
+|---:|---:|---:|
+| 1,257 | 3.57 / 0.86 | 1.77 to 2.99 / 0.41 to 0.65 |
+| 1,413 | 1.71 / 0.28 | 2.34 to 4.27 / 0.47 to 0.86 |
+| 2,513 | 7.91 / 1.36 | 2.69 to 7.54 / 0.57 to 1.29 |
+| 2,746 | 0.40 / 0.11 | 1.40 to 7.72 / 0.33 to 1.73 |
+| 12,613 | 0.47 / 0.10 | 1.72 to 3.00 / 0.33 to 0.76 |
+| 14,006 | 0.28 / 0.06 | 1.72 to 3.00 / 0.30 to 1.01 |
+
+These are differences of raw scores at the first position after the prompt. The top token was the same in all of them and nearly certain, so they do not measure quality. All six cached texts part from the cold ones within 150 tokens.
 
 Validation: Direct primitive microbenchmarks explain actual target consumer traces; at least five matched warmed end-to-end pairs show latency/memory/fairness effects. Keep compatible-but-losing candidates unselected with negative verdict; indispensable graph/cache paths remain implemented.
 
