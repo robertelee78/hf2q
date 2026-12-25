@@ -349,11 +349,6 @@ impl PrefixSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn persistent(&self) -> bool {
-        self.kept.store.is_some()
-    }
-
-    #[cfg(test)]
     pub(crate) fn save_prompt(&mut self) -> Result<()> {
         if let (Some(store), Some(turn)) = (&mut self.kept.store, &self.kept.slots[0].turn) {
             let schedule = disk::Schedule::Serial { rows: self.max_rows };
