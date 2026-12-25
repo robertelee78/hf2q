@@ -22,7 +22,6 @@ pub(crate) fn check_gate() -> Result<()> {
 fn acknowledge() -> Result<()> {
     check_gate()?;
     for name in [
-        "HF2Q_QWEN_SPECULATION",
         "HF2Q_QWEN_SPECULATION_ROUTE",
         "HF2Q_QWEN_JOINT_MTP",
         "HF2Q_QWEN_JOINT_MMA",

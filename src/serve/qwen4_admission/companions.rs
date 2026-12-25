@@ -4,8 +4,10 @@
 use crate::inference::models::qwen4exp::files::Files;
 use crate::inference::vision::beside;
 use crate::models::vit::qwen4::Projector;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
+
+const SPECULATION: &str = "HF2Q_QWEN_SPECULATION";
 
 pub(crate) struct Found {
     pub files: Files,
@@ -69,7 +71,14 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
     // The block's own checks decide; a draft of other weights only guesses
     // badly, since the model itself picks every token.
     let mut files = files;
-    if files.draft().is_none() {
+    let off = std::env::var_os(SPECULATION);
+    ensure!(
+        off.as_ref().is_none_or(|v| v == "off" || v == "0"),
+        "{SPECULATION} can only be off with Qwen4; unset it to draft"
+    );
+    if off.is_some() {
+        files = files.without_drafting();
+    } else if files.draft().is_none() {
         let found = draft_directories(path)
             .iter()
             .flat_map(|dir| neighbours(dir, path))
@@ -78,7 +87,9 @@ pub(crate) fn open(path: &Path, mmproj: Option<&Path>) -> Result<Found> {
             files = files.with_draft(draft)?;
         }
     }
-    notes.push(if files.draft().is_some() {
+    notes.push(if let Some(value) = off {
+        format!("Drafting: off, as {SPECULATION}={} asks", value.display())
+    } else if files.draft().is_some() {
         "Drafting: on, with the model's draft (MTP) block".into()
     } else {
         "Drafting: off; no draft (MTP) block in the model or next to it".into()
