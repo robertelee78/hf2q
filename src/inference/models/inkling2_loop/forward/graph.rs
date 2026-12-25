@@ -14,10 +14,7 @@ use crate::arch::entries::inkling2_loop::TAPS;
 use depth::{DOWN, FORGET_GAIN, QKV_NORMS};
 use mlx_native::{
     metal::{ComputePipelineState, MTLSize},
-    ops::{
-        encode_helpers::{as_bytes, KernelArg},
-        flash_attn_prefill_tensor::flash_attn_prefill_tensor_available,
-    },
+    ops::encode_helpers::{as_bytes, KernelArg},
     CommandEncoder,
 };
 
@@ -153,8 +150,7 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState
     );
     const _: () = assert!(ROWS <= BLOCK);
     let build = |r: &mut KernelRegistry| -> Result<Option<ComputePipelineState>> {
-        // `wide::available` asked first and has told of an error.
-        if !flash_attn_prefill_tensor_available(r, d, 256).unwrap_or(false) {
+        if !wide::tensor_units(r, d) {
             return Ok(None);
         }
         r.try_register_source(NAME, HISTORY_SHADER)?;

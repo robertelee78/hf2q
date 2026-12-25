@@ -49,19 +49,29 @@ pub(super) fn reason(error: &anyhow::Error) -> String {
     text.lines().next().unwrap_or_default().to_owned()
 }
 
+/// Whether this GPU has tensor units. A check that fails counts as no and is
+/// reported once, whoever asks first.
+pub(super) fn tensor_units(r: &mut KernelRegistry, d: &MlxDevice) -> bool {
+    static REPORT: std::sync::Once = std::sync::Once::new();
+    flash_attn_prefill_tensor_available(r, d, 256).unwrap_or_else(|error| {
+        REPORT.call_once(|| {
+            eprintln!(
+                "Inkling: long prompts are read and long conversations written slowly here, the check for tensor units failed: {}",
+                reason(&error.into())
+            );
+        });
+        false
+    })
+}
+
 /// Which kernels this host can run. The probe covers both a compiler
 /// without the tensor headers and a GPU outside the Metal 4 family. The
 /// kernels are then built here, so that a system which cannot build one of
 /// them reads prompts with the narrow tiles instead of failing the first.
 pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading> {
     const SLOW: &str = "Inkling: long prompts are read slowly here, the fast kernels do not build";
-    match flash_attn_prefill_tensor_available(r, d, 256) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Reading::Narrow),
-        Err(error) => {
-            eprintln!("{SLOW}: {}", reason(&error.into()));
-            return Ok(Reading::Narrow);
-        }
+    if !tensor_units(r, d) {
+        return Ok(Reading::Narrow);
     }
     let mut kernels = ATTENTION
         .iter()

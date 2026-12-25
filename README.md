@@ -348,10 +348,13 @@ the draft block or the vision tower converts without it.
 | `q8_0` | 61.2 GB | Q8_0 | Q8_0 | Q8_0 |
 | `q4_k_m` | 40.1 GB | Q5_K, down matrices Q6_K | IQ4_NL | Q8_0 |
 
-`bf16` keeps every matrix value of the source. In all three, the residual
-mixers, the sparse-attention index, the DeltaNet alpha and beta projections and
-the table's filter stay BF16, and norms and expert routers stay F32. The size includes a 0.9 GB
-projector; `--text-only` leaves it out. No calibration file is used.
+`bf16` keeps every matrix value of the source. In all three, a few
+tiny norm values are rounded, nine in the official source, because the layout
+that other engines read cannot hold them exactly; `convert` names their tensors.
+The residual mixers, the sparse-attention index, the DeltaNet alpha and beta
+projections and the table's filter stay BF16, and norms and expert routers stay
+F32. The size includes a 0.9 GB projector; `--text-only` leaves it out. No
+calibration file is used.
 
 For a header check of a Qwen4 source without converting it, set
 `HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
