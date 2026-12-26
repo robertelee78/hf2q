@@ -836,8 +836,12 @@ fn tokenize_rendered_prompt_peer_style(
 /// tokens included (`scripts/qwen35_raw_passthrough.jinja`), so they stay.
 fn resolve_marked_prompt(args: &cli::GenerateArgs, tokenizer: &tokenizers::Tokenizer) -> Result<String> {
     let mut prompt = resolve_prompt(args)?;
-    let own = args.chat_template.is_some() || args.chat_template_file.is_some();
-    crate::core::written_tokens::Marker::new(tokenizer)?.mark(&mut prompt, &|_| own);
+    let marker = crate::core::written_tokens::Marker::new(tokenizer)?;
+    if args.chat_template.is_some() || args.chat_template_file.is_some() {
+        marker.escape(&mut prompt);
+    } else {
+        marker.mark(&mut prompt, &|_| false);
+    }
     Ok(prompt)
 }
 

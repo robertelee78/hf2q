@@ -54,19 +54,18 @@ impl<'a> Marker<'a> {
         self.search.find_iter(text).count()
     }
 
+    /// Protects private characters that `text` already has from being read as marks.
+    pub fn escape(&self, text: &mut String) {
+        let escape = self.spellings.len();
+        let taken = |c| index(c).is_some_and(|i| i <= escape + 1);
+        if text.contains(taken) {
+            *text = text.chars().flat_map(|c| taken(c).then(|| mark(escape)).into_iter().chain([c])).collect();
+        }
+    }
+
     /// Marks every control token in `text` for which `keep` is false.
     pub fn mark(&self, text: &mut String, keep: &dyn Fn(&str) -> bool) {
-        let escape = self.spellings.len();
-        if text.contains(|c| index(c).is_some_and(|i| i <= escape + 1)) {
-            let mut escaped = String::with_capacity(text.len() + 4);
-            for c in text.chars() {
-                if index(c).is_some_and(|i| i <= escape + 1) {
-                    escaped.push(mark(escape));
-                }
-                escaped.push(c);
-            }
-            *text = escaped;
-        }
+        self.escape(text);
         if self.found(text) > 0 {
             let (mut marked, mut end) = (String::with_capacity(text.len()), 0);
             for found in self.search.find_iter(text) {
@@ -75,7 +74,7 @@ impl<'a> Marker<'a> {
                 match self.spellings.iter().position(|s| *s == found.as_str()) {
                     Some(i) if !keep(found.as_str()) => marked.push(mark(i)),
                     _ => {
-                        self.close(&mut marked);
+                        self.close(&mut marked, 1);
                         marked.push_str(found.as_str());
                     }
                 }
@@ -83,13 +82,15 @@ impl<'a> Marker<'a> {
             marked.push_str(&text[end..]);
             *text = marked;
         }
-        self.close(text);
+        // A single `<` at the end is ordinary text.
+        self.close(text, 2);
     }
 
-    /// Ends `text` with a break when it stops in the middle of a control token
-    /// (`<|im_end|`), which the next part of the prompt could complete.
-    fn close(&self, text: &mut String) {
-        let begun = |s: &str| s.char_indices().skip(1).any(|(end, _)| text.ends_with(&s[..end]));
+    /// Ends `text` with a break when it stops after `least` or more characters
+    /// of a control token (`<|im_end|`), which the next part of the prompt could
+    /// complete.
+    fn close(&self, text: &mut String, least: usize) {
+        let begun = |s: &str| s.char_indices().skip(least).any(|(end, _)| text.ends_with(&s[..end]));
         if self.spellings.iter().any(|s| begun(s)) {
             text.push(mark(self.spellings.len() + 1));
         }

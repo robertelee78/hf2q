@@ -54,7 +54,8 @@ pub(super) fn mark_request(
         if !template.is_empty() {
             marker.mark(&mut message.role, &none);
         }
-        for text in message.reasoning_content.iter_mut().chain(&mut message.name) {
+        let calls = message.tool_calls.iter_mut().flatten().map(|call| &mut call.id);
+        for text in message.reasoning_content.iter_mut().chain(&mut message.name).chain(&mut message.tool_call_id).chain(calls) {
             marker.mark(text, &none);
         }
         for call in message.tool_calls.iter_mut().flatten() {
@@ -66,7 +67,8 @@ pub(super) fn mark_request(
                     mark_json(marker, &mut value);
                     let marked = value.to_string();
                     // Flash-0731 prints both of two equal keys; `value` has the last.
-                    if count(marked.as_bytes()) > 0 || marker.found(arguments) > 0 {
+                    let hidden = marker.found(arguments) > 0 || template.is_empty() && arguments.contains("\\u");
+                    if count(marked.as_bytes()) > 0 || hidden {
                         *arguments = marked;
                     }
                 }
