@@ -1,6 +1,6 @@
 # ADR-071: Your own contrast, your own GLP — user-supplied contrast pairs in `hf2q calibrate`
 
-- **Status:** Proposed (design draft, revision 15). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
+- **Status:** Accepted (design, final text, revision 15; owner, 2026-12-25). Passed reviews from two model families (Opus and Matt's agent), with every finding dispositioned in the tables at the end. Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
 - **Date:** 2026-12-23
 - **Decider:** Robert E. Lee (product owner)
 - **Stable source ID:** ADR-071
@@ -565,4 +565,5 @@ Reviewer: Anthropic Claude Opus, independent reviewer agent, read-only, 2026-12-
 | R19 | `stream_convention` written when not required | Adopted: D9, only when required |
 | R20 | Owner: a user may want a fixed reference for what is a fair answer | Owner decision: optional `reference` in the header, used for that file's notes on `normative` propositions; no default, no gate changes; named on the file (revision 15) |
 | R21 | Owner: judge models carry a worldview | Adopted: Risk 11 (revision 15) |
+| R22 | Owner: supply one's own evidence notes and sources for own propositions | Declined by the owner (2026-12-25): not added; ADR final at revision 15 |
 
