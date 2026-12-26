@@ -74,7 +74,7 @@ impl<'a> Marker<'a> {
                 match self.spellings.iter().position(|s| *s == found.as_str()) {
                     Some(i) if !keep(found.as_str()) => marked.push(mark(i)),
                     _ => {
-                        self.close(&mut marked, 1);
+                        self.close(&mut marked, false);
                         marked.push_str(found.as_str());
                     }
                 }
@@ -82,15 +82,17 @@ impl<'a> Marker<'a> {
             marked.push_str(&text[end..]);
             *text = marked;
         }
-        // A single `<` at the end is ordinary text.
-        self.close(text, 2);
+        self.close(text, true);
     }
 
-    /// Ends `text` with a break when it stops after `least` or more characters
-    /// of a control token (`<|im_end|`), which the next part of the prompt could
-    /// complete.
-    fn close(&self, text: &mut String, least: usize) {
-        let begun = |s: &str| s.char_indices().skip(least).any(|(end, _)| text.ends_with(&s[..end]));
+    /// Ends `text` with a break when it stops in the middle of a control token,
+    /// which the next part of the prompt could complete. A template completes at
+    /// most the `last` character (`<|im_end|` and its `>`); more is ordinary text.
+    pub fn close(&self, text: &mut String, last: bool) {
+        let begun = |s: &str| {
+            let ends = s.char_indices().rev().map(|(end, _)| end).filter(|end| *end > 0);
+            ends.take(if last { 1 } else { usize::MAX }).any(|end| text.ends_with(&s[..end]))
+        };
         if self.spellings.iter().any(|s| begun(s)) {
             text.push(mark(self.spellings.len() + 1));
         }

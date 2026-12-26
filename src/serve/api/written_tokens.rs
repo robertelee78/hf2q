@@ -45,6 +45,8 @@ pub(super) fn mark_request(
                 for part in parts {
                     if let ContentPart::Text { text } = part {
                         marker.mark(text, keep);
+                        // The next part may go on in the middle of a token.
+                        marker.close(text, false);
                     }
                 }
             }
