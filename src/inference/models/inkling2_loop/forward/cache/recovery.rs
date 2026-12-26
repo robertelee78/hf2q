@@ -694,28 +694,44 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// must still fit beside it. An earlier turn has left such a position
     /// already, unless much of the conversation is read new. A long read keeps
     /// more borders on its way. `alone`: nobody waits for the next tile, so it
-    /// may be a wide one, unless that passes a border to keep.
-    pub(crate) fn before_text(&mut self, alone: bool) -> Result<()> {
+    /// may be a wide one, unless that passes a border to keep. `rows` of text
+    /// follow from here.
+    pub(crate) fn before_text(&mut self, alone: bool, rows: usize) -> Result<()> {
         let at = self.target.cursor;
-        let step = self.target.prefill_rows();
-        if alone && !self.keeps(at + step) {
-            self.target.tile_rows = self.target.widest_rows;
-        }
+        let pair = self.target.pair(rows).filter(|_| alone);
+        self.target.joined = pair
+            .filter(|&(first, _)| !self.keeps(self.near(at + first, rows - first)))
+            .map(|(first, second)| first + second);
         if self.media.iter().any(|image| image.cuts(at)) {
             return Ok(());
         }
-        let near = at..at + step;
+        let near = self.near(at, rows);
         if at >= self.receipt.cached + trail::STEP
             && self.last_message.is_some_and(|start| near.contains(&start))
         {
             self.keep(3)?;
         }
-        self.mark_inside()
+        self.mark_inside(rows)
     }
 
-    /// Whether a position may be kept at this border.
-    fn keeps(&self, at: usize) -> bool {
-        let near = at..at + self.target.prefill_rows();
+    /// The positions for which the border at `at` is the last one before them,
+    /// with `rows` of text from there. No position is kept right after a
+    /// picture, so the next border may lie in the text that follows it.
+    pub(super) fn near(&self, at: usize, rows: usize) -> std::ops::Range<usize> {
+        let mut next = at + self.target.cut(at, rows);
+        while let Some(image) = self.media.iter().find(|image| image.start == next) {
+            let starts = self.media.iter().map(|image| image.start);
+            let text = starts.filter(|&start| start > next).min();
+            let text = text
+                .unwrap_or(self.receipt.prompt)
+                .saturating_sub(image.end);
+            next = image.end + self.target.cut(image.end, text);
+        }
+        at..next
+    }
+
+    /// Whether a position may be kept at the border before these.
+    fn keeps(&self, near: std::ops::Range<usize>) -> bool {
         self.session.is_some()
             && (self.last_message.is_some_and(|start| near.contains(&start))
                 || self.wanted_inside(near))
