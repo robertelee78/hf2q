@@ -1,16 +1,16 @@
 //! Up to four requests share each window of the graph. Every request that
-//! writes gets its rows. Prompts are read shortest remainder first, but every
-//! fourth window starts with the one that has waited longest.
+//! writes gets its rows. Prompts are read shortest remainder first, but the one
+//! that has waited longest goes on after each piece of another.
 use super::{
     turn::Turn,
     worker::{Lane, Place},
     GenerationEvent, Job,
 };
-use crate::inference::models::qwen4exp::forward::{self, allot, Demand, PROPOSALS};
+use crate::inference::models::qwen4exp::forward::{self, allot, Demand, Pace, PROPOSALS};
 use anyhow::{Context, Result};
 use std::{
     sync::atomic::{AtomicBool, Ordering::Acquire},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -35,9 +35,9 @@ struct Schedule<'a, 'd> {
     waiting: Vec<Waiting>,
     /// In order of arrival.
     active: Vec<Active>,
-    /// Windows without answers so far, and with answers since the last of them.
-    windows: usize,
-    answered: usize,
+    pace: Pace,
+    /// The last piece passed the prompt that has waited longest.
+    passed: bool,
 }
 
 impl Schedule<'_, '_> {
@@ -95,18 +95,15 @@ impl Schedule<'_, '_> {
         }
     }
 
-    /// The prompt that is read before all others in this window, if it is not
-    /// the shortest. A small question need not wait for a long one, but the
-    /// long one must get on too.
-    fn reader(&self) -> Option<usize> {
-        let first = self.active.iter().position(|a| a.left() > 0)?;
-        (self.windows % 4 == 3).then_some(first)
-    }
-
     /// One window with rows of every request that can go on. An error here
     /// ends the worker.
     fn step(&mut self, shutdown: &AtomicBool) -> Result<()> {
-        let first = self.reader();
+        let start = Instant::now();
+        let writing = self.active.iter().any(|a| a.left() == 0);
+        // A small question need not wait for a long prompt, but the long one
+        // must get on too: every second piece is its own.
+        let oldest = self.active.iter().position(|a| a.left() > 0);
+        let first = oldest.filter(|_| self.passed);
         let lane = &mut *self.lane;
         let demand: Vec<_> = self
             .active
@@ -116,17 +113,17 @@ impl Schedule<'_, '_> {
                 _ => Demand::Prefill(
                     a.place.cursor - a.place.cached,
                     lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor),
+                    a.left(),
                 ),
             })
             .collect();
-        let mut grants = allot(&demand, first, self.answered, lane.table.charge().envelope.tokens)?;
+        let mut grants = allot(&demand, first, self.pace.owes(), lane.table.charge().envelope.tokens)?;
         let answers = demand.iter().zip(&grants);
-        if answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0) {
-            self.answered += 1;
-        } else {
+        let answer = answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0);
+        if !answer {
             // Also when a picture has to be encoded first: the answers go on.
-            self.answered = 0;
-            self.windows += 1;
+            self.passed = oldest.is_some_and(|i| grants[i] == 0);
+            self.pace.read(0.0, false);
         }
 
         for i in 0..self.active.len() {
@@ -263,6 +260,11 @@ impl Schedule<'_, '_> {
                 return Ok(());
             }
         };
+        let took = start.elapsed().as_secs_f64();
+        match answer {
+            true => self.pace.answered(took),
+            false => self.pace.read(took, writing),
+        }
         let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
@@ -323,8 +325,8 @@ pub(super) fn run(
         lane,
         waiting: Vec::new(),
         active: Vec::new(),
-        windows: 0,
-        answered: 0,
+        pace: Pace::default(),
+        passed: false,
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();

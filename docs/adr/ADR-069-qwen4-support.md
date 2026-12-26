@@ -363,6 +363,21 @@ Amendment (2026-12-23): up to four requests share windows of the fast graph. The
 
 Amendment (2026-12-25), memory of a long prompt: a slot starts with room for 32,768 rows and grows to the next power of two. Making 64K rows takes 70 to 80 ms (measured, M5 Ultra), because new memory is zeroed, and nobody writes meanwhile. A new conversation paid this before its first window. One that stayed in its slot paid it in the window that passed row 32,768: with another agent writing, that agent's longest pause was 206 and 209 ms, against 112 ms for all other windows. A prompt now gets its memory while it is read, a share of the planes with each window in proportion to the rows, and the longest pause is 114 and 115 ms. A prompt whose first window already passes the end of the memory still gets all of it at once. While one plane is moved, its old copy exists too; that is at most one plane, as for a growing answer. If memory runs out in the middle, only that request ends, with a message; what it has read stays usable, and the others go on. Prompts longer than the context are still refused before they start.
 
+Amendment (2026-12-25), reading beside writers: a prompt is read in pieces of 1,024 rows with four answer windows after each, before it was 512 with two. The ratio of answers to rows stays, but every window has a fixed cost, so a row in a small one costs more. The rule was set before the runs: the largest piece whose longest pause at 8K and 47K tokens is not above mlx-serve 26.12.6's, whose writers are at most 1% slower than its writers, and that changes no text. M5 Ultra, Unsloth UD-Q4_K_XL, drafting off, four agents with 400 tokens each, 46,941 tokens of prompt (agent 0 has its prompt in memory), medians of two runs:
+
+| Rows, answer windows | Longest pause | ms per token of an answer | First text, mean | First text, last |
+|---|---|---|---|---|
+| 512, 2 | 119 ms | 35.1 | 16.6 s | 30.9 s |
+| 768, 3 | 142 ms | 30.4 | 14.2 s | 26.4 s |
+| 1,024, 4 | 174 ms | 28.6 | 13.5 s | 25.1 s |
+| mlx-serve | 179 ms | 29.3 | 13.7 s | 27.4 s |
+
+With drafting on, which is the default, and four new prompts of 46,941 tokens, an answer takes 14.9 ms per token instead of 18.0, the mean first text comes after 20.0 s instead of 22.3, and the longest pause is 185 ms instead of 132 (two runs each, no text differs).
+
+With four new prompts on ggml-org's Q4_K_M file the mean first text falls from 3.75 to 3.32 s at 10K tokens and from 15.3 to 14.6 s at 47K. mlx-serve needs 3.08 and 12.3 s there: it is still ahead. History: 512 was chosen because on an M5 Max 1,024 rows stopped the answers for up to 0.45 s and 512 for 0.27 s. That was before long prompts were read faster (#1580) and before their memory grew while they are read (#1587). The M5 Max has not been measured again since.
+
+Another reading order, in which a passed prompt waits until 32,768 rows of others were read, was dropped without a run: the model promised 1% for a pause of up to 4.6 s.
+
 ### G4. Qualify long context and cache lifecycle
 
 Outcome: At least one declared host/profile/slot envelope qualifies the actual 1,048,576-position context, with truthful wider slot limits.
