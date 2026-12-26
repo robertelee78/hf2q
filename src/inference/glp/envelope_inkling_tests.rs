@@ -262,6 +262,12 @@ fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
         assert!(error.downcast_ref::<Unfit>().is_some(), "{error}");
         assert!(error.to_string().contains(reason), "{error}");
     }
+    // Another model is the first reason, before what does not fit because of it.
+    let mut other = header("attn_res_mlp_input", "project");
+    other.push(("glp.base_model", MetaValue::String("thinkingmachines/Inkling-2-Small".into())));
+    let error = read(&file(&count(1, 47), &other), None).unwrap_err().to_string();
+    assert!(error.starts_with("the file was made for thinkingmachines/Inkling-2-Small, but the model is"), "{error}");
+    assert!(error.contains("glp.hook_point=attn_res_mlp_input"), "{error}");
     // Not the format: nothing is read as absent or as a default.
     for (names, meta) in [
         (["7", "048"].map(String::from).to_vec(), &good),
