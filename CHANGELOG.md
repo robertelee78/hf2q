@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `--glp FILE` on Inkling 2 Mini now runs standard GLP files that go up to `direction.48`; `direction.N` steers pass N of the 48 passes through its layers, counted from 1. hf2q still refuses standard files whose numbering it cannot tell, and says so. The default for bare `--glp` is the same. Matt Suiche's file for this model loads and is applied as published; at its default dose the model declined harmless instructions in our omp test, where 29 of 30 agents never gave the asked closing lines (see the README).
+- `hf2q calibrate` now says in one line that it does not support Inkling yet. The experimental way through `--source` is no longer documented.
 - Qwen4 35B starts to answer a long new prompt sooner: with a Q4_K_M file and 58,000 new tokens on an M5 Ultra, the first word comes after 9.1 seconds instead of 10.0 (mean of two runs). The answers in our comparison were the same.
 - Bare `--glp` now works on Qwen4 35B A3B files. It uses a pinned file that passed coding tasks with one and four agents. Its publisher asks you to accept the terms on Hugging Face and log in first. The file makes the model answer two of 24 short knowledge questions wrong that it gets right unsteered, and writing is 1 to 2% slower, or 2 to 4% without drafting; the README says what it costs.
 - Inkling 2 Mini writes faster. Projections and the output head now read their weights once for up to four rows, so checking guessed tokens and writing for several agents cost less. One agent now checks three guessed tokens at a time instead of two.

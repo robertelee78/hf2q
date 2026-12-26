@@ -164,8 +164,7 @@ pub enum Command {
 
     /// Derive a GLP direction on-device, export a GGUF and check zero and
     /// live doses. Flash-1214 uses served prompt contrast; qwen35, qwen35moe
-    /// and deepseek4 use forced prefixes. Experimental Inkling uses logical
-    /// visits and explicit --source. Logit movement is not proof of
+    /// and deepseek4 use forced prefixes. Logit movement is not proof of
     /// improved behavior.
     Calibrate(CalibrateArgs),
 
@@ -1332,8 +1331,10 @@ pub struct ChatArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// ADR-053: steering dose override for --glp. Defaults to the vector's
-    /// `glp.alpha_default` when present, else 1.0; the tested Inkling file uses 0.6.
+    /// ADR-053: steering dose override for --glp. Defaults to the file's
+    /// `glp.alpha_default`, else 1.0. Standard project files for Flash-1214,
+    /// Qwen4 and Inkling that state no dose need this option; the tested
+    /// Inkling file uses 0.6.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
@@ -1374,11 +1375,10 @@ pub struct ChatArgs {
 /// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local qwen35, qwen35moe or deepseek4 GGUF, an experimental Inkling
-    /// descriptor, or a deepseek41 Flash-1214 lossless split document
-    /// (served execution, speculation and vision off), or a Qwen4 GGUF
-    /// (one direction per layer that tells the prompts apart).
-    /// Gemma4 serves GLP but cannot calibrate.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, or a deepseek41 Flash-1214
+    /// lossless split document (served execution, speculation and vision off),
+    /// or a Qwen4 GGUF (one direction per layer that tells the prompts apart).
+    /// Gemma4 and Inkling run GLP files, but calibrating them is not supported.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
 
@@ -1386,7 +1386,7 @@ pub struct CalibrateArgs {
     /// HF2Q_UNSAFE_EXPERIMENTS=1, explicit --layer (logical visit 0..47)
     /// and --capture-site. Exports a casual-minus-formal additive direction
     /// at the same site; prefix overrides are not supported.
-    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
+    #[arg(long, hide = true, value_hint = clap::ValueHint::DirPath, conflicts_with_all = ["refusal_prefix", "compliance_prefix"])]
     pub source: Option<PathBuf>,
 
     /// Output path for the calibrated GLP GGUF. Flash-1214 requires new
@@ -1394,7 +1394,6 @@ pub struct CalibrateArgs {
     #[arg(long, value_name = "OUT_GGUF", default_value = "calibrated.glp.gguf")]
     pub out: PathBuf,
 
-    /// Inkling requires a logical visit 0..47 (direction.visit.N).
     /// Flash-1214 uses graph layers 1..39 (direction.layer.N; default 26).
     /// Other families use graph layers >= 1 (direction.N; deepseek4: 29;
     /// qwen35/qwen35moe: published GLP-49 span midpoint, clamped to layers;
@@ -1402,7 +1401,7 @@ pub struct CalibrateArgs {
     #[arg(long)]
     pub layer: Option<usize>,
 
-    /// Contrastive pairs from the embedded family corpus (Inkling: 1..64).
+    /// Contrastive pairs from the embedded family corpus.
     #[arg(long, default_value_t = 64)]
     pub pairs: usize,
 
@@ -1672,9 +1671,9 @@ pub struct ServeArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// Steering dose override. Standard Flash-1214 project policies require
-    /// a declared or explicit dose; legacy native policies retain their
-    /// existing defaults. Raw projection banks are never normalized.
+    /// Steering dose override. Standard project files for Flash-1214, Qwen4
+    /// and Inkling need a dose, in the file or here (the tested Inkling file
+    /// uses 0.6); other files without one use 1.0.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 

@@ -3,7 +3,8 @@
 //! stream before the next visit's depth, restart or message-bank reads.
 use super::*;
 use crate::arch::entries::inkling2_loop::{VisitPlan, ENTRY, REPO, REVISION};
-use crate::inference::glp::standard::StandardGlp;
+use crate::inference::glp::standard::support::{self, Geometry};
+use crate::inference::glp::standard::{Hook, Mode, StandardGlp};
 use std::sync::LazyLock;
 
 pub(super) const ARCH: &str = ENTRY.arch;
@@ -23,8 +24,9 @@ static VISITS: LazyLock<[Visit; 48]> = LazyLock::new(|| {
     })
 });
 
-/// Published files do not say how they number the 48 passes. These are read the
-/// way the engine they were made for applies them; the hash names the file.
+/// These files leave open how they steer. They are read the way the engine they
+/// were made for applies them; the hash names the file. Its `direction.N`
+/// belongs to pass N, counted from 0.
 struct Published {
     sha256: &'static str,
     hook_point: GlpHookPoint,
@@ -52,18 +54,91 @@ fn published(bytes: &[u8]) -> Option<&'static Published> {
     PUBLISHED.iter().find(|file| file.sha256 == sha256)
 }
 
-/// How such a file steers, where its own declarations do not say so.
+/// How a file steers, where its own declarations do not say so.
 pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
-    published(bytes).map(|file| {
-        let mode = match file.mode {
-            Add => "add",
-            Project => "project",
-        };
-        format!("mode {mode}, alpha {}, hook {}", file.dose, file.hook_point.as_str())
-    })
+    let Some(file) = published(bytes) else {
+        return read_standard(bytes, None).ok().map(|_| "direction.N steers layer pass N-1, passes counted from 0".into());
+    };
+    let mode = match file.mode {
+        Add => "add",
+        Project => "project",
+    };
+    Some(format!("mode {mode}, alpha {}, hook {}; the file itself does not say", file.dose, file.hook_point.as_str()))
 }
 
-/// Read such a file. `None` for any other: its numbering is unknown.
+/// Read a standard file that has a direction for the last pass. The format has
+/// no key for the numbering of a model that repeats layers. Weightless, which
+/// defines the format, writes pass N-1 as `direction.N` there, so the last of 48
+/// passes is `direction.48`. A file that counts stored layers ends at 24 at the
+/// latest, and one that counts passes from 0 at 47: `direction.48` rules both
+/// out. Without it nothing in the file tells the three apart.
+pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVector, CheckpointIdentity)> {
+    let passes = VISITS.len() as u32;
+    let shape = Geometry {
+        architecture: ARCH.into(),
+        layers: passes + 1,
+        hidden: 2304,
+        streams: 1,
+    };
+    let mut private = Vec::new();
+    let mut reasons = support::problems(bytes, &shape, &mut private)?;
+    // The same strict reader as glp-inspect, so the two always agree.
+    let file = StandardGlp::from_bytes(bytes);
+    if let Ok(file) = &file {
+        if !file.directions.iter().any(|row| row.coordinate.layer == passes) {
+            reasons.push(format!(
+                "it has no direction.{passes}, and without that hf2q cannot tell how the file counts Inkling's \
+                 {passes} passes through 24 layers"
+            ));
+        }
+        // A dose that the user gives replaces the file's.
+        match dose.or(file.alpha_default) {
+            None => reasons.push("it states no dose (glp.alpha_default); give one with --glp-alpha".into()),
+            Some(dose) if dose < 0.0 => reasons.push(format!(
+                "a negative dose ({dose}) is not possible on this model; give another with --glp-alpha"
+            )),
+            Some(_) => {}
+        }
+    }
+    ensure!(private.is_empty(), "{}", private.join("; "));
+    fits(reasons.is_empty(), || reasons.join("; "))?;
+
+    let file = file?;
+    let hook_point = match file.hook {
+        Hook::ResidualStreamPostLayer => Residual,
+        Hook::FfnOutPreResidual => Writer,
+        other => bail!("hf2q does not steer Inkling at {}", other.as_str()),
+    };
+    let vector = GlpVector {
+        mode: match file.mode {
+            Mode::Add => Add,
+            Mode::Project => Project,
+        },
+        hook_point,
+        // The envelope check wants the site of the capture and of the steering to be equal, but the
+        // format lets them differ. So this is where it steers; glp-inspect --json shows the file's value.
+        derived_at: Some(hook_point.as_str().into()),
+        alpha_default: dose.or(file.alpha_default).context("the GLP file states no dose")?,
+        rank: file.rank,
+        width: file.width,
+        layers: file.directions.into_iter().map(|row| (row.coordinate.layer - 1, row.values)).collect(),
+        content_sha256: Some(file.content_sha256),
+        method: None,
+        base_model_name: None,
+    };
+    // A file may name its model in several keys; one that names this model counts.
+    let mut names = support::declared_base(bytes)?;
+    let plain = |name: &str| normalize_name(name.rsplit('/').next().unwrap_or(name));
+    let own = names.iter().position(|name| plain(name) == plain(REPO)).unwrap_or(0);
+    let checkpoint = CheckpointIdentity {
+        repository: (!names.is_empty()).then(|| names.swap_remove(own)),
+        revision: support::declared_revision(bytes)?,
+        ..Default::default()
+    };
+    Ok((vector, checkpoint))
+}
+
+/// Read a file of the table above. `None` for any other.
 pub(super) fn read_published(bytes: &[u8]) -> Result<Option<GlpVector>> {
     let Some(file) = published(bytes) else {
         return Ok(None);
