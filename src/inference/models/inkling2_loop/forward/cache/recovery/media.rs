@@ -6,7 +6,7 @@ use crate::core::inkling_encoding::END;
 #[derive(Eq, PartialEq)]
 pub(super) struct Stamp {
     pub(super) start: usize,
-    end: usize,
+    pub(super) end: usize,
     binding: Hash,
     // Chain immediately before END. All resumable boundaries are outside
     // the soft span, so replaying its individual row hashes is unnecessary.

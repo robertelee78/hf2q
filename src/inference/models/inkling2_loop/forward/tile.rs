@@ -86,9 +86,9 @@ impl Target<'_> {
     /// The most rows of a tile while other conversations are at work: they
     /// wait for whole visits.
     pub(super) const SHARED_ROWS: usize = 1024;
+    const FEW: usize = 32;
 
     /// The most prompt tokens of a tile while other conversations are at work.
-    /// Positions are saved at multiples of it.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
     }
@@ -97,15 +97,57 @@ impl Target<'_> {
     // blocks even when the one-row reduction wraps them onto 64 partitions.
     pub(super) const PREFILL_PARTITIONS: usize = 1024;
 
-    fn tile_width(&self, available: usize) -> usize {
-        if self.reading != Reading::Narrow {
-            return available.min(self.tile_rows);
+    /// Rows of the tile at `at` when `rows` more rows follow from there. The
+    /// answer must not depend on other conversations, so where tiles end
+    /// follows from the start of the read alone. A local ring holds as many
+    /// positions as a tile has rows; long reads go to its next turn first,
+    /// because only from there on two tiles can be one (`pair`).
+    pub(super) fn cut(&self, at: usize, rows: usize) -> usize {
+        if self.reading == Reading::Narrow {
+            let blocks = at / 1024 + 1;
+            return rows
+                .min(Self::PREFILL_ROWS)
+                .min(Self::PREFILL_PARTITIONS / blocks)
+                .min(1024 - at % 1024);
         }
-        let blocks = self.cursor / 1024 + 1;
-        available
-            .min(Self::PREFILL_ROWS)
-            .min(Self::PREFILL_PARTITIONS / blocks)
-            .min(1024 - self.cursor % 1024)
+        let most = self.prompt_rows;
+        if rows <= most {
+            rows
+        } else if at % most != 0 {
+            if rows <= 2 * most {
+                most
+            } else {
+                most - at % most
+            }
+        } else if rows > most + Self::FEW {
+            most
+        } else {
+            // So few rows would be read by other kernels, which round differently.
+            most - Self::FEW
+        }
+    }
+
+    /// Two tiles that give the same bits when they are read as one. Keys are
+    /// summed in blocks, first those of the ring from its first slot on, then
+    /// the tile's own. That is one order only if the ring has not wrapped where
+    /// the second tile starts, or starts there anew.
+    pub(super) fn pair(&self, rows: usize) -> Option<(usize, usize)> {
+        let (at, most) = (self.cursor, self.prompt_rows);
+        let first = self.cut(at, rows);
+        if self.reading == Reading::Narrow
+            || at % most != 0
+            || first == rows
+            || at > 0 && first != most
+        {
+            return None;
+        }
+        let second = self.cut(at + first, rows - first);
+        (first + second <= self.widest_rows).then_some((first, second))
+    }
+
+    fn tile_width(&mut self, rows: usize) -> usize {
+        let joined = self.joined.take().filter(|&n| n <= rows);
+        joined.unwrap_or_else(|| self.cut(self.cursor, rows))
     }
 
     pub(crate) fn begin_prefill(&mut self, remaining: &[u32], final_span: bool) -> Result<()> {
@@ -114,7 +156,6 @@ impl Target<'_> {
             "invalid Inkling prompt extent"
         );
         let n = self.tile_width(remaining.len());
-        self.tile_rows = self.prompt_rows;
         let emit = final_span && n == remaining.len();
         if n == 1 {
             return self.begin_row(remaining[0], emit);
@@ -392,6 +433,10 @@ impl Tile {
                     }
                 }
             }
+            // Only the scores and the short histories read what the last
+            // visit leaves, unless a drafter reads all rows of it.
+            let drafts = t.memory.as_ref().is_some_and(|memory| memory.active);
+            plane.only_end(logical + 1 == plan.len() && !drafts);
             let bank = &t.bank;
             let memory = &mut t.memory;
             let kept = &mut t.kept;
