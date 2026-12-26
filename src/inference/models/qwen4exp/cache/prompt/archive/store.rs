@@ -4,11 +4,9 @@ use super::{
     image::{CUTS, PAGE},
     lock,
 };
-use crate::{
-    core::bounded_file::StableDirectory, inference::models::qwen4exp::cache::Token,
-};
+use crate::{core::bounded_file::StableDirectory, inference::models::qwen4exp::cache::Token};
 use anyhow::{ensure, Context, Result};
-use rustix::fs::{fchmod, openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
+use rustix::fs::{openat, renameat, unlinkat, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -179,22 +177,29 @@ pub(super) struct Store {
 
 impl Store {
     pub fn open(root: &Path, budget: u64) -> Result<Self> {
-        ensure!(
-            budget > 0, "Qwen4 archive requires a quota"
-        );
+        ensure!(budget > 0, "Qwen4 archive requires a quota");
         let path = root.join("qwen4");
         let existing = path.symlink_metadata();
         if let Ok(meta) = &existing {
             ensure!(meta.is_dir(), "invalid Qwen4 archive directory");
         }
         let dir = StableDirectory::create_and_open(&path)?.try_clone()?;
-        // Conversations are for their owner only.
-        let mode = dir.metadata()?.permissions().mode();
-        if mode & 0o077 != 0 {
-            fchmod(&dir, Mode::RWXU).context("cannot make the saved conversations private")?;
-            if existing.is_ok() {
-                eprintln!("{} is now readable by you only", path.display());
+        // Conversations are for their owner only, where the disk can say so.
+        let was_open = dir.metadata()?.permissions().mode() & 0o077 != 0;
+        let privacy = crate::core::mode_support::make_private(&dir, 0o700)
+            .context("cannot make the saved conversations private")?;
+        match privacy {
+            crate::core::mode_support::Privacy::NotPossibleHere => eprintln!(
+                "{}",
+                crate::core::mode_support::not_private_notice(&path, "Saved prompts")
+            ),
+            crate::core::mode_support::Privacy::Private if was_open && existing.is_ok() => {
+                eprintln!(
+                    "{} is now closed to the other users of this Mac",
+                    path.display()
+                )
             }
+            crate::core::mode_support::Privacy::Private => {}
         }
         dir.try_lock().context("Qwen4 archive already owned")?;
         let store = Self {

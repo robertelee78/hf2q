@@ -97,16 +97,21 @@ pub(crate) fn list(cache_root: &Path, repository: Option<&str>) -> Result<Vec<Hu
     let filter_slug = repository
         .map(crate::serve::cache::slug_repo_id)
         .transpose()?;
-    for slug in store.names()? {
-        if filter_slug
-            .as_deref()
-            .is_some_and(|expected| expected != slug)
+    let slugs = store.names()?;
+    let slug_companions = store.apple_double_companions(&slugs)?;
+    for slug in slugs {
+        if slug_companions.contains(&slug)
+            || filter_slug
+                .as_deref()
+                .is_some_and(|expected| expected != slug)
         {
             continue;
         }
         let directory = store.child(&slug)?;
-        for name in directory.names()? {
-            if name.starts_with(".hf2q-catalog-") {
+        let names = directory.names()?;
+        let companions = directory.apple_double_companions(&names)?;
+        for name in names {
+            if name.starts_with(".hf2q-catalog-") || companions.contains(&name) {
                 continue;
             }
             let set = read(&directory, &name)?;
@@ -178,6 +183,7 @@ pub(crate) fn clear(
         let file = directory.open_file(&name)?;
         let bytes = file.identity.bytes;
         directory.unlink_file(&file)?;
+        directory.unlink_apple_double(&name)?;
         directory.sync()?;
         removed = removed
             .checked_add(bytes)

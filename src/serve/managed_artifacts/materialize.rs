@@ -210,7 +210,7 @@ pub(super) fn materialize_hub_cache_symlink(
     bytes: u64,
     sha256: &str,
 ) -> Result<()> {
-    use rustix::fs::{AtFlags, RenameFlags};
+    use rustix::fs::AtFlags;
 
     if !source
         .blob_path
@@ -264,12 +264,11 @@ pub(super) fn materialize_hub_cache_symlink(
         bail!("managed cache link authority changed before publication");
     }
 
-    match rustix::fs::renameat_with(
+    match crate::core::no_replace::rename_no_replace(
         &parent_fd,
         &staged_name,
         &parent_fd,
         destination_name,
-        RenameFlags::NOREPLACE,
     ) {
         Ok(()) => {}
         Err(error) if error == rustix::io::Errno::EXIST => {
@@ -424,7 +423,7 @@ fn materialize_retained_exact_at_with_proof(
     sha256: &str,
     _proof: RetainedProof,
 ) -> Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
+    use rustix::fs::{AtFlags, Mode, OFlags};
 
     if !source.is_stable()? || !destination_parent.is_current()? {
         bail!("materialization authority changed before retained adoption");
@@ -497,12 +496,11 @@ fn materialize_retained_exact_at_with_proof(
     if !source.is_stable()? || !staged.descriptor_is_stable()? {
         bail!("materialization source or staged clone changed before publication");
     }
-    match rustix::fs::renameat_with(
+    match crate::core::no_replace::rename_no_replace(
         &parent_fd,
         &staged_name,
         &parent_fd,
         destination_name,
-        RenameFlags::NOREPLACE,
     ) {
         Ok(()) => {}
         Err(error) if error == rustix::io::Errno::EXIST => {

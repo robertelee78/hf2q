@@ -124,6 +124,23 @@ impl Deepseek41Profile {
         }
     }
 
+    /// Whether a dense matrix is stored in Q8_0. The hyper-connection and
+    /// router matrices steer every layer and cost an IQ file only 0.2 GB
+    /// more at source precision, so those keep it.
+    pub(crate) fn rounds_dense(self, name: &str) -> bool {
+        match self {
+            Self::Lossless => false,
+            Self::Reduced => true,
+            Self::Iq3 | Self::Iq2 => ![
+                ".hc_attn_fn.weight",
+                ".hc_ffn_fn.weight",
+                ".ffn_gate_inp.weight",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix)),
+        }
+    }
+
     pub(crate) fn engram(self) -> EngramEncoding {
         match self {
             Self::Lossless => EngramEncoding::Mxfp8,

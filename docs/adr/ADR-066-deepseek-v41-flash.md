@@ -2157,7 +2157,7 @@ Delivery boundary: Merged to main.
 
 Outcome: Additional quantized conversion profiles load and meet their declared quality/interoperability thresholds.
 
-Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32). Their real conversion and Q2c qualification follow the primary full-quality milestone.
+Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32; since 2026-12-25 the `hc_attn_fn`, `hc_ffn_fn` and `ffn_gate_inp` matrices keep the source precision). The IQ encoder MUST balance the signs of exact zeros within each row: the grids have no zero, and ggml's rule of always taking plus made the first real `deepseek41-iq2` file write nonsense in hf2q and in the peer (#625). Their real conversion and Q2c qualification follow the primary full-quality milestone.
 
 | Profile | Routed experts | Engram | Body GB | Total GB |
 |---|---|---|---:|---:|
@@ -2272,6 +2272,14 @@ A renamed file is fine; an adjacent report cannot authorize different bytes.
 Only the pinned 1214 source shards qualify, including for dry runs. Native IQ
 receipts bind the collection rather than the Unsloth inventory and are not
 marked interim. This input check does not qualify a converted model for serving.
+
+**Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
+because the quantizer gave exact zeros a plus sign
+([how the cause was found](https://github.com/robertelee78/hf2q/issues/625#issuecomment-8077105467)).
+The set was converted again
+with the repaired quantizer; its receipts, audit and omp check are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
+has not been converted with the repaired quantizer.
 
 Acceptance:
 
