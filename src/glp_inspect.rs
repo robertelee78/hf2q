@@ -4,7 +4,7 @@ use crate::inference::glp::checkpoint::identify;
 use crate::inference::glp::discovery::{judge, list_published};
 use crate::inference::glp::envelope::published_use;
 use crate::inference::glp::flash1017::native_namespace;
-use crate::inference::glp::standard::{read_bytes, StandardGlp};
+use crate::inference::glp::standard::{read_bytes, support::declared_base, StandardGlp};
 use anyhow::{bail, Context, Result};
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {
@@ -36,7 +36,11 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         problems => format!("hf2q cannot run this file on this model: {}", problems.join("; ")),
     });
     let vector = StandardGlp::from_bytes(&bytes).with_context(|| {
-        verdict.clone().unwrap_or_else(|| "upstream GLP inspection failed".into())
+        verdict.clone().unwrap_or_else(|| {
+            let made_for = declared_base(&bytes).ok().and_then(|names| names.into_iter().next());
+            let made_for = made_for.map(|name| format!(" of a file made for {name:?}")).unwrap_or_default();
+            format!("upstream GLP inspection{made_for} failed")
+        })
     })?;
     let mut report = vector.report();
     if let Some((identity, problems, warning, steers)) = &model {
