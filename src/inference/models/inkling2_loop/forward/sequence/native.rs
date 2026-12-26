@@ -56,6 +56,7 @@ impl Half<'_> {
                 start: self.cursor.try_into()?,
                 rows: row.q.shape()[0].try_into()?,
                 capacity: self.capacity().try_into()?,
+                skip: row.skip as u32,
             };
             let global = matches!(self.mode, state::Attention::Global { .. });
             let buffers = [
@@ -244,7 +245,8 @@ impl Half<'_> {
         follow.encode(&mut e, o, ctl, w, blocks, &write.live, message)?;
         // Keep attention and expert status in independent scratch until the fence.
         std::mem::swap(&mut o.scratch, experts);
-        let encoded = moe::encode_tile(o, w, &follow.gate, &mut e, &mut self.row.raw[3]);
+        let skip = self.row.skip;
+        let encoded = moe::encode_tile(o, w, &follow.gate, &mut e, &mut self.row.raw[3], skip);
         std::mem::swap(&mut o.scratch, experts);
         encoded?;
         // Preserve the attention boundary and recycle the existing output

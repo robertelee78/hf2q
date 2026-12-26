@@ -329,6 +329,16 @@ impl Cache {
         Ok(branch)
     }
 
+    /// How many planes are still too small for `capacity` rows.
+    pub fn short(&self, capacity: usize) -> Result<usize> {
+        let mut short = 0;
+        for (plane, storage) in self.plan.planes.iter().zip(&self.storage) {
+            let rows = plane.capacity(capacity, self.plan.packed);
+            short += usize::from(storage.read()?.len() < rows * plane.row_bytes);
+        }
+        Ok(short)
+    }
+
     /// Room for `capacity` rows, after enough calls: each one moves `planes`
     /// planes at most, and there is never a second copy of the whole
     /// conversation. New memory is zeroed, which takes most of the time.

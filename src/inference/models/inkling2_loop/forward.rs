@@ -86,8 +86,9 @@ pub struct Target<'a> {
     // Prompt tiles use the tensor attention.
     reading: Reading,
     prompt_rows: usize,
-    // Of the next text tile, and the most that memory is reserved for.
-    tile_rows: usize,
+    // Rows of the next text tile when it takes two at once, and the most that
+    // memory is reserved for.
+    joined: Option<usize>,
     widest_rows: usize,
 }
 
@@ -280,7 +281,7 @@ impl<'a> Target<'a> {
         Ok(Self {
             reading,
             prompt_rows,
-            tile_rows: prompt_rows,
+            joined: None,
             widest_rows,
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,

@@ -11,7 +11,7 @@ using namespace mpp::tensor_ops;
 #pragma METAL fp math_mode(safe)
 
 struct InkTile {
-    uint start, rows, capacity;
+    uint start, rows, capacity, skip;
 };
 constant int ITA_Q = 16, ITA_C = 32, ITA_D = 128, ITA_W = 1024;
 constant float ITA_NEVER = -FLT_MAX; // below every BF16 score, so its weight is zero
@@ -257,7 +257,7 @@ kernel void NAME(                                                               
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],       \
         ushort sg [[simdgroup_index_in_threadgroup]]) {                                            \
     ita_attend<GLOBAL, PART>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out, kept,      \
-        g.x, int(g.y) * 64 + sg * ITA_Q, lane);                                                    \
+        g.x, int(p.skip + g.y * 64) + sg * ITA_Q, lane);                                            \
 }
 ITA_KERNEL(inkling_tile_global, true, ITA_ALL)
 ITA_KERNEL(inkling_tile_far, true, ITA_FAR)
