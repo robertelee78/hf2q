@@ -365,34 +365,7 @@ kernel void NAME(                                                               
     device const float *planes[5] = {a, b, c, d, e};                                               \
     ita_mix<N>(p, planes, query, stats, dest, status, row, tid, t);                                \
 }
-ITA_MIX(inkling_tile_mix_1, 1)
-ITA_MIX(inkling_tile_mix_2, 2)
-ITA_MIX(inkling_tile_mix_3, 3)
-ITA_MIX(inkling_tile_mix_4, 4)
 ITA_MIX(inkling_tile_mix_5, 5)
-
-// Normalized state and message side by side, the input of the message gate.
-kernel void inkling_tile_pair(
-        constant InkRows &p [[buffer(0)]],
-        device const float *state [[buffer(1)]], device const float *message [[buffer(2)]],
-        device float *pair [[buffer(3)]],
-        uint g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    if (g >= p.rows) return;
-    threadgroup float t[16];
-    float x[2][9], scale[2] = {0};
-    ITA_UNROLL (uint j = 0; j < 2; ++j) {
-        ITA_UNROLL (uint i = 0; i < 9; ++i) {
-            x[j][i] = (j ? message : state)[g * ITW + i * 256 + tid];
-            scale[j] += x[j][i] * x[j][i];
-        }
-    }
-    ita_group(scale, t, tid);
-    ITA_UNROLL (uint j = 0; j < 2; ++j) {
-        const float by = ita_scale(scale[j]);
-        ITA_UNROLL (uint i = 0; i < 9; ++i)
-            pair[(g * 2 + j) * ITW + i * 256 + tid] = x[j][i] * by;
-    }
-}
 
 typedef matmul2d<matmul2d_descriptor(16, 32, 64, false, true, false,
     matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> ita_product;
@@ -514,3 +487,187 @@ kernel void inkling_tile_ring(
     if (i >= 2 * p.width) return;
     dest[i] = (i < p.width ? key : value)[p.query * p.width + i % p.width];
 }
+
+// One row's sources, normalized, kept by the 256 threads that read them.
+template <int N>
+METAL_FUNC void ita_read(thread device const float *(&planes)[5], thread float (&x)[N][9],
+        thread float (&scale)[N], uint row, uint tid, threadgroup float *t) {
+    ITA_UNROLL (int j = 0; j < N; ++j) {
+        scale[j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
+            x[j][i] = planes[j][row * ITW + i * 256 + tid];
+            scale[j] += x[j][i] * x[j][i];
+        }
+    }
+    ita_group(scale, t, tid);
+    ITA_UNROLL (int j = 0; j < N; ++j) scale[j] = ita_scale(scale[j]);
+}
+// The blends of those sources for Q queries, as ita_mix makes them one by one.
+template <int N, int Q>
+METAL_FUNC bool ita_blends(thread float (&x)[N][9], thread float (&scale)[N], device const float *query,
+        thread float (&y)[Q][9], uint tid, threadgroup float *t) {
+    float score[N * Q];
+    ITA_UNROLL (int q = 0; q < Q; ++q) ITA_UNROLL (int j = 0; j < N; ++j) {
+        score[q * N + j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i)
+            score[q * N + j] += query[q * ITW + i * 256 + tid] * (x[j][i] * scale[j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ita_group(score, t, tid);
+    bool bad = false;
+    ITA_UNROLL (int j = 0; j < N; ++j) bad |= ita_bad(scale[j]) || scale[j] <= 0;
+    ITA_UNROLL (int q = 0; q < Q; ++q) {
+        float peak = -INFINITY, sum = 0;
+        ITA_UNROLL (int j = 0; j < N; ++j) {
+            bad |= ita_bad(score[q * N + j]);
+            peak = max(peak, score[q * N + j]);
+        }
+        ITA_UNROLL (int j = 0; j < N; ++j) {
+            score[q * N + j] = precise::exp((score[q * N + j] - peak) * (1.0f / 48.0f));
+            sum += score[q * N + j];
+        }
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
+            y[q][i] = 0;
+            ITA_UNROLL (int j = 0; j < N; ++j)
+                y[q][i] = fma(score[q * N + j] / sum, x[j][i] * scale[j], y[q][i]);
+            bad |= ita_bad(y[q][i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return bad;
+}
+// Everything before the gates of an attention visit that has messages: the four
+// messages, the Q blends of the depth stack, and the three gates' inputs.
+template <int N, int Q> kernel void inkling_tile_fore(
+        constant InkRows &p [[buffer(0)]],
+        device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],
+        device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],
+        device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],
+        device const float *first [[buffer(7)]], device const float *second [[buffer(8)]],
+        device const float *asks [[buffer(9)]],
+        device float *live [[buffer(10)]], device float *messages [[buffer(11)]],
+        device float *pair0 [[buffer(12)]], device float *pair1 [[buffer(13)]], device float *pair2 [[buffer(14)]],
+        device atomic_uint *status [[buffer(15)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float t[8 * 15];
+    float m[4][9], s[Q][9];
+    bool bad = false;
+    {
+        device const float *planes[5] = {first, second, first, first, first};
+        float x[2][9], scale[2];
+        ita_read<2>(planes, x, scale, row, tid, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bad |= ita_blends<2, 4>(x, scale, asks, m, tid, t);
+    }
+    {
+        device const float *planes[5] = {a, b, c, d, e};
+        float x[N][9], scale[N];
+        ita_read<N>(planes, x, scale, row, tid, t);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bad |= ita_blends<N, Q>(x, scale, query, s, tid, t);
+    }
+    float scale[Q + 3];
+    ITA_UNROLL (int j = 0; j < Q + 3; ++j) {
+        scale[j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
+            const float v = j < Q ? s[min(j, Q - 1)][i] : m[max(j - Q, 0)][i];
+            scale[j] += v * v;
+        }
+    }
+    ita_group(scale, t, tid);
+    ITA_UNROLL (int j = 0; j < Q + 3; ++j) scale[j] = ita_scale(scale[j]);
+    ITA_UNROLL (int j = 0; j < 4; ++j) ITA_UNROLL (uint i = 0; i < 9; ++i)
+        messages[(j * p.rows + row) * ITW + i * 256 + tid] = m[j][i];
+    ITA_UNROLL (int j = 0; j < Q; ++j) ITA_UNROLL (uint i = 0; i < 9; ++i)
+        live[(j * p.rows + row) * ITW + i * 256 + tid] = s[j][i];
+    device float *pairs[3] = {pair0, pair1, pair2};
+    ITA_UNROLL (int j = 0; j < 3; ++j) ITA_UNROLL (uint i = 0; i < 9; ++i) {
+        pairs[j][row * 2 * ITW + i * 256 + tid] = s[min(j, Q - 1)][i] * scale[min(j, Q - 1)];
+        pairs[j][(row * 2 + 1) * ITW + i * 256 + tid] = m[j][i] * scale[Q + j];
+    }
+    if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
+#define ITA_FORE(N, Q) template [[host_name("inkling_tile_fore_" #N "_" #Q)]] kernel void inkling_tile_fore<N, Q>( \
+    constant InkRows &, device const float *, device const float *, device const float *, device const float *,  \
+    device const float *, device const float *, device const float *, device const float *, device const float *, \
+    device float *, device float *, device float *, device float *, device float *, device atomic_uint *, uint, uint);
+ITA_FORE(2, 1) ITA_FORE(3, 1) ITA_FORE(3, 3) ITA_FORE(4, 1) ITA_FORE(4, 3)
+
+// Before the experts of a visit that has messages: the blend of the depth stack
+// and the gate's input from it and the visit's fourth message.
+template <int N> kernel void inkling_tile_after(
+        constant InkRows &p [[buffer(0)]],
+        device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],
+        device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],
+        device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],
+        device const float *message [[buffer(7)]],
+        device float *live [[buffer(8)]], device float *pair [[buffer(9)]],
+        device atomic_uint *status [[buffer(10)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float t[8 * N];
+    device const float *planes[5] = {a, b, c, d, e};
+    float x[N][9], scale[N], s[1][9], y[2][9], squares[2] = {0};
+    ita_read<N>(planes, x, scale, row, tid, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool bad = ita_blends<N, 1>(x, scale, query, s, tid, t);
+    ITA_UNROLL (uint j = 0; j < 2; ++j) ITA_UNROLL (uint i = 0; i < 9; ++i) {
+        y[j][i] = j ? message[row * ITW + i * 256 + tid] : s[0][i];
+        squares[j] += y[j][i] * y[j][i];
+    }
+    ita_group(squares, t, tid);
+    ITA_UNROLL (uint j = 0; j < 2; ++j) {
+        const float by = ita_scale(squares[j]);
+        ITA_UNROLL (uint i = 0; i < 9; ++i) pair[(row * 2 + j) * ITW + i * 256 + tid] = y[j][i] * by;
+    }
+    ITA_UNROLL (uint i = 0; i < 9; ++i) live[row * ITW + i * 256 + tid] = s[0][i];
+    if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
+
+// Without messages: the Q blends of the depth stack under their learned norms.
+template <int N, int Q> kernel void inkling_tile_plain(
+        constant InkRows &p [[buffer(0)]],
+        device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],
+        device const float *c [[buffer(3)]], device const float *d [[buffer(4)]],
+        device const float *e [[buffer(5)]], device const float *query [[buffer(6)]],
+        device const bfloat *gamma0 [[buffer(7)]], device const bfloat *gamma1 [[buffer(8)]],
+        device const bfloat *gamma2 [[buffer(9)]],
+        device bfloat *dest0 [[buffer(10)]], device bfloat *dest1 [[buffer(11)]],
+        device bfloat *dest2 [[buffer(12)]], device atomic_uint *status [[buffer(13)]],
+        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= p.rows) return;
+    threadgroup float t[8 * N * Q];
+    device const float *planes[5] = {a, b, c, d, e};
+    device const bfloat *gammas[3] = {gamma0, gamma1, gamma2};
+    device bfloat *dests[3] = {dest0, dest1, dest2};
+    float x[N][9], scale[N], s[Q][9], squares[Q];
+    ita_read<N>(planes, x, scale, row, tid, t);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool bad = ita_blends<N, Q>(x, scale, query, s, tid, t);
+    ITA_UNROLL (int j = 0; j < Q; ++j) {
+        squares[j] = 0;
+        ITA_UNROLL (uint i = 0; i < 9; ++i) squares[j] += s[j][i] * s[j][i];
+    }
+    ita_group(squares, t, tid);
+    ITA_UNROLL (int j = 0; j < Q; ++j) {
+        const float by = ita_scale(squares[j]);
+        ITA_UNROLL (uint i = 0; i < 9; ++i) {
+            const float y = ita_b((s[j][i] * by) * float(gammas[j][i * 256 + tid]));
+            bad |= ita_bad(y);
+            dests[j][row * ITW + i * 256 + tid] = bfloat(y);
+        }
+    }
+    if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+}
+#define ITA_AFTER(N) template [[host_name("inkling_tile_after_" #N)]] kernel void inkling_tile_after<N>(          \
+    constant InkRows &, device const float *, device const float *, device const float *, device const float *,  \
+    device const float *, device const float *, device const float *, device float *, device float *,            \
+    device atomic_uint *, uint, uint);
+#define ITA_PLAIN(N, Q) template [[host_name("inkling_tile_plain_" #N "_" #Q)]] kernel void inkling_tile_plain<N, Q>( \
+    constant InkRows &, device const float *, device const float *, device const float *, device const float *,  \
+    device const float *, device const float *, device const bfloat *, device const bfloat *,                    \
+    device const bfloat *, device bfloat *, device bfloat *, device bfloat *, device atomic_uint *, uint, uint);
+ITA_AFTER(3) ITA_AFTER(4)
+ITA_PLAIN(2, 1) ITA_PLAIN(3, 1) ITA_PLAIN(4, 1) ITA_PLAIN(5, 1)
+ITA_PLAIN(2, 3) ITA_PLAIN(3, 3) ITA_PLAIN(4, 3) ITA_PLAIN(5, 3)

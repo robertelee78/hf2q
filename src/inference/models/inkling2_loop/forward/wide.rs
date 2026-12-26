@@ -30,19 +30,32 @@ const ATTENTION: [[&str; 3]; 2] = [
     ],
 ];
 const APPEND: &str = "inkling_tile_append";
-/// By the number of sources, from one on.
-const MIX: [&str; 5] = [
-    "inkling_tile_mix_1",
-    "inkling_tile_mix_2",
-    "inkling_tile_mix_3",
-    "inkling_tile_mix_4",
-    "inkling_tile_mix_5",
+const MIX: &str = "inkling_tile_mix_5";
+const GATE: [&str; 3] = ["inkling_tile_down", "inkling_tile_up", "inkling_tile_norm"];
+/// Everything before the gates of an attention visit with messages, by the
+/// number of sources and of queries that such a visit can have.
+const FORE: [(usize, usize, &str); 5] = [
+    (2, 1, "inkling_tile_fore_2_1"),
+    (3, 1, "inkling_tile_fore_3_1"),
+    (3, 3, "inkling_tile_fore_3_3"),
+    (4, 1, "inkling_tile_fore_4_1"),
+    (4, 3, "inkling_tile_fore_4_3"),
 ];
-const GATE: [&str; 4] = [
-    "inkling_tile_pair",
-    "inkling_tile_down",
-    "inkling_tile_up",
-    "inkling_tile_norm",
+/// The same before its experts.
+const AFTER: [(usize, usize, &str); 2] = [
+    (3, 1, "inkling_tile_after_3"),
+    (4, 1, "inkling_tile_after_4"),
+];
+/// Blends and norms of a visit without messages.
+const PLAIN: [(usize, usize, &str); 8] = [
+    (2, 1, "inkling_tile_plain_2_1"),
+    (3, 1, "inkling_tile_plain_3_1"),
+    (4, 1, "inkling_tile_plain_4_1"),
+    (5, 1, "inkling_tile_plain_5_1"),
+    (2, 3, "inkling_tile_plain_2_3"),
+    (3, 3, "inkling_tile_plain_3_3"),
+    (4, 3, "inkling_tile_plain_4_3"),
+    (5, 3, "inkling_tile_plain_5_3"),
 ];
 const LAYOUT: &str = "inkling_tile_layout";
 const TRAILS: [&str; 2] = ["inkling_tile_trail_float", "inkling_tile_trail_bfloat"];
@@ -94,10 +107,10 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
     let mut kernels = ATTENTION
         .as_flattened()
         .iter()
-        .chain(&MIX)
         .chain(&GATE)
         .chain(&TRAILS)
-        .chain([&LAYOUT, &RING, &APPEND]);
+        .chain([&LAYOUT, &RING, &APPEND, &MIX])
+        .chain(FORE.iter().chain(&AFTER).chain(&PLAIN).map(|x| &x.2));
     let built = kernels.try_for_each(|&name| build(r, d, name, SHADER));
     let built = built.and_then(|()| planes::build(r, d));
     if let Err(error) = built.and_then(|()| layout(r, d)) {
@@ -275,7 +288,7 @@ impl Rows {
     }
 }
 
-/// Outputs and statistics are query-major.
+/// The blend of five sources for one query.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mix(
     e: &mut CommandEncoder,
@@ -287,21 +300,102 @@ pub(super) fn mix(
     dest: &MlxBuffer,
     status: &MlxBuffer,
 ) -> Result<()> {
-    ensure!((1..=5).contains(&sources.len()), "invalid depth stack");
-    let rows = sources[0].shape()[0];
-    let mut buffers = [sources[0]; 9];
-    buffers[..sources.len()].copy_from_slice(sources);
-    buffers[5..].copy_from_slice(&[query, stats, dest, status]);
-    let name = MIX[sources.len() - 1];
-    for query in 0..(query.element_count() / WIDTH) as u32 {
-        let params = Rows {
-            query,
-            ..Rows::new(rows, sources.len())
-        };
-        encode(e, r, d, name, &params, &buffers, [rows, 1], 256)?;
-    }
+    let &[a, b, c, g, h] = sources else {
+        anyhow::bail!("invalid depth stack")
+    };
+    let rows = a.shape()[0];
+    let buffers = [a, b, c, g, h, query, stats, dest, status];
+    let params = Rows::new(rows, sources.len());
+    encode(e, r, d, MIX, &params, &buffers, [rows, 1], 256)?;
     e.memory_barrier();
     Ok(())
+}
+
+/// The depth stack of a half visit and the learned queries over it.
+#[derive(Clone, Copy)]
+pub(super) struct Stack<'a> {
+    pub(super) sources: &'a [&'a MlxBuffer],
+    pub(super) query: &'a MlxBuffer,
+    pub(super) status: &'a MlxBuffer,
+}
+
+impl Stack<'_> {
+    /// Run the kernel of `kernels` for this stack, with `rest` behind the
+    /// sources and the query.
+    fn encode(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        kernels: &[(usize, usize, &'static str)],
+        rest: &[&MlxBuffer],
+    ) -> Result<()> {
+        let n = self.sources.len();
+        let queries = self.query.element_count() / WIDTH;
+        let kernel = kernels.iter().find(|x| (x.0, x.1) == (n, queries));
+        let &(.., name) = kernel.context("invalid depth stack")?;
+        let mut buffers = vec![self.sources[0]; 5];
+        buffers[..n].copy_from_slice(self.sources);
+        buffers.push(self.query);
+        buffers.extend(rest);
+        buffers.push(self.status);
+        let rows = self.sources[0].shape()[0];
+        let params = Rows::new(rows, n);
+        encode(e, r, d, name, &params, &buffers, [rows, 1], 256)?;
+        e.memory_barrier();
+        Ok(())
+    }
+}
+
+/// The four messages, the blends of the stack, and the inputs of the three
+/// gates. Blends and messages are query-major.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fore(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    stack: Stack<'_>,
+    bank: [&MlxBuffer; 2],
+    query: &MlxBuffer,
+    [blends, messages]: [&MlxBuffer; 2],
+    pairs: [&MlxBuffer; 3],
+) -> Result<()> {
+    let [a, b] = bank;
+    let [x, y, z] = pairs;
+    let rest = [a, b, query, blends, messages, x, y, z];
+    stack.encode(e, r, d, &FORE, &rest)
+}
+
+/// The blend of the stack and the input of the gate before the experts.
+pub(super) fn after(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    stack: Stack<'_>,
+    message: &MlxBuffer,
+    blend: &MlxBuffer,
+    pair: &MlxBuffer,
+) -> Result<()> {
+    stack.encode(e, r, d, &AFTER, &[message, blend, pair])
+}
+
+/// The blends of the stack, each under its learned norm.
+pub(super) fn plain(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    stack: Stack<'_>,
+    gammas: &[&MlxBuffer],
+    dests: &[&MlxBuffer],
+) -> Result<()> {
+    ensure!(
+        gammas.len() == dests.len() && gammas.len() * WIDTH == stack.query.element_count(),
+        "invalid depth norms"
+    );
+    let three = |x: &[&'_ MlxBuffer]| [0, 1, 2].map(|i| x.get(i).copied().unwrap_or(x[0]).clone());
+    let (gammas, dests) = (three(gammas), three(dests));
+    let rest: Vec<_> = gammas.iter().chain(&dests).collect();
+    stack.encode(e, r, d, &PLAIN, &rest)
 }
 
 /// Keep what `row` left in the convolution histories: raw key, value and the
@@ -352,7 +446,16 @@ pub(super) fn ring(
         ..Rows::new(1, 1)
     };
     let groups = (2 * width).div_ceil(256);
-    encode(e, r, d, RING, &params, &[key, value, dest], [groups, 1], 256)
+    encode(
+        e,
+        r,
+        d,
+        RING,
+        &params,
+        &[key, value, dest],
+        [groups, 1],
+        256,
+    )
 }
 
 /// The learned RMS norm alone.
@@ -381,42 +484,37 @@ pub(super) fn norm(
     Ok(())
 }
 
-/// Working planes of one message gate.
+/// One message gate, whose normalized inputs are in `pair`.
 pub(super) struct Gate<'a> {
+    pub(super) state: MlxBuffer,
+    pub(super) message: MlxBuffer,
     pub(super) pair: &'a MlxBuffer,
     pub(super) mid: &'a MlxBuffer,
     pub(super) forget: &'a MlxBuffer,
     pub(super) gain: &'a MlxBuffer,
     /// Down, forget and gain weights.
     pub(super) weights: [&'a MlxBuffer; 3],
+    pub(super) gamma: &'a MlxBuffer,
+    pub(super) dest: &'a MlxBuffer,
+    pub(super) status: &'a MlxBuffer,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn gate(
+/// The gates of a half visit, step by step together.
+pub(super) fn gates(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
     d: &MlxDevice,
-    x: &MlxBuffer,
-    message: &MlxBuffer,
-    g: &Gate<'_>,
-    gamma: &MlxBuffer,
-    dest: &MlxBuffer,
-    status: &MlxBuffer,
+    gates: &[Gate<'_>],
 ) -> Result<()> {
-    let rows = x.shape()[0];
-    let params = Rows::new(rows, 2);
-    let buffers = [x, message, g.pair];
-    let pair = "inkling_tile_pair";
-    encode(e, r, d, pair, &params, &buffers, [rows, 1], 256)?;
-    e.memory_barrier();
     let mut project = |e: &mut CommandEncoder, x: &MlxBuffer, w: &MlxBuffer, y: &MlxBuffer| {
         let &[columns, width] = w.shape() else {
             anyhow::bail!("expected a gate matrix")
         };
+        let rows = y.shape()[0];
         let params = Rows {
             width: width as u32,
             columns: columns as u32,
-            ..params
+            ..Rows::new(rows, 2)
         };
         let tiles = rows.div_ceil(16) * (columns / 32);
         let (name, groups, threads) = if width > columns {
@@ -427,14 +525,23 @@ pub(super) fn gate(
         let buffers = [x, w, y];
         encode(e, r, d, name, &params, &buffers, [groups, 1], threads)
     };
-    project(e, g.pair, g.weights[0], g.mid)?;
+    for g in gates {
+        project(e, g.pair, g.weights[0], g.mid)?;
+    }
     e.memory_barrier();
-    project(e, g.mid, g.weights[1], g.forget)?;
-    project(e, g.mid, g.weights[2], g.gain)?;
+    for g in gates {
+        project(e, g.mid, g.weights[1], g.forget)?;
+        project(e, g.mid, g.weights[2], g.gain)?;
+    }
     e.memory_barrier();
-    let buffers = [x, gamma, dest, status, message, g.forget, g.gain];
-    let norm = "inkling_tile_norm";
-    encode(e, r, d, norm, &params, &buffers, [rows, 1], 256)?;
+    for g in gates {
+        let rows = g.state.shape()[0];
+        let (state, message) = (&g.state, &g.message);
+        let buffers = [state, g.gamma, g.dest, g.status, message, g.forget, g.gain];
+        let params = Rows::new(rows, 2);
+        let norm = "inkling_tile_norm";
+        encode(e, r, d, norm, &params, &buffers, [rows, 1], 256)?;
+    }
     e.memory_barrier();
     Ok(())
 }

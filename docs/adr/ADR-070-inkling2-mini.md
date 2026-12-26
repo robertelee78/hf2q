@@ -909,6 +909,33 @@ Tried and not adopted, the expert outputs of a prompt tile as F16: storing the e
 
 The perplexity on the texts' real next tokens did not get worse. An earlier test with fewer splits had not shown the rise. In the same run tiles of up to 8,192 and up to 4,096 rows gave the same scores bit for bit in all 84 cases, with F16 and with F32 outputs alike.
 
+Blends, norms and the inputs of the message gates of a prompt tile in one kernel: the separate kernels wrote each blend and message to memory, and the next one read it again and computed its norm. `wide.metal` now has three merged ones, built for each number of sources and queries that a visit can have. `inkling_tile_fore` makes the four messages, the blends for attention and the inputs of its three gates, `inkling_tile_after` the blend and the gate input before the experts, and `inkling_tile_plain` the blends of a visit without messages under their learned norms. The three gates of attention now run step by step together instead of one after the other. Arithmetic, order and roundings are the same. Writing keeps its own kernels.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.221, 0.222 | 0.219, 0.218 |
+| 1,111 tokens | 0.227, 0.228 | 0.225, 0.225 |
+| 1,224 tokens | 0.243, 0.242 | 0.240, 0.239 |
+| 10,297 tokens | 1.552, 1.567 | 1.503, 1.502 |
+| 10,551 tokens | 1.569, 1.570 | 1.529, 1.529 |
+| 86,289 tokens | 14.76, 14.77 | 14.41, 14.42 |
+| 87,048 tokens | 15.05, 15.06 | 14.69, 14.69 |
+
+The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
+
+| Seconds to first token | hf2q | mlx-serve |
+|---|---:|---:|
+| 303 tokens | 0.132, 0.133 | 0.159, 0.160 |
+| 1,056 tokens | 0.214, 0.212 | 0.236, 0.237 |
+| 3,984 tokens | 0.595, 0.591 | 0.564, 0.577 |
+| 7,728 tokens | 1.101, 1.103 | 1.019, 1.011 |
+| 10,107 tokens | 1.482, 1.459 | 1.352, 1.378 |
+| 61,841 tokens | 9.62, 9.61 | 9.92, 9.93 |
+| 72,639 tokens | 11.64, 11.64 | 12.18, 12.20 |
+
+- Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. With 24 damaged copies, each with one weight that makes the arithmetic overflow, every prompt was refused and the answer held only the reason.
+- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite was reported. The run on an M5 Max with macOS 27.3 is still to come.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
