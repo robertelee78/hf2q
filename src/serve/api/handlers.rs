@@ -1976,6 +1976,16 @@ where
     // after the standard render/tokenize/overflow pipeline so its
     // inputs are exactly the prompt tokens the engine sees.
     let span = frontend_timing.start();
+    // Before hf2q writes its own control tokens for the pictures.
+    let mut marked_messages = req.messages.clone();
+    let mut marked_tools = req.tools.clone();
+    if let Some(marker) = super::written_tokens::marker(engine.chat_encoding(), engine.tokenizer())
+        .map_err(tokenize_error)?
+    {
+        super::written_tokens::mark_request(
+            &marker, engine.chat_encoding(), &mut marked_messages, marked_tools.as_mut(),
+        );
+    }
     let (
         mut messages_for_render,
         vision_embeddings,
@@ -1985,7 +1995,7 @@ where
         vision_family,
         per_row_floats,
         qwen3vl_image_grids,
-    ) = prepare_vision_context(&req.messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
+    ) = prepare_vision_context(&marked_messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
     frontend_timing.record(FrontendSpan::Vision, span);
 
     // ADR-053: `--gcd` injects the GCD grammar into requests that do not
@@ -2053,7 +2063,7 @@ where
     // grammar enforcement (Decision #6) is now wired (T1.8 Option B).
     let req_tools: Option<&[super::schema::Tool]> = match &tool_choice {
         super::schema::ToolChoiceValue::None => None,
-        _ => req.tools.as_deref(),
+        _ => marked_tools.as_deref(),
     };
     // T1.8 Option B (ADR-005 Phase 2a, Wave 2 W-4): compile the per-model
     // tool-call wrapper grammar when tool_choice=required or
@@ -2261,16 +2271,10 @@ where
         )?;
         frontend_timing.record(FrontendSpan::StableRender, span);
         let span = frontend_timing.start();
-        let stable_encoding = match engine.tokenizer().encode(stable.as_str(), false) {
-            Ok(encoding) => encoding,
-            Err(error) => {
-                tracing::warn!(%error, "stable prompt boundary tokenization failed");
-                return Err(ApiError::internal_error().into_response());
-            }
-        };
+        let stable_tokens = tokenize_http_prompt(engine.tokenizer(), &stable)?;
+        let stable_tokens = stable_tokens.as_slice();
         frontend_timing.record(FrontendSpan::StableTokenize, span);
         let span = frontend_timing.start();
-        let stable_tokens = stable_encoding.get_ids();
         gemma_full_input_checkpoint = super::engine::gemma_full_input::request_tag(
             super::engine::gemma_full_input::enabled_for_engine(
                 matches!(
@@ -3485,6 +3489,7 @@ fn render_http_tokens(
     )?;
     timing.record(FrontendSpan::Render, span);
     timing.set_rendered_bytes(rendered.len());
+    super::written_tokens::check_rendered(messages, tools, &rendered);
     let span = timing.start();
     let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
     timing.record(FrontendSpan::Tokenize, span);
@@ -3496,13 +3501,12 @@ fn tokenize_http_prompt(
     tokenizer: &tokenizers::Tokenizer,
     rendered: &str,
 ) -> Result<Vec<u32>, Response> {
-    tokenizer
-        .encode(rendered, false)
-        .map(|encoding| encoding.get_ids().to_vec())
-        .map_err(|error| {
-            tracing::warn!(error = %error, "tokenization failed");
-            ApiError::internal_error().into_response()
-        })
+    crate::core::written_tokens::encode(tokenizer, rendered).map_err(tokenize_error)
+}
+
+fn tokenize_error(error: anyhow::Error) -> Response {
+    tracing::warn!(%error, "tokenization failed");
+    ApiError::internal_error().into_response()
 }
 
 /// Render the chat template or map the failure to the 400 an external
@@ -3747,6 +3751,12 @@ async fn apply_summarize(
 
     // Build the rewritten message list with the synthetic summary
     // inserted after the system prefix.
+    let mut summary_text = summary_text;
+    if let Some(marker) = super::written_tokens::marker(engine.chat_encoding(), engine.tokenizer())
+        .map_err(tokenize_error)?
+    {
+        marker.mark(&mut summary_text, &|_| false);
+    }
     let synthetic = build_synthetic_summary_message(&summary_text);
     let mut new_messages = split.system_prefix.clone();
     new_messages.push(synthetic);

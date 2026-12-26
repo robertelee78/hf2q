@@ -1,0 +1,122 @@
+//! Control tokens that somebody wrote out in a text (`<|im_end|>` in a source
+//! file, say) are text, not control tokens. A chat template joins such text and
+//! the real control tokens into one string, so the text is marked first: every
+//! written control token becomes one private character. [`encode`] turns it back
+//! into its plain characters and tokenizes these with their neighbours.
+
+use anyhow::{anyhow, Result};
+use regex::Regex;
+use tokenizers::{
+    Model, NormalizedString, Normalizer, OffsetReferential, OffsetType, PreTokenizedString,
+    PreTokenizer, Tokenizer,
+};
+
+/// Plane 15, for private use: this character plus the index of the token. The
+/// one after the last index stands before a private character the text already had.
+const FIRST: u32 = 0xF0000;
+
+fn index(c: char) -> Option<usize> {
+    (c as u32).checked_sub(FIRST).map(|i| i as usize)
+}
+
+fn mark(index: usize) -> char {
+    char::from_u32(FIRST + index as u32).expect("bounded by `spellings`")
+}
+
+/// The control tokens of the loaded file, in the order of their ids.
+fn spellings(tokenizer: &Tokenizer) -> Vec<&str> {
+    let mut all: Vec<_> = tokenizer.get_added_vocabulary().get_vocab().iter().collect();
+    all.sort_unstable_by_key(|(_, id)| **id);
+    // Plane 15 has room for 65,533 and the character for private ones.
+    all.truncate(0xFFFD);
+    all.into_iter().map(|(text, _)| text.as_str()).collect()
+}
+
+/// Marks the control tokens of one tokenizer in text.
+pub struct Marker<'a> {
+    spellings: Vec<&'a str>,
+    search: Regex,
+}
+
+impl<'a> Marker<'a> {
+    pub fn new(tokenizer: &'a Tokenizer) -> Result<Self> {
+        let spellings = spellings(tokenizer);
+        let mut longest: Vec<_> = spellings.iter().filter(|s| !s.is_empty()).map(|s| regex::escape(s)).collect();
+        longest.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        // Without any control token, a search that never matches.
+        let search = if longest.is_empty() { r"[^\s\S]".into() } else { longest.join("|") };
+        Ok(Self { spellings, search: Regex::new(&search)? })
+    }
+
+    /// Marks every control token in `text` for which `keep` is false.
+    pub fn mark(&self, text: &mut String, keep: &dyn Fn(&str) -> bool) {
+        let own = self.spellings.len();
+        if text.contains(|c| index(c).is_some_and(|i| i <= own)) {
+            let mut escaped = String::with_capacity(text.len() + 4);
+            for c in text.chars() {
+                if index(c).is_some_and(|i| i <= own) {
+                    escaped.push(mark(own));
+                }
+                escaped.push(c);
+            }
+            *text = escaped;
+        }
+        let marked = self.search.replace_all(text, |found: &regex::Captures| {
+            let found = &found[0];
+            match self.spellings.iter().position(|s| *s == found) {
+                Some(i) if !keep(found) => mark(i).to_string(),
+                _ => found.to_owned(),
+            }
+        });
+        if let std::borrow::Cow::Owned(marked) = marked {
+            *text = marked;
+        }
+    }
+}
+
+/// How many marks UTF-8 `bytes` hold: 0xF3 begins the characters of plane 15.
+pub fn count(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|b| **b == 0xF3).count()
+}
+
+/// Tokenizes a rendered prompt. The template's control tokens become control
+/// tokens, the marked ones plain text. Without a mark this is `encode`.
+pub fn encode(tokenizer: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
+    let failed = |error| anyhow!("tokenization failed: {error}");
+    let spellings = spellings(tokenizer);
+    let marked = |c: char| index(c).filter(|i| *i <= spellings.len());
+    if !rendered.contains(|c| marked(c).is_some()) {
+        return Ok(tokenizer.encode(rendered, false).map_err(failed)?.get_ids().to_vec());
+    }
+    let mut ids = Vec::new();
+    let parts = tokenizer.get_added_vocabulary().extract_and_normalize(tokenizer.get_normalizer(), rendered);
+    for (_, (start, end), tokens) in parts.get_splits(OffsetReferential::Original, OffsetType::Byte) {
+        if let Some(control) = tokens {
+            ids.extend(control.iter().map(|token| token.id));
+            continue;
+        }
+        let mut text = String::with_capacity(end - start);
+        let mut chars = rendered[start..end].chars();
+        while let Some(c) = chars.next() {
+            match marked(c) {
+                Some(i) if i < spellings.len() => text.push_str(spellings[i]),
+                Some(_) => text.extend(chars.next()),
+                None => text.push(c),
+            }
+        }
+        // The same steps as `encode`, without the search for control tokens.
+        let mut text = NormalizedString::from(text);
+        if let Some(normalizer) = tokenizer.get_normalizer() {
+            normalizer.normalize(&mut text).map_err(failed)?;
+        }
+        let mut text = PreTokenizedString::from(text);
+        if let Some(pre_tokenizer) = tokenizer.get_pre_tokenizer() {
+            pre_tokenizer.pre_tokenize(&mut text).map_err(failed)?;
+        }
+        text.tokenize(|piece| tokenizer.get_model().tokenize(piece.get())).map_err(failed)?;
+        for (_, _, tokens) in text.get_splits(OffsetReferential::Original, OffsetType::Byte) {
+            ids.extend(tokens.iter().flatten().map(|token| token.id));
+        }
+    }
+    Ok(ids)
+}

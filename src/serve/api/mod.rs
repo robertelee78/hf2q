@@ -57,6 +57,7 @@ pub mod schema;
 pub mod sse;
 pub mod state;
 pub mod tq_packed_descriptor;
+mod written_tokens;
 mod token_text;
 mod tool_call_id;
 
