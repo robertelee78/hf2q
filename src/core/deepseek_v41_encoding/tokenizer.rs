@@ -272,9 +272,10 @@ mod tests {
         assert_eq!(prompt.images.len(), 1);
         assert_eq!(prompt.images[0].field("url"), "current.png");
         // A type-looking source string is never promoted to an image token.
-        assert!(native
+        let (prompt, _) = native
             .encode_messages(&[Message::new("user", IMAGE_PLACEHOLDER)], &[], chat())
-            .is_err());
+            .unwrap();
+        assert_eq!(control_spellings(&prompt), [BOS, USER, ASSISTANT, THINK_END]);
     }
 
     #[test]
