@@ -314,11 +314,16 @@
     "command": "HF2Q_UNSAFE_EXPERIMENTS=1 RAYON_NUM_THREADS=32 hf2q convert \"$SOURCE\" --quant deepseek41-iq3 --imatrix \"$C7B\" -o \"$DESCRIPTOR\"",
     "commit": "23e890d6d",
     "descriptor_sha256": "4a903746df6ab96620df5d89339eeec530dee0f3360b655a443205a69e489629",
-    "elapsed_seconds_without_pauses": 6583,
+    "disk_bytes_used": 396372594688,
+    "disk_note": "Space taken by the output folder at the last reading; parts are written in place and not copied afterwards.",
+    "elapsed_seconds": 8332,
     "exit_code": 0,
     "exit_code_note": "Recorded by the parent process, which was never paused. The program itself was paused for 1,749 s during speed tests.",
     "gguf_bytes": 396361306400,
     "manifest_sha256": "997ac81e48ede734a8480668801e7db1d94c51dd9f5624cd26beb02438fa5b04",
+    "maximum_rss_bytes_sampled": 4463280128,
+    "maximum_rss_note": "Highest of the readings taken once a minute (ps); a shorter peak between two readings would be missed. 139 readings.",
+    "paused_seconds": 1749,
     "receipt_sha256": "89594703681835e20bb9647fa4cc95d8cda282e12204df14fb606328088ebf6a"
   },
   "files_check": {
