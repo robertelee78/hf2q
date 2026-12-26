@@ -593,7 +593,8 @@
         1.5,
         1.7
       ]
-    }
+    },
+    "script_commit": "17cb65454"
   },
   "omp_check_glp": {
     "command": "scripts/omp_release_check.py deepseek41 OUT --glp",
@@ -833,7 +834,8 @@
         1.5,
         1.5
       ]
-    }
+    },
+    "script_commit": "17cb65454"
   },
   "schema": "hf2q.adr066.c10.conversion.v1",
   "scope": "deepseek41-iq3 only. Storage error, loading and one omp check each without and with --glp; not the Q2c quality comparison."
