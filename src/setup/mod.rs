@@ -74,6 +74,10 @@ pub(crate) fn load_operator_config(
     fs::load_config_if_present(&root)
 }
 
+pub(crate) fn config_path(explicit_root: Option<&Path>) -> Result<PathBuf, SetupError> {
+    Ok(resolve_root(explicit_root)?.join("config.toml"))
+}
+
 pub(crate) fn prepare_config_purge(
     explicit_root: Option<&Path>,
 ) -> Result<ConfigPurgePlan, SetupError> {

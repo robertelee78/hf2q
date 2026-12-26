@@ -402,7 +402,8 @@ pub struct SetupArgs {
     pub serve_kv_persist_budget: Option<String>,
 
     /// Accept the displayed values without prompting. A fresh config uses the
-    /// canonical Qwen3.8 guide defaults; a rerun retains current values.
+    /// canonical Qwen3.8 guide defaults; a rerun retains current values, except
+    /// that a recorded `fifo_serial` scheduler becomes `inflight_batched`.
     /// Explicit setup flags override individual values.
     #[arg(long, default_value_t = false)]
     pub accept_defaults: bool,

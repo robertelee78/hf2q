@@ -183,8 +183,8 @@ impl ApiError {
     /// **ADR-005 Phase 2 Decision #2** — serialized FIFO queue under
     /// [`crate::serve::api::engine::EngineMode::SerialFifo`] (= the
     /// [`crate::serve::scheduler::SchedulerPolicy::FifoSerial`] scheduler).
-    /// **ADR-005 Phase 2 Decision #19** — under FifoSerial (default at
-    /// engine spawn unless overridden by `--scheduler` or setup config),
+    /// **ADR-005 Phase 2 Decision #19** — under FifoSerial (only with
+    /// `--scheduler fifo-serial` or a setup config that records it),
     /// `queue_full` fires when the bounded mpsc channel
     /// (`Engine::spawn(queue_capacity)`) is at hard cap.
     ///

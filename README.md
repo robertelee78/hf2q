@@ -141,7 +141,7 @@ hf2q setup --accept-defaults
 The canonical Qwen3.8 guide profile records Q4_K_M conversion, localhost port
 8081, and inflight-batched serving with four active slots, the same scheduler and slot
 count a plain `hf2q serve` uses with no config. Interactive setup can
-change those choices for another workload or model family. Explicit command
+change those choices, except the scheduler, which only `--serve-scheduler` sets. Explicit command
 flags still win. The active-slot count accepts 1-8 on every family (default
 4); a value above 8 is rejected because raising the bound requires a
 hands-on qualification at the new width. Use the global
