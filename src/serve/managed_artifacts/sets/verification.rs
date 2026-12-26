@@ -125,9 +125,12 @@ pub(super) fn lock(directory: &Directory) -> Result<OpenedFile> {
         },
         Err(error) => return Err(error.into()),
     };
+    // A lock file holds no secrets of its own and flock is what keeps two
+    // processes apart, so the reported mode of a disk that keeps none is
+    // accepted; where ownership is enforced the old strictness stands.
     anyhow::ensure!(
-        file.identity.mode & 0o7777 == 0o600,
-        "verification lock must be private (0600)"
+        !crate::core::mode_support::others_can_read(&file.file, file.identity.mode),
+        "verification lock can be read by the other users of this Mac"
     );
     // SAFETY: the fd is owned and retained for the full protected operation.
     if unsafe { libc::flock(file.file.as_raw_fd(), libc::LOCK_EX) } != 0 {

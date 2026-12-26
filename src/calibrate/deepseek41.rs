@@ -205,11 +205,9 @@ pub(super) fn calibrate(cfg: CalibrateConfig, gguf: GgufFile) -> Result<()> {
     });
     let mut report_file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer_pretty(report_file.as_file_mut(), &report)?;
-    report_file
-        .persist_noclobber(&out)
+    crate::core::no_replace::persist_no_replace(report_file.into_temp_path(), &out)
         .with_context(|| format!("write {}", out.display()))?;
-    staged
-        .persist_noclobber(&cfg.out)
+    crate::core::no_replace::persist_no_replace(staged, &cfg.out)
         .with_context(|| format!("publish {}", cfg.out.display()))?;
     eprintln!("[calibrate] Flash-1214 zero={zero}, live={live}; behavioral efficacy unmeasured");
     Ok(())

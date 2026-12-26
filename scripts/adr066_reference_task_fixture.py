@@ -169,11 +169,12 @@ def check_controls(client: dict) -> None:
             raise ValueError('unexpected tool configuration: ' + name)
 
 
-def confined_command(client: dict, argv: list[str], evidence: Path, timeout: float) -> dict:
+def confined_command(client: dict, argv: list[str], evidence: Path, timeout: float, *,
+                     silence: bool = False) -> dict:
     check_controls(client)
     # Inline trusted bytes close the policy-file check/use race. No unsandboxed fallback.
     receipt = owned_command(['/usr/bin/sandbox-exec', '-p', client['sandbox']['text'], *argv],
-                            Path(client['workspace']), client['env'], evidence, timeout)
+                            Path(client['workspace']), client['env'], evidence, timeout, silence=silence)
     receipt['confinement'] = {'policy_sha256': client['sandbox']['sha256'],
                               'env_sha256': client['env_sha256'], 'controls_verified': True}
     Path(receipt['receipt_path']).write_text(json.dumps(receipt, indent=2) + '\n')
@@ -248,8 +249,10 @@ def isolated_env(root: Path, toolchain: Path | None = None) -> dict[str, str]:
 
 
 def owned_command(argv: list[str], cwd: Path, env: dict[str, str], evidence: Path,
-                  timeout: float) -> dict:
-    """Run a bounded, owned group; always retain bytes and the receipt, even on timeout."""
+                  timeout: float, *, silence: bool = False) -> dict:
+    """Run a bounded, owned group; always retain bytes and the receipt, even on timeout.
+
+    With silence, the timeout counts from the last output, so only a stuck command ends."""
     if not 0 < timeout <= 3600:
         raise ValueError('timeout must be in (0,3600]')
     evidence.mkdir(parents=True, exist_ok=False)
@@ -280,6 +283,8 @@ def owned_command(argv: list[str], cwd: Path, env: dict[str, str], evidence: Pat
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
                         continue
+                    if silence:
+                        deadline = time.monotonic() + timeout
                     room = 8 * 1024 * 1024 - sizes[key.data]
                     key.data.write(data[:room])
                     sizes[key.data] += min(len(data), room)

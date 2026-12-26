@@ -292,10 +292,19 @@ fn existing(path: &Path) -> Result<ResolvedSplitBundle> {
     );
     let mut expected = std::collections::HashSet::from([SPLIT_MANIFEST_FILE]);
     expected.extend(bundle.manifest().files().map(|r| r.name.as_str()));
-    for entry in fs::read_dir(bundle.generation_dir())? {
-        let name = entry?.file_name();
+    let generation = crate::core::split_artifact::filesystem::Directory::open_root(
+        bundle.generation_dir(),
+    )?;
+    let present = generation.names()?;
+    // macOS writes a `._NAME` companion beside anything it creates on a disk
+    // without extended attributes, at any time; it is not a member.
+    let companions = generation.apple_double_companions(&present)?;
+    for name in &present {
+        if companions.contains(name) {
+            continue;
+        }
         ensure!(
-            name.to_str().is_some_and(|n| expected.remove(n)),
+            expected.remove(name.as_str()),
             "unexpected generation member {name:?}"
         );
     }

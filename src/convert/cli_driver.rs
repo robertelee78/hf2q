@@ -739,7 +739,9 @@ fn run_convert_internal_with_imatrix_loader(
         conversion_source
     };
     if let (Some(path), Some(data)) = (&args.imatrix_out, imatrix_data.as_ref()) {
-        data.write_gguf(path, &data.loaded.datasets)?;
+        crate::convert::imatrix_out::publish(path, args.no_clobber, |path| {
+            Ok(data.write_gguf(path, &data.loaded.datasets)?)
+        })?;
     }
     let split_context = if detected_arch == ArchName::Deepseek41 {
         Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
@@ -1511,9 +1513,11 @@ fn publish_conversion_transaction(
     })?;
     let result = (|| {
         temporary_output.as_file().sync_all()?;
-        temporary_output
-            .persist_noclobber(workspace.staged_path(PairMemberRole::Text))
-            .map_err(|error| ConvertError::Io(error.error))?;
+        crate::core::no_replace::persist_no_replace(
+            temporary_output.into_temp_path(),
+            workspace.staged_path(PairMemberRole::Text),
+        )
+        .map_err(|error| ConvertError::Io(error.error))?;
 
         let mut destinations = Vec::new();
         if let Some(receipt) = success_receipt {
@@ -1605,8 +1609,7 @@ fn promote_temporary_output(
 ) -> Result<(), ConvertError> {
     temporary.as_file().sync_all()?;
     if no_clobber {
-        temporary
-            .persist_noclobber(output)
+        crate::core::no_replace::persist_no_replace(temporary.into_temp_path(), output)
             .map_err(|error| ConvertError::Io(error.error))?;
     } else {
         temporary
