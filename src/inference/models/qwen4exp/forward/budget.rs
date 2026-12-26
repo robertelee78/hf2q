@@ -3,15 +3,17 @@ use super::SMALL;
 use anyhow::{ensure, Result};
 
 /// Prompt rows that are read at once while others are being answered. On an M5
-/// Max, 1,024 rows stopped the answers for up to 0.45 seconds, 512 for 0.27.
-const PIECE: usize = 512;
+/// Ultra the answers stop for up to 0.17 seconds, with 512 rows for 0.12, but
+/// a row costs much less in the larger window.
+const PIECE: usize = 1024;
 
 /// Attention answers the rows of a large window in groups of this size, from
 /// the lane's first row on, and rounds by group.
 pub const GROUP: usize = 4;
 
-/// Windows for the answers between two such pieces.
-const ANSWERS: usize = 2;
+/// Windows for the answers between two such pieces: one per 256 rows, so that
+/// a larger piece does not slow the answers down.
+const ANSWERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Demand {
