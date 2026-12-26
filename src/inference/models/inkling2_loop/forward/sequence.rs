@@ -59,7 +59,6 @@ pub(super) struct Row {
     key: MlxBuffer,
     value: MlxBuffer,
     gated: MlxBuffer,
-    kept: MlxBuffer,
     scratch: Option<MlxBuffer>,
     // Use the tensor attention, whose planes are padded to whole blocks.
     wide: bool,
@@ -120,7 +119,6 @@ impl Row {
             key: b(&[rows, kv, dim])?,
             value: b(&[rows, kv, dim])?,
             gated: f(&[rows, heads, dim])?,
-            kept: f(&[rows, heads, 2])?,
             scratch: None,
             wide: false,
             tiles: false,
@@ -158,7 +156,6 @@ impl Row {
             row.key = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
             row.value = wide::padded(d, DType::BF16, &[rows, KV_HEADS, DIM])?;
             row.gated = wide::padded(d, DType::F32, &[rows, HEADS, DIM])?;
-            row.kept = wide::padded(d, DType::F32, &[rows, HEADS, 2])?;
             row.wide = true;
             row.tiles = reading == Reading::Tiles;
         }
@@ -185,7 +182,6 @@ impl Row {
             &mut self.key,
             &mut self.value,
             &mut self.gated,
-            &mut self.kept,
         ];
         let one = one.chain(&mut self.raw).map(|plane| (plane, false));
         one.chain(blocks.map(|plane| (plane, true)))
