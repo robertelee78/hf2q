@@ -97,6 +97,12 @@ impl Store {
             dir.metadata()?.uid() == rustix::process::geteuid().as_raw(),
             "Flash prompt directory must belong to the server user"
         );
+        // A directory that others can open is refused where the disk keeps
+        // permissions, as before: what is in it may not be hf2q's.
+        ensure!(
+            !crate::core::mode_support::others_can_read(&dir, dir.metadata()?.mode()),
+            "Flash prompt directory must be private to the server user"
+        );
         // exFAT and FAT32 store no permissions, so the mode cannot be made
         // private there. That is said once and does not stop serving.
         let privacy = crate::core::mode_support::make_private(&dir, 0o700)
