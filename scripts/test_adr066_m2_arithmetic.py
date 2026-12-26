@@ -11,6 +11,22 @@ from adr066_m2_oracle.compiled import build, Kernel
 from adr066_oracle import kernels
 
 
+class FusedGateMerge(torch.nn.Module):
+    """Small gate/merge consumer: a two-ULP F32 change crosses a BF16 midpoint."""
+    def __init__(self):
+        super().__init__()
+        self.hc_mult, self.dim = 4, 1
+        self.q_weight = torch.nn.Parameter(torch.ones((4, 1)))
+        self.k_weight = torch.nn.Parameter(torch.ones((4, 1)))
+
+    def forward(self, x, signed_sqrt, token_mask=None):
+        weight = self.q_weight.float() * self.k_weight.float()
+        gate = torch.sigmoid(signed_sqrt)
+        if token_mask is not None:
+            gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
+        return (x.float() + gate.unsqueeze(-1) * weight).to(x.dtype)
+
+
 class DecodedArithmeticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -49,6 +65,23 @@ class DecodedArithmeticTests(unittest.TestCase):
                 output = self.call(x, weight, dtype)
                 self.assertEqual(output.dtype, torch.bfloat16)
                 self.assertEqual(output.item(), 1.015625)
+
+    def test_fused_engram_gate_merge_keeps_scalar_bits_in_long_masked_prefix(self):
+        # Reduced from the real layer14 position23/feature1933 failure.
+        # No model parameters or large activation fixture is needed.
+        signed = torch.tensor([[[-6.341150760650635, -2.4032349586486816,
+                                 -2.739078998565674, -2.4963455200195312]]], dtype=torch.float32)
+        incoming = torch.full((1, 259, 4, 1), 0.019775390625, dtype=torch.bfloat16)
+        mask = torch.ones((1, 259), dtype=torch.bool)
+        mask[:, [63, 127]] = False
+        merge = FusedGateMerge()
+        arithmetic.bind_gate_product(merge, torch.full((4, 1), -0.66796875, dtype=torch.float32))
+        expected = torch.cat([merge(incoming[:, p:p + 1], signed, mask[:, p:p + 1])
+                              for p in range(259)], dim=1)
+        actual = merge(incoming, signed.repeat(1, 259, 1), mask)
+        self.assertTrue(torch.equal(actual.view(torch.int16), expected.view(torch.int16)))
+        self.assertEqual(actual[0, 23, 3, 0].item(), -0.031005859375)
+        self.assertTrue(torch.equal(actual[:, [63, 127]], incoming[:, [63, 127]]))
 
     def test_plain_load_classes_and_invalid_width(self):
         for dtype in (torch.float32, torch.bfloat16):

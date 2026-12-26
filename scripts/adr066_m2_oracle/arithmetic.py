@@ -70,6 +70,19 @@ def _softplus_rows(x):
     return result
 
 
+def _sigmoid_tokens(x):
+    # Engram's four F32 gates choose a different sigmoid SIMD/tail path
+    # when tokens are physically bundled. Preserve each source token call.
+    kernels.require(x.ndim == 3 and x.shape[0] == 1 and x.dtype == torch.float32
+                    and x.device.type == 'cpu', 'Engram sigmoid requires CPU F32 token rows')
+    if x.shape[1] == 1:
+        return torch.sigmoid(x)
+    result = torch.empty_like(x)
+    for row in range(x.shape[1]):
+        result[:, row:row + 1].copy_(torch.sigmoid(x[:, row:row + 1]))
+    return result
+
+
 def _clone(function, **overrides):
     bound = types.FunctionType(function.__code__, dict(function.__globals__, **overrides),
                                function.__name__, function.__defaults__, function.__closure__)
@@ -166,7 +179,8 @@ def bind_gate_product(engram, product):
                                      attr='_adr066_gate_product', ctx=ast.Load())
     ast.fix_missing_locations(tree)
     namespace = {}
-    exec(compile(tree, '<adr066-ista-fused-gate>', 'exec'), original.__globals__, namespace)
+    scope = dict(original.__globals__, torch=_Proxy(torch, sigmoid=_sigmoid_tokens))
+    exec(compile(tree, '<adr066-ista-fused-gate>', 'exec'), scope, namespace)
     engram.register_parameter('_adr066_gate_product', torch.nn.Parameter(product, requires_grad=False))
     del engram.q_weight
     del engram.k_weight
