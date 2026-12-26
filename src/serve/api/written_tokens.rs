@@ -39,14 +39,17 @@ pub(super) fn mark_request(
     let none = |_: &str| false;
     for message in messages {
         let keep: &dyn Fn(&str) -> bool = if message.role == "assistant" { &looked_for } else { &none };
+        let mark = |text: &mut String| {
+            marker.mark(text, keep);
+            // The next part or message may go on in the middle of a token.
+            marker.close(text, false);
+        };
         match &mut message.content {
-            Some(MessageContent::Text(text)) => marker.mark(text, keep),
+            Some(MessageContent::Text(text)) => mark(text),
             Some(MessageContent::Parts(parts)) => {
                 for part in parts {
                     if let ContentPart::Text { text } = part {
-                        marker.mark(text, keep);
-                        // The next part may go on in the middle of a token.
-                        marker.close(text, false);
+                        mark(text);
                     }
                 }
             }
@@ -69,8 +72,7 @@ pub(super) fn mark_request(
                     mark_json(marker, &mut value);
                     let marked = value.to_string();
                     // Flash-0731 prints both of two equal keys; `value` has the last.
-                    let hidden = marker.found(arguments) > 0 || template.is_empty() && arguments.contains("\\u");
-                    if count(marked.as_bytes()) > 0 || hidden {
+                    if count(marked.as_bytes()) > 0 || marker.found(arguments) > 0 {
                         *arguments = marked;
                     }
                 }
