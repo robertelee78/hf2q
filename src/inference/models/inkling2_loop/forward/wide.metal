@@ -144,11 +144,11 @@ inline ita_span ita_ring_span(const int start, const int low) {
 // All buffers of rows but sink and gate are allocated in whole blocks: a last
 // partial block reads finite padding, which the position mask gives weight zero. A rollback
 // zeroes what it leaves behind the end of the history for that reason.
-template <bool GLOBAL, bool FIRST>
+template <bool GLOBAL, bool FIRST, typename T>
 METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const bfloat *rel,
-        device const bfloat *table, device const float *sink, device const float *gate,
+        device const bfloat *table, device const T *sink, device const T *gate,
         device bfloat *prior_k, device bfloat *prior_v, device bfloat *k, device bfloat *v,
-        device float *out, const int head, const int first, const ushort lane) {
+        device T *out, const int head, const int first, const ushort lane) {
     const int count = p.rows, start = p.start;
     if (first >= count) return;
     ita_dots dots;
@@ -214,33 +214,39 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
     const float scale[2] = {1.0f / rows.total[0], 1.0f / rows.total[1]};
     float sums[ITA_D / 2];
     ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) sums[i] = acc[i];
+    // The projection of the output finds one that is not finite: such an input makes
+    // its whole row so. A test here would cost a fifth of a local visit.
     ITA_UNROLL (int i = 0; i < ITA_D / 2; ++i) {
         const int r = (i >> 2) & 1;
         if (!rows.filled[r]) continue;
         const int to = (rows.row[r] * 24 + head) * ITA_D + ita_column(lane, i);
         const float sigmoid = 1.0f / (1.0f + precise::exp(-ita_b(gate[to])));
-        out[to] = ita_b(ita_b(sums[i] * scale[r]) * sigmoid);
+        out[to] = T(ita_b(ita_b(sums[i] * scale[r]) * sigmoid));
     }
 }
 
 // Four SIMD groups take 64 rows of one head.
-#define ITA_KERNEL(NAME, GLOBAL, FIRST)                                                            \
+#define ITA_KERNEL(NAME, GLOBAL, FIRST, T)                                                         \
 kernel void NAME(                                                                                  \
         constant InkTile &p [[buffer(0)]],                                                         \
         device bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],                    \
         device const bfloat *table [[buffer(3)]],                                                  \
-        device const float *sink [[buffer(4)]], device const float *gate [[buffer(5)]],            \
+        device const T *sink [[buffer(4)]], device const T *gate [[buffer(5)]],                    \
         device bfloat *prior_k [[buffer(6)]], device bfloat *prior_v [[buffer(7)]],                \
         device bfloat *k [[buffer(8)]], device bfloat *v [[buffer(9)]],                            \
-        device float *out [[buffer(10)]],                                                          \
+        device T *out [[buffer(10)]],                                                              \
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],       \
         ushort sg [[simdgroup_index_in_threadgroup]]) {                                            \
-    ita_attend<GLOBAL, FIRST>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,           \
-        g.x, int(p.skip + g.y * 64) + sg * ITA_Q, lane);                                            \
+    ita_attend<GLOBAL, FIRST, T>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,        \
+        g.x, int(p.skip + g.y * 64) + sg * ITA_Q, lane);                                           \
 }
-ITA_KERNEL(inkling_tile_global, true, false)
-ITA_KERNEL(inkling_tile_global_first, true, true)
-ITA_KERNEL(inkling_tile_local, false, false)
+// Sink, gate and output are F32, or BF16 (_b) where the projections store it.
+ITA_KERNEL(inkling_tile_global, true, false, float)
+ITA_KERNEL(inkling_tile_global_first, true, true, float)
+ITA_KERNEL(inkling_tile_local, false, false, float)
+ITA_KERNEL(inkling_tile_global_b, true, false, bfloat)
+ITA_KERNEL(inkling_tile_global_first_b, true, true, bfloat)
+ITA_KERNEL(inkling_tile_local_b, false, false, bfloat)
 
 // Puts a tile's keys and values behind the history of a global visit, and zeros
 // after them to the end of the block: a zero weight does not hide a NaN.
@@ -337,11 +343,14 @@ METAL_FUNC void ita_mix(constant InkRows &p, thread device const float *(&planes
         score[j] = precise::exp((score[j] - peak) * (1.0f / 48.0f));
         sum += score[j];
     }
+    bool bad = false;
     ITA_UNROLL (uint i = 0; i < 9; ++i) {
         float y = 0;
         ITA_UNROLL (int j = 0; j < N; ++j) y = fma(score[j] / sum, x[j][i] * scale[j], y);
+        bad |= ita_bad(y);
         dest[to * ITW + i * 256 + tid] = y;
     }
+    if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
 }
 #define ITA_MIX(NAME, N)                                                                           \
 kernel void NAME(                                                                                  \
@@ -479,18 +488,23 @@ kernel void inkling_tile_norm(
 
 // The raw key, value and writers of row `query`, one after the other and
 // rounded as in the caches. `width` is that of a key.
-kernel void inkling_tile_trail(
+template <typename T> kernel void inkling_tile_trail(
         constant InkRows &p [[buffer(0)]],
-        device const float *key [[buffer(1)]], device const float *value [[buffer(2)]],
-        device const float *attention [[buffer(3)]], device const float *experts [[buffer(4)]],
+        device const T *key [[buffer(1)]], device const T *value [[buffer(2)]],
+        device const T *attention [[buffer(3)]], device const float *experts [[buffer(4)]],
         device bfloat *dest [[buffer(5)]], uint i [[thread_position_in_grid]]) {
     const uint both = 2 * p.width;
     const bool kv = i < both;
     const uint width = kv ? p.width : ITW, at = kv ? i : i - both;
     if (at >= 2 * width) return;
     const uint from = p.query * width + at % width;
-    dest[i] = bfloat(at < width ? (kv ? key : attention)[from] : (kv ? value : experts)[from]);
+    dest[i] = at < width ? bfloat((kv ? key : attention)[from])
+        : kv ? bfloat(value[from]) : bfloat(experts[from]);
 }
+#define ITA_TRAIL(T) template [[host_name("inkling_tile_trail_" #T)]] kernel void inkling_tile_trail<T>( \
+    constant InkRows &, device const T *, device const T *, device const T *, device const float *,    \
+    device bfloat *, uint);
+ITA_TRAIL(float) ITA_TRAIL(bfloat)
 
 // The key and value of row `query`, one after the other.
 kernel void inkling_tile_ring(

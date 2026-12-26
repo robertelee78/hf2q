@@ -15,10 +15,19 @@ const KEYS: usize = 32;
 
 const SHADER: &str = include_str!("wide.metal");
 
-const ATTENTION: [&str; 3] = [
-    "inkling_tile_local",
-    "inkling_tile_global_first",
-    "inkling_tile_global",
+/// Local, global from token 0 on, and global after a history. First those for
+/// F32 projections, then those for BF16.
+const ATTENTION: [[&str; 3]; 2] = [
+    [
+        "inkling_tile_local",
+        "inkling_tile_global_first",
+        "inkling_tile_global",
+    ],
+    [
+        "inkling_tile_local_b",
+        "inkling_tile_global_first_b",
+        "inkling_tile_global_b",
+    ],
 ];
 const APPEND: &str = "inkling_tile_append";
 /// By the number of sources, from one on.
@@ -36,7 +45,7 @@ const GATE: [&str; 4] = [
     "inkling_tile_norm",
 ];
 const LAYOUT: &str = "inkling_tile_layout";
-const TRAIL: &str = "inkling_tile_trail";
+const TRAILS: [&str; 2] = ["inkling_tile_trail_float", "inkling_tile_trail_bfloat"];
 const RING: &str = "inkling_tile_ring";
 
 /// How this host reads prompts. The wide kernels and those for tiles round
@@ -83,22 +92,14 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
         return Ok(Reading::Narrow);
     }
     let mut kernels = ATTENTION
+        .as_flattened()
         .iter()
         .chain(&MIX)
         .chain(&GATE)
-        .chain([&LAYOUT, &TRAIL, &RING, &APPEND]);
-    let built = kernels.try_for_each(|&name| -> Result<()> {
-        r.try_register_source(name, SHADER)?;
-        let pipeline = r.get_pipeline(name, d.metal_device())?;
-        ensure!(
-            pipeline.thread_execution_width() == 32
-                && pipeline.max_total_threads_per_threadgroup() >= 256
-                && pipeline.static_threadgroup_memory_length()
-                    <= d.metal_device().max_threadgroup_memory_length(),
-            "{name} does not fit this GPU"
-        );
-        Ok(())
-    });
+        .chain(&TRAILS)
+        .chain([&LAYOUT, &RING, &APPEND]);
+    let built = kernels.try_for_each(|&name| build(r, d, name, SHADER));
+    let built = built.and_then(|()| planes::build(r, d));
     if let Err(error) = built.and_then(|()| layout(r, d)) {
         eprintln!("{SLOW}: {}", reason(&error));
         return Ok(Reading::Narrow);
@@ -112,6 +113,24 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
         return Ok(Reading::Wide);
     }
     Ok(Reading::Tiles)
+}
+
+pub(super) fn build(
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    name: &'static str,
+    shader: &'static str,
+) -> Result<()> {
+    r.try_register_source(name, shader)?;
+    let pipeline = r.get_pipeline(name, d.metal_device())?;
+    ensure!(
+        pipeline.thread_execution_width() == 32
+            && pipeline.max_total_threads_per_threadgroup() >= 256
+            && pipeline.static_threadgroup_memory_length()
+                <= d.metal_device().max_threadgroup_memory_length(),
+        "{name} does not fit this GPU"
+    );
+    Ok(())
 }
 
 /// The attention keeps its tiles in registers and has to know which elements
@@ -154,7 +173,21 @@ fn encode<P: bytemuck::Pod>(
     groups: [usize; 2],
     threads: u64,
 ) -> Result<()> {
-    r.try_register_source(name, SHADER)?;
+    launch(e, r, d, (name, SHADER), params, buffers, groups, threads)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch<P: bytemuck::Pod>(
+    e: &mut CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    (name, shader): (&'static str, &'static str),
+    params: &P,
+    buffers: &[&MlxBuffer],
+    groups: [usize; 2],
+    threads: u64,
+) -> Result<()> {
+    r.try_register_source(name, shader)?;
     let pipeline = r.get_pipeline(name, d.metal_device())?;
     let mut args = vec![(0, KernelArg::Bytes(as_bytes(params)))];
     args.extend((1..).zip(buffers.iter().map(|b| KernelArg::Buffer(b))));
@@ -194,7 +227,8 @@ pub(super) fn attention(
         "history shorter than one block"
     );
     let groups = [24, ((history.rows - history.skip) as usize).div_ceil(BLOCK)];
-    let (mut buffers, mut name) = (*buffers, ATTENTION[0]);
+    let names = ATTENTION[usize::from(buffers[4].dtype() == DType::BF16)];
+    let (mut buffers, mut name) = (*buffers, names[0]);
     e.memory_barrier();
     if global {
         let (start, rows) = (history.start as usize, history.rows as usize);
@@ -205,13 +239,13 @@ pub(super) fn attention(
             // that of the slot: a last block that does not fit moves back, and
             // must do so here as in a tile that starts later.
             buffers.copy_within(7..9, 5);
-            name = ATTENTION[1];
+            name = names[1];
         } else {
             let planes = [buffers[7], buffers[8], buffers[5], buffers[6]];
             let groups = [end.next_multiple_of(KEYS) - start, 1];
             encode(e, r, d, APPEND, &history, &planes, groups, 256)?;
             e.memory_barrier();
-            name = ATTENTION[2];
+            name = names[2];
         }
     }
     encode(e, r, d, name, &history, &buffers, groups, 128)?;
@@ -277,7 +311,7 @@ pub(super) fn trail(
     r: &mut KernelRegistry,
     d: &MlxDevice,
     row: usize,
-    raw: &[MlxBuffer; 4],
+    raw: [&MlxBuffer; 4],
     dest: &MlxBuffer,
 ) -> Result<()> {
     let width = raw[0].shape()[1];
@@ -294,7 +328,8 @@ pub(super) fn trail(
     let buffers = [k, v, attention, experts, dest];
     let groups = dest.element_count().div_ceil(256);
     e.memory_barrier();
-    encode(e, r, d, TRAIL, &params, &buffers, [groups, 1], 256)
+    let name = TRAILS[usize::from(k.dtype() == DType::BF16)];
+    encode(e, r, d, name, &params, &buffers, [groups, 1], 256)
 }
 
 /// Keep the key and value of `row`, one after the other at the start of `dest`.

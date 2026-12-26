@@ -13,6 +13,7 @@ const KV_HEADS: usize = 8;
 const DIM: usize = 128;
 const KV: usize = KV_HEADS * DIM;
 const RELATIVE: usize = 16;
+const OUTPUT: &str = "attn_output.weight";
 /// Width of one place of such a ring: a key and a value.
 pub(super) const RING: usize = 2 * KV;
 
@@ -64,6 +65,10 @@ pub(super) struct Row {
     wide: bool,
     // Also the projections for tiles.
     tiles: bool,
+    // All projections of this visit have a kernel for tiles. The planes of the
+    // projections, of the gated output and of its projection hold BF16 then,
+    // and the kernels that write them test the values.
+    narrow: bool,
     // First rows of this visit whose attention and experts nobody reads.
     // Their planes keep finite values of an earlier visit.
     skip: usize,
@@ -122,17 +127,33 @@ impl Row {
             scratch: None,
             wide: false,
             tiles: false,
+            narrow: false,
             skip: 0,
         })
     }
 
+    /// Raw key, value and both writers as this visit stored them.
+    fn raw(&self) -> Result<[MlxBuffer; 4]> {
+        let mut raw = self.raw.clone();
+        if self.narrow {
+            for plane in &mut raw[..3] {
+                *plane = planes::narrow(plane)?;
+            }
+        }
+        Ok(raw)
+    }
+
     pub(super) fn history_at(&self, index: usize, mut dest: &mut [u16]) -> Result<()> {
-        for raw in &self.raw {
+        for raw in self.raw()? {
             let width = raw.shape()[1];
-            let values = &raw.as_logical_slice::<f32>()?[index * width..(index + 1) * width];
+            let at = index * width..(index + 1) * width;
             let (row, rest) = dest.split_at_mut(width);
-            for (dst, &src) in row.iter_mut().zip(values) {
-                *dst = bf16::from_f32(src).to_bits();
+            if raw.dtype() == DType::BF16 {
+                row.copy_from_slice(&raw.as_logical_slice::<u16>()?[at]);
+            } else {
+                for (dst, &src) in row.iter_mut().zip(&raw.as_logical_slice::<f32>()?[at]) {
+                    *dst = bf16::from_f32(src).to_bits();
+                }
             }
             dest = rest;
         }
@@ -214,6 +235,11 @@ impl Row {
         Ok(())
     }
 
+    // A single shared scan pays for the dispatch only on longer prompts.
+    fn device_check(&self) -> bool {
+        self.q.shape()[0] >= 28
+    }
+
     fn project_inputs(
         &mut self,
         d: &MlxDevice,
@@ -221,13 +247,27 @@ impl Row {
         cmd: &mut mlx_native::CommandEncoder,
         w: &Weights,
         streams: [&MlxBuffer; 3],
+        status: &MlxBuffer,
     ) -> Result<()> {
         let rows = self.q.shape()[0];
         let widening = self.gated.slice_view(0, self.gated.element_count());
         let (wide, tiles) = (self.wide, self.tiles);
+        let mut narrow = tiles && self.device_check() && w.has_tile(OUTPUT);
+        self.projections(|name, _, _| {
+            narrow &= w.has_tile(name);
+            Ok(())
+        })?;
+        if std::mem::replace(&mut self.narrow, narrow) != narrow {
+            // The output projection reads all rows, and those left out would
+            // hold values of the other type.
+            self.skip = 0;
+        }
         self.projections(|name, i, dst| {
-            let flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
-            if tiles && w.project_tile(cmd, r, d, name, streams[i], &flat)? {
+            let mut flat = dst.with_shape(vec![rows, dst.element_count() / rows])?;
+            if narrow {
+                flat = planes::narrow(&flat)?;
+            }
+            if tiles && w.project_tile(cmd, r, d, name, streams[i], &flat, status)? {
                 return Ok(());
             }
             w.project_input(cmd, r, d, name, streams[i], &flat, &widening)
