@@ -1,15 +1,17 @@
 //! Descriptor-relative, no-follow filesystem operations shared by resolver and publisher.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{self as rfs, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{invalid, io, validate_name, BundleFileRecord, SplitArtifactError};
+use crate::core::no_replace::rename_no_replace;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +47,12 @@ impl Identity {
             && self.mode == other.mode
     }
 }
+
+/// macOS writes `._NAME` beside `NAME` on a disk that cannot store extended
+/// attributes. The file begins with the AppleDouble magic and is small.
+pub(crate) const APPLE_DOUBLE_PREFIX: &str = "._";
+pub(crate) const APPLE_DOUBLE_MAGIC: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+pub(crate) const MAX_APPLE_DOUBLE_BYTES: u64 = 1 << 20;
 
 pub(crate) struct Directory {
     pub(crate) file: File,
@@ -110,14 +118,37 @@ impl Directory {
 
     pub(crate) fn ensure_child(&self, name: &str) -> Result<Self, SplitArtifactError> {
         validate_name(name)?;
-        match rfs::mkdirat(&self.file, name, Mode::from_raw_mode(0o700)) {
-            Ok(()) => self.sync()?,
-            Err(rustix::io::Errno::EXIST) => {}
+        let created = match rfs::mkdirat(&self.file, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => {
+                self.sync()?;
+                true
+            }
+            Err(rustix::io::Errno::EXIST) => false,
             Err(e) => return Err(io(&self.path.join(name), e.into())),
-        }
+        };
         let child = self.child(name)?;
-        if child.identity.mode & 0o7777 != 0o700 {
-            return Err(invalid("reserved split directory must have mode 0700"));
+        // `mkdirat`'s mode is filtered by the umask, and a disk with no
+        // permission bits (the exFAT of many external drives) reports its
+        // mount's own mode whatever was asked for. Ask through the descriptor we already hold,
+        // which `from_file` has checked is ours and on this device; a failure
+        // is a real fault, a mode the disk cannot store is not. What protects a
+        // split set is those descriptor-relative opens, the device check and
+        // the single reserved name, not this mode.
+        if created && child.identity.mode & 0o7777 != 0o700 {
+            crate::core::mode_support::make_private(&child.file, 0o700)
+                .map_err(|e| io(&child.path, e))?;
+            return self.child(name);
+        }
+        // A directory that was already there is checked, never changed: its
+        // mode is its owner's choice, and on a disk that keeps no permissions
+        // there is nothing to change anyway.
+        if !created
+            && crate::core::mode_support::others_can_read(&child.file, child.identity.mode)
+        {
+            return Err(SplitArtifactError::Invalid(format!(
+                "reserved directory {} can be read by the other users of this Mac",
+                child.path.display()
+            )));
         }
         Ok(child)
     }
@@ -245,6 +276,69 @@ impl Directory {
         Ok(names)
     }
 
+    /// The names in this directory that macOS wrote itself beside an entry of
+    /// ours, not members of anything hf2q made.
+    ///
+    /// A disk without extended attributes, such as the exFAT of many external
+    /// drives, cannot store an attribute like `com.apple.provenance`, which
+    /// macOS attaches to files as they are created. It puts the attribute in a
+    /// companion file named `._NAME` instead, 4 KiB and beginning with the
+    /// AppleDouble magic, beside files, directories and lock files alike, and
+    /// it may appear at any moment after its partner. hf2q accepts such a name
+    /// only when all of that holds: the partner `NAME` exists in this same
+    /// directory, and the companion is a small regular file that begins with
+    /// the magic. Anything else unlisted is still refused.
+    pub(crate) fn apple_double_companions(
+        &self,
+        names: &[String],
+    ) -> Result<HashSet<String>, SplitArtifactError> {
+        let present: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut companions = HashSet::new();
+        for name in names {
+            let Some(partner) = name.strip_prefix(APPLE_DOUBLE_PREFIX) else {
+                continue;
+            };
+            if partner.is_empty() || !present.contains(partner) {
+                continue;
+            }
+            let Ok(mut file) = self.open_file(name) else {
+                continue;
+            };
+            if file.identity.bytes > MAX_APPLE_DOUBLE_BYTES {
+                continue;
+            }
+            let mut magic = [0_u8; 4];
+            if std::io::Read::read_exact(&mut file.file, &mut magic).is_ok()
+                && magic == APPLE_DOUBLE_MAGIC
+            {
+                companions.insert(name.clone());
+            }
+        }
+        Ok(companions)
+    }
+
+    /// Remove the companion macOS wrote beside a name of ours, if one is still
+    /// there. Called after the partner has been removed, so the partner test
+    /// cannot apply any more; the magic and the bound size are what identify it,
+    /// and the caller has just proved the partner was ours. macOS usually takes
+    /// the companion away with its partner, so finding none is the normal case
+    /// and not an error.
+    pub(crate) fn unlink_apple_double(&self, partner: &str) -> Result<(), SplitArtifactError> {
+        let name = format!("{APPLE_DOUBLE_PREFIX}{partner}");
+        let Ok(mut file) = self.open_file(&name) else {
+            return Ok(());
+        };
+        if file.identity.bytes > MAX_APPLE_DOUBLE_BYTES {
+            return Ok(());
+        }
+        let mut magic = [0_u8; 4];
+        if std::io::Read::read_exact(&mut file.file, &mut magic).is_err() || magic != APPLE_DOUBLE_MAGIC
+        {
+            return Ok(());
+        }
+        self.unlink_file(&file)
+    }
+
     pub(crate) fn unlink_file(&self, file: &OpenedFile) -> Result<(), SplitArtifactError> {
         file.validate_at(self)?;
         let name = file
@@ -272,17 +366,16 @@ impl Directory {
     ) -> Result<(), SplitArtifactError> {
         validate_name(name)?;
         validate_name(new_name)?;
-        rfs::renameat_with(
-            &self.file,
-            name,
-            &destination.file,
-            new_name,
-            if no_replace {
-                RenameFlags::NOREPLACE
-            } else {
-                RenameFlags::empty()
-            },
-        )
+        if no_replace {
+            rename_no_replace(
+                &self.file,
+                name.as_ref(),
+                &destination.file,
+                new_name.as_ref(),
+            )
+        } else {
+            rfs::renameat(&self.file, name, &destination.file, new_name)
+        }
         .map_err(|e| io(&destination.path.join(new_name), e.into()))
     }
 }

@@ -2157,7 +2157,7 @@ Delivery boundary: Merged to main.
 
 Outcome: Additional quantized conversion profiles load and meet their declared quality/interoperability thresholds.
 
-Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32). Their real conversion and Q2c qualification follow the primary full-quality milestone.
+Requirement: hf2q MUST define the IQ profiles below (non-expert matrices Q8_0, controls F32; since 2026-12-25 the `hc_attn_fn`, `hc_ffn_fn` and `ffn_gate_inp` matrices keep the source precision). The IQ encoder MUST balance the signs of exact zeros within each row: the grids have no zero, and ggml's rule of always taking plus made the first real `deepseek41-iq2` file write nonsense in hf2q and in the peer (#625). Their real conversion and Q2c qualification follow the primary full-quality milestone.
 
 | Profile | Routed experts | Engram | Body GB | Total GB |
 |---|---|---|---:|---:|
@@ -2272,6 +2272,14 @@ A renamed file is fine; an adjacent report cannot authorize different bytes.
 Only the pinned 1214 source shards qualify, including for dry runs. Native IQ
 receipts bind the collection rather than the Unsloth inventory and are not
 marked interim. This input check does not qualify a converted model for serving.
+
+**Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
+because the quantizer gave exact zeros a plus sign
+([how the cause was found](https://github.com/robertelee78/hf2q/issues/625#issuecomment-8077105467)).
+The set was converted again
+with the repaired quantizer; its receipts, audit and omp check are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
+has not been converted with the repaired quantizer.
 
 Acceptance:
 
@@ -3665,12 +3673,14 @@ Implementation (2026-12-22):
 - Without a drafter (2026-12-24, M5 Ultra, four new prompts at once, one run each at load 3 to 6, first text of the first and the last agent, before and after): 9K 14.9 and 21.9 s, now 3.3 and 14.3; 55K 101.9 and 118.1 s, now 13.1 and 64.1; 80K 159.2 and 172.6 s, now 19.4 and 94.8. The longest pause of a writing agent was 2.1 to 2.2 s and is 0.31, 0.52 and 0.29 s. With a drafter it is 0.33 s at 9K and 0.28 s at 55K; the few pauses above 0.3 s at 55K are not explained. At 900 tokens the last agent waits 3.6 s instead of 3.2. The 12 texts at 1K, 9K and 55K are identical to those with a drafter, which reads in the same pieces. Three of them, and all four at 80K, differ from the earlier build, which read 512 rows of each prompt in turn.
 - Prompt rows are read through the file cache unless less than an eighth of memory is free, file cache or purgeable; the check runs before each prompt span (2026-12-24). In sliced prefill the rows of layer 1 are read before those of layer 14 and the next span's after both, and a slice waits only for the table it needs. Before, the GPU idled about 1 s at the start of a prompt until both tables were there. M5 Ultra, one agent, no drafter, load 3 to 6, first text at 966, 9,703 and 57,775 tokens: before 0.76, 3.39 and 15.17 s (one run with an empty cache); now 0.77 and 0.79, 2.89 and 2.91, 14.10 and 14.10 with the table's pages dropped before each prompt, and 0.58, 2.50 and 2.52, 13.69 and 13.74 when the same text was read before. Decode speed and text are unchanged. mlx-serve 26.12.6 needs 2.11 s cold and 2.10 warm at 9,703 tokens, 13.16 and 12.03 at 57,775 (one run each): what is left there is computing, not reading.
 - One agent alone on a server for several, without a drafter, takes the decode step of a single-slot server (2026-12-24). The joint step cost it about 1.3 ms per token: it leaves the overlapped first layers, the fused updates and the reused embedding buffers unused. The state stays in the agent's own slot, so another agent may join or leave between any two tokens. M5 Ultra, load 4 to 5, milliseconds per token before and after: 966 tokens 19.29 and 19.44, now 17.90 and 18.07; 9,703 tokens 19.67 and 19.79, now 18.46 and 18.16; 57,775 tokens 18.98, now 18.27 (one run each). The merged build with mlx-native 0.29.54 gave 18.06 and 18.58 at the first two lengths (one run, load 2). The texts are identical.
+- Short prompts are read whole and one by one (2026-12-25, M5 Ultra). Prompts under 512 new tokens were read together with each other and with running agents, so all of them waited for all; those above ran in slices, so every prompt behind them started later. Now a prompt with at most 2,048 unread tokens is one undivided piece, oldest first, and running agents write one round after every 512 or more such tokens. A few last rows of the same prompt go before that round. A failed read ends only its own prompt. The price is a longer pause for agents that write: 0.51 s while a new prompt of about 1,000 tokens is read, before 0.16; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The text does not depend on the grouping: words, odds and saved state equal `main`'s with one and four agents, with and without a drafter and `--glp`.
+- Not adopted (2026-12-25): expert products of a few rows in smaller tiles. They gave the same bits but were slower in every tested form from 17 to 2,048 rows, for example 2,509 us now against at least 3,440 at 33 rows (gate and up products together).
 
 Acceptance:
 
 - A checked-in burst script records one and four 20K prompts, with distinct and shared openings, before and after.
 - With four agents sharing an 18K opening and 2K distinct endings, arriving within 1 s on four free slots, the last gets its first token at least 35% sooner.
-- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms.
+- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told.
 - When all slots are busy, the short prompt waits for a slot; the time is reported and nothing else regresses. Under a steady stream of short prompts, the long prompt still finishes within the stated limit.
 - After the reading agent is cancelled, evicted or restarted, or the endings differ, the others give the same output as a cold run. Different GLP policies never share state.
 
@@ -4005,7 +4015,7 @@ Predecessors: R8.
 
 Priority: High.
 
-Delivery boundary: Merged to main for v0.1.40 if the author's rule arrives in time; otherwise re-planned to v0.1.41. It does not block the release.
+Delivery boundary: Merged to main for v0.1.40. The owner decided on 2026-12-25 that the GLP files in Matt Suiche's Hugging Face account need to work in v0.1.40; this file is one of them, so the freeze waits for this story.
 
 ### R10. Convert any Flash-1214-shaped source
 

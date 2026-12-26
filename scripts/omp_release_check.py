@@ -32,6 +32,7 @@ from adr066_reference_task_fixture import (IMAGE_DATA_URL, IMAGE_EXPECTED, IMAGE
 from deepseek_omp_task import SETTINGS
 
 PORT = 18084
+STUCK = 300  # seconds without any output; a slow run that still writes goes on
 AFTER_RESTART = 'Without calling a tool, repeat the exact text that sentinel.txt contained. Reply with only that text.'
 
 
@@ -59,41 +60,85 @@ def joined_sha256(parts):
 def request(path, body=None):
     data = None if body is None else json.dumps(body).encode()
     call = urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', data, {'Content-Type': 'application/json'})
-    with urllib.request.urlopen(call, timeout=120 if body else 3) as reply:
-        return json.load(reply)
+    with urllib.request.urlopen(call, timeout=STUCK if body else 3) as reply:
+        if body is None:
+            return json.load(reply)
+        chunks, heard, done = [], time.monotonic(), False
+        for line in reply:
+            done = done or line.startswith(b'data: [DONE]')
+            if line.startswith(b'data: {'):
+                chunks.append(json.loads(line[6:]))
+                heard = time.monotonic()
+            # Keep-alive lines come from the HTTP side, even if the model is stuck.
+            require(time.monotonic() - heard < STUCK, f'{path}: no text for {STUCK} seconds')
+        require(done and not any('error' in chunk for chunk in chunks), f'{path}: the stream broke off or failed')
+        return chunks
 
 
 class Server:
     def __init__(self, model, work, log, options):
         binary = os.environ.get('HF2Q_BIN') or Path(__file__).parent.parent / 'target/release/hf2q'
-        argv = [str(binary), 'serve', '--model', str(model), '--host', '127.0.0.1', '--port', str(PORT),
-                '--state-root', str(work / 'state'), '--kv-persist', str(work / 'conversations'), *options]
+        self.argv = [str(binary), 'serve', '--model', str(model), '--host', '127.0.0.1', '--port', str(PORT),
+                     '--state-root', str(work / 'state'), '--kv-persist', str(work / 'conversations'), *options]
         with socket.socket() as probe:
             require(probe.connect_ex(('127.0.0.1', PORT)), f'port {PORT} is in use')
         (work / 'state').mkdir(exist_ok=True)
-        self.log = log
-        with log.open('xb') as stream:
-            self.process = subprocess.Popen(argv, stdout=stream, stderr=stream)
+        self.log, self.work, self.process = log, work, None
 
     def __enter__(self):
-        while True:
-            require(self.process.poll() is None, f'the server stopped while starting; see {self.log.name}')
-            try:
-                self.model_row = request('/v1/models')['data'][0]
-                self.model = self.model_row['id']
-                return self
-            except OSError:
-                time.sleep(0.5)
-
-    def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGINT)
         try:
-            self.process.wait(60)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-            raise SystemExit('FAIL: the server did not stop within 60 seconds')
+            with self.log.open('xb') as stream:
+                self.process = subprocess.Popen(self.argv, stdout=stream, stderr=stream)
+            self.watch()
+            while True:
+                require(self.process.poll() is None, f'the server stopped while starting; see {self.log.name}')
+                try:
+                    self.model_row = request('/v1/models')['data'][0]
+                    self.model = self.model_row['id']
+                    return self
+                except OSError:
+                    self.watch('starting')
+        except BaseException:
+            # An error or SIGTERM here never reaches __exit__.
+            if self.process:
+                self.process.kill()
+                self.process.wait()
+            raise
+
+    def __exit__(self, failed, *_):
+        began = time.monotonic()
+        try:
+            if self.process.poll() is None:
+                self.process.send_signal(signal.SIGINT)
+            self.watch()
+            while self.process.poll() is None:
+                self.watch('stopping')
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait()
+            self.stop_seconds = round(time.monotonic() - began, 1)
+            print(f'the server ended {self.stop_seconds} seconds after it was asked to stop', flush=True)
+        require(failed or self.process.returncode == 0,
+                f'the server ended with code {self.process.returncode}; see {self.log.name}')
+
+    def watch(self, doing=None):
+        """Wait a moment. Fail once a server that is starting or stopping shows no work for STUCK seconds:
+        its log, its saved files and its CPU seconds all stay the same."""
+        cpu = subprocess.run(['/bin/ps', '-o', 'time=', '-p', str(self.process.pid)],
+                             capture_output=True, text=True).stdout.partition('.')[0]
+        now = [cpu, self.log.stat().st_size]
+        for folder in ('state', 'conversations'):
+            for path in (self.work / folder).rglob('*'):
+                try:
+                    now.append((str(path), path.stat().st_size, path.stat().st_mtime_ns))
+                except FileNotFoundError:
+                    pass  # a finished file was just renamed
+        if doing is None or now != self.seen:
+            self.seen, self.moved = now, time.monotonic()
+        require(time.monotonic() - self.moved < STUCK,
+                f'the server is stuck while {doing}: no work for {STUCK} seconds; see {self.log.name}')
+        time.sleep(0.2)
 
 
 def turn(client, name, prompt, expected, evidence, tool=None):
@@ -101,7 +146,8 @@ def turn(client, name, prompt, expected, evidence, tool=None):
     argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'],
             '--thinking', client['thinking'], '--session-dir', client['session_dir']]
     argv += ['--session-id', client['session_id']] if name == 'start' else ['--resume', str(_session_path(client))]
-    receipt = confined_command(client, [*argv, '--', prompt], Path(client['root']) / 'turns' / name, 300)
+    receipt = confined_command(client, [*argv, '--', prompt], Path(client['root']) / 'turns' / name,
+                               STUCK, silence=True)
     stdout = Path(receipt['stdout_path']).read_bytes()
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / f'{name}.jsonl').write_bytes(stdout)
@@ -150,25 +196,35 @@ def check(family, model, omp, out, work, options):
     with Server(model, work, out / 'server.log', options) as server:
         picture = None
         if family != 'deepseek41' or 'image' in (server.model_row.get('input_modalities') or []):
-            reply = request('/v1/chat/completions', {
-                'model': server.model, 'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
+            # Streamed, so that silence shows a stuck server and not a slow one.
+            chunks = request('/v1/chat/completions', {
+                'model': server.model, 'stream': True, 'stream_options': {'include_usage': True},
+                'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
                     {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
                     {'type': 'text', 'text': IMAGE_PROMPT}]}]})
             # Kept whole: an empty answer is explained only by its thinking, stop reason and token count.
-            (out / 'picture.json').write_text(json.dumps(reply, indent=2) + '\n')
-            choice = reply['choices'][0]
-            picture = choice['message'].get('content') or ''
-            require(picture.strip().lower() == IMAGE_EXPECTED,
-                    f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}; stopped by {choice["finish_reason"]} '
-                    f'after {reply["usage"]["completion_tokens"]} tokens, see picture.json')
+            (out / 'picture.json').write_text(json.dumps(chunks, indent=2) + '\n')
+            choices = [c for chunk in chunks for c in chunk.get('choices') or []]
+            picture = ''.join(c['delta'].get('content') or '' for c in choices)
+            stopped = [c['finish_reason'] for c in choices if c.get('finish_reason')]
+            tokens = next((c['usage']['completion_tokens'] for c in reversed(chunks) if c.get('usage')), None)
+            require(picture.strip().lower() == IMAGE_EXPECTED and stopped == ['stop'],
+                    f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}; stopped by {stopped} '
+                    f'after {tokens} tokens, see picture.json')
         client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone')
         with ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}')
                     for n in range(1, 5)]
-            together = [job.result()[1] for job in jobs]
-    with Server(model, work, out / 'server-restarted.log', options):
+            try:
+                together = [job.result()[1] for job in jobs]
+            except BaseException:
+                # The pool waits for its agents, also after SIGTERM. Without a server they end soon.
+                server.process.kill()
+                raise
+    with Server(model, work, out / 'server-restarted.log', options) as again:
         restarted = turn(client, 'restarted', AFTER_RESTART, client['sentinel'], out / 'alone')
-    return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted}
+    return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted,
+            'stop_seconds': [server.stop_seconds, again.stop_seconds]}
 
 
 def main():

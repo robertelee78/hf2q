@@ -35,17 +35,13 @@ int main(int argc, char **argv) {
     // Binary fixtures are explicitly little-endian IEEE-754.
     const uint32_t endian = 1;
     if (*(const uint8_t *)&endian != 1 || sizeof(float) != 4) return 2;
-    float input[WIDTH * ROWS], edges[WIDTH * ROWS], weights[WIDTH * 2];
+    float input[WIDTH * ROWS], weights[WIDTH * 2];
     uint32_t state = 0x066c6001u;
     for (int i = 0; i < WIDTH * ROWS; ++i) {
         state = state * 1664525u + 1013904223u;
         // Exactly F16-representable, so the converter roundtrip cannot
         // obscure expert slicing or introduce a second byte authority.
         input[i] = ((int)((state >> 16) % 1536) - 768) / 256.0f;
-        if (i < WIDTH) edges[i] = 0.0f;
-        else if (i < 2 * WIDTH) edges[i] = (i % 7 == 0 ? -1 : 1) * 1e-9f;
-        else if (i < 3 * WIDTH) edges[i] = (i % 8 == 0 ? -1.0f : 1.0f) * 0.5f;
-        else edges[i] = i % 31 == 0 ? -16384.0f : (i % 11 == 0 ? -0.0f : input[i]);
     }
     for (int expert = 0; expert < 2; ++expert) {
         for (int i = 0; i < WIDTH; ++i) {
@@ -54,7 +50,6 @@ int main(int argc, char **argv) {
         }
     }
     write_file(argv[1], "iq_c6_input.bin", input, sizeof(input));
-    write_file(argv[1], "iq_c6_edges_input.bin", edges, sizeof(edges));
     write_file(argv[1], "iq_c6_imatrix.bin", weights, sizeof(weights));
     const enum ggml_type types[] = {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
         GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
@@ -69,9 +64,6 @@ int main(int argc, char **argv) {
         reference(type, input, weights, 1, output);
         snprintf(name, sizeof(name), "%s_c6_im_expected.bin", names[t]);
         write_file(argv[1], name, output, bytes);
-        reference(type, edges, weights, 1, output);
-        snprintf(name, sizeof(name), "%s_c6_edges_im_expected.bin", names[t]);
-        write_file(argv[1], name, output, bytes);
         reference(type, input, weights, 2, output);
         snprintf(name, sizeof(name), "%s_c6_experts_expected.bin", names[t]);
         write_file(argv[1], name, output, bytes);
@@ -85,9 +77,6 @@ int main(int argc, char **argv) {
         if (!ggml_quantize_requires_imatrix(type)) {
             reference(type, input, NULL, 1, output);
             snprintf(name, sizeof(name), "%s_c6_noim_expected.bin", names[t]);
-            write_file(argv[1], name, output, bytes);
-            reference(type, edges, NULL, 1, output);
-            snprintf(name, sizeof(name), "%s_c6_edges_noim_expected.bin", names[t]);
             write_file(argv[1], name, output, bytes);
         }
         free(output);

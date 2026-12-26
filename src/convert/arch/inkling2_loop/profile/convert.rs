@@ -155,7 +155,7 @@ pub(crate) fn convert(source: &Path, name: &str, output: &Path, dry_run: bool) -
                 .context("unstable C3 overlay")?;
         binding.check(&GgufFile::from_file(file.try_clone()?)?)?;
         report["overlay_sha256"] = Value::String(file.sha256()?.context("unstable C3 payload")?);
-        temp.persist_noclobber(output)?;
+        crate::core::no_replace::persist_no_replace(temp.into_temp_path(), output)?;
     }
     println!("{report}");
     Ok(())

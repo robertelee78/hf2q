@@ -131,21 +131,19 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn iq_c6_imatrix_byte_parity_including_zero_tiny_and_sign_edges() {
+    fn iq_c6_imatrix_byte_parity() {
         let weights = read_f32s("iq_c6_imatrix.bin");
         for ty in [
             GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ2_S,
             GgmlType::IQ3_XXS, GgmlType::IQ3_S,
         ] {
             let quantizer = quantizer_for(ty).unwrap();
-            for variant in ["", "edges_"] {
-                let input = read_f32s(&format!("iq_c6_{variant}input.bin"));
-                let expected = read_bytes(&format!("{}_c6_{variant}im_expected.bin", ty.name()));
-                assert_eq!(
-                    quantizer.quantize(&input, 512, Some(&weights[..512])).unwrap(),
-                    expected, "{ty:?} {variant} pinned ggml parity",
-                );
-            }
+            let input = read_f32s("iq_c6_input.bin");
+            let expected = read_bytes(&format!("{}_c6_im_expected.bin", ty.name()));
+            assert_eq!(
+                quantizer.quantize(&input, 512, Some(&weights[..512])).unwrap(),
+                expected, "{ty:?} pinned ggml parity",
+            );
         }
     }
 
@@ -183,14 +181,12 @@ mod tests {
     fn iq_c6_optional_imatrix_byte_parity() {
         for ty in [GgmlType::IQ2_S, GgmlType::IQ3_XXS, GgmlType::IQ3_S] {
             let quantizer = quantizer_for(ty).unwrap();
-            for variant in ["", "edges_"] {
-                let input = read_f32s(&format!("iq_c6_{variant}input.bin"));
-                let expected = read_bytes(&format!("{}_c6_{variant}noim_expected.bin", ty.name()));
-                assert_eq!(
-                    quantizer.quantize(&input, 512, None).unwrap(),
-                    expected, "{ty:?} {variant} pinned ggml parity without calibration",
-                );
-            }
+            let input = read_f32s("iq_c6_input.bin");
+            let expected = read_bytes(&format!("{}_c6_noim_expected.bin", ty.name()));
+            assert_eq!(
+                quantizer.quantize(&input, 512, None).unwrap(),
+                expected, "{ty:?} pinned ggml parity without calibration",
+            );
         }
     }
 

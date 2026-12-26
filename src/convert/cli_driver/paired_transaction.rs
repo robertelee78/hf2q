@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{self as rustix_fs, RenameFlags};
+use rustix::fs as rustix_fs;
 
 use crate::core::paired_artifact::{
     canonical_parent, file_name, journal_path, path_entry_exists, read_pair_journal,
@@ -327,16 +327,15 @@ impl PairWorkspace {
                     })?;
                 }
                 if no_clobber {
-                    // Atomically remove the private name and create the final
-                    // name only when absent. A hard-link-then-unlink sequence
+                    // Move the private name to the final name only when that is
+                    // absent, in one step where the disk can (see the helper). A hard-link-then-unlink sequence
                     // would leave two names for one inode across a crash and
                     // make ownership-based recovery ambiguous.
-                    rustix_fs::renameat_with(
+                    crate::core::no_replace::rename_no_replace(
                         rustix_fs::CWD,
-                        &staged,
+                        staged.as_os_str(),
                         rustix_fs::CWD,
-                        &final_path,
-                        RenameFlags::NOREPLACE,
+                        final_path.as_os_str(),
                     )
                     .map_err(std::io::Error::from)
                     .map_err(|source| PairArtifactError::Io {
@@ -505,12 +504,21 @@ fn recover_unpublished_intent(text: &Path, parent: &Path) -> Result<(), PairArti
         || metadata.dev() != parent_metadata.dev()
         || metadata.len() == 0
         || metadata.len() > 4096
-        || metadata.mode() & 0o7777 != 0o600
     {
         return Err(PairArtifactError::Invalid(
-            "workspace intent is not one bounded owned private regular file".into(),
+            "workspace intent is not one bounded owned regular file".into(),
         ));
     }
+    // hf2q wrote this file; ask for the private mode again rather than refuse
+    // it. A failure is a real fault. A disk with no permission bits, such as
+    // the exFAT of many external drives, keeps none and reports the mount's
+    // fixed mode; the checks above and the UUID inside still bind it.
+    crate::core::mode_support::make_private(&file, 0o600).map_err(|source| {
+        PairArtifactError::Io {
+            path: path.clone(),
+            source,
+        }
+    })?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.read_to_end(&mut bytes)
         .map_err(|source| PairArtifactError::Io {
@@ -574,6 +582,21 @@ fn remove_unpublished_transaction_root(
                 source,
             }
         })?;
+        let stored = fs::symlink_metadata(root)
+            .map_err(|source| PairArtifactError::Io {
+                path: root.to_path_buf(),
+                source,
+            })?
+            .mode()
+            & 0o7777
+            == 0o700;
+        if !stored {
+            // The chmod above succeeded and the mode still is not 0700, so this
+            // disk keeps no permissions and its fixed mode says nothing about
+            // when the crash happened. Treat the root as the ordinary case
+            // rather than demanding the empty pre-chmod state it cannot show.
+            return remove_transaction_root(parent, root);
+        }
         let empty = fs::read_dir(root)
             .map_err(|source| PairArtifactError::Io {
                 path: root.to_path_buf(),
@@ -657,13 +680,18 @@ fn validate_recovery_root(
         if !metadata.is_dir()
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.dev() != parent_metadata.dev()
-            || metadata.mode() & 0o7777 != 0o700
         {
             return Err(PairArtifactError::Invalid(format!(
-                "pair recovery directory is not an owned private same-filesystem directory: {}",
+                "pair recovery directory is not an owned same-filesystem directory: {}",
                 directory.display()
             )));
         }
+        crate::core::mode_support::make_private_path(&directory, 0o700).map_err(|source| {
+            PairArtifactError::Io {
+                path: directory.clone(),
+                source,
+            }
+        })?;
     }
     Ok(())
 }
@@ -683,7 +711,11 @@ fn rollback(
                 })?;
                 sync_directory(parent)?;
             }
-            Some(identity) if member.prior.as_ref() == Some(&identity) => {}
+            Some(identity)
+                if member
+                    .prior
+                    .as_ref()
+                    .is_some_and(|prior| prior.is_prior(Some(&identity))) => {}
             Some(_) => {
                 return Err(PairArtifactError::Invalid(format!(
                     "refusing to recover over an unknown pair member: {}",
@@ -699,10 +731,10 @@ fn rollback(
         let backup_path = journal.backup_path(parent, member.role);
         match member.prior.as_ref() {
             Some(prior) => {
-                if prior.matches_path(&final_path)? {
+                if prior.is_prior(FileIdentity::from_path(&final_path)?.as_ref()) {
                     continue;
                 }
-                if !prior.matches_path(&backup_path)? {
+                if !prior.is_prior(FileIdentity::from_path(&backup_path)?.as_ref()) {
                     return Err(PairArtifactError::Invalid(format!(
                         "pair recovery cannot find the prior {:?} member",
                         member.role
@@ -831,7 +863,6 @@ fn remove_transaction_root(parent: &Path, root: &Path) -> Result<(), PairArtifac
     if !metadata.is_dir()
         || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.dev() != parent_metadata.dev()
-        || metadata.mode() & 0o7777 != 0o700
     {
         return Err(PairArtifactError::Invalid(
             "refusing to remove an unowned pair transaction directory".into(),

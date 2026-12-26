@@ -1099,7 +1099,7 @@ fn plan_remote_native_product_bytes(
 }
 
 fn cmd_convert(
-    args: cli::ConvertCliArgs,
+    mut args: cli::ConvertCliArgs,
     operator_config: Option<&setup::OperatorConfigV2>,
 ) -> Result<(), AppError> {
     use crate::convert::{
@@ -1112,6 +1112,13 @@ fn cmd_convert(
     // errors per ADR §6 reserved-name stubs.
     let source_repo = args.source_repo.clone();
     let source_revision = args.source_revision.clone();
+    // Once, before the convert creates folders.
+    args.imatrix_out = args
+        .imatrix_out
+        .as_deref()
+        .map(convert::imatrix_out::real_path)
+        .transpose()
+        .map_err(AppError::Input)?;
 
     // ----- B1: resolve HF input directory ---------------------------------
     // Exactly one of {positional <hf_dir>, --repo <hf_repo>} must be set.
@@ -1180,6 +1187,16 @@ fn cmd_convert(
                 Some(&source_plan.revision),
             )
             .map_err(|error| AppError::Input(anyhow::anyhow!("{error}")))?;
+            if args.imatrix_out.is_some() {
+                let (output, _) = remote_conversion_output_for_noop(
+                    &planning_reference,
+                    &quant_name,
+                    args.output.as_deref(),
+                    output_kind,
+                )
+                .map_err(AppError::Input)?;
+                refuse_imatrix_out_overlap(&args, &output, output_kind, prepared.path())?;
+            }
             match prepare_remote_conversion_lease(
                 &planning_reference,
                 &quant_name,
@@ -1205,6 +1222,9 @@ fn cmd_convert(
                     "remote conversion reached source planning without its operation lease"
                 ))
             })?;
+            if let Some(path) = &args.imatrix_out {
+                convert::imatrix_out::refuse_existing(path, no_clobber).map_err(AppError::Input)?;
+            }
             let planned_output = lease.output.clone();
             let planning_reference = planning_reference
                 .resolve(&lease.revision)
@@ -1350,6 +1370,7 @@ fn cmd_convert(
         )
         .map_err(AppError::Input)?,
     };
+    refuse_imatrix_out_overlap(&args, &output, output_kind, &hf_dir)?;
     if output_kind == ConversionOutputKind::Split && no_clobber {
         if let Some(conflict) = first_conversion_destination_conflict(
             output_kind,
@@ -1415,6 +1436,9 @@ fn cmd_convert(
         }
     }
 
+    if let Some(path) = &args.imatrix_out {
+        convert::imatrix_out::refuse_existing(path, no_clobber).map_err(AppError::Input)?;
+    }
     let mode = if args.mmproj {
         ConvertMode::ProjectorOnly
     } else if args.text_only {
@@ -2139,6 +2163,38 @@ fn default_conversion_projector_output(text_output: &std::path::Path) -> anyhow:
         .or_else(|| file_name.strip_suffix(".GGUF"))
         .context("automatic paired conversion output must end in .gguf")?;
     Ok(text_output.with_file_name(format!("{stem}-mmproj.gguf")))
+}
+
+/// Refuse an `--imatrix-out` that is another file of the same convert.
+fn refuse_imatrix_out_overlap(
+    args: &cli::ConvertCliArgs,
+    output: &std::path::Path,
+    output_kind: ConversionOutputKind,
+    source: &std::path::Path,
+) -> Result<(), AppError> {
+    let Some(path) = &args.imatrix_out else {
+        return Ok(());
+    };
+    let mut outputs = vec![output.to_path_buf()];
+    // Without vision_config the convert writes no projector.
+    let has_vision = crate::core::bounded_file::read_source_config(source)
+        .ok()
+        .and_then(|config| serde_json::from_slice::<serde_json::Value>(&config).ok())
+        .is_some_and(|config| config.get("vision_config").is_some());
+    if output_kind != ConversionOutputKind::Split && has_vision && !args.text_only && !args.mmproj {
+        outputs.extend(
+            args.mmproj_output
+                .clone()
+                .or_else(|| default_conversion_projector_output(output).ok()),
+        );
+    }
+    let others = convert::imatrix_out::Others {
+        outputs,
+        imatrix: args.imatrix.as_deref(),
+        corpus: args.imatrix_corpus.as_deref(),
+        source,
+    };
+    convert::imatrix_out::refuse_overlap(path, &others).map_err(AppError::Input)
 }
 
 fn conversion_operation_lock_destinations(

@@ -483,10 +483,11 @@ pub(crate) fn promote_tensor_conversion_receipt(
     no_clobber: bool,
 ) -> Result<PathBuf> {
     if no_clobber {
-        prepared
-            .temporary
-            .persist_noclobber(&prepared.path)
-            .map_err(|error| error.error)?;
+        crate::core::no_replace::persist_no_replace(
+            prepared.temporary.into_temp_path(),
+            &prepared.path,
+        )
+        .map_err(|error| error.error)?;
     } else {
         prepared
             .temporary
@@ -500,9 +501,7 @@ pub(crate) fn stage_tensor_conversion_receipt(
     prepared: PreparedTensorConversionReceipt,
     staging: &Path,
 ) -> Result<()> {
-    prepared
-        .temporary
-        .persist_noclobber(staging)
+    crate::core::no_replace::persist_no_replace(prepared.temporary.into_temp_path(), staging)
         .map_err(|error| error.error)?;
     Ok(())
 }
