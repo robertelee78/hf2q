@@ -2,6 +2,12 @@
 //! 74bca3950054eed1795f525cb9cf06bfe796492d (MIT).
 //! Search coordinates and neighbour ordering match the pinned peer; the
 //! public Quantizer validates shape and required importance weights.
+//!
+//! One deliberate difference: the peer gives every exactly-zero weight a plus
+//! sign. These grids have no zero, so an MXFP4 source (about 12 % zeros) gets
+//! a constant positive offset in every matrix, and the model writes nonsense.
+//! Here each zero takes the sign that balances the zeros before it in its
+//! row. Matrices without exact zeros give the peer's bytes.
 
 use std::sync::LazyLock;
 
@@ -165,7 +171,53 @@ fn rounded_levels(x: &[f32], inverse: f32, max: i32, levels: &mut [u8]) {
     }
 }
 
-fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
+/// Signs of a row's exact zeros so far: positive minus negative.
+struct ZeroSigns {
+    balance: i32,
+    /// Sign for a zero while the row is balanced.
+    start_negative: bool,
+}
+
+impl ZeroSigns {
+    fn next_is_negative(&mut self) -> bool {
+        let negative = self.balance > 0 || (self.balance == 0 && self.start_negative);
+        self.balance += if negative { -1 } else { 1 };
+        negative
+    }
+}
+
+fn write_signs(ty: GgmlType, ib: usize, signs: &[u8; 4], out: &mut [u8]) {
+    match ty {
+        GgmlType::IQ2_XS => {
+            for k in 0..2 {
+                out[3 + 2 * (2 * ib + k)] |= signs[k] << 1;
+            }
+        }
+        GgmlType::IQ2_S => out[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&signs[..2]),
+        GgmlType::IQ3_S => out[74 + 4 * ib..78 + 4 * ib].copy_from_slice(signs),
+        _ => {
+            let value = signs[0] as u32
+                | ((signs[1] as u32) << 7)
+                | ((signs[2] as u32) << 14)
+                | ((signs[3] as u32) << 21);
+            let offset = if ty == GgmlType::IQ2_XXS {
+                6 + 8 * ib
+            } else {
+                66 + 4 * ib
+            };
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+fn quantize_block(
+    ty: GgmlType,
+    grid: &Grid,
+    x: &[f32],
+    qw: Option<&[f32]>,
+    zeros: &mut ZeroSigns,
+    out: &mut [u8],
+) {
     let xxs2 = ty == GgmlType::IQ2_XXS;
     let iq3 = matches!(ty, GgmlType::IQ3_XXS | GgmlType::IQ3_S);
     let full_signs = matches!(ty, GgmlType::IQ2_S | GgmlType::IQ3_S);
@@ -205,28 +257,38 @@ fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out:
             let mut sign = 0u8;
             for i in 0..8 {
                 let j = 8 * k + i;
-                xval[j] = if xb[j] >= 0.0 {
-                    xb[j]
+                let negative = if xb[j] == 0.0 {
+                    zeros.next_is_negative()
                 } else {
-                    sign |= 1 << i;
-                    -xb[j]
+                    xb[j] < 0.0
                 };
+                sign |= (negative as u8) << i;
+                xval[j] = xb[j].abs();
             }
             if !full_signs && sign.count_ones() % 2 != 0 {
                 let mut imin = 0;
-                let mut min = weight[8 * k] * xb[8 * k] * xb[8 * k];
-                for i in 1..8 {
-                    let j = 8 * k + i;
-                    let value = weight[j] * xb[j] * xb[j];
-                    if value < min {
-                        min = value;
-                        imin = i;
+                if let Some(zero) = xb[8 * k..8 * k + 8].iter().position(|&x| x == 0.0) {
+                    imin = zero;
+                    zeros.balance += if sign & (1 << zero) != 0 { 2 } else { -2 };
+                } else {
+                    let mut min = weight[8 * k] * xb[8 * k] * xb[8 * k];
+                    for i in 1..8 {
+                        let j = 8 * k + i;
+                        let value = weight[j] * xb[j] * xb[j];
+                        if value < min {
+                            min = value;
+                            imin = i;
+                        }
                     }
                 }
                 xval[8 * k + imin] = -xval[8 * k + imin];
                 sign ^= 1 << imin;
             }
             signs[k] = if full_signs { sign } else { sign & 127 };
+        }
+        if xb.contains(&0.0) {
+            // The block's scale also applies to a group skipped below.
+            write_signs(ty, ib, &signs, out);
         }
         let mut max = xval[0];
         for &value in &xval[1..group] {
@@ -315,15 +377,13 @@ fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out:
             match ty {
                 GgmlType::IQ2_XXS => out[2 + 8 * ib + k] = index as u8,
                 GgmlType::IQ2_XS => {
-                    let value = index as u16 | ((signs[k] as u16) << 9);
                     let offset = 2 + 2 * (2 * ib + k);
-                    out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                    out[offset..offset + 2].copy_from_slice(&(index as u16).to_le_bytes());
                 }
                 GgmlType::IQ2_S => {
                     let i8 = 2 * ib + k;
                     out[2 + i8] = index as u8;
                     out[66 + i8 / 4] |= ((index >> 8) << (2 * (i8 % 4))) as u8;
-                    out[34 + i8] = signs[k];
                 }
                 GgmlType::IQ3_XXS => out[2 + 8 * ib + k] = index as u8,
                 GgmlType::IQ3_S => {
@@ -334,16 +394,7 @@ fn quantize_block(ty: GgmlType, grid: &Grid, x: &[f32], qw: Option<&[f32]>, out:
                 _ => unreachable!("IQ encoder dispatch"),
             }
         }
-        if xxs2 || ty == GgmlType::IQ3_XXS {
-            let value = signs[0] as u32
-                | ((signs[1] as u32) << 7)
-                | ((signs[2] as u32) << 14)
-                | ((signs[3] as u32) << 21);
-            let offset = if xxs2 { 6 + 8 * ib } else { 66 + 4 * ib };
-            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        } else if ty == GgmlType::IQ3_S {
-            out[74 + 4 * ib..78 + 4 * ib].copy_from_slice(&signs);
-        }
+        write_signs(ty, ib, &signs, out);
         scales[ib] = scale;
         max_scale = max_scale.max(scale);
     }
@@ -388,10 +439,19 @@ pub(super) fn quantize(
     out.par_chunks_exact_mut(row_bytes)
         .zip(src.par_chunks_exact(n_per_row))
         .for_each(|(dst, row)| {
+            // Start opposite to the row's first nonzero weight, so that the
+            // first zeros of the rows do not all share one sign either.
+            // Known limits: rows with one common pattern and first sign still
+            // give their zeros in a column one common sign, and the parity of
+            // the XXS and XS types can force the sign of a lone zero.
+            let mut zeros = ZeroSigns {
+                balance: 0,
+                start_negative: row.iter().find(|&&x| x != 0.0).is_some_and(|&x| x > 0.0),
+            };
             let blocks = row.chunks_exact(256).zip(dst.chunks_exact_mut(block_bytes));
             for (i, (block, encoded)) in blocks.enumerate() {
                 let qw = imatrix.map(|values| &values[i * 256..(i + 1) * 256]);
-                quantize_block(ty, grid, block, qw, encoded);
+                quantize_block(ty, grid, block, qw, &mut zeros, encoded);
             }
         });
     out

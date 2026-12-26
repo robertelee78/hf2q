@@ -35,13 +35,13 @@ impl Deepseek41Profile {
             // The folded Engram q*k gate is elementwise state, even at rank 2.
             if rank == 1 || entry.name.ends_with(".engram_gate.weight") {
                 GgmlType::F32
+            } else if self.rounds_dense(&entry.name) {
+                GgmlType::Q8_0
+            } else if entry.source_dtype == SourceDtype::BF16 {
+                GgmlType::BF16
             } else {
-                match self {
-                    Self::Reduced | Self::Iq3 | Self::Iq2 => GgmlType::Q8_0,
-                    Self::Lossless if entry.source_dtype == SourceDtype::BF16 => GgmlType::BF16,
-                    // Neither F16 mantissas nor all scaled FP8 subnormals fit BF16.
-                    Self::Lossless => GgmlType::F32,
-                }
+                // Neither F16 mantissas nor all scaled FP8 subnormals fit BF16.
+                GgmlType::F32
             }
         };
         if n_per_row % ty.block_size() != 0 {
