@@ -681,7 +681,21 @@ Cuts of a prompt: where a prompt is divided into tiles decides in which order ke
 
 A lone agent still reads two such tiles as one where that gives the same bits: from a multiple of 1,024, if the second tile starts at one too, or if nothing was read before. There the ring of local attention starts at its first slot again, so the blocks of 32 keys are summed in the same order. Positions to keep lie at the same borders in both cases. What can still differ is a read that starts elsewhere: after a restart without saved conversations, after a conversation had to make room, or after the last answer was changed or left out, more or less of the prompt is read again, and its cuts move with that.
 
-@PROOF@
+44 requests were sent alone, beside one and beside three writing agents, and with a second agent that came during the read: new prompts of 700 to 20,485 tokens, follow-ups with 734 to 4,300 new tokens from other starts, and four pictures. The lengths include those that leave 1 to 33 rows after a tile. Text, cached tokens, first-token scores and all 49 saved conversations of the lone runs were the same in every bit, with drafting off and on. What a drafter keeps for itself was not compared; the texts written with it were equal. In an earlier set of 40 requests without the pictures, main differed in the first-token scores of up to 22, in up to 23 of 41 saved conversations and in up to three texts. Not run on an M5 Max; no kernel is changed.
+
+| Seconds to first token, M5 Ultra, one agent, drafting off | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| new, 1,062 tokens | 0.241, 0.239 | 0.240, 0.238 |
+| new, 9,392 | 1.687, 1.686 | 1.679, 1.687 |
+| new, 10,272 (32 more than ten tiles) | 1.817, 1.843 | 1.878, 1.893 |
+| 1,025 new after 624 | 0.248, 0.248 | 0.255, 0.255 |
+| 1,252 new after 800 | 0.280, 0.279 | 0.330, 0.330 |
+| 1,971 new after 1,722 | 0.391, 0.392 | 0.431, 0.432 |
+| 4,641 new after 1,971 | 0.873, 0.872 | 0.926, 0.925 |
+| 11,484 new after 2,347 | 2.106, 2.105 | 2.101, 2.108 |
+| 30,972 new after 3,116 | 5.910, 5.905 | 5.941, 5.947 |
+
+Of the 19 cases timed, the largest losses, as means of two, were 0.06 s for a new prompt that ends 32 tokens after a tile, and 0.05 s for a follow-up.
 
 Two agents, M5 Ultra, no drafter, against #1536. A second agent came at five moments of a single tile (about 1,900 tokens) and at five of a longer read, three times each. The first agent was as fast or faster at each: 0.49 to 0.54 s to its first word instead of 0.53 to 0.62 in the single tile, 3.55 to 3.65 instead of 3.62 to 3.69 in the longer read (means of three). The second agent waited up to 0.07 s longer, for the tile that had begun, and was a little earlier when that tile was nearly done. Beside an 87K read, 17 short requests sent one after the other had their first word after 0.55 s on average before; now after 0.57 in one run and 0.56 in another, with a largest value of 0.63 to 0.64 in all three. The long read took 28.3 and 28.4 s instead of 28.5.
 
