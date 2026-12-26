@@ -70,7 +70,6 @@ impl Half<'_> {
                 &row.key,
                 &row.value,
                 &row.gated,
-                &row.kept,
             ];
             wide::attention(e, r, d, history, global, &buffers)?;
             return Ok(());
