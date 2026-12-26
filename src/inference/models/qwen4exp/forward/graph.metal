@@ -45,22 +45,29 @@ static inline float group_sum(float part, threadgroup float *cells, uint tid) {
 }
 
 // a & 1: first add the pending branch to the streams. a & 2: normalize. The
-// normalized rows are in the order of the streams, for q4_low. b: cut.
+// normalized rows are in the order of the streams, for q4_low. a & 4: there is a
+// branch before the pending one that was never written to the streams. a & 8:
+// do not write them now either. b: cut.
 kernel void q4_streams(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
                        device float *out [[buffer(5)]], device float *norm [[buffer(6)]],
-                       device atomic_uint *broken [[buffer(7)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                       device atomic_uint *broken [[buffer(7)]], device const float *held_coeff [[buffer(8)]],
+                       device const float *held [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float cells[8];
     uint at = (g.y * 4 + g.x) * 2048 + tid;
     float v[8], sum = 0;
     float scale = (p.a & 1) ? coeff[g.y * 4 + g.x] : 0.0f;
+    float first = (p.a & 4) ? held_coeff[g.y * 4 + g.x] : 0.0f;
     for (uint j = 0; j < 8; ++j) {
-        v[j] = x[at + j * 256];
-        if (p.a & 1) {
-            v[j] += scale * branch[g.y * 2048 + tid + j * 256];
-            out[at + j * 256] = v[j];
+        {
+            // In this order, as if the streams had been written in between.
+            #pragma METAL fp math_mode(safe)
+            v[j] = x[at + j * 256];
+            if (p.a & 4) v[j] = fma(first, held[g.y * 2048 + tid + j * 256], v[j]);
+            if (p.a & 1) v[j] = fma(scale, branch[g.y * 2048 + tid + j * 256], v[j]);
         }
+        if ((p.a & 9) == 1) out[at + j * 256] = v[j];
         sum += v[j] * v[j];
     }
     if (!(p.a & 2)) return;

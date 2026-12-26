@@ -337,11 +337,7 @@ impl Graph<'_> {
             })
             .collect();
         let mut pass = self.gpu.pass()?;
-        let mut x = Streams {
-            at: "x0",
-            pending: false,
-            steer: None,
-        };
+        let mut x = Streams::new("x0");
         let blocks = &self.blocks;
         // Only the first layer is independent of the n-gram rows.
         let batches = {
@@ -394,7 +390,7 @@ impl Graph<'_> {
         } else {
             // Also without a reader: "q4_broken" then finds the same rows
             // whether or not another lane ends its prompt here.
-            run.settle(&mut x, None, 0)?;
+            run.settle(&mut x, None, 0, false)?;
         }
         let hidden = x.at;
         run.pass.barrier();
@@ -421,7 +417,7 @@ impl Graph<'_> {
                     run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
                 }
             }
-            let mut x = Streams { at: x.other(), pending: false, steer: None };
+            let mut x = Streams::new(x.other());
             run.pass.barrier();
             run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
             let mut run = Run {
@@ -631,7 +627,7 @@ impl Graph<'_> {
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }
-            let mut x = Streams { at: "x0", pending: false, steer: None };
+            let mut x = Streams::new("x0");
             if let (Some(w), 1..) = (&self.draft, rows) {
                 run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
                 run.pass.barrier();
