@@ -3680,7 +3680,7 @@ Acceptance:
 
 - A checked-in burst script records one and four 20K prompts, with distinct and shared openings, before and after.
 - With four agents sharing an 18K opening and 2K distinct endings, arriving within 1 s on four free slots, the last gets its first token at least 35% sooner.
-- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told.
+- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told. Corrected the same day: a user can see a pause of up to about 1.0 s when two short prompts are read back to back. The agent does write one token between them, but if that token is a lone line break, hf2q holds it back until the next one, because a tool call begins with line breaks. The pause was measured (0.97 to 1.0 s, prompts of 735 to 963 tokens, four agents, three runs); that the held token is a line break is read from the code and the times, not recorded.
 - When all slots are busy, the short prompt waits for a slot; the time is reported and nothing else regresses. Under a steady stream of short prompts, the long prompt still finishes within the stated limit.
 - After the reading agent is cancelled, evicted or restarted, or the endings differ, the others give the same output as a cold run. Different GLP policies never share state.
 
@@ -4061,6 +4061,19 @@ Acceptance:
 Repository ownership: hf2q.
 
 Validation: Real runs on the M5 Ultra and the M5 Max. Other Macs are listed as untested.
+
+Loops that skip a step, checked on the M5 Max (2026-12-25): Inkling's kernel for local attention gave wrong values now and then on an M5 Max with macOS 27.3, because a loop over cooperative tensors skipped steps with a `continue` (ADR-070). Three released kernel files have loops that skip steps: Flash's attention while reading (`deepseek41_prefill.metal`), its experts (`deepseek41_served_experts.metal`) and Gemma 4's attention while reading (`flash_attn_prefill_tensor.metal`). Only Gemma's keeps its sums in a cooperative tensor across the loop, and there a whole threadgroup skips together. In Flash's, the sums are ordinary variables. The compiled kernels that hf2q ships were run on that Mac (macOS 27.3, build 26C60) with fixed random input, and every output was compared bit by bit with the first one.
+
+| M5 Max, macOS 27.3, outputs that differ | one at a time | six submitted together |
+|---|---:|---:|
+| Inkling's earlier kernel, as a control | 12 of 20,000 | 5,437 of 20,000; at the end again 4,931 of 20,000 |
+| the control without the skip | 0 of 20,000 | 0 of 20,000 |
+| Flash attention, 7 inputs | 0 of 70,000 | 0 of 70,000 |
+| Flash experts, 2 inputs | 0 of 20,000 | 0 of 20,000 |
+| Gemma 4 attention, 4 inputs | 0 of 40,000 | 0 of 40,000 |
+| the same 13 inputs, kernels without the skip | 0 of 130,000 | 0 of 130,000 |
+
+Of those submitted together, two to three really ran at the same time. By the kernels' own conditions, 11 of the 13 inputs make the loop skip steps; the two others are meant not to. No kernel is changed for v0.1.40. This is no proof that the fault cannot occur: 0 of 10,000 for one input means less than about 0.03%, and one at a time the control itself failed in only 0.06%. Not covered: real model data, other shapes, kernels with KV grafts, other GPU work beside them, other Macs and macOS versions. Why the control fails is not known.
 
 Predecessors: G7, L4, R5.
 
