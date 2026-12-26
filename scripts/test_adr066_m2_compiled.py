@@ -276,9 +276,51 @@ class CompiledTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 with self.assertRaises((ValueError, TypeError)):
                     operation()
-        for threads in (0, 9, True, 1.5):
+        for threads in (0, compiled._MAX_THREADS + 1, True, 1.5):
             with self.assertRaises(ValueError):
                 compiled.Kernel(self.library, threads=threads)
+
+    def test_tile_tails_partition_permutation_and_extended_threads(self):
+        generator = torch.Generator().manual_seed(1588)
+        codes = torch.randn(67, 96, generator=generator).to(torch.float8_e4m3fn).float()
+        weight = torch.randn(19, 96, generator=generator)
+        scales = torch.randn(67, 3, generator=generator) * .031415927
+        expected = quant_reference(codes, weight, scales)
+        kernels = [self.one, self.eight]
+        with compiled.Kernel(self.library, threads=12) as twelve, \
+             compiled.Kernel(self.library, threads=compiled.os.cpu_count() or 1) as all_cores:
+            kernels += [twelve, all_cores]
+            permutation = torch.randperm(67, generator=generator)
+            plain_cases = []
+            for dtype in (torch.float32, torch.bfloat16):
+                x = torch.randn(2, 17, 3, 37, generator=generator).to(dtype)
+                w = torch.randn(3, 9, 37, generator=generator).to(dtype)
+                px = torch.randn(67, 65, generator=generator).to(dtype)
+                pw = torch.randn(65, 19, generator=generator).to(dtype).t()
+                plain_cases.append((x, w, px, pw, plain_reference(x, w, grouped=True),
+                                    plain_reference(px, pw, out_dtype=torch.float32)))
+            for kernel in kernels:
+                self.assert_bits(kernel.linear(codes, weight, scales), expected)
+                pieces = [kernel.linear(codes[a:b], weight, scales[a:b])
+                          for a, b in ((0, 1), (1, 34), (34, 67))]
+                self.assertEqual(tensor_bits(torch.cat(pieces)), expected)
+                shuffled = kernel.linear(codes[permutation], weight, scales[permutation])
+                self.assertEqual(tensor_bits(shuffled[torch.argsort(permutation)]), expected)
+                for x, w, px, pw, grouped_expected, plain_expected in plain_cases:
+                    self.assert_bits(kernel.grouped(x, w), grouped_expected)
+                    self.assert_bits(kernel.plain(px, pw, out_dtype=torch.float32), plain_expected)
+
+    def test_workspace_does_not_scale_with_weight_output_width(self):
+        with compiled.Kernel(self.library, threads=8) as kernel:
+            x = torch.ones(65, 64)
+            scales = torch.ones(65, 2)
+            first = kernel.linear(x, torch.ones(3, 64), scales)
+            before = kernel.workspace()
+            second = kernel.linear(x, torch.ones(1027, 64), scales)
+            self.assertTrue((first == 64).all().item())
+            self.assertTrue((second == 64).all().item())
+            self.assertGreater(before['current_heap_bytes'], 0)
+            self.assertEqual(kernel.workspace(), before)
 
     def test_lifecycle_exclusivity_and_verified_provenance(self):
         kernel = compiled.Kernel(self.library, threads=2)
@@ -303,7 +345,8 @@ class CompiledTests(unittest.TestCase):
                 kernel._lock.release()
             self.assert_bits(kernel.plain(torch.ones(1), torch.ones(1, 1)), [0x3f800000])
         kernel.close()
-        for operation in (kernel.provenance, lambda: kernel.plain(torch.ones(1), torch.ones(1, 1))):
+        for operation in (kernel.provenance, kernel.workspace,
+                          lambda: kernel.plain(torch.ones(1), torch.ones(1, 1))):
             with self.assertRaises(RuntimeError):
                 operation()
         with self.assertRaises(FileNotFoundError):

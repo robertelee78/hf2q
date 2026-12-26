@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -24,6 +25,7 @@ _FLAGS = ('-O3', '-std=c11', '-fno-fast-math', '-ffp-contract=off', '-pthread')
 _POLICY = 'ordered-f64-products-sum/f32-dot/f32-scale/f32-add/bf16-rne-v1'
 _SCHEMA = 'adr066-m2-compiled-v1'
 _SIZE_MAX = ctypes.c_size_t(-1).value
+_MAX_THREADS = max(12, os.cpu_count() or 1)
 
 
 def _sha(path):
@@ -102,16 +104,18 @@ def build(directory, compiler=None):
 
 
 class Kernel:
-    """Own a persistent 1..8-thread pool; borrow operands only during each call.
+    """Own a persistent pool supporting 8, 12 and all host cores.
 
-    Only the final output tensor is allocated; no weight/output staging tensor.
+    Operands are borrowed. Native workspace caches bounded F64 row tiles per
+    worker and a small-row pack, never a dense converted weight/output matrix.
+    Only the final Python output tensor is allocated.
     Calls, close and provenance on one instance cannot overlap (fail, not block).
     Separate instances are independent. Inputs must not be mutated concurrently.
     """
 
     def __init__(self, library: Path, *, threads: int):
-        if type(threads) is not int or not 1 <= threads <= 8:
-            raise ValueError('threads must be an integer in 1..8')
+        if type(threads) is not int or not 1 <= threads <= _MAX_THREADS:
+            raise ValueError(f'threads must be an integer in 1..{_MAX_THREADS}')
         self._lock = threading.Lock()
         self._handle = None
         self._threads = threads
@@ -151,6 +155,8 @@ class Kernel:
         native.adr066_create.restype = ctypes.c_void_p
         native.adr066_destroy.argtypes = [ctypes.c_void_p]
         native.adr066_destroy.restype = None
+        native.adr066_workspace.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        native.adr066_workspace.restype = ctypes.c_size_t
         native.adr066_project.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_size_t] * 6 + [ctypes.c_int] * 2
         native.adr066_project.restype = ctypes.c_int
         self._native = native
@@ -209,6 +215,17 @@ class Kernel:
                     'loaded_library': str(self._library), 'policy': _POLICY,
                     'inner_product_status': 'candidate; NVIDIA T.gemm inner order unspecified',
                     'plain_policy': 'ordered-f64-products-sum/f32-dot/optional-f32-bias/input-dtype-or-explicit-output'}
+
+    def workspace(self):
+        """Measured cached heap workspace, separate from stable provenance.
+
+        Excludes worker stacks, stack-resident weight tiles and allocator
+        overhead. Keeping dynamic counters out of provenance preserves stable
+        execution/checkpoint identities while the pool warms up.
+        """
+        with self._exclusive():
+            return {'current_heap_bytes': self._native.adr066_workspace(self._handle, 0),
+                    'peak_heap_bytes': self._native.adr066_workspace(self._handle, 1)}
 
     @staticmethod
     def _tensor(value, name, dtypes, *, transpose=False):
