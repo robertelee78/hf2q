@@ -315,7 +315,15 @@
     "manifest_sha256": "730b639da3a5f71a423b74a178bff7756e39c66f03ae0634eca0511d3e36bb54",
     "receipt_sha256": "c7eca45bb525645d28ee13dda8da5835816fc26b62c543bc8a9ef5a843c9067d"
   },
-  "files_check": "All 8 GGUF files and 3 receipts have the size and SHA-256 their manifest names; the descriptor names that manifest; no temporary file was left.",
+  "files_check": {
+    "files_outside_the_manifest": "[('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json', 457), ('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.pair.lock', 0), ('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.conversion-operation.pair.lock', 0)]",
+    "read_at": [
+      "2026-12-25 16:48:49\n",
+      "2026-12-25 17:41:20\n"
+    ],
+    "statement": "All 8 GGUF files and 3 receipts have the size and SHA-256 their manifest names, and the descriptor names that manifest. Read before and again after the omp check, with the same result.",
+    "temporary_folders": []
+  },
   "host": {
     "chip": "Apple M5 Ultra",
     "memory_bytes": 549755813888,
@@ -325,6 +333,10 @@
     "command": "scripts/omp_release_check.py deepseek41 OUT",
     "commit": "3cdefae93",
     "exit_code": 0,
+    "model_identity": {
+      "generation": "ea947985-e558-49a2-95ca-623db89206ec",
+      "note": "The release check hashes only sets named by its SHA-256 setting, so its own model_sha256 is null. Both server logs name this generation, and files_check covers its files before and after the run."
+    },
     "result": {
       "after_restart": {
         "read": 40,
