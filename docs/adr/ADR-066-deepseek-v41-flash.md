@@ -4062,6 +4062,19 @@ Repository ownership: hf2q.
 
 Validation: Real runs on the M5 Ultra and the M5 Max. Other Macs are listed as untested.
 
+Loops that skip a step, checked on the M5 Max (2026-12-25): Inkling's kernel for local attention gave wrong values now and then on an M5 Max with macOS 27.3, because a loop over cooperative tensors skipped steps with a `continue` (ADR-070). Three released kernel files have loops that skip steps: Flash's attention while reading (`deepseek41_prefill.metal`), its experts (`deepseek41_served_experts.metal`) and Gemma 4's attention while reading (`flash_attn_prefill_tensor.metal`). Only Gemma's keeps its sums in a cooperative tensor across the loop, and there a whole threadgroup skips together. In Flash's, the sums are ordinary variables. The compiled kernels that hf2q ships were run on that Mac (macOS 27.3, build 26C60) with fixed random input, and every output was compared bit by bit with the first one.
+
+| M5 Max, macOS 27.3, outputs that differ | one at a time | six submitted together |
+|---|---:|---:|
+| Inkling's earlier kernel, as a control | 12 of 20,000 | 5,437 of 20,000; at the end again 4,931 of 20,000 |
+| the control without the skip | 0 of 20,000 | 0 of 20,000 |
+| Flash attention, 7 inputs | 0 of 70,000 | 0 of 70,000 |
+| Flash experts, 2 inputs | 0 of 20,000 | 0 of 20,000 |
+| Gemma 4 attention, 4 inputs | 0 of 40,000 | 0 of 40,000 |
+| the same 13 inputs, kernels without the skip | 0 of 130,000 | 0 of 130,000 |
+
+Of those submitted together, two to three really ran at the same time. By the kernels' own conditions, 11 of the 13 inputs make the loop skip steps; the two others are meant not to. No kernel is changed for v0.1.40. This is no proof that the fault cannot occur: 0 of 10,000 for one input means less than about 0.03%, and one at a time the control itself failed in only 0.06%. Not covered: real model data, other shapes, kernels with KV grafts, other GPU work beside them, other Macs and macOS versions. Why the control fails is not known.
+
 Predecessors: G7, L4, R5.
 
 Priority: High.
