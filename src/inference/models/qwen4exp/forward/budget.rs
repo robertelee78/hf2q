@@ -7,12 +7,16 @@ use anyhow::{ensure, Result};
 /// a row costs much less in the larger window.
 const PIECE: usize = 1024;
 
+/// So many prompts of up to a piece are read at once while others are being
+/// answered: a window costs a lot before its first row.
+const TOGETHER: usize = 3;
+
 /// Attention answers the rows of a large window in groups of this size, from
 /// the lane's first row on, and rounds by group.
 pub const GROUP: usize = 4;
 
 /// Running answers get this share of the time while others read.
-const SHARE: f64 = 0.25;
+const SHARE: f64 = 0.22;
 
 /// The last few times of one kind of window. The middle one is typical, so a
 /// single slow window changes nothing.
@@ -122,8 +126,10 @@ pub fn allot(
         if answers.is_empty() {
             left = capacity;
         } else {
-            left = PIECE.min(capacity);
-            prompts.truncate(1);
+            // They come shortest first, unless a long one had to wait.
+            let short = prompts.iter().take_while(|p| p.1 <= PIECE).count();
+            prompts.truncate(short.clamp(1, TOGETHER));
+            left = (prompts.len() * PIECE).min(capacity);
         }
         prompts.retain(|p| p.4 > SMALL);
         for (i, (.., lane, read, n)) in prompts.into_iter().enumerate() {
