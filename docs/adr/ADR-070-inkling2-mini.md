@@ -559,7 +559,7 @@ One kernel with both paths was wrong on macOS 27.3 again, although it copied the
 | M5 Max, before | 0.51 | 1.62 | 4.00 | 19.8 | 90.6 |
 | M5 Max, a trial form of the two kernels | not used | 1.47 | 2.98 | 12.8 | 44.6 |
 
-One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 58 ms on the Max after 87,040 tokens; with the mask computed before the product it takes 18 and 85 to 87 ms. Local attention takes 0.45 ms instead of 0.41 on the Ultra. On the Ultra the bits are the same as before in 11 cases of 17 to 1,024 rows after 0 to 88,064 tokens, for global and local attention, and the four texts above have the same divergence.
+Since replaced by one kernel, see "One pass over the history" below. One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 58 ms on the Max after 87,040 tokens; with the mask computed before the product it takes 18 and 85 to 87 ms. Local attention takes 0.45 ms instead of 0.41 on the Ultra. On the Ultra the bits are the same as before in 11 cases of 17 to 1,024 rows after 0 to 88,064 tokens, for global and local attention, and the four texts above have the same divergence.
 
 | M5 Ultra, public file, drafting off, seconds to the first token | before | now |
 |---|---:|---:|
@@ -757,6 +757,28 @@ The code of `17cb65454` against this change on top of it; public NVFP4 file, no 
 - Same results: 61 requests with one and four agents, follow-ups, cancelled reads and a picture gave the same text and the same cached tokens, and the 15 saved conversations before the first cancel had the same bytes. This held without and with `--glp`, and for a Q4_K_M file, all without a drafter.
 - The attention kernels got an offset for the first row. Alone, 1,200 outputs of the last 64 to 127 rows, for five inputs of local and five of global attention, had the bits of the earlier kernels on the M5 Ultra with macOS 27.2.1, and 24,000 on an M5 Max with macOS 27.3.
 - With `HF2Q_MM_ID_ROUTING_THRESHOLD`, a variable for measurements, set above its default of 32, a file whose experts are not NVFP4 can round the remaining rows differently.
+
+One pass over the history: global attention of a prompt tile no longer reads the keys past the last learned distance with one kernel and all others with a second. `inkling_tile_append` first copies the tile's keys and values behind the history, with zeros up to the next multiple of 32, and `inkling_tile_global` then reads all keys: first those past the last learned distance, without mask and bias, then the rest. The steps for a block of keys are the same. The small buffer that carried peak and sum from one kernel to the next is gone. A read that starts at token 0 has no history; its kernel, `inkling_tile_global_first`, leaves out the loop for distant keys, because one tile was slower with it.
+
+The two-kernel form came from an earlier trial on an M5 Max, where a single kernel was slower (51 to 58 against 44.6 ms, above). That trial kept the tile's keys in a buffer of their own; why it was slower was not found out. The same change in two kernels gains almost nothing after a long history.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, fifth arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.236 | 0.235, 0.241 |
+| 1,111 tokens | 0.248, 0.246 | 0.246, 0.249 |
+| 1,224 tokens | 0.268, 0.263 | 0.262, 0.265 |
+| 10,297 tokens | 1.793, 1.781 | 1.772, 1.764 |
+| 10,551 tokens | 1.829, 1.813 | 1.799, 1.807 |
+| 86,289 tokens | 18.60, 18.60 | 17.55, 17.57 |
+| 87,048 tokens | 19.01, 19.08 | 17.96, 17.97 |
+
+Main `9d2e5615e` against this change; public NVFP4 file, no drafter, one read per figure, load average 3 to 5. The third and fourth arm were another build. Reading 87K gains about 5.5%, 10K about 1%; at 1K nothing is gained or lost.
+
+- Same bits where the history ends at a multiple of 32, as in every read from token 0. Elsewhere the blocks of 32 keys now follow the positions; before, the tile's own keys began a new block. That changes the order of adding and where the running peak of a row moves, and so the rounding. The order no longer depends on where the history ended. Conversations saved by an earlier build are not resumed; they are read again.
+- 61 requests each with the public file, with `--glp` and with a Q4_K_M file: one and four agents, follow-ups, cancelled reads and a picture. All texts were the same, except follow-ups that start at token 1,839 and, with `--glp`, the answer to the picture.
+- The four texts, read from token 0 in tiles of 1,024: all 2,048 rows of scores have the same bits as before, so their divergence from llama.cpp stays as it was.
+- To compare the other order of adding, the two 24K texts were also read in tiles of 700, 900, 950, 1,000 and 1,001 rows (512 positions each). The mean KL against llama.cpp over the five was 0.00331 before and 0.00333 now for code (95% interval of the difference -0.0003 to 0.0004), and 0.00326 and 0.00385 for prose (-0.00004 to 0.0016). The prose difference is one position in one of the five reads: token 20,448 with a KL of 1.12 in tiles of 1,000, which puts that read at 0.0057, above the limit of 0.005. It is the position that also jumped with earlier kernels (1.047 and 1.686, above) and reacts to tiny changes; in the other four reads it stays at or below 0.016. The server reads a new text in tiles of 1,024, not of 1,000.
+- In a stand-alone comparison with macOS 27.2.1 on the M5 Ultra, 7,740 outputs of each form in 14 cases had the bits of the kernels before, or, where the order differs, agreed among themselves.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 

@@ -10,17 +10,17 @@ use mlx_native::{metal::MTLSize, CommandEncoder};
 
 use experts::BLOCK;
 
+/// Attention reads this many keys at a time.
+const KEYS: usize = 32;
+
 const SHADER: &str = include_str!("wide.metal");
 
-const ATTENTION: [&str; 4] = [
+const ATTENTION: [&str; 3] = [
     "inkling_tile_local",
+    "inkling_tile_global_first",
     "inkling_tile_global",
-    "inkling_tile_far",
-    "inkling_tile_near",
 ];
-/// From this many tokens on, global attention first reads the keys past the
-/// last learned distance with a kernel of its own. The values are the same.
-const LONG: u32 = 2048;
+const APPEND: &str = "inkling_tile_append";
 /// By the number of sources, from one on.
 const MIX: [&str; 5] = [
     "inkling_tile_mix_1",
@@ -86,7 +86,7 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
         .iter()
         .chain(&MIX)
         .chain(&GATE)
-        .chain([&LAYOUT, &TRAIL, &RING]);
+        .chain([&LAYOUT, &TRAIL, &RING, &APPEND]);
     let built = kernels.try_for_each(|&name| -> Result<()> {
         r.try_register_source(name, SHADER)?;
         let pipeline = r.get_pipeline(name, d.metal_device())?;
@@ -178,31 +178,44 @@ pub(super) struct History {
 }
 
 /// Buffers in kernel order: query, relative, profile table, sink, gate, prior
-/// keys and values, incoming keys and values, gated output, state between the
-/// two kernels for a long history.
+/// keys and values, incoming keys and values, gated output. A global visit
+/// leaves its incoming keys and values behind the prior ones; the tile that
+/// commits or drops them is the caller's.
 pub(super) fn attention(
     e: &mut CommandEncoder,
     r: &mut KernelRegistry,
     d: &MlxDevice,
     history: History,
     global: bool,
-    buffers: &[&MlxBuffer; 11],
+    buffers: &[&MlxBuffer; 10],
 ) -> Result<()> {
     ensure!(
         history.capacity as usize >= BLOCK,
         "history shorter than one block"
     );
     let groups = [24, ((history.rows - history.skip) as usize).div_ceil(BLOCK)];
-    let names = match global {
-        false => &ATTENTION[..1],
-        true if history.start < LONG => &ATTENTION[1..2],
-        true => &ATTENTION[2..],
-    };
+    let (mut buffers, mut name) = (*buffers, ATTENTION[0]);
     e.memory_barrier();
-    for name in names {
-        encode(e, r, d, name, &history, buffers, groups, 128)?;
-        e.memory_barrier();
+    if global {
+        let (start, rows) = (history.start as usize, history.rows as usize);
+        let end = start + rows;
+        ensure!(end <= history.capacity as usize, "tile past the context");
+        if start == 0 {
+            // The tile's own planes are the whole history. The capacity stays
+            // that of the slot: a last block that does not fit moves back, and
+            // must do so here as in a tile that starts later.
+            buffers.copy_within(7..9, 5);
+            name = ATTENTION[1];
+        } else {
+            let planes = [buffers[7], buffers[8], buffers[5], buffers[6]];
+            let groups = [end.next_multiple_of(KEYS) - start, 1];
+            encode(e, r, d, APPEND, &history, &planes, groups, 256)?;
+            e.memory_barrier();
+            name = ATTENTION[2];
+        }
     }
+    encode(e, r, d, name, &history, &buffers, groups, 128)?;
+    e.memory_barrier();
     Ok(())
 }
 
