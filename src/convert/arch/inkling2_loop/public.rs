@@ -8,6 +8,7 @@ use crate::convert::source_reader::{
     inkling2_loop::{open_drafter, open_text_checkpoint}, shards::Shards,
 };
 use crate::core::inkling_encoding::InklingTokenizer;
+use crate::core::paired_artifact::ConversionOperationLocks;
 use crate::input::hf_download::check_conversion_output_preflight;
 use crate::quantize::ggml_quants::GgmlType;
 use anyhow::{ensure, Context, Result};
@@ -244,6 +245,11 @@ pub(crate) fn convert_public(
         None,
     )?);
     let bytes = members.iter().map(|member| member.bytes).sum::<u64>();
+    // One writer per file, together with the other conversions. A second run
+    // waits here and then finds the outputs below.
+    let _locks = (!dry_run)
+        .then(|| ConversionOperationLocks::exclusive(members.iter().map(|m| m.path.clone())))
+        .transpose()?;
     for member in &members {
         ensure!(
             std::fs::symlink_metadata(&member.path).is_err(),
@@ -295,7 +301,7 @@ pub(crate) fn convert_public(
     source.check_stable()?;
     for (file, member) in staged {
         let path = member.path.display();
-        match file.persist_noclobber(&member.path) {
+        match crate::core::no_replace::persist_no_replace(file.into_temp_path(), &member.path) {
             Ok(_) => eprintln!("published {path}"),
             Err(error) if member.drafter.is_some() => {
                 problem = Some(format!("publishing {path}: {}", error.error))

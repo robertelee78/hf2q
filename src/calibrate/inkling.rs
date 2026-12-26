@@ -128,7 +128,7 @@ fn retain(
     }
     serde_json::to_writer_pretty(&mut sidecar, &ledger)?;
     sidecar.flush()?;
-    sidecar.persist_noclobber(report)?;
+    crate::core::no_replace::persist_no_replace(sidecar.into_temp_path(), report)?;
     result.with_context(|| {
         format!(
             "failed the canary; {} retained, artifact withheld",
@@ -280,7 +280,7 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
         Ok(shift)
     })();
     let shift = retain(ledger, result, sidecar, &report)?;
-    staged.persist_noclobber(&cfg.out)?;
+    crate::core::no_replace::persist_no_replace(staged.into_temp_path(), &cfg.out)?;
     eprintln!("[calibrate] visit {logical} (physical {}, pass {}), {}: zero identical, live max delta {shift}; wrote {} and {} (not behaviorally qualified)", visit.physical, visit.pass, site.as_str(), cfg.out.display(), report.display());
     Ok(())
 }
