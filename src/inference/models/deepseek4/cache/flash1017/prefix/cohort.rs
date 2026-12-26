@@ -355,8 +355,14 @@ impl Cohort {
             .encode_group(self.max_rows.checked_div(count)?, shortest)
     }
 
-    pub(crate) fn can_interleave(&self) -> bool {
-        self.model.can_interleave()
+    /// The width of this prompt's next piece if it can stop between layers.
+    pub(crate) fn slice_group(&self, pending: &Pending) -> Option<usize> {
+        let text = pending.key.pictures.is_empty();
+        text.then(|| self.model.slice_group(pending.remaining_after(0))).flatten()
+    }
+
+    pub(crate) fn solo_rows(&self) -> usize {
+        self.model.solo_rows()
     }
 
     pub(crate) fn prefill_slice(
@@ -387,7 +393,7 @@ impl Cohort {
         }
         let remaining = pending.remaining_after(span.len());
         // The same width that the worker will offer from the next cursor.
-        let ahead = match self.model.encode_group(self.max_rows, remaining) {
+        let ahead = match self.model.slice_group(remaining) {
             Some(rows) if rows >= MIN_SLICE => span.end..span.end + rows,
             _ => 0..0,
         };
