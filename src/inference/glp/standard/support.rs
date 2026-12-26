@@ -1,11 +1,11 @@
 //! Every reason hf2q cannot run an upstream GLP file on one model, at once.
 use super::wire::{self, Value, Wire};
-use super::{Error, StandardGlp};
+use super::{semantics, Error, StandardGlp};
 use crate::inference::glp::GlpVector;
 use anyhow::{Context, Result};
 use mlx_native::gguf::GgufFile;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The parts of a model a GLP file has to fit.
 pub(crate) struct Geometry {
@@ -303,15 +303,16 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>
             "directions of {width} values (this model has {hidden} per token)"
         ));
     }
-    let outside: std::collections::BTreeSet<_> = wire
+    let layers: BTreeSet<_> = wire
         .tensors
         .iter()
         .filter_map(|tensor| tensor.name.strip_prefix("direction."))
         .filter_map(|position| position.split('.').next()?.parse::<u32>().ok())
-        .filter(|layer| *layer == 0 || *layer >= model.layers)
         .collect();
+    reasons.extend(semantics::layer_list(&wire.metadata, &layers).err());
+    let outside: Vec<_> = layers.iter().filter(|layer| **layer == 0 || **layer >= model.layers).collect();
     if !outside.is_empty() {
-        let outside: Vec<_> = outside.iter().map(u32::to_string).collect();
+        let outside: Vec<_> = outside.into_iter().map(u32::to_string).collect();
         reasons.push(format!(
             "directions for layer {} (hf2q steers layers 1 to {})",
             outside.join(", "),

@@ -75,9 +75,7 @@ const JOINED: &[(&str, u64)] = &[
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
         let mut registry = KernelRegistry::new();
-        registry.register_source("q4_attend_tensor", TENSOR);
-        let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
-        let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        let tensor = units(&mut registry, device);
         // Other GPUs keep the separate steps: nothing was measured there.
         let missing = JOINED.iter().filter(|_| tensor).find(|&&(name, threads)| {
             registry.register_source(name, STEPS);
@@ -111,9 +109,21 @@ impl<'d> Gpu<'d> {
         Ok(Pass {
             encoder: self.device.command_encoder()?,
             sent: Vec::new(),
+            f16: self.tensor,
             gpu: self,
         })
     }
+}
+
+fn units(registry: &mut KernelRegistry, device: &MlxDevice) -> bool {
+    registry.register_source("q4_attend_tensor", TENSOR);
+    let kernel = registry.get_pipeline("q4_attend_tensor", device.metal_device());
+    kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256)
+}
+
+/// Whether the graph uses this GPU's matrix units, and the memory they need.
+pub fn matrix_units(device: &MlxDevice) -> bool {
+    units(&mut KernelRegistry::new(), device)
 }
 
 fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
@@ -134,6 +144,8 @@ pub(super) struct Pass<'g, 'd> {
     gpu: &'g mut Gpu<'d>,
     encoder: CommandEncoder,
     sent: Vec<CommandEncoder>,
+    /// Whether products may read F16 rows, see "halves".
+    pub f16: bool,
 }
 
 impl Drop for Pass<'_, '_> {
@@ -149,12 +161,33 @@ impl Pass<'_, '_> {
         self.gpu.tensor
     }
 
-    /// Whether one of the matrices that read a buffer will cut its rows, so
-    /// that they have to be rounded first; see "fit" in graph.metal. mlx-native
+    /// Whether this product reads its rows as F16, half the bytes of F32.
+    pub fn halves(&self, w: &Lin, rows: usize) -> bool {
+        self.f16 && rows > SMALL && matches!(w.ty, GgmlType::Q8_0 | GgmlType::BF16)
+    }
+
+    /// `lin` for rows that were stored as F16.
+    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        let (name, columns) = match w.ty {
+            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32),
+            _ => ("q4_half_bf16_tensor", 64),
+        };
+        self.run(
+            name,
+            [rows, w.width, w.rows, 0],
+            &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+            Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(128), 128),
+        )
+    }
+
+    /// How a buffer is written for the matrices that read it. 1: they will cut
+    /// its rows, so that they have to be rounded first; see "fit" in
+    /// graph.metal. 2: one of them reads F16. mlx-native
     /// keeps Q5_0 off the matrix units, and the F32 product does not cut.
     pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
         let cuts = readers.iter().any(|w| !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
-        usize::from(self.gpu.tensor && rows > SMALL && cuts)
+        let half = readers.iter().any(|w| self.halves(w, rows));
+        usize::from(self.gpu.tensor && rows > SMALL && cuts) + 2 * usize::from(half)
     }
 
     pub fn joined(&self) -> bool {

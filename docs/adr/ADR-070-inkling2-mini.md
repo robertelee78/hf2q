@@ -961,7 +961,7 @@ Delivery boundary: Required draft/combined optimization investigation and review
 
 Outcome: GLP applies at the correct Inkling tensor on every graph route.
 
-Requirement: Consume the reviewed ADR-066 F1s envelope/version as an explicit external schema blocker, not V4.1 F1 runtime completion. Define and implement a versioned GLP site/layer mapping for the actual post-visit stream and FFN writer, supported add/project math and explicit physical-sharing versus logical48-visit direction policy. Reuse binding/resolver/public flags without inheriting another family's hook tensor.
+Requirement: Consume the reviewed ADR-066 F1s envelope/version as an explicit external schema blocker, not V4.1 F1 runtime completion. Define and implement a versioned GLP site/layer mapping for the actual post-visit stream and FFN writer, supported add/project math and explicit physical-sharing versus logical48-visit direction policy. Reuse binding/resolver/public flags without inheriting another family's hook tensor. A standard GLP file has no field for the numbering of the 48 visits. One with a `direction.48` is read as visit N-1 for `direction.N`; any other is refused unless it is a tested file (ADR-066 R8, 2026-12-25).
 
 Acceptance: The bounded schema decision names shapes, zero-based indices, pass/depth/message ordering and source checkpoint identity; undeclared sharing/site/mode/width refuses. Startup/late activation/reload all apply policy. Unbound/zero dose is exact no-op; live dose affects the declared site only. Cache/draft fingerprints include raw directions, schema, mode/site/dose; steering is orthogonal to GCD.
 

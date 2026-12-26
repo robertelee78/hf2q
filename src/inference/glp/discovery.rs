@@ -123,7 +123,7 @@ fn short_name(reference: &Path) -> String {
 }
 
 /// The model a GLP file names, for a client: a repository, or no name at all.
-fn model_name(declared: &str) -> String {
+pub(super) fn model_name(declared: &str) -> String {
     HfModelReference::parse(declared, None).map_or("another model".into(), |repo| repo.repo_id().to_owned())
 }
 
@@ -225,6 +225,15 @@ fn is_tested(bytes: &[u8], finding: &Finding) -> bool {
         .is_some_and(|(_, default)| default.sha256 == hex::encode(Sha256::digest(bytes)))
 }
 
+/// The models a GLP file says it was made for. `read` is the file as the
+/// engine reads it; one that `hf2q calibrate` wrote says nothing without it.
+fn made_for(bytes: &[u8], read: Option<&Envelope>) -> Result<Vec<String>> {
+    if super::flash1017::native_namespace(bytes)? {
+        return Ok(read.map(|envelope| envelope.checkpoint().names()).unwrap_or_default());
+    }
+    support::declared_base(bytes)
+}
+
 /// Errors only when the bytes are not a GLP file at all.
 pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result<Verdict> {
     // Files `hf2q calibrate` wrote; only the engine's own reader knows the format.
@@ -245,7 +254,7 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
     let (mut problems, made_for) = match native {
         Ok(Ok(envelope)) => {
             other_revision = finding.revision_warning(envelope.checkpoint().revision.as_deref());
-            (Vec::new(), envelope.checkpoint().names())
+            (Vec::new(), made_for(bytes, Some(&envelope))?)
         }
         Ok(Err(error)) => {
             let reason = match error.downcast_ref::<super::envelope::Unfit>() {
@@ -255,7 +264,7 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
                     support::MALFORMED.into()
                 }
             };
-            (vec![reason], Vec::new())
+            (vec![reason], made_for(bytes, None)?)
         }
         Err(geometry) => {
             // Many published files state no revision.
@@ -274,7 +283,10 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
             if public.as_ref() != Some(&detail) {
                 private.push(detail);
             }
-            problems.extend(public);
+            // First: the wrong model is why the rest does not fit. The Inkling
+            // reader has already said it.
+            let public = public.filter(|public| !problems.iter().any(|problem| problem.contains(public)));
+            problems.splice(0..0, public);
             None
         }
     };
@@ -372,7 +384,7 @@ pub(crate) fn load_inkling_glp(
         None
     } else {
         let checkpoint = envelope.checkpoint();
-        finding.admit(&checkpoint.names())?.or(finding.revision_warning(checkpoint.revision.as_deref()))
+        finding.admit(&made_for(&glp.bytes, Some(&envelope))?)?.or(finding.revision_warning(checkpoint.revision.as_deref()))
     };
     announce(&glp, &finding, warning);
     Ok(envelope)

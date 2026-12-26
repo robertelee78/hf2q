@@ -4,8 +4,8 @@ use crate::inference::glp::checkpoint::identify;
 use crate::inference::glp::discovery::{judge, list_published};
 use crate::inference::glp::envelope::published_use;
 use crate::inference::glp::flash1017::native_namespace;
-use crate::inference::glp::standard::{read_bytes, StandardGlp};
-use anyhow::{bail, Context, Result};
+use crate::inference::glp::standard::{read_bytes, support::declared_base, Error, StandardGlp};
+use anyhow::{anyhow, bail, Context, Result};
 
 pub fn run(args: GlpInspectArgs) -> Result<()> {
     if args.published {
@@ -35,8 +35,15 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
         [] => "hf2q can run this file on this model".to_owned(),
         problems => format!("hf2q cannot run this file on this model: {}", problems.join("; ")),
     });
-    let vector = StandardGlp::from_bytes(&bytes).with_context(|| {
-        verdict.clone().unwrap_or_else(|| "upstream GLP inspection failed".into())
+    let vector = StandardGlp::from_bytes(&bytes).map_err(|error| match (&verdict, &error) {
+        // Already said by the verdict.
+        (Some(verdict), Error::Conformance(own)) if verdict.contains(own) => anyhow!(verdict.clone()),
+        (Some(verdict), _) => anyhow!(error).context(verdict.clone()),
+        (None, _) => {
+            let made_for = declared_base(&bytes).ok().and_then(|names| names.into_iter().next());
+            let made_for = made_for.map(|name| format!(" of a file made for {name:?}")).unwrap_or_default();
+            anyhow!(error).context(format!("upstream GLP inspection{made_for} failed"))
+        }
     })?;
     let mut report = vector.report();
     if let Some((identity, problems, warning, steers)) = &model {
@@ -94,7 +101,7 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
             println!("Model: {identity}");
             println!("{verdict}");
             if let Some(steers) = steers {
-                println!("On this model hf2q applies it as: {steers}; the file itself does not say");
+                println!("On this model hf2q applies it as: {steers}");
             }
             if let Some(warning) = warning {
                 println!("Warning: {warning}");
