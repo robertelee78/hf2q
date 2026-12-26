@@ -653,7 +653,17 @@ Rounding: reads from an empty cache (the six lengths above), and reads of two te
 | Largest | 3.85 | 0.76 | 1.80 | 1.36 |
 | Same best token | 4,057 | 4,057 | 4,012 | 3,996 |
 
-The difference is -0.8 standard errors in the code text and +0.2 in the prose text, so the tiles stay unaligned. One position, 3.85, makes up about a quarter of the narrow mean in the code text. Two earlier starts per text (7,193 and 5,011, 512 positions each) had suggested the question: the wide mean was larger at both starts in the code text (0.0046 against 0.0036, 0.0041 against 0.0030), equal and smaller in the prose text. They were not judged. Saved conversations of the earlier tiles do not resume, because the arithmetic label in their key has changed.
+The difference is -0.8 standard errors in the code text and +0.2 in the prose text, so accuracy gave no reason to align the tiles; they are aligned now for another one, see "Cuts of a prompt" below. One position, 3.85, makes up about a quarter of the narrow mean in the code text. Two earlier starts per text (7,193 and 5,011, 512 positions each) had suggested the question: the wide mean was larger at both starts in the code text (0.0046 against 0.0036, 0.0041 against 0.0030), equal and smaller in the prose text. They were not judged. Saved conversations of the earlier tiles do not resume, because the arithmetic label in their key has changed.
+
+Cuts of a prompt: where a prompt is divided into tiles decides in which order keys are summed, and so how values are rounded. Until now a lone agent read tiles of up to 2,048 rows wherever its read started, and one beside others tiles of 1,024. The same prompt could therefore have other first-token scores, another saved state and now and then another text, depending on whether another agent was at work. Now the cuts follow from the start and the length of the read alone:
+
+- Up to 1,024 rows are one tile.
+- From a start that is not a multiple of 1,024, a read of up to 2,048 rows takes 1,024 first, a longer one goes to the next multiple.
+- From a multiple, a tile takes 1,024 rows, or 992 if only 1 to 32 would remain after 1,024, because so few rows are read by other kernels.
+
+A lone agent still reads two such tiles as one where that gives the same bits: from a multiple of 1,024, if the second tile starts at one too, or if nothing was read before. There the ring of local attention starts at its first slot again, so the blocks of 32 keys are summed in the same order. Positions to keep lie at the same borders in both cases. What can still differ is a read that starts elsewhere: after a restart without saved conversations, after a conversation had to make room, or after the last answer was changed or left out, more or less of the prompt is read again, and its cuts move with that.
+
+@PROOF@
 
 Two agents, M5 Ultra, no drafter, against #1536. A second agent came at five moments of a single tile (about 1,900 tokens) and at five of a longer read, three times each. The first agent was as fast or faster at each: 0.49 to 0.54 s to its first word instead of 0.53 to 0.62 in the single tile, 3.55 to 3.65 instead of 3.62 to 3.69 in the longer read (means of three). The second agent waited up to 0.07 s longer, for the tile that had begun, and was a little earlier when that tile was nearly done. Beside an 87K read, 17 short requests sent one after the other had their first word after 0.55 s on average before; now after 0.57 in one run and 0.56 in another, with a largest value of 0.63 to 0.64 in all three. The long read took 28.3 and 28.4 s instead of 28.5.
 
