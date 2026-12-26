@@ -1405,8 +1405,16 @@ Inkling 2 Mini runs 24 layers in 48 passes, and the GLP format has no field that
 says how a file counts them. hf2q runs a standard file that goes up to
 `direction.48`: there `direction.N` steers pass N, counted from 1, as in Matt
 Suiche's files for models that repeat layers. It refuses other standard files
-for Inkling and says why; the tested file is known by its content. To see what
-is published for your model:
+for Inkling and says why; the tested file is known by its content.
+
+Matt Suiche's `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48` loads and
+is applied as published. At its default dose of 0.25 the model declined harmless
+instructions in our coding task with omp, on the NVFP4 file: the task asks for a
+fixed line at the end of every turn, and 0 of 26 agents gave these lines; without
+`--glp` all did. With `--glp-alpha 0.125` 4 of 16 agents did everything as asked,
+with 0.06 it was 11 of 16. Bare `--glp` uses another, tested file.
+
+To see what is published for your model:
 
 ```bash
 hf2q glp-inspect --published --model ./model.gguf
