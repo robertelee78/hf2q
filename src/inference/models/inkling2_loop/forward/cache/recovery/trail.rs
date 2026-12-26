@@ -33,11 +33,11 @@ impl Ledger {
 }
 
 impl Turn<'_, '_> {
-    /// How many positions beside the anchor fit, with room for the journals of
-    /// the turn.
-    fn room(&self) -> Result<usize> {
+    /// How many positions like `at` fit beside the anchor, with room for the
+    /// journals of the turn.
+    fn room(&self, at: usize) -> Result<usize> {
         let free = self.owner.payload_quota(self.target, self.media.capacity());
-        let fit = free / Anchor::charge(self.target)?;
+        let fit = free / Anchor::charge(self.target, at)?;
         Ok(fit.saturating_sub(2).min(TRAIL))
     }
 
@@ -51,13 +51,15 @@ impl Turn<'_, '_> {
     /// Everything kept beside the anchor, in order.
     fn marks(&self) -> Vec<usize> {
         let trail = self.owner.committed.iter().flat_map(|l| &l.trail);
-        trail.chain(&self.points).map(Anchor::position).collect()
+        let kept = trail.chain(&self.points).map(Anchor::position);
+        kept.chain(self.target.borders.iter().map(Border::position))
+            .collect()
     }
 
-    /// Drop the position whose loss costs least: what is then read again,
+    /// Drop the position whose loss costs least when `end` is to be kept: what is then read again,
     /// against what is read again anyway for a change just after it. Never the
     /// newest, which a changed last message needs.
-    fn thin(&mut self) -> bool {
+    fn thin(&mut self, end: usize) -> bool {
         let marks = self.marks();
         let Some((_, older)) = marks.split_last() else {
             return false;
@@ -65,7 +67,7 @@ impl Turn<'_, '_> {
         let cost = |p: usize| {
             let kept = marks.iter().copied().chain(self.parent());
             let before = kept.filter(|&q| q < p).max().unwrap_or(0);
-            (p - before) as f64 / (self.target.cursor - p).max(1) as f64
+            (p - before) as f64 / (end - p).max(1) as f64
         };
         let least = |a: &&usize, b: &&usize| cost(**a).total_cmp(&cost(**b));
         let Some(&spare) = older.iter().min_by(least) else {
@@ -75,26 +77,47 @@ impl Turn<'_, '_> {
             ledger.trail.retain(|a| a.position() != spare);
         }
         self.points.retain(|a| a.position() != spare);
+        self.target.borders.retain(|b| b.position() != spare);
         true
     }
 
     /// Save the settled position, unless one less than `step` before it exists.
     pub(super) fn mark(&mut self, step: usize) -> Result<Option<Anchor>> {
-        let at = self.target.cursor;
-        let last = self.marks().last().copied().max(self.parent());
-        if self.session.is_none()
-            || self.target.state.previous.is_none()
-            || last.is_some_and(|last| at < last + step)
-        {
+        if self.target.state.previous.is_none() || !self.make_room(self.target.cursor, step)? {
             return Ok(None);
         }
-        let room = self.room()?;
+        Anchor::capture(self.target, usize::MAX, self.fresh.take())
+    }
+
+    /// Whether `at` may be kept beside the others, if need be instead of one.
+    fn make_room(&mut self, at: usize, step: usize) -> Result<bool> {
+        let last = self.marks().last().copied().max(self.parent());
+        if self.session.is_none() || last.is_some_and(|last| at < last + step) {
+            return Ok(false);
+        }
+        let room = self.room(at)?;
         while self.marks().len() >= room {
-            if room == 0 || !self.thin() {
-                return Ok(None);
+            if room == 0 || !self.thin(at) {
+                return Ok(false);
             }
         }
-        Anchor::capture(self.target, usize::MAX, self.fresh.take())
+        Ok(true)
+    }
+
+    /// The next tile keeps the position `after` rows from here on its way.
+    pub(super) fn keep_inside(&mut self, after: usize) -> Result<()> {
+        let at = self.target.cursor + after;
+        if self.room(at)? > 1 && self.make_room(at, STEP)? {
+            let border = Border::new(self.target, after)?;
+            self.target.borders.extend(border);
+        }
+        Ok(())
+    }
+
+    /// Take over the positions that the last tile kept on its way.
+    pub(super) fn collect(&mut self) {
+        let passed = std::mem::take(&mut self.target.passed);
+        self.points.extend(passed.into_iter().map(Border::anchor));
     }
 
     /// Whether the border at the start of `near` is the last one before one of
@@ -113,7 +136,8 @@ impl Turn<'_, '_> {
         let (at, end) = (self.target.cursor, self.receipt.prompt);
         let tile = self.target.joined;
         let next = at + tile.unwrap_or_else(|| self.target.cut(at, rows));
-        if at > self.receipt.cached && self.wanted_inside(self.near(at, rows)) && self.room()? > 1 {
+        if at > self.receipt.cached && self.wanted_inside(self.near(at, rows)) && self.room(at)? > 1
+        {
             let point = self.mark(STEP)?;
             self.points.extend(point);
         }

@@ -21,7 +21,7 @@ pub(super) fn charge(t: &Target<'_>, bytes: usize) -> Result<usize> {
 }
 
 impl Storage {
-    fn reserve(
+    pub(super) fn reserve(
         t: &Target<'_>,
         bytes: usize,
         quota: usize,
@@ -81,8 +81,8 @@ pub(super) struct Layout {
     pub(super) position: usize,
     pub(super) bytes: usize,
     pub(super) journal: usize,
-    rings: usize,
-    global: [bool; 48],
+    pub(super) rings: usize,
+    pub(super) global: [bool; 48],
 }
 
 impl Layout {
@@ -212,9 +212,9 @@ fn anchor_digest(bytes: &[u8]) -> Hash {
 }
 
 impl Anchor {
-    /// The size `capture` would take now.
-    pub(super) fn charge(t: &Target<'_>) -> Result<usize> {
-        let layout = Layout::at(t, t.cursor)?;
+    /// The size of an image of `position`.
+    pub(super) fn charge(t: &Target<'_>, position: usize) -> Result<usize> {
+        let layout = Layout::at(t, position)?;
         charge(t, layout.rings + layout.journal)
     }
 
@@ -256,14 +256,17 @@ impl Anchor {
         copies
             .into_par_iter()
             .for_each(|(part, bytes)| part.copy_from_slice(bytes));
-        let digest = anchor_digest(&image.data);
-        Ok(Some(Self {
+        Ok(Some(Self::of(layout, t.prefix_key(), image)))
+    }
+
+    pub(super) fn of(layout: Layout, prefix: Hash, image: Storage) -> Self {
+        Self {
             layout,
             pre_marker: false,
-            prefix: t.prefix_key(),
-            digest,
+            prefix,
+            digest: anchor_digest(&image.data),
             image,
-        }))
+        }
     }
 
     pub(super) fn bytes(&self) -> usize {

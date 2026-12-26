@@ -12,6 +12,17 @@ pub(super) struct Tile {
     emit: bool,
     ffn: bool,
     conditioned: bool,
+    /// Positions to keep on the way.
+    borders: Vec<cache::recovery::Border>,
+}
+
+/// What to do about a position that a longer tile would pass.
+pub(super) enum Passing {
+    Free,
+    /// Keep it on the way.
+    Keep,
+    /// Begin a tile there.
+    Stop,
 }
 
 /// The buffers of a tile, kept for the next tile, also of another prompt.
@@ -82,7 +93,9 @@ impl Target<'_> {
 
     /// Tiles for the wide kernels, best first; admission takes the first that
     /// fits. The first is only for a conversation that nobody waits for.
-    pub(super) const WIDE_ROWS: [usize; 5] = [2048, 1024, 512, 256, Self::PREFILL_ROWS];
+    pub(super) const WIDE_ROWS: [usize; 7] = [8192, 4096, 2048, 1024, 512, 256, Self::PREFILL_ROWS];
+    /// A wider tile than this gives way to a drafter that would not fit.
+    pub(super) const PLAIN_ROWS: usize = 2048;
     /// The most rows of a tile while other conversations are at work: they
     /// wait for whole visits.
     pub(super) const SHARED_ROWS: usize = 1024;
@@ -97,11 +110,18 @@ impl Target<'_> {
     // blocks even when the one-row reduction wraps them onto 64 partitions.
     pub(super) const PREFILL_PARTITIONS: usize = 1024;
 
+    /// The stages that the pending tile may take in a row beside other
+    /// conversations, if it is wider than theirs: about 8,192 rows in all.
+    pub(crate) fn few_stages(&self) -> Option<usize> {
+        let rows = self.tile.as_ref()?.space.write.live.element_count() / WIDTH;
+        (rows > Self::PLAIN_ROWS).then(|| 2 * (Self::WIDE_ROWS[0] / rows).max(1))
+    }
+
     /// Rows of the tile at `at` when `rows` more rows follow from there. The
     /// answer must not depend on other conversations, so where tiles end
     /// follows from the start of the read alone. A local ring holds as many
     /// positions as a tile has rows; long reads go to its next turn first,
-    /// because only from there on two tiles can be one (`pair`).
+    /// because only from there on tiles can be read as one (`run`).
     pub(super) fn cut(&self, at: usize, rows: usize) -> usize {
         if self.reading == Reading::Narrow {
             let blocks = at / 1024 + 1;
@@ -127,22 +147,36 @@ impl Target<'_> {
         }
     }
 
-    /// Two tiles that give the same bits when they are read as one. Keys are
-    /// summed in blocks, first those of the ring from its first slot on, then
-    /// the tile's own. That is one order only if the ring has not wrapped where
-    /// the second tile starts, or starts there anew.
-    pub(super) fn pair(&self, rows: usize) -> Option<(usize, usize)> {
+    /// The rows of the tiles from here on that give the same bits when they are
+    /// read as one, if they are more than one, and which borders between them
+    /// to keep on the way. Keys are summed in blocks, first those of the ring
+    /// from its first slot on, then the tile's own. That is one order only if
+    /// the ring has not wrapped where a tile starts, or starts there anew.
+    pub(super) fn run(
+        &self,
+        rows: usize,
+        passing: impl Fn(usize) -> Passing,
+    ) -> Option<(usize, Vec<usize>)> {
         let (at, most) = (self.cursor, self.prompt_rows);
-        let first = self.cut(at, rows);
-        if self.reading == Reading::Narrow
-            || at % most != 0
-            || first == rows
-            || at > 0 && first != most
-        {
+        if self.reading == Reading::Narrow || at % most != 0 {
             return None;
         }
-        let second = self.cut(at + first, rows - first);
-        (first + second <= self.widest_rows).then_some((first, second))
+        let first = self.cut(at, rows);
+        let (mut end, mut kept) = (first, Vec::new());
+        while end < rows && (at + end < most || (at + end) % most == 0) {
+            let next = self.cut(at + end, rows - end);
+            if end + next > self.widest_rows {
+                break;
+            }
+            match passing(end) {
+                Passing::Free => (),
+                // The ring there must be the tile's own.
+                Passing::Keep if end >= sequence::WINDOW && self.tall => kept.push(end),
+                Passing::Keep | Passing::Stop => break,
+            }
+            end += next;
+        }
+        (end > first).then_some((end, kept))
     }
 
     fn tile_width(&mut self, rows: usize) -> usize {
@@ -260,7 +294,8 @@ impl Target<'_> {
         // A tile that failed can have left its flag.
         self.ops.scratch.status().as_mut_slice::<u32>()?[0] = 0;
         let saved = std::mem::take(&mut space.saved);
-        let span = cache::span::Span::begin(self, keys, saved)?;
+        let mut borders = std::mem::take(&mut self.borders);
+        let span = cache::span::Span::begin(self, keys, saved, &mut borders)?;
         self.tile = Some(Box::new(Tile {
             span,
             space,
@@ -270,6 +305,7 @@ impl Target<'_> {
             emit,
             ffn: false,
             conditioned: false,
+            borders,
         }));
         Ok(())
     }
@@ -307,6 +343,7 @@ impl Tile {
                     }
                     let mut space = self.space;
                     space.saved = self.span.publish(t);
+                    t.passed = self.borders;
                     if t.reading == Reading::Narrow {
                         space.write.spare.extend(self.blocks);
                         space.write.spare.extend(self.bank);
@@ -396,6 +433,7 @@ impl Tile {
             let w = &t.bank.layers[v.physical as usize];
             let slot = &mut t.slots[v.cache_slot as usize];
             let plane = &mut self.space.planes[usize::from(v.global)];
+            let borders = (v.cache_slot as usize, &self.borders[..]);
             if !self.ffn {
                 ensure!(slot.matches(v, t.cursor), "wrong prompt visit owner");
                 if v.physical == 6 && v.pass > 1 {
@@ -434,7 +472,9 @@ impl Tile {
             // Only the scores and the short histories read what the last
             // visit leaves, unless a drafter reads all rows of it.
             let drafts = t.memory.as_ref().is_some_and(|memory| memory.active);
-            plane.only_end(logical + 1 == plan.len() && !drafts);
+            // A position inside the tile needs the rows before it as well.
+            let end = logical + 1 == plan.len() && !drafts && self.borders.is_empty();
+            plane.only_end(end);
             let bank = &t.bank;
             let memory = &mut t.memory;
             let kept = &mut t.kept;
@@ -481,7 +521,11 @@ impl Tile {
                     .space
                     .trail
                     .slice_view((index * TRAIL * 2) as u64, TRAIL);
-                let mut half = sequence::Half { slot, row: plane };
+                let mut half = sequence::Half {
+                    slot,
+                    row: plane,
+                    borders,
+                };
                 joined = half
                     .paired_tile(
                         &mut t.ops,
@@ -504,7 +548,12 @@ impl Tile {
                 stages += usize::from(joined);
             } else if self.ffn {
                 std::mem::swap(&mut self.space.scratch, &mut t.ops.scratch);
-                let result = sequence::Half { slot, row: plane }.experts(
+                let result = sequence::Half {
+                    slot,
+                    row: plane,
+                    borders,
+                }
+                .experts(
                     &mut t.ops,
                     w,
                     &paths[0],
@@ -515,9 +564,13 @@ impl Tile {
                 std::mem::swap(&mut self.space.scratch, &mut t.ops.scratch);
                 result.with_context(|| format!("prompt visit {logical} {v:?} FFN"))?
             } else {
-                sequence::Half { slot, row: plane }
-                    .attend(&mut t.ops, w, paths, cmd, &mut self.space.write)
-                    .with_context(|| format!("prompt visit {logical} {v:?}"))?
+                sequence::Half {
+                    slot,
+                    row: plane,
+                    borders,
+                }
+                .attend(&mut t.ops, w, paths, cmd, &mut self.space.write)
+                .with_context(|| format!("prompt visit {logical} {v:?}"))?
             };
             if !joined {
                 mixes.check(false)?;

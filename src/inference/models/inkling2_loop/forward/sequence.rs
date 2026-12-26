@@ -25,13 +25,16 @@ pub(super) struct Slot {
     pub(super) keys: MlxBuffer,
     pub(super) values: MlxBuffer,
     pub(super) history: [MlxBuffer; 4],
-    pending: Option<(usize, state::Batch)>,
+    pending: Option<(usize, Option<state::Batch>)>,
 }
 
 /// One visit of a prompt tile: the conversation's cache and the tile's rows.
 pub(super) struct Half<'t> {
     pub(super) slot: &'t mut Slot,
     pub(super) row: &'t mut Row,
+    /// The visit's place in the caches, and the positions that the tile keeps
+    /// on its way.
+    pub(super) borders: (usize, &'t [cache::recovery::Border]),
 }
 
 impl std::ops::Deref for Half<'_> {
@@ -339,7 +342,12 @@ impl Slot {
 }
 
 impl Half<'_> {
-    fn visit_batch(&self, live: &MlxBuffer) -> Result<state::Batch> {
+    /// The most rows of a `state::Batch`.
+    pub(super) const BATCH: usize = 4096;
+
+    /// None for a tile with more rows than such a batch may have. Only the
+    /// kernels for BF16 planes read those.
+    fn visit_batch(&self, live: &MlxBuffer) -> Result<Option<state::Batch>> {
         ensure!(self.pending.is_none(), "attention row already pending");
         let rows = self.row.q.shape()[0];
         ensure!(
@@ -355,11 +363,14 @@ impl Half<'_> {
             start: self.cursor as u32,
             valid: rows as u32,
         };
-        Ok(if self.row.wide {
+        if self.row.wide && rows > Self::BATCH {
+            return Ok(None);
+        }
+        Ok(Some(if self.row.wide {
             state::Batch::new(self.mode, lane.valid, &[lane])?
         } else {
             state::Batch::serial_tile(self.mode, lane)?
-        })
+        }))
     }
 
     pub(super) fn attend(
@@ -395,7 +406,12 @@ impl Half<'_> {
         finite("attention/gated", row.gated.as_logical_slice()?)
     }
 
-    fn residual(&mut self, w: &Weights, batch: state::Batch, residual: &[f32]) -> Result<()> {
+    fn residual(
+        &mut self,
+        w: &Weights,
+        batch: Option<state::Batch>,
+        residual: &[f32],
+    ) -> Result<()> {
         finite("residual", residual)?;
         self.pending = Some((w.physical(), batch));
         Ok(())

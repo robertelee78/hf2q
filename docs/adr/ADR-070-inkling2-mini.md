@@ -837,7 +837,54 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 
 Whole tiles of attention take between 2% less and 1% more in the ten cases. These are kernels alone, not the server.
 
-Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
+Up to 8,192 rows at once: a prompt that is read alone is now read in tiles of up to 8,192 tokens instead of 2,048, and no longer ends a tile where it keeps a position for later. An expert then has more rows for each time its weights are unpacked. The rules for where tiles end stay the same: the tiles joined here are those that give the same bits when read as one (`Target::run`). There is no setting.
+
+- Positions inside a tile: the rings on the way would be gone at the end of the tile, so each visit writes them, the short histories and the row they displaced into the memory of the saved position before it commits (`cache/recovery/border.rs`). The position counts only when the turn does. A tile still ends before the last message of a new prompt. The last visit computes all its rows in a tile that keeps such a position.
+- More than 4,096 rows need Q8_0 projections in every visit, as in the public file, because only the kernels for those take that many. Other files get up to 4,096. Admission takes the largest tile that fits without costing a slot or context below the long-context priority; a tile above 2,048 also gives way to a drafter.
+- Beside another conversation tiles stay at 1,024, and a wide tile that has begun is finished, a few visits in each turn; see the reading order below.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.228, 0.228 | 0.228, 0.225 |
+| 1,111 tokens | 0.235, 0.235 | 0.234, 0.233 |
+| 1,224 tokens | 0.251, 0.251 | 0.250, 0.249 |
+| 10,297 tokens | 1.668, 1.671 | 1.598, 1.595 |
+| 10,551 tokens | 1.693, 1.698 | 1.640, 1.638 |
+| 86,289 tokens | 16.79, 16.81 | 15.28, 15.25 |
+| 87,048 tokens | 17.20, 17.18 | 15.56, 15.56 |
+
+The change above against this one; public NVFP4 file, no drafter, load average 3. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
+
+| Seconds to first token | hf2q | mlx-serve |
+|---|---:|---:|
+| 65 tokens | 0.104, 0.100 | 0.112, 0.113 |
+| 303 tokens | 0.135, 0.133 | 0.165, 0.156 |
+| 1,056 tokens | 0.231, 0.228 | 0.245, 0.246 |
+| 1,195 tokens | 0.226, 0.242 | 0.241, 0.255 |
+| 3,984 tokens | 0.650, 0.644 | 0.574, 0.564 |
+| 7,728 tokens | 1.182, 1.173 | 1.025, 1.013 |
+| 10,107 tokens | 1.556, 1.549 | 1.368, 1.384 |
+| 61,841 tokens | 10.24, 10.22 | 9.95, 9.93 |
+| 72,639 tokens | 12.36, 12.34 | 12.22, 12.17 |
+
+The two servers count two tokens differently. From 4,000 to 10,000 tokens hf2q still needs 12 to 20 % more time.
+
+A second agent that asks while a prompt of 87,000 tokens is read, five starts between 1.9 and 14.2 s after it, same run conditions:
+
+| | before | now |
+|---|---:|---:|
+| first token, about 1,100 tokens | 0.91 to 1.09 s | 0.55 to 0.76 s |
+| first token, about 4,300 tokens | 2.03 to 2.41 s | 1.36 to 2.45 s |
+| its longest pause while writing | 56 to 68 ms | 11 to 115 ms |
+| the long read itself, second agent with 1,100 tokens | 18.2 to 20.3 s | 16.1 to 20.0 s |
+| third agent beside a reader and a writer | 1.08, 1.21 s | 0.96, 1.00 s |
+
+The longer pause comes once in an answer, while the wide tile that had begun is finished; the median pause stayed at 50 ms or less, and a writer beside the reader paused at most 68 ms.
+
+- Same words and bytes: long texts of 10,292 to 87,030 tokens, each read again with a change 3,000, 9,000 and 20,000 characters before its end, and texts around a picture, 19 requests, gave the same words, went on from the same saved positions and left saved conversations with the same bytes as tiles of 2,048; also with drafting on. 61 requests each with the public file, with it and --glp, and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Damaged files were refused as before.
+- Memory: the largest footprint in a long run was 139 GB instead of 135.
+
+Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
 

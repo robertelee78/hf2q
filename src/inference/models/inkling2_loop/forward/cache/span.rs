@@ -25,12 +25,19 @@ impl Span {
         t: &mut Target<'_>,
         mut inputs: impl ExactSizeIterator<Item = InputKey> + DoubleEndedIterator,
         mut saved: Vec<u16>,
+        borders: &mut [recovery::Border],
     ) -> Result<Self> {
         let start = t.cursor;
         let n = inputs.len();
         let end = start + n;
         let last = inputs.next_back().context("empty Inkling span")?;
-        let previous = inputs.fold(t.state.prefix, |key, input| input.append(key));
+        let mut previous = t.state.prefix;
+        for (row, input) in (1..).zip(inputs) {
+            previous = input.append(previous);
+            for border in borders.iter_mut().filter(|b| b.rows == row) {
+                border.prefix = previous;
+            }
+        }
         let prefix = last.append(previous);
         let cells = t
             .slots

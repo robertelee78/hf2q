@@ -60,11 +60,15 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Visit<'_> {
+    fn capacity(&self) -> usize {
+        self.cache.keys.element_count() / (8 * 128)
+    }
+
     fn params(&self) -> Params {
         Params {
             start: self.start as u32,
             rows: self.rows as u32,
-            capacity: self.cache.keys.shape()[1] as u32,
+            capacity: self.capacity() as u32,
             global: self.global.into(),
             boundary: 0,
             ffn: 0,
@@ -156,9 +160,8 @@ impl Visit<'_> {
         [key, value]: [&MlxBuffer; 2],
         raw: [&MlxBuffer; 4],
     ) -> Result<()> {
-        let c = &self.cache;
         ensure!(
-            !self.global || self.start + self.rows <= c.keys.shape()[1],
+            !self.global || self.start + self.rows <= self.capacity(),
             "tile past the context"
         );
         let copied = match (self.global, self.start) {
@@ -166,6 +169,20 @@ impl Visit<'_> {
             (true, _) => 0,
             (false, _) => self.rows.min(sequence::WINDOW),
         };
+        self.copy(e, r, d, [key, value], raw, copied)
+    }
+
+    /// The last `copied` keys and values, and the short histories.
+    pub(super) fn copy(
+        &self,
+        e: &mut CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        [key, value]: [&MlxBuffer; 2],
+        raw: [&MlxBuffer; 4],
+        copied: usize,
+    ) -> Result<()> {
+        let c = &self.cache;
         let [k, v, attention, experts] = raw;
         let buffers = [
             key,

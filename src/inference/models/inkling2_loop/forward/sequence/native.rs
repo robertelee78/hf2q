@@ -1,5 +1,7 @@
 use super::*;
 
+const TALL: &str = "these projections cannot read so many rows at once";
+
 impl Slot {
     fn cache(&self) -> state::VisitCache<'_> {
         state::VisitCache {
@@ -99,9 +101,13 @@ impl Half<'_> {
         r: &mut KernelRegistry,
         e: &mut mlx_native::CommandEncoder,
         w: &Weights,
-        batch: state::Batch,
+        batch: Option<state::Batch>,
         status: &MlxBuffer,
     ) -> Result<()> {
+        if self.row.narrow {
+            return self.narrow_attention(d, r, e, w, status);
+        }
+        let batch = batch.context(TALL)?;
         let scratch_shape = (!self.row.wide)
             .then(|| batch.attention_scratch_shape())
             .flatten();
@@ -109,9 +115,6 @@ impl Half<'_> {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
             }
-        }
-        if self.row.narrow {
-            return self.narrow_attention(d, r, e, w, status);
         }
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
@@ -165,7 +168,7 @@ impl Half<'_> {
         w: &Weights,
         gates: &[depth::Gate],
         cmd: &mut mlx_native::CommandEncoder,
-        batch: state::Batch,
+        batch: Option<state::Batch>,
     ) -> Result<()> {
         let d = o.device;
         let status = o.scratch.status();
@@ -205,7 +208,7 @@ impl Half<'_> {
 
     pub(super) fn encode_attention_output(
         &self,
-        batch: state::Batch,
+        batch: Option<state::Batch>,
         o: &mut Ops<'_>,
         w: &Weights,
         e: &mut mlx_native::CommandEncoder,
@@ -228,7 +231,7 @@ impl Half<'_> {
                 }
             }
             if planes && !row.narrow {
-                batch.dispatch_attention_check(
+                batch.context(TALL)?.dispatch_attention_check(
                     e,
                     r,
                     d,
@@ -334,13 +337,13 @@ impl Half<'_> {
         let scan = self.device_attention_check() && write.live.shape()[0] >= 60;
         let wide = self.row.wide;
         if scan && !wide {
-            mixes.encode_check(batch, &mut e, o, follow)?;
+            mixes.encode_check(batch.context(TALL)?, &mut e, o, follow)?;
         }
         // The wide blends test what they write and what they read, so they find
         // a bad residual of this visit and a bad output of the one before.
         // The writer kernel for BF16 planes tests its own.
         if scan && (last || !wide) && !self.row.narrow {
-            batch.dispatch_prompt_check(
+            batch.context(TALL)?.dispatch_prompt_check(
                 &mut e,
                 &mut o.registry.borrow_mut(),
                 o.device,
@@ -401,7 +404,7 @@ impl Half<'_> {
         &self,
         o: &mut Ops<'_>,
         w: &Weights,
-        batch: state::Batch,
+        batch: Option<state::Batch>,
         data: &mut Writeback,
         ffn: bool,
         e: &mut mlx_native::CommandEncoder,
@@ -453,18 +456,25 @@ impl Half<'_> {
             };
             visit.writer(e, r, d, raw, taps, live, finish, result, status)?;
         } else {
+            let batch = batch.context(TALL)?;
             batch.dispatch_writer(e, r, d, &cache, raw, taps, live, finish, result)?;
         }
         if ffn && self.row.narrow {
             let kv = [&self.row.key, &self.row.value];
-            self.planes().commit(e, r, d, kv, raws.each_ref())?;
+            let visit = self.planes();
+            // The first of them may need what the ring still holds.
+            let (slot, borders) = self.borders;
+            for border in borders {
+                border.encode(e, r, d, slot, &visit, kv, raws.each_ref())?;
+            }
+            visit.commit(e, r, d, kv, raws.each_ref())?;
         } else if ffn {
             // Both writers must read the old rings. Commit only after the
             // writer barriers; the diagnostic cache above may have swapped
             // histories, so bind the original order here. This is still
             // provisional: the tile rolls back all its rows
             // on any error, including a failed output check after this wait.
-            batch.dispatch_commit(
+            batch.context(TALL)?.dispatch_commit(
                 e,
                 r,
                 d,
