@@ -139,7 +139,7 @@ impl Descriptor {
             budget,
         } = envelope;
         ensure!(
-            (1..=super::super::forward::WINDOW).contains(&tokens) && (1..=tokens).contains(&boundaries),
+            (1..=super::super::forward::LONG).contains(&tokens) && (1..=tokens).contains(&boundaries),
             "invalid Qwen4 PLE window or rollback boundary count"
         );
         let pages = |n: usize| n.next_multiple_of(budget.page);

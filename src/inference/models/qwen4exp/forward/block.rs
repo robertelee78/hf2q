@@ -55,6 +55,8 @@ pub(super) struct Scan {
 
 #[derive(Default)]
 pub(super) struct Scratch {
+    /// Most rows of one window that memory was reserved for.
+    pub most: usize,
     rows: usize,
     pub b: HashMap<&'static str, B>,
     /// Per DeltaNet layer: inputs of the recurrence and convolution tails,
@@ -131,7 +133,7 @@ impl Scratch {
     ) -> Result<()> {
         // Room for any window at once, which is while the model loads: to
         // clear it later would hold up the first long prompts.
-        let rows = if rows <= SMALL { SMALL } else { super::WINDOW };
+        let rows = if rows <= SMALL { SMALL } else { rows.max(self.most).max(super::WINDOW) };
         if self.rows < rows {
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);

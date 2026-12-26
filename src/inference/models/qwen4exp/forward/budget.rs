@@ -124,7 +124,8 @@ pub fn allot(
         }
     } else if prompts.first().is_some_and(|p| p.4 > SMALL) {
         if answers.is_empty() {
-            left = capacity;
+            // The wide window is for one prompt with nothing beside it.
+            left = if demand.len() == 1 { capacity } else { capacity.min(super::WINDOW) };
         } else {
             // They come shortest first, unless a long one had to wait.
             let short = prompts.iter().take_while(|p| p.1 <= PIECE).count();

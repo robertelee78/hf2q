@@ -117,7 +117,9 @@ impl Schedule<'_, '_> {
                 ),
             })
             .collect();
-        let mut grants = allot(&demand, first, self.pace.owes(), lane.table.charge().envelope.tokens)?;
+        let most = lane.table.charge().envelope.tokens;
+        let most = if self.waiting.is_empty() { most } else { most.min(forward::WINDOW) };
+        let mut grants = allot(&demand, first, self.pace.owes(), most)?;
         let answers = demand.iter().zip(&grants);
         let answer = answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0);
         if !answer {

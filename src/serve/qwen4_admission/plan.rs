@@ -198,6 +198,8 @@ pub(super) struct Profile<'a> {
     pub media: u64,
     pub stash: u64,
     pub matrix_units: bool,
+    /// Most rows of one window.
+    pub window: usize,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -208,9 +210,9 @@ fn sum(terms: &[u64]) -> Result<u64> {
     })
 }
 
-fn envelope(context: usize, slots: u32, budget: ple::Budget) -> Result<ple::Envelope> {
+fn envelope(context: usize, slots: u32, window: usize, budget: ple::Budget) -> Result<ple::Envelope> {
     super::operator_settings::validate_max_slots(slots).map_err(anyhow::Error::msg)?;
-    let tokens = context.min(crate::inference::models::qwen4exp::forward::WINDOW);
+    let tokens = context.min(window);
     Ok(ple::Envelope {
         budget,
         tokens,
@@ -224,7 +226,7 @@ fn logits_bytes(tokens: usize, page: usize) -> u64 {
 
 impl Profile<'_> {
     pub fn charge(&self, budget: ple::Budget, page: usize) -> Result<(Terms, Commitment)> {
-        let envelope = envelope(self.context, self.slots, budget)?;
+        let envelope = envelope(self.context, self.slots, self.window, budget)?;
         let slots = u64::from(self.slots);
         let ple = self.table.charge(self.placement, envelope)?;
         ensure!(
@@ -249,7 +251,7 @@ impl Profile<'_> {
         let provisional = Provisional {
             // Matrix units read the index blocks in three parts, which grow
             // with the context.
-            graph_scratch: (3 << 30)
+            graph_scratch: (3 << 30) * self.window.div_ceil(crate::inference::models::qwen4exp::forward::WINDOW) as u64
                 + if self.matrix_units {
                     (self.context as u64 / 4).next_power_of_two() * 768
                 } else {
