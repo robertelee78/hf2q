@@ -20,6 +20,7 @@ use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
 pub use budget::{allot, Demand, GROUP};
+pub use gpu::matrix_units;
 use gpu::{Gpu, Size, SMALL};
 use half::bf16;
 use load::{Block, Lin};

@@ -75,9 +75,7 @@ const JOINED: &[(&str, u64)] = &[
 impl<'d> Gpu<'d> {
     pub fn new(device: &'d MlxDevice) -> Self {
         let mut registry = KernelRegistry::new();
-        registry.register_source("q4_attend_tensor", TENSOR);
-        let tensor = registry.get_pipeline("q4_attend_tensor", device.metal_device());
-        let tensor = tensor.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256);
+        let tensor = units(&mut registry, device);
         // Other GPUs keep the separate steps: nothing was measured there.
         let missing = JOINED.iter().filter(|_| tensor).find(|&&(name, threads)| {
             registry.register_source(name, STEPS);
@@ -115,6 +113,17 @@ impl<'d> Gpu<'d> {
             gpu: self,
         })
     }
+}
+
+fn units(registry: &mut KernelRegistry, device: &MlxDevice) -> bool {
+    registry.register_source("q4_attend_tensor", TENSOR);
+    let kernel = registry.get_pipeline("q4_attend_tensor", device.metal_device());
+    kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 256)
+}
+
+/// Whether the graph uses this GPU's matrix units, and the memory they need.
+pub fn matrix_units(device: &MlxDevice) -> bool {
+    units(&mut KernelRegistry::new(), device)
 }
 
 fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
