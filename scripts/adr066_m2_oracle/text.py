@@ -255,17 +255,44 @@ def prefill(weights, ids, positions, directory, *, binding, kernel, stop=None,
             setattr(shared, name, None)
 
 
+def _configure(threads):
+    # Same frozen B6 settings, but an O process may execute several independent
+    # pass contexts. Torch forbids setting inter-op threads again after work.
+    kernels.require(type(threads) is int and 1 <= threads <= 8,
+                    'oracle CPU thread count must be an integer in 1..8')
+    torch.set_num_threads(threads)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
+    torch.use_deterministic_algorithms(True)
+    torch.set_default_device('cpu')
+
+
 def run(source, reader, token_map_document, cases, output, *, context, expert_cache_bytes, kernel,
-        threads=1, stop=None, projector_reader=None, projector_budget_bytes=None):
-    """Independent O only; explicit context must match the frozen peer binding."""
+        threads=1, stop=None, projector_reader=None, projector_budget_bytes=None,
+        schedule='serial', query_byte_budget=None):
+    """Independent O only; explicit context and schedule bind the frozen proof.
+
+    Serial remains the scalar control. Canonical-prefix explicitly uses the
+    row-independent arithmetic and completed-layer archives, never an implicit
+    fallback from one schedule to another.
+    """
     kernels.require(type(context) is int and 0 < context <= 2 ** 31 - 1 and
                     cases and all(len(case['ids']) <= context for case in cases),
                     'explicit context is invalid or smaller than the frozen prefix')
+    kernels.require(schedule in ('serial', 'canonical-prefix'), 'invalid oracle schedule')
+    if schedule == 'canonical-prefix':
+        kernels.require(type(query_byte_budget) is int and query_byte_budget > 0,
+                        'canonical query byte budget must be a positive integer')
+        from .prefix import prefill as execute_prefill
+        prefill_options = dict(query_byte_budget=query_byte_budget)
+    else:
+        kernels.require(query_byte_budget is None, 'serial control does not accept a query slice budget')
+        execute_prefill, prefill_options = prefill, {}
     token_map = tokens.checked(token_map_document, source)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     kernels.require(cases and len({case['name'] for case in cases}) == len(cases), 'empty/duplicate oracle cases')
-    runner.configure(threads)
+    _configure(threads)
     reader_binding = reader.provenance()
     del reader_binding['accesses']
     results = []
@@ -295,18 +322,19 @@ def run(source, reader, token_map_document, cases, output, *, context, expert_ca
                 del projector, prepared, spans, original
             else:
                 kernels.require(not case.get('token_types'), 'text case has unexpected image types')
-            trace = prefill(weights, case['ids'], case['positions'], output / f'{index:03}',
+            trace = execute_prefill(weights, case['ids'], case['positions'], output / f'{index:03}',
                             binding=dict(source=provenance, reader=reader_binding,
                                          token_map=token_map_document['token_map_u32le_sha256'], case=case,
                                          projector=projector_proof,
                                          expert_cache_bytes=expert_cache_bytes, environment=runner.environment()),
                             kernel=kernel, stop=stop, capture_positions=case.get('capture_positions', []),
-                            initial_hidden=initial_hidden, token_types=token_types)
+                            initial_hidden=initial_hidden, token_types=token_types, **prefill_options)
             results.append(dict(name=case['name'], workload=case['workload'], positions=case['positions'],
                                 model_args=asdict(args), trace=trace, expert_cache_budget=expert_cache_bytes,
                                 expert_cache_peak=weights.peak_expert_bytes))
             del weights, initial_hidden, token_types
-    report = dict(schema='hf2q/adr066-m2-serial-oracle-v1', source=provenance,
+    report = dict(schema=('hf2q/adr066-m2-serial-oracle-v1' if schedule == 'serial'
+                          else 'hf2q/adr066-m2-canonical-oracle-v1'), source=provenance,
                   implementation_sha256=_implementation(), reader=reader.provenance(), cases=results)
     (output / 'manifest.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     return report

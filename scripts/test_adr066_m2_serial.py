@@ -233,5 +233,18 @@ class SerialTrajectoryTests(unittest.TestCase):
                     text._topk(torch.tensor([[[value]]], dtype=torch.int32), 1, 1, args)
 
 
+    def test_run_rejects_unknown_schedules_and_unused_or_nonintegral_slice_budgets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / 'output'
+            for schedule, budget in (('unknown', None), ('serial', 1024),
+                                     ('canonical-prefix', None), ('canonical-prefix', True),
+                                     ('canonical-prefix', 0), ('canonical-prefix', 1024.0)):
+                with self.subTest(schedule=schedule, budget=budget), self.assertRaises(ValueError):
+                    text.run(None, None, None, [dict(ids=[1, 2])], output,
+                             context=8192, expert_cache_bytes=0, kernel=self.kernel,
+                             schedule=schedule, query_byte_budget=budget)
+            self.assertFalse(output.exists())
+
+
 if __name__ == '__main__':
     unittest.main()
