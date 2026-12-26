@@ -1,0 +1,847 @@
+{
+  "audit": {
+    "cpu_load": {
+      "drafter": {
+        "generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+        "layers": 3,
+        "model_bytes": 8501015432,
+        "tensors": 78
+      },
+      "embedding_length": 5120,
+      "layers": 40,
+      "metadata": {
+        "deepseek41.engram.encoding": "q6_k",
+        "general.architecture": "deepseek41",
+        "hf2q.imatrix.origin_url": "https://github.com/robertelee78/hf2q/blob/192b4c55fba09170748ba9a59aae422431ae5520/docs/research/ADR-066-c7b-1214-results.json",
+        "hf2q.imatrix.sha256": "0473a99bc87e915ab37f06636f53f5675adeafcb9a8c8f4d0106a6a565e48df0",
+        "hf2q.mmproj_sha256": "80d86b06557a54000b07c876feb3e06464b8668e49c6995796c1f5d4f4da9150",
+        "hf2q.pair_generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+        "hf2q.quantization.profile": "deepseek41-iq3"
+      },
+      "model_bytes": 386876750308,
+      "peer_version": "0.7.0-dev",
+      "projector_generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+      "projector_tensors": 298,
+      "projector_type": "deepseek41v",
+      "text_tensors": 1043
+    },
+    "lossless_descriptor_sha256": "bfdb4edace277538f1f9772aa6b08ffcb51a94d4dfe9e1b03497c30b63e5f483",
+    "peer": {
+      "archive_sha256": "45adef6b27c4c4b4691e456810554fbb6914555fed13047e4df3e55d011e2ff0",
+      "binary_sha256": "492f55d48d2d6f8e576595fa781eadf07a1aa50287b6d6a6c7bf1459649811b0",
+      "commit": "74bca3950054eed1795f525cb9cf06bfe796492d",
+      "configuration": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_NATIVE=ON",
+        "-DGGML_METAL=OFF",
+        "-DGGML_BLAS=OFF",
+        "-DGGML_OPENMP=OFF",
+        "-DGGML_CCACHE=OFF",
+        "-DLLAMA_BUILD_COMMON=OFF",
+        "-DLLAMA_BUILD_TESTS=OFF",
+        "-DLLAMA_BUILD_TOOLS=OFF",
+        "-DLLAMA_BUILD_EXAMPLES=OFF",
+        "-DLLAMA_BUILD_SERVER=OFF",
+        "-DLLAMA_BUILD_APP=OFF",
+        "-DBUILD_SHARED_LIBS=OFF",
+        "-DLLAMA_BUILD_MTMD=ON",
+        "-DMTMD_VIDEO=OFF",
+        "-DLLAMA_BUILD_COMMIT=74bca3950054eed1795f525cb9cf06bfe796492d"
+      ],
+      "harness_sha256": {
+        "CMakeLists.txt": "1263c6f5b6e32dfa029c32938f97316af5f3d246725dbc1a1dd61cf13b6725a5",
+        "load.cpp": "632f441b7eeb14dc562c20220ea1bf59b7cb2decfac6a0e0b4882a75ecb8c1b2",
+        "values.cpp": "391ca1b8d6cdfd8eeabbb2af733645a07df684339caeed48c2bc6bf689a24508",
+        "verify_adr066_iq_peer.py": "25969b7a9fe93f5be9b156f89bbea273854c3ec50391d6504b9354015b165dfb"
+      },
+      "repository": "https://github.com/ggml-org/llama.cpp",
+      "tree": "a6f8ec3a2e2eb23e6c1cd935127651272b734495",
+      "values_binary_sha256": "bcd23b8faba2b66f5588a90c37a6259bf65668c4c46b7a5d4d804214d580fb46"
+    },
+    "proof": {
+      "byte_identical": {
+        "drafter.BF16": {
+          "bytes": 1261699072,
+          "tensors": 27
+        },
+        "drafter.F32": {
+          "bytes": 19870600,
+          "tensors": 42
+        },
+        "drafter.MXFP4": {
+          "bytes": 7219445760,
+          "tensors": 9
+        },
+        "projector.BF16": {
+          "bytes": 968884224,
+          "tensors": 162
+        },
+        "projector.F32": {
+          "bytes": 3305472,
+          "tensors": 136
+        },
+        "text.BF16": {
+          "bytes": 157286400,
+          "tensors": 40
+        },
+        "text.F32": {
+          "bytes": 159547840,
+          "tensors": 531
+        }
+      },
+      "packed_error": {
+        "IQ3_S": {
+          "changed": 181193932800,
+          "max_abs": 0.8609762191772461,
+          "relative_l2": 0.15364255014159406,
+          "rmse": 0.0033579931937326056,
+          "squared_error": 2043164.2195299123,
+          "squared_reference": 86552628.34744787,
+          "tensors": 40,
+          "values": 181193932800
+        },
+        "IQ3_XXS": {
+          "changed": 362387865600,
+          "max_abs": 0.40514373779296875,
+          "relative_l2": 0.18874563063849376,
+          "rmse": 0.004128653722861774,
+          "squared_error": 6177184.398208258,
+          "squared_reference": 173395072.80897498,
+          "tensors": 80,
+          "values": 362387865600
+        },
+        "Q6_K": {
+          "changed": 193792700397,
+          "max_abs": 0.31201171875,
+          "relative_l2": 0.017260708167975387,
+          "rmse": 0.015160643821660559,
+          "squared_error": 45190734.068743244,
+          "squared_reference": 151681346822.85223,
+          "tensors": 1,
+          "values": 196613849600
+        }
+      },
+      "q8_error": {
+        "attention": {
+          "changed": 5064578089,
+          "max_abs": 0.002727508544921875,
+          "relative_l2": 0.00546872884278499,
+          "rmse": 0.00013564153395217638,
+          "squared_error": 93.18208612849855,
+          "squared_reference": 3115728.799992446,
+          "tensors": 200,
+          "values": 5064622080
+        },
+        "compressor": {
+          "changed": 18294529,
+          "max_abs": 0.004852294921875,
+          "relative_l2": 0.006090067580812548,
+          "rmse": 0.00015985825657810563,
+          "squared_error": 0.4689300956730888,
+          "squared_reference": 12643.400131014205,
+          "tensors": 7,
+          "values": 18350080
+        },
+        "embedding": {
+          "changed": 659868287,
+          "max_abs": 0.0121612548828125,
+          "relative_l2": 0.00534851606800077,
+          "rmse": 0.0006317167216850734,
+          "squared_error": 264.14722359040536,
+          "squared_reference": 9233778.246364595,
+          "tensors": 1,
+          "values": 661913600
+        },
+        "engram_projection": {
+          "changed": 314416906,
+          "max_abs": 0.0035552978515625,
+          "relative_l2": 0.0054647114969209815,
+          "rmse": 5.190087192338175e-05,
+          "squared_error": 0.8473649106619547,
+          "squared_reference": 28375.00836851243,
+          "tensors": 2,
+          "values": 314572800
+        },
+        "head": {
+          "changed": 660537399,
+          "max_abs": 0.0051422119140625,
+          "relative_l2": 0.005374108896419834,
+          "rmse": 0.0008582629204478701,
+          "squared_error": 487.5756457308089,
+          "squared_reference": 16882201.512427587,
+          "tensors": 1,
+          "values": 661913600
+        },
+        "indexer": {
+          "changed": 43510510,
+          "max_abs": 0.0099334716796875,
+          "relative_l2": 0.005492125712645491,
+          "rmse": 0.0003550259383414267,
+          "squared_error": 5.484893229443959,
+          "squared_reference": 181839.08561841855,
+          "tensors": 20,
+          "values": 43515904
+        },
+        "shared_expert": {
+          "changed": 1415561472,
+          "max_abs": 0.01788330078125,
+          "relative_l2": 0.0055749274415427845,
+          "rmse": 9.180186366301972e-05,
+          "squared_error": 11.929896544847729,
+          "squared_reference": 383847.0778949655,
+          "tensors": 120,
+          "values": 1415577600
+        }
+      }
+    },
+    "publication": {
+      "bytes": 396363412659,
+      "conversion_receipt_present": true,
+      "converter": {
+        "git_commit": "23e890d6d1b68bdfbb2b891322ec1c151f0107cf",
+        "package": "hf2q",
+        "version": "0.1.39"
+      },
+      "descriptor_sha256": "4a903746df6ab96620df5d89339eeec530dee0f3360b655a443205a69e489629",
+      "generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+      "imatrix": {
+        "assignments_per_bank": 382740,
+        "binding_count": 120,
+        "bindings_sha256": "38d93295e11bce5a89df5848fdec67244788c4ec875a3e649fbfa6b6dfed3c39",
+        "bytes": 770905536,
+        "datasets": [
+          "cdv3"
+        ],
+        "origin_url": "https://github.com/robertelee78/hf2q/blob/192b4c55fba09170748ba9a59aae422431ae5520/docs/research/ADR-066-c7b-1214-results.json",
+        "reference_lock_sha256": "f0ff22e9debfc999870a53bbfa22e608f274359ba20bf265d8a8840f3d1fd9fe",
+        "sha256": "0473a99bc87e915ab37f06636f53f5675adeafcb9a8c8f4d0106a6a565e48df0",
+        "zero_count_gate_experts": 70
+      },
+      "members": [
+        {
+          "bytes": 2882,
+          "name": "manifest.hf2q.json",
+          "sha256": "997ac81e48ede734a8480668801e7db1d94c51dd9f5624cd26beb02438fa5b04"
+        },
+        {
+          "bytes": 6000576,
+          "name": "model-00001-of-00007.gguf",
+          "sha256": "0b54544426f158eb9eca99d445b2c51dd58a13ed9e22187ed5f7580d59e62852"
+        },
+        {
+          "bytes": 48441318016,
+          "name": "model-00002-of-00007.gguf",
+          "sha256": "855f780a7b8b110520d82570b6cbbc50539f56572038624c86f8560a142c5911"
+        },
+        {
+          "bytes": 48577138752,
+          "name": "model-00003-of-00007.gguf",
+          "sha256": "385268ce6bcdd6e056857e6e1765aded15d0dfb506a43f71c4c52dd644a48d89"
+        },
+        {
+          "bytes": 48480927520,
+          "name": "model-00004-of-00007.gguf",
+          "sha256": "c6c09998a5c3be05fcdd59f3277875a5bbf6c8416128ff550e423a76afcce98c"
+        },
+        {
+          "bytes": 48612610464,
+          "name": "model-00005-of-00007.gguf",
+          "sha256": "d38ac58dfb396e422f8feff537d37bd963e457a631b5f317502e5577bda03542"
+        },
+        {
+          "bytes": 31480024480,
+          "name": "model-00006-of-00007.gguf",
+          "sha256": "607b5e40d39a57d2a789cba550e41fadfff87b6a90251c647d1fddb1cc0ce201"
+        },
+        {
+          "bytes": 161284798720,
+          "name": "model-00007-of-00007.gguf",
+          "sha256": "c94782f7070455936f66a48a62a53296f7ea7c8d2f4c10f91c2a519f2ac3fd0f"
+        },
+        {
+          "bytes": 972208064,
+          "name": "mmproj.gguf",
+          "sha256": "80d86b06557a54000b07c876feb3e06464b8668e49c6995796c1f5d4f4da9150"
+        },
+        {
+          "bytes": 8506279808,
+          "name": "dspark.gguf",
+          "sha256": "42ae907d7a73a19a7d133fca48a6a427ca6906aac496c303b9841f245d59ec07"
+        },
+        {
+          "bytes": 1285823,
+          "name": "dspark.gguf.tensor-conversion.json",
+          "sha256": "9ad4898ecdaa56bd066af5fcd0aa0b361b86f762ecd1c50f63855f570f48238f"
+        },
+        {
+          "bytes": 60841,
+          "name": "dspark.source-receipt.json",
+          "sha256": "f420a5336bcf88e829b5633369652632576ecc150b83406499da7527f9fc2e68"
+        },
+        {
+          "bytes": 3675,
+          "name": "conversion.tensor-receipt.json",
+          "sha256": "c69a8c6290834255a38a96fa8c20071565362e1cfc7d20c1e532ab0479661f02"
+        },
+        {
+          "bytes": 752581,
+          "name": "manifest.hf2q.json.receipt.json",
+          "sha256": "89594703681835e20bb9647fa4cc95d8cda282e12204df14fb606328088ebf6a"
+        }
+      ],
+      "profile": "deepseek41-iq3",
+      "snapshot_sha256": "f2e427fd5221c4111b4f543f08ab94973819be41fce9adf9e2614c8a2e1a2dbe",
+      "text_identity_sha256": "7fe1f7efc55a6292392c063c7e7ddddf104ecfcc0e15df7b70450c2531c3d9f5"
+    },
+    "reference_sha256": "0fe207be0539c596c8aa83b203682096733ad082eb8f7d45023c37b8fe923e16",
+    "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "schema": "hf2q.adr066.c10.v1"
+  },
+  "audit_command": "python -B scripts/verify_adr066_reduced.py \"$C9A\" \"$DESCRIPTOR\" --profile deepseek41-iq3 --archive \"$B5_ARCHIVE\"",
+  "audit_exit_code": 0,
+  "audit_sha256": "c2fbeca3f1eeca9ba8099ff561d8fd7d6a69ca69a8b97ef85a1f88ff27e3711b",
+  "audit_source_sha256": {
+    "adr066_iq_publication.py": "ba9f385026adb30294fa397fb20b03c0fb44b959bc135ce52a0302fb6c879914",
+    "adr066_iq_values.py": "8d5e84e182b551260103efca18a1d78040c1fe406b6a4e93e3f4ee988f0404f5",
+    "adr066_lossless_dense.py": "f05838e4447b8ce18ee462f82e87db00212b3a2d78af32ffb5481af70ff92627",
+    "adr066_lossless_packed.py": "2026e6c72bc7bbfe418cab0c30a1f8fea8c757904c6681c6c08ae63239041bd9",
+    "verify_adr066_iq_peer.py": "25969b7a9fe93f5be9b156f89bbea273854c3ec50391d6504b9354015b165dfb",
+    "verify_adr066_lossless.py": "6a989a039530c4c0b8f852cf9daf6716c719c30e8cd9232fc59478e6a39bfcc0",
+    "verify_adr066_reduced.py": "a68d98bb0d02af81e152916ff55c1f7c2bc3827ba286732733d1a8c338ef538d"
+  },
+  "conversion": {
+    "binary_sha256": "f32ceebbe9fa51469f751a6526f22eea9a88dc51dc10946c4f05a45f3fe58a17",
+    "command": "HF2Q_UNSAFE_EXPERIMENTS=1 RAYON_NUM_THREADS=32 hf2q convert \"$SOURCE\" --quant deepseek41-iq3 --imatrix \"$C7B\" -o \"$DESCRIPTOR\"",
+    "commit": "23e890d6d",
+    "descriptor_sha256": "4a903746df6ab96620df5d89339eeec530dee0f3360b655a443205a69e489629",
+    "disk_bytes_used": 396372594688,
+    "disk_note": "Space taken by the output folder at the last reading; parts are written in place and not copied afterwards.",
+    "elapsed_seconds": 8332,
+    "exit_code": 0,
+    "exit_code_note": "Recorded by the parent process, which was never paused. The program itself was paused for 1,749 s during speed tests.",
+    "gguf_bytes": 396361306400,
+    "manifest_sha256": "997ac81e48ede734a8480668801e7db1d94c51dd9f5624cd26beb02438fa5b04",
+    "maximum_rss_bytes_sampled": 4463280128,
+    "maximum_rss_note": "Highest of the readings taken once a minute (ps); a shorter peak between two readings would be missed. 139 readings.",
+    "paused_seconds": 1749,
+    "receipt_sha256": "89594703681835e20bb9647fa4cc95d8cda282e12204df14fb606328088ebf6a"
+  },
+  "files_check": {
+    "files_not_listed_in_the_manifest": [
+      {
+        "bytes": 2882,
+        "name": "manifest.hf2q.json",
+        "named_by": "descriptor"
+      },
+      {
+        "bytes": 752581,
+        "name": "manifest.hf2q.json.receipt.json",
+        "named_by": "descriptor"
+      },
+      {
+        "bytes": 0,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq3.hf2q.json.pair.lock"
+      },
+      {
+        "bytes": 457,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq3.hf2q.json"
+      },
+      {
+        "bytes": 0,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq3.hf2q.json.conversion-operation.pair.lock"
+      }
+    ],
+    "read_at": [
+      "2026-12-25 20:29:10",
+      "2026-12-25 21:00:10"
+    ],
+    "statement": "All 9 GGUF files and the 3 receipts listed in the manifest have the size and SHA-256 it names. The descriptor names the SHA-256 of the manifest and of the conversion receipt, and both match. Read before and again after the omp checks, with the same result.",
+    "temporary_folders": []
+  },
+  "host": {
+    "chip": "Apple M5 Ultra",
+    "memory_bytes": 549755813888,
+    "os": "macOS 27.2.1 (26B131)"
+  },
+  "omp_check": {
+    "command": "scripts/omp_release_check.py deepseek41 OUT",
+    "commit": "23e890d6d",
+    "exit_code": 0,
+    "model_identity": {
+      "generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+      "note": "Both server logs name this generation, and files_check covers its files before and after the runs. The release check hashes only sets named by its SHA-256 setting, so its own model_sha256 is null."
+    },
+    "result": {
+      "after_restart": {
+        "read": 41,
+        "reused": 7170,
+        "turn": "restarted"
+      },
+      "alone": {
+        "agent": "alone",
+        "seconds": 16.2,
+        "thinking": "off",
+        "turns": [
+          {
+            "read": 4392,
+            "reused": 0,
+            "turn": "start"
+          },
+          {
+            "read": 176,
+            "reused": 4408,
+            "turn": "0"
+          },
+          {
+            "read": 228,
+            "reused": 4715,
+            "turn": "1"
+          },
+          {
+            "read": 361,
+            "reused": 5145,
+            "turn": "2"
+          },
+          {
+            "read": 169,
+            "reused": 5818,
+            "turn": "3"
+          },
+          {
+            "read": 187,
+            "reused": 6214,
+            "turn": "4"
+          },
+          {
+            "read": 181,
+            "reused": 6885,
+            "turn": "5"
+          }
+        ]
+      },
+      "family": "deepseek41",
+      "four_agents": [
+        {
+          "agent": "agent1",
+          "seconds": 51.2,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 323,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 178,
+              "reused": 4451,
+              "turn": "0"
+            },
+            {
+              "read": 230,
+              "reused": 4817,
+              "turn": "1"
+            },
+            {
+              "read": 363,
+              "reused": 5271,
+              "turn": "2"
+            },
+            {
+              "read": 170,
+              "reused": 5968,
+              "turn": "3"
+            },
+            {
+              "read": 188,
+              "reused": 6385,
+              "turn": "4"
+            },
+            {
+              "read": 183,
+              "reused": 7077,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent2",
+          "seconds": 48.5,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 323,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 178,
+              "reused": 4448,
+              "turn": "0"
+            },
+            {
+              "read": 230,
+              "reused": 4773,
+              "turn": "1"
+            },
+            {
+              "read": 363,
+              "reused": 5220,
+              "turn": "2"
+            },
+            {
+              "read": 170,
+              "reused": 5905,
+              "turn": "3"
+            },
+            {
+              "read": 188,
+              "reused": 6310,
+              "turn": "4"
+            },
+            {
+              "read": 183,
+              "reused": 6990,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent3",
+          "seconds": 46.3,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 323,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 178,
+              "reused": 4460,
+              "turn": "0"
+            },
+            {
+              "read": 230,
+              "reused": 4772,
+              "turn": "1"
+            },
+            {
+              "read": 363,
+              "reused": 5208,
+              "turn": "2"
+            },
+            {
+              "read": 170,
+              "reused": 5887,
+              "turn": "3"
+            },
+            {
+              "read": 188,
+              "reused": 6286,
+              "turn": "4"
+            },
+            {
+              "read": 183,
+              "reused": 6960,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent4",
+          "seconds": 47.3,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 4419,
+              "reused": 0,
+              "turn": "start"
+            },
+            {
+              "read": 178,
+              "reused": 4456,
+              "turn": "0"
+            },
+            {
+              "read": 230,
+              "reused": 4768,
+              "turn": "1"
+            },
+            {
+              "read": 363,
+              "reused": 5204,
+              "turn": "2"
+            },
+            {
+              "read": 170,
+              "reused": 5883,
+              "turn": "3"
+            },
+            {
+              "read": 188,
+              "reused": 6282,
+              "turn": "4"
+            },
+            {
+              "read": 183,
+              "reused": 6956,
+              "turn": "5"
+            }
+          ]
+        }
+      ],
+      "model_sha256": null,
+      "picture": "red blue",
+      "serve_options": [],
+      "status": "pass",
+      "stop_seconds": [
+        1.5,
+        1.7
+      ]
+    },
+    "script_commit": "17cb65454"
+  },
+  "omp_check_glp": {
+    "command": "scripts/omp_release_check.py deepseek41 OUT --glp",
+    "commit": "23e890d6d",
+    "exit_code": 0,
+    "glp": "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40, found by hf2q itself; it reported that the model weights match",
+    "model_identity": {
+      "generation": "f2ac851f-fbc7-4c95-b00f-80cc07c0aa0d",
+      "note": "Both server logs name this generation, and files_check covers its files before and after the runs. The release check hashes only sets named by its SHA-256 setting, so its own model_sha256 is null."
+    },
+    "result": {
+      "after_restart": {
+        "read": 41,
+        "reused": 7188,
+        "turn": "restarted"
+      },
+      "alone": {
+        "agent": "alone",
+        "seconds": 16.6,
+        "thinking": "off",
+        "turns": [
+          {
+            "read": 4394,
+            "reused": 0,
+            "turn": "start"
+          },
+          {
+            "read": 178,
+            "reused": 4410,
+            "turn": "0"
+          },
+          {
+            "read": 230,
+            "reused": 4720,
+            "turn": "1"
+          },
+          {
+            "read": 363,
+            "reused": 5154,
+            "turn": "2"
+          },
+          {
+            "read": 170,
+            "reused": 5831,
+            "turn": "3"
+          },
+          {
+            "read": 188,
+            "reused": 6228,
+            "turn": "4"
+          },
+          {
+            "read": 183,
+            "reused": 6900,
+            "turn": "5"
+          }
+        ]
+      },
+      "family": "deepseek41",
+      "four_agents": [
+        {
+          "agent": "agent1",
+          "seconds": 50.2,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 329,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 184,
+              "reused": 4457,
+              "turn": "0"
+            },
+            {
+              "read": 236,
+              "reused": 4792,
+              "turn": "1"
+            },
+            {
+              "read": 369,
+              "reused": 5244,
+              "turn": "2"
+            },
+            {
+              "read": 175,
+              "reused": 5938,
+              "turn": "3"
+            },
+            {
+              "read": 193,
+              "reused": 6349,
+              "turn": "4"
+            },
+            {
+              "read": 189,
+              "reused": 7035,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent2",
+          "seconds": 50.7,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 325,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 180,
+              "reused": 4450,
+              "turn": "0"
+            },
+            {
+              "read": 232,
+              "reused": 4779,
+              "turn": "1"
+            },
+            {
+              "read": 365,
+              "reused": 5237,
+              "turn": "2"
+            },
+            {
+              "read": 171,
+              "reused": 5927,
+              "turn": "3"
+            },
+            {
+              "read": 189,
+              "reused": 6333,
+              "turn": "4"
+            },
+            {
+              "read": 185,
+              "reused": 7014,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent3",
+          "seconds": 48.8,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 325,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 180,
+              "reused": 4446,
+              "turn": "0"
+            },
+            {
+              "read": 232,
+              "reused": 4774,
+              "turn": "1"
+            },
+            {
+              "read": 365,
+              "reused": 5214,
+              "turn": "2"
+            },
+            {
+              "read": 171,
+              "reused": 5897,
+              "turn": "3"
+            },
+            {
+              "read": 189,
+              "reused": 6297,
+              "turn": "4"
+            },
+            {
+              "read": 185,
+              "reused": 6972,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent4",
+          "seconds": 48.9,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 4419,
+              "reused": 0,
+              "turn": "start"
+            },
+            {
+              "read": 178,
+              "reused": 4443,
+              "turn": "0"
+            },
+            {
+              "read": 230,
+              "reused": 4768,
+              "turn": "1"
+            },
+            {
+              "read": 363,
+              "reused": 5205,
+              "turn": "2"
+            },
+            {
+              "read": 169,
+              "reused": 5885,
+              "turn": "3"
+            },
+            {
+              "read": 187,
+              "reused": 6282,
+              "turn": "4"
+            },
+            {
+              "read": 183,
+              "reused": 6954,
+              "turn": "5"
+            }
+          ]
+        }
+      ],
+      "model_sha256": null,
+      "picture": "red blue",
+      "serve_options": [
+        "--glp"
+      ],
+      "status": "pass",
+      "stop_seconds": [
+        1.5,
+        1.5
+      ]
+    },
+    "script_commit": "17cb65454"
+  },
+  "schema": "hf2q.adr066.c10.conversion.v1",
+  "scope": "deepseek41-iq3 only. Storage error, loading and one omp check each without and with --glp; not the Q2c quality comparison."
+}

@@ -94,7 +94,7 @@ pub fn run(args: GlpInspectArgs) -> Result<()> {
             println!("Model: {identity}");
             println!("{verdict}");
             if let Some(steers) = steers {
-                println!("On this model hf2q applies it as: {steers}; the file itself does not say");
+                println!("On this model hf2q applies it as: {steers}");
             }
             if let Some(warning) = warning {
                 println!("Warning: {warning}");

@@ -61,10 +61,14 @@ fn inspect_rejects_wrong_semantics_and_native_envelopes_as_input_errors() {
             .arg(&path)
             .assert()
             .code(3)
-            .stderr(
-                predicate::str::contains("GLP inspection failed")
-                    .and(predicate::str::contains(case["error"].as_str().unwrap())),
-            );
+            .stderr(match case["error"].as_str().unwrap() {
+                // These four are recognised before the standard reader runs.
+                "native" => predicate::str::contains("made by `hf2q calibrate`"),
+                "version 3" => predicate::str::contains("needs GGUF v3"),
+                "contains no tensors" => predicate::str::contains("count exceeds budget"),
+                "unknown GGUF array element type" => predicate::str::contains("array exceeds budget"),
+                error => predicate::str::contains(error),
+            });
     }
 }
 

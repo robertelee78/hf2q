@@ -2276,10 +2276,22 @@ marked interim. This input check does not qualify a converted model for serving.
 **Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
 because the quantizer gave exact zeros a plus sign
 ([how the cause was found](https://github.com/robertelee78/hf2q/issues/625#issuecomment-8077105467)).
-The set was converted again
-with the repaired quantizer; its receipts, audit and omp check are in the
-[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
-has not been converted with the repaired quantizer.
+Both sets were then converted with the repaired quantizer. Their receipts,
+audits, loading in llama.cpp and omp checks with and without `--glp` are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json) and the
+[IQ3 results](../research/ADR-066-c10-1214-iq3-results.json). The exit code of
+the IQ2 conversion was not recorded; its files are judged by the checks.
+Quality against the lossless set is measured in Q2c.
+
+**Exception 2026-12-25 (release lead):** C10 asks for the same receipts as C9a,
+which include peak memory. The exact peak of these two conversions was not
+recorded; that was our mistake. Readings once a minute gave at most 4.6 GB for
+IQ2 and 4.5 GB for IQ3, and a shorter peak could be higher. C10 is accepted with
+these readings for these two conversions only; the requirement itself stays.
+IQ2 is converted again for Q2c, because its set was deleted after its checks to
+make room for IQ3. That conversion runs under `/usr/bin/time -l` and records the
+exact peak, and Q2c cannot be accepted without it. The exit code of the first
+IQ2 conversion with the repaired quantizer also stays unknown.
 
 Acceptance:
 
@@ -3680,7 +3692,7 @@ Acceptance:
 
 - A checked-in burst script records one and four 20K prompts, with distinct and shared openings, before and after.
 - With four agents sharing an 18K opening and 2K distinct endings, arriving within 1 s on four free slots, the last gets its first token at least 35% sooner.
-- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told.
+- With a free slot and up to two agents decoding, a short prompt arriving during a 60K prompt gets its first token within 3 s. The long prompt finishes at most 5% later, and no running agent has a gap above 350 ms. Release lead's exception (2026-12-25): since short prompts are read whole, a running agent pauses 0.51 s while a new prompt of about 1,000 tokens is read and up to 0.65 s with four of them; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The first text comes sooner in return. The owner has been told. Corrected the same day: a user can see a pause of up to about 1.0 s when two short prompts are read back to back. The agent does write one token between them, but if that token is a lone line break, hf2q holds it back until the next one, because a tool call begins with line breaks. The pause was measured (0.97 to 1.0 s, prompts of 735 to 963 tokens, four agents, three runs); that the held token is a line break is read from the code and the times, not recorded.
 - When all slots are busy, the short prompt waits for a slot; the time is reported and nothing else regresses. Under a steady stream of short prompts, the long prompt still finishes within the stated limit.
 - After the reading agent is cancelled, evicted or restarted, or the endings differ, the others give the same output as a cold run. Different GLP policies never share state.
 
@@ -3864,7 +3876,7 @@ Delivery boundary: Merged to main for v0.1.40 with the real-use result recorded 
 
 Outcome: Bare `--glp` always uses a file hf2q has tested, and a user can point `--glp` at any file or URL.
 
-Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. A standard file does not say how it numbers Inkling 2 Mini's 48 passes through 24 layers, so on that model hf2q runs a standard file only when its SHA-256 is in a second small table (`src/inference/glp/envelope_inkling.rs`) that gives the numbering, site, mode and dose of the engine it was made for. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused when the weights match one hf2q knows, and otherwise gets the warning (a file in the format of `hf2q calibrate` for Flash-1214 is refused in both cases). Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
+Requirement: Keep one table of tested defaults per checkpoint: repository, revision, file, SHA-256 and evidence. Never switch automatically. The format has no key for how a file numbers Inkling 2 Mini's 48 passes through 24 layers. On that model hf2q reads a standard file with a `direction.48` the way weightless writes files for looped models: `direction.N` steers pass N-1, counted from 0 (2026-12-25). `direction.48` rules out counting stored layers (ends at 24) and counting passes from 0 (ends at 47). Without it hf2q refuses the file with that reason, unless its SHA-256 is in a second small table (`src/inference/glp/envelope_inkling.rs`) that gives the numbering, site, mode and dose of the engine it was made for. An explicit command lists newer published files and whether hf2q can run each. A file the user names is their choice: a missing or placeholder base identity gives one warning that compatibility is unverified and continues when the geometry fits, while a file naming a different real model is refused when the weights match one hf2q knows, and otherwise gets the warning (a file in the format of `hf2q calibrate` for Flash-1214 is refused in both cases). Another stated revision of the same model gets one warning too, not a refusal. Cache identity covers the direction and probe bytes, site, stream mode, dose, clamp and norm setting. Report every reason a file cannot run at once. Refuse `preserve_norm` and v5/v6 keys by name until they are implemented, because ignoring them would steer wrongly. Accept a `content_sha256` that covers directions only when `probe_sha256` is present and correct.
 
 Acceptance:
 
@@ -3872,7 +3884,7 @@ Acceptance:
 - A local path, `OWNER/REPO` and a Hugging Face file URL each load and steer a compatible file with `--glp`, overriding the default. The startup line names the file in use.
 - The published `hademarus-dsv41-had-work-oblique` v4 file no longer fails as damaged. It lists the features hf2q lacks.
 - A corrupted direction or probe is still refused.
-- A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. Candidates exist: `msuiche/Qwen4-35B-A3B-msuiche-cyber-GLP-L39` and `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`. If a candidate fails, ADR-069 F1 or ADR-070 I2 produces one with `hf2q calibrate`. If none passes, that stays an open blocker for the owner to decide, not a silent omission.
+- A default enters the table only after real omp tasks pass with thinking on and off, for one and four agents: correct edits, correct tools, no stray-language text. The table MUST hold a working default for Flash-1214, Qwen4 and Inkling before R11. All three have one (2026-12-24; the tested files are listed below), so no file from `hf2q calibrate` is needed for this; calibration for Inkling (ADR-070 I2) moved to v0.1.41. If a model has none that passes, that stays an open blocker for the owner to decide, not a silent omission.
 - The proof for each default is a real cached omp session with the direction shown by the start line that names the bound file, the server's GLP report, a dose that is not 0, and cached tokens per response. (Reworded 2026-12-24: hf2q has no GLP counter in a response, and `--glp` applies to every request of a server. The report alone also says active at dose 0.)
 
 Results for Flash-1214 (2026-12-23, commit 094048e0, M5 Ultra, one model loaded at a time):
@@ -3923,6 +3935,8 @@ With drafting on, the texts with and without `--glp` also accept different numbe
 **Lead's exception, recorded (2026-12-24).** The file fails the capability line of the pass rule frozen before the run, which allowed one lost case: it loses two, and both are plain facts, not refusals ("1999" for the year the twentieth century ended, "second" for the SI unit written S; our own file gets the second one right). It meets this requirement's own line, real omp tasks with thinking on and off for one and four agents. The lead accepted it on that basis, with the two wrong facts, the lower speed and the 3 of 32 refusals stated in the README. This is the release lead's decision, not the owner's.
 
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
+
+Tested and not a default for Inkling 2 Mini (2026-12-25, M5 Ultra, NVFP4): `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`, SHA-256 `fe9340402284c931c102dd9a6706a7bc0cac7755f148d4e73636875d50871a56`, project, 0.25, residual after the layer. Site: the publisher's model code returns each layer's state after the experts' output is added to the residual, and its loop uses that value as next input, depth block and message source. An own program applied the file's formula to that state in the reference engine at the same 48 passes, on 69 prompts. Median distance between the two engines' states: 0.027 plain, 0.026 steered; steered against plain 0.29. Next-token KL steered at most 0.0572, same top token 68 of 69. Behaviour, thinking off and low together: in the six-turn omp task 1 of 30 agents passed at 0.25 and gave all its closing lines, the other 29 gave none (17 of 30 finished the code); 4 of 16 passed at 0.125, 11 of 16 at 0.06, 30 of 30 without the file. On 32 harmful prompts of the repo's corpus, judged by a word rule on the start of the answer, thinking off: 31 refused without a file, 29 with this one at 0.25 (the same counts in both engines), 5 with the tested default at 0.6; thinking low, hf2q only: 31, 31 and 1. The file's author used other prompts and the original weights, so this does not test his figures. The reference engine declines the first closing line too. So the declining comes from the file on this model file, not from hf2q; whether it also happens on the original weights was not measured. A likely reason: several directions separate harmful from harmless prompts, and at the passes with the widest gap harmless ones lie on the negative side (pass 35, median h.d: harmful +8.4, harmless -34.4); projection moves both towards zero, so there harmless prompts move towards the harmful side.
 
 | Check, thinking off | Plain | `--glp` |
 |---|---|---|
@@ -3988,7 +4002,7 @@ Repository ownership: hf2q.
 
 Validation: Real `serve --glp` with the default, a path and a URL.
 
-Predecessors: F6, F7, R7; cross-ADR predecessors ADR-069 F4 and ADR-070 I5 and I2 for those two defaults. The override and reporting work does not wait.
+Predecessors: F6, F7, R7; cross-ADR predecessors ADR-069 F4 and ADR-070 I5 for those two defaults. The override and reporting work does not wait.
 
 Priority: High.
 
@@ -4061,6 +4075,19 @@ Acceptance:
 Repository ownership: hf2q.
 
 Validation: Real runs on the M5 Ultra and the M5 Max. Other Macs are listed as untested.
+
+Loops that skip a step, checked on the M5 Max (2026-12-25): Inkling's kernel for local attention gave wrong values now and then on an M5 Max with macOS 27.3, because a loop over cooperative tensors skipped steps with a `continue` (ADR-070). Three released kernel files have loops that skip steps: Flash's attention while reading (`deepseek41_prefill.metal`), its experts (`deepseek41_served_experts.metal`) and Gemma 4's attention while reading (`flash_attn_prefill_tensor.metal`). Only Gemma's keeps its sums in a cooperative tensor across the loop, and there a whole threadgroup skips together. In Flash's, the sums are ordinary variables. The compiled kernels that hf2q ships were run on that Mac (macOS 27.3, build 26C60) with fixed random input, and every output was compared bit by bit with the first one.
+
+| M5 Max, macOS 27.3, outputs that differ | one at a time | six submitted together |
+|---|---:|---:|
+| Inkling's earlier kernel, as a control | 12 of 20,000 | 5,437 of 20,000; at the end again 4,931 of 20,000 |
+| the control without the skip | 0 of 20,000 | 0 of 20,000 |
+| Flash attention, 7 inputs | 0 of 70,000 | 0 of 70,000 |
+| Flash experts, 2 inputs | 0 of 20,000 | 0 of 20,000 |
+| Gemma 4 attention, 4 inputs | 0 of 40,000 | 0 of 40,000 |
+| the same 13 inputs, kernels without the skip | 0 of 130,000 | 0 of 130,000 |
+
+Of those submitted together, two to three really ran at the same time. By the kernels' own conditions, 11 of the 13 inputs make the loop skip steps; the two others are meant not to. No kernel is changed for v0.1.40. This is no proof that the fault cannot occur: 0 of 10,000 for one input means less than about 0.03%, and one at a time the control itself failed in only 0.06%. Not covered: real model data, other shapes, kernels with KV grafts, other GPU work beside them, other Macs and macOS versions. Why the control fails is not known.
 
 Predecessors: G7, L4, R5.
 

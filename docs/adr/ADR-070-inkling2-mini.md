@@ -570,6 +570,22 @@ One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 
 
 In the two long prompts a fact stood at the start of the text, and the answer had it right in every run.
 
+Local attention left out a prompt's own keys now and then on an M5 Max with macOS 27.3: in one group of 16 rows of one head, the output was that of the 1,024 positions before the tile alone. The same dispatch, repeated with fixed input, gave the right values most of the time and wrong ones the other times; an M5 Ultra with macOS 27.2.1 never did. The loop over blocks of 32 keys skipped blocks out of the window with a `continue`, on a condition that is the same for all lanes of a SIMD group but not known to the compiler to be so, while the sums stay in a cooperative tensor. Six other forms of the loop gave the same result every time. Five of them gave exactly the right values of the form with `continue`, among them one with the condition passed through `simd_any` and one with an `if` around the whole step; the sixth, with its sums in threadgroup memory, differs from those in about 1 of 8,000 values, from rounding. So the `continue` belongs to the fault. Why it does is not known. Now the blocks in the window are counted before the loop (`ita_ring_span`), and no step is skipped inside it. A kernel over cooperative tensors must not skip a step on such a condition.
+
+| M5 Max, macOS 27.3, wrong outputs of a stand-alone test | with `continue` | blocks counted first |
+|---|---:|---:|
+| six under way, 1,024 rows after 4,096 tokens | 1,731 of 5,000 | 0 of 5,000 |
+| six under way, 2,048 rows after 4,096 | 492 of 5,000 | 0 of 5,000 |
+| six under way, 332 rows after 7,168 | 128 of 5,000 | 0 of 5,000 |
+| six under way, 1,024 rows after 5,000 | 233 of 5,000 | 0 of 5,000 |
+| one at a time, 1,024 rows after 4,096 | 25 of 20,000 | 0 of 20,000 |
+| one at a time, 2,048 rows after 4,096 | 18 of 5,000 | 0 of 5,000 |
+| one at a time, 332 rows after 7,168 | 112 of 5,000 | 0 of 5,000 |
+
+In hf2q itself on the same Mac, one tile of a prompt was read again and again from the same state, 50 reads in turns with each kernel. With the `continue`, 35 of 400 reads differed (15 of 240 with 1,024 rows, 6 of 80 with 2,048, 14 of 80 with 332), always first in local attention; with the blocks counted first, 0 of 400. An M5 Ultra had 0 of 50 with either.
+
+Of the wrong outputs of the stand-alone test, 15 were kept and hold 16 damaged groups; in each, nothing of the tile's own values is in the sums. In some rows the divisor still has weight for them, so that the head gives less than it should, down to almost nothing. The kernel for global attention has no such condition when it runs and is not changed; it had 0 wrong outputs in 7,500 on the M5 Max, which is no proof. The figures of the M5 Max above were taken with the earlier local kernel; they equal those of the M5 Ultra.
+
 Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
 
 | Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
@@ -933,7 +949,7 @@ Delivery boundary: Required draft/combined optimization investigation and review
 
 Outcome: GLP applies at the correct Inkling tensor on every graph route.
 
-Requirement: Consume the reviewed ADR-066 F1s envelope/version as an explicit external schema blocker, not V4.1 F1 runtime completion. Define and implement a versioned GLP site/layer mapping for the actual post-visit stream and FFN writer, supported add/project math and explicit physical-sharing versus logical48-visit direction policy. Reuse binding/resolver/public flags without inheriting another family's hook tensor.
+Requirement: Consume the reviewed ADR-066 F1s envelope/version as an explicit external schema blocker, not V4.1 F1 runtime completion. Define and implement a versioned GLP site/layer mapping for the actual post-visit stream and FFN writer, supported add/project math and explicit physical-sharing versus logical48-visit direction policy. Reuse binding/resolver/public flags without inheriting another family's hook tensor. A standard GLP file has no field for the numbering of the 48 visits. One with a `direction.48` is read as visit N-1 for `direction.N`; any other is refused unless it is a tested file (ADR-066 R8, 2026-12-25).
 
 Acceptance: The bounded schema decision names shapes, zero-based indices, pass/depth/message ordering and source checkpoint identity; undeclared sharing/site/mode/width refuses. Startup/late activation/reload all apply policy. Unbound/zero dose is exact no-op; live dose affects the declared site only. Cache/draft fingerprints include raw directions, schema, mode/site/dose; steering is orthogonal to GCD.
 
