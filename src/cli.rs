@@ -1181,10 +1181,13 @@ pub struct GenerateArgs {
     ///
     /// Priority order (per ADR-005 Phase 1): this flag > --chat-template-file >
     /// GGUF `tokenizer.chat_template` metadata > hardcoded fallback.
+    /// Control tokens written in the prompt then act as control tokens.
     #[arg(long)]
     pub chat_template: Option<String>,
 
     /// Override chat template by reading from a file containing a Jinja2 template
+    ///
+    /// Control tokens written in the prompt then act as control tokens.
     #[arg(long, conflicts_with = "chat_template")]
     pub chat_template_file: Option<PathBuf>,
 
