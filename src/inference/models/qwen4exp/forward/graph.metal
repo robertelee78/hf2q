@@ -416,6 +416,15 @@ kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate
     put(out, i.y * 512 + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b, broken, i.y);
 }
 
+// The same for the experts, eight rows per token, where the down product reads
+// its rows as F16.
+kernel void q4_swiglu_experts(device const float *gate [[buffer(1)]], device const float *up [[buffer(2)]],
+                              device half *out [[buffer(3)]], device atomic_uint *broken [[buffer(4)]],
+                              uint2 i [[thread_position_in_grid]]) {
+    const uint at = i.y * 512 + i.x;
+    out[at] = narrow(silu(gate[at]) * up[at], broken, i.y / 8);
+}
+
 kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
                    device const float *shared [[buffer(3)]], device const float *logits [[buffer(4)]],
                    device float *out [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
