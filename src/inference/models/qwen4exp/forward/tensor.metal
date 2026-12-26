@@ -103,58 +103,36 @@ static inline half narrow(float x, device atomic_uint *broken, uint row) {
 }
 
 #define UNROLL _Pragma("clang loop unroll(full)")
-// The product with the "up" matrix and the sum of the four streams (q4_mix)
-// in one kernel, so that the 8192 values of a row never go to memory. "low"
-// and "norm" are F16. a: cut.
-kernel void q4_lift_tensor(constant Params &p [[buffer(0)]], device const bfloat *w [[buffer(1)]],
-                           device const half *low [[buffer(2)]], device const half *norm [[buffer(3)]],
-                           device float *out [[buffer(4)]], device half *halves [[buffer(5)]],
-                           device atomic_uint *broken [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]]) {
-    constexpr int M = 64, N = 128;
-    const uint col = g.x * M, row = g.y * N;
-    const int n = min(uint(N), p.rows - row);
-    typedef dextents<int, 2> Size;
-    typedef array<int, 2> Step;
-    typedef tensor<device half, Size, tensor_inline> Rows;
-    typedef tensor<device bfloat, Size, tensor_inline> Columns;
-    matmul2d<matmul2d_descriptor(N, M, 256, false, true, true, matmul2d_descriptor::mode::multiply),
-             execution_simdgroups<4>> product;
-    Rows x(const_cast<device half *>(low) + ulong(row) * 256, Size(256, n), Step({1, 256}));
-    auto sum = product.template get_destination_cooperative_tensor<Rows, Columns, float>();
-    const ushort cells = sum.get_capacity();
-    UNROLL for (ushort i = 0; i < cells; ++i) sum[i] = 0.0f;
-    UNROLL for (uint s = 0; s < 4; ++s) {
-        Columns y(const_cast<device bfloat *>(w) + ulong(s * 2048 + col) * 256, Size(256, M), Step({1, 256}));
-        auto up = product.template get_destination_cooperative_tensor<Rows, Columns, float>();
-        product.run(x, y, up);
-        auto v = product.template get_destination_cooperative_tensor<Rows, Columns, half>();
-        v.load(Rows(const_cast<device half *>(norm) + ulong(s * p.rows + row) * 2048 + col, Size(M, n), Step({1, 2048})));
-        UNROLL for (ushort i = 0; i < cells; ++i) sum[i] += 1.0f / (1.0f + exp(-up[i])) * float(v[i]);
-    }
-    auto rounded = product.template get_destination_cooperative_tensor<Rows, Columns, half>();
-    UNROLL for (ushort i = 0; i < cells; ++i) {
-        sum[i] = fit(sum[i] * 0.25f, p.a);
-        // Cells below the last row hold nothing.
-        const uint r = sum.get_multidimensional_index(i)[1];
-        rounded[i] = r < uint(n) ? narrow(sum[i], broken, row + r) : 0.0h;
-    }
-    sum.store(tensor<device float, Size, tensor_inline>(out + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
-    rounded.store(Rows(halves + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
+// Sixteen weights of a row, from place "at" of the matrix.
+static inline void unpack(device const bfloat *w, ulong at, threadgroup bfloat *to) {
+    device const vec<bfloat, 4> *v = reinterpret_cast<device const vec<bfloat, 4> *>(w + at);
+    UNROLL for (uint j = 0; j < 4; ++j) reinterpret_cast<threadgroup vec<bfloat, 4> *>(to)[j] = v[j];
 }
 
-// q4_lift_tensor for a Q8_0 "up" matrix, which is unpacked here a tile at a time.
-kernel void q4_lift_q8_tensor(constant Params &p [[buffer(0)]], device const BlockQ8 *w [[buffer(1)]],
-                              device const half *low [[buffer(2)]], device const half *norm [[buffer(3)]],
-                              device float *out [[buffer(4)]], device half *halves [[buffer(5)]],
-                              device atomic_uint *broken [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+static inline void unpack(device const BlockQ8 *w, ulong at, threadgroup half *to) {
+    device const BlockQ8 &block = w[at / 32];
+    device const packed_char4 *v = reinterpret_cast<device const packed_char4 *>(block.weights + at % 32);
+    UNROLL for (uint j = 0; j < 4; ++j) reinterpret_cast<threadgroup half4 *>(to)[j] = half4(char4(v[j])) * block.scale;
+}
+
+// The product with the "up" matrix and the sum of the four streams (q4_mix)
+// in one kernel, so that the 8192 values of a row never go to memory. "low"
+// and "norm" are F16. A tile's weights are copied first, as T: read in place,
+// BF16 ones took 1.6 times as long. a: cut.
+template <typename W, typename T>
+kernel void q4_lift(constant Params &p [[buffer(0)]], device const W *w [[buffer(1)]],
+                    device const half *low [[buffer(2)]], device const half *norm [[buffer(3)]],
+                    device float *out [[buffer(4)]], device half *halves [[buffer(5)]],
+                    device atomic_uint *broken [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
     constexpr int M = 32, N = 128, WIDTH = 256;
     const uint col = g.x * M, row = g.y * N;
     const int n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
     typedef tensor<device half, Size, tensor_inline> Rows;
-    typedef tensor<threadgroup half, Size, tensor_inline> Tile;
-    threadgroup half stage[M * WIDTH];
+    typedef tensor<threadgroup T, Size, tensor_inline> Tile;
+    threadgroup T stage[M * WIDTH];
     matmul2d<matmul2d_descriptor(N, M, WIDTH, false, true, true, matmul2d_descriptor::mode::multiply),
              execution_simdgroups<4>> product;
     Rows x(const_cast<device half *>(low) + ulong(row) * WIDTH, Size(WIDTH, n), Step({1, WIDTH}));
@@ -166,10 +144,7 @@ kernel void q4_lift_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < uint(M * WIDTH / 16); i += 128) {
             const uint r = i / (WIDTH / 16), at = i % (WIDTH / 16) * 16;
-            threadgroup half4 *to = reinterpret_cast<threadgroup half4 *>(stage + i * 16);
-            device const BlockQ8 &block = w[(s * 2048 + col + r) * (WIDTH / 32) + at / 32];
-            device const packed_char4 *v = reinterpret_cast<device const packed_char4 *>(block.weights + at % 32);
-            UNROLL for (uint j = 0; j < 4; ++j) to[j] = half4(char4(v[j])) * block.scale;
+            unpack(w, ulong(s * 2048 + col + r) * WIDTH + at, stage + i * 16);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto up = product.template get_destination_cooperative_tensor<Rows, Tile, float>();
@@ -187,6 +162,8 @@ kernel void q4_lift_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
     sum.store(tensor<device float, Size, tensor_inline>(out + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
     rounded.store(Rows(halves + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
 }
+template [[host_name("q4_lift_tensor")]] kernel decltype(q4_lift<bfloat, bfloat>) q4_lift<bfloat, bfloat>;
+template [[host_name("q4_lift_q8_tensor")]] kernel decltype(q4_lift<BlockQ8, half>) q4_lift<BlockQ8, half>;
 
 // Index scores of many rows, from what q4_cut_query and q4_cut_pools wrote:
 // "qc" and "kc" are multiples of 1/128, so that their products are exact in F32,

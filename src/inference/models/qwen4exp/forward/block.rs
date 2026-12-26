@@ -468,11 +468,11 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         // One kernel for both steps is faster only for the long windows.
         let joined = match up.ty {
-            GgmlType::BF16 if rows > 512 => Some(("q4_lift_tensor", 64)),
-            GgmlType::Q8_0 if rows >= 512 => Some(("q4_lift_q8_tensor", 32)),
+            GgmlType::BF16 if rows >= 512 => Some("q4_lift_tensor"),
+            GgmlType::Q8_0 if rows >= 512 => Some("q4_lift_q8_tensor"),
             _ => None,
         };
-        if let Some((name, columns)) = joined.filter(|_| half && self.pass.halves(up, rows)) {
+        if let Some(name) = joined.filter(|_| half && self.pass.halves(up, rows)) {
             self.pass.run(
                 name,
                 [rows, cut, 0, 0],
@@ -484,7 +484,7 @@ impl Run<'_, '_, '_> {
                     (5, &s.b["halves"], 0),
                     (6, &s.b["broken"], self.flags),
                 ],
-                Size::Groups(2048 / columns, rows.div_ceil(128), 128),
+                Size::Groups(2048 / 32, rows.div_ceil(128), 128),
             )?;
             self.pass.barrier();
             return Ok(());
