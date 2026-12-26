@@ -588,6 +588,8 @@ In hf2q itself on the same Mac, one tile of a prompt was read again and again fr
 
 Of the wrong outputs of the stand-alone test, 15 were kept and hold 16 damaged groups; in each, nothing of the tile's own values is in the sums. In some rows the divisor still has weight for them, so that the head gives less than it should, down to almost nothing. The kernel for global attention has no such condition when it runs and is not changed; it had 0 wrong outputs in 7,500 on the M5 Max, which is no proof. The figures of the M5 Max above were taken with the earlier local kernel; they equal those of the M5 Ultra.
 
+With the blocks counted first, the M5 Max with macOS 27.3 read the four long texts within the limits: mean KL 0.00431, 0.00416, 0.00286 and 0.00396 against llama.cpp, the same next token in 96.5, 97.5, 99.4 and 98.4% of 512 positions, with tiles of 1,024 rows as well as of up to 2,048. After prompts of 2,048 and 10,240 tokens it wrote 300 tokens each with the same scores, bit for bit, as an M5 Ultra with macOS 27.2.1 (public NVFP4 file, no drafter).
+
 Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
 
 | Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
@@ -671,7 +673,31 @@ Rounding: reads from an empty cache (the six lengths above), and reads of two te
 | Largest | 3.85 | 0.76 | 1.80 | 1.36 |
 | Same best token | 4,057 | 4,057 | 4,012 | 3,996 |
 
-The difference is -0.8 standard errors in the code text and +0.2 in the prose text, so the tiles stay unaligned. One position, 3.85, makes up about a quarter of the narrow mean in the code text. Two earlier starts per text (7,193 and 5,011, 512 positions each) had suggested the question: the wide mean was larger at both starts in the code text (0.0046 against 0.0036, 0.0041 against 0.0030), equal and smaller in the prose text. They were not judged. Saved conversations of the earlier tiles do not resume, because the arithmetic label in their key has changed.
+The difference is -0.8 standard errors in the code text and +0.2 in the prose text, so accuracy gave no reason to align the tiles; they are aligned now for another one, see "Cuts of a prompt" below. One position, 3.85, makes up about a quarter of the narrow mean in the code text. Two earlier starts per text (7,193 and 5,011, 512 positions each) had suggested the question: the wide mean was larger at both starts in the code text (0.0046 against 0.0036, 0.0041 against 0.0030), equal and smaller in the prose text. They were not judged. Saved conversations of the earlier tiles do not resume, because the arithmetic label in their key has changed.
+
+Cuts of a prompt: where a prompt is divided into tiles decides in which order keys are summed, and so how values are rounded. Until now a lone agent read tiles of up to 2,048 rows wherever its read started, and one beside others tiles of 1,024. The same prompt could therefore have other first-token scores, another saved state and now and then another text, depending on whether another agent was at work. Now the cuts follow from the start and the length of the read alone:
+
+- Up to 1,024 rows are one tile.
+- From a start that is not a multiple of 1,024, a read of up to 2,048 rows takes 1,024 first, a longer one goes to the next multiple.
+- From a multiple, a tile takes 1,024 rows, or 992 if only 1 to 32 would remain after 1,024, because so few rows are read by other kernels.
+
+A lone agent still reads two such tiles as one where that gives the same bits: from a multiple of 1,024, if the second tile starts at one too, or if nothing was read before. There the ring of local attention starts at its first slot again, so the blocks of 32 keys are summed in the same order. Positions to keep lie at the same borders in both cases. What can still differ is a read that starts elsewhere: after a restart without saved conversations, after a conversation had to make room, or after the last answer was changed or left out, more or less of the prompt is read again, and its cuts move with that.
+
+44 requests were sent alone, beside one and beside three writing agents, and with a second agent that came during the read: new prompts of 700 to 20,485 tokens, follow-ups with 734 to 4,300 new tokens from other starts, and four pictures. The lengths include those that leave 1 to 33 rows after a tile. Text, cached tokens, first-token scores and all 49 saved conversations of the lone runs were the same in every bit, with drafting off and on. What a drafter keeps for itself was not compared; the texts written with it were equal. In an earlier set of 40 requests without the pictures, main differed in the first-token scores of up to 22, in up to 23 of 41 saved conversations and in up to three texts. Not run on an M5 Max; no kernel is changed.
+
+| Seconds to first token, M5 Ultra, one agent, drafting off | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| new, 1,062 tokens | 0.241, 0.239 | 0.240, 0.238 |
+| new, 9,392 | 1.687, 1.686 | 1.679, 1.687 |
+| new, 10,272 (32 more than ten tiles) | 1.817, 1.843 | 1.878, 1.893 |
+| 1,025 new after 624 | 0.248, 0.248 | 0.255, 0.255 |
+| 1,252 new after 800 | 0.280, 0.279 | 0.330, 0.330 |
+| 1,971 new after 1,722 | 0.391, 0.392 | 0.431, 0.432 |
+| 4,641 new after 1,971 | 0.873, 0.872 | 0.926, 0.925 |
+| 11,484 new after 2,347 | 2.106, 2.105 | 2.101, 2.108 |
+| 30,972 new after 3,116 | 5.910, 5.905 | 5.941, 5.947 |
+
+Of the 19 cases timed, the largest losses, as means of two, were 0.06 s for a new prompt that ends 32 tokens after a tile, and 0.05 s for a follow-up.
 
 Two agents, M5 Ultra, no drafter, against #1536. A second agent came at five moments of a single tile (about 1,900 tokens) and at five of a longer read, three times each. The first agent was as fast or faster at each: 0.49 to 0.54 s to its first word instead of 0.53 to 0.62 in the single tile, 3.55 to 3.65 instead of 3.62 to 3.69 in the longer read (means of three). The second agent waited up to 0.07 s longer, for the tile that had begun, and was a little earlier when that tile was nearly done. Beside an 87K read, 17 short requests sent one after the other had their first word after 0.55 s on average before; now after 0.57 in one run and 0.56 in another, with a largest value of 0.63 to 0.64 in all three. The long read took 28.3 and 28.4 s instead of 28.5.
 
@@ -715,6 +741,24 @@ Main `56ca8a822` against this change; public NVFP4 file, drafting off, one read 
 
 - Same results: in the stand-alone comparison every output bit was equal at all eleven row counts from 33 to 4,096. In the server, 61 requests with a drafter gave the same text and the same cached tokens, without and with `--glp`, and the 15 saved conversations before the first cancel had the same bytes. This was on macOS 27.2; the kernels were not yet run on macOS 27.3.
 - Memory: the largest footprint rose by about 0.1 GB.
+
+The last visit of a prompt tile: after the last of the 48 visits only the end of the tile is read again. The scores need its last row, the short histories the last four, and their journal the row before those; keys and values are stored for all rows before. So attention and experts of that visit leave out the first rows in whole blocks of 64, and at least 64 rows remain, because the experts have other kernels, with other rounding, for few rows. The places left out keep finite values of an earlier visit. With a drafter all rows are computed, because it reads them.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.238 | 0.236, 0.241 |
+| 1,111 tokens | 0.264, 0.248 | 0.245, 0.246 |
+| 1,224 tokens | 0.263, 0.263 | 0.261, 0.263 |
+| 10,297 tokens | 1.801, 1.800 | 1.792, 1.781 |
+| 10,551 tokens | 1.838, 1.836 | 1.819, 1.816 |
+| 86,289 tokens | 19.29, 19.33 | 18.61, 18.61 |
+| 87,048 tokens | 19.62, 19.60 | 18.90, 18.91 |
+
+The code of `17cb65454` against this change on top of it; public NVFP4 file, no drafter, one read per figure, load average 3 to 5. The last visit reads the whole history of a global layer, so long prompts gain most, about 4%; at 1K nothing is gained or lost. An M5 Max was not timed.
+
+- Same results: 61 requests with one and four agents, follow-ups, cancelled reads and a picture gave the same text and the same cached tokens, and the 15 saved conversations before the first cancel had the same bytes. This held without and with `--glp`, and for a Q4_K_M file, all without a drafter.
+- The attention kernels got an offset for the first row. Alone, 1,200 outputs of the last 64 to 127 rows, for five inputs of local and five of global attention, had the bits of the earlier kernels on the M5 Ultra with macOS 27.2.1, and 24,000 on an M5 Max with macOS 27.3.
+- With `HF2Q_MM_ID_ROUTING_THRESHOLD`, a variable for measurements, set above its default of 32, a file whose experts are not NVFP4 can round the remaining rows differently.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 

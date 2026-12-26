@@ -136,8 +136,15 @@ impl Schedule<'_, '_> {
             }
             let req = &turn.decoder.req;
             let rows = place.cursor + grants[i] + PROPOSALS;
-            let room = lane.conversations.reserve(lane.device, place.slot, rows);
-            let ready = room.and_then(|_| if matches!(demand[i], Demand::Decode(_)) {
+            let prompt = req.prompt.len() + PROPOSALS;
+            let room = lane.conversations.reserve(lane.device, place.slot, rows, prompt, grants[i]);
+            if let Err(error) = room {
+                tracing::error!("Qwen4 request failed: no memory for its conversation: {error:#}");
+                let text = "this Mac has no memory left for this conversation; try again when other programs have freed some";
+                self.finish(i, Some(GenerationEvent::Error(text.into())));
+                return Ok(());
+            }
+            let ready = (|| if matches!(demand[i], Demand::Decode(_)) {
                 let last = turn.decoder.generated.last().context("no Qwen4 token")?;
                 let mut ids = vec![*last];
                 ids.extend(&place.proposals[..grants[i] - 1]);
@@ -153,7 +160,7 @@ impl Schedule<'_, '_> {
                         let stop = || turn.cancelled();
                         lane.vision.gather(&req.media, rows, &mut place.features, &stop)
                     })
-            });
+            })();
             match ready {
                 Ok(true) => (),
                 // Its picture is not encoded yet. The others go on meanwhile.
@@ -222,7 +229,7 @@ impl Schedule<'_, '_> {
             self.finish(i, None);
             return Ok(());
         }
-        let kept = lane
+        let stepped = lane
             .graph
             .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
                 let (turn, end) = &mut turns[n];
@@ -240,8 +247,22 @@ impl Schedule<'_, '_> {
                         None
                     }
                 })
-            })?;
+            });
         drop(lanes);
+        let kept = match stepped {
+            Ok(kept) => kept,
+            Err(error) => {
+                // Only these requests end; the others run in the next window.
+                let forward::Overflow(broken) = error.downcast()?;
+                drop((turns, caches));
+                for n in broken.into_iter().rev() {
+                    tracing::error!("Qwen4 request failed: a number in the model became too large");
+                    let text = "Qwen4 cannot answer this request: a number in the model became too large";
+                    self.finish(order[n], Some(GenerationEvent::Error(text.into())));
+                }
+                return Ok(());
+            }
+        };
         let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];

@@ -1,7 +1,7 @@
 use super::wire::{Value, Wire};
 use super::{fail, Clamp, Coordinate, Error, Hook, Mode, Row, StandardGlp, Stream};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Metadata = BTreeMap<String, Value>;
 
@@ -124,6 +124,40 @@ fn layer_values(metadata: &Metadata) -> Result<BTreeMap<u32, f32>, Error> {
         }
     }
     Ok(result)
+}
+/// `3-5, 9` for {3, 4, 5, 9}.
+fn spans(layers: &BTreeSet<u32>) -> String {
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for &layer in layers {
+        match spans.last_mut() {
+            Some((_, last)) if *last + 1 == layer => *last = layer,
+            _ => spans.push((layer, layer)),
+        }
+    }
+    let text = |(first, last)| if first == last { format!("{first}") } else { format!("{first}-{last}") };
+    spans.into_iter().map(text).collect::<Vec<_>>().join(", ")
+}
+/// Does the file's own list of layers contradict its direction tensors? In
+/// every version `direction.N` belongs to layer N of the list, without an
+/// offset. `Ok(false)` when the list is there but is not a list of numbers.
+pub(super) fn layer_list(metadata: &Metadata, found: &BTreeSet<u32>) -> Result<bool, String> {
+    let key = "glp.layer_ids_zero_based";
+    let listed: BTreeSet<u32> = match metadata.get(key) {
+        None => return Ok(true),
+        Some(Value::Str(list)) => match list.split(',').map(|id| id.trim().parse()).collect() {
+            Ok(listed) => listed,
+            Err(_) => return Ok(false),
+        },
+        Some(_) => return Ok(false),
+    };
+    if listed == *found {
+        return Ok(true);
+    }
+    Err(format!(
+        "the file contradicts itself: {key} lists layers {}, but its directions are for layers {}",
+        spans(&listed),
+        spans(found)
+    ))
 }
 fn minimum(metadata: &Metadata, key: &str, version: u32, required: u32) -> Result<(), Error> {
     if metadata.contains_key(key) && version < required {
@@ -318,6 +352,7 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     if layers.values().any(|count| *count != rank as usize) {
         return fail("each steered layer must contain every direction in 0..glp.rank");
     }
+    let readable_list = layer_list(metadata, &layers.keys().copied().collect()).map_err(Error::Conformance)?;
     if !probes.is_empty() && !probes.keys().eq(directions.keys()) {
         return fail("probe inventory must exactly match all direction coordinates");
     }
@@ -447,6 +482,9 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
     if hook == Hook::HcFoldPreEngram {
         warnings.push("execution requires the next fold AND paired attention writer; format recognition enables neither".into());
         warning_codes.push(super::WarningCode::PairedFoldWriter);
+    }
+    if !readable_list {
+        warnings.push("glp.layer_ids_zero_based is not a list of layer numbers; the names of the directions decide".into());
     }
     if stream_convention.is_none() {
         warnings.push("stream convention is undeclared; model binding must resolve it (v1–v3 H-wide multi-copy defaults are mean, not per_stream)".into());

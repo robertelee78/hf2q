@@ -356,6 +356,7 @@ fn admit(
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
+    let matrix_units = crate::inference::models::qwen4exp::forward::matrix_units(&device);
     let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
     let stash = config
         .slot_spill_budget_bytes
@@ -388,6 +389,7 @@ fn admit(
                     kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
                     media: media(slots as usize),
                     stash,
+                    matrix_units,
                 },
             };
             match candidate.reserve(resident_memory::process(), path, pool, || {

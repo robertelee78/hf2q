@@ -20,7 +20,8 @@ use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
 pub use budget::{allot, Demand, GROUP};
-use gpu::{Gpu, SMALL};
+pub use gpu::matrix_units;
+use gpu::{Gpu, Size, SMALL};
 use half::bf16;
 use load::{Block, Lin};
 pub use load::{Refusal, Source};
@@ -28,6 +29,7 @@ use mlx_native::{DType, MlxBuffer as B, MlxDevice};
 use std::{
     cell::RefCell,
     collections::HashMap,
+    ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -123,6 +125,12 @@ pub struct Kept {
     /// They came from `sample`.
     pub copied: bool,
 }
+
+/// A number of these lanes was too large for F16. Nothing of the
+/// window was sampled or published; it can run again without these lanes.
+#[derive(Debug, thiserror::Error)]
+#[error("a number in the Qwen4 model became too large")]
+pub struct Overflow(pub Vec<usize>);
 
 #[derive(Debug, thiserror::Error)]
 #[error("Qwen4 cohort cancelled before publication")]
@@ -268,13 +276,14 @@ impl Graph<'_> {
         );
         let device = self.gpu.device;
         self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
-        self.scratch.sheet(device, &spans)?;
+        self.scratch.sheet(device, &spans, self.gpu.tensor)?;
         if let Some(glp) = &self.glp {
             self.scratch.steering(device, rows, glp.rank)?;
         }
         let mut embeds = Vec::with_capacity(rows * 2048);
         self.embeddings(lanes, &mut embeds)?;
         self.scratch.write("embeds", 0, &embeds)?;
+        self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
         for (i, row) in embeds.chunks_exact(2048).enumerate() {
             for j in 0..4 {
                 self.scratch.write("x0", (4 * i + j) * 2048, row)?;
@@ -338,7 +347,7 @@ impl Graph<'_> {
         let batches = {
             let s = &self.scratch;
             table.gather_lanes(&inputs, stop, || {
-                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
+                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
                     .layer(&blocks[0], 0, &mut x)?;
                 pass.send()
             })?
@@ -349,7 +358,7 @@ impl Graph<'_> {
         }
         self.scratch.write("ngram", 0, &ngrams)?;
         let s = &self.scratch;
-        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
+        let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().skip(1) {
             if layer == PLE_LAYER {
                 run.ngrams(block, &mut x)?;
@@ -363,7 +372,10 @@ impl Graph<'_> {
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
             let output = self.head.get("output.weight")?;
+            // The head reads every row, but only some of them are used.
+            run.flags = rows;
             run.read(&self.head, OUTPUT, &mut x, run.pass.cut(&[output], emitted))?;
+            run.flags = 0;
             let mut at = 0;
             let mut ranges = emit.iter().filter(|r| !r.is_empty()).cloned().peekable();
             while let Some(mut range) = ranges.next() {
@@ -379,14 +391,21 @@ impl Graph<'_> {
                 )?;
                 at += n;
             }
-        } else if self.draft.is_some() {
+        } else {
+            // Also without a reader: "q4_broken" then finds the same rows
+            // whether or not another lane ends its prompt here.
             run.settle(&mut x, None, 0)?;
         }
+        let hidden = x.at;
+        run.pass.barrier();
+        run.pass.run("q4_broken", [0], &[(1, &s.b[hidden], 0), (2, &s.b["broken"], 0)], Size::Groups(rows, 1, 256))?;
         run.pass.send()?;
         let target = run.pass.sent();
-        let hidden = x.at;
         let trailing: usize = trail.iter().map(|t| t.rows).sum();
         if let (Some(w), 1..) = (&self.draft, trailing) {
+            // Its keys and values are saved without a check like "q4_broken",
+            // so nothing in it may be too large: its rows stay F32.
+            run.pass.f16 = false;
             // The projection takes four rows for each token.
             let fuse = w.get("nextn.eh_proj.weight")?;
             let cut = run.pass.cut(&[fuse], 4 * trailing);
@@ -419,6 +438,24 @@ impl Graph<'_> {
         // The caller samples while the draft block catches up.
         pass.wait(target)?;
         check(stop)?;
+        let logits = s.b["logits"].as_logical_slice::<f32>()?;
+        let flags = s.b["broken"].as_logical_slice::<u32>()?;
+        // Rows with a number that is too large. The head's own flags only count
+        // for the rows it is used for.
+        let mut bad: Vec<bool> = flags[..rows].iter().map(|&v| v != 0).collect();
+        for (at, row) in emit.iter().cloned().flatten().enumerate() {
+            bad[row] |= flags[rows + row] != 0 || !logits[at * VOCAB].is_finite();
+        }
+        // Every row up to the first one that is sampled is needed or saved.
+        // Those after it are proposals, which may be wrong.
+        let needed = |s: &Span, sampled: &Range<usize>| match sampled.is_empty() {
+            true => s.start + s.rows,
+            false => sampled.start + 1,
+        };
+        let broken: Vec<_> = (0..spans.len())
+            .filter(|&i| bad[spans[i].start..needed(&spans[i], &emit[i])].contains(&true))
+            .collect();
+        ensure!(broken.is_empty(), Overflow(broken));
         let mut kept = Vec::with_capacity(lanes.len());
         let mut next = Vec::with_capacity(lanes.len());
         let logits = self.scratch.b.get_mut("logits").context("Qwen4 scratch")?;
@@ -434,7 +471,11 @@ impl Graph<'_> {
                     last = next.as_ref().map(|n| n.0);
                     proposals = next.map_or_else(Vec::new, |n| n.1);
                     n += 1;
-                    open = last.is_some() && lane.tokens.get(n).map(|t| t.id) == last;
+                    // A broken proposal counts as a wrong one. If it was right,
+                    // the next window needs its row and finds it there.
+                    open = last.is_some()
+                        && lane.tokens.get(n).map(|t| t.id) == last
+                        && !bad[spans[i].start + n];
                 }
             }
             next.push(last);
@@ -582,11 +623,11 @@ impl Graph<'_> {
                 self.scratch.write("carry", row * 8192, &l.hidden)?;
                 self.scratch.phases(row, std::iter::once(l.token))?;
             }
-            self.scratch.sheet(self.gpu.device, &spans)?;
+            self.scratch.sheet(self.gpu.device, &spans, self.gpu.tensor)?;
             let s = &self.scratch;
             let rows = lead.len();
             let mut pass = self.gpu.pass()?;
-            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
+            let mut run = Run { pass: &mut pass, s, caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }

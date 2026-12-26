@@ -1398,8 +1398,9 @@ line, and 3 of 16 agents did not end with the asked line (0 of 16 without
 `--glp`). Their code and tool calls were right. Lower doses did not remove it.
 
 A file you name is your choice. If it does not say which model it is for, you
-get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
-model, or needs something hf2q lacks, and then lists everything missing.
+get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, contradicts
+itself, was made for another model, or needs something hf2q lacks, and then
+lists everything missing.
 Inkling 2 Mini runs 24 layers in 48 passes, and the GLP format has no field that
 says how a file counts them. hf2q runs a standard file that goes up to
 `direction.48`: there `direction.N` steers pass N, counted from 1, as in Matt
