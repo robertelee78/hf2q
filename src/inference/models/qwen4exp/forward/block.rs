@@ -77,11 +77,14 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("norm", F32, 8192),
     ("down", F32, 4 * 260),
     ("low", F32, 256),
+    // Of the experts' branch and of the mixer's; see Branch.
     ("coeff", F32, 4),
+    ("mixer_coeff", F32, 4),
     ("up", F32, 8192),
     ("mixed", F32, 2048),
     ("halves", F16, 2048),
     ("branch", F32, 2048),
+    ("mixer", F32, 2048),
     ("wide", F32, 12288),
     ("rates", F32, 64),
     ("core", F32, 4096),
@@ -250,13 +253,34 @@ impl Scratch {
     }
 }
 
-/// The residual streams between two mixers: a buffer, whether the last branch
-/// still has to be added to it, and the layer whose steering, with its
-/// coefficients in "steer", then has to be taken from it.
+/// The output of a layer's experts, or of its attention or recurrence, until
+/// it is added to the streams.
+#[derive(Clone, Copy)]
+pub(super) enum Branch {
+    Mixer,
+    Experts,
+}
+
+impl Branch {
+    /// Its rows and their four stream coefficients.
+    pub fn planes(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Mixer => ("mixer", "mixer_coeff"),
+            Self::Experts => ("branch", "coeff"),
+        }
+    }
+}
+
+/// The residual streams between two mixers: a buffer, the last branch if it
+/// still has to be added to it, and the layer whose steering then has to be
+/// taken from it; a short window has its coefficients in "steer". `held`: the
+/// experts' branch, and that steering, were only added for a reader. They come
+/// before a pending branch of the mixer.
 #[derive(Clone, Copy)]
 pub(super) struct Streams {
     pub at: &'static str,
-    pub pending: bool,
+    pub pending: Option<Branch>,
+    pub held: bool,
     pub steer: Option<usize>,
 }
 
@@ -278,6 +302,15 @@ fn blocks(w: &super::load::Bank) -> bool {
 }
 
 impl Streams {
+    pub fn new(at: &'static str) -> Self {
+        Self { at, pending: None, held: false, steer: None }
+    }
+
+    /// The buffers of the pending branch. A kernel without one reads neither.
+    pub fn branch(self) -> (&'static str, &'static str) {
+        self.pending.unwrap_or(Branch::Experts).planes()
+    }
+
     pub fn other(self) -> &'static str {
         if self.at == "x0" {
             "x1"
@@ -302,43 +335,59 @@ pub(super) struct Run<'a, 'g, 'd> {
 }
 
 impl Run<'_, '_, '_> {
-    /// Add a pending branch and optionally normalize the streams.
-    pub fn settle(&mut self, x: &mut Streams, norm: Option<&B>, cut: usize) -> Result<()> {
-        if let Some(layer) = x.steer.take() {
-            if x.pending {
-                self.settle(x, None, 0)?;
-            } else {
+    /// Add what is missing in the streams and optionally normalize them. `hold`:
+    /// write only the normalized rows, and add it again the next time. The
+    /// streams are the largest rows of a window, and this writes them once a
+    /// layer, not twice.
+    pub fn settle(&mut self, x: &mut Streams, norm: Option<&B>, cut: usize, hold: bool) -> Result<()> {
+        if self.rows <= SMALL {
+            // The coefficients are in "steer" already.
+            if let Some(layer) = x.steer.take() {
+                self.settle(x, None, 0, false)?;
                 self.pass.barrier();
+                self.unsteer(layer, x.at)?;
             }
-            self.unsteer(layer, x.at)?;
         }
-        let s = self.s;
-        let to = x.other();
-        let flags = usize::from(x.pending) + 2 * usize::from(norm.is_some());
+        let experts = x.held || matches!(x.pending, Some(Branch::Experts));
+        let mixer = matches!(x.pending, Some(Branch::Mixer));
+        let changed = experts || mixer || x.steer.is_some();
+        let hold = hold && changed;
+        let flags = usize::from(experts)
+            + 2 * usize::from(mixer)
+            + 4 * usize::from(norm.is_some())
+            + 8 * usize::from(changed && !hold);
         if flags == 0 {
             return Ok(());
         }
+        let s = self.s;
+        let to = x.other();
+        let (branch, coeff) = Branch::Experts.planes();
+        let (mixer, mixer_coeff) = Branch::Mixer.planes();
+        let mut buffers = vec![
+            (1, &s.b[x.at], 0),
+            (2, &s.b[coeff], 0),
+            (3, &s.b[branch], 0),
+            (4, norm.unwrap_or(&s.b["norm"]), 0),
+            (5, &s.b[to], 0),
+            (6, &s.b["norm"], 0),
+            (7, &s.b["broken"], self.flags),
+            (8, &s.b[mixer_coeff], 0),
+            (9, &s.b[mixer], 0),
+        ];
         self.pass.barrier();
-        self.pass.run(
-            "q4_streams",
-            [self.rows, flags, cut, 0],
-            &[
-                (1, &s.b[x.at], 0),
-                (2, &s.b["coeff"], 0),
-                (3, &s.b["branch"], 0),
-                (4, norm.unwrap_or(&s.b["norm"]), 0),
-                (5, &s.b[to], 0),
-                (6, &s.b["norm"], 0),
-                (7, &s.b["broken"], self.flags),
-            ],
-            Size::Groups(4, self.rows, 256),
-        )?;
-        if x.pending {
-            *x = Streams {
-                at: to,
-                pending: false,
-                steer: None,
-            };
+        if let Some(layer) = x.steer {
+            let glp = self.glp.context("Qwen4 steering")?;
+            let relu = glp.long(layer, &mut buffers)?;
+            let params = [self.rows, flags, cut, usize::from(relu)];
+            self.pass.run("q4_streams_steered", params, &buffers, Size::Groups(self.rows, 1, 256))?;
+        } else {
+            let size = Size::Groups(4, self.rows, 256);
+            self.pass.run("q4_streams", [self.rows, flags, cut, 0], &buffers, size)?;
+        }
+        if hold {
+            (x.pending, x.held) = (None, experts);
+        } else if changed {
+            *x = Streams::new(to);
         }
         self.pass.barrier();
         Ok(())
@@ -348,6 +397,8 @@ impl Run<'_, '_, '_> {
     /// for the matrices that read "mixed".
     pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams, cut: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
+        let mixer = keys == ATTN;
+        let (_, coeff) = if mixer { Branch::Mixer } else { Branch::Experts }.planes();
         let [norm, down, up] = [w.get(keys[0])?, w.get(keys[1])?, w.get(keys[2])?];
         let kernels = match (down.ty, up.ty) {
             _ if rows > SMALL || !self.pass.joined() => None,
@@ -362,17 +413,18 @@ impl Run<'_, '_, '_> {
             // Without steering the kernel reads neither of the two.
             let (coefficients, direction) = match (self.glp, x.steer) {
                 (Some(glp), Some(layer)) => (&s.b["steer"], glp.direction(layer)?),
-                _ => (&s.b["coeff"], &norm.data),
+                _ => (&s.b[coeff], &norm.data),
             };
+            let (branch, branch_coeff) = x.branch();
             self.pass.barrier();
             self.pass.run(
                 first,
-                [rows, down.rows, usize::from(x.pending), usize::from(x.steer.is_some())],
+                [rows, down.rows, usize::from(x.pending.is_some()), usize::from(x.steer.is_some())],
                 &[
                     (1, &down.data, 0),
                     (2, &s.b[x.at], 0),
-                    (3, &s.b["coeff"], 0),
-                    (4, &s.b["branch"], 0),
+                    (3, &s.b[branch_coeff], 0),
+                    (4, &s.b[branch], 0),
                     (5, &norm.data, 0),
                     (6, &s.b[to], 0),
                     (7, &s.b["norm"], 0),
@@ -382,8 +434,8 @@ impl Run<'_, '_, '_> {
                 ],
                 Size::Groups(down.rows.div_ceil(8), 4 * rows, 256),
             )?;
-            if x.pending || x.steer.is_some() {
-                *x = Streams { at: to, pending: false, steer: None };
+            if x.pending.is_some() || x.steer.is_some() {
+                *x = Streams::new(to);
             }
             self.pass.barrier();
             self.pass.run(
@@ -393,7 +445,7 @@ impl Run<'_, '_, '_> {
                     (1, &up.data, 0),
                     (2, &s.b["down"], 0),
                     (3, &s.b["norm"], 0),
-                    (4, &s.b["coeff"], 0),
+                    (4, &s.b[coeff], 0),
                     (5, &s.b["mixed"], 0),
                 ],
                 Size::Groups(128, rows, 256),
@@ -401,7 +453,7 @@ impl Run<'_, '_, '_> {
             self.pass.barrier();
             return Ok(());
         }
-        self.settle(x, Some(&norm.data), self.pass.cut(&[down], rows))?;
+        self.settle(x, Some(&norm.data), self.pass.cut(&[down], rows), mixer && rows > SMALL)?;
         // One product per stream, at the same time. A single product of 8192
         // inputs keeps only a few cores busy.
         let half = self.pass.halves(down, rows);
@@ -415,7 +467,7 @@ impl Run<'_, '_, '_> {
         self.pass.run(
             "q4_low",
             [rows, down.rows, self.pass.cut(&[up], rows), 0],
-            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b["coeff"], 0), (4, &s.b["broken"], self.flags)],
+            &[(1, &s.b["down"], 0), (2, &s.b["low"], 0), (3, &s.b[coeff], 0), (4, &s.b["broken"], self.flags)],
             Size::Threads(down.rows, rows, 32),
         )?;
         self.pass.barrier();
@@ -478,11 +530,11 @@ impl Run<'_, '_, '_> {
             self.delta(w, layer)?;
         }
         self.steer_mixer(layer)?;
-        x.pending = true;
+        x.pending = Some(Branch::Mixer);
         self.read(w, FFN, x, self.pass.cut(&w.all(FFN_IN)?, self.rows))?;
         self.experts(w)?;
         self.steer_experts(layer)?;
-        x.pending = true;
+        x.pending = Some(Branch::Experts);
         self.steer_streams(layer, x)
     }
 
@@ -525,7 +577,7 @@ impl Run<'_, '_, '_> {
                 )?;
             }
             self.pass.barrier();
-            return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["branch"], rows);
+            return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows);
         }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
@@ -573,7 +625,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(rows * 1024, 1, 32),
         )?;
         self.pass.barrier();
-        self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["branch"])
+        self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
     }
 
     /// Where the convolution tail after `row` of a span is.
@@ -843,7 +895,7 @@ impl Run<'_, '_, '_> {
             )?;
         }
         self.pass.barrier();
-        self.product(output, &s.b["gated"], &s.b["gated"], &s.b["branch"])
+        self.product(output, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
     }
 
     fn experts(&mut self, w: &Block) -> Result<()> {
@@ -940,7 +992,7 @@ impl Run<'_, '_, '_> {
 
     /// Add the n-gram rows in "ngram" to the settled streams.
     pub fn ngrams(&mut self, w: &Block, x: &mut Streams) -> Result<()> {
-        self.settle(x, None, 0)?;
+        self.settle(x, None, 0, false)?;
         let (s, rows) = (self.s, self.rows);
         let b = |name: &str| &s.b[name];
         self.pass.lin(w.get("ple_key_value")?, b("ngram"), b("pair"), rows)?;
