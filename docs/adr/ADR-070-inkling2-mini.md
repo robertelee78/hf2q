@@ -758,6 +758,20 @@ The code of `17cb65454` against this change on top of it; public NVFP4 file, no 
 - The attention kernels got an offset for the first row. Alone, 1,200 outputs of the last 64 to 127 rows, for five inputs of local and five of global attention, had the bits of the earlier kernels on the M5 Ultra with macOS 27.2.1, and 24,000 on an M5 Max with macOS 27.3.
 - With `HF2Q_MM_ID_ROUTING_THRESHOLD`, a variable for measurements, set above its default of 32, a file whose experts are not NVFP4 can round the remaining rows differently.
 
+The activation of a prompt tile's experts: `tanh(g / 4) * 4 * sigmoid(g) * tanh(u / 25) * 25` was computed with products that keep the rounded value of results too small for a normal F32 (`ip_mul`). The tile stores it as F16, where everything below 2^-25 is zero, so plain products give the same stored bits. Checked on an M5 Ultra with macOS 27.2: every finite gate with 14 values of up, every finite up with 14 gates, and 2^31 random pairs, no difference as stored. Kernels for few rows keep `ip_mul`, because they store F32. Gate, up and activation of a tile take 7 to 8% less time; every one of 21,600 stand-alone outputs at 87, 983, 1,111 and 2,048 rows was equal. The run on an M5 Max with macOS 27.3 is still to come.
+
+Time to the first token, main `9d2e5615e` against this change, public NVFP4 file, no drafter, two servers of each in the order main, change, change, main, load average 3 to 4:
+
+| Prompt tokens | Main | Change |
+| --- | --- | --- |
+| 983 | 0.236, 0.236 s | 0.233, 0.231 s |
+| 1,111 | 0.245, 0.246 s | 0.242, 0.241 s |
+| 1,224 | 0.262, 0.261 s | 0.257, 0.258 s |
+| 10,297 | 1.778, 1.783 s | 1.747, 1.747 s |
+| 10,551 | 1.809, 1.814 s | 1.776, 1.775 s |
+| 86,289 | 18.623, 18.629 s | 18.339, 18.335 s |
+| 87,048 | 19.021, 19.035 s | 18.75, 18.753 s |
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
