@@ -2273,6 +2273,12 @@ Only the pinned 1214 source shards qualify, including for dry runs. Native IQ
 receipts bind the collection rather than the Unsloth inventory and are not
 marked interim. This input check does not qualify a converted model for serving.
 
+**Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
+because the quantizer gave exact zeros a plus sign. The set was converted again
+with the repaired quantizer; its receipts, audit and omp check are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
+has not been converted with the repaired quantizer.
+
 Acceptance:
 
 - Same receipts as C9a.
