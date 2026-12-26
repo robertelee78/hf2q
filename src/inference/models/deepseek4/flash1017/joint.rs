@@ -382,7 +382,11 @@ impl Flash1017 {
                 verifier = Some((slot, self.cache_at(slot)?.position()));
             }
         }
-        let mut scratch = MlxBufferPool::new();
+        // Agents that write together keep their small buffers between tokens.
+        let writing = count > 1
+            && order.iter().flatten().all(|r| r.1.len() == 1 && matches!(r.3, Intent::All));
+        let mut scratch =
+            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::new() };
         let mut residual = None;
         let mut primed = false;
         let mut seed = None;
@@ -590,6 +594,28 @@ impl Flash1017 {
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let hashes = &self.hashes[..offset];
+        // A short prompt alone: the layers before the second table need only
+        // the first, so the GPU computes them while storage reads the other.
+        let mut staged = match (extra.engram.layers(), self.served.as_ref()) {
+            (&[1, later], Some(served))
+                if count == 1
+                    && !primed
+                    && lanes[0].image.is_none()
+                    && matches!(lanes[0].step, Step::Last | Step::Replay)
+                    && (32..=2048).contains(&total)
+                    && (2..served.split).contains(&(later as usize))
+                    && matches!(self.shape, DeepSeek41Shape::Main)
+                    && device.name() == "Apple M5 Ultra"
+                    && super::super::submission::retained_reference_pipeline_enabled() =>
+            {
+                Some((later as usize, Vec::new()))
+            }
+            _ => None,
+        };
+        #[cfg(test)]
+        if trace::capturing() {
+            staged = None;
+        }
         let (ready, prefetch) = if primed {
             // Recompute and compare every row in selection order, including
             // duplicates. Slot and position alone cannot authenticate a read.
@@ -608,6 +634,14 @@ impl Flash1017 {
                 &[][..],
                 Some(self.reader.prefetch_after_seed(hashes, first)?),
             )
+        } else if let Some((_, late)) = &mut staged {
+            // Layer-major order: the first table alone, then the second.
+            let cols = extra.engram.columns_per_layer();
+            let table = |t: usize| hashes.chunks_exact(cols).skip(t).step_by(2).flatten().copied();
+            late.extend(table(1));
+            (&[][..], Some(self.reader.prefetch_lead(&table(0).collect::<Vec<_>>())?))
+        } else if lanes.iter().all(|l| l.tokens.len() == 1) {
+            (&[][..], Some(self.reader.prefetch_decode(hashes)?))
         } else {
             (&[][..], Some(self.reader.prefetch_flash1017(hashes, total)?))
         };
@@ -712,7 +746,9 @@ impl Flash1017 {
                     prefetch.expect("packed decode starts a fresh gather"),
                     width,
                     &mut states,
+                    &mut first,
                     &mut prefix,
+                    &mut scratch,
                     bank.as_ref(),
                     self.glp.as_ref().map(steering::Hook::from_policy),
                 )?;
@@ -754,7 +790,7 @@ impl Flash1017 {
             }
             let (mut selected, mut pending) = match prefetch {
                 None => (ready, None),
-                Some(read) if encode_lead || verify_lead => (&[][..], Some(read)),
+                Some(read) if encode_lead || verify_lead || staged.is_some() => (&[][..], Some(read)),
                 Some(read) => (read.wait()?, None),
             };
             // Encode both Engram layers during the read. Their uploads must
@@ -777,7 +813,22 @@ impl Flash1017 {
             } else {
                 0
             };
+            let mut table = None;
             for layer in 0..cfg.layer_plans.len() {
+                if let Some((later, ids)) = &staged {
+                    let upload = |slot, rows: &[half::bf16]| {
+                        gather::gather_rows(device, None, total, width, slot, rows)
+                    };
+                    if layer == 1 {
+                        let read = pending.take().expect("first table");
+                        let (rows, next) = read.wait_then(ids, |rows| upload(0, rows))?;
+                        (table, pending) = (Some(rows), Some(next));
+                    } else if layer == *later {
+                        first = prefix.take();
+                        prefix = graph.submit_layer_prefix()?;
+                        table = Some(upload(1, pending.take().expect("second table").wait()?)?);
+                    }
+                }
                 if layer < sweep_layers {
                     graph.sweep_layer(
                         layer,
@@ -836,7 +887,9 @@ impl Flash1017 {
                             lane.append.storage(),
                             &mut lane.pass,
                             state.take().expect("embedded lane"),
-                            if late {
+                            if let Some(rows) = &table {
+                                LayerRows::Retained(rows)
+                            } else if late {
                                 LayerRows::Deferred(&mut bindings[lane.order])
                             } else if pending.is_some() {
                                 LayerRows::Ready(&[])
@@ -866,7 +919,7 @@ impl Flash1017 {
                         graph.device.prepare_pending_residency();
                     }
                     prefix = graph.submit_layer_prefix()?;
-                    if !late && !primed {
+                    if !late && !primed && staged.is_none() {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
                 } else if submit_verify && layer == 14 {
@@ -977,7 +1030,9 @@ impl Flash1017 {
                 }
             }
         }
-        if let Some(next) = next {
+        if writing {
+            self.alone.1 = scratch;
+        } else if let Some(next) = next {
             self.encode_scratch = Some(EncodeScratch {
                 next,
                 primed: prime,

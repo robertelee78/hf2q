@@ -150,11 +150,17 @@ def check(family, model, omp, out, work, options):
     with Server(model, work, out / 'server.log', options) as server:
         picture = None
         if family != 'deepseek41' or 'image' in (server.model_row.get('input_modalities') or []):
-            picture = request('/v1/chat/completions', {
+            reply = request('/v1/chat/completions', {
                 'model': server.model, 'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
                     {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
-                    {'type': 'text', 'text': IMAGE_PROMPT}]}]})['choices'][0]['message']['content']
-            require(picture.strip().lower() == IMAGE_EXPECTED, f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}')
+                    {'type': 'text', 'text': IMAGE_PROMPT}]}]})
+            # Kept whole: an empty answer is explained only by its thinking, stop reason and token count.
+            (out / 'picture.json').write_text(json.dumps(reply, indent=2) + '\n')
+            choice = reply['choices'][0]
+            picture = choice['message'].get('content') or ''
+            require(picture.strip().lower() == IMAGE_EXPECTED,
+                    f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}; stopped by {choice["finish_reason"]} '
+                    f'after {reply["usage"]["completion_tokens"]} tokens, see picture.json')
         client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone')
         with ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}')

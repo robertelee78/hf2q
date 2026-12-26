@@ -74,7 +74,7 @@ One integration owner serializes shared-schema changes across ADR-066/069/070. T
 
 ## Work decomposition
 
-For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I2, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
+For v0.1.40, every open story that changes runtime code (C3, G3-G6, S3, S4, V2, D3, D4, I1, I5) has ADR-069 A1 as a predecessor in addition to those listed in its own field. IDs are stable within source ADR-070. A predecessor is a task ID in this document unless it is marked cross-ADR. High means prerequisite/indispensable support; Medium means required optimization/qualification work, not optional scope. Each task requires independent review before its delivery boundary. B3's fixed acceptance record is consumed unchanged by later hardware tasks.
 
 ## A. Ordinary files
 
@@ -672,6 +672,32 @@ Tile buffers kept between prompts: every prompt made its tile buffers new, and a
 - Same results: 61 requests with a drafter (one agent, follow-ups, cancelled reads with the next prompt right behind, four agents with cancels among them, a picture between two texts) gave the same text and the same cached tokens in both builds. The 15 saved conversations before the first cancel had the same bytes. The same held with every buffer filled with NaN before each prompt that took the set, and with `--glp`. After cancels one build at times saves one or two conversations more. Their lengths, 934 and 890 tokens, are those of the two prompts cancelled last, just as their reading ended; whether such a prompt is saved depends on that moment.
 - Memory: the process keeps 1.44 GB more between prompts on this Mac with tiles of up to 2,048 tokens. This is the kept set: the memory map shows 78 more GPU regions, 1.43 GB together; the largest footprint rose by 0.3 GB, to 161.3 GB. Admission counts 2.16 GB for this set at the start, and did so before. On a Mac with less memory admission picks smaller tiles, and the set shrinks with them: it counts 1.16 GB at 1,024 tokens, 0.58 at 512 and 0.29 at 256.
 
+Experts of a prompt in taller tiles: the rows of a tile that chose the same expert were computed in tiles of up to 32 rows, so with 2,048 rows a SIMD group unpacked the same NVFP4 weights about four times. Now an expert's rows are cut into tall tiles of 33 to 64 rows and at most one short tile of up to 32. A threadgroup of four SIMD groups computes a tall tile: it unpacks each block of 64 by 64 weights once into threadgroup memory, and all four use it. Short tiles keep the kernels they had. No limit by prompt length is needed, because short prompts mostly give short tiles. The plane between the up and down products is now half instead of float. The new kernels have no branch around elements of a cooperative tensor: the version with one was 3% faster, but macOS 27.3 miscompiles that form.
+
+| One visit's experts alone, M5 Ultra, microseconds (gate and up + down) | before | after |
+|---|---:|---:|
+| 33 rows | 297 + 145 | 300 + 139 |
+| 128 rows | 390 + 195 | 413 + 169 |
+| 200 rows | 407 + 230 | 425 + 189 |
+| 400 rows | 611 + 315 | 569 + 259 |
+| 1,024 rows | 1,196 + 650 | 1,118 + 534 |
+| 2,048 rows | 2,136 + 1,174 | 1,987 + 920 |
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | after (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.246, 0.246 | 0.239, 0.238 |
+| 1,111 tokens | 0.256, 0.256 | 0.247, 0.248 |
+| 1,224 tokens | 0.271, 0.271 | 0.261, 0.263 |
+| 10,297 tokens | 1.91, 1.91 | 1.82, 1.83 |
+| 10,551 tokens | 1.95, 1.95 | 1.86, 1.85 |
+| 86,289 tokens | 20.24, 20.24 | 19.46, 19.44 |
+| 87,048 tokens | 20.57, 20.56 | 19.76, 19.76 |
+
+Main `56ca8a822` against this change; public NVFP4 file, drafting off, one read per figure, load average 2 to 3. An M5 Max was not timed.
+
+- Same results: in the stand-alone comparison every output bit was equal at all eleven row counts from 33 to 4,096. In the server, 61 requests with a drafter gave the same text and the same cached tokens, without and with `--glp`, and the 15 saved conversations before the first cancel had the same bytes. This was on macOS 27.2; the kernels were not yet run on macOS 27.3.
+- Memory: the largest footprint rose by about 0.1 GB.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
@@ -941,6 +967,8 @@ Cross-ADR predecessor: ADR-069 A1.
 
 Priority: High.
 
+Scheduled release: v0.1.41 (owner decision 2026-12-25). It lands with the contrast calibration of ADR-071 (C11). In v0.1.40, Inkling runs published GLP files with `--glp`. The proof is a complete real run: calibrate, `serve --glp`, omp. The 100 judged pairs are required only for a file that hf2q publishes or uses as a default.
+
 Delivery boundary: Owned calibration/export and independently judged steering quality/performance verdicts integrated.
 
 ### I3. Inkling graft producer and visit/site schema
@@ -1017,7 +1045,7 @@ Validation: Independent consumer replay of raw requests/responses/SSE and task o
 
 Ownership: hf2q independent agentic acceptance owner; integration owner schedules model windows.
 
-Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I2, I5; cross-ADR predecessor ADR-066 R13.
+Predecessors: A1, A2, C3, G3, G4, G5, G6, S3, S4, V2, D3, D4, I5; cross-ADR predecessor ADR-066 R13.
 
 Priority: High.
 

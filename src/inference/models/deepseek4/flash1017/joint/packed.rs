@@ -36,7 +36,9 @@ impl<'a> Encode<'a, '_> {
         prefetch: EngramPrefetch<'_>,
         width: usize,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
+        first: &mut Option<mlx_native::CommandEncoder>,
         prefix: &mut Option<mlx_native::CommandEncoder>,
+        scratch: &mut MlxBufferPool,
         bank: Option<&draft::PackedTaps>,
         glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
@@ -53,9 +55,8 @@ impl<'a> Encode<'a, '_> {
         // Physical slot order is also the Engram gather order. Undo the
         // permutation only when publishing the logits to the caller.
         let batch = self.pack_lanes(lanes)?;
-        let mut scratch = MlxBufferPool::new();
         for layer in 0..self.cfg.layer_plans.len() {
-            let _layer = LayerScratch::enter(&mut scratch);
+            let _layer = LayerScratch::enter(scratch);
             self.packed_layer(
                 layer,
                 lanes,
@@ -67,6 +68,10 @@ impl<'a> Encode<'a, '_> {
                 glp,
             )?;
             if let Some(read) = pending.take() {
+                // The GPU computes layer zero while storage reads.
+                if super::super::super::submission::retained_reference_pipeline_enabled() {
+                    *first = self.submit_layer_prefix()?;
+                }
                 selected = read.wait()?;
                 #[cfg(test)]
                 PACKED_LEADS.set(PACKED_LEADS.get() + 1);
