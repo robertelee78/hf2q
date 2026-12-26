@@ -377,31 +377,47 @@ impl<'a> Target<'a> {
     }
 
     fn embedding(&self, token: usize) -> Result<Vec<f32>> {
-        let width = self.bank.shared.width();
-        let embedding = if let Some(matrix) = self.bank.shared.matrices.get("token_embd.weight") {
-            matrix.row(token)?
-        } else {
-            let start = token * width;
-            let table = self
-                .bank
-                .shared
-                .get("token_embd.weight")?
-                .as_slice::<bf16>()?;
-            table[start..start + width]
-                .iter()
-                .map(|v| v.to_f32())
-                .collect()
-        };
-        let mut live = rms(&embedding);
-        for (x, g) in live.iter_mut().zip(
-            self.bank
-                .shared
-                .get("token_embd_norm.weight")?
-                .as_slice::<bf16>()?,
-        ) {
-            *x = bf(*x * g.to_f32());
-        }
+        let mut live = vec![0.; self.bank.shared.width()];
+        self.embeddings(&[token as u32], &mut live)?;
         Ok(live)
+    }
+
+    /// The normalized embeddings of `tokens`, one after the other. The GPU
+    /// waits for those of a tile, so all cores share them.
+    fn embeddings(&self, tokens: &[u32], live: &mut [f32]) -> Result<()> {
+        use rayon::prelude::*;
+        let shared = &self.bank.shared;
+        let width = shared.width();
+        ensure!(
+            live.len() == tokens.len() * width,
+            "invalid Inkling embedding rows"
+        );
+        let packed = shared.matrices.get("token_embd.weight");
+        let packed = packed.map(load::public::Matrix::table).transpose()?;
+        let plain = match packed {
+            Some(_) => &[][..],
+            None => shared.get("token_embd.weight")?.as_slice::<bf16>()?,
+        };
+        let gains = shared.get("token_embd_norm.weight")?.as_slice::<bf16>()?;
+        let embed = |(&token, live): (&u32, &mut [f32])| -> Result<()> {
+            let token = token as usize;
+            let row = match &packed {
+                Some(table) => table.row(token)?,
+                None => {
+                    let row = &plain[token * width..(token + 1) * width];
+                    row.iter().map(|v| v.to_f32()).collect()
+                }
+            };
+            for ((live, x), gain) in live.iter_mut().zip(normalized_values(&row)).zip(gains) {
+                *live = bf(x * gain.to_f32());
+            }
+            Ok(())
+        };
+        if tokens.len() < 32 {
+            return tokens.iter().zip(live.chunks_mut(width)).try_for_each(embed);
+        }
+        let rows = tokens.par_iter().zip(live.par_chunks_mut(width));
+        rows.with_min_len(16).try_for_each(embed)
     }
 }
 
