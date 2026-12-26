@@ -14,6 +14,9 @@ pub(crate) struct Store {
     _lease: File,
     budget: u64,
     entries: Vec<Entry>,
+    /// False on a disk that stores no permissions, where a saved prompt cannot
+    /// be made owner-only and its mode says nothing.
+    private: bool,
 }
 
 struct Entry {
@@ -33,7 +36,10 @@ fn namespace(schedule: Schedule, key: &Key) -> [u8; 32] {
 }
 
 impl Entry {
-    fn read(path: PathBuf) -> Result<Option<Self>> {
+    /// `private` is false on a disk that stores no permissions, where every
+    /// file reads as world-accessible however it was created; the caller has
+    /// already told the user what that means for the whole directory.
+    fn read(path: PathBuf, private: bool) -> Result<Option<Self>> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return Ok(None);
         };
@@ -61,7 +67,7 @@ impl Entry {
         ensure!(
             meta.is_file()
                 && meta.nlink() == 1
-                && meta.mode() & 0o077 == 0
+                && (!private || meta.mode() & 0o077 == 0)
                 && meta.uid() == rustix::process::geteuid().as_raw(),
             "unsafe Flash prompt image"
         );
@@ -87,16 +93,35 @@ impl Store {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(&root)?;
-        let meta = dir.metadata()?;
         ensure!(
-            meta.mode() & 0o077 == 0 && meta.uid() == rustix::process::geteuid().as_raw(),
+            dir.metadata()?.uid() == rustix::process::geteuid().as_raw(),
+            "Flash prompt directory must belong to the server user"
+        );
+        // A directory that others can open is refused where the disk keeps
+        // permissions, as before: what is in it may not be hf2q's.
+        ensure!(
+            !crate::core::mode_support::others_can_read(&dir, dir.metadata()?.mode()),
             "Flash prompt directory must be private to the server user"
         );
+        // exFAT and FAT32 store no permissions, so the mode cannot be made
+        // private there. That is said once and does not stop serving.
+        let privacy = crate::core::mode_support::make_private(&dir, 0o700)
+            .context("cannot make the Flash prompt directory private")?;
+        // Whether the images are checked for a private mode is a question about
+        // the disk's bits, not about the warning: a mount hf2q could not read
+        // warns, but its modes are still worth checking if it keeps them.
+        let private = dir.metadata()?.mode() & 0o077 == 0;
+        if privacy != crate::core::mode_support::Privacy::Private {
+            eprintln!(
+                "{}",
+                crate::core::mode_support::not_private_notice(&root, "Saved prompts")
+            );
+        }
         flock(&dir, FlockOperation::NonBlockingLockExclusive)
             .context("Flash prompt directory is already in use")?;
         let mut entries = Vec::new();
         for file in fs::read_dir(&root)? {
-            if let Some(entry) = Entry::read(file?.path())? {
+            if let Some(entry) = Entry::read(file?.path(), private)? {
                 entries.push(entry);
             }
         }
@@ -106,6 +131,7 @@ impl Store {
             _lease: dir,
             budget,
             entries,
+            private,
         };
         store.trim()?;
         Ok(store)
@@ -192,7 +218,7 @@ impl Store {
         );
         let path = self.root.join(name);
         super::persist(cache, &path, turn, schedule, self.budget)?;
-        let entry = Entry::read(path)?.context("missing published Flash prompt")?;
+        let entry = Entry::read(path, self.private)?.context("missing published Flash prompt")?;
         self.entries.retain(|e| e.path != entry.path);
         let at = self.entries.partition_point(|e| e.len < tokens.len());
         self.entries.insert(at, entry);

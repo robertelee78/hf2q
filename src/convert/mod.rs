@@ -22,6 +22,7 @@
 pub mod arch;
 pub mod cli_driver;
 mod evidence_source;
+pub(crate) mod imatrix_out;
 pub mod model_card;
 pub mod orchestrator;
 pub mod quant_selector;

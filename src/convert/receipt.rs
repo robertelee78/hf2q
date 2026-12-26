@@ -657,10 +657,11 @@ pub fn promote_success_receipt(
     no_clobber: bool,
 ) -> Result<PathBuf, ReceiptError> {
     if no_clobber {
-        prepared
-            .temporary
-            .persist_noclobber(&prepared.path)
-            .map_err(|error| error.error)?;
+        crate::core::no_replace::persist_no_replace(
+            prepared.temporary.into_temp_path(),
+            &prepared.path,
+        )
+        .map_err(|error| error.error)?;
     } else {
         prepared
             .temporary
@@ -674,9 +675,7 @@ pub(crate) fn stage_success_receipt(
     prepared: PreparedSuccessReceipt,
     staging: &Path,
 ) -> Result<(), ReceiptError> {
-    prepared
-        .temporary
-        .persist_noclobber(staging)
+    crate::core::no_replace::persist_no_replace(prepared.temporary.into_temp_path(), staging)
         .map_err(|error| error.error)?;
     Ok(())
 }

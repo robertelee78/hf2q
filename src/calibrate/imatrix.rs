@@ -166,11 +166,9 @@ pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
         }),
     )?;
     receipt.as_file().sync_all()?;
-    receipt
-        .persist_noclobber(&report)
+    crate::core::no_replace::persist_no_replace(receipt.into_temp_path(), &report)
         .with_context(|| format!("publish {}", report.display()))?;
-    staged
-        .persist_noclobber(out)
+    crate::core::no_replace::persist_no_replace(staged.into_temp_path(), out)
         .with_context(|| format!("publish {}", out.display()))?;
     eprintln!("[imatrix] {} sha256={sha}", out.display());
     Ok(())

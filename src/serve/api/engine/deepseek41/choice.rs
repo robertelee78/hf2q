@@ -1,11 +1,17 @@
 //! Alternate one drained prefill slice with bounded decoder work. Oldest
 //! first is admission order, never the order of reusable physical slots. A
-//! short prompt may go ahead of longer ones at a bounded rate.
+//! short prompt may go ahead of longer ones at a bounded rate. Short prompts
+//! are read whole and one by one: together they take as long, and then every
+//! one of them waits for all.
 use super::*;
 
 /// A prompt with at most this many unread tokens may pass longer ones, once
 /// for each long span that finishes. Neither side can starve the other.
 pub(super) const SHORT: usize = 2048;
+
+/// Running agents write again once this many tokens of undivided prompts were
+/// read.
+pub(super) const PAUSE: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Turn {
@@ -28,14 +34,12 @@ impl Turn {
 struct Queue {
     head: Option<(u64, usize)>,
     live: usize,
-    long: bool,
     vision: bool,
     parked: bool,
 }
 
 impl Queue {
-    fn offer(&mut self, index: usize, order: u64, uncached: usize, parked: bool) {
-        self.long |= uncached >= 512;
+    fn offer(&mut self, index: usize, order: u64, parked: bool) {
         self.parked |= parked;
         if self.head.is_none_or(|(old, _)| order < old) {
             self.head = Some((order, index));
@@ -47,7 +51,7 @@ impl Queue {
         let Some((_, oldest)) = self.head else {
             return Turn::Joint;
         };
-        if !self.parked && (!self.long || self.vision) {
+        if !self.parked && self.vision {
             return Turn::Joint;
         }
         if self.live > 0 && turns > 0 {
@@ -110,16 +114,22 @@ impl Worker {
             if slot.token.is_some() {
                 q.live += 1;
             } else {
-                q.offer(
-                    i,
-                    slot.arrival,
-                    slot.prompt.tokens().len() - slot.pending.cached_tokens,
-                    slot.prompt.parked(),
-                );
+                q.offer(i, slot.arrival, slot.prompt.parked());
             }
+        }
+        // The small rest of an undivided prompt that was just read goes first.
+        let next = q.head.and_then(|(_, i)| self.slots[i].as_ref());
+        if self.read > 0
+            && next.is_some_and(|s| {
+                let at = s.pending.cursor();
+                at > s.pending.cached_tokens && s.prompt.tokens().len() - at < PAUSE
+            })
+        {
+            self.owed = 0;
         }
         let turn = q.pick(&mut self.owed);
         let Turn::Prompt { index, live } = turn else {
+            self.read = 0;
             return turn;
         };
         let prompt = |i: usize| self.slots[i].as_ref().map(|s| &s.prompt);
@@ -133,6 +143,7 @@ impl Worker {
         }
         if live > 0 {
             self.owed = 0;
+            self.read = 0;
             return Turn::Decode;
         }
         turn
@@ -155,37 +166,35 @@ mod tests {
                 live: 1,
                 ..Queue::default()
             };
-            q.offer(0, 9, 8192, false);
-            q.offer(3, 7, 8192, false);
+            q.offer(0, 9, false);
+            q.offer(3, 7, false);
             assert_eq!(q.pick(&mut owed), expected);
         }
         let mut q = Queue {
             vision: true,
             ..Queue::default()
         };
-        q.offer(3, 7, 8192, true);
-        q.offer(1, 10, 19, false);
+        q.offer(3, 7, true);
+        q.offer(1, 10, false);
         assert_eq!(q.pick(&mut owed), Turn::Prompt { index: 3, live: 0 });
     }
 
     #[test]
-    fn no_debt_after_cancel_and_no_new_interleave_for_mixed_vision_or_small_suffixes() {
+    fn no_debt_after_cancel_and_no_new_interleave_for_mixed_vision() {
         let mut owed = 1;
-        for (vision, rows) in [(true, 8192), (false, 511)] {
-            let mut q = Queue {
-                vision,
-                live: 1,
-                ..Queue::default()
-            };
-            q.offer(1, 3, rows, false);
-            assert_eq!(q.pick(&mut owed), Turn::Joint);
-            assert_eq!(owed, 0);
-        }
+        let mut q = Queue {
+            vision: true,
+            live: 1,
+            ..Queue::default()
+        };
+        q.offer(1, 3, false);
+        assert_eq!(q.pick(&mut owed), Turn::Joint);
+        assert_eq!(owed, 0);
         let mut q = Queue {
             live: 1,
             ..Queue::default()
         };
-        q.offer(1, 4, 512, false);
+        q.offer(1, 4, false);
         assert_eq!(q.pick(&mut owed), Turn::Prompt { index: 1, live: 1 });
         assert_eq!(
             Queue {

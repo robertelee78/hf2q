@@ -181,9 +181,9 @@ pub(crate) fn run(cfg: &CalibrateConfig, model: &mut dyn Layered, target: &Targe
     });
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer_pretty(file.as_file_mut(), &facts)?;
-    file.persist_noclobber(&report)
+    crate::core::no_replace::persist_no_replace(file.into_temp_path(), &report)
         .with_context(|| format!("write {}", report.display()))?;
-    if let Err(error) = staged.persist_noclobber(&cfg.out) {
+    if let Err(error) = crate::core::no_replace::persist_no_replace(staged, &cfg.out) {
         let _ = std::fs::remove_file(&report);
         return Err(error).with_context(|| format!("write {}", cfg.out.display()));
     }

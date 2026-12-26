@@ -26,9 +26,16 @@ pub(super) struct Destination {
 }
 
 fn private(directory: &Directory) -> Result<()> {
+    // The mode is checked, never changed: the identity captured above would go
+    // stale and later validation compares it. A disk that keeps no permissions,
+    // or a mount with ownership ignored, reports a mode hf2q cannot influence,
+    // and refusing there would make a cache on such a disk unusable while
+    // protecting nothing. Where the disk does enforce ownership, anything
+    // another user could read is still refused.
     anyhow::ensure!(
-        directory.identity.mode & 0o7777 == 0o700,
-        "managed set directory must be owned and private (0700)"
+        !crate::core::mode_support::others_can_read(&directory.file, directory.identity.mode),
+        "managed set directory {} can be read by the other users of this Mac",
+        directory.path.display()
     );
     Ok(())
 }

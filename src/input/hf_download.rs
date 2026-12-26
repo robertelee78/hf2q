@@ -361,6 +361,9 @@ impl PreparedNativePlanningSource {
 /// Build a private sparse, metadata-only view of one exact native source.
 /// Every byte present in the sparse weights came from an identity-bound Hub
 /// range response; tensor payload pages are holes and are never requested.
+/// It lies in the system's temporary directory, not in the Hub cache: the cache
+/// may be on exFAT, which has neither holes nor hard links, so the view would
+/// take the size of the whole model there. The metadata files are small copies.
 pub(crate) fn prepare_native_planning_source(
     reference: HfModelReference,
 ) -> Result<PreparedNativePlanningSource, DownloadError> {
@@ -368,7 +371,8 @@ pub(crate) fn prepare_native_planning_source(
     let cache_dir = resolve_hf_cache_dir();
     let workspace = tempfile::Builder::new()
         .prefix("hf2q-native-plan-")
-        .tempdir_in(&cache_dir)
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
         .map_err(download_failed)?;
     let model_dir = workspace.path().join("source");
     fs::create_dir(&model_dir).map_err(download_failed)?;
@@ -400,7 +404,7 @@ pub(crate) fn prepare_native_planning_source(
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(download_failed)?;
         }
-        fs::hard_link(&blob, &destination).map_err(download_failed)?;
+        fs::copy(&blob, &destination).map_err(download_failed)?;
         verify_shard(
             &source_plan.repository,
             &source_plan.revision,
