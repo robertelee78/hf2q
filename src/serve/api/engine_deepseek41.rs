@@ -251,6 +251,11 @@ impl Deepseek41LoadedModel {
         ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
+        // Prompt buffers are freed while commands that read them still wait.
+        ensure!(
+            !mlx_native::command_buffer_uses_unretained_references(),
+            "MLX_UNRETAINED_REFS=1 is not supported for DeepSeek V4.1 Flash; remove it from the environment"
+        );
         let model_id = gguf
             .metadata_string("general.name")
             .filter(|name| name.to_ascii_lowercase().contains("deepseek"))

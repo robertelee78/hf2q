@@ -149,10 +149,7 @@ impl Flash1017 {
     }
 
     fn can_interleave(&self) -> bool {
-        // A slice frees buffers that its commands still read.
-        self.grouped_encode_enabled()
-            && self.identity.graft_sha256.is_none()
-            && super::super::super::submission::retained_reference_pipeline_enabled()
+        self.grouped_encode_enabled() && self.identity.graft_sha256.is_none()
     }
 
     /// The width of the next piece if it can stop between layers: 2048 rows
