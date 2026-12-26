@@ -42,8 +42,18 @@ pub(super) fn mark_request(
         match &mut message.content {
             Some(MessageContent::Text(text)) => marker.mark(text, keep),
             Some(MessageContent::Parts(parts)) => {
-                if !template.is_empty() {
-                    // A template gets the parts as one text; a token may span two.
+                let texts = || {
+                    parts.iter().filter_map(|part| match part {
+                        ContentPart::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                };
+                // The parts are printed as one text (only Flash-0731 keeps those
+                // of a tool result apart), so a token may span two of them.
+                let one_text = !template.is_empty() || message.role != "tool";
+                if one_text
+                    && marker.found(&texts().collect::<String>()) > texts().map(|text| marker.found(text)).sum()
+                {
                     parts.dedup_by(|next, text| match (next, text) {
                         (ContentPart::Text { text: next }, ContentPart::Text { text }) => {
                             text.push_str(next);
@@ -60,6 +70,8 @@ pub(super) fn mark_request(
             }
             None => {}
         }
+        // Gemma prints the role as it is.
+        marker.mark(&mut message.role, &none);
         for text in message.reasoning_content.iter_mut().chain(&mut message.name) {
             marker.mark(text, &none);
         }
@@ -111,22 +123,31 @@ fn mark_json(marker: &Marker<'_>, value: &mut Value) {
 /// Says so when the template printed fewer marks than it was given: it left a
 /// text out, or changed it so that the token cannot be put back.
 pub(super) fn check_rendered(messages: &[ChatMessage], tools: Option<&[Tool]>, rendered: &str) {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += count(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+    let of = |text: &str| count(text.as_bytes());
+    let mut given = 0;
+    for message in messages {
+        given += match &message.content {
+            Some(MessageContent::Text(text)) => of(text),
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => of(text),
+                    _ => 0,
+                })
+                .sum(),
+            None => 0,
+        };
+        given += message.reasoning_content.as_deref().map_or(0, of);
+        for call in message.tool_calls.iter().flatten() {
+            given += of(&call.function.name) + of(&call.function.arguments);
         }
     }
-    let mut given = Count(0);
-    if serde_json::to_writer(&mut given, &(messages, tools)).is_err() || given.0 == 0 {
-        return;
+    for Tool { function, .. } in tools.into_iter().flatten() {
+        given += of(&function.name) + function.description.as_deref().map_or(0, of);
+        given += function.parameters.as_ref().map_or(0, |parameters| of(&parameters.to_string()));
     }
-    let printed = count(rendered.as_bytes());
-    if printed < given.0 {
-        tracing::warn!(given = given.0, printed, "the chat template left out text with written control tokens, or changed it");
+    let printed = of(rendered);
+    if printed < given {
+        tracing::warn!(given, printed, "the chat template left out text with written control tokens, or changed it");
     }
 }

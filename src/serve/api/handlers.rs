@@ -1995,7 +1995,7 @@ where
         vision_family,
         per_row_floats,
         qwen3vl_image_grids,
-    ) = prepare_vision_context(&marked_messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
+    ) = prepare_vision_context(marked_messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
     frontend_timing.record(FrontendSpan::Vision, span);
 
     // ADR-053: `--gcd` injects the GCD grammar into requests that do not
@@ -2508,7 +2508,7 @@ where
         )
         .into_response());
     }
-    let tool_argument_wire_kinds = match (engine.registration(), req_tools) {
+    let tool_argument_wire_kinds = match (engine.registration(), req_tools.and(req.tools.as_deref())) {
         (Some(registration), Some(tools)) if registration.family == "qwen35" => {
             match registry::qwen35_tool_argument_wire_kinds(tools) {
                 Ok(kinds) => Some(std::sync::Arc::new(kinds)),
@@ -4167,16 +4167,16 @@ type PreparedVisionContext = (
 );
 
 async fn prepare_vision_context(
-    messages: &[super::schema::ChatMessage],
+    messages: Vec<super::schema::ChatMessage>,
     mmproj: Option<&super::state::LoadedMmproj>,
     engine: &Engine,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::result::Result<PreparedVisionContext, Response> {
     if engine.info().arch_family == crate::serve::load_info::ArchFamily::Deepseek41
-        || !chat_messages_have_images(messages)
+        || !chat_messages_have_images(&messages)
     {
         return Ok((
-            messages.to_vec(),
+            messages,
             Vec::new(),
             Vec::new(),
             None,
@@ -4213,7 +4213,6 @@ async fn prepare_vision_context(
         .into_response());
     }
 
-    let messages = messages.to_vec();
     let worker_messages = messages.clone();
     let hidden_size = engine.hidden_size();
     let worker_cancellation = cancellation.clone();

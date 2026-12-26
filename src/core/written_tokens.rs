@@ -48,6 +48,11 @@ impl<'a> Marker<'a> {
         Ok(Self { spellings, search: Regex::new(&search)? })
     }
 
+    /// How many control tokens `text` spells.
+    pub fn found(&self, text: &str) -> usize {
+        self.search.find_iter(text).count()
+    }
+
     /// Marks every control token in `text` for which `keep` is false.
     pub fn mark(&self, text: &mut String, keep: &dyn Fn(&str) -> bool) {
         let own = self.spellings.len();
@@ -79,13 +84,31 @@ pub fn count(bytes: &[u8]) -> usize {
     bytes.iter().filter(|b| **b == 0xF3).count()
 }
 
+/// Puts the spelled control tokens back in place of their marks.
+fn restore(spellings: &[&str], text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match index(c) {
+            Some(i) if i < spellings.len() => plain.push_str(spellings[i]),
+            Some(i) if i == spellings.len() => plain.extend(chars.next()),
+            _ => plain.push(c),
+        }
+    }
+    plain
+}
+
+/// A rendered prompt as a reader should see it.
+pub fn plain(tokenizer: &Tokenizer, rendered: &str) -> String {
+    restore(&spellings(tokenizer), rendered)
+}
+
 /// Tokenizes a rendered prompt. The template's control tokens become control
 /// tokens, the marked ones plain text. Without a mark this is `encode`.
 pub fn encode(tokenizer: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
     let failed = |error| anyhow!("tokenization failed: {error}");
     let spellings = spellings(tokenizer);
-    let marked = |c: char| index(c).filter(|i| *i <= spellings.len());
-    if !rendered.contains(|c| marked(c).is_some()) {
+    if !rendered.contains(|c| index(c).is_some_and(|i| i <= spellings.len())) {
         return Ok(tokenizer.encode(rendered, false).map_err(failed)?.get_ids().to_vec());
     }
     let mut ids = Vec::new();
@@ -95,17 +118,8 @@ pub fn encode(tokenizer: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
             ids.extend(control.iter().map(|token| token.id));
             continue;
         }
-        let mut text = String::with_capacity(end - start);
-        let mut chars = rendered[start..end].chars();
-        while let Some(c) = chars.next() {
-            match marked(c) {
-                Some(i) if i < spellings.len() => text.push_str(spellings[i]),
-                Some(_) => text.extend(chars.next()),
-                None => text.push(c),
-            }
-        }
         // The same steps as `encode`, without the search for control tokens.
-        let mut text = NormalizedString::from(text);
+        let mut text = NormalizedString::from(restore(&spellings, &rendered[start..end]));
         if let Some(normalizer) = tokenizer.get_normalizer() {
             normalizer.normalize(&mut text).map_err(failed)?;
         }
