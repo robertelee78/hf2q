@@ -139,7 +139,8 @@ inline bool it_open(device const uint *tiles, device const uint *lists, uint ind
 
 // The activation for half of the picks and 32 hidden units, from the products of
 // gate and up. Its caps keep the values under 100, and the down product takes
-// them as half in any case. False if one was not finite.
+// them as half in any case. So the products need none of `ip_mul`'s care for
+// tiny results: as half they are zero either way. False if one was not finite.
 inline bool it_activate(threadgroup const float4 *gates, threadgroup const float4 *ups, const bool second,
         thread const it_tile &tile, const int unit, device half *mid, const ushort lane) {
     bool good = true;
@@ -149,7 +150,8 @@ inline bool it_activate(threadgroup const float4 *gates, threadgroup const float
         const float4 gs = gates[i], us = ups[i];
         float4 value;
         IP_UNROLL (short j = 0; j < 4; ++j) {
-            value[j] = ip_mul(ip_mul(ip_cap(gs[j], 4), ip_sigmoid(gs[j])), ip_cap(us[j], 25));
+            value[j] = precise::tanh(gs[j] * 0.25f) * 4.0f * ip_sigmoid(gs[j])
+                * (precise::tanh(precise::divide(us[j], 25.0f)) * 25.0f);
             if (!isfinite(gs[j]) || !isfinite(us[j]) || !isfinite(value[j])) { good = false; value[j] = 0; }
         }
         *(device half4 *)(mid + ulong(tile.at[r]) * IP_H + unit + square * 16 + it_column(lane)) = half4(value);
