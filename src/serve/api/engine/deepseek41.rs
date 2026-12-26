@@ -381,7 +381,8 @@ impl Worker {
                     .cohort
                     .advance(idx, &mut slot.pending)
                     .map_err(SlotAwareGpuFatal::invariant)?;
-                if sizes[idx] > choice::SHORT {
+                // Zero is a short prompt that passed; any other piece lets the next one pass.
+                if slot.arrival > 0 {
                     self.passed = false;
                 }
                 self.scheduler
