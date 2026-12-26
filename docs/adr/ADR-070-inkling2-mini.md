@@ -780,6 +780,24 @@ Main `9d2e5615e` against this change; public NVFP4 file, no drafter, one read pe
 - To compare the other order of adding, the two 24K texts were also read in tiles of 700, 900, 950, 1,000 and 1,001 rows (512 positions each). The mean KL against llama.cpp over the five was 0.00331 before and 0.00333 now for code (95% interval of the difference -0.0003 to 0.0004), and 0.00326 and 0.00385 for prose (-0.00004 to 0.0016). The prose difference is one position in one of the five reads: token 20,448 with a KL of 1.12 in tiles of 1,000, which puts that read at 0.0057, above the limit of 0.005. It is the position that also jumped with earlier kernels (1.047 and 1.686, above) and reacts to tiny changes; in the other four reads it stays at or below 0.016. The server reads a new text in tiles of 1,024, not of 1,000.
 - In a stand-alone comparison with macOS 27.2.1 on the M5 Ultra, 7,740 outputs of each form in 14 cases had the bits of the kernels before, or, where the order differs, agreed among themselves.
 
+Projections of a prompt tile as BF16: every step of a tile rounds the attention projections to BF16 when it reads them, so storing them as F32 only moved more memory. If all projections of a visit are Q8_0, the raw query, relative, sink, gate, key, value and dynamic taps, the gated output and the attention output are now stored as BF16. `planes.metal` has the steps between the products for this storage: queries, keys and values, the residual with its convolution, and what a tile leaves in the caches. Their arithmetic and roundings are those of the kernels of mlx-native that they replace. A global visit no longer copies its keys and values into the cache a second time. The kernel that writes a value now also tests that it is finite, which replaces two passes over the planes. Only the attention does not: a test at its end made a local visit about a fifth slower, and the projection that reads its output reports a value that is not finite, since such an input makes its whole row so. A file with other projections, such as Q4_K_M, and tiles of fewer than 28 rows keep the F32 route; so does writing.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.236 | 0.227, 0.229 |
+| 1,111 tokens | 0.245, 0.244 | 0.236, 0.236 |
+| 1,224 tokens | 0.261, 0.262 | 0.251, 0.251 |
+| 10,297 tokens | 1.766, 1.758 | 1.666, 1.675 |
+| 10,551 tokens | 1.792, 1.795 | 1.695, 1.696 |
+| 86,289 tokens | 17.57, 17.56 | 16.80, 16.79 |
+| 87,048 tokens | 17.99, 17.96 | 17.19, 17.19 |
+
+The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. About 3 to 5% at every length.
+
+- Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file (one and four agents, follow-ups, cancelled reads, a picture) gave the same text, and with the public file the 15 conversations saved before the first cancel had the same bytes.
+- 24 copies of the public file with one damaged weight each were all refused, as before.
+- Each new kernel alone, against the one it replaces: at least 21,600 outputs of each attention and projection kernel and 1,200 of each of the other steps, on the M5 Ultra with macOS 27.2.1, all with the bits of the old kernel rounded to BF16, or its own bits for what was BF16 before. The run on an M5 Max with macOS 27.3 is still to come.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.

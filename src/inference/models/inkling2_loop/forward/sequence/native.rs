@@ -14,6 +14,85 @@ impl Slot {
 }
 
 impl Half<'_> {
+    fn planes(&self) -> planes::Visit<'_> {
+        planes::Visit {
+            start: self.cursor,
+            rows: self.row.q.shape()[0],
+            global: matches!(self.mode, state::Attention::Global { .. }),
+            cache: self.cache(),
+        }
+    }
+
+    // Attention from projections stored as BF16.
+    fn narrow_attention(
+        &self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut mlx_native::CommandEncoder,
+        w: &Weights,
+        status: &MlxBuffer,
+    ) -> Result<()> {
+        let row = &self.row;
+        let of = planes::narrow;
+        let [q, rel, sink, gate, gated] = [
+            of(&row.q)?,
+            of(&row.rel)?,
+            of(&row.sink)?,
+            of(&row.gate)?,
+            of(&row.gated)?,
+        ];
+        let [k, v, ..] = row.raw()?;
+        let dynamic = match &row.dynamic {
+            Some([k, v]) => Some([of(k)?, of(v)?]),
+            None => None,
+        };
+        let visit = self.planes();
+        let inputs = planes::Inputs {
+            q: &q,
+            rel: &rel,
+            k: &k,
+            v: &v,
+            dynamic: dynamic.as_ref().map(<[MlxBuffer; 2]>::each_ref),
+            scales: [w.get("attn_q_clip.scale")?, w.get("attn_rel_clip.scale")?],
+            taps: self.kv_taps(w)?,
+            out: [&row.query, &row.relative, &row.key, &row.value],
+        };
+        visit.inputs(e, r, d, &inputs, status)?;
+        let table = w.get("attn_rel_logits.weight")?;
+        self.wide_attention(d, r, e, table, [&sink, &gate, &gated])
+    }
+
+    fn wide_attention(
+        &self,
+        d: &MlxDevice,
+        r: &mut KernelRegistry,
+        e: &mut mlx_native::CommandEncoder,
+        table: &MlxBuffer,
+        [sink, gate, gated]: [&MlxBuffer; 3],
+    ) -> Result<()> {
+        let row = &self.row;
+        let history = wide::History {
+            start: self.cursor.try_into()?,
+            rows: row.q.shape()[0].try_into()?,
+            capacity: self.capacity().try_into()?,
+            skip: row.skip as u32,
+        };
+        let global = matches!(self.mode, state::Attention::Global { .. });
+        let buffers = [
+            &row.query,
+            &row.relative,
+            table,
+            sink,
+            gate,
+            &self.keys,
+            &self.values,
+            &row.key,
+            &row.value,
+            gated,
+        ];
+        wide::attention(e, r, d, history, global, &buffers)
+    }
+
     pub(super) fn encode_attention(
         &mut self,
         d: &MlxDevice,
@@ -21,6 +100,7 @@ impl Half<'_> {
         e: &mut mlx_native::CommandEncoder,
         w: &Weights,
         batch: state::Batch,
+        status: &MlxBuffer,
     ) -> Result<()> {
         let scratch_shape = (!self.row.wide)
             .then(|| batch.attention_scratch_shape())
@@ -29,6 +109,9 @@ impl Half<'_> {
             if self.row.scratch.as_ref().is_none_or(|x| x.shape() != shape) {
                 self.row.scratch = Some(alloc(d, DType::F32, &shape)?);
             }
+        }
+        if self.row.narrow {
+            return self.narrow_attention(d, r, e, w, status);
         }
         let row = &self.row;
         let [kt, vt] = self.kv_taps(w)?;
@@ -52,27 +135,9 @@ impl Half<'_> {
             &row.value,
         )?;
         if row.wide {
-            let history = wide::History {
-                start: self.cursor.try_into()?,
-                rows: row.q.shape()[0].try_into()?,
-                capacity: self.capacity().try_into()?,
-                skip: row.skip as u32,
-            };
-            let global = matches!(self.mode, state::Attention::Global { .. });
-            let buffers = [
-                &row.query,
-                &row.relative,
-                w.get("attn_rel_logits.weight")?,
-                &row.sink,
-                &row.gate,
-                &self.keys,
-                &self.values,
-                &row.key,
-                &row.value,
-                &row.gated,
-            ];
-            wide::attention(e, r, d, history, global, &buffers)?;
-            return Ok(());
+            let table = w.get("attn_rel_logits.weight")?;
+            let planes = [&row.sink, &row.gate, &row.gated];
+            return self.wide_attention(d, r, e, table, planes);
         }
         batch.dispatch_attention(
             e,
@@ -96,22 +161,22 @@ impl Half<'_> {
 
     pub(super) fn encode_gated(
         &mut self,
-        o: &Ops<'_>,
+        o: &mut Ops<'_>,
         w: &Weights,
         gates: &[depth::Gate],
         cmd: &mut mlx_native::CommandEncoder,
         batch: state::Batch,
     ) -> Result<()> {
         let d = o.device;
+        let status = o.scratch.status();
         let mut registry = o.registry.borrow_mut();
         let streams = std::array::from_fn(|i| &gates.get(i).unwrap_or(&gates[0]).result);
-        self.row.project_inputs(d, &mut registry, cmd, w, streams)?;
-        self.encode_attention(d, &mut registry, cmd, w, batch)?;
+        self.row.project_inputs(d, &mut registry, cmd, w, streams, status)?;
+        self.encode_attention(d, &mut registry, cmd, w, batch, status)?;
         Ok(())
     }
-    // A single shared scan pays for the dispatch only on longer prompts.
     fn device_attention_check(&self) -> bool {
-        self.row.q.shape()[0] >= 28
+        self.row.device_check()
     }
     fn project_output(
         &self,
@@ -119,13 +184,18 @@ impl Half<'_> {
         r: &mut KernelRegistry,
         e: &mut mlx_native::CommandEncoder,
         w: &Weights,
+        status: &MlxBuffer,
     ) -> Result<()> {
         let row = &self.row;
         let rows = row.gated.shape()[0];
         let gated = row
             .gated
             .with_shape(vec![rows, row.gated.element_count() / rows])?;
-        if row.tiles && w.project_tile(e, r, d, "attn_output.weight", &gated, &row.raw[2])? {
+        let (mut gated, mut raw) = (gated, row.raw[2].clone());
+        if row.narrow {
+            (gated, raw) = (planes::narrow(&gated)?, planes::narrow(&raw)?);
+        }
+        if row.tiles && w.project_tile(e, r, d, OUTPUT, &gated, &raw, status)? {
             e.memory_barrier();
             return Ok(());
         }
@@ -144,8 +214,8 @@ impl Half<'_> {
         let d = o.device;
         let mut registry = o.registry.borrow_mut();
         let r = &mut *registry;
+        self.project_output(d, r, e, w, o.scratch.status())?;
         let row = &self.row;
-        self.project_output(d, r, e, w)?;
         // Each check ORs into the flag of the idle expert space, which the tile
         // cleared when it began.
         let gate_check = gates.first().is_some_and(depth::Gate::device_check);
@@ -157,7 +227,7 @@ impl Half<'_> {
                     gate.encode_check(e, r, d, status)?;
                 }
             }
-            if planes {
+            if planes && !row.narrow {
                 batch.dispatch_attention_check(
                     e,
                     r,
@@ -201,6 +271,7 @@ impl Half<'_> {
         if planes && !failed {
             return Ok(());
         }
+        ensure!(!self.row.narrow, "nonfinite Inkling attention");
         // Attention, the writer, history snapshots and commit already
         // round on read.
         self.row.check_projections()?;
@@ -226,7 +297,7 @@ impl Half<'_> {
         has_time: &mut impl FnMut() -> bool,
         finish: impl FnOnce(&Ops<'_>, &mut mlx_native::CommandEncoder, &Writeback),
         flight: &mut flight::Flight,
-        (index, trail): (usize, &MlxBuffer),
+        (index, trail, last): (usize, &MlxBuffer, bool),
     ) -> Result<bool> {
         let batch = self.visit_batch(&write.live)?;
         self.encode_gated(o, w, gates, &mut e, batch)?;
@@ -261,8 +332,14 @@ impl Half<'_> {
         // Gate and attention checks own bit zero. Long paired visits also
         // validate active mix values and the residual in the same command.
         let scan = self.device_attention_check() && write.live.shape()[0] >= 60;
-        if scan {
+        let wide = self.row.wide;
+        if scan && !wide {
             mixes.encode_check(batch, &mut e, o, follow)?;
+        }
+        // The wide blends test what they write and what they read, so they find
+        // a bad residual of this visit and a bad output of the one before.
+        // The writer kernel for BF16 planes tests its own.
+        if scan && (last || !wide) && !self.row.narrow {
             batch.dispatch_prompt_check(
                 &mut e,
                 &mut o.registry.borrow_mut(),
@@ -275,14 +352,15 @@ impl Half<'_> {
             )?;
         }
         finish(o, &mut e, write);
-        if scan && self.row.wide {
+        if scan && wide {
             // The GPU has all checks of this visit, so the next can follow
             // without a wait. The tile reads the flags when it lands.
             let row = write.live.shape()[0] - 5;
             let registry = &mut o.registry.borrow_mut();
             let width = trail.element_count() - RING;
             let writers = trail.slice_view((RING * 2) as u64, width);
-            wide::trail(&mut e, registry, o.device, row, &self.row.raw, &writers)?;
+            let raw = self.row.raw()?;
+            wide::trail(&mut e, registry, o.device, row, raw.each_ref(), &writers)?;
             if write.live.shape()[0] > self.capacity() {
                 let row = write.live.shape()[0] - 1 - WINDOW;
                 let ring = [&self.row.key, &self.row.value];
@@ -321,7 +399,7 @@ impl Half<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_writer(
         &self,
-        o: &Ops<'_>,
+        o: &mut Ops<'_>,
         w: &Weights,
         batch: state::Batch,
         data: &mut Writeback,
@@ -336,6 +414,7 @@ impl Half<'_> {
         let expose_ffn = ffn && self.steering.as_ref().is_some_and(|site| site.writer());
         let boundary = expose_ffn || (!ffn && w.physical() % 6 == 0);
         let d = o.device;
+        let status = o.scratch.status();
         let r = &mut *o.registry.borrow_mut();
         let shape = [self.row.q.shape()[0], WIDTH];
         // An exposed writer of the experts leaves a plane that is no block.
@@ -349,7 +428,8 @@ impl Half<'_> {
             None
         };
         let live = &data.live;
-        let raw = &self.row.raw[index];
+        let raws = self.row.raw()?;
+        let raw = &raws[index];
         let mut cache = self.cache();
         if expose_ffn {
             // Boundary emits the convolved BF16 writer without adding live.
@@ -365,8 +445,20 @@ impl Half<'_> {
         } else {
             state::Finish::Attention
         };
-        batch.dispatch_writer(e, r, d, &cache, raw, taps, live, finish, &data.result)?;
-        if ffn {
+        let result = &data.result;
+        if self.row.narrow {
+            let visit = planes::Visit {
+                cache,
+                ..self.planes()
+            };
+            visit.writer(e, r, d, raw, taps, live, finish, result, status)?;
+        } else {
+            batch.dispatch_writer(e, r, d, &cache, raw, taps, live, finish, result)?;
+        }
+        if ffn && self.row.narrow {
+            let kv = [&self.row.key, &self.row.value];
+            self.planes().commit(e, r, d, kv, raws.each_ref())?;
+        } else if ffn {
             // Both writers must read the old rings. Commit only after the
             // writer barriers; the diagnostic cache above may have swapped
             // histories, so bind the original order here. This is still
@@ -379,9 +471,11 @@ impl Half<'_> {
                 &self.cache(),
                 &self.row.key,
                 &self.row.value,
-                self.row.raw.each_ref(),
+                raws.each_ref(),
                 &[shape[0] as u32],
             )?;
+        }
+        if ffn {
             if let Some(site) = &self.steering {
                 site.encode_tile(e, &data.result, live);
             }
