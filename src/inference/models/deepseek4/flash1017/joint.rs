@@ -153,7 +153,11 @@ impl Flash1017 {
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.ctx.device().name() == "Apple M5 Ultra"
+    }
+
+    /// The most rows that one conversation can read in one piece.
+    pub(in super::super) fn solo_rows(&self) -> usize {
+        self.solo_rows
     }
 
     pub(in super::super) fn release_encode_scratch(&mut self) {

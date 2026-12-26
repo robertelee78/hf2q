@@ -148,10 +148,17 @@ impl Flash1017 {
         Ok(vec![0; extra.engram.output_len(rows)?])
     }
 
-    pub(in super::super::super) fn can_interleave(&self) -> bool {
-        self.solo_rows == 8192
-            && self.grouped_encode_enabled()
-            && self.identity.graft_sha256.is_none()
+    fn can_interleave(&self) -> bool {
+        self.grouped_encode_enabled() && self.identity.graft_sha256.is_none()
+    }
+
+    /// The width of the next piece if it can stop between layers: 2048 rows
+    /// or more, or the whole rest of the prompt. Others are read undivided.
+    pub(in super::super::super) fn slice_group(&self, remaining: usize) -> Option<usize> {
+        self.can_interleave()
+            .then(|| self.encode_group(self.max_rows, remaining))
+            .flatten()
+            .filter(|&rows| rows >= 2048 || rows == remaining)
     }
 
     pub(in super::super::super) fn prefill_slice(
