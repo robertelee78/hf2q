@@ -115,7 +115,8 @@ pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVecto
             Mode::Project => Project,
         },
         hook_point,
-        // The format lets a file steer at another site than the one it was measured at.
+        // The envelope check wants the site of the capture and of the steering to be equal, but the
+        // format lets them differ. So this is where it steers; glp-inspect --json shows the file's value.
         derived_at: Some(hook_point.as_str().into()),
         alpha_default: dose.or(file.alpha_default).context("the GLP file states no dose")?,
         rank: file.rank,
