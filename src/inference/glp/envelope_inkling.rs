@@ -91,8 +91,13 @@ pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVecto
                  {passes} passes through 24 layers"
             ));
         }
-        if file.alpha_default.or(dose).is_none() {
-            reasons.push("it states no dose (glp.alpha_default); give one with --glp-alpha".into());
+        // A dose that the user gives replaces the file's.
+        match dose.or(file.alpha_default) {
+            None => reasons.push("it states no dose (glp.alpha_default); give one with --glp-alpha".into()),
+            Some(dose) if dose < 0.0 => reasons.push(format!(
+                "a negative dose ({dose}) is not possible on this model; give another with --glp-alpha"
+            )),
+            Some(_) => {}
         }
     }
     ensure!(private.is_empty(), "{}", private.join("; "));
@@ -112,7 +117,7 @@ pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVecto
         hook_point,
         // The format lets a file steer at another site than the one it was measured at.
         derived_at: Some(hook_point.as_str().into()),
-        alpha_default: file.alpha_default.or(dose).context("the GLP file states no dose")?,
+        alpha_default: dose.or(file.alpha_default).context("the GLP file states no dose")?,
         rank: file.rank,
         width: file.width,
         layers: file.directions.into_iter().map(|row| (row.coordinate.layer - 1, row.values)).collect(),

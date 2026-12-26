@@ -246,6 +246,8 @@ fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
     };
     let no_dose = without("glp.alpha_default");
     assert_eq!(read(&file(&count(1, 48), &no_dose), Some(0.5)).unwrap().alpha(), 0.5);
+    let negative = with("glp.alpha_default", MetaValue::F32(-0.25));
+    assert_eq!(read(&file(&count(1, 48), &negative), Some(0.5)).unwrap().alpha(), 0.5);
     for (names, meta, reason) in [
         (count(1, 24), &good, "no direction.48"),
         (count(1, 47), &good, "no direction.48"),
@@ -253,6 +255,7 @@ fn a_standard_file_up_to_48_steers_pass_n_minus_1_and_others_are_refused() {
         (count(0, 48), &good, "layer 0"),
         (count(1, 49), &good, "layer 49"),
         (count(1, 48), &no_dose, "--glp-alpha"),
+        (count(1, 48), &negative, "negative dose (-0.25)"),
         (count(1, 48), &with("glp.hook_point", MetaValue::String("attn_out_pre_residual".into())), "glp.hook_point"),
     ] {
         let error = read(&file(&names, meta), None).unwrap_err();
