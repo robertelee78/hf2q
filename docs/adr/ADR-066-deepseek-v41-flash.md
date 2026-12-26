@@ -3980,7 +3980,7 @@ Repository ownership: hf2q.
 
 Validation: Real `serve --glp` with the default, a path and a URL.
 
-Predecessors: F6, F7, R7; cross-ADR predecessors ADR-069 F4 and ADR-070 I5 and I2 for those two defaults. The override and reporting work does not wait.
+Predecessors: F6, F7, R7; cross-ADR predecessors ADR-069 F4 and ADR-070 I5 for those two defaults. The override and reporting work does not wait.
 
 Priority: High.
 

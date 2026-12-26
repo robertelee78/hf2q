@@ -63,7 +63,7 @@ pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
         Add => "add",
         Project => "project",
     };
-    Some(format!("mode {mode}, alpha {}, hook {}", file.dose, file.hook_point.as_str()))
+    Some(format!("mode {mode}, alpha {}, hook {}; the file itself does not say", file.dose, file.hook_point.as_str()))
 }
 
 /// Read a standard file that has a direction for the last pass. The format has

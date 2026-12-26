@@ -1331,9 +1331,10 @@ pub struct ChatArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// ADR-053: steering dose override for --glp. Defaults to the vector's
-    /// `glp.alpha_default` when present, else 1.0; the tested Inkling file uses 0.6, and another
-    /// Inkling project file without one needs this option.
+    /// ADR-053: steering dose override for --glp. Defaults to the file's
+    /// `glp.alpha_default`, else 1.0. Standard project files for Flash-1214,
+    /// Qwen4 and Inkling that state no dose need this option; the tested
+    /// Inkling file uses 0.6.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
@@ -1374,10 +1375,10 @@ pub struct ChatArgs {
 /// ADR-054 and ADR-066 F2: derive a GLP steering direction on-device.
 #[derive(Debug, clap::Args)]
 pub struct CalibrateArgs {
-    /// Local qwen35, qwen35moe or deepseek4 GGUF, or a deepseek41 Flash-1214 lossless split document
-    /// (served execution, speculation and vision off), or a Qwen4 GGUF
-    /// (one direction per layer that tells the prompts apart).
-    /// Gemma4 and Inkling serve GLP but cannot calibrate.
+    /// Local qwen35, qwen35moe or deepseek4 GGUF, or a deepseek41 Flash-1214
+    /// lossless split document (served execution, speculation and vision off),
+    /// or a Qwen4 GGUF (one direction per layer that tells the prompts apart).
+    /// Gemma4 and Inkling run GLP files, but calibrating them is not supported.
     #[arg(value_name = "MODEL_GGUF", value_hint = clap::ValueHint::FilePath)]
     pub model: PathBuf,
 
@@ -1670,10 +1671,9 @@ pub struct ServeArgs {
     )]
     pub glp: Option<PathBuf>,
 
-    /// Steering dose override. Standard Flash-1214 project policies require
-    /// a declared or explicit dose, and so do Inkling ones (the
-    /// tested one uses 0.6); legacy native policies retain their
-    /// existing defaults. Raw projection banks are never normalized.
+    /// Steering dose override. Standard project files for Flash-1214, Qwen4
+    /// and Inkling need a dose, in the file or here (the tested Inkling file
+    /// uses 0.6); other files without one use 1.0.
     #[arg(long, requires = "glp")]
     pub glp_alpha: Option<f32>,
 
