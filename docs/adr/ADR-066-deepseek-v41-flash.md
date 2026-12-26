@@ -2276,10 +2276,22 @@ marked interim. This input check does not qualify a converted model for serving.
 **Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
 because the quantizer gave exact zeros a plus sign
 ([how the cause was found](https://github.com/robertelee78/hf2q/issues/625#issuecomment-8077105467)).
-The set was converted again
-with the repaired quantizer; its receipts, audit and omp check are in the
-[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
-has not been converted with the repaired quantizer.
+Both sets were then converted with the repaired quantizer. Their receipts,
+audits, loading in llama.cpp and omp checks with and without `--glp` are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json) and the
+[IQ3 results](../research/ADR-066-c10-1214-iq3-results.json). The exit code of
+the IQ2 conversion was not recorded; its files are judged by the checks.
+Quality against the lossless set is measured in Q2c.
+
+**Exception 2026-12-25 (release lead):** C10 asks for the same receipts as C9a,
+which include peak memory. The exact peak of these two conversions was not
+recorded; that was our mistake. Readings once a minute gave at most 4.6 GB for
+IQ2 and 4.5 GB for IQ3, and a shorter peak could be higher. C10 is accepted with
+these readings for these two conversions only; the requirement itself stays.
+IQ2 is converted again for Q2c, because its set was deleted after its checks to
+make room for IQ3. That conversion runs under `/usr/bin/time -l` and records the
+exact peak, and Q2c cannot be accepted without it. The exit code of the first
+IQ2 conversion with the repaired quantizer also stays unknown.
 
 Acceptance:
 
