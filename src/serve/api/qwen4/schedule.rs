@@ -136,8 +136,15 @@ impl Schedule<'_, '_> {
             }
             let req = &turn.decoder.req;
             let rows = place.cursor + grants[i] + PROPOSALS;
-            let room = lane.conversations.reserve(lane.device, place.slot, rows);
-            let ready = room.and_then(|_| if matches!(demand[i], Demand::Decode(_)) {
+            let prompt = req.prompt.len() + PROPOSALS;
+            let room = lane.conversations.reserve(lane.device, place.slot, rows, prompt, grants[i]);
+            if let Err(error) = room {
+                tracing::error!("Qwen4 request failed: no memory for its conversation: {error:#}");
+                let text = "this Mac has no memory left for this conversation; try again when other programs have freed some";
+                self.finish(i, Some(GenerationEvent::Error(text.into())));
+                return Ok(());
+            }
+            let ready = (|| if matches!(demand[i], Demand::Decode(_)) {
                 let last = turn.decoder.generated.last().context("no Qwen4 token")?;
                 let mut ids = vec![*last];
                 ids.extend(&place.proposals[..grants[i] - 1]);
@@ -153,7 +160,7 @@ impl Schedule<'_, '_> {
                         let stop = || turn.cancelled();
                         lane.vision.gather(&req.media, rows, &mut place.features, &stop)
                     })
-            });
+            })();
             match ready {
                 Ok(true) => (),
                 // Its picture is not encoded yet. The others go on meanwhile.
