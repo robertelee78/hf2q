@@ -197,6 +197,7 @@ pub(super) struct Profile<'a> {
     /// Decoded pictures and the encoder's memory for the largest one.
     pub media: u64,
     pub stash: u64,
+    pub matrix_units: bool,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -246,7 +247,14 @@ impl Profile<'_> {
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
-            graph_scratch: 3 << 30,
+            // Matrix units read the index blocks in three parts, which grow
+            // with the context.
+            graph_scratch: (3 << 30)
+                + if self.matrix_units {
+                    (self.context as u64 / 4).next_power_of_two() * 768
+                } else {
+                    0
+                },
             media_workspace: self.media,
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
