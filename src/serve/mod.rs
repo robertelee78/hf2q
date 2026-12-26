@@ -1149,7 +1149,8 @@ pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
 
     // ADR-005 1bNEW.0c: dump rendered prompt and exit if requested
     if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-        std::fs::write(dump_path, crate::core::written_tokens::plain(&tokenizer, &prompt_text))
+        let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+        std::fs::write(dump_path, &prompt_text)
             .with_context(|| format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {}",
@@ -2961,7 +2962,8 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
         let prompt_text = render_chat_template(&gguf, &args, Some(&tokenizer), &prompt_text_raw)?;
 
         if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-            std::fs::write(dump_path, crate::core::written_tokens::plain(&tokenizer, &prompt_text)).with_context(|| {
+            let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+            std::fs::write(dump_path, &prompt_text).with_context(|| {
                 format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}")
             })?;
             eprintln!(
@@ -3062,7 +3064,8 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
     // Gemma path. This must happen before tokenization/decode so prompt bugs
     // can be isolated without a successful generation.
     if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-        std::fs::write(dump_path, crate::core::written_tokens::plain(&tokenizer, &prompt_text))
+        let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+        std::fs::write(dump_path, &prompt_text)
             .with_context(|| format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {}",

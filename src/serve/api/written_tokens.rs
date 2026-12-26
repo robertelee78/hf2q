@@ -42,26 +42,6 @@ pub(super) fn mark_request(
         match &mut message.content {
             Some(MessageContent::Text(text)) => marker.mark(text, keep),
             Some(MessageContent::Parts(parts)) => {
-                let texts = || {
-                    parts.iter().filter_map(|part| match part {
-                        ContentPart::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                };
-                // The parts are printed as one text (only Flash-0731 keeps those
-                // of a tool result apart), so a token may span two of them.
-                let one_text = !template.is_empty() || message.role != "tool";
-                if one_text
-                    && marker.found(&texts().collect::<String>()) > texts().map(|text| marker.found(text)).sum()
-                {
-                    parts.dedup_by(|next, text| match (next, text) {
-                        (ContentPart::Text { text: next }, ContentPart::Text { text }) => {
-                            text.push_str(next);
-                            true
-                        }
-                        _ => false,
-                    });
-                }
                 for part in parts {
                     if let ContentPart::Text { text } = part {
                         marker.mark(text, keep);
@@ -70,8 +50,10 @@ pub(super) fn mark_request(
             }
             None => {}
         }
-        // Gemma prints the role as it is.
-        marker.mark(&mut message.role, &none);
+        // Gemma prints the role as it is; Flash-0731 refuses one it does not know.
+        if !template.is_empty() {
+            marker.mark(&mut message.role, &none);
+        }
         for text in message.reasoning_content.iter_mut().chain(&mut message.name) {
             marker.mark(text, &none);
         }
@@ -83,7 +65,8 @@ pub(super) fn mark_request(
                 Ok(mut value @ Value::Object(_)) => {
                     mark_json(marker, &mut value);
                     let marked = value.to_string();
-                    if count(marked.as_bytes()) > 0 {
+                    // Flash-0731 prints both of two equal keys; `value` has the last.
+                    if count(marked.as_bytes()) > 0 || marker.found(arguments) > 0 {
                         *arguments = marked;
                     }
                 }

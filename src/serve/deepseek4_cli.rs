@@ -58,7 +58,8 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: GgufFile) -> Result<()
         .dump_rendered_prompt
         .as_deref()
     {
-        std::fs::write(path, crate::core::written_tokens::plain(&tokenizer, &rendered))
+        let rendered = crate::core::written_tokens::plain(&tokenizer, &rendered);
+        std::fs::write(path, &rendered)
             .with_context(|| format!("write rendered DeepSeek-V4 prompt to {path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {path}",

@@ -11,8 +11,9 @@ use tokenizers::{
     PreTokenizer, Tokenizer,
 };
 
-/// Plane 15, for private use: this character plus the index of the token. The
-/// one after the last index stands before a private character the text already had.
+/// Plane 15, for private use: this character plus the index of the token. After
+/// the last index come the one that stands before a private character the text
+/// already had, and the one for a break, which stands for no text at all.
 const FIRST: u32 = 0xF0000;
 
 fn index(c: char) -> Option<usize> {
@@ -27,8 +28,8 @@ fn mark(index: usize) -> char {
 fn spellings(tokenizer: &Tokenizer) -> Vec<&str> {
     let mut all: Vec<_> = tokenizer.get_added_vocabulary().get_vocab().iter().collect();
     all.sort_unstable_by_key(|(_, id)| **id);
-    // Plane 15 has room for 65,533 and the character for private ones.
-    all.truncate(0xFFFD);
+    // Plane 15 has room for 65,532 and the two other marks.
+    all.truncate(0xFFFC);
     all.into_iter().map(|(text, _)| text.as_str()).collect()
 }
 
@@ -55,26 +56,42 @@ impl<'a> Marker<'a> {
 
     /// Marks every control token in `text` for which `keep` is false.
     pub fn mark(&self, text: &mut String, keep: &dyn Fn(&str) -> bool) {
-        let own = self.spellings.len();
-        if text.contains(|c| index(c).is_some_and(|i| i <= own)) {
+        let escape = self.spellings.len();
+        if text.contains(|c| index(c).is_some_and(|i| i <= escape + 1)) {
             let mut escaped = String::with_capacity(text.len() + 4);
             for c in text.chars() {
-                if index(c).is_some_and(|i| i <= own) {
-                    escaped.push(mark(own));
+                if index(c).is_some_and(|i| i <= escape + 1) {
+                    escaped.push(mark(escape));
                 }
                 escaped.push(c);
             }
             *text = escaped;
         }
-        let marked = self.search.replace_all(text, |found: &regex::Captures| {
-            let found = &found[0];
-            match self.spellings.iter().position(|s| *s == found) {
-                Some(i) if !keep(found) => mark(i).to_string(),
-                _ => found.to_owned(),
+        if self.found(text) > 0 {
+            let (mut marked, mut end) = (String::with_capacity(text.len()), 0);
+            for found in self.search.find_iter(text) {
+                marked.push_str(&text[end..found.start()]);
+                end = found.end();
+                match self.spellings.iter().position(|s| *s == found.as_str()) {
+                    Some(i) if !keep(found.as_str()) => marked.push(mark(i)),
+                    _ => {
+                        self.close(&mut marked);
+                        marked.push_str(found.as_str());
+                    }
+                }
             }
-        });
-        if let std::borrow::Cow::Owned(marked) = marked {
+            marked.push_str(&text[end..]);
             *text = marked;
+        }
+        self.close(text);
+    }
+
+    /// Ends `text` with a break when it stops in the middle of a control token
+    /// (`<|im_end|`), which the next part of the prompt could complete.
+    fn close(&self, text: &mut String) {
+        let begun = |s: &str| s.char_indices().skip(1).any(|(end, _)| text.ends_with(&s[..end]));
+        if self.spellings.iter().any(|s| begun(s)) {
+            text.push(mark(self.spellings.len() + 1));
         }
     }
 }
@@ -92,6 +109,7 @@ fn restore(spellings: &[&str], text: &str) -> String {
         match index(c) {
             Some(i) if i < spellings.len() => plain.push_str(spellings[i]),
             Some(i) if i == spellings.len() => plain.extend(chars.next()),
+            Some(i) if i == spellings.len() + 1 => {}
             _ => plain.push(c),
         }
     }
@@ -108,7 +126,7 @@ pub fn plain(tokenizer: &Tokenizer, rendered: &str) -> String {
 pub fn encode(tokenizer: &Tokenizer, rendered: &str) -> Result<Vec<u32>> {
     let failed = |error| anyhow!("tokenization failed: {error}");
     let spellings = spellings(tokenizer);
-    if !rendered.contains(|c| index(c).is_some_and(|i| i <= spellings.len())) {
+    if !rendered.contains(|c| index(c).is_some_and(|i| i <= spellings.len() + 1)) {
         return Ok(tokenizer.encode(rendered, false).map_err(failed)?.get_ids().to_vec());
     }
     let mut ids = Vec::new();
