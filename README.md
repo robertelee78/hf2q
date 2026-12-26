@@ -396,14 +396,14 @@ passages of 2,048 tokens of code and documentation:
 
 | `--quant` | Mean KL divergence | Same most likely token | Perplexity (source: 2.3563) |
 |---|---:|---:|---:|
-| `q8_0` | 0.0045 | 98.05% | 2.3547 |
-| `nvfp4` | 0.0046 | 97.95% | 2.3555 |
-| `q4_k_m` | 0.0128 | 96.53% | 2.3698 |
+| `q8_0` | 0.0042 | 98.11% | 2.3547 |
+| `nvfp4` | 0.0042 | 98.14% | 2.3589 |
+| `q4_k_m` | 0.0127 | 96.51% | 2.3698 |
 
-`q4_k_m` is the smallest. If you want more quality, take `nvfp4`: `q8_0` is
-10 GB larger and nearly identical in this test, because most experts have only 4 bits in
-the source. The `nvfp4` figures are from ggml-org's file, which stores the
-matrices in the same types.
+`q4_k_m` is the smallest. For less loss in this test take `nvfp4`: `q8_0` is
+10 GB larger and nearly identical in it, because most experts have only 4 bits in
+the source. The sizes are for the files; serving also needs memory for the
+conversations.
 
 `hf2q convert` says which tensors it kept. The vision projector goes to
 `NAME-mmproj.gguf` beside the model, with every source value kept, and is found
