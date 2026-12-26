@@ -123,7 +123,7 @@ fn short_name(reference: &Path) -> String {
 }
 
 /// The model a GLP file names, for a client: a repository, or no name at all.
-fn model_name(declared: &str) -> String {
+pub(super) fn model_name(declared: &str) -> String {
     HfModelReference::parse(declared, None).map_or("another model".into(), |repo| repo.repo_id().to_owned())
 }
 
@@ -283,7 +283,10 @@ pub(crate) fn judge(bytes: &[u8], model: &GgufFile, finding: &Finding) -> Result
             if public.as_ref() != Some(&detail) {
                 private.push(detail);
             }
-            problems.extend(public);
+            // First: the wrong model is why the rest does not fit. The Inkling
+            // reader has already said it.
+            let public = public.filter(|public| !problems.iter().any(|problem| problem.contains(public)));
+            problems.splice(0..0, public);
             None
         }
     };

@@ -173,6 +173,8 @@ pub(super) struct History {
     pub(super) start: u32,
     pub(super) rows: u32,
     pub(super) capacity: u32,
+    /// Leave out this many first rows, whole blocks of 64.
+    pub(super) skip: u32,
 }
 
 /// Buffers in kernel order: query, relative, profile table, sink, gate, prior
@@ -190,7 +192,7 @@ pub(super) fn attention(
         history.capacity as usize >= BLOCK,
         "history shorter than one block"
     );
-    let groups = [24, (history.rows as usize).div_ceil(64)];
+    let groups = [24, ((history.rows - history.skip) as usize).div_ceil(BLOCK)];
     let names = match global {
         false => &ATTENTION[..1],
         true if history.start < LONG => &ATTENTION[1..2],

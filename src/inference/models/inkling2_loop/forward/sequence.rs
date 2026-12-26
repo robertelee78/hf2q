@@ -65,6 +65,9 @@ pub(super) struct Row {
     wide: bool,
     // Also the projections for tiles.
     tiles: bool,
+    // First rows of this visit whose attention and experts nobody reads.
+    // Their planes keep finite values of an earlier visit.
+    skip: usize,
 }
 
 // Scan finite tiles as an integer maximum so the CPU can check whole vectors.
@@ -121,6 +124,7 @@ impl Row {
             scratch: None,
             wide: false,
             tiles: false,
+            skip: 0,
         })
     }
 
@@ -159,6 +163,16 @@ impl Row {
             row.tiles = reading == Reading::Tiles;
         }
         Ok(row)
+    }
+
+    /// Say whether a visit has to give all rows or only the end of the tile:
+    /// the scores need its last row, the short histories the last four, and
+    /// their journal the one before those. At least 64 rows are left: for few
+    /// rows the experts have other kernels, which round differently.
+    pub(super) fn only_end(&mut self, end: bool) {
+        let rows = self.q.shape()[0];
+        let skip = rows.saturating_sub(experts::BLOCK) / experts::BLOCK * experts::BLOCK;
+        self.skip = if end && self.tiles { skip } else { 0 };
     }
 
     /// Every plane that has a row for each row of a tile.
@@ -363,7 +377,8 @@ impl Half<'_> {
         let (physical, batch) = self.pending.context("no attention row pending")?;
         ensure!(w.physical() == physical, "mismatched pending visit");
         finite("residual", write.live.as_logical_slice()?)?;
-        moe::encode_tile(o, w, gate, &mut e, &mut self.row.raw[3])?;
+        let skip = self.row.skip;
+        moe::encode_tile(o, w, gate, &mut e, &mut self.row.raw[3], skip)?;
         self.encode_writer(o, w, batch, write, true, &mut e)?;
         finish(o, &mut e, write);
         e.commit_and_wait()?;
