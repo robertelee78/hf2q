@@ -272,9 +272,10 @@ impl Branch {
 }
 
 /// The residual streams between two mixers: a buffer, the last branch if it
-/// still has to be added to it, and the layer whose steering, with its
-/// coefficients in "steer", then has to be taken from it. `held`: the experts'
-/// branch before a pending mixer's was only added for the reader, too.
+/// still has to be added to it, and the layer whose steering then has to be
+/// taken from it; a short window has its coefficients in "steer". `held`: the
+/// experts' branch, and that steering, were only added for a reader. They come
+/// before a pending branch of the mixer.
 #[derive(Clone, Copy)]
 pub(super) struct Streams {
     pub at: &'static str,
@@ -334,51 +335,58 @@ pub(super) struct Run<'a, 'g, 'd> {
 }
 
 impl Run<'_, '_, '_> {
-    /// Add a pending branch and optionally normalize the streams. `hold`: write
-    /// only the normalized rows, and add the branch again the next time. The
+    /// Add what is missing in the streams and optionally normalize them. `hold`:
+    /// write only the normalized rows, and add it again the next time. The
     /// streams are the largest rows of a window, and this writes them once a
     /// layer, not twice.
     pub fn settle(&mut self, x: &mut Streams, norm: Option<&B>, cut: usize, hold: bool) -> Result<()> {
-        if let Some(layer) = x.steer.take() {
-            if x.pending.is_some() {
+        if self.rows <= SMALL {
+            // The coefficients are in "steer" already.
+            if let Some(layer) = x.steer.take() {
                 self.settle(x, None, 0, false)?;
-            } else {
                 self.pass.barrier();
+                self.unsteer(layer, x.at)?;
             }
-            self.unsteer(layer, x.at)?;
         }
-        let s = self.s;
-        let to = x.other();
-        let hold = hold && x.pending.is_some();
-        let flags = usize::from(x.pending.is_some())
-            + 2 * usize::from(norm.is_some())
-            + 4 * usize::from(x.held)
-            + 8 * usize::from(hold);
+        let experts = x.held || matches!(x.pending, Some(Branch::Experts));
+        let mixer = matches!(x.pending, Some(Branch::Mixer));
+        let changed = experts || mixer || x.steer.is_some();
+        let hold = hold && changed;
+        let flags = usize::from(experts)
+            + 2 * usize::from(mixer)
+            + 4 * usize::from(norm.is_some())
+            + 8 * usize::from(changed && !hold);
         if flags == 0 {
             return Ok(());
         }
-        let (branch, coeff) = x.branch();
-        let (held, held_coeff) = Branch::Experts.planes();
+        let s = self.s;
+        let to = x.other();
+        let (branch, coeff) = Branch::Experts.planes();
+        let (mixer, mixer_coeff) = Branch::Mixer.planes();
+        let mut buffers = vec![
+            (1, &s.b[x.at], 0),
+            (2, &s.b[coeff], 0),
+            (3, &s.b[branch], 0),
+            (4, norm.unwrap_or(&s.b["norm"]), 0),
+            (5, &s.b[to], 0),
+            (6, &s.b["norm"], 0),
+            (7, &s.b["broken"], self.flags),
+            (8, &s.b[mixer_coeff], 0),
+            (9, &s.b[mixer], 0),
+        ];
         self.pass.barrier();
-        self.pass.run(
-            "q4_streams",
-            [self.rows, flags, cut, 0],
-            &[
-                (1, &s.b[x.at], 0),
-                (2, &s.b[coeff], 0),
-                (3, &s.b[branch], 0),
-                (4, norm.unwrap_or(&s.b["norm"]), 0),
-                (5, &s.b[to], 0),
-                (6, &s.b["norm"], 0),
-                (7, &s.b["broken"], self.flags),
-                (8, &s.b[held_coeff], 0),
-                (9, &s.b[held], 0),
-            ],
-            Size::Groups(4, self.rows, 256),
-        )?;
+        if let Some(layer) = x.steer {
+            let glp = self.glp.context("Qwen4 steering")?;
+            let relu = glp.long(layer, &mut buffers)?;
+            let params = [self.rows, flags, cut, usize::from(relu)];
+            self.pass.run("q4_streams_steered", params, &buffers, Size::Groups(self.rows, 1, 256))?;
+        } else {
+            let size = Size::Groups(4, self.rows, 256);
+            self.pass.run("q4_streams", [self.rows, flags, cut, 0], &buffers, size)?;
+        }
         if hold {
-            *x = Streams { held: true, ..Streams::new(x.at) };
-        } else if x.pending.is_some() {
+            (x.pending, x.held) = (None, experts);
+        } else if changed {
             *x = Streams::new(to);
         }
         self.pass.barrier();

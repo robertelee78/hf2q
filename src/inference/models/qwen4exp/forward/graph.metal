@@ -44,36 +44,103 @@ static inline float group_sum(float part, threadgroup float *cells, uint tid) {
     return s;
 }
 
-// a & 1: first add the pending branch to the streams. a & 2: normalize. The
-// normalized rows are in the order of the streams, for q4_low. a & 4: there is a
-// branch before the pending one that was never written to the streams. a & 8:
-// do not write them now either. b: cut.
+// What q4_streams does, in this order.
+constant uint EXPERTS = 1, MIXER = 2, NORM = 4, WRITE = 8;
+
+// The compiler must not join two of these: they would round differently.
+static inline float added(float x, float scale, float branch) {
+    #pragma METAL fp math_mode(safe)
+    return fma(scale, branch, x);
+}
+
+// Normalize one stream of one row, for both kernels below: eight values per
+// thread in 256 threads. Under fast math the compiler may take the sum and the
+// two products in any order, and it did so differently in the two kernels.
+static inline void normalize_stream(thread const float *v, device const float *w, device float *norm, uint at, uint cut,
+                                    threadgroup float *cells, device atomic_uint *broken, uint row, uint tid) {
+    #pragma METAL fp math_mode(safe)
+    float sum = 0;
+    for (uint j = 0; j < 8; ++j) sum = fma(v[j], v[j], sum);
+    const float inv = metal::fast::rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
+    for (uint j = 0; j < 8; ++j) put(norm, at + tid + j * 256, (v[j] * inv) * w[tid + j * 256], cut, broken, row);
+}
+
+// Add the branches that are not in the streams yet, normalize, and write the
+// streams. The normalized rows are in the order of the streams, for q4_low.
+// a: see above. b: cut.
 kernel void q4_streams(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
                        device float *out [[buffer(5)]], device float *norm [[buffer(6)]],
-                       device atomic_uint *broken [[buffer(7)]], device const float *held_coeff [[buffer(8)]],
-                       device const float *held [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                       device atomic_uint *broken [[buffer(7)]], device const float *mixer_coeff [[buffer(8)]],
+                       device const float *mixer [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float cells[8];
-    uint at = (g.y * 4 + g.x) * 2048 + tid;
-    float v[8], sum = 0;
-    float scale = (p.a & 1) ? coeff[g.y * 4 + g.x] : 0.0f;
-    float first = (p.a & 4) ? held_coeff[g.y * 4 + g.x] : 0.0f;
+    const uint stream = g.y * 4 + g.x, at = stream * 2048 + tid;
+    float v[8];
+    const float first = (p.a & EXPERTS) ? coeff[stream] : 0.0f, second = (p.a & MIXER) ? mixer_coeff[stream] : 0.0f;
     for (uint j = 0; j < 8; ++j) {
-        {
-            // In this order, as if the streams had been written in between.
-            #pragma METAL fp math_mode(safe)
-            v[j] = x[at + j * 256];
-            if (p.a & 4) v[j] = fma(first, held[g.y * 2048 + tid + j * 256], v[j]);
-            if (p.a & 1) v[j] = fma(scale, branch[g.y * 2048 + tid + j * 256], v[j]);
-        }
-        if ((p.a & 9) == 1) out[at + j * 256] = v[j];
-        sum += v[j] * v[j];
+        const uint col = g.y * 2048 + tid + j * 256;
+        v[j] = x[at + j * 256];
+        if (p.a & EXPERTS) v[j] = added(v[j], first, branch[col]);
+        if (p.a & MIXER) v[j] = added(v[j], second, mixer[col]);
+        if (p.a & WRITE) out[at + j * 256] = v[j];
     }
-    if (!(p.a & 2)) return;
-    float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
-    for (uint j = 0; j < 8; ++j)
-        put(norm, (g.x * p.rows + g.y) * 2048 + tid + j * 256, v[j] * inv * w[g.x * 2048 + tid + j * 256], p.b, broken, g.y);
+    if (p.a & NORM) normalize_stream(v, w + g.x * 2048, norm, (g.x * p.rows + g.y) * 2048, p.b, cells, broken, g.y, tid);
+}
+
+// q4_streams with the steering of glp_projection_coeff_f32 and _apply_f32, for
+// one direction over the four streams, between the experts' branch and the
+// mixer's. So the streams are read and written once. One threadgroup has a
+// whole row. c: no negative coefficient.
+kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
+                       device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
+                       device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
+                       device float *out [[buffer(5)]], device float *norm [[buffer(6)]],
+                       device atomic_uint *broken [[buffer(7)]], device const float *mixer_coeff [[buffer(8)]],
+                       device const float *mixer [[buffer(9)]], device const float *probe [[buffer(10)]],
+                       device const float *bias [[buffer(11)]], device const float *strength [[buffer(12)]],
+                       device const float *direction [[buffer(13)]], uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float cells[8];
+    float v[32];
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 32; ++k) v[k] = x[row * 8192 + tid + k * 256];
+    if (p.a & EXPERTS) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], coeff[row * 4 + k / 8], branch[row * 2048 + tid + k % 8 * 256]);
+    }
+    if (strength[0] != 0.0f) {
+        #pragma METAL fp math_mode(safe)
+        float y = 0;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; ++k) y = fma(v[k], probe[tid + k * 256], y);
+        y = simd_sum(y);
+        if (lane == 0) cells[sg] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        y = 0;
+        for (uint i = 0; i < 8; ++i) y += cells[i];
+        y -= bias[0];
+        if (p.c) y = max(y, 0.0f);
+        y *= strength[0];
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; ++k) {
+            const float update = fma(y, direction[tid + k * 256], 0.0f);
+            v[k] -= update;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (p.a & MIXER) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], mixer_coeff[row * 4 + k / 8], mixer[row * 2048 + tid + k % 8 * 256]);
+    }
+    if (p.a & WRITE) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; ++k) out[row * 8192 + tid + k * 256] = v[k];
+    }
+    if (!(p.a & NORM)) return;
+    for (uint s = 0; s < 4; ++s)
+        normalize_stream(v + s * 8, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
