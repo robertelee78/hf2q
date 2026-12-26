@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hf2q convert --imatrix-out PATH` could destroy an existing file, also with `--no-clobber`: for example the model, if PATH was the same file as `--output`. hf2q now refuses a PATH that is another output or input of the same convert. It replaces an existing file only if that is an imatrix, and with `--no-clobber` or without `--output` never.
 - `hf2q convert` now writes to exFAT drives, which many external SSDs use. Before, it stopped at once with "pair lock could not be normalized to an owned private file". `--kv-persist` works there too with Qwen, but such a drive keeps nothing private from other users of the Mac; one line at the start says so.
 - Two converts at once to the same model and projector could wait for each other for ever when their commands mixed relative and absolute paths. The second now waits for the first.
 - Qwen4 with `--kv-persist`: a saved conversation could contain up to about 8 KB of an earlier conversation of the same server that had used the same place in memory. Only the user who runs hf2q can read these files. The bytes were rounded numbers from the attention index, no text and no tokens, and they never reached an answer. hf2q now saves only what the conversation itself has written. No release contained this fault. Qwen4 conversations saved by earlier development builds are read again once.
