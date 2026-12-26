@@ -570,6 +570,20 @@ One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 
 
 In the two long prompts a fact stood at the start of the text, and the answer had it right in every run.
 
+Local attention left out a prompt's own keys now and then on an M5 Max with macOS 27.3: in one group of 16 rows of one head, the output was that of the 1,024 positions before the tile alone. The same dispatch, repeated with fixed input, gave the right values most of the time and wrong ones the other times; an M5 Ultra with macOS 27.2.1 never did. The loop over blocks of 32 keys skipped blocks out of the window with a `continue`, on a condition that is the same for all lanes of a SIMD group but not known to the compiler to be so, while the sums stay in a cooperative tensor. Six other forms of the loop had no wrong value, among them one with the condition passed through `simd_any` and one with an `if` around the whole step, so the `continue` belongs to the fault. Why it does is not known. Now the blocks in the window are counted before the loop (`ita_ring_span`), and no step is skipped inside it. A kernel over cooperative tensors must not skip a step on such a condition.
+
+| M5 Max, macOS 27.3, wrong outputs of a stand-alone test | with `continue` | blocks counted first |
+|---|---:|---:|
+| six under way, 1,024 rows after 4,096 tokens | 1,731 of 5,000 | 0 of 5,000 |
+| six under way, 2,048 rows after 4,096 | 492 of 5,000 | 0 of 5,000 |
+| six under way, 332 rows after 7,168 | 128 of 5,000 | 0 of 5,000 |
+| six under way, 1,024 rows after 5,000 | 233 of 5,000 | 0 of 5,000 |
+| one at a time, 1,024 rows after 4,096 | 25 of 20,000 | 0 of 20,000 |
+| one at a time, 2,048 rows after 4,096 | 18 of 5,000 | 0 of 5,000 |
+| one at a time, 332 rows after 7,168 | 112 of 5,000 | 0 of 5,000 |
+
+Of the wrong outputs, 15 were kept and hold 16 damaged groups; in each, nothing of the tile's own values is in the sums. The kernel for global attention has no such condition when it runs and is not changed; it had 0 wrong outputs in 7,500 on the M5 Max, which is no proof. The figures of the M5 Max above were taken with the earlier local kernel; they equal those of the M5 Ultra.
+
 Experts and projections while reading: a prompt tile has kernels of its own for NVFP4 experts and for Q8_0 projections. A lane decodes the packed weights straight into the registers of the tensor units, in products of 32 by 32 by 32. The picks of a tile are sorted by expert, and up to 32 picks of one expert are multiplied together. The experts' kernels run for tiles of more than eight BF16 rows, the projections' for all prompt tiles of two rows or more; other storage types, and the Q8_0 experts of layers 20 to 23 of the public NVFP4 file, keep the earlier kernels. The start-up check covers these registers and builds the kernels too. Where only these kernels do not work, prompts are read as before them, with tensor attention and blends; where those fail too, in narrow tiles. Each case has its own key for saved conversations and prints one line, except on a GPU without tensor units, where narrow tiles are the normal route. After the start nothing switches: a later failure is an error.
 
 | Seconds to first token, M5 Ultra, no cache | attention and blends only | now | now, busy machine | mlx-serve 26.12.6 |
