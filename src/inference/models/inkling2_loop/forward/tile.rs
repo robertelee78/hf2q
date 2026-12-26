@@ -295,6 +295,7 @@ impl Target<'_> {
         self.ops.scratch.status().as_mut_slice::<u32>()?[0] = 0;
         let saved = std::mem::take(&mut space.saved);
         let mut borders = std::mem::take(&mut self.borders);
+        borders.extend(self.finish.take());
         let span = cache::span::Span::begin(self, keys, saved, &mut borders)?;
         self.tile = Some(Box::new(Tile {
             span,
@@ -473,7 +474,9 @@ impl Tile {
             // visit leaves, unless a drafter reads all rows of it.
             let drafts = t.memory.as_ref().is_some_and(|memory| memory.active);
             // A position inside the tile needs the rows before it as well.
-            let end = logical + 1 == plan.len() && !drafts && self.borders.is_empty();
+            let rows = self.space.write.live.shape()[0];
+            let inside = self.borders.iter().any(|border| border.rows < rows);
+            let end = logical + 1 == plan.len() && !drafts && !inside;
             plane.only_end(end);
             let bank = &t.bank;
             let memory = &mut t.memory;

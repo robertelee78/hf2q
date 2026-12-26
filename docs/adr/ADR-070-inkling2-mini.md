@@ -944,6 +944,38 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 
 All 15 merged kernels are faster at the four sizes that were timed, 1,024 to 8,192 rows. These are kernels alone, not the server.
 
+Start of a read: a trace with prompts sent 1.5 s apart showed the GPU waiting 21 to 87 ms for the CPU before prompts of 4,300 to 9,900 tokens (in a trial that already used the memory of ended positions again). Three things filled that time:
+
+- Memory for saved positions. Each takes about 160 MB, and the first write to all its pages takes 14 ms; a prompt of some thousand tokens keeps up to three positions on its way and its end. Up to four such images are now made ahead on another core (`Pool::prepare`), and those of ended positions serve again. Together with the saved positions and their journals they stay within what admission granted for these.
+- The end of the prompt. The CPU copied it, and computed the checksum of every position, before the first token. A tile of more than 1,024 rows that reaches the end now writes it itself, as it does with positions on its way, and the checksum is computed beside the answer. A cancelled read keeps nothing of it, and older positions make room only when the prompt is read.
+- The tokenizer, 9 to 17 ms for 7,600 to 10,100 tokens, now 3 to 8. A long text is cut after a line break that an ASCII letter or digit follows, and the parts are encoded on all cores. No match of the splitter can reach over such a place. 22,000 texts (5,500 source and document files, each also with other line ends) gave the same 182,551,481 tokens as a whole.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.218, 0.219 | 0.215, 0.215 |
+| 1,111 tokens | 0.224, 0.224 | 0.22, 0.22 |
+| 1,224 tokens | 0.237, 0.238 | 0.233, 0.233 |
+| 10,297 tokens | 1.501, 1.508 | 1.439, 1.441 |
+| 10,551 tokens | 1.528, 1.527 | 1.471, 1.471 |
+| 86,289 tokens | 14.407, 14.426 | 14.319, 14.321 |
+| 87,048 tokens | 14.691, 14.682 | 14.598, 14.581 |
+
+Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (before, now, mlx-serve twice, now, before):
+
+| Seconds to first token | before | now | mlx-serve |
+|---|---:|---:|---:|
+| 303 tokens | 0.127, 0.128 | 0.124, 0.126 | 0.168, 0.164 |
+| 1,056 tokens | 0.218, 0.216 | 0.204, 0.205 | 0.246, 0.245 |
+| 3,984 tokens | 0.599, 0.600 | 0.571, 0.576 | 0.578, 0.575 |
+| 7,728 tokens | 1.102, 1.101 | 1.053, 1.055 | 1.016, 1.006 |
+| 8,476 tokens | 1.252, 1.250 | 1.201, 1.205 | 1.117, 1.114 |
+| 10,107 tokens | 1.465, 1.461 | 1.408, 1.409 | 1.349, 1.377 |
+| 61,841 tokens | 9.606, 9.613 | 9.531, 9.538 | 9.938, 9.933 |
+| 72,639 tokens | 11.638, 11.645 | 11.546, 11.532 | 12.176, 12.187 |
+
+- Same bits: 61 requests each with the public file and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Eight prompts of 1,100 to 38,000 tokens, each read again with changes 1,500 to 20,000 characters before the end, went on from the same positions with the same words.
+- Memory: 0.5 to 0.7 GB more after each request, of 145 GB.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.

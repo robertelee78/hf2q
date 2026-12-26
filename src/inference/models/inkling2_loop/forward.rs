@@ -93,6 +93,8 @@ pub struct Target<'a> {
     /// Positions to keep inside the next tile, and those that the last one kept.
     borders: Vec<recovery::Border>,
     passed: Vec<recovery::Border>,
+    /// The end of the prompt, if the next tile gets there.
+    finish: Option<recovery::Border>,
     widest_rows: usize,
     tall: bool,
 }
@@ -289,6 +291,7 @@ impl<'a> Target<'a> {
             joined: None,
             borders: Vec::new(),
             passed: Vec::new(),
+            finish: None,
             widest_rows,
             tall: plan.is_some_and(|plan| plan.tall),
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,

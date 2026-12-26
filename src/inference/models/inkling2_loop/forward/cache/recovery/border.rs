@@ -36,20 +36,27 @@ impl Border {
         self.layout.position
     }
 
+    pub(super) fn charge(&self) -> usize {
+        self.image.charge
+    }
+
     /// Room for the position `rows` after the cursor, which lies in the tile
     /// that begins there.
     pub(super) fn new(t: &Target<'_>, rows: usize) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor + rows)?;
         let bytes = layout.rings + layout.journal;
-        let Some(mut image) = Storage::reserve(t, bytes, usize::MAX, None)? else {
+        let Some((mut image, warm)) = Storage::reserve(t, bytes, usize::MAX)? else {
             return Ok(None);
         };
-        // The first write to each new page costs more than the copy itself.
-        let pages = image.data.par_chunks_mut(PAGE).with_min_len(64);
-        pages.for_each(|page| page[0] = 0);
+        let data = image.data_mut()?;
+        if !warm {
+            // The first write to each new page costs more than the copy itself.
+            let pages = data.par_chunks_mut(PAGE).with_min_len(64);
+            pages.for_each(|page| page[0] = 0);
+        }
         // The mapping starts on a page and holds whole pages.
         let whole = t.ops.device.metal_device().new_buffer_with_bytes_no_copy(
-            image.data.as_mut_ptr().cast(),
+            data.as_mut_ptr().cast(),
             bytes.next_multiple_of(PAGE) as u64,
             MTLResourceOptions::StorageModeShared,
             None,
@@ -141,7 +148,6 @@ impl Border {
 
     /// The position, once the tile has settled.
     pub(super) fn anchor(self) -> Anchor {
-        drop(self.parts);
-        Anchor::of(self.layout, self.prefix, self.image)
+        Anchor::of(self.layout, self.prefix, self.image, self.parts)
     }
 }

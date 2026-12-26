@@ -3,6 +3,7 @@
 //! an earlier tool result that the client shortens goes on near the change
 //! instead of reading everything since that prompt again.
 use super::*;
+use crate::inference::models::inkling2_loop::forward::sequence::WINDOW;
 
 /// The end of the last turn, the end of the last long prompt, and positions
 /// before them, denser towards the end.
@@ -86,7 +87,48 @@ impl Turn<'_, '_> {
         if self.target.state.previous.is_none() || !self.make_room(self.target.cursor, step)? {
             return Ok(None);
         }
-        Anchor::capture(self.target, usize::MAX, self.fresh.take())
+        self.settled(usize::MAX)
+    }
+
+    /// The settled position, which the last tile may have kept already.
+    pub(super) fn settled(&mut self, quota: usize) -> Result<Option<Anchor>> {
+        let kept = self.finish.take();
+        let here = |border: &Border| border.position() == self.target.cursor;
+        match kept.filter(|border| here(border) && border.charge() <= quota) {
+            Some(border) => Ok(Some(border.anchor())),
+            None => Anchor::capture(self.target, quota),
+        }
+    }
+
+    /// The next tile keeps the end of the prompt itself if it gets there, so
+    /// that the answer need not wait for a copy. The last memory for a position
+    /// stays free for the other conversations.
+    pub(super) fn keep_finish(&mut self, rows: usize) -> Result<()> {
+        let t = &*self.target;
+        let n = t.joined.unwrap_or_else(|| t.cut(t.cursor, rows));
+        let end = t.cursor + n;
+        if self.session.is_none() || end != self.receipt.prompt || n <= WINDOW || !t.tall {
+            return Ok(());
+        }
+        // Older positions give way only when the prompt is read, so that a
+        // cancelled read leaves them.
+        let last = self.marks().last().copied().max(self.parent());
+        if self.receipt.preserved && last.is_some_and(|last| end < last + STEP) {
+            return Ok(());
+        }
+        let t = &*self.target;
+        let ledger = self.owner.committed.as_ref();
+        let held = ledger.map_or(0, |l| {
+            l.anchor.as_ref().map_or(0, Anchor::bytes) + l.trail_bytes()
+        });
+        let anchor = self.anchor.iter().chain(&self.points).map(Anchor::bytes);
+        let inside = t.borders.iter().map(Border::charge);
+        let held = held + anchor.chain(inside).sum::<usize>();
+        let free = self.owner.payload_quota(t, self.media.capacity());
+        if held + Anchor::charge(t, end)? <= free && t.state.pool.several() {
+            self.target.finish = Border::new(t, n)?;
+        }
+        Ok(())
     }
 
     /// Whether `at` may be kept beside the others, if need be instead of one.
@@ -117,6 +159,10 @@ impl Turn<'_, '_> {
     /// Take over the positions that the last tile kept on its way.
     pub(super) fn collect(&mut self) {
         let passed = std::mem::take(&mut self.target.passed);
+        let end = self.receipt.prompt;
+        let (finish, passed): (Vec<_>, Vec<_>) =
+            passed.into_iter().partition(|b| b.position() == end);
+        self.finish = finish.into_iter().next();
         self.points.extend(passed.into_iter().map(Border::anchor));
     }
 
@@ -133,21 +179,11 @@ impl Turn<'_, '_> {
     /// They count only when the turn does. The rings must be full, so that no
     /// later position takes more, and the end of the prompt needs a place too.
     pub(super) fn mark_inside(&mut self, rows: usize) -> Result<()> {
-        let (at, end) = (self.target.cursor, self.receipt.prompt);
-        let tile = self.target.joined;
-        let next = at + tile.unwrap_or_else(|| self.target.cut(at, rows));
+        let at = self.target.cursor;
         if at > self.receipt.cached && self.wanted_inside(self.near(at, rows)) && self.room(at)? > 1
         {
             let point = self.mark(STEP)?;
             self.points.extend(point);
-        }
-        // The end of a long read is kept as well.
-        let long = end >= self.receipt.cached + STEP && end >= RINGS;
-        let rest = (at + rows).saturating_sub(next);
-        let soon = rest > 0 && self.wanted_inside(self.near(next, rest)) || (next >= end && long);
-        if self.session.is_some() && soon {
-            let bytes = Anchor::extent(self.target, next.min(end))?;
-            self.fresh.get_or_insert_with(|| Fresh::start(bytes));
         }
         Ok(())
     }

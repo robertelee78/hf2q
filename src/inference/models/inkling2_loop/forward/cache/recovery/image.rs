@@ -3,13 +3,143 @@
 //! corresponding conv inputs. Disk images include the global rows as well.
 use super::*;
 use rayon::prelude::*;
+use std::{
+    cell::OnceCell,
+    sync::{
+        mpsc::{channel, Receiver},
+        Arc,
+    },
+};
 
 /// An anonymous staging or retained image. A short read, cancellation or
 /// preflight error unmaps it.
 pub(super) struct Storage {
-    pub(super) data: MmapMut,
-    charge: usize,
+    // Shared only with the checksum of a finished image.
+    data: Arc<MmapMut>,
+    pub(super) charge: usize,
+    /// All of it is written before anyone reads it, so it may serve again.
+    again: bool,
     pool: Rc<Pool>,
+}
+
+/// Unmapping takes milliseconds, which the next prompt need not wait.
+fn unmap(data: impl Send + 'static) {
+    rayon::spawn(move || drop(data));
+}
+
+/// Memory for an image, every page of it written once.
+pub(in super::super) struct Spare {
+    bytes: usize,
+    made: Made,
+}
+
+enum Made {
+    Ready(MmapMut),
+    /// The job skips it once the mark is gone.
+    Soon(Receiver<MmapMut>, Arc<()>),
+}
+
+impl Pool {
+    /// How many images may wait for the next positions: a new prompt of some
+    /// thousand tokens keeps three on its way and its end.
+    const SPARE: usize = 4;
+
+    fn spare_bytes(&self) -> usize {
+        self.spare.borrow().iter().map(|spare| spare.bytes).sum()
+    }
+
+    fn take_spare(&self, bytes: usize) -> Option<MmapMut> {
+        let mut spares = self.spare.borrow_mut();
+        let fits = |spare: &Spare| spare.bytes == bytes;
+        let ready = |spare: &Spare| fits(spare) && matches!(spare.made, Made::Ready(_));
+        let i = spares.iter().position(ready);
+        let i = i.or_else(|| spares.iter().position(fits))?;
+        match spares.remove(i).made {
+            Made::Ready(data) => Some(data),
+            Made::Soon(data, _) => data.recv().ok(),
+        }
+    }
+
+    /// Whether memory for more than one position is left.
+    pub(super) fn several(&self) -> bool {
+        self.available.get() > 1
+    }
+
+    /// Count memory of this grant. The oldest spare images make room for it.
+    fn hold(&self, charge: usize) {
+        self.used.set(self.used.get() + charge);
+        while self.used.get() + self.spare_bytes() > self.grant {
+            let mut spares = self.spare.borrow_mut();
+            if spares.is_empty() {
+                return;
+            }
+            spares.remove(0).release();
+        }
+    }
+
+    /// Room for one more spare image, if need be instead of one of another size.
+    fn spare_room(&self, bytes: usize) -> bool {
+        let mut spares = self.spare.borrow_mut();
+        if spares.len() == Self::SPARE {
+            let Some(other) = spares.iter().position(|spare| spare.bytes != bytes) else {
+                return false;
+            };
+            spares.remove(other).release();
+        }
+        drop(spares);
+        self.used.get() + self.spare_bytes() + bytes <= self.grant
+    }
+
+    fn keep_spare(&self, data: MmapMut) {
+        let bytes = data.len();
+        if !self.spare_room(bytes) {
+            return unmap(data);
+        }
+        let made = Made::Ready(data);
+        self.spare.borrow_mut().push(Spare { bytes, made });
+    }
+
+    /// Make memory for the next positions while nobody waits for it: the first
+    /// write to all pages of one image takes 14 ms on an M5 Ultra.
+    pub(super) fn prepare(&self, bytes: usize) {
+        let mut wanted = Vec::new();
+        while self.spare_room(bytes) {
+            let (send, receive) = channel();
+            let mark = Arc::new(());
+            wanted.push((send, Arc::downgrade(&mark)));
+            let made = Made::Soon(receive, mark);
+            self.spare.borrow_mut().push(Spare { bytes, made });
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        rayon::spawn(move || {
+            for (send, mark) in wanted {
+                if mark.strong_count() == 0 {
+                    continue;
+                }
+                if let Ok(mut data) = MmapMut::map_anon(bytes) {
+                    data.chunks_mut(4096).for_each(|page| page[0] = 0);
+                    let _ = send.send(data);
+                }
+            }
+        });
+    }
+}
+
+impl Spare {
+    fn release(self) {
+        match self.made {
+            Made::Ready(data) => unmap(data),
+            Made::Soon(data, mark) => {
+                drop(mark);
+                // If it is being made, its memory counts until it is gone.
+                if let Ok(data) = data.recv() {
+                    unmap(data);
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn charge(t: &Target<'_>, bytes: usize) -> Result<usize> {
@@ -25,8 +155,7 @@ impl Storage {
         t: &Target<'_>,
         bytes: usize,
         quota: usize,
-        fresh: Option<MmapMut>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<(Self, bool)>> {
         let pool = &t.state.pool;
         let Some(available) = pool.available.get().checked_sub(1) else {
             return Ok(None);
@@ -35,43 +164,71 @@ impl Storage {
         if charge > quota {
             return Ok(None);
         }
-        let data = match fresh.filter(|data| data.len() == bytes) {
-            Some(data) => data,
-            None => MmapMut::map_anon(bytes)?,
+        let (data, warm) = match pool.take_spare(bytes) {
+            Some(data) => (data, true),
+            None => (MmapMut::map_anon(bytes)?, false),
         };
         pool.available.set(available);
-        Ok(Some(Self {
-            data,
+        pool.hold(charge);
+        let image = Self {
+            data: Arc::new(data),
             charge,
+            again: false,
             pool: Rc::clone(pool),
-        }))
+        };
+        Ok(Some((image, warm)))
+    }
+
+    pub(super) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub(super) fn data_mut(&mut self) -> Result<&mut [u8]> {
+        let data = Arc::get_mut(&mut self.data).context("Inkling image is in use")?;
+        Ok(&mut data[..])
+    }
+}
+
+/// The rows that the writing displaces, under the same grant.
+pub(super) struct Journal {
+    pub(super) data: MmapMut,
+    pub(super) charge: usize,
+    pool: Rc<Pool>,
+}
+
+impl Journal {
+    pub(super) fn reserve(t: &Target<'_>, bytes: usize, free: usize) -> Result<Option<Self>> {
+        let charge = charge(t, bytes)?;
+        if charge > free {
+            return Ok(None);
+        }
+        let data = MmapMut::map_anon(bytes)?;
+        let pool = Rc::clone(&t.state.pool);
+        pool.hold(charge);
+        Ok(Some(Self { data, charge, pool }))
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        self.pool.used.set(self.pool.used.get() - self.charge);
     }
 }
 
 impl Drop for Storage {
     fn drop(&mut self) {
         self.pool.available.set(self.pool.available.get() + 1);
-    }
-}
-
-/// Memory for the next capture, made while the GPU reads the tile before it.
-/// The first write to each new page costs more than the copy itself.
-pub(super) struct Fresh(std::sync::mpsc::Receiver<MmapMut>);
-
-impl Fresh {
-    pub(super) fn start(bytes: usize) -> Self {
-        let (send, receive) = std::sync::mpsc::channel();
-        rayon::spawn(move || {
-            if let Ok(mut data) = MmapMut::map_anon(bytes) {
-                data.chunks_mut(4096).for_each(|page| page[0] = 0);
-                let _ = send.send(data);
-            }
-        });
-        Self(receive)
-    }
-
-    fn take(self) -> Option<MmapMut> {
-        self.0.recv().ok()
+        self.pool.used.set(self.pool.used.get() - self.charge);
+        let Ok(empty) = MmapMut::map_anon(1) else {
+            return;
+        };
+        let data = std::mem::replace(&mut self.data, Arc::new(empty));
+        match Arc::try_unwrap(data) {
+            Ok(data) if self.again => self.pool.keep_spare(data),
+            Ok(data) => unmap(data),
+            // Not reached: an anchor waits for its checksum.
+            Err(data) => drop(data),
+        }
     }
 }
 
@@ -139,7 +296,8 @@ impl Layout {
     }
 
     pub(super) fn stage(&self, t: &Target<'_>, quota: usize) -> Result<Option<Storage>> {
-        Storage::reserve(t, self.bytes, quota, None)
+        let image = Storage::reserve(t, self.bytes, quota)?;
+        Ok(image.map(|(image, _)| image))
     }
 
     /// The authenticated journal was read into the inactive G2 staging root.
@@ -159,7 +317,7 @@ impl Layout {
             &mut t.slots,
             self.position,
             false,
-            bytemuck::cast_slice(&image.data[..]),
+            bytemuck::cast_slice(image.data()),
         )?;
         std::mem::swap(&mut t.state.undo, &mut t.state.staging);
         t.state.previous = Some(before);
@@ -177,17 +335,48 @@ pub(super) struct Anchor {
     // encode the preceding text. Only that shorter global prefix is borrowed.
     pub(super) pre_marker: bool,
     prefix: Hash,
-    digest: Hash,
+    digest: Digested,
     image: Storage,
 }
 
 impl Drop for Anchor {
-    // Unmapping takes milliseconds, which the next prompt need not wait.
+    // The memory counts until the checksum has let go of it as well.
     fn drop(&mut self) {
-        if let Ok(empty) = MmapMut::map_anon(1) {
-            let data = std::mem::replace(&mut self.image.data, empty);
-            rayon::spawn(move || drop(data));
+        self.digest.finish();
+    }
+}
+
+/// The checksum of an image, made while the answer already begins.
+struct Digested {
+    receive: Receiver<Hash>,
+    hash: OnceCell<Option<Hash>>,
+}
+
+impl Digested {
+    fn start(data: &Arc<MmapMut>, views: impl Send + 'static) -> Self {
+        let (send, receive) = channel();
+        let data = Arc::clone(data);
+        rayon::spawn(move || {
+            drop(views);
+            let hash = anchor_digest(&data);
+            // The image may serve again as soon as its owner lets go.
+            drop(data);
+            let _ = send.send(hash);
+        });
+        Self {
+            receive,
+            hash: OnceCell::new(),
         }
+    }
+
+    fn finish(&self) -> Option<Hash> {
+        *self.hash.get_or_init(|| self.receive.recv().ok())
+    }
+
+    /// Whether `data` is still what it was.
+    fn holds(&self, data: &[u8]) -> bool {
+        let hash = self.finish();
+        hash.is_some_and(|hash| anchor_digest(data) == hash)
     }
 }
 
@@ -227,7 +416,6 @@ impl Anchor {
     pub(super) fn capture(
         t: &Target<'_>,
         quota: usize,
-        fresh: Option<Fresh>,
     ) -> Result<Option<Self>> {
         let layout = Layout::at(t, t.cursor)?;
         ensure!(
@@ -238,10 +426,10 @@ impl Anchor {
             .rings
             .checked_add(layout.journal)
             .context("ring extent overflow")?;
-        let Some(mut image) = Storage::reserve(t, n, quota, fresh.and_then(Fresh::take))? else {
+        let Some((mut image, _)) = Storage::reserve(t, n, quota)? else {
             return Ok(None);
         };
-        let mut rest = &mut image.data[..];
+        let mut rest = image.data_mut()?;
         let mut copies = Vec::with_capacity(48 * 6);
         for (i, view) in layout.planes(t)?.into_iter().enumerate() {
             if !layout.borrowed(i) {
@@ -256,15 +444,23 @@ impl Anchor {
         copies
             .into_par_iter()
             .for_each(|(part, bytes)| part.copy_from_slice(bytes));
-        Ok(Some(Self::of(layout, t.prefix_key(), image)))
+        Ok(Some(Self::of(layout, t.prefix_key(), image, ())))
     }
 
-    pub(super) fn of(layout: Layout, prefix: Hash, image: Storage) -> Self {
+    /// `views` of the image are released after it is finished, which takes as
+    /// long as the checksum.
+    pub(super) fn of(
+        layout: Layout,
+        prefix: Hash,
+        mut image: Storage,
+        views: impl Send + 'static,
+    ) -> Self {
+        image.again = true;
         Self {
             layout,
             pre_marker: false,
             prefix,
-            digest: anchor_digest(&image.data),
+            digest: Digested::start(&image.data, views),
             image,
         }
     }
@@ -296,7 +492,7 @@ impl Anchor {
         ensure!(self.prefix == prefix, "wrong Inkling anchor prefix");
         ensure!(
             self.image.data.len() == self.layout.rings + self.layout.journal
-                && anchor_digest(&self.image.data) == self.digest,
+                && self.digest.holds(self.image.data()),
             "corrupt Inkling anchor"
         );
         Ok(before)
@@ -329,13 +525,17 @@ impl Anchor {
         );
         let (rings, undo) = self.image.data.split_at(self.layout.rings);
         let mut src: &[u16] = bytemuck::cast_slice(rings);
+        let mut copies = Vec::with_capacity(dest.len());
         for (i, plane) in dest.iter_mut().enumerate() {
             if !self.layout.borrowed(i) {
                 let (part, rest) = src.split_at(plane.len());
-                plane.copy_from_slice(part);
+                copies.push((&mut **plane, part));
                 src = rest;
             }
         }
+        copies
+            .into_par_iter()
+            .for_each(|(plane, part)| plane.copy_from_slice(part));
         t.state.undo.clear();
         if self.pre_marker {
             // Apply the marker's destructive writes in reverse before publishing

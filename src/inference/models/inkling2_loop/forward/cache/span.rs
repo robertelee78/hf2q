@@ -39,6 +39,9 @@ impl Span {
             }
         }
         let prefix = last.append(previous);
+        for border in borders.iter_mut().filter(|b| b.rows == n) {
+            border.prefix = prefix;
+        }
         let cells = t
             .slots
             .iter()

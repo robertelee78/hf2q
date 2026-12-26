@@ -16,6 +16,7 @@ use crate::core::bounded_file::read_bounded_regular_nofollow;
 use crate::core::written::{Spelling, Written};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -80,6 +81,26 @@ enum Encoding {
         tokenizer: tokenizers::Tokenizer,
         spellings: Vec<Vec<u8>>,
     },
+}
+
+/// A long text in parts that give the same tokens as the whole. No match of the
+/// splitter holds a line break and a letter or digit after it, none looks back,
+/// and a run of spaces that ends in a line break never needs its lookahead.
+fn parts(text: &str) -> Vec<&str> {
+    const PART: usize = 4096;
+    let bytes = text.as_bytes();
+    let (mut parts, mut from) = (Vec::new(), 0);
+    while bytes.len() - from > 2 * PART {
+        let mut pairs = bytes[from + PART..].windows(2);
+        let Some(i) = pairs.position(|w| w[0] == b'\n' && w[1].is_ascii_alphanumeric()) else {
+            break;
+        };
+        let to = from + PART + i + 1;
+        parts.push(&text[from..to]);
+        from = to;
+    }
+    parts.push(&text[from..]);
+    parts
 }
 
 pub struct InklingTokenizer {
@@ -152,10 +173,15 @@ impl InklingTokenizer {
     pub fn ordinary(&self, text: &str) -> Result<Vec<u32>> {
         match &self.encoding {
             Encoding::Source(bpe) => Ok(bpe.encode(text, &Default::default())?.0),
-            Encoding::Public { tokenizer, .. } => tokenizer
-                .encode(text, false)
-                .map(|encoding| encoding.get_ids().to_vec())
-                .map_err(|error| anyhow::anyhow!("Inkling BPE: {error}")),
+            Encoding::Public { tokenizer, .. } => {
+                let ids = parts(text).into_par_iter().map(|part| {
+                    tokenizer
+                        .encode(part, false)
+                        .map(|encoding| encoding.get_ids().to_vec())
+                        .map_err(|error| anyhow::anyhow!("Inkling BPE: {error}"))
+                });
+                Ok(ids.collect::<Result<Vec<_>>>()?.concat())
+            }
         }
     }
     /// Remember the answers in `ids` that start at `from` or later.

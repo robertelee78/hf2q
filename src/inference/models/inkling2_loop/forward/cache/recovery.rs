@@ -28,7 +28,8 @@ mod trail;
 pub use archive::Archive;
 use archive::Snapshot;
 pub(in super::super) use border::Border;
-use image::{Anchor, Fresh, Layout};
+pub(super) use image::Spare;
+use image::{Anchor, Journal, Layout};
 use media::{Prefix, Stamp};
 pub(super) use trail::TRAIL;
 
@@ -168,13 +169,8 @@ struct Ledger {
     /// The length of the prompt that `anchor` was kept in.
     opening: usize,
     trail: Vec<Anchor>,
-    prompt_undo: Option<PromptUndo>,
+    prompt_undo: Option<Journal>,
     canonical_cue: bool,
-}
-
-struct PromptUndo {
-    data: MmapMut,
-    charge: usize,
 }
 
 // The single committed parent and its live ledger share an ID allocation.
@@ -189,8 +185,16 @@ pub struct Recovery {
     deferred: bool,
 }
 
+/// Memory for the next positions. From `trail::RINGS` on all take the same.
+fn prepare(t: &Target<'_>) -> Result<()> {
+    let bytes = Anchor::extent(t, t.capacity)?;
+    t.state.pool.prepare(bytes);
+    Ok(())
+}
+
 impl Recovery {
     pub fn new(t: &Target<'_>) -> Result<Self> {
+        prepare(t)?;
         let plan = &t
             .admission()
             .context("Inkling recovery requires a G2 reservation")?
@@ -597,6 +601,7 @@ impl Recovery {
         };
         t.borders.clear();
         t.passed.clear();
+        t.finish = None;
         let mut turn = Turn {
             owner: self,
             target: t,
@@ -607,7 +612,7 @@ impl Recovery {
             media,
             anchor: None,
             points,
-            fresh: None,
+            finish: None,
             displaces,
             last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
@@ -625,7 +630,7 @@ impl Recovery {
 struct Pending {
     ids: Vec<u32>,
     cue: Option<cue::Cue>,
-    prompt_undo: Option<MmapMut>,
+    prompt_undo: Option<Journal>,
     // The end of this prompt. A failed turn must not leave it with older IDs.
     mark: Option<Anchor>,
 }
@@ -642,7 +647,8 @@ pub struct Turn<'a, 'd> {
     anchor: Option<Anchor>,
     /// Positions inside this prompt. A failed or cancelled read drops them.
     points: Vec<Anchor>,
-    fresh: Option<Fresh>,
+    /// The end of the prompt, kept by the tile that read it.
+    finish: Option<Border>,
     /// Another conversation, which had this lane, ends with this turn.
     displaces: bool,
     last_message: Option<usize>,
@@ -706,6 +712,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         let at = self.target.cursor;
         self.collect();
         self.target.borders.clear();
+        self.target.finish = None;
         // The place before the last message is kept only once.
         let last = self.last_message;
         let last = last.filter(|_| !self.receipt.preserved && self.anchor.is_none());
@@ -735,6 +742,11 @@ impl<'a, 'd> Turn<'a, 'd> {
         for after in inside.unwrap_or_default() {
             self.keep_inside(after)?;
         }
+        self.keep_finish(rows)?;
+        // While the GPU reads: what the next tile or prompt will want.
+        if self.session.is_some() {
+            prepare(self.target)?;
+        }
         Ok(())
     }
 
@@ -763,7 +775,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(self.pending.is_none(), "Inkling position after the prompt");
         let quota = self.owner.payload_quota(t, self.media.capacity());
-        self.anchor = Anchor::capture(t, quota / share, self.fresh.take())?;
+        self.anchor = Anchor::capture(t, quota / share)?;
         Ok(())
     }
 
@@ -797,10 +809,10 @@ impl<'a, 'd> Turn<'a, 'd> {
                 mark = self.mark(0)?;
             } else {
                 let quota = self.owner.payload_quota(t, self.media.capacity());
-                self.anchor = Anchor::capture(t, quota, self.fresh.take())?;
+                self.anchor = self.settled(quota)?;
             }
         }
-        self.fresh = None;
+        self.finish = None;
         self.pending = Some(Pending {
             ids,
             cue: None,
@@ -902,7 +914,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                             t,
                             session,
                             prompt,
-                            Snapshot::BeforeCue(bytemuck::cast_slice(&undo[..])),
+                            Snapshot::BeforeCue(bytemuck::cast_slice(&undo.data[..])),
                         )?
                         .map(|saved| (self.receipt.prompt, saved));
                     commit.persisted |= publication.is_some();
@@ -933,16 +945,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             }
             trail.append(&mut self.points);
             trail.extend(pending.mark.take());
-            let prompt_undo = pending
-                .prompt_undo
-                .take()
-                .map(|data| {
-                    Ok::<_, anyhow::Error>(PromptUndo {
-                        charge: image::charge(t, data.len())?,
-                        data,
-                    })
-                })
-                .transpose()?;
+            let prompt_undo = pending.prompt_undo;
             let ledger = Ledger {
                 session,
                 ids: pending.ids,
