@@ -119,7 +119,6 @@ fn encode_impl(
     collect_images: bool,
 ) -> Result<EncodedPrompt, EncodingError> {
     for message in context.iter().chain(messages) {
-        preprocess::validate_text(message)?;
         if !matches!(
             message.role.as_str(),
             "system" | "user" | "assistant" | "tool" | "latest_reminder"

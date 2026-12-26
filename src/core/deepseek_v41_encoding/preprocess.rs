@@ -1,5 +1,5 @@
 use super::types::text_block;
-use super::{invalid, EncodingError, Message, OrderedValue, IMAGE_PLACEHOLDER};
+use super::{invalid, EncodingError, Message, OrderedValue};
 
 /// Merge adjacent user/tool messages without mutating the caller's history.
 pub fn merge_tool_messages(messages: &[Message]) -> Vec<Message> {
@@ -134,30 +134,12 @@ pub(super) fn sort_tool_results(messages: &mut [Message]) {
     }
 }
 
-pub(super) fn validate_text(message: &Message) -> Result<(), EncodingError> {
-    for text in [
-        message.content.as_ref().and_then(OrderedValue::text),
-        message.reasoning_content.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if text.contains(IMAGE_PLACEHOLDER) {
-            return Err(invalid(
-                "literal image control token in text; use image content blocks",
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn process_images(
     messages: &mut [Message],
     collect: bool,
 ) -> Result<Vec<OrderedValue>, EncodingError> {
     let mut images = Vec::new();
     for message in messages {
-        validate_text(message)?;
         if message.content_blocks.is_none()
             && matches!(message.content, Some(OrderedValue::Array(_)))
         {
@@ -216,15 +198,9 @@ fn process_blocks(
                 // to a text placeholder here would lose the trust boundary.
             }
             "tool_result" => {
-                if block.field("content").contains(IMAGE_PLACEHOLDER) {
-                    return Err(invalid("literal image control token in tool result text"));
-                }
                 if let Some(OrderedValue::Array(nested)) = block.get("content") {
                     process_blocks(nested, images, collect)?;
                 }
-            }
-            "text" if block.field("text").contains(IMAGE_PLACEHOLDER) => {
-                return Err(invalid("literal image control token in text block"))
             }
             _ => {}
         }
