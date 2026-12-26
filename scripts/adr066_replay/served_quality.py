@@ -41,7 +41,10 @@ def compare(root, candidate, limits, expected):
             require(0 < len(targets) == case['count'], 'missing teacher positions')
             mode = 'vision' if case.get('image') else 'main'
             drafts = [(j, k) for j in case['draft_blocks'] for k in range(5)]
-            for kind, pairs in ((mode, targets), ('dspark', drafts)):
+            roles = [(mode, targets)]
+            if drafts:
+                roles.append(('dspark', drafts))
+            for kind, pairs in roles:
                 positions = []
                 with (candidate / f'{i:03}.{kind}.f32').open('rb') as f:
                     for j, k in pairs:
@@ -54,8 +57,6 @@ def compare(root, candidate, limits, expected):
                         positions.append(dict(block=j, offset=k, reference_sha256=digest(row),
                                               candidate_sha256=digest(other), **metrics))
                     require(not f.read(1), 'additional candidate rows')
-                if not positions:
-                    continue
                 agreement = sum(p['ref'] == p['candidate'] for p in positions) / len(positions)
                 worst = max(p['kl'] for p in positions)
                 rule = limits[kind]

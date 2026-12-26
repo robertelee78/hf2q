@@ -311,7 +311,7 @@ impl PrefixSession {
         input: &[u32],
         cut: usize,
         options: &EncodeOptions,
-        draft: &Draft,
+        draft: Option<&Draft>,
     ) -> Result<()> {
         let turn = self.kept.slots[0].turn.take().context("teacher slice needs a donor")?;
         let cache = self.model.cache();
