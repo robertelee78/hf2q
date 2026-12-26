@@ -823,6 +823,19 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 - Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file (one and four agents, follow-ups, cancelled reads, a picture) gave the same text, and with the public file the 15 conversations saved before the first cancel had the same bytes.
 - 24 copies of the public file with one damaged weight each were all refused, as before.
 - Each new kernel alone, against the one it replaces: at least 21,600 outputs of each attention and projection kernel and 1,200 of each of the other steps, on the M5 Ultra with macOS 27.2.1, all with the bits of the old kernel rounded to BF16, or its own bits for what was BF16 before. The run on an M5 Max with macOS 27.3 is still to come.
+- The same comparison on an M5 Max with macOS 27.3, for commit `0bff98195`: all 56 cases equal, and one value that is not finite was reported in 2,400 of 2,400 cases. For projections and attention the F32 result of the old kernel is first rounded to BF16, so this proves the rounded values and not the F32 bits, which no later step reads; queries, keys and values, residuals and caches are compared bit by bit. A later test for sums of squares that overflow, and one of the message before the experts, are not part of this run.
+
+| Milliseconds for one tile of 2,048 rows, M5 Max, macOS 27.3 | before | now |
+|---|---:|---:|
+| projection, 2,304 to 3,072 columns | 0.612 | 0.562 |
+| projection, 2,304 to 1,024 columns | 0.180 | 0.184 |
+| queries, local, after 4,096 tokens | 0.179 | 0.124 |
+| residual at a boundary, local, after 4,096 tokens | 0.551 | 0.333 |
+| caches, local, after 4,096 tokens | 0.053 | 0.026 |
+| local attention after 4,096 tokens | 1.562 | 1.560 |
+| global attention after 1,024 tokens | 2.701 | 2.718 |
+
+Whole tiles of attention take between 2% less and 1% more in the nine cases. These are kernels alone, not the server.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
