@@ -742,7 +742,21 @@ Main `56ca8a822` against this change; public NVFP4 file, drafting off, one read 
 
 The last visit of a prompt tile: after the last of the 48 visits only the end of the tile is read again. The scores need its last row, the short histories the last four, and their journal the row before those; keys and values are stored for all rows before. So attention and experts of that visit leave out the first rows in whole blocks of 64, and at least 64 rows remain, because the experts have other kernels, with other rounding, for few rows. The places left out keep finite values of an earlier visit. With a drafter all rows are computed, because it reads them.
 
-@LAST@
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.238 | 0.236, 0.241 |
+| 1,111 tokens | 0.264, 0.248 | 0.245, 0.246 |
+| 1,224 tokens | 0.263, 0.263 | 0.261, 0.263 |
+| 10,297 tokens | 1.801, 1.800 | 1.792, 1.781 |
+| 10,551 tokens | 1.838, 1.836 | 1.819, 1.816 |
+| 86,289 tokens | 19.29, 19.33 | 18.61, 18.61 |
+| 87,048 tokens | 19.62, 19.60 | 18.90, 18.91 |
+
+The code of `17cb65454` against this change on top of it; public NVFP4 file, no drafter, one read per figure, load average 3 to 5. The last visit reads the whole history of a global layer, so long prompts gain most, about 4%; at 1K nothing is gained or lost. An M5 Max was not timed.
+
+- Same results: 61 requests with one and four agents, follow-ups, cancelled reads and a picture gave the same text and the same cached tokens, and the 15 saved conversations before the first cancel had the same bytes. This held without and with `--glp`, and for a Q4_K_M file, all without a drafter.
+- The attention kernels got an offset for the first row. Alone, 1,200 outputs of the last 64 to 127 rows, for five inputs of local and five of global attention, had the bits of the earlier kernels on the M5 Ultra with macOS 27.2.1.
+- With `HF2Q_MM_ID_ROUTING_THRESHOLD`, a variable for measurements, set above its default of 32, a file whose experts are not NVFP4 can round the remaining rows differently.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
