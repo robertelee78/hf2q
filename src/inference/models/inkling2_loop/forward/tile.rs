@@ -433,6 +433,10 @@ impl Tile {
                     }
                 }
             }
+            // Only the scores and the short histories read what the last
+            // visit leaves, unless a drafter reads all rows of it.
+            let drafts = t.memory.as_ref().is_some_and(|memory| memory.active);
+            plane.only_end(logical + 1 == plan.len() && !drafts);
             let bank = &t.bank;
             let memory = &mut t.memory;
             let kept = &mut t.kept;
