@@ -193,6 +193,13 @@ static CHECKPOINTS: [Checkpoint; 8] = [
     ),
 ];
 
+/// Revisions whose weight files are the same as those of the revision above, by
+/// the SHA-256 that Hugging Face lists: (this one, the one above).
+const SAME_WEIGHTS: [(&str, &str); 1] = [
+    // Inkling 2 Mini: only the README and an evaluation result differ.
+    ("b85c3cfa615fc413cc9af3379f491b963f3b586a", "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9"),
+];
+
 pub(crate) enum Identity {
     Matches(&'static Checkpoint),
     /// Near the original: a low-bit file of it, or a light fine-tune.
@@ -269,7 +276,7 @@ impl Finding {
     }
 
     /// The warning for a file that names this model but not the revision hf2q
-    /// compares with. The weights often did not change between revisions.
+    /// compares with, nor one known to have the same weights.
     pub fn revision_warning(&self, made_for: Option<&str>) -> Option<String> {
         let (Identity::Matches(checkpoint) | Identity::Close(checkpoint)) = self.identity else {
             return None;
@@ -277,6 +284,13 @@ impl Finding {
         match made_for {
             None => Some("the file does not say which revision of the model it was made for, so its fit is unverified".into()),
             Some(own) if own.eq_ignore_ascii_case(checkpoint.revision) => None,
+            Some(own)
+                if SAME_WEIGHTS.iter().any(|(same, known)| {
+                    own.eq_ignore_ascii_case(same) && *known == checkpoint.revision
+                }) =>
+            {
+                None
+            }
             Some(own) => Some(format!(
                 "the file was made for revision {own} of {}, hf2q knows {}; its fit is unverified",
                 checkpoint.name(),
@@ -535,4 +549,24 @@ fn rounding(kind: GgmlType) -> Option<(f64, bool)> {
         IQ1_S => (0.507, false),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_revision_with_other_or_unknown_weights_is_warned_about() {
+        for (same, known) in SAME_WEIGHTS {
+            let checkpoint = CHECKPOINTS.iter().find(|c| c.revision == known).unwrap();
+            let finding = Finding { identity: Identity::Matches(checkpoint), nearest: None, text: String::new() };
+            assert_eq!(finding.revision_warning(Some(same)), None);
+            assert_eq!(finding.revision_warning(Some(known)), None);
+            assert!(finding.revision_warning(Some(&"a".repeat(40))).unwrap().contains("unverified"));
+            assert!(finding.revision_warning(None).is_some());
+        }
+        // The list is for its own model only.
+        let other = Finding { identity: Identity::Matches(&CHECKPOINTS[1]), nearest: None, text: String::new() };
+        assert!(other.revision_warning(Some(SAME_WEIGHTS[0].0)).is_some());
+    }
 }
