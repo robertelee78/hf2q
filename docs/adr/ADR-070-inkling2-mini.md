@@ -793,6 +793,18 @@ Main `9d2e5615e` against this change; public NVFP4 file, no drafter, one read pe
 - The four texts, read from token 0 in tiles of 1,024: all 2,048 rows of scores have the same bits as before, so their divergence from llama.cpp stays as it was.
 - To compare the other order of adding, the two 24K texts were also read in tiles of 700, 900, 950, 1,000 and 1,001 rows (512 positions each). The mean KL against llama.cpp over the five was 0.00331 before and 0.00333 now for code (95% interval of the difference -0.0003 to 0.0004), and 0.00326 and 0.00385 for prose (-0.00004 to 0.0016). The prose difference is one position in one of the five reads: token 20,448 with a KL of 1.12 in tiles of 1,000, which puts that read at 0.0057, above the limit of 0.005. It is the position that also jumped with earlier kernels (1.047 and 1.686, above) and reacts to tiny changes; in the other four reads it stays at or below 0.016. The server reads a new text in tiles of 1,024, not of 1,000.
 - In a stand-alone comparison with macOS 27.2.1 on the M5 Ultra, 7,740 outputs of each form in 14 cases had the bits of the kernels before, or, where the order differs, agreed among themselves.
+- The same comparison on an M5 Max with macOS 27.3: 43,200 outputs of each form in 14 cases, none wrong. In the last case below main adds in another order, so there the outputs were only compared with each other.
+
+| Milliseconds for one tile of global attention, M5 Max, macOS 27.3 | before | now | the same change in two kernels |
+|---|---:|---:|---:|
+| 2,048 rows after 1,024 tokens | 2.94 | 2.87 | 2.59 |
+| 1,024 rows after 6,144 | 3.65 | 3.45 | 3.49 |
+| 1,024 rows after 30,720 | 16.2 | 14.5 | 16.1 |
+| 2,048 rows after 61,440 | 64.5 | 56.7 | 64.3 |
+| 1,000 rows after 86,016 | 43.5 | 39.6 | 43.3 |
+| 109 rows after 90,000 | 5.07 | 4.53 | 5.23 |
+
+Local attention, whose kernel got the same source changes, stays within 2%. These are times of the kernels alone, not of the server, on the M5 Max.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
