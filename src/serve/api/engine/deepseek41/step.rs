@@ -107,9 +107,12 @@ impl Worker {
                 std::thread::sleep(Duration::from_millis(1));
                 return Ok(Step::idle(index));
             }
+            // Without slices the ordinary step below reads the next piece.
             let group = self
                 .cohort
-                .encode_group(std::iter::once(Some(&slot.pending)));
+                .can_interleave()
+                .then(|| self.cohort.encode_group(std::iter::once(Some(&slot.pending))))
+                .flatten();
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
@@ -248,9 +251,13 @@ impl Worker {
                 .enumerate()
                 .filter_map(|(i, lane)| lane.as_ref().filter(|_| included[i]))
         };
-        let group = self
+        let mut group = self
             .cohort
             .encode_group(chosen().map(|s| s.token.is_none().then_some(&s.pending)));
+        if matches!(turn, choice::Turn::Prompt { live: 1.., .. }) && !self.cohort.can_interleave() {
+            // Agents that write wait for a whole piece: take one lane's share.
+            group = None;
+        }
         let active = chosen().count();
         if active == 1 {
             if let Some(width) = group {

@@ -69,12 +69,14 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 }
 
 struct Worker {
-    interleave: bool,
+    /// Prompts are read one by one, not all together.
+    in_order: bool,
     owed: usize,
     /// Tokens of undivided prompts read since the running agents last wrote.
     read: usize,
-    /// A short prompt went first since the last long span finished.
-    passed: bool,
+    /// Arrival of the short prompt that went first since the last piece of
+    /// another one finished.
+    passed: Option<u64>,
     cohort: Cohort,
     draft: Option<Draft>,
     adaptive: bool,
@@ -380,8 +382,8 @@ impl Worker {
                     .cohort
                     .advance(idx, &mut slot.pending)
                     .map_err(SlotAwareGpuFatal::invariant)?;
-                if sizes[idx] > choice::SHORT {
-                    self.passed = false;
+                if self.passed != Some(slot.arrival) {
+                    self.passed = None;
                 }
                 self.scheduler
                     .advance_after_prefill(slot.handle, sizes[idx] as u32);
@@ -557,10 +559,10 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
-        interleave: (adaptive || model.draft.is_none()) && cohort.can_interleave(),
+        in_order: adaptive || model.draft.is_none(),
         owed: 0,
         read: 0,
-        passed: false,
+        passed: None,
         vision: model.vision,
         draft: model.draft,
         adaptive,
