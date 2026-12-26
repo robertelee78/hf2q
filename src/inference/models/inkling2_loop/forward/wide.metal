@@ -123,6 +123,24 @@ METAL_FUNC void ita_step(thread ita_dots &dots, thread ita_blend &blend, thread 
     blend.run(left, values, acc);
 }
 
+// `count` blocks are read. From the one with number `at` on, their place is
+// `gap` blocks further.
+struct ita_span {
+    int count, at, gap;
+};
+// Which blocks of the ring hold a key for the row at position `low` or a later
+// one. The others are the oldest: they follow the newest key in slot order.
+inline ita_span ita_ring_span(const int start, const int low) {
+    const int blocks = (min(start, ITA_W) + ITA_C - 1) / ITA_C, newest = (start - 1) & (ITA_W - 1);
+    const int at = start > ITA_W ? (newest / ITA_C + 1) % (ITA_W / ITA_C) : 0;
+    // Of the newest key in the oldest block. In each block after it, it is 32 less.
+    const int age = low - start + 1 + ((newest - at * ITA_C - ITA_C + 1) & (ITA_W - 1));
+    const int gap = low - start + 1 >= ITA_W ? blocks
+        : age < ITA_W ? 0 : min((age - ITA_W) / ITA_C + 1, max(blocks - 1, 0));
+    const int wrapped = at + gap - blocks;
+    return {blocks - gap, wrapped > 0 ? 0 : at, wrapped > 0 ? wrapped : gap};
+}
+
 // Global attention after a long history takes two kernels, FAR and then NEAR:
 // one that computes the mask for all keys, or with a loop for each kind of key,
 // takes up to twice as long. FAR leaves its sums in
@@ -183,24 +201,33 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
         }
         return;
     }
-    for (int part = 0; part < 2; ++part) {
-        // The ring's slots stay in slot order; age comes from the slot.
-        const bool ring = part == 0 && !GLOBAL;
-        const int length = part ? high - start + 1 : (GLOBAL ? start : min(start, ITA_W));
-        for (int at = part ? 0 : far; at < length; at += ITA_C) {
-            // Never read past the end of a history that is not whole blocks.
-            const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
-            const int origin = part ? start : 0;
-            if (ring) {
-                const int last = (start - 1) & (ITA_W - 1);
-                const int back = last >= base && last < base + ITA_C ? 0
-                    : (last - (base + ITA_C - 1)) & (ITA_W - 1);
-                if (low - (start - 1 - back) >= ITA_W) continue;
-            } else if (!GLOBAL && low - (origin + base + ITA_C - 1) >= ITA_W) {
-                continue;
+    // `base`: never read past the end of a history that is not whole blocks.
+    if (GLOBAL) {
+        for (int part = 0; part < 2; ++part) {
+            const int length = part ? high - start + 1 : start;
+            for (int at = part ? 0 : far; at < length; at += ITA_C) {
+                const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
+                ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
+                    (part ? v : prior_v) + kv, table, {base, at, part ? start : 0, false, part == 1},
+                    start, lane);
             }
-            ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
-                (part ? v : prior_v) + kv, table, {base, at, origin, ring, part == 1}, start, lane);
+        }
+    } else {
+        // The blocks in the window are counted before the loop. With a
+        // `continue` for the others inside it, an M5 Max on macOS 27.3 now and
+        // then left the tile's own keys out of 16 rows of a head.
+        for (int part = 0; part < 2; ++part) {
+            // The ring's slots stay in slot order; age comes from the slot.
+            const int before = max(first - ITA_W + 1, 0) / ITA_C;
+            const ita_span span = part ? ita_span{(high - start) / ITA_C + 1 - before, 0, before}
+                : ita_ring_span(start, low);
+            for (int j = 0; j < span.count; ++j) {
+                const int at = (j + (j >= span.at ? span.gap : 0)) * ITA_C;
+                const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
+                ita_step<false, GLOBAL>(dots, blend, query, acc, rows, (part ? k : prior_k) + kv,
+                    (part ? v : prior_v) + kv, table, {base, at, part ? start : 0, part == 0, part == 1},
+                    start, lane);
+            }
         }
     }
 
