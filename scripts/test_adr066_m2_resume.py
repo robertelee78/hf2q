@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 import unittest
@@ -22,6 +23,16 @@ def state(value=1):
     return {"residual": torch.full((1, 3, 2), value, dtype=torch.bfloat16, device="cpu"),
             "pre_mix": torch.arange(6, dtype=torch.float32, device="cpu").reshape(1, 3, 2),
             "index": torch.tensor([[[128, -1, 3]]], dtype=torch.int32, device="cpu")}
+
+
+class _AllocatedInode:
+    """Expose allocation-time inode reassignment without altering real bytes."""
+    def __init__(self, info):
+        self.info = info
+        self.st_ino = info.st_ino + 1
+
+    def __getattr__(self, name):
+        return getattr(self.info, name)
 
 
 class StateCheckpointTests(unittest.TestCase):
@@ -62,6 +73,43 @@ class StateCheckpointTests(unittest.TestCase):
             self.assertEqual(loaded["runtime"], {"kv": {"owner": 2, "offset": 128}, "flag": False})
             self.assertEqual(loaded["trace"], [{"actual": [1, None, 2.5]}])
             self.assert_tensors(loaded["tensors"], state())
+
+    def test_owned_file_allocation_inode_change_roundtrips_across_publication(self):
+        real_fstat, real_stat = os.fstat, os.stat
+
+        def allocated(info):
+            return _AllocatedInode(info) if stat.S_ISREG(info.st_mode) and info.st_size else info
+
+        with tempfile.TemporaryDirectory() as root, \
+             patch.object(resume.os, "fstat", side_effect=lambda fd: allocated(real_fstat(fd))), \
+             patch.object(resume.os, "stat", side_effect=lambda *a, **kw: allocated(real_stat(*a, **kw))):
+            path, checkpoint, _ = self.make_checkpoint(root)
+            self.assert_tensors(StateCheckpoint(path, binding=BINDING).load()["tensors"], state())
+            checkpoint.save(2, state(2), {"complete": 2}, [1, 2])
+            loaded = StateCheckpoint(path, binding=BINDING).load()
+            self.assertEqual(loaded["next_layer"], 2)
+            self.assert_tensors(loaded["tensors"], state(2))
+
+    def test_published_inode_change_during_load_still_fails_closed(self):
+        real_fstat, real_stat, real_load = os.fstat, os.stat, resume.load_file
+        changed = False
+
+        def observed(info):
+            return _AllocatedInode(info) if changed and stat.S_ISREG(info.st_mode) else info
+
+        def load_and_change(*args, **kwargs):
+            nonlocal changed
+            value = real_load(*args, **kwargs)
+            changed = True
+            return value
+
+        with tempfile.TemporaryDirectory() as root:
+            _, checkpoint, _ = self.make_checkpoint(root)
+            with patch.object(resume, "load_file", side_effect=load_and_change), \
+                 patch.object(resume.os, "fstat", side_effect=lambda fd: observed(real_fstat(fd))), \
+                 patch.object(resume.os, "stat", side_effect=lambda *a, **kw: observed(real_stat(*a, **kw))):
+                with self.assertRaisesRegex(ValueError, "checkpoint file changed"):
+                    checkpoint.load()
 
     def test_dtype_shape_scalar_empty_noncontiguous_and_overlapping_values_roundtrip(self):
         with tempfile.TemporaryDirectory() as root:
@@ -340,6 +388,43 @@ class StateCheckpointTests(unittest.TestCase):
             alias.symlink_to(path, target_is_directory=True)
             with self.assertRaisesRegex(ValueError, "symlink"):
                 StateCheckpoint(alias, binding=BINDING)
+
+    def test_valid_owned_appledouble_metadata_does_not_hide_checkpoint_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, checkpoint, manifest = self.make_checkpoint(root)
+            for partner in (manifest["state"]["file"], "manifest.json"):
+                (path / ("._" + partner)).write_bytes(b"\x00\x05\x16\x07" + b"\0" * 28)
+            self.assert_tensors(checkpoint.load()["tensors"], state())
+            checkpoint.save(2, state(2), {"complete": 2}, [0, 1])
+            self.assert_tensors(StateCheckpoint(path, binding=BINDING).load()["tensors"], state(2))
+
+    def test_sidecar_prefix_cannot_exempt_orphans_invalid_bytes_or_unsafe_links(self):
+        for damage in ("orphan", "magic", "oversize", "symlink", "hardlink", "unknown-partner"):
+            with self.subTest(damage=damage), tempfile.TemporaryDirectory() as root:
+                path, checkpoint, manifest = self.make_checkpoint(root)
+                partner = manifest["state"]["file"]
+                if damage == "orphan":
+                    partner = "state-1.safetensors"
+                elif damage == "unknown-partner":
+                    partner = "unrelated"
+                    (path / partner).write_bytes(b"keep")
+                metadata = path / ("._" + partner)
+                outside = Path(root) / "outside"
+                outside.write_bytes(b"\x00\x05\x16\x07" + b"keep")
+                if damage == "symlink":
+                    metadata.symlink_to(outside)
+                elif damage == "hardlink":
+                    os.link(outside, metadata)
+                else:
+                    data = b"not AppleDouble" if damage == "magic" else b"\x00\x05\x16\x07"
+                    if damage == "oversize":
+                        data += b"\0" * (1 << 20)
+                    metadata.write_bytes(data)
+                before = outside.read_bytes()
+                for operation in (checkpoint.load, lambda: checkpoint.save(2, state(2), {}, [])):
+                    with self.assertRaises((ValueError, OSError)):
+                        operation()
+                self.assertEqual(outside.read_bytes(), before)
 
     def test_directory_replacement_and_unowned_files_do_not_get_overwritten(self):
         with tempfile.TemporaryDirectory() as root:

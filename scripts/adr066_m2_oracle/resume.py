@@ -171,14 +171,19 @@ class _Held:
         _require(stat.S_ISREG(info.st_mode) and stat.S_ISREG(named.st_mode) and info.st_nlink == 1,
                  "checkpoint files must be regular, singly linked files")
         _require(_identity(info) == _identity(named), f"held checkpoint file replaced: {self.name}")
-        _require((info.st_dev, info.st_ino) == (self.info.st_dev, self.info.st_ino), "checkpoint inode changed")
+        _require(info.st_dev == self.info.st_dev, "checkpoint device changed")
         if self.frozen is not None:
             _require(_identity(info) == self.frozen, f"checkpoint file changed: {self.name}")
         self.directory.check()
         return info
 
     def freeze(self):
-        self.frozen = _identity(self.check())
+        # ExFAT can assign a different inode when a newly created empty file
+        # first gains a data cluster. The owned FD and its no-follow pathname
+        # must still agree throughout writing; pin the final identity only
+        # after the caller has finished and fsynced the unpublished payload.
+        self.info = self.check()
+        self.frozen = _identity(self.info)
 
     def digest(self):
         before = _identity(self.check())
@@ -199,12 +204,23 @@ class _Directory:
         self.fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self.check()
-            self.names = set(os.listdir(self.fd))
-            _require(self.names <= _NAMES, "unrecognized files in checkpoint directory")
-            for name in self.names:
+            present = set(os.listdir(self.fd))
+            companions = set()
+            for name in present:
                 info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
                 _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
                          "unsafe checkpoint link or file")
+                # Match the repository's split-artifact filesystem policy:
+                # same-directory owned partner, small regular file and magic;
+                # a filename prefix alone never exempts an unknown file.
+                if name.startswith("._") and name[2:] in present & _NAMES:
+                    with _Held(self, name) as held:
+                        before = _identity(held.check())
+                        if 4 <= before[2] <= 1 << 20 and os.pread(held.fd, 4, 0) == b"\x00\x05\x16\x07":
+                            _require(_identity(held.check()) == before, "checkpoint companion changed while reading")
+                            companions.add(name)
+            self.names = present - companions
+            _require(self.names <= _NAMES, "unrecognized files in checkpoint directory")
         except BaseException:
             os.close(self.fd)
             raise
