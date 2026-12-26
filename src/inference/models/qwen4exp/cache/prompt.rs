@@ -124,14 +124,32 @@ impl Cache {
         Ok(live + marks)
     }
 
-    pub(crate) fn stash(&self, mut marks: Vec<Mark>) -> Result<Stash> {
+    /// Copy up to `most` bytes for a later `stash`. False if none are left.
+    pub(crate) fn copy_ahead(&self, copy: &mut Vec<Vec<u8>>, most: usize) -> Result<bool> {
+        copy.resize_with(self.storage.len(), Vec::new);
+        for ((plane, src), out) in self.plan.planes().iter().zip(self.planes()?).zip(copy) {
+            let end = plane.undo(self.progress).start;
+            if out.len() < end {
+                out.reserve_exact(end - out.len());
+                out.extend_from_slice(&src[out.len()..end.min(out.len() + most)]);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `copy` is what `copy_ahead` has copied of these rows, or empty.
+    pub(crate) fn stash(&self, mut marks: Vec<Mark>, mut copy: Vec<Vec<u8>>) -> Result<Stash> {
+        copy.resize_with(self.storage.len(), Vec::new);
         let live = self.planes()?;
-        let planes = self
-            .plan
-            .planes()
-            .par_iter()
-            .zip(live)
-            .map(|(plane, src)| src[..plane.undo(self.progress).start].to_vec())
+        let planes = self.plan.planes().par_iter().zip(live).zip(copy);
+        let planes = planes
+            .map(|((plane, src), mut out)| {
+                let end = plane.undo(self.progress).start;
+                out.reserve_exact(end - out.len());
+                out.extend_from_slice(&src[out.len()..end]);
+                out
+            })
             .collect();
         if marks.last().is_none_or(|m| m.progress != self.progress) {
             marks.push(self.mark(false)?);

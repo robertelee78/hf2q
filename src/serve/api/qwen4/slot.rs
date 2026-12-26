@@ -53,6 +53,9 @@ fn steering(glp: &AdmittedStandard) -> Vec<Steering> {
 /// So many new conversations find their memory ready.
 const READY: usize = 4;
 
+/// Bytes to copy at once while nobody waits: a few milliseconds.
+const STEP: usize = 16 << 20;
+
 /// Rows to allocate for a conversation of `rows` rows.
 fn room(rows: usize, context: usize) -> usize {
     (rows + rows / 4).next_power_of_two().max(32 << 10).min(context)
@@ -263,6 +266,8 @@ pub(super) struct Conversations {
     slots: Vec<Slot>,
     /// Oldest first.
     stash: Vec<Stash>,
+    /// The slot that the next new conversation takes, and its copy so far.
+    leaving: Option<(usize, Vec<Vec<u8>>)>,
     budget: usize,
     clock: u64,
 }
@@ -305,6 +310,7 @@ impl Conversations {
                 })
                 .collect(),
             stash: Vec::new(),
+            leaving: None,
             budget: runtime.stash,
             clock: 0,
         })
@@ -335,9 +341,39 @@ impl Conversations {
         Ok(Cache::allocate(self.plan.clone(), rows, Backend::Metal(device), self.committed)?)
     }
 
-    /// Set up one plane of a new conversation's memory before its request
-    /// comes: all of them take 30 ms. True if there is more to do.
+    /// Do a small part of what the next new conversations would wait for. True
+    /// if there is more to do. Nothing while the Mac is short of memory.
     pub(super) fn prepare(&mut self, device: &MlxDevice) -> Result<bool> {
+        if crate::core::hardware::memory_is_short() {
+            return Ok(false);
+        }
+        Ok(self.make_ready(device)? || self.copy_ahead()?)
+    }
+
+    /// The idle slot that a new conversation takes: the emptiest or oldest.
+    fn oldest(&self) -> Option<usize> {
+        let idle = self.slots.iter().enumerate().filter(|(_, s)| !s.busy);
+        idle.min_by_key(|(_, s)| (s.rows() != 0, s.used)).map(|(i, _)| i)
+    }
+
+    /// Copy a part of the conversation that must leave its slot next, if the
+    /// copy fits without another one being forgotten for it.
+    fn copy_ahead(&mut self) -> Result<bool> {
+        let Some(i) = self.oldest().filter(|&i| self.slots[i].rows() > SMALL) else {
+            return Ok(false);
+        };
+        let slot = &self.slots[i];
+        let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
+        let held = self.stash.iter().map(Stash::bytes).sum::<usize>();
+        if held + cache.stash_bytes(&slot.marks)? > self.budget {
+            return Ok(false);
+        }
+        let (_, copy) = self.leaving.get_or_insert_with(|| (i, Vec::new()));
+        cache.copy_ahead(copy, STEP)
+    }
+
+    /// Set up one plane of a new conversation's memory: all of them take 30 ms.
+    fn make_ready(&mut self, device: &MlxDevice) -> Result<bool> {
         let rows = room(0, self.context);
         let fresh = self.slots.iter_mut().filter(|s| !s.busy && s.rows() == 0);
         let short = |s: &&mut Slot| s.cache.as_ref().is_none_or(|c| c.capacity() < rows);
@@ -434,11 +470,7 @@ impl Conversations {
             return Ok(None);
         }
 
-        let idle = self.slots.iter().enumerate().filter(|(_, s)| !s.busy);
-        let oldest = idle
-            .min_by_key(|(_, s)| (s.rows() != 0, s.used))
-            .map(|(i, _)| i)
-            .context("no idle Qwen4 slot")?;
+        let oldest = self.oldest().context("no idle Qwen4 slot")?;
         // The same conversation goes on where it is. A different one that
         // only shares a beginning gets the emptiest slot.
         let stays = own.filter(|&i| {
@@ -509,12 +541,15 @@ impl Conversations {
         want: &[u8],
     ) -> Result<usize> {
         let stays = source.is_none() && rows > 0;
+        // The slot may change now, so the copy is used here or not at all.
+        let copy = self.leaving.take().filter(|(i, _)| *i == dest);
+        let copy = copy.map_or_else(Vec::new, |(_, copy)| copy);
         if self.slots[dest].rows() - if stays { rows } else { 0 } > SMALL {
             let held = match &source {
                 Some(Source::Stash(stash)) => stash.bytes(),
                 _ => 0,
             };
-            self.keep(dest, held)?;
+            self.keep(dest, held, copy)?;
         }
         let slot = &mut self.slots[dest];
         if stays {
@@ -591,7 +626,7 @@ impl Conversations {
 
     /// Copy a slot's conversation to memory, unless it is larger than what is
     /// allowed next to the `held` bytes of a copy in use.
-    fn keep(&mut self, i: usize, held: usize) -> Result<()> {
+    fn keep(&mut self, i: usize, held: usize, copy: Vec<Vec<u8>>) -> Result<()> {
         let slot = &self.slots[i];
         let Some(cache) = &slot.cache else {
             return Ok(());
@@ -601,7 +636,7 @@ impl Conversations {
             return Ok(());
         }
         make_room(&mut self.stash, self.budget - bytes);
-        self.stash.push(cache.stash(slot.marks.clone())?);
+        self.stash.push(cache.stash(slot.marks.clone(), copy)?);
         Ok(())
     }
 }
