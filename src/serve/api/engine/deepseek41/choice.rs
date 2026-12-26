@@ -6,7 +6,7 @@
 use super::*;
 
 /// A prompt with at most this many unread tokens may pass longer ones, once
-/// for each long span that finishes. Neither side can starve the other.
+/// for each piece of a longer one that finishes. Neither side can starve the other.
 pub(super) const SHORT: usize = 2048;
 
 /// Running agents write again once this many tokens of undivided prompts were
@@ -67,46 +67,40 @@ impl Queue {
 }
 
 impl Worker {
-    /// Move the oldest short prompt that has not started to the front. It
+    /// The slot of the short prompt that goes ahead of older ones, if any. It
     /// may interrupt a parked span: that state belongs to its own slot. Only
     /// one prompt passes at a time, so at most one span stays parked behind it.
-    fn let_short_pass(&mut self) {
+    fn short_first(&mut self) -> Option<usize> {
         let mut waiting = Vec::with_capacity(self.slots.len());
         for (i, lane) in self.slots.iter().enumerate() {
             let Some(slot) = lane else { continue };
             if !slot.params.pictures.is_empty() {
-                return;
+                return None;
             }
             if slot.token.is_none() {
                 let left = self.cohort.uncached(&slot.pending, &slot.prompt);
                 waiting.push((slot.arrival, i, left));
             }
         }
-        if waiting.is_empty() {
-            self.passed = false;
-        }
         waiting.sort_unstable();
-        let Some(at) = waiting.iter().position(|w| w.2 <= SHORT) else {
-            return;
-        };
-        let (_, short, left) = waiting[at];
-        // Position zero is already next, including a short one that passed.
-        if at == 0 || self.passed {
-            return;
+        // One that lost the opening it shared is long again: back to its place.
+        if waiting.is_empty() || waiting.iter().any(|w| Some(w.0) == self.passed && w.2 > SHORT) {
+            self.passed = None;
         }
-        self.passed = true;
-        if let Some(slot) = &mut self.slots[short] {
-            // Admission counts from one, and nothing else is at the front.
-            slot.arrival = 0;
+        if self.passed.is_none() {
+            // The oldest is next anyway.
+            let at = waiting.iter().position(|w| w.2 <= SHORT).filter(|&at| at > 0)?;
+            self.passed = Some(waiting[at].0);
+            tracing::debug!(slot = waiting[at].1, left = waiting[at].2, "Flash-1017 short prompt goes first");
         }
-        tracing::debug!(slot = short, left, "Flash-1017 short prompt goes first");
+        waiting.iter().find(|w| Some(w.0) == self.passed).map(|w| w.1)
     }
 
     pub(super) fn next_turn(&mut self) -> Turn {
         if !self.in_order {
             return Turn::Joint;
         }
-        self.let_short_pass();
+        let first = self.short_first();
         let mut q = Queue::default();
         for (i, lane) in self.slots.iter().enumerate() {
             let Some(slot) = lane else { continue };
@@ -114,7 +108,9 @@ impl Worker {
             if slot.token.is_some() {
                 q.live += 1;
             } else {
-                q.offer(i, slot.arrival, slot.prompt.parked());
+                // Admission counts from one.
+                let order = if first == Some(i) { 0 } else { slot.arrival };
+                q.offer(i, order, slot.prompt.parked());
             }
         }
         // The small rest of an undivided prompt that was just read goes first.
