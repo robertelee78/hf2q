@@ -934,7 +934,15 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 | 72,639 tokens | 11.64, 11.64 | 12.18, 12.20 |
 
 - Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. With 24 damaged copies, each with one weight that makes the arithmetic overflow, every prompt was refused and the answer held only the reason.
-- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite was reported. The run on an M5 Max with macOS 27.3 is still to come.
+- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite in one of their sources was reported. The run on an M5 Max with macOS 27.3 gave the same: 20,400 outputs, no difference, every such value reported. Neither run tried the fourth message, which the kernel before the experts reads, nor rows that `--glp` steered.
+
+| Milliseconds, M5 Max, macOS 27.3, separate and merged | 1,024 rows | 4,096 rows | 8,192 rows |
+|---|---:|---:|---:|
+| before the gates, four sources, three blends | 0.543, 0.361 | 2.814, 1.549 | 5.647, 3.279 |
+| before the experts, four sources | 0.147, 0.130 | 0.650, 0.567 | 1.441, 1.275 |
+| without messages, five sources, three blends | 0.326, 0.130 | 1.590, 0.485 | 3.195, 0.995 |
+
+All 15 merged kernels are faster at the four sizes that were timed, 1,024 to 8,192 rows. These are kernels alone, not the server.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
