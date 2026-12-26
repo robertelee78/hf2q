@@ -585,6 +585,242 @@
       "status": "pass"
     }
   },
+  "omp_check_glp": {
+    "command": "scripts/omp_release_check.py deepseek41 OUT --glp",
+    "commit": "3cdefae93",
+    "exit_code": 0,
+    "glp": "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40, found by hf2q itself; it reported that the model weights match",
+    "model_identity": {
+      "generation": "ea947985-e558-49a2-95ca-623db89206ec",
+      "note": "Named by both server logs. The files were hashed before this run, not again after it; the set was then deleted to make room for IQ3."
+    },
+    "result": {
+      "after_restart": {
+        "read": 40,
+        "reused": 7149,
+        "turn": "restarted"
+      },
+      "alone": {
+        "agent": "alone",
+        "seconds": 17.0,
+        "thinking": "off",
+        "turns": [
+          {
+            "read": 4390,
+            "reused": 0,
+            "turn": "start"
+          },
+          {
+            "read": 174,
+            "reused": 4405,
+            "turn": "0"
+          },
+          {
+            "read": 226,
+            "reused": 4709,
+            "turn": "1"
+          },
+          {
+            "read": 359,
+            "reused": 5136,
+            "turn": "2"
+          },
+          {
+            "read": 167,
+            "reused": 5806,
+            "turn": "3"
+          },
+          {
+            "read": 185,
+            "reused": 6199,
+            "turn": "4"
+          },
+          {
+            "read": 179,
+            "reused": 6867,
+            "turn": "5"
+          }
+        ]
+      },
+      "family": "deepseek41",
+      "four_agents": [
+        {
+          "agent": "agent1",
+          "seconds": 50.6,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 4417,
+              "reused": 0,
+              "turn": "start"
+            },
+            {
+              "read": 176,
+              "reused": 4446,
+              "turn": "0"
+            },
+            {
+              "read": 228,
+              "reused": 4785,
+              "turn": "1"
+            },
+            {
+              "read": 361,
+              "reused": 5228,
+              "turn": "2"
+            },
+            {
+              "read": 168,
+              "reused": 5909,
+              "turn": "3"
+            },
+            {
+              "read": 186,
+              "reused": 6310,
+              "turn": "4"
+            },
+            {
+              "read": 181,
+              "reused": 6986,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent2",
+          "seconds": 50.7,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 321,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 176,
+              "reused": 4446,
+              "turn": "0"
+            },
+            {
+              "read": 228,
+              "reused": 4799,
+              "turn": "1"
+            },
+            {
+              "read": 361,
+              "reused": 5245,
+              "turn": "2"
+            },
+            {
+              "read": 168,
+              "reused": 5926,
+              "turn": "3"
+            },
+            {
+              "read": 186,
+              "reused": 6327,
+              "turn": "4"
+            },
+            {
+              "read": 181,
+              "reused": 7003,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent3",
+          "seconds": 48.7,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 319,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 174,
+              "reused": 4443,
+              "turn": "0"
+            },
+            {
+              "read": 226,
+              "reused": 4762,
+              "turn": "1"
+            },
+            {
+              "read": 359,
+              "reused": 5197,
+              "turn": "2"
+            },
+            {
+              "read": 166,
+              "reused": 5874,
+              "turn": "3"
+            },
+            {
+              "read": 184,
+              "reused": 6272,
+              "turn": "4"
+            },
+            {
+              "read": 179,
+              "reused": 6944,
+              "turn": "5"
+            }
+          ]
+        },
+        {
+          "agent": "agent4",
+          "seconds": 51.3,
+          "thinking": "low",
+          "turns": [
+            {
+              "read": 321,
+              "reused": 4096,
+              "turn": "start"
+            },
+            {
+              "read": 176,
+              "reused": 4448,
+              "turn": "0"
+            },
+            {
+              "read": 228,
+              "reused": 4787,
+              "turn": "1"
+            },
+            {
+              "read": 361,
+              "reused": 5235,
+              "turn": "2"
+            },
+            {
+              "read": 168,
+              "reused": 5923,
+              "turn": "3"
+            },
+            {
+              "read": 186,
+              "reused": 6331,
+              "turn": "4"
+            },
+            {
+              "read": 181,
+              "reused": 7014,
+              "turn": "5"
+            }
+          ]
+        }
+      ],
+      "model_sha256": null,
+      "picture": "red blue",
+      "serve_options": [
+        "--glp"
+      ],
+      "status": "pass"
+    }
+  },
   "schema": "hf2q.adr066.c10.conversion.v1",
-  "scope": "deepseek41-iq2 only; deepseek41-iq3 has not been converted with the repaired quantizer. Storage error, loading and one omp check without --glp; not the Q2c quality comparison."
+  "scope": "deepseek41-iq2 only; deepseek41-iq3 has its own results file. Storage error, loading and one omp check each without and with --glp; not the Q2c quality comparison."
 }

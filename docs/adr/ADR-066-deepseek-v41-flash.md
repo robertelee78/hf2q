@@ -2276,10 +2276,12 @@ marked interim. This input check does not qualify a converted model for serving.
 **Result 2026-12-25:** the first `deepseek41-iq2` set answered with nonsense,
 because the quantizer gave exact zeros a plus sign
 ([how the cause was found](https://github.com/robertelee78/hf2q/issues/625#issuecomment-8077105467)).
-The set was converted again
-with the repaired quantizer; its receipts, audit and omp check are in the
-[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json). `deepseek41-iq3`
-has not been converted with the repaired quantizer.
+Both sets were then converted with the repaired quantizer. Their receipts,
+audits, loading in llama.cpp and omp checks with and without `--glp` are in the
+[IQ2 results](../research/ADR-066-c10-1214-iq2-results.json) and the
+[IQ3 results](../research/ADR-066-c10-1214-iq3-results.json). The exit code of
+the IQ2 conversion was not recorded; its files are judged by the checks.
+Quality against the lossless set is measured in Q2c.
 
 Acceptance:
 
