@@ -316,12 +316,35 @@
     "receipt_sha256": "c7eca45bb525645d28ee13dda8da5835816fc26b62c543bc8a9ef5a843c9067d"
   },
   "files_check": {
-    "files_outside_the_manifest": "[('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json', 457), ('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.pair.lock', 0), ('DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.conversion-operation.pair.lock', 0)]",
+    "files_not_listed_in_the_manifest": [
+      {
+        "bytes": 2705,
+        "name": "manifest.hf2q.json",
+        "named_by": "descriptor"
+      },
+      {
+        "bytes": 752581,
+        "name": "manifest.hf2q.json.receipt.json",
+        "named_by": "descriptor"
+      },
+      {
+        "bytes": 457,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json"
+      },
+      {
+        "bytes": 0,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.pair.lock"
+      },
+      {
+        "bytes": 0,
+        "name": "DeepSeek-V4.1-Flash-1214-deepseek41-iq2.hf2q.json.conversion-operation.pair.lock"
+      }
+    ],
     "read_at": [
       "2026-12-25 16:48:49\n",
       "2026-12-25 17:41:20\n"
     ],
-    "statement": "All 8 GGUF files and 3 receipts have the size and SHA-256 their manifest names, and the descriptor names that manifest. Read before and again after the omp check, with the same result.",
+    "statement": "All 8 GGUF files and the 3 receipts listed in the manifest have the size and SHA-256 it names. The descriptor names the SHA-256 of the manifest and of the conversion receipt, and both match. Read before and again after the omp check, with the same result.",
     "temporary_folders": []
   },
   "host": {
