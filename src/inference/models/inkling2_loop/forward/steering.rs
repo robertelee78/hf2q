@@ -109,13 +109,21 @@ impl Site {
     }
 
     /// Steer the output of a prompt tile where it is, after its last writer.
-    /// The convolution rings keep the values from before.
-    pub(super) fn encode_tile(&self, e: &mut CommandEncoder, result: &MlxBuffer, live: &MlxBuffer) {
+    /// The convolution rings keep the values from before. Bit zero of `status`
+    /// is set if a value is not finite.
+    pub(super) fn encode_tile(
+        &self,
+        e: &mut CommandEncoder,
+        result: &MlxBuffer,
+        live: &MlxBuffer,
+        status: &MlxBuffer,
+    ) {
         let args = [
             (0, KernelArg::Bytes(as_bytes(&self.dose))),
             (1, KernelArg::Buffer(result)),
             (2, KernelArg::Buffer(live)),
             (3, KernelArg::Buffer(&self.direction)),
+            (4, KernelArg::Buffer(status)),
         ];
         let rows = result.shape()[0] as u64;
         e.memory_barrier();

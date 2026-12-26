@@ -127,6 +127,15 @@ impl Pool {
     }
 }
 
+impl Drop for Pool {
+    /// Before the memory of the grant is given back.
+    fn drop(&mut self) {
+        for spare in self.spare.take() {
+            spare.release();
+        }
+    }
+}
+
 impl Spare {
     fn release(self) {
         match self.made {

@@ -39,7 +39,6 @@ pub(super) struct Visit<'a> {
 struct Params {
     start: u32,
     rows: u32,
-    capacity: u32,
     global: u32,
     boundary: u32,
     ffn: u32,
@@ -68,7 +67,6 @@ impl Visit<'_> {
         Params {
             start: self.start as u32,
             rows: self.rows as u32,
-            capacity: self.capacity() as u32,
             global: self.global.into(),
             boundary: 0,
             ffn: 0,

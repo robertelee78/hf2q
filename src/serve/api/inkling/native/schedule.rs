@@ -428,7 +428,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         (cancelled, passing)
     }
 
-    fn prefill(&mut self, handle: SlotHandle, cap: usize, end: Instant) -> Result<usize> {
+    fn prefill(&mut self, handle: SlotHandle, mut cap: usize, end: Instant) -> Result<usize> {
         let start = Instant::now();
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let (mut a, mut execution) = lane.active.take().context("missing Inkling lane")?;
@@ -497,7 +497,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             // long, so beside others only a few are sent at a time.
             let others = self.lanes.iter().any(|l| l.active.is_some());
             let few = execution.target().few_stages().filter(|_| others);
-            let cap = cap.min(few.unwrap_or(cap));
+            cap = cap.min(few.unwrap_or(cap));
             match execution.target().resume_row(cap, end) {
                 Ok(slice) => {
                     stages = slice.stages;

@@ -8,12 +8,17 @@ using namespace metal;
 #pragma clang fp reassociate(off)
 #define IL_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
-struct InkPlanes { uint start, rows, capacity, global, boundary, ffn; };
+struct InkPlanes { uint start, rows, global, boundary, ffn; };
 
 inline float il_b(float x) { return float(bfloat(x)); }
 inline bool il_bad(bfloat x) { return (as_type<ushort>(x) & 0x7f80) == 0x7f80; }
+// Zero, or NaN for a value that is not finite: an infinite sum would make a
+// row of zeros, which no flag reports.
+inline float il_fault(float x) {
+    return (as_type<uint>(x) & 0x7f800000u) == 0x7f800000u ? NAN : 0.0f;
+}
 inline float il_clip(float squares, float limit) {
-    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f));
+    return min(1.0f, limit / (precise::sqrt(squares) + 1e-6f)) + il_fault(squares);
 }
 inline void il_report(device atomic_uint *status, bool bad) {
     if (bad) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
@@ -89,7 +94,7 @@ kernel void inkling_tile_kv(
     }
     squares = simd_sum(squares);
     const float gain = is_k ? il_clip(squares, 22.62741699797f) :
-        precise::rsqrt(squares / 128.0f + 1e-6f);
+        precise::rsqrt(squares / 128.0f + 1e-6f) + il_fault(squares);
     device bfloat *dst = is_k ? keys : values;
     bool bad = false;
     IL_UNROLL (uint i = 0; i < 4; ++i) {

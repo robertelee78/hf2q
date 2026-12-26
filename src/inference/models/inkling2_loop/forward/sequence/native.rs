@@ -487,7 +487,7 @@ impl Half<'_> {
         }
         if ffn {
             if let Some(site) = &self.steering {
-                site.encode_tile(e, &data.result, live);
+                site.encode_tile(e, &data.result, live, status);
             }
         }
 

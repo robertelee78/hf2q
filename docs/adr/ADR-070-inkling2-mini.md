@@ -934,7 +934,7 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 | 72,639 tokens | 11.64, 11.64 | 12.18, 12.20 |
 
 - Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. With 24 damaged copies, each with one weight that makes the arithmetic overflow, every prompt was refused and the answer held only the reason.
-- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite in one of their sources was reported. The run on an M5 Max with macOS 27.3 gave the same: 20,400 outputs, no difference, every such value reported. Neither run tried the fourth message, which the kernel before the experts reads, nor rows that `--glp` steered.
+- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite in one of their sources was reported. The run on an M5 Max with macOS 27.3 gave the same: 20,400 outputs, no difference, every such value reported. Neither run tried rows that `--glp` steered, nor the fourth message, which the kernel before the experts reads; the kernel that writes it tests it, and since then the reading one does too.
 
 | Milliseconds, M5 Max, macOS 27.3, separate and merged | 1,024 rows | 4,096 rows | 8,192 rows |
 |---|---:|---:|---:|

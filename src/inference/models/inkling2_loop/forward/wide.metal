@@ -595,7 +595,8 @@ template <int N, int Q> kernel void inkling_tile_fore(
 ITA_FORE(2, 1) ITA_FORE(3, 1) ITA_FORE(3, 3) ITA_FORE(4, 1) ITA_FORE(4, 3)
 
 // Before the experts of a visit that has messages: the blend of the depth stack
-// and the gate's input from it and the visit's fourth message.
+// and the gate's input from it and the visit's fourth message, which
+// inkling_tile_fore wrote and tested before the attention of the same visit.
 template <int N> kernel void inkling_tile_after(
         constant InkRows &p [[buffer(0)]],
         device const float *a [[buffer(1)]], device const float *b [[buffer(2)]],
@@ -611,7 +612,7 @@ template <int N> kernel void inkling_tile_after(
     float x[N][9], scale[N], s[1][9], y[2][9], squares[2] = {0};
     ita_read<N>(planes, x, scale, row, tid, t);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool bad = ita_blends<N, 1>(x, scale, query, s, tid, t);
+    bool bad = ita_blends<N, 1>(x, scale, query, s, tid, t);
     ITA_UNROLL (uint j = 0; j < 2; ++j) ITA_UNROLL (uint i = 0; i < 9; ++i) {
         y[j][i] = j ? message[row * ITW + i * 256 + tid] : s[0][i];
         squares[j] += y[j][i] * y[j][i];
@@ -619,6 +620,7 @@ template <int N> kernel void inkling_tile_after(
     ita_group(squares, t, tid);
     ITA_UNROLL (uint j = 0; j < 2; ++j) {
         const float by = ita_scale(squares[j]);
+        bad |= ita_bad(by) || by <= 0;
         ITA_UNROLL (uint i = 0; i < 9; ++i) pair[(row * 2 + j) * ITW + i * 256 + tid] = y[j][i] * by;
     }
     ITA_UNROLL (uint i = 0; i < 9; ++i) live[row * ITW + i * 256 + tid] = s[0][i];
