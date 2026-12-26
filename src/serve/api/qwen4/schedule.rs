@@ -295,6 +295,11 @@ impl Schedule<'_, '_> {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
+                // Nobody waits: get ready for new conversations.
+                let ready = &mut self.lane.conversations;
+                if jobs.is_empty() && ready.prepare(self.lane.device).unwrap_or(false) {
+                    continue;
+                }
                 let Some(job) = jobs.blocking_recv() else {
                     return Ok(());
                 };

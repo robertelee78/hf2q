@@ -129,8 +129,10 @@ impl Scratch {
         lanes: usize,
         joined: bool,
     ) -> Result<()> {
+        // Room for any window at once, which is while the model loads: to
+        // clear it later would hold up the first long prompts.
+        let rows = if rows <= SMALL { SMALL } else { super::WINDOW };
         if self.rows < rows {
-            let rows = if rows <= SMALL { SMALL } else { rows };
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
             }

@@ -50,6 +50,9 @@ fn steering(glp: &AdmittedStandard) -> Vec<Steering> {
         .collect()
 }
 
+/// So many new conversations find their memory ready.
+const READY: usize = 4;
+
 /// Rows to allocate for a conversation of `rows` rows.
 fn room(rows: usize, context: usize) -> usize {
     (rows + rows / 4).next_power_of_two().max(32 << 10).min(context)
@@ -332,6 +335,23 @@ impl Conversations {
         Ok(Cache::allocate(self.plan.clone(), rows, Backend::Metal(device), self.committed)?)
     }
 
+    /// Set up one plane of a new conversation's memory before its request
+    /// comes: all of them take 30 ms. True if there is more to do.
+    pub(super) fn prepare(&mut self, device: &MlxDevice) -> Result<bool> {
+        let rows = room(0, self.context);
+        let fresh = self.slots.iter_mut().filter(|s| !s.busy && s.rows() == 0);
+        let short = |s: &&mut Slot| s.cache.as_ref().is_none_or(|c| c.capacity() < rows);
+        let Some(slot) = fresh.take(READY).find(short) else {
+            return Ok(false);
+        };
+        if slot.cache.is_none() {
+            let metal = Backend::Metal(device);
+            slot.cache = Some(Cache::allocate(self.plan.clone(), 1, metal, self.committed)?);
+        }
+        slot.cache()?.grow(device, rows, 1)?;
+        Ok(true)
+    }
+
     /// Let a slot hold `rows` rows. A cache grows with its conversation: a
     /// whole context would take seconds to set up and tens of gigabytes. The
     /// answers of others must not pause for it: a prompt of `prompt` rows gets
@@ -504,6 +524,10 @@ impl Conversations {
         slot.clear();
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);
+            // A request came while it was being prepared.
+            if cache.capacity() < room(0, self.context) {
+                cache.grow(device, room(0, self.context), usize::MAX)?;
+            }
         } else {
             self.slots[dest].cache = Some(self.blank(device, rows)?);
         }
