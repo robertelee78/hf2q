@@ -500,7 +500,7 @@ impl Tile {
                         &mut has_time,
                         remember,
                         flight,
-                        (index, &trail),
+                        (index, &trail, logical + 1 == plan.len()),
                     )
                     .with_context(|| format!("prompt visit {logical} {v:?} FFN"))?;
                 stages += usize::from(joined);
