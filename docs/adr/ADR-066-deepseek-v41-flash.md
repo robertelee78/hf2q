@@ -2982,17 +2982,6 @@ Predecessors: C9d, C10, Q2b, R13.
 
 Comparison files: once the three converted sizes are known, apply B6's nearest-size rule to pick the Unsloth neighbours. If one is not among Q2b's files, its quality is measured here.
 
-**Recorded coding corpus, keep.** Q2c, Q4 and M2 score the same recorded coding
-answers: `teacher.json`, SHA-256
-`f248927d4384425e52f76e9e5b6650c7efce57e81ff9928b3e4a7d1431cf49c4`. It holds 69
-requests with 4,509 answer positions, once for each of two ways of running. Q2c's
-posted replay is its first half: `ledger.json`, SHA-256
-`1d4db157b6c51f1aa9163033992118c1bf65c5911d134ea0fd913c65dc951c36`. The answers
-were written by the B6 reference on Flash-1017; every measured file reads the
-same fixed tokens. The original omp streams and request bodies of 2026-12-10 are
-lost, so the corpus proves numbers only. Tool and task outcomes come from live
-omp runs.
-
 Priority: High.
 
 Delivery boundary: Receipts merged to main.

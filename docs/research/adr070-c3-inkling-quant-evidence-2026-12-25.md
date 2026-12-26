@@ -47,9 +47,20 @@ them.
 
 ## Values
 
-Every tensor was read with ggml and compared with the reference. Relative error:
-Q4_K 7.2 to 7.8 %, Q8_0 0.5 to 0.6 %. Everything else is equal and no tensor is
-missing.
+Every text tensor was read with ggml and compared with the reference. The table
+gives the relative L2 error of the rounded tensors, by kind of tensor and for the
+worst single tensor.
+
+| Type | By kind of tensor | Worst single tensor |
+|---|---:|---:|
+| Q4_K, in `q4_k_m` | 7.2 to 7.8 % | 8.1 %, `blk.12.attn_rel` |
+| Q8_0, in `q4_k_m` | 0.54 to 0.56 % | 0.56 % |
+| Q8_0, in `nvfp4` and `q8_0` | 0.54 to 0.64 % | 0.71 %, `blk.12.attn_rel` |
+
+All other text tensors are equal. `q4_k_m` and `nvfp4` have every tensor of the
+reference. `q8_0` leaves out 40 small scale tensors on purpose: their factors are
+multiplied into the expert weights before rounding. The projector and the drafter
+were not part of this check.
 
 ## Real use
 
@@ -63,9 +74,12 @@ hf2q 17cb65454, drafting on, one run each.
 
 ## Speed
 
-M5 Ultra, hf2q 17cb65454, 2026-12-26. Three rounds, each with other texts. Within a round every file got the same
-prompts, with and without drafting, and nothing was reused from earlier prompts.
-Each answer was at most 160 tokens.
+M5 Ultra, hf2q 17cb65454, 2026-12-26. Three rounds, each with other texts. Within a round every file got the same texts,
+with and without drafting. Only a time stamp in the first line differed; it kept
+earlier prompts from being reused, and the prompt lengths were equal. Each answer
+was at most 160 tokens. This is a description of three runs, not a test with
+repeated pairs and confidence intervals. "Reading" is prompt tokens divided by the
+time to the first text, so it includes the first token.
 
 **One agent, drafting off** (medians)
 
@@ -104,8 +118,8 @@ texts. In the second, a build ran beside round 0; that round was run again.
 ## Memory
 
 Process footprint on a 512 GB M5 Ultra, where hf2q chose four slots of 1,048,576
-tokens. It was the same for all three files in all 36 server
-runs:
+tokens. In whole GiB it was the same for all three files, in the 18 matched server
+runs and in the 24 runs that do not count for speed:
 
 | | Drafting off | Drafting on |
 |---|---:|---:|
@@ -113,8 +127,19 @@ runs:
 | After one short request | 130 GiB | 147 GiB |
 | After prompts of about 1K and 10K tokens, one and four agents | 134 GiB | 151 GiB |
 
-This memory comes from the slots, not from the file: hf2q sets up all four at
-full length when it starts. By the code they take 144.6 GiB with drafting on.
+Most of it comes from the slots, which hf2q sets up at full length when it starts.
+Calculated from the code, for four slots:
+
+| Part | GiB |
+|---|---:|
+| Keys and values of the 8 passes that see the whole context | 128.0 |
+| Keys and values of the 40 passes that see 1,024 tokens | 0.6 |
+| Keys and values of the drafter | 16.0 |
+| Sum with drafting on | 144.6 |
+
+The rest, and the growth during use, was not traced. The footprint
+leaves out the weights, as the equal numbers for files of 15.7 and 27.8 GB show; they
+need memory of their own.
 
 ## Files
 
@@ -134,4 +159,15 @@ full length when it starts. By the code they take 144.6 GiB with drafting on.
 - The perplexity ratio is taken against stored, rounded scores. The reference
   against itself already reads 1.0014, so the ratio is slightly strict.
 - The loss is measured on one text and in llama.cpp, not in hf2q.
-- Q5_K_M and Q6_K were not made. Whether they are offered is not decided.
+- `hf2q convert` does not make Q5_K_M and Q6_K for Inkling. Whether they are offered is
+  not decided. Earlier test versions of both, made another way, are recorded on #1065.
+- An older coding task with `q4_k_m` (build 5f8c5b424) failed once: in the picture turn
+  the model did not trust a coarse drawing of a number and ran into the 90 s limit. For
+  the second run the picture was replaced by an ordinary screenshot and the limit raised
+  to 150 s; it passed. One start of that run was cut off by our job queue and repeated.
+  In the check above `q4_k_m` read the coarse number correctly.
+- ADR-070 B3 froze much stricter numbers for changed arithmetic, among them a mean KL of
+  0.00025. These files do not meet that number, and neither did the earlier test versions
+  of Q8_0, Q6_K, Q5_K_M and Q4_K_M. The reference read in other batch sizes differs from
+  itself by 0.0010 to 0.0015 here. The rest of B3's quality tasks and its paired speed
+  test were not run on these files.
