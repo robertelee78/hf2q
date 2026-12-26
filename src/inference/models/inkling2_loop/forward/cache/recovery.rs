@@ -194,7 +194,6 @@ fn prepare(t: &Target<'_>) -> Result<()> {
 
 impl Recovery {
     pub fn new(t: &Target<'_>) -> Result<Self> {
-        prepare(t)?;
         let plan = &t
             .admission()
             .context("Inkling recovery requires a G2 reservation")?
