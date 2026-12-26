@@ -2283,6 +2283,16 @@ audits, loading in llama.cpp and omp checks with and without `--glp` are in the
 the IQ2 conversion was not recorded; its files are judged by the checks.
 Quality against the lossless set is measured in Q2c.
 
+**Exception 2026-12-25 (release lead):** C10 asks for the same receipts as C9a,
+which include peak memory. The exact peak of these two conversions was not
+recorded; that was our mistake. Readings once a minute gave at most 4.6 GB for
+IQ2 and 4.5 GB for IQ3, and a shorter peak could be higher. C10 is accepted with
+these readings for these two conversions only; the requirement itself stays.
+IQ2 is converted again for Q2c, because its set was deleted after its checks to
+make room for IQ3. That conversion runs under `/usr/bin/time -l` and records the
+exact peak, and Q2c cannot be accepted without it. The exit code of the first
+IQ2 conversion with the repaired quantizer also stays unknown.
+
 Acceptance:
 
 - Same receipts as C9a.
