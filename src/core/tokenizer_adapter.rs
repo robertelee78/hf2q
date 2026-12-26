@@ -116,8 +116,15 @@ pub fn tokenize_with_bos_eos_from_gguf(
     let encoding = tokenizer
         .encode(prompt_text, false)
         .map_err(|e| anyhow::anyhow!("Tokenization failed: {e}"))?;
-    let mut prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+    Ok(add_bos_eos_from_gguf(gguf, tokenizer, encoding.get_ids().to_vec()))
+}
 
+/// Steps 2 and 3 of the module docs.
+pub fn add_bos_eos_from_gguf(
+    gguf: &mlx_native::gguf::GgufFile,
+    tokenizer: &tokenizers::Tokenizer,
+    mut prompt_tokens: Vec<u32>,
+) -> Vec<u32> {
     if gguf_bool(gguf, "tokenizer.ggml.add_bos_token") {
         if let Some(bos) = resolve_token_id(gguf, tokenizer, "tokenizer.ggml.bos_token_id") {
             if prompt_tokens.first() != Some(&bos) {
@@ -134,7 +141,7 @@ pub fn tokenize_with_bos_eos_from_gguf(
         }
     }
 
-    Ok(prompt_tokens)
+    prompt_tokens
 }
 
 /// Resolve the BOS token ID for a GGUF + tokenizer pair, honoring the

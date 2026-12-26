@@ -820,17 +820,29 @@ fn resolve_token_text(
 /// Tokenize a rendered prompt with the peer's `common_tokenize(...,
 /// add_special=true, parse_special=true)` semantics.
 ///
-/// Thin shim around [`crate::core::tokenizer_adapter::tokenize_with_bos_eos_from_gguf`]
-/// — the helper lives in `core/` so non-`serve/` callers (notably
-/// `inference/spec_decode/eagle3_orchestrator`) can reuse it without
-/// pulling `serve` as a dependency. Retained as a private name in
-/// this module to minimize churn at the existing call sites.
+/// Like [`crate::core::tokenizer_adapter::tokenize_with_bos_eos_from_gguf`], but
+/// for a prompt from [`resolve_marked_prompt`].
 fn tokenize_rendered_prompt_peer_style(
     gguf: &mlx_native::gguf::GgufFile,
     tokenizer: &tokenizers::Tokenizer,
     prompt_text: &str,
 ) -> Result<Vec<u32>> {
-    crate::core::tokenizer_adapter::tokenize_with_bos_eos_from_gguf(gguf, tokenizer, prompt_text)
+    let tokens = crate::core::written_tokens::encode(tokenizer, prompt_text)?;
+    Ok(crate::core::tokenizer_adapter::add_bos_eos_from_gguf(gguf, tokenizer, tokens))
+}
+
+/// The prompt of `hf2q generate` is text, also where it spells a control token.
+/// With a template of the user's own the prompt may be the whole input, control
+/// tokens included (`scripts/qwen35_raw_passthrough.jinja`), so they stay.
+fn resolve_marked_prompt(args: &cli::GenerateArgs, tokenizer: &tokenizers::Tokenizer) -> Result<String> {
+    let mut prompt = resolve_prompt(args)?;
+    let marker = crate::core::written_tokens::Marker::new(tokenizer)?;
+    if args.chat_template.is_some() || args.chat_template_file.is_some() {
+        marker.escape(&mut prompt);
+    } else {
+        marker.mark(&mut prompt, &|_| false);
+    }
+    Ok(prompt)
 }
 
 /// Run the `generate` subcommand.
@@ -1106,7 +1118,7 @@ pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
     let tokenizer = loaded.tokenizer;
 
     // Resolve prompt
-    let prompt_text_raw = resolve_prompt(&args)?;
+    let prompt_text_raw = resolve_marked_prompt(&args, &tokenizer)?;
     // mmproj-on-generate (iter-2): when --image is set, prepend the
     // family placeholder literal so the rendered chat template emits
     // it inside the user role marker. Mirrors SERVE's
@@ -1141,7 +1153,8 @@ pub fn cmd_generate(mut args: cli::GenerateArgs) -> Result<()> {
 
     // ADR-005 1bNEW.0c: dump rendered prompt and exit if requested
     if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-        std::fs::write(dump_path, prompt_text.as_bytes())
+        let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+        std::fs::write(dump_path, &prompt_text)
             .with_context(|| format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {}",
@@ -2949,11 +2962,12 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
         let tokenizer =
             crate::inference::models::qwen35::tokenizer::build_tokenizer_from_gguf(&gguf)
                 .context("Qwen35 tokenizer build for prompt diagnostics")?;
-        let prompt_text_raw = resolve_prompt(&args)?;
+        let prompt_text_raw = resolve_marked_prompt(&args, &tokenizer)?;
         let prompt_text = render_chat_template(&gguf, &args, Some(&tokenizer), &prompt_text_raw)?;
 
         if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-            std::fs::write(dump_path, prompt_text.as_bytes()).with_context(|| {
+            let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+            std::fs::write(dump_path, &prompt_text).with_context(|| {
                 format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}")
             })?;
             eprintln!(
@@ -3047,14 +3061,15 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
     }
 
     // ---- Resolve + render prompt ----
-    let prompt_text_raw = resolve_prompt(&args)?;
+    let prompt_text_raw = resolve_marked_prompt(&args, &tokenizer)?;
     let prompt_text = render_chat_template(&gguf, &args, Some(&tokenizer), &prompt_text_raw)?;
 
     // Keep the Qwen path inspectable with the same investigation knob as the
     // Gemma path. This must happen before tokenization/decode so prompt bugs
     // can be isolated without a successful generation.
     if let Some(dump_path) = INVESTIGATION_ENV.dump_rendered_prompt.as_deref() {
-        std::fs::write(dump_path, prompt_text.as_bytes())
+        let prompt_text = crate::core::written_tokens::plain(&tokenizer, &prompt_text);
+        std::fs::write(dump_path, &prompt_text)
             .with_context(|| format!("HF2Q_DUMP_RENDERED_PROMPT: failed to write {dump_path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {}",
