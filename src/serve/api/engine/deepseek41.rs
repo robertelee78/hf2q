@@ -69,7 +69,8 @@ fn events(reply: &SlotReply) -> Option<&mpsc::Sender<GenerationEvent>> {
 }
 
 struct Worker {
-    interleave: bool,
+    /// Prompts are read one by one, not all together.
+    in_order: bool,
     owed: usize,
     /// Tokens of undivided prompts read since the running agents last wrote.
     read: usize,
@@ -557,7 +558,7 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
-        interleave: (adaptive || model.draft.is_none()) && cohort.can_interleave(),
+        in_order: adaptive || model.draft.is_none(),
         owed: 0,
         read: 0,
         passed: false,

@@ -103,7 +103,7 @@ impl Worker {
     }
 
     pub(super) fn next_turn(&mut self) -> Turn {
-        if !self.interleave {
+        if !self.in_order {
             return Turn::Joint;
         }
         self.let_short_pass();
