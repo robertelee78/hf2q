@@ -758,6 +758,20 @@ The code of `17cb65454` against this change on top of it; public NVFP4 file, no 
 - The attention kernels got an offset for the first row. Alone, 1,200 outputs of the last 64 to 127 rows, for five inputs of local and five of global attention, had the bits of the earlier kernels on the M5 Ultra with macOS 27.2.1, and 24,000 on an M5 Max with macOS 27.3.
 - With `HF2Q_MM_ID_ROUTING_THRESHOLD`, a variable for measurements, set above its default of 32, a file whose experts are not NVFP4 can round the remaining rows differently.
 
+Embeddings of a prompt tile: before each tile one core looked up and normalized the embeddings of its rows, 2.3 microseconds each, while the GPU had nothing to do. All cores share them now; fewer than 32 rows stay on one core.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.236 | 0.234, 0.234 |
+| 1,111 tokens | 0.245, 0.246 | 0.243, 0.247 |
+| 1,224 tokens | 0.267, 0.261 | 0.259, 0.259 |
+| 10,297 tokens | 1.785, 1.775 | 1.760, 1.759 |
+| 10,551 tokens | 1.820, 1.809 | 1.793, 1.804 |
+| 86,289 tokens | 18.63, 18.59 | 18.45, 18.45 |
+| 87,048 tokens | 19.05, 19.00 | 18.86, 18.87 |
+
+The kernels of `9d2e5615e` with and without this change; public NVFP4 file, no drafter, one read per figure, load average 3. About 1% from 10K on. 61 requests each with the public file, with `--glp` and with a Q4_K_M file, with one and four agents, cancelled reads and a picture, gave the same text, and the 15 conversations saved before the first cancel had the same bytes. An M5 Max was not timed.
+
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.

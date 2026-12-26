@@ -168,9 +168,7 @@ impl Target<'_> {
         );
         let mut space = self.space(n)?;
         let live = space.write.live.as_logical_mut_slice::<f32>()?;
-        for (&id, row) in ids.iter().zip(live.chunks_exact_mut(WIDTH)) {
-            row.copy_from_slice(&self.embedding(id as usize)?);
-        }
+        self.embeddings(ids, live)?;
         self.begin_tile(space, ids.iter().copied().map(InputKey::Text), emit)
     }
 
