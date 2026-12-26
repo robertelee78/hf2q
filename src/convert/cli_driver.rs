@@ -739,7 +739,9 @@ fn run_convert_internal_with_imatrix_loader(
         conversion_source
     };
     if let (Some(path), Some(data)) = (&args.imatrix_out, imatrix_data.as_ref()) {
-        data.write_gguf(path, &data.loaded.datasets)?;
+        crate::convert::imatrix_out::publish(path, args.no_clobber, |path| {
+            Ok(data.write_gguf(path, &data.loaded.datasets)?)
+        })?;
     }
     let split_context = if detected_arch == ArchName::Deepseek41 {
         Some(split_conversion::SplitContext::prepare(&args, &src, pair_binding)?)
