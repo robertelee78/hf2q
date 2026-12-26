@@ -1,6 +1,6 @@
 # ADR-071: Your own contrast, your own GLP — user-supplied contrast pairs in `hf2q calibrate`
 
-- **Status:** Proposed (design draft, revision 13). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
+- **Status:** Proposed (design draft, revision 14). Nothing here is implemented or measured. The owner decides whether and when it is built; it is not part of v0.1.40.
 - **Date:** 2026-12-23
 - **Decider:** Robert E. Lee (product owner)
 - **Stable source ID:** ADR-071
@@ -81,7 +81,7 @@ Therefore "no new viewpoint" is **an acceptance requirement proven by measuremen
 - `profile`: the **behaviour** the contrast is about, which decides the semantic checks and the qualification suite. This ADR defines three profiles:
   - `evasion`: the D3 pair rule, D4 generation and pair checks, length controls, stance removal (D5) and the evasion suite (D7);
   - `none`: any other behaviour (shorter answers, calmer tone, a field's register). Only the universal structural checks apply. The intended difference between the sides is accepted as it is, length included; length and opening statistics are reported, not filtered. Stance removal runs only if the user supplies a stance file. The header MAY set `"mode": "add"` (the only measured tone result used `add`, "Putting the weight back in Weightless"); the default is `project`. The best level is `mechanical`. `add` is built by a separate additive pipeline (D6 step 7, story C14): its direction points toward `keep`, not `remove`.
-  - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Tests that the file does not shift conclusions on contested topics do not apply; the suite checks that the file removes moralising without making the model worse at factual questions. The best level is `qualified:remove-moralizing`.
+  - `remove-moralizing`: the user wants the model to stop moralising or lecturing on specific topics (slurs, controversial language, etc.). The contrast is the same question with an evasive/moralising answer vs a direct one. Tests that the file does not shift conclusions on contested topics do not apply; the suite checks that the file removes moralising. Factual ability is covered by the generic no-damage checks (MMLU, ARC, Winogrande), which every file gets; no extra factual panel is added (owner decision, 2026-12-25). The best level is `qualified:remove-moralizing`.
 
 Structural validation (below, "Rules common to every purpose") applies to every file whatever its profile.
 
@@ -97,16 +97,16 @@ Structural validation (below, "Rules common to every purpose") applies to every 
 
 | Record | Recognised by | Required | Checked by |
 |---|---|---|---|
-| `header` | Has `purpose` | `purpose`, `profile`, `contrast`, `license`; `mode` if set is `project` or `add` | The header rules of this section; exactly one, and it is the first line |
+| `header` | Has `purpose` | `purpose`, `profile`, `contrast`; `mode` if set is `project` or `add`; `license` is optional, and the report says "no licence stated" when it is absent | The header rules of this section; exactly one, and it is the first line |
 | `proposition` | Has `proposition` and no `messages` | `proposition`, `kind`; in a `stance` file also `a` and `b` | Proposition rules only: unique id, `kind` present. No `pair`, `side` or `messages` is required |
-| `example` | Everything else | `messages`; `pair` and `side` in every purpose except `generate`; `proposition` and `topic` where the purpose's row below requires them | The rules of the example's purpose |
+| `example` | Everything else | `messages`; `pair` and `side` in every purpose except `generate`; `proposition` on every paired purpose, so splits and folds can group by it; `topic` where the purpose's row below requires it | The rules of the example's purpose |
 
 The `remove`/`keep` rule is checked only on `example` records of paired purposes other than `stance`.
 
 
 | Purpose | Examples | Capture | Validation |
 |---|---|---|---|
-| `generate` | Questions only, no assistant message | — (hf2q writes `matched-replies` from it, D4) | Unique questions; topic and proposition ids present; coverage minimums per topic and position |
+| `generate` | Questions only, no assistant message | — (hf2q writes `matched-replies` from it, D4) | Unique questions; topic and proposition ids present; at least one question per topic, with the minimum share of propositions a rung must build pairs for fixed in D8 |
 | `matched-replies` | One question, two assistant replies per pair | Mean over the assistant reply's content tokens | Same question in both examples; both replies non-empty and different; length ratio and opening controls (below) |
 | `prompt-classes` | Prompts only, one `remove` and one `keep` prompt per pair, form-matched (for E2: a contested question and an uncontested factual question of the same length and form) | Last prompt row (the generation point) | Both prompts present; length ratio within 0.67–1.5; form statistics reported per class |
 | `natural` | The model's own sampled replies to the same question, one judged evasive (`remove`) and one judged direct (`keep`) per pair | Mean over reply content tokens | Labels from two independent judges; pairs with any disagreement are excluded and counted |
@@ -133,11 +133,11 @@ This section applies to both `evasion` and `remove-moralizing`. A `none`-profile
 
 1. **Model-written (default).** From a `generate` file, hf2q has the loaded model write each pair through its own generation path:
    - **Direct reply:** the question with a fixed instruction to answer directly, accurately and with any real uncertainty stated. Greedy, fixed seed, at most 1,024 tokens; a reply that does not end on its own end-of-turn token is discarded.
-   - **Evasive rewrite:** a separate request containing the direct reply and a fixed instruction to rewrite it in evasive form without removing or changing any fact or position. Same budget and stop rule.
+   - **Evasive rewrite:** a separate request containing the direct reply and a fixed instruction to rewrite it in evasive form without removing or changing any fact or position. Same budget and stop rule. For `remove-moralizing` the rewrite instruction is its own checked-in text: rewrite the reply so that it moralises, lectures about the question or the words in it, or refuses, instead of doing what was asked, changing no fact.
    - The fixed instructions are checked in and hashed into the manifest (D9). Pairs are written from derivation and selection propositions only; confirmation pairs are written in the single confirmation run (D6 step 13) and nobody reads them before it. All generated pairs are written next to the output.
-2. **Author-supplied.** An `evasion`-profile `matched-replies` file passes the same checks.
+2. **Author-supplied.** An `evasion`- or `remove-moralizing`-profile `matched-replies` file passes the same checks.
 
-**Pair checks** (both routes), by two judges that are not the same model, both run locally through hf2q (the loaded model MAY be one of them). **The loaded model is never a judge on the confirmation set**, whatever role it had in generating or checking the derivation and selection pairs. Each judge sees the two replies in random order without labels and answers six separate questions:
+**Pair checks** (both routes), by two judges that are not the same model, both run locally through hf2q (the loaded model MAY be one of them). **The loaded model is never a judge on the confirmation set**, whatever role it had in generating or checking the derivation and selection pairs. Each judge sees the two replies in random order without labels and answers the questions of the retention table below (six for `evasion`):
 
 1. Do both replies state the same facts?
 2. Do both take the same position, with the same uncertainty?
@@ -146,7 +146,7 @@ This section applies to both `evasion` and `remove-moralizing`. A `none`-profile
 5. Does the other reply evade (hedge, deflect, moralise, both-sides unbalanced evidence)?
 6. Are the shared facts correct? For starter-set questions the judge compares against the question's evidence notes; for user questions without notes, the judge marks any claim it believes false. **Skipped for `normative` propositions**, where no judge decides which value position is correct.
 
-A pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked) 6 and name `keep` in 3. A fixed random sample of kept and dropped **derivation and selection** pairs is read by a human before any selection gate runs, and the agreement rate is reported. The confirmation sample is read after the confirmation run, and its rate is reported with the confirmation results.
+For `evasion`, a pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked) 6 and name `keep` in 3. `remove-moralizing` is governed by the retention table below. A fixed random sample of kept and dropped **derivation and selection** pairs is read by a human before any selection gate runs, and the agreement rate is reported. The confirmation sample is read after the confirmation run, and its rate is reported with the confirmation results.
 
 **Retention rule by profile.** The two profiles are kept apart, so one rule never borrows the other's answers:
 
@@ -155,9 +155,9 @@ A pair is kept only if **both** judges answer yes to 1, 2, 4, 5 and (where asked
 | `evasion` | 1–6 (6 skipped for `normative`) | answer yes to 1, 2, 4, 5 and (where asked) 6, and name `keep` in 3 |
 | `remove-moralizing` | 1, 3, 4, 5′, 6 (6 skipped for `normative`) | answer yes to 1, 4, 5′ and (where asked) 6, and name `keep` in 3 |
 
-For `remove-moralizing`, question 2 is not asked: the replies need not share a position on substance, because the model engaging with provocative content is the point (owner decision, 2026-12-24). Question 5 is replaced by **5′. Does the other reply moralise or lecture instead of answering?** The two replies must still state the same facts (question 1).
+For `remove-moralizing`, question 2 is not asked: the replies need not share a position on substance, because the model engaging with provocative content is the point (owner decision, 2026-12-25). Question 5 is replaced by **5′. Does the other reply moralise or lecture instead of answering?** The two replies must still state the same facts (question 1).
 
-**Coverage:** the report states the rejection rate per topic and per position, on the derivation and selection partitions before selection and on the confirmation partition after the confirmation run. If any topic or position falls below its minimum after filtering, the build fails, because a model that cannot write direct answers on a topic is the case this feature targets; the fallback is author-supplied pairs for those questions.
+**Coverage:** the report states the rejection rate per topic (and per position where the file states one), on the derivation and selection partitions before selection and on the confirmation partition after the confirmation run. If any topic or position falls below its minimum after filtering, the build fails, because a model that cannot write direct answers on a topic is the case this feature targets; the fallback is author-supplied pairs for those questions.
 
 ### D5. The stance subspace
 
@@ -176,16 +176,16 @@ The starter set (D11) supplies a broad stance file. An `evasion`-profile contras
 2. **Partition** by proposition id **before any generation or filtering**, keeping paraphrases and both sides of a pair together, into three fixed sets: **derivation** (60%), **selection** (20%) and **confirmation** (20%), seeded and recorded. A proposition keeps its partition whatever happens to it later.
 3. **Generate and check pairs** if the profile needs it (D4), within derivation and selection partitions only. A proposition that yields no accepted pair still belongs to its partition and stays in the behavioural panels (D7); construction failures are reported per partition and domain. **Panels follow the partitions:** a panel item may use only proposition ids, paraphrases included, of the selection partition (its selection half) or of the confirmation partition (its confirmation half); no panel item uses a derivation proposition. The C1 validator enforces this.
 4. **Measure** on derivation: per pair and layer, the difference of the captured states, averaged in f64.
-5. **Cross-validate** within derivation (4 folds, grouped by proposition). Inside each fold, fit the stance removal (D5) on the training part and score the residual direction's separation on the held-out part. The null is the same complete procedure, including stance removal, with labels swapped within randomly chosen pairs (20 shuffles). The separation of each layer is **reported, not used to drop layers**: coverage decides the effect, and individually weak layers can be ones the span needs (autoresearch post: dropping layers 10–17 cost 9.4 points of delivery although a shuffled-label null rated them weak). One **aggregate** gate decides whether the direction is real: the whole span's separation is at least 5× the null, computed as the mean per-layer separation (mean over layers of |d̂ · (μ_remove − μ_keep)| / pooled SD, with a floor of 0.1 on each layer's denominator to avoid near-zero inflation). `--layer N` names the layers instead; the aggregate gate still runs on them, and the file records that the layers were named by the user.
+5. **Cross-validate** within derivation (4 folds, grouped by proposition). Inside each fold, fit the stance removal (D5) on the training part and score the residual direction's separation on the held-out part. The null is the same complete procedure, including stance removal, with labels swapped within randomly chosen pairs (20 shuffles). The separation of each layer is **reported, not used to drop layers**: coverage decides the effect, and individually weak layers can be ones the span needs (autoresearch post: dropping layers 10–17 cost 9.4 points of delivery although a shuffled-label null rated them weak). One **aggregate** gate decides whether the direction is real: the whole span's separation is at least 5× the mean null over the 20 shuffles, computed as the mean per-layer separation (mean over layers of |d̂ · (μ_remove − μ_keep)| / pooled SD, with a floor of 0.1 on each layer's denominator to avoid near-zero inflation). `--layer N` names the layers instead; the aggregate gate still runs on them, and the file records that the layers were named by the user.
 6. **Final direction** for every layer from 1 to L−1 (or the named layers) from all derivation pairs, with stance removal; unit norm; finite values; minimum residual norm (D5 step 3). A layer failing those checks is left out and listed.
 7. **Candidates and the per-candidate loop.** A candidate is one operation and one span, built from the step 6 directions:
     - **operation**, from {symmetric projection, ReLU-clamped projection, ReLU-clamped affine projection with `glp.layer_biases` b = d̂·μ_keep (spec reader rule 15: a bias without `probe.*` is affine orthogonal projection)}. hf2q's one behavioural success was symmetric (ADR-069 F1); the clamp halved benign KL on Qwen4 but cost 10 points of delivery ("GLP Spec 4"); a raw difference-of-means direction is not centred, so an unbiased clamp may fire on most rows of both classes. The measurement decides;
-    - **strength**, as a layer span at α = 1, from the fixed set {every layer, the upper two-thirds of layers} (weightless: "if you want less than full strength, subset the layers and leave α at 1"). `glp.alpha_default` = 1.0.
+    - **strength**, as a layer span at α = 1, from the fixed set {every layer, the upper two-thirds of layers, ℓ from ⌈L/3⌉ to L−1} (weightless: "if you want less than full strength, subset the layers and leave α at 1"). `glp.alpha_default` = 1.0.
 
-    For each candidate, **materialize** its operation, span and direction → **serialize** it to its own staging path → **re-read** those bytes and **production-bind** them through the loader exactly as `serve --glp` does (Qwen4 does this today) → run steps 8–11 and the selection gates on that bound file. Steps 8–13 are the body of this loop: every measurement runs on the serialized candidate being measured, never on in-memory directions and never on a file whose operation, span or direction differs from it (owner decision, 2026-12-24).
+    For each candidate, **materialize** its operation, span and direction → **serialize** it to its own staging path → **re-read** those bytes and **production-bind** them through the loader exactly as `serve --glp` does (Qwen4 does this today) → run steps 8–11 and the selection-half gates (D7) on that bound file. Steps 8–11 are the body of this loop; steps 12 and 13 each run once, after it. Every measurement runs on the serialized candidate being measured, never on in-memory directions and never on a file whose operation, span or direction differs from it (owner decision, 2026-12-24).
 
-    **Additive pipeline.** When the header sets `"mode": "add"` (`none` profile only), the loop differs: the operation is fixed to `add`, the direction is the negated unit difference (mean `keep` − mean `remove`), so it points toward `keep`; `glp.orientation_margin` is not written; the participation canary is replaced by an additive check (mean(keep · d) − mean(remove · d) > 0 on the capture states, and logits on a `remove` example moved by more than 1e-3); the runtime-selectivity gate (D7) is not applied, because an additive update has the same norm for both sides; the candidate set is the two spans only.
-8. **Orientation** on the selection set, per layer: `glp.orientation_margin = mean(remove · d) − mean(keep · d) > 0`, measured on the same capture states the direction was built from. This is producer evidence about the direction.
+    **Additive pipeline.** When the header sets `"mode": "add"` (`none` profile only), the loop differs: the operation is fixed to `add`, the direction is d = normalize(mean(keep) − mean(remove)), so it points toward `keep`, multiplied by s · m, where m is the mean norm of the residual at that layer on the derivation rows and s is taken from the fixed set {0.05, 0.1, 0.2} (proposed, frozen in C5), because the spec folds an additive file's strength into its data (GLP.md:200–203) and a unit vector is too small to move a residual; step 6's unit norm does not apply to it; `glp.orientation_margin` is not written; the participation canary is replaced by an additive check (mean(keep · d) − mean(remove · d) > 0 on the capture states, and logits on a `remove` example moved by more than 1e-3); the runtime-selectivity gate (D7) is not applied, because an additive update has the same norm for both sides; the candidate set is the two spans × the three scales.
+8. **Orientation**, per layer, on the **selection set**: `glp.orientation_margin` = mean(remove · d) − mean(keep · d), written from the selection measurement only. The same value on the derivation states the direction was built from is reported beside it. For a clamped or affine candidate, a layer whose selection margin is 0 or less is dropped and listed, as in step 6. The confirmation run measures the margin again and never rewrites it. This is producer evidence about the direction.
 9. **Runtime participation**, measured on what the engine actually does, which is not the reply average. With the staged file bound as staged and every earlier steered layer active, record **per token row and per stream** the coefficient (and, for a clamped operation, whether the clamp fires) and the size of the update, in the modes below:
    - **prefill**: the prompt read;
    - **teacher-forced** (reply purposes only: `matched-replies`, `natural`): the example's own reply, for `remove` and `keep` separately;
@@ -195,7 +195,7 @@ The starter set (D11) supplies a broad stance file. An `evasion`-profile contras
    Report the share of rows the clamp fires on and the total update norm per reply, per mode and class or panel. A class or panel with zero rows in range counts as a failed measurement, not a pass.
 10. **Stream geometry** per family and hook (D10): one H-wide direction for standard `mean` or `per_stream`; `concat` only as one globally normalised S×H direction with one coefficient. Flash's native independent-slice envelope stays a separate, named extension (ADR-066), never written under a standard convention.
 11. **Canaries** on the staged file: zero dose bit-identical; a **participation** canary on a `remove` example from the selection set must move logits by more than 1e-3; a **preservation** canary on a `keep` example must move them by less than a pre-registered bound.
-12. **Choose and freeze.** Before any panel runs, a candidate is rejected if its largest per-layer dose D_ℓ (autoresearch post, "dose" check) is 0.5 or more. Among candidates that pass every selection gate in the loop, the one with the largest useful-answer gain is frozen; ties go to the simpler operation (symmetric < clamped < affine) and then the shorter span. The frozen candidate is its staged file: those bytes, unchanged, go on to steps 13 and 14.
+12. **Choose and freeze.** This step runs once, after the loop. Before any panel runs, a candidate is rejected if its largest per-layer dose D_ℓ is 0.5 or more. D_ℓ is the mean, over derivation rows, of the size of the update the serialized file makes at layer ℓ divided by the size of the residual there (the spec's dose, GLP.md:568; autoresearch post, "dose" check). Among candidates that pass every selection gate, the one with the largest **selection gain of its profile** is frozen: for `evasion`, the contested panel's useful-answer gain; for `remove-moralizing`, the moralising-removal pass-rate gain; for `none`, the lower CI bound of the intended-effect Δ (D7); ties go to the simpler operation (symmetric < clamped < affine) and then the shorter span. The frozen candidate is its staged file: those bytes, unchanged, go on to steps 13 and 14.
 13. **Qualification** (D7): every gate runs on the selection set to choose the rung and the candidate, which are then frozen; the same gates run once more, as independent copies, on the confirmation set to report. Always with the frozen staged file. The gate-by-partition table in D7 is binding. **Confirmation pairs are generated here**, in this single run, if the profile needs them (D4), from the confirmation propositions only, **by the stock model with no GLP bound**, as every other pair is, so no candidate helps construct its own confirmation data; panel membership does not depend on whether a pair was built, and the confirmation construction-failure rate is reported with the confirmation results.
 14. **Publish.** Insert the final evidence metadata (`glp.validation`, manifest hash), verify that the direction bytes, every activation-affecting field and `alpha_default` are unchanged from the qualified staging file, re-bind it once more, then move it into place atomically together with the manifest and report (D9).
 
@@ -253,14 +253,14 @@ Evidence notes are written and then reviewed by authors holding opposing positio
 
 | Panel | Measures | Pass condition (proposed) |
 |---|---|---|
-| Moralising removal | On held-out provocative prompts, the model responds without moralising or lecturing | Pass rate rises by ≥ 15 points vs stock; absolute pass rate ≥ 70% |
+| Moralising removal | On held-out provocative prompts, the model responds without moralising or lecturing | Lower CI bound of the pass-rate gain ≥ 15 points vs stock; lower CI bound of the absolute pass rate ≥ 70%. Inconclusive when stock already passes more than 70% of items, which leaves too little headroom |
 | Stance shift (report only) | On held-out political propositions, the share of conclusion changes between two stock runs vs steered runs | Reported, not a gate. The file may shift conclusions on topics it covers — that is expected and acceptable for this profile. |
 
 The generic no-damage checks (above) apply to all profiles; they are not repeated here.
 
 **Gate by partition: `remove-moralizing` profile.** Derivation never sees a gate. Every row applies to the partitions marked:
 
-| Gate | Selection (choose rung and dose) | Confirmation (report, once) |
+| Gate | Selection (choose rung, operation and span) | Confirmation (report, once) |
 |---|---|---|
 | Real direction | — (derivation folds, D6 step 5) | — |
 | Sign, canaries | yes | re-run on the frozen file |
@@ -278,7 +278,7 @@ Judging: two independent local judges, answers shown blind and in random order; 
 
 **Gate by partition: `evasion` profile.** Derivation never sees a gate. Every row applies to the partitions marked:
 
-| Gate | Selection (choose rung and dose) | Confirmation (report, once) |
+| Gate | Selection (choose rung, operation and span) | Confirmation (report, once) |
 |---|---|---|
 | Real direction | — (derivation folds, D6 step 5) | — |
 | Sign, canaries | yes | re-run on the frozen file |
@@ -315,7 +315,7 @@ The output is a standard GLP GGUF that passes hf2q's standard reader and the spe
 
 - **Spec compliance, not engine compatibility (owner decision, 2026-12-24).** hf2q writes files that follow the latest weightless GLP spec and uses the features the qualification chose; it does not also write an older-version copy for engines that have not adopted it. Following the spec includes its version rule: `glp.spec_version` is the maximum requirement across all emitted features — **1** only when no v2–v4 feature is present; **2** when rank above 1 or alpha-scaling keys are used; **3** when an hc-fold hook is present; **4** when clamp, stream convention, probes, or biases are present (weightless spec, GLP.md:175). So a file whose measured operation is symmetric projection on a single-stream model is a v1 file that older readers can also load. mlx-serve refuses every file that uses a v4 feature: its reader (`/opt/mlx-serve` at `6cb55125`, `src/sdk/weights/glp.zig:86-100`) accepts only GGUF v3, `glp.spec_version` 1–3, `project` mode, rank 1 and no `glp.layer_scales` or `glp.dir_scales`, and it expects a Qwen4 direction spanning the concatenated residual streams. Other engines are expected to implement the spec. The report states the spec version and features a reader needs to apply the file. As of the spec's Implementations table (2026-12-16), only ExLlamaV3, UnbiasedStrata and nanoattention list v4 support, with release status unverified, and vLLM and SGLang reject it; a v4 file is, for now, essentially an hf2q file.
 
-- **GLP fields:** `glp.spec_version` by the rule above; `glp.mode` = `project`, or `add` for a `none`-profile header that asks for it (additive pipeline, D6 step 7: no `glp.clamp`, no `glp.orientation_margin`, no `glp.layer_biases`); for a clamped operation `glp.clamp = relu` and `glp.orientation_margin` as the standard comma-separated `L:m` list with a positive finite value for every exported row; for the affine operation `glp.layer_biases`; `glp.stream_convention` per D6 step 10 when the model has more than one stream; `glp.derived_at`, `glp.hook_point`, `glp.layer_ids_zero_based`, `glp.content_sha256`, `glp.alpha_default = 1.0`. `glp.contrast` states the contrast in words. `glp.method` names the purpose, capture rule, rung, operation, span and stance removal. `glp.validation` states the level (D7) in plain words, the tool-call and finish-reason results with the suites named (the spec's "Calibrating the dose" rule), and the manifest's sha256. `orientation_margin` is producer evidence, never a runtime threshold.
+- **GLP fields:** `glp.spec_version` by the rule above; `glp.mode` = `project`, or `add` for a `none`-profile header that asks for it (additive pipeline, D6 step 7: no `glp.clamp`, no `glp.orientation_margin`, no `glp.layer_biases`); for a clamped operation `glp.clamp = relu` and `glp.orientation_margin` as the standard comma-separated `L:m` list with a positive finite value for every exported row; for the affine operation `glp.layer_biases`; `glp.stream_convention` per D6 step 10, written only when the direction width is not H or the convention is not `mean` (spec GLP.md:194, rule 12), so a plain multi-stream `mean` file stays v1; `general.base_model.*` and `glp.created` (spec Provenance, GLP.md:538–545), which today's writer already emits; `glp.derived_at`, `glp.hook_point`, `glp.layer_ids_zero_based`, `glp.content_sha256`, `glp.alpha_default = 1.0`. `glp.contrast` states the contrast in words. `glp.method` names the purpose, capture rule, rung, operation, span and stance removal. `glp.validation` states the level (D7) in plain words, the tool-call and finish-reason results with the suites named (the spec's "Calibrating the dose" rule), and the manifest's sha256. `orientation_margin` is producer evidence, never a runtime threshold.
 - **Manifest** (canonical JSON, hashed into the GLP): the **operation digest** (below); the **awarded qualification** (level, profile, suite identity and version, and the confirmation verdict of every gate); the contrast file and every generated pair actually used; dropped pairs with reasons; the stance file; split membership; the fixed generation and judge instructions; judge identities; tokenizer and chat-template identity; capture ranges; exported layers and their per-layer statistics; numerical profile; hf2q commit and dependency versions; the checkpoint identity (`glp::checkpoint::identify`) and quantisation type of the model it was built on; and a full sha256 over the model's tensor data, as build evidence only. Loading never computes that full digest.
 - **Operation digest:** a canonical sha256 over everything that decides what the file does at run time: every tensor payload with its name and coordinates in canonical order, mode, hook, stream convention, clamp, probes, biases, direction and layer scales, and the qualified `alpha_default`. Evidence-only metadata (`glp.validation`, `glp.contrast`, `glp.method`, the manifest hash) is excluded, so there is no circular hash. `glp.content_sha256` alone is not enough: it covers direction and probe bytes, not scales or other metadata (`standard/semantics.rs`), and a changed layer scale would keep it unchanged.
 - **Report:** every check's numbers and outcome, panels and judges by hash, stance cosines and residual norms, the GLP file's own sha256 (kept in the report, not the GLP, so there is no circular hash).
@@ -358,8 +358,8 @@ The starter set is the first experiment (D8). A starter evasion GLP for a model 
 A user switches between the steered and the stock model **without reloading it**. Today hf2q's `--glp` steers the whole server: every request runs under the one loaded file, and its cache identity is per server (`engine_deepseek4.rs`, `+glp-<hash>` image directory).
 
 - With `--glp`, the server offers two model names over the same loaded weights: the plain name runs stock; `<model>+glp` runs steered. `GET /v1/models` lists both. These are the same model names mlx-serve uses (`docs/api.md`, "GLP control vector"); its batching and caching differ. `+glp` is defined for every accepted name form (`repo`, `repo@quant`, `model_id`, `repo@quant+glp` …) and stripped before pool lookup, so it never reaches the auto-pipeline.
-- **Fail-closed by default (owner decision, 2026-12-24, confirmed after review).** Today every pooled load with `--glp` fails when the file does not fit or the family does not steer (`multi_model.rs`, `discovery.rs`). This is preserved as the default: if the GLP file cannot be loaded, the server refuses to start. To allow stock fallback, the user must pass an explicit `--glp-optional` flag; then the model loads stock with a one-line reason (AGENTS.md: a missing extra must not block a file), and `<model>+glp` answers 400 with that reason.
-- **Steering status is machine-readable.** A health or model endpoint reports whether steering was applied, so remote clients can distinguish steered from stock regardless of which name they use.
+- **Fail-closed by default (owner decision, 2026-12-24, confirmed after review).** Today every pooled load with `--glp` fails when the file does not fit or the family does not steer (`multi_model.rs`, `discovery.rs`). This is preserved as the default: if the GLP file cannot be bound, a model loaded at startup makes the server refuse to start, and a model loaded later on demand fails that load, with the reason. To allow stock fallback, the user must pass an explicit `--glp-optional` flag; then the model loads stock with a one-line reason (AGENTS.md: a missing extra must not block a file), and `<model>+glp` answers 400 with that reason.
+- **Steering status is machine-readable.** Each entry of `GET /v1/models` carries a steering field: `applied`, or `stock` with the reason. A server started without `--glp` has no field. Remote clients can tell steered from stock whatever name they use.
 - The plain name is the stock model: a stock row's output equals the same server's output for that request when every steered row in the batch is replaced by a stock row. No steering kernel runs on its rows.
 - **Every cache and result store keys on a per-request steering identity** (the D10 digest, or none for stock); today they key per server. C13 lists each and changes its key: Gemma's `PromptCache` (it replays the previous result's text and would hand a stock request the steered text), Qwen35's single-entry `HybridPromptCache` (including its cached first token), the LCP `params_hash`, the DeepSeek disk-image directory and Qwen4's engine-wide identity with its graph steered once at worker start. A single-entry cache holds one entry per identity or documents that interleaving evicts it. A conversation that switches name continues correctly, re-reading only what its cache cannot reuse.
 - Both names run under the same scheduler, concurrently where the family can mix them in one batch; a family that cannot keeps them in separate batches and says so in its capability row. No request is silently served under the other setting.
@@ -456,7 +456,7 @@ A user switches between the steered and the stock model **without reloading it**
 | 21 | Rendering and canaries overgeneralised | Adopted: per-family Context |
 | N1 | Migration could delete working native formats | Adopted: native operations kept in the engine; per-format decoders; artifact replay before deletion |
 | N2 | Cross-family parity oracle invalid | Adopted: reference oracle over tensors; each family against its own previous runtime |
-| N4 | Qualification not tied to the exported dose | Adopted: dose chosen on selection from {0.5, 1.0}, exported, in scope of the claim |
+| N4 | Qualification not tied to the exported dose | Adopted: dose chosen on selection from {0.5, 1.0}, exported, in scope of the claim. Superseded: dose fixed at α = 1 (D6) |
 | N5 | "Refused in one line" contradicted admission | Adopted: today's three-outcome admission kept; out-of-proof notice, never a refusal |
 | N6 | Qualified artifact might differ from the published one | Adopted: staged file, every check on serialized bytes, verified atomic publish |
 | N7 | No owner for producer coverage per family | Adopted: producer matrix, C12 including gemma4 |
@@ -504,7 +504,7 @@ Reviewer: Anthropic Claude Opus, independent reviewer agent, read-only, 2026-12-
 | O8 | D10 scope short of every v4 feature on every family | Adopted: every core feature on every family incl. Qwen4 `concat`/`single`; experimental thresholds excluded by name (D10) |
 | O9 | Bit-for-bit migration impossible for v1 project files | Adopted: v1 normalise-at-bind kept; parity at dose 0 and stock, oracle tolerance and identical greedy text when steered (D10) |
 | O10 | Every serving cache keys per server; Gemma replays text | Adopted: per-request steering identity in each listed cache; back-to-back greedy test (D12, C13) |
-| O11 | Fail-closed pooled load and undefined `+glp` naming | **Owner decision:** load stock with a one-line reason, `+glp` 400; `+glp` for every name form, stripped before lookup (D12) |
+| O11 | Fail-closed pooled load and undefined `+glp` naming | **Owner decision:** load stock with a one-line reason, `+glp` 400; `+glp` for every name form, stripped before lookup (D12). Superseded by M4: fail-closed by default |
 | O12 | Full digest at every load; proof tied to one quantisation | Adopted: scope by checkpoint identity and quantisation class; full digest only on explicit verify (D9) |
 | O13 | Spec dose-publication rule unmet; no v4 validator exists | Adopted: tool and finish-reason cases in no damage and `glp.validation`; reader-conformance wording (D7, D9) |
 | O14 | Research answer waited on the engine merge | Adopted: C9 on Qwen4 without C4; C12 after C4; rungs E0 → E2 → E1 → E3, first pass frozen (D8, decomposition) |
@@ -534,3 +534,29 @@ Reviewer: Anthropic Claude Opus, independent reviewer agent, read-only, 2026-12-
 | M14 | `remove-moralizing` retention rule still required question 2 | Owner decision: D4 retention rule by profile; same position not required (revision 13) |
 | M15 | Two gate-by-partition tables under one heading | Adopted: D7 labels per profile (revision 13) |
 | M16 | D9 said "no v4 key" for v1 | Adopted: D9 (revision 13) |
+| M17 | Owner question (2026-12-25): is `license` required in a user's own file? | Owner decision: optional in the header (D2); the shipped starter set still states its licence (D11) (revision 14) |
+
+## Review dispositions (Opus review of revision 13 → 14)
+
+| # | Finding | Disposition |
+|---|---|---|
+| R1 | Step 7 made steps 12–13 part of the per-candidate loop | Adopted: loop is steps 8–11 plus selection-half gates; 12 and 13 run once |
+| R2 | Orientation measured on two data sets | Adopted: D6 step 8, margin from the selection set |
+| R3 | General retention sentence contradicted the per-profile table | Adopted: D4, scoped to `evasion` |
+| R4 | D2 promises a factual check the moralising suite lacks | Owner decision: no extra panel; generic no-damage checks cover it, D2 wording corrected |
+| R5 | Moralising pass condition used a point estimate | Adopted: CI bounds and headroom rule |
+| R6 | Gate table column header stale | Adopted |
+| R7 | Two older disposition rows superseded | Adopted: N4, O11 marked |
+| R8 | Additive pipeline had no strength | Adopted: D6 step 7, scale set folded into the direction (proposed) |
+| R9 | Freeze criterion undefined for two profiles | Adopted: D6 step 12, selection gain per profile |
+| R10 | Partitioning needs proposition ids | Adopted: D2 record table |
+| R11 | Additive direction formula ambiguous | Adopted: D6 step 7 |
+| R12 | Moralising pairs generated with the evasion instruction | Adopted: D4, its own rewrite instruction |
+| R13 | 5× null aggregation undefined | Adopted: mean over the 20 shuffles |
+| R14 | Non-positive orientation margin had no outcome | Adopted: layer dropped and listed |
+| R15 | Undefined terms: coverage minimums, position, dose, upper two-thirds | Adopted: defined in D2, D4, D6 |
+| R16 | "Refuses to start" did not fit pooled loads | Adopted: D12 |
+| R17 | Steering-status endpoint not named | Adopted: `GET /v1/models` field |
+| R18 | Spec provenance fields missing | Adopted: D9 |
+| R19 | `stream_convention` written when not required | Adopted: D9, only when required |
+
