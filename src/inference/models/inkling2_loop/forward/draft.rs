@@ -202,7 +202,7 @@ impl Drafter {
         let Gpu { e, r, d } = gpu;
         let start = end - kept.rows;
         if memory.end != start {
-            (memory.first, memory.written) = (start, start);
+            (memory.first, memory.near) = (start, start);
         }
         let x = self
             .context
@@ -248,7 +248,7 @@ impl Drafter {
         self.run(e, Kernel::Mix, &last, &buffers, [1, 1, 1]);
         e.memory_barrier();
         memory.end = end;
-        memory.written = memory.written.max(end);
+        memory.near = memory.near.max(end.saturating_sub(NEAR));
         Ok(())
     }
 
