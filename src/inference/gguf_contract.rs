@@ -94,7 +94,7 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
 /// Some publishers store matrices rotated, and the runtime must rotate each
 /// input to match. The tensors look ordinary, so without this check the model
 /// would load and answer wrongly.
-fn plain_weights(gguf: &GgufFile) -> Result<()> {
+pub(crate) fn plain_weights(gguf: &GgufFile) -> Result<()> {
     let has = |key: &str| gguf.metadata(key).is_some();
     let names_weights =
         has("prism.hadamard.weight_names") || has("prism.hadamard.inverse_weight_names");

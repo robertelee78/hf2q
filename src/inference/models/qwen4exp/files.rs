@@ -317,6 +317,7 @@ impl Files {
     }
 
     fn new(text: Gguf) -> Result<Self> {
+        crate::inference::gguf_contract::plain_weights(&text)?;
         check_geometry(&text)?;
         let first = format!("blk.0.{}", super::layout::OUTER_NORM);
         ensure!(
