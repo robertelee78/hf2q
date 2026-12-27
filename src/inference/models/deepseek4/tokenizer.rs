@@ -201,10 +201,14 @@ fn correct_marker_types(types: &mut [i32], tokens: &[String]) {
         }
     }
     if corrected > 0 {
-        tracing::warn!(
-            "this file types {corrected} of the model's special tokens as ordinary text; \
-             hf2q reads them as special, as in the original model"
-        );
+        // One start reads the tokenizer more than once.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "this file types {corrected} of the model's special tokens as ordinary text; \
+                 hf2q reads them as special, as in the original model"
+            );
+        });
     }
 }
 
