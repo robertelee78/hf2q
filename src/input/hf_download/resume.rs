@@ -37,7 +37,7 @@ pub(super) struct Partial<'a> {
 }
 
 impl Partial<'_> {
-    fn blob(&self) -> PathBuf {
+    pub(super) fn blob(&self) -> PathBuf {
         self.cache_dir
             .join(hub_model_cache_folder(self.repository))
             .join("blobs")
@@ -79,18 +79,16 @@ impl Partial<'_> {
         }
     }
 
-    /// Complete the blob, keeping any partial file.
+    /// Complete the blob, keeping any partial file. The caller holds the
+    /// returned lock until the snapshot points to it.
     pub(super) fn finish(
         &self,
         progress: &mut dyn FnMut(HubTransferProgress),
-    ) -> Result<(), DownloadError> {
+    ) -> Result<File, DownloadError> {
         let blob = self.blob();
+        let lock = self.lock(progress).map_err(download_failed)?;
         if blob.exists() {
-            return Ok(());
-        }
-        let _lock = self.lock(progress).map_err(download_failed)?;
-        if blob.exists() {
-            return Ok(());
+            return Ok(lock);
         }
         let path = self.incomplete();
         std::fs::create_dir_all(path.parent().expect("blob directory")).map_err(download_failed)?;
@@ -132,7 +130,8 @@ impl Partial<'_> {
                 });
             }
         }
-        std::fs::rename(&path, &blob).map_err(download_failed)
+        std::fs::rename(&path, &blob).map_err(download_failed)?;
+        Ok(lock)
     }
 
     /// Fetch the rest as ordinary HTTPS ranges, a few at once, written in

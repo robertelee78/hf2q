@@ -1857,7 +1857,15 @@ fn hosted_table(artifact: &HubGgufArtifact) -> Result<Option<gguf_set::SetMember
         let cache_dir = resolve_hf_cache_dir();
         let mut needed = missing_bytes(&cache_dir, artifact);
         if cached_pinned_file(&artifact.repository, &artifact.revision, &table.filename).is_none() {
-            needed += table.bytes;
+            let table = resume::Partial {
+                cache_dir: &cache_dir,
+                repository: &artifact.repository,
+                revision: &artifact.revision,
+                filename: &table.filename,
+                bytes: table.bytes,
+                sha256: &table.sha256,
+            };
+            needed += table.bytes - table.written();
         }
         check_artifact_disk_preflight(&artifact.repository, &cache_dir, needed)?;
     }
@@ -1911,19 +1919,19 @@ fn download_hub_artifact(
             ),
         });
     }
-    if let Some(path) = cached_hub_artifact_path_in(&cache_dir, artifact) {
-        return authenticate_hub_artifact(&cache_dir, artifact, &path, &record);
-    }
-    // Resumes from the bytes on disk, and one dead connection does not hold up
-    // the rest. It also checks the space.
-    let path = download_pinned_file_with_progress(
-        &artifact.repository,
-        &artifact.revision,
-        &artifact.filename,
-        Some(artifact.bytes),
-        Some(&artifact.sha256),
-        progress,
-    )?;
+    let path = match cached_hub_artifact_path_in(&cache_dir, artifact) {
+        Some(path) => path,
+        // Resumes from the bytes on disk, and one dead connection does not hold
+        // up the rest. It also checks the space.
+        None => download_pinned_file_with_progress(
+            &artifact.repository,
+            &artifact.revision,
+            &artifact.filename,
+            Some(artifact.bytes),
+            Some(&artifact.sha256),
+            progress,
+        )?,
+    };
     authenticate_hub_artifact(&cache_dir, artifact, &path, &record).inspect_err(|error| {
         // Gone from the cache, or the next try would find it again.
         if let DownloadError::Integrity(IntegrityError::ShardMismatch { actual, .. }) = error {
@@ -2698,10 +2706,11 @@ pub fn check_local_text_hosted_projector_plan_with_device(
         && !same_filesystem_authority(text_source, text_source_device, text_destination))
     .then_some(text_bytes)
     .unwrap_or(0);
-    let projector_uncached = (!projector_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, projector).is_none())
-    .then_some(projector.bytes)
-    .unwrap_or(0);
+    let projector_uncached = if projector_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, projector)
+    };
     let cache_and_text_share = same_filesystem(&cache_dir, text_destination);
     let (cache_required, text_required) =
         local_text_hosted_projector_extents(text_copy, projector_uncached, cache_and_text_share)?;
@@ -2747,10 +2756,11 @@ pub fn check_local_text_hosted_projector_plan_with_authorities(
             .is_none_or(|(source, destination)| source != destination))
     .then_some(text_bytes)
     .unwrap_or(0);
-    let projector_uncached = (!projector_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, projector).is_none())
-    .then_some(projector.bytes)
-    .unwrap_or(0);
+    let projector_uncached = if projector_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, projector)
+    };
     let cache_and_text_share = cache_device
         .zip(text_destination_device)
         .is_some_and(|(cache, text)| cache == text);
@@ -2810,10 +2820,11 @@ pub fn check_hosted_text_local_projector_plan_with_device(
     projector_destination_exact: bool,
 ) -> Result<(), DownloadError> {
     let cache_dir = resolve_hf_cache_dir();
-    let cache_extent = (!text_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, text).is_none())
-    .then_some(text.bytes)
-    .unwrap_or(0);
+    let cache_extent = if text_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, text)
+    };
     let projector_extent = (!projector_destination_exact
         && !same_filesystem_authority(
             projector_source,
@@ -4117,12 +4128,18 @@ pub(crate) fn download_pinned_file_with_progress(
     let mut failures = 0;
     let mut reached = 0;
     let path = loop {
-        // Keep what an earlier run, or the last attempt, already wrote.
+        // Keep what an earlier run, or the last attempt, already wrote. The Hub
+        // client then only links the finished file into the snapshot, unless
+        // another hf2q has done that.
         let result = match &partial {
-            Some(partial) => partial.finish(progress),
-            None => Ok(()),
-        }
-        .and_then(|()| transfer_pinned_file(&repo, repository, revision, filename, progress));
+            Some(partial) => partial.finish(progress).and_then(|_lock| {
+                match cached_pinned_file(repository, revision, filename) {
+                    Some(path) if path.canonicalize().ok() == partial.blob().canonicalize().ok() => Ok(path),
+                    _ => transfer_pinned_file(&repo, repository, revision, filename, progress),
+                }
+            }),
+            None => transfer_pinned_file(&repo, repository, revision, filename, progress),
+        };
         let error = match result {
             Ok(path) => break path,
             Err(error) => error,
