@@ -597,8 +597,10 @@ metadata, hosted download selection, native conversion fallback, text
 load/warmup, projector load/warmup, and finally an authenticated ready
 endpoint. A compatible local structural hit explicitly says
 `no model download or full-file hash needed`.
-Spinners are used for work without real byte counters. Native-Xet payloads show
-completed/total bytes, percentage, measured transfer rate, and ETA. Non-TTY
+Spinners are used for work without real byte counters. Payloads show
+completed/total bytes, percentage, measured transfer rate, and ETA. GGUF files
+arrive over plain HTTPS ranges, and an interrupted download continues from the
+bytes on disk. Source weights for a conversion use Xet. Non-TTY
 output carries the same facts as bounded stable lines, without ANSI or a live
 dashboard. On Apple Silicon systems with at least 64 GiB unified memory, hf2q
 uses Xet's upstream high-performance preset unless the operator explicitly sets
