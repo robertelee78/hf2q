@@ -78,6 +78,7 @@ impl Gguf {
     }
 
     fn new(header: GgufFile) -> Result<Self> {
+        crate::inference::gguf_storage::plain_weights(&header)?;
         let shards = (0..header.shard_count())
             .map(|i| Ok(Arc::new(header.try_clone_shard_file(i)?)))
             .collect::<Result<_>>()?;
@@ -317,7 +318,6 @@ impl Files {
     }
 
     fn new(text: Gguf) -> Result<Self> {
-        crate::inference::gguf_contract::plain_weights(&text)?;
         check_geometry(&text)?;
         let first = format!("blk.0.{}", super::layout::OUTER_NORM);
         ensure!(
