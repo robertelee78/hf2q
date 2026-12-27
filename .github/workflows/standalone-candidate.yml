@@ -154,6 +154,8 @@ jobs:
           test "$(/usr/bin/vtool -show-build "$built_binary" | awk '$1 == "minos" {print $2}')" = 14.0
           test "$("$built_binary" --version)" = \
             "hf2q $EXPECTED_VERSION"
+          # Before signing: macOS 26 refuses kernels in a language newer than 4.0.
+          python3 "$checkout_root/scripts/metal_library/check.py" "$built_binary"
           built_sha=$(shasum -a 256 "$built_binary" | awk '{print $1}')
 
           candidate_root="$RUNNER_TEMP/standalone-candidate-build-$EXPECTED_SHA"
@@ -217,9 +219,31 @@ jobs:
           [[ -d "$packed_build_root" && ! -L "$packed_build_root" ]] || exit 0
           rm -rf -- "$packed_build_root"
 
+  load-on-macos-26:
+    name: load the Metal kernels on macOS 26
+    needs: build-release-candidate
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: standalone-candidate-build-${{ inputs.commit_sha }}
+          path: ${{ runner.temp }}/candidate
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/metal_library/check.py \
+            "$RUNNER_TEMP/candidate/hf2q-unsigned" "$RUNNER_TEMP/kernels.metallib"
+          swiftc -O scripts/metal_library/load.swift -o "$RUNNER_TEMP/load"
+          "$RUNNER_TEMP/load" "$RUNNER_TEMP/kernels.metallib"
+
   sign-release-candidate:
     name: Developer ID sign and notarize exact candidate
-    needs: build-release-candidate
+    needs: [build-release-candidate, load-on-macos-26]
     runs-on: macos-26
     environment: apple-release
     timeout-minutes: 60
