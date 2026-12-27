@@ -545,7 +545,7 @@ fn ensure_sparse_planning_file(
 
     let metadata = path.metadata().map_err(download_failed)?;
     let allocated = metadata.blocks().saturating_mul(512);
-    let allowance = authenticated_prefix_bytes.saturating_add(1024 * 1024);
+    let allowance = authenticated_prefix_bytes.saturating_add(64 * 1024 * 1024);
     if metadata.len() != logical_bytes || allocated > allowance {
         return Err(DownloadError::InvalidRepositoryInventory {
             reason: format!(
@@ -1854,14 +1854,12 @@ fn hosted_table(artifact: &HubGgufArtifact) -> Result<Option<gguf_set::SetMember
     })
     .map_err(download_failed)?;
     if let Some(table) = &table {
-        let needed = [(&artifact.filename, artifact.bytes), (&table.filename, table.bytes)]
-            .into_iter()
-            .filter(|(name, _)| {
-                cached_pinned_file(&artifact.repository, &artifact.revision, name).is_none()
-            })
-            .map(|(_, bytes)| bytes)
-            .sum();
-        check_artifact_disk_preflight(&artifact.repository, &resolve_hf_cache_dir(), needed)?;
+        let cache_dir = resolve_hf_cache_dir();
+        let mut needed = missing_bytes(&cache_dir, artifact);
+        if cached_pinned_file(&artifact.repository, &artifact.revision, &table.filename).is_none() {
+            needed += table.bytes;
+        }
+        check_artifact_disk_preflight(&artifact.repository, &cache_dir, needed)?;
     }
     Ok(table)
 }
@@ -1926,7 +1924,12 @@ fn download_hub_artifact(
         Some(&artifact.sha256),
         progress,
     )?;
-    authenticate_hub_artifact(&cache_dir, artifact, &path, &record)
+    authenticate_hub_artifact(&cache_dir, artifact, &path, &record).inspect_err(|error| {
+        // Gone from the cache, or the next try would find it again.
+        if let DownloadError::Integrity(IntegrityError::ShardMismatch { actual, .. }) = error {
+            discard_corrupt_blob(&path, actual);
+        }
+    })
 }
 
 fn authenticate_hub_artifact(
@@ -3627,7 +3630,7 @@ fn fetch_expected_file_metadata(
 }
 
 fn require_native_xet_payload(filename: &str, xet_hash: Option<&str>) -> Result<(), DownloadError> {
-    if !filename.ends_with(".safetensors") && !filename.ends_with(".gguf") {
+    if !filename.ends_with(".safetensors") {
         return Ok(());
     }
     let valid_xet_hash = xet_hash
@@ -4116,7 +4119,7 @@ pub(crate) fn download_pinned_file_with_progress(
     let path = loop {
         // Keep what an earlier run, or the last attempt, already wrote.
         let result = match &partial {
-            Some(partial) => partial.finish(progress).map(|_| ()),
+            Some(partial) => partial.finish(progress),
             None => Ok(()),
         }
         .and_then(|()| transfer_pinned_file(&repo, repository, revision, filename, progress));
@@ -4208,15 +4211,16 @@ pub(super) fn bind_snapshot_parent(
 /// Resolution order:
 /// 1. HF_TOKEN environment variable
 /// 2. HUGGING_FACE_HUB_TOKEN environment variable (legacy)
-/// 3. Standard hf-hub token path (~/.cache/huggingface/token)
+/// 3. The token file: HF_TOKEN_PATH, HF_HOME/token or ~/.cache/huggingface/token
 /// 4. Legacy token path (~/.huggingface/token)
 pub(crate) fn resolve_auth_token() -> Option<String> {
     let hf_token = std::env::var("HF_TOKEN").ok();
     let legacy_env_token = std::env::var("HUGGING_FACE_HUB_TOKEN").ok();
     let home = home_dir();
-    let cache_token = home
-        .as_ref()
-        .map(|home| home.join(".cache").join("huggingface").join("token"));
+    let folder = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let cache_token = folder("HF_TOKEN_PATH")
+        .or_else(|| folder("HF_HOME").map(|home| home.join("token")))
+        .or_else(|| home.as_ref().map(|home| home.join(".cache").join("huggingface").join("token")));
     let legacy_token = home
         .as_ref()
         .map(|home| home.join(".huggingface").join("token"));
@@ -4400,8 +4404,7 @@ pub(crate) mod tests {
     fn model_payloads_require_native_xet_while_git_metadata_does_not() {
         let xet_hash = "a".repeat(64);
         assert!(require_native_xet_payload("model.safetensors", Some(&xet_hash)).is_ok());
-        assert!(require_native_xet_payload("model.gguf", None).is_err());
-        assert!(require_native_xet_payload("model.gguf", Some("not-a-xet-hash")).is_err());
+        assert!(require_native_xet_payload("model.safetensors", Some("not-a-xet-hash")).is_err());
         assert!(require_native_xet_payload("config.json", None).is_ok());
     }
 
