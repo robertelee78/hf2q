@@ -445,7 +445,7 @@ Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
 - Prompts: on GPUs with the Metal tensor API, a prompt is read in tiles of up to 1,024 tokens. Attention and the expert projections of a tile use tensor kernels. Admission takes the largest tile that fits (1,024, 512, 256 or 128 rows). Other Macs, and contexts under 64 tokens, keep the 128-row kernels and their speed; M1 to M4 were not measured.
 - Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. An infinite value that a norm, a softmax or a sigmoid would hide becomes NaN there, so that it reaches the check. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
 - A prompt tile or a row whose values fail a check ends only its own request, with an error. An error of the GPU while a prompt is read still ends the worker.
-- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of 64 keys, and a weight of zero does not hide a NaN beyond the end of the history.
+- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of keys, and a weight of zero does not hide a NaN beyond the end of the history. This matters for the local windows while they are not full; in the global history each tile writes zeros behind its own end first.
 - A conversation keeps up to two positions in memory besides the end of its first prompt: they follow its newest turns. After a cancel or a changed last message it goes on from the furthest of them that still matches. A turn that is cancelled, or that ends at its token limit, keeps the prompt it read. With `--kv-persist`, a longer matching copy on disk is used when memory holds less.
 - The byte limit alone bounds the copies on disk, not a number of files. At the limit a conversation's older copies go first, then its two newest marks and its first prompt, and the newest copy of every conversation last. A damaged file, or one that can never fit, goes before all others. A lower limit applies at the next start.
 - A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel. A prompt tile steers its rows in the same command as the visit, with the same shader function; the CPU no longer touches them.
@@ -774,6 +774,8 @@ The kernels of `9d2e5615e` with and without this change; public NVFP4 file, no d
 
 One pass over the history: global attention of a prompt tile no longer reads the keys past the last learned distance with one kernel and all others with a second. `inkling_tile_append` first copies the tile's keys and values behind the history, with zeros up to the next multiple of 32, and `inkling_tile_global` then reads all keys: first those past the last learned distance, without mask and bias, then the rest. The steps for a block of keys are the same. The small buffer that carried peak and sum from one kernel to the next is gone. A read that starts at token 0 has no history; its kernel, `inkling_tile_global_first`, leaves out the loop for distant keys, because one tile was slower with it.
 
+Rows behind the filled ones, checked on the top of this stack with test switches (`b7037f157`, drafting off, a read that starts at position 967 with 25 such rows in the local windows): 100s with changing sign in them gave the same texts and the same 120 rows of scores; not-a-number in them, or in row 0 of the global histories, made the read fail. In the global histories, not-a-number in all unused rows changed nothing in 20 requests with drafting on, off and with `--glp`, because each tile writes zeros behind its own end first. By reading the code, no failed or cancelled read or step leaves a value that is not finite: the rows that were in use are put back and the added ones are set to zero. A read that starts below position 1,024 after a failed one was not run.
+
 The two-kernel form came from an earlier trial on an M5 Max, where a single kernel was slower (51 to 58 against 44.6 ms, above). That trial kept the tile's keys in a buffer of their own; why it was slower was not found out. The same change in two kernels gains almost nothing after a long history.
 
 | Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, fifth arm) |
@@ -909,6 +911,28 @@ Tried and not adopted, the expert outputs of a prompt tile as F16: storing the e
 
 The perplexity on the texts' real next tokens did not get worse. An earlier test with fewer splits had not shown the rise. In the same run tiles of up to 8,192 and up to 4,096 rows gave the same scores bit for bit in all 84 cases, with F16 and with F32 outputs alike.
 
+The finished stack with F32 outputs gave the same scores as "One pass over the history" alone, bit for bit in all 84 cases. So only that change moves the numbers, and not measurably (mean KL against llama.cpp, main is `71384cf93`, same splits):
+
+| | main | now | change and interval |
+|---|---:|---:|---:|
+| code, batches of 512 | 0.00300 | 0.00306 | 0.00007, -0.00008 to 0.00021 |
+| code, batches of 128 | 0.00307 | 0.00310 | 0.00002, -0.00012 to 0.00016 |
+| prose, batches of 512 | 0.00344 | 0.00338 | -0.00006, -0.00015 to 0.00002 |
+| prose, batches of 128 | 0.00347 | 0.00346 | -0.00001, -0.00008 to 0.00006 |
+
+The highest mean KL of one reading was 0.00448 and the lowest share of the same next token 96.5%, inside the limits.
+
+The rounding alone, on the finished stack: three versions took turns on the M5 Ultra, with the public file and no drafter. The new sum kernel gains nothing measurable; F16 gains more than the spread between equal servers from 7.7K tokens on. No gain was shown at 1K and 4K, and none is claimed for the M5 Max.
+
+| Mean seconds to first token, one per server start | F16 | F32, new sum | F32, old sum | F16 ahead of F32, new sum | spread between equal servers |
+|---|---:|---:|---:|---:|---:|
+| 1K | 0.2302, 0.2317, 0.2273 | 0.2258, 0.2334, 0.2370 | 0.2345, 0.2345 | 2.3 ms (1.01 %) | 11.1 ms |
+| 4K | 0.6384, 0.6384, 0.6334 | 0.6381, 0.6432, 0.6519 | 0.6423, 0.6457 | 7.7 ms (1.19 %) | 13.8 ms |
+| 7.7K | 1.1841, 1.1776, 1.1810 | 1.1900, 1.1991, 1.1986 | 1.1962, 1.1988 | 15.0 ms (1.25 %) | 9.1 ms |
+| 10K | 1.4966, 1.5062, 1.5085 | 1.5274, 1.5277, 1.5297 | 1.5208, 1.5262 | 24.5 ms (1.60 %) | 11.9 ms |
+| 62K | 9.4198, 9.4246, 9.4174 | 9.5424, 9.5519, 9.5354 | 9.5299, 9.5348 | 122.6 ms (1.28 %) | 16.5 ms |
+| 87K | 14.5954, 14.5919, 14.5972 | 14.7748, 14.7829, 14.7686 | 14.7472, 14.7585 | 180.6 ms (1.22 %) | 14.3 ms |
+
 Blends, norms and the inputs of the message gates of a prompt tile in one kernel: the separate kernels wrote each blend and message to memory, and the next one read it again and computed its norm. `wide.metal` now has three merged ones, built for each number of sources and queries that a visit can have. `inkling_tile_fore` makes the four messages, the blends for attention and the inputs of its three gates, `inkling_tile_after` the blend and the gate input before the experts, and `inkling_tile_plain` the blends of a visit without messages under their learned norms. The three gates of attention now run step by step together instead of one after the other. Arithmetic, order and roundings are the same. Writing keeps its own kernels.
 
 | Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
@@ -921,7 +945,7 @@ Blends, norms and the inputs of the message gates of a prompt tile in one kernel
 | 86,289 tokens | 14.76, 14.77 | 14.41, 14.42 |
 | 87,048 tokens | 15.05, 15.06 | 14.69, 14.69 |
 
-The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
+The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. This run and those of the next step, "Start of a read", still had the F16 expert outputs in every hf2q build, so without them hf2q takes about 1.2 to 1.6% longer from 7,700 tokens on. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
 
 | Seconds to first token | hf2q | mlx-serve |
 |---|---:|---:|
@@ -946,8 +970,8 @@ All 15 merged kernels are faster at the four sizes that were timed, 1,024 to 8,1
 
 Start of a read: a trace with prompts sent 1.5 s apart showed the GPU waiting 21 to 87 ms for the CPU before prompts of 4,300 to 9,900 tokens (in a trial that already used the memory of ended positions again). Three things filled that time:
 
-- Memory for saved positions. Each takes about 160 MB, and the first write to all its pages takes 14 ms; a prompt of some thousand tokens keeps up to three positions on its way and its end. Up to four such images are now made ahead on another core while a prompt is read (`Pool::prepare`), and those of ended positions serve again. Nothing is made at the start of the server, so its first prompts still wait 14 ms for each position they keep. Together with the saved positions and their journals they stay within what admission granted for these.
-- The end of the prompt. The CPU copied it, and computed the checksum of every position, before the first token. A tile of more than 1,024 rows that reaches the end now writes it itself, as it does with positions on its way, and the checksum is computed beside the answer. A cancelled read keeps nothing of it, and older positions make room only when the prompt is read.
+- Memory for saved positions. Each takes about 160 MB, and the first write to all its pages takes 14 ms; a prompt of some thousand tokens keeps up to three positions on its way and its end. Up to four such images are now made ahead on another core while a prompt is read (`Pool::prepare`), and those of ended positions serve again. Nothing is made at the start of the server, so its first prompts still wait 14 ms for each position they keep. Together with the saved positions and their journals they stay within what admission granted for these. A dropped image no longer counts from the moment another core is told to unmap it, so for some milliseconds, or longer while all cores are busy, the process can hold more than that.
+- The end of the prompt. The CPU copied it, and computed the checksum of every position, before the first token. A tile of more than 1,024 rows that reaches the end now writes it itself, as it does with positions on its way, and the checksum is computed beside the answer. A cancelled read keeps nothing of it, and older positions make room for it only when the prompt is read. This holds for tiles of up to 8,192 rows, which need Q8_0 projections; other files still copy the end on the CPU. A position inside a tile takes the place of an older one when the tile begins, so a read that is cancelled then can cost one older position. The conversation itself stays.
 - The tokenizer, 9 to 17 ms for 7,600 to 10,100 tokens, now 3 to 8. A long text is cut after a line break that an ASCII letter or digit follows, and the parts are encoded on all cores. No match of the splitter can reach over such a place. 22,000 texts (5,500 source and document files, each also with other line ends) gave the same 182,551,481 tokens as a whole.
 
 | Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
