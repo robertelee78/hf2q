@@ -152,7 +152,7 @@ impl<'a> Encode<'a, '_> {
         let state = self.hc_post(state, &y, &post, &comb)?;
         let (x, post, comb) = self.hc_pre(layer, "ffn", &state, attn, ffn)?;
         let y = self
-            .ffn(layer, &x, None, &mut None, glp)
+            .ffn(layer, linear::ProjectionInput::new(&x), None, &mut None, glp)
             .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         self.hc_post_into(&state, &y, &post, &comb, input)?;

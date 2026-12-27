@@ -18,6 +18,7 @@ use mlx_native::ops::deepseek41_served_route::{
     dispatch_deepseek41_served_swiglu_raw,
     dispatch_served_hc_decode_route,
 };
+use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::served_expert_input_dtype;
 mod served;
 mod sweep;
 
@@ -166,7 +167,7 @@ impl Encode<'_, '_> {
         queued: QueuedFfn,
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
-        let mut operand = linear::ProjectionInput::with_packed(x, queued.packed);
+        let mut operand = linear::ProjectionInput::with_other(x, Some(queued.packed));
         self.served_experts(
             &mut operand,
             &queued.routes,
@@ -177,7 +178,48 @@ impl Encode<'_, '_> {
         )
     }
 
-    fn route_logits(&mut self, moe: &Moe<'_>, prefix: &str, x: &MlxBuffer) -> Result<MlxBuffer> {
+    /// Whether the router can read the BF16 rows that the experts need anyway.
+    fn packed_router(&self, prefix: &str) -> Result<bool> {
+        // Products over 1,706 rows do not split K in three; stripes do.
+        if self.served.is_none()
+            || !matches!(self.shape, DeepSeek41Shape::Main)
+            || served_expert_input_dtype(self.rows) != DType::BF16
+            || (self.rows > 1706 && !(self.split_router && self.rows >= 2048))
+        {
+            return Ok(false);
+        }
+        let gate = self
+            .weights
+            .raw_matrix_ref(&format!("{prefix}.ffn_gate_inp.weight"))?;
+        Ok(gate.buffer.dtype() == DType::BF16 && self.packed_experts(prefix))
+    }
+
+    /// The forms of the normalized rows that the router and the experts read.
+    pub(super) fn ffn_forms(&self, layer: usize) -> Result<(bool, bool)> {
+        if served_expert_input_dtype(self.rows) != DType::BF16 {
+            return Ok((true, false));
+        }
+        let prefix = format!("blk.{layer}");
+        let packed = self.packed_experts(&prefix);
+        let mut narrow = self.packed_router(&prefix)?
+            && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra");
+        for op in ["gate", "up"] {
+            let (weight, source) = self
+                .weights
+                .projection_ref(&format!("{prefix}.ffn_{op}_shexp.weight"))?;
+            narrow &= source == mlx_native::GgmlType::F32 && weight.buffer.dtype() == DType::BF16;
+        }
+        Ok((!narrow, packed))
+    }
+
+    fn route_logits(
+        &mut self,
+        moe: &Moe<'_>,
+        prefix: &str,
+        operand: &mut linear::ProjectionInput<'_>,
+    ) -> Result<MlxBuffer> {
+        let compact = self.packed_router(prefix)?;
+        let x = operand.view(self, compact)?;
         // Gate.forward casts both operands to float. No FP8 input or BF16
         // output boundary belongs between the norm and sqrt-softplus.
         let name = format!("{prefix}.ffn_gate_inp.weight");
@@ -275,12 +317,12 @@ impl Encode<'_, '_> {
         Ok(shared)
     }
 
-    /// `x` is the BF16-rounded FFN norm in F32 storage. The optional mask is
+    /// `rows` is the BF16-rounded FFN norm in either storage. The optional mask is
     /// the same host-authored, read-only U8 [1, rows] input used by Engram.
     pub(super) fn ffn(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        mut rows: linear::ProjectionInput<'_>,
         text_mask: Option<&MlxBuffer>,
         expansion: &mut Option<hc::Expansion<'_>>,
         hook: Option<steering::Hook<'_>>,
@@ -292,7 +334,7 @@ impl Encode<'_, '_> {
             shape: self.shape,
             invalid: self.invalid,
         };
-        let logits = self.route_logits(&moe, &prefix, x)?;
+        let logits = self.route_logits(&moe, &prefix, &mut rows)?;
         let text_bias = self
             .weights
             .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
@@ -314,16 +356,15 @@ impl Encode<'_, '_> {
         // Only the diagnostic graph simulates the FP8 activation quantizer.
         let fp8 = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
         let quantized;
-        let input = if self.served.is_some() {
-            x
+        let mut operand = if self.served.is_some() {
+            rows
         } else {
+            let x = rows.source();
             quantized = self.fake_quant(x, fp8)?;
-            &quantized
+            #[cfg(test)]
+            trace::quant(&format!("{prefix}.expert_input"), x, &quantized)?;
+            linear::ProjectionInput::new(&quantized)
         };
-        #[cfg(test)]
-        if !moe.served {
-            trace::quant(&format!("{prefix}.expert_input"), x, input)?;
-        }
         let k = self.shape.top_k();
         let inter = self.shape.intermediate_dim();
         let hidden = self.shape.hidden_dim();
@@ -333,7 +374,6 @@ impl Encode<'_, '_> {
             && matches!(self.shape, DeepSeek41Shape::Main)
             && matches!(self.weights, GraphWeights::Target(_))
             && self.packed_experts(&prefix);
-        let mut operand = linear::ProjectionInput::new(input);
         // The fused decode kernel also reads the shared expert, unquantized and
         // all three matrices in one storage.
         let shared_storage = |op: &str| {
@@ -362,6 +402,7 @@ impl Encode<'_, '_> {
             };
             self.served_experts(&mut operand, &routes, &prefix, false, &mut None, tap)?
         } else {
+            let input = operand.view(self, false)?;
             let gate = self.routed_linear(
                 input,
                 &routes.safe_ids,
