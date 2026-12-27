@@ -99,9 +99,14 @@ pub(crate) fn step(
                     .with_context(|| format!("restore after {error:#}"))?;
             }
             let mut outcomes = Vec::with_capacity(lanes.len());
+            let last = lanes.len() - 1;
             for (i, lane) in lanes.iter_mut().enumerate() {
                 lane.state.begin(&lane.slots, lane.cursor)?;
                 outcomes.append(&mut step(&mut [&mut **lane], &mut |_| cancelled(i))?);
+                if i < last {
+                    // The next conversation's window replaces this row.
+                    draft::remember(lane);
+                }
             }
             Ok(outcomes)
         }
@@ -292,7 +297,7 @@ impl Target<'_> {
             1,
             &blocks,
             live,
-            self.valid,
+            Some(self.valid),
         )?;
         pass.finish()?;
         graph.check()?;

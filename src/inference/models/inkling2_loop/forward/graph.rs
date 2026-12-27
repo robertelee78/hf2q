@@ -794,11 +794,14 @@ impl Graph {
                 pass.send()?;
             }
         }
-        if stop.is_none()
-            && lanes
-                .iter()
-                .any(|t| t.pending.as_ref().is_some_and(|p| p.emit))
-        {
+        let emit = lanes
+            .iter()
+            .any(|t| t.pending.as_ref().is_some_and(|p| p.emit));
+        // A drafter reads the input of the head also of a row without scores.
+        let drafts = lanes
+            .iter()
+            .any(|t| t.memory.as_ref().is_some_and(|memory| memory.active));
+        if stop.is_none() && (emit || drafts) {
             self.head(
                 &mut pass.encoder,
                 r,
@@ -807,7 +810,7 @@ impl Graph {
                 n,
                 &blocks,
                 live,
-                lanes[0].valid,
+                emit.then_some(lanes[0].valid),
             )?;
         }
         Ok((pass, live, taps))
@@ -858,7 +861,7 @@ impl Graph {
         n: usize,
         blocks: &[usize],
         live: usize,
-        valid: usize,
+        valid: Option<usize>,
     ) -> Result<()> {
         let w = &bank.shared;
         let mut sources = blocks.to_vec();
@@ -873,6 +876,9 @@ impl Graph {
         };
         let query = Some("output_depth_query");
         self.depth(e, w, depth, &sources, None, query, &["output_norm.weight"])?;
+        let Some(valid) = valid else {
+            return Ok(()); // only the input of the head is wanted
+        };
         let stride = self.scores.shape()[1];
         let (x, y) = (
             view(&self.inputs, &[n, WIDTH])?,

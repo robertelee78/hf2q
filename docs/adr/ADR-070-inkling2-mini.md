@@ -1226,12 +1226,12 @@ Memory for the drafter: it is counted while the context is chosen. It may shorte
 
 Measured limits on the M5 Ultra with the public NVFP4 model and its drafter, four slots of 1,048,576 tokens: process memory was 131 GB off and 148 GB on (about 17 GB additional); four-writer step time was 21.58 ms off and 21.99 ms on (about 1.9% additional). These are configuration-bound costs, not a claim of zero overhead. The earlier policy still guessed for a solo writer while other prompts were being read, delaying first text; pausing those guesses is part of the default above. Source-bound observations and the earlier failed four-agent pair remain in [#1081 evidence](https://github.com/robertelee78/hf2q/issues/1081#issuecomment-8025554921).
 
-The drafter's memory across turns (2026-12-27): the drafter reads the rows of a step before the next step replaces them. The last rows of an answer, whose conversation was already idle, and a prompt row that the writing graph read alone did not reach it. The next rows then did not join up, and it dropped everything before them. A coding agent that sends the model's thought back goes on right where the last answer ended, so it met this in every turn. After the change, on an M5 Ultra with the public NVFP4 file, one run: 12 conversations of 1K to 12K tokens, three turns with thinking on, the same tokens written in every arm.
+The drafter's memory across turns (2026-12-27): the drafter reads the rows of a step before the next step replaces them. The last rows of an answer, whose conversation was already idle, and a prompt row that the writing graph read alone did not reach it. The next rows then did not join up, and it dropped everything before them. A coding agent that sends the model's thought back usually goes on right where the last answer ended, and then it met this. After the change, on an M5 Ultra with the public NVFP4 file, one run: 12 conversations of 1K to 12K tokens, three turns with thinking on, the same tokens written in every arm.
 
 | Accepted guesses per round | fresh read of the same prompt | next turn of the conversation | ratio | lowest text |
 |---|---|---|---|---|
-| before | 1.507 | 1.003 | 0.67 | 0.39 |
-| now | 1.553 | 1.546 | 1.00 | 0.97 |
+| before | 1.507 | 1.003 | 0.665 | 0.39 |
+| now | 1.553 | 1.546 | 0.996 | 0.97 |
 
 Texts with drafting on and off were equal: 36 of 36 turns, and 47 of 47 answers that a stop string ended, each with the turn after it. In a test build, 32 of those 47 ended on a right guess. The two layers with a short memory also keep their rows now when a conversation goes back to a shorter saved place; before, they could stay empty until the conversation ended. In a normal omp session with one and four agents, 10 of 65 turns that went on from an existing conversation had these layers empty before, now none. A conversation read from disk still starts with an empty drafter.
 
