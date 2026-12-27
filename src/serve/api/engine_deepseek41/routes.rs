@@ -23,6 +23,7 @@ impl Routes {
         Self::select(
             layers,
             fast,
+            gpu.needs_macos,
             draft,
             std::env::var_os("HF2Q_DEEPSEEK41_EXECUTION").as_deref(),
             std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref(),
@@ -32,6 +33,7 @@ impl Routes {
     fn select(
         layers: u32,
         qualified: bool,
+        needs_macos: bool,
         draft: Option<&str>,
         execution: Option<&OsStr>,
         spec: Option<&OsStr>,
@@ -60,6 +62,7 @@ impl Routes {
                 (Resolved::environment(true), "explicit-dspark")
             }
             Some(_) => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
+            None if needs_macos => (Resolved::fallback(false), "macos-lacks-fast-kernels"),
             None if !qualified => (Resolved::fallback(false), "gpu-lacks-fast-kernels"),
             None if execution.value != Execution::Served => {
                 (Resolved::fallback(false), "diagnostic-target")
