@@ -163,10 +163,11 @@ def judge(events, label, name, expected, tool=None):
     used = [e['toolName'] for e in tools]
     restarted = name == 'restarted'
     # A model may look at a file once more; that is no fault of hf2q. After the
-    # restart it must answer from the conversation, so only an empty command may run.
+    # restart it must answer from the conversation, so only one empty command may run.
     calls = [(e['toolName'], e['args'].get('command')) for e in events if e.get('type') == 'tool_execution_start']
-    allowed = set(calls) <= {('bash', 'true')} if restarted else set(used) <= {'read'}
-    require(tool in used if tool else allowed, f'{label}: asked for tool {tool}, used {calls if restarted else used}')
+    nothing = calls in ([], [('bash', 'true')]) and used == [name for name, _ in calls]
+    allowed = nothing if restarted else set(used) <= {'read'}
+    require(tool in used if tool else allowed, f'{label}: asked for tool {tool}, used {used}, started {calls}')
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
@@ -181,7 +182,7 @@ def judge(events, label, name, expected, tool=None):
         # omp sends the whole conversation again, so only this shows that most of it was restored.
         require(usage['cacheRead'] >= 0.9 * (usage['input'] + usage['cacheRead']),
                 f'{label}: read {usage["input"]} tokens again and restored only {usage["cacheRead"]}')
-        result['extra_tools'] = [name for name, _ in calls]
+        result['extra_tools'] = used
     return result
 
 
