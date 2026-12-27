@@ -175,9 +175,9 @@ fn eos_before_acceptance_and_after_acceptance_preserves_ledger() {
 }
 
 #[test]
-fn lazy_split_and_same_token_marker_body_follow_native_acceptance() {
+fn lazy_whole_and_merged_marker_body_follow_native_acceptance() {
     let qwen = model();
-    for drafts in [vec![MERGED, B, EOS], vec![OPEN_LEFT, OPEN_RIGHT, A, B, EOS]] {
+    for drafts in [vec![MERGED, B, EOS], vec![OPEN, A, B, EOS]] {
         let mut state = state(&qwen, SEED, "root ::= \"ab\"\n");
         state.grammar_runtime.as_mut().unwrap().set_lazy_trigger(b"<tool_call>");
         state.tool_splitter = ToolCallSplitter::from_registration(&QWEN35);
