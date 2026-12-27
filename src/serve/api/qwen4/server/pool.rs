@@ -4,6 +4,7 @@ use super::{Model, Service};
 use crate::serve::{
     api::{
         control::{ModelActivationAction, ModelActivationRequest},
+        measurement,
         qwen4::{worker, Job},
     },
     multi_model::{EngineConfig, LoadedHandle, LoadedPool},
@@ -22,6 +23,8 @@ struct Owner {
     generation: u64,
     queue: mpsc::Sender<Job>,
     thread: JoinHandle<Result<()>>,
+    glp: Option<Value>,
+    glp_alpha: Option<f32>,
 }
 
 fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
@@ -81,6 +84,8 @@ impl Pool {
     /// are this pool's, named as the shared schema spells them.
     pub(super) fn runtime(&self) -> Value {
         let status = self.status();
+        // A worker that failed steers nothing any more.
+        let owner = self.owner.as_ref().filter(|w| !w.queue.is_closed());
         json!({
             "schema_version": crate::serve::api::control::HF2Q_RUNTIME_SCHEMA,
             "backend": "mlx-native",
@@ -101,6 +106,9 @@ impl Pool {
                 "memory_budget_bytes": self.entries.memory_budget_bytes(),
                 "resident": status["residents"],
             },
+            "measurement_snapshot": owner
+                .map(|owner| measurement::glp_snapshot(owner.glp.is_some(), owner.glp_alpha)),
+            "glp": owner.and_then(|owner| owner.glp.as_ref()),
             "qwen4exp": status,
         })
     }
@@ -183,6 +191,7 @@ impl Pool {
             return Ok(owner.queue.clone());
         }
         let config = self.config.clone();
+        let glp_alpha = config.glp_alpha;
         let budget = self.entries.memory_budget_bytes();
         let files = model.files.clone();
         let path = model.path.clone();
@@ -196,7 +205,7 @@ impl Pool {
                 let runtime = qwen4_admission::activate(files, &path, &config, budget)?;
                 worker::run(runtime, &vocab, jobs, send, shutdown)
             })?;
-        let Ok(peak) = recv.recv() else {
+        let Ok(worker::Loaded { peak, glp }) = recv.recv() else {
             join(thread)?;
             anyhow::bail!("Qwen4 worker closed during load");
         };
@@ -221,6 +230,8 @@ impl Pool {
             generation: self.generation,
             queue: queue.clone(),
             thread,
+            glp,
+            glp_alpha,
         });
         Ok(queue)
     }

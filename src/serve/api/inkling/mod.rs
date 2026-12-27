@@ -377,6 +377,8 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
     // The optional one-model gate is not the ordinary multi-model pool.
     let (revision, policy) = e.gate.snapshot();
     let ready = policy.is_some() && !e.queue.is_closed();
+    // A worker that failed steers nothing any more.
+    let policy = policy.filter(|_| ready);
     Json(json!({
         "schema_version":if e.model.public {"hf2q.inkling.public.v1"} else {"hf2q.inkling.control.v1"},
         "model":e.model.id, "aliases":e.model.aliases, "alias":(!e.model.public).then_some(ALIAS),
@@ -395,6 +397,9 @@ async fn runtime(State(e): State<Arc<Endpoint>>) -> Json<Value> {
         "slots":e.slots, "sampling_defaults":e.defaults.describe(),
         "overflow_policy":"reject",
         "glp":policy,
+        "measurement_snapshot":policy.map(|glp| {
+            super::measurement::glp_snapshot(glp.is_some(), e.app.engine_config_template.glp_alpha)
+        }),
         "gcd":{"prose":e.app.config.gcd,"schema":e.app.config.gcd_schema_grammar.is_some(),"locked":e.app.config.gcd_schema_locked},
         "capabilities":{"chat":true,"tools":true,"embeddings":false,"audio":false,
             "video":false,"image":e.model.image,"kv_persist":e.persistent,"model_activation":e.gate.deferred},

@@ -807,6 +807,9 @@ For inflight chat, an omitted completion limit fits the remaining context.
 An explicit limit must fit alongside the prompt, even with one drafting slot.
 `hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
 loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
+With one model loaded, `measurement_snapshot.active_controls.glp.active` there
+says whether it is steered with `--glp`. With several, each entry of
+`pool.resident` says it as `engine_config.glp_active`.
 Device or memory limits can prevent activation. A four-slot server can
 stream prose one token at a time and speculate inside tool calls; check
 the server's per-request proposal and acceptance counts for actual use.
