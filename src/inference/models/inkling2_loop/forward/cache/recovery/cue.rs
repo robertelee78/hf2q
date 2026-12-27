@@ -10,7 +10,7 @@ pub(super) struct Cue {
     at: usize,
     until: usize,
     prefix: Hash,
-    data: MmapMut,
+    journal: Journal,
 }
 
 impl Turn<'_, '_> {
@@ -49,13 +49,15 @@ impl Turn<'_, '_> {
             "wrong Inkling prompt undo boundary"
         );
         let src = bytemuck::cast_slice(&t.state.undo);
-        if !src.is_empty() && image::charge(t, src.len())? <= free {
-            let mut data = MmapMut::map_anon(src.len())?;
-            data.copy_from_slice(src);
+        if src.is_empty() {
+            return Ok(());
+        }
+        if let Some(mut journal) = Journal::reserve(t, src.len(), free)? {
+            journal.data.copy_from_slice(src);
             self.pending
                 .as_mut()
                 .context("missing Inkling prompt")?
-                .prompt_undo = Some(data);
+                .prompt_undo = Some(journal);
         }
         Ok(())
     }
@@ -87,8 +89,7 @@ impl Turn<'_, '_> {
             "wrong Inkling assistant cue"
         );
         let until = self.receipt.prompt + max_tokens;
-        let journal = pending.prompt_undo.as_ref().map(|data| data.len());
-        let journal = journal.map_or(Ok(0), |n| image::charge(t, n))?;
+        let journal = pending.prompt_undo.as_ref().map_or(0, |undo| undo.charge);
         let free = free.saturating_sub(journal);
         pending.cue = Cue::capture(t, until, free)?;
         Ok(pending.cue.is_some())
@@ -108,11 +109,10 @@ impl Cue {
             n.checked_add(r.len()).context("Inkling cue undo overflow")
         })?;
         let bytes = n.checked_mul(2).context("Inkling cue byte extent")?;
-        if image::charge(t, bytes)? > free {
+        let Some(mut journal) = Journal::reserve(t, bytes, free)? else {
             return Ok(None);
-        }
-        let mut data = MmapMut::map_anon(bytes)?;
-        let mut dest: &mut [u16] = bytemuck::cast_slice_mut(&mut data[..]);
+        };
+        let mut dest: &mut [u16] = bytemuck::cast_slice_mut(&mut journal.data[..]);
         for (plane, bands) in layout.planes(t)?.into_iter().zip(ranges()) {
             for band in bands {
                 let (out, rest) = dest.split_at_mut(band.len());
@@ -125,7 +125,7 @@ impl Cue {
             at,
             until,
             prefix: t.prefix_key(),
-            data,
+            journal,
         }))
     }
 
@@ -144,7 +144,7 @@ impl Cue {
             ranges.extend(slot.overwritten(self.at, self.until));
             slot.destinations(self.at, false, &mut dest)?;
         }
-        let mut src: &[u16] = bytemuck::cast_slice(&self.data[..]);
+        let mut src: &[u16] = bytemuck::cast_slice(&self.journal.data[..]);
         ensure!(dest.len() == ranges.len(), "incomplete Inkling cue planes");
         for (plane, bands) in dest.into_iter().zip(ranges) {
             for band in bands {
@@ -162,6 +162,7 @@ impl Cue {
         t.state.prefix = self.prefix;
         t.state.lineage = Rc::new(());
         t.cursor = self.at;
+        t.rewind_drafts();
         Ok(())
     }
 }

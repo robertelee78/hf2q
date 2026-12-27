@@ -23,6 +23,7 @@ pub(crate) mod graph;
 mod load;
 mod moe;
 mod ops;
+mod planes;
 mod public;
 mod sequence;
 mod steering;
@@ -89,7 +90,13 @@ pub struct Target<'a> {
     // Rows of the next text tile when it takes two at once, and the most that
     // memory is reserved for.
     joined: Option<usize>,
+    /// Positions to keep inside the next tile, and those that the last one kept.
+    borders: Vec<recovery::Border>,
+    passed: Vec<recovery::Border>,
+    /// The end of the prompt, if the next tile gets there.
+    finish: Option<recovery::Border>,
     widest_rows: usize,
+    tall: bool,
 }
 
 /// Number of attention, FFN and head stages completed by this call.
@@ -282,7 +289,11 @@ impl<'a> Target<'a> {
             reading,
             prompt_rows,
             joined: None,
+            borders: Vec::new(),
+            passed: Vec::new(),
+            finish: None,
             widest_rows,
+            tall: plan.is_some_and(|plan| plan.tall),
             state: cache::State::new(pool, &bank, capacity, valid, &slots)?,
             bank,
             slots,
@@ -370,9 +381,12 @@ impl<'a> Target<'a> {
         if let Some(tile) = self.tile.take() {
             return tile.resume(self, stages, || Instant::now() < until);
         }
+        let row = self.finish_row()?;
+        // The next window replaces the row, so the drafter reads it now.
+        draft::remember(self);
         Ok(Slice {
             stages: 1,
-            result: Poll::Ready(self.finish_row()?),
+            result: Poll::Ready(row),
         })
     }
 

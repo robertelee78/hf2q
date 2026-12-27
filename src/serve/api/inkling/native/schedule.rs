@@ -21,7 +21,8 @@ mod pictures;
 const STAGES: usize = 24;
 const QUANTUM: Duration = Duration::from_millis(20);
 // Beside conversations that write, reading gets this many times the time of
-// their step: a waiting agent has no text at all yet.
+// their step: a waiting agent has no text at all yet. A short prompt that
+// passes a long one gets as many times that one's last piece.
 const READING: u32 = 3;
 
 type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
@@ -219,6 +220,8 @@ struct Owner<'a, 'd, 'v, 'f> {
     trace: &'f mut Option<File>,
     schedule: &'f mut Option<File>,
     round: u64,
+    /// What the last prompt piece of the oldest reader took.
+    piece: Duration,
     finished: u64,
 }
 
@@ -294,6 +297,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             trace,
             schedule,
             round: 0,
+            piece: QUANTUM,
             finished: 0,
         })
     }
@@ -397,7 +401,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
     /// second round a prompt that needs at most half as much as the oldest one
     /// goes first, so a short follow-up does not wait for a long read.
     /// Cancelled ones come before all: they only free their lane.
-    fn reading_order(&mut self) -> Vec<SlotHandle> {
+    fn reading_order(&mut self) -> (Vec<SlotHandle>, Option<SlotHandle>) {
         let mut order = Vec::new();
         let mut cancelled = Vec::new();
         for handle in self.scheduler.prefill_handles_fifo() {
@@ -412,17 +416,19 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 order.push((handle, left));
             }
         }
+        let mut passing = None;
         if self.round % 2 == 0 {
             let shortest = (0..order.len()).min_by_key(|&i| order[i].1);
             if let Some(i) = shortest.filter(|&i| 2 * order[i].1 <= order[0].1) {
                 order[..=i].rotate_right(1);
+                passing = (i > 0).then_some(order[0].0);
             }
         }
         cancelled.extend(order.into_iter().map(|(handle, _)| handle));
-        cancelled
+        (cancelled, passing)
     }
 
-    fn prefill(&mut self, handle: SlotHandle, cap: usize, end: Instant) -> Result<usize> {
+    fn prefill(&mut self, handle: SlotHandle, mut cap: usize, end: Instant) -> Result<usize> {
         let start = Instant::now();
         let lane = &mut self.lanes[handle.slot_id.0 as usize];
         let (mut a, mut execution) = lane.active.take().context("missing Inkling lane")?;
@@ -487,6 +493,11 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 }
                 a.pending = true;
             }
+            // Visits are sent ahead of the clock. Those of a wide tile are
+            // long, so beside others only a few are sent at a time.
+            let others = self.lanes.iter().any(|l| l.active.is_some());
+            let few = execution.target().few_stages().filter(|_| others);
+            cap = cap.min(few.unwrap_or(cap));
             match execution.target().resume_row(cap, end) {
                 Ok(slice) => {
                     stages = slice.stages;
@@ -716,13 +727,24 @@ fn drive(mut owner: Owner<'_, '_, '_, '_>, jobs: &mut mpsc::Receiver<Job>) -> Re
         owner.decode(&decoders)?;
         if reading {
             let writing = !decoders.is_empty();
-            let time = if writing { READING * start.elapsed() } else { QUANTUM };
-            let end = Instant::now() + time;
+            let (order, passing) = owner.reading_order();
+            let wrote = start.elapsed();
             let mut read = 0;
-            for handle in owner.reading_order() {
-                read = owner.prefill(handle, STAGES, end)?;
+            for handle in order {
+                let passes = passing == Some(handle);
+                let time = match (writing, passes) {
+                    (true, _) => READING * wrote,
+                    (false, true) => READING * owner.piece.max(QUANTUM),
+                    (false, false) => QUANTUM,
+                };
+                let stages = if passes { 4 * STAGES } else { STAGES };
+                let start = Instant::now();
+                read = owner.prefill(handle, stages, start + time)?;
                 // Without a stage it was cancelled or waits for a picture.
                 if read != 0 {
+                    if !passes {
+                        owner.piece = start.elapsed();
+                    }
                     break;
                 }
             }
