@@ -151,6 +151,26 @@ impl Accumulator {
         Ok(())
     }
 
+    /// The weights for the quantizer. Dense weights are the raw sums. Expert
+    /// weights stay expert-major, each divided by its own expert's count;
+    /// experts are never averaged, and one that was never seen gets ones.
+    pub fn importance(&self) -> Vec<f32> {
+        let mut weights = self.values.clone();
+        if self.n_mat > 1 {
+            for (values, &count) in weights.chunks_exact_mut(self.n_per_row).zip(&self.counts) {
+                let count = count as f32;
+                if count > 0.0 {
+                    for value in values {
+                        *value /= count;
+                    }
+                } else {
+                    values.fill(1.0);
+                }
+            }
+        }
+        weights
+    }
+
     /// True if at least one token has been absorbed into any matrix.
     pub fn has_data(&self) -> bool {
         self.counts.iter().any(|&c| c > 0)

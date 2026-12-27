@@ -1,4 +1,5 @@
-//! Compile-bound admission for explicit Flash-1214 calibration inputs.
+//! Imatrix files given with `--imatrix`: any file that fits the model is used.
+//! The compiled digest only tells which one is hf2q's own Flash-1214 calibration.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -51,7 +52,7 @@ pub struct ImatrixInputReceipt {
     pub origin_url: String,
     pub datasets: Vec<String>,
     pub reference_lock_sha256: String,
-    /// C9b: an IQ model calibrated with third-party data is for local comparison only.
+    /// The IQ profile was not made with hf2q's own calibration of these weights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interim: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -96,7 +97,6 @@ fn invalid(detail: impl Into<String>) -> ImatrixError {
 }
 
 pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError> {
-    // Only checked-in, compile-bound bytes supply the production trust anchor.
     let native = NATIVE
         .as_ref()
         .map_err(|e| invalid(format!("invalid compiled C7b receipt: {e}")))?;
@@ -104,68 +104,18 @@ pub(crate) fn load(path: &Path) -> Result<(ImatrixData, ImatrixInputReceipt), Im
         return Err(invalid("C7b collection and audit disagree"));
     }
     let snapshot = snapshot_file(path)?;
-    if native.matches(snapshot.bytes, &snapshot.sha256) {
-        return authenticate(
-            path,
-            snapshot,
-            native.report.imatrix_sha256,
-            native.imatrix_bytes,
-            C7B_ORIGIN.into(),
-            C7B_DIGEST.clone(),
-        );
-    }
-    // Unsloth's file holds one 32768-wide sum for the grouped attn_output_a
-    // matrices, whose rows are 4096 wide, so it never fitted this model.
-    Err(invalid(format!(
-        "{} is not hf2q's Flash-1214 calibration, the only imatrix V4.1 conversion accepts \
-         (expected SHA256 {}, got {})",
-        path.display(), native.report.imatrix_sha256, snapshot.sha256
-    )))
-}
-
-fn authenticate(
-    path: &Path,
-    snapshot: super::ImatrixSnapshot,
-    expected_sha256: &str,
-    expected_bytes: u64,
-    origin_url: String,
-    reference_lock_sha256: String,
-) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError> {
-    // No untrusted GGUF header parsing or payload allocation precedes this check.
-    if snapshot.bytes != expected_bytes || snapshot.sha256 != expected_sha256 {
-        return Err(invalid(format!(
-            "{}: imatrix identity mismatch: expected locked Flash-1214 calibration, got {} bytes SHA256 {}",
-            path.display(), snapshot.bytes, snapshot.sha256)));
-    }
+    let own = native.matches(snapshot.bytes, &snapshot.sha256);
     let data = ImatrixData::load_from_snapshot(path, &snapshot)?;
     let receipt = ImatrixInputReceipt {
         sha256: snapshot.sha256,
         bytes: snapshot.bytes,
-        origin_url,
+        origin_url: if own { C7B_ORIGIN.into() } else { String::new() },
         datasets: data.loaded.datasets.clone(),
-        reference_lock_sha256,
+        reference_lock_sha256: if own { C7B_DIGEST.clone() } else { String::new() },
         interim: false,
         bindings: Vec::new(),
     };
     Ok((data, receipt))
-}
-
-/// A scoped fixture lock; not compiled into production and never selected by an environment override.
-#[cfg(test)]
-pub(crate) fn load_fixture(
-    path: &Path,
-    sha256: &str,
-    bytes: u64,
-) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError> {
-    let fixture_lock = format!("hf2q.c7a.fixture.v1\n{sha256}\n{bytes}\n");
-    authenticate(
-        path,
-        snapshot_file(path)?,
-        sha256,
-        bytes,
-        "fixture://c7a".into(),
-        format!("{:x}", Sha256::digest(fixture_lock.as_bytes())),
-    )
 }
 
 /// Validate every imported entry without relabeling, dropping, or averaging any matrix.
@@ -193,7 +143,7 @@ pub(crate) fn validate_targets(
     for (name, acc) in data.loaded.registry.iter() {
         let target = by_name
             .get(name)
-            .ok_or_else(|| invalid(format!("unknown imported imatrix tensor {name}")))?;
+            .ok_or_else(|| invalid(format!("the imatrix does not fit this model: the model has no {name}")))?;
         if acc.name != name
             || acc.n_per_row != target.n_per_row
             || acc.n_mat != target.n_mat
@@ -201,7 +151,7 @@ pub(crate) fn validate_targets(
             || acc.counts.len() != acc.n_mat
         {
             return Err(invalid(format!(
-                "imatrix target shape mismatch for {name}: imported ({}, {}), target ({}, {})",
+                "the imatrix does not fit this model: {name} is {} wide for {} matrices, the model's is {} wide for {}",
                 acc.n_per_row, acc.n_mat, target.n_per_row, target.n_mat
             )));
         }
@@ -222,7 +172,7 @@ mod tests {
     use crate::quantize::imatrix::{write_imatrix, AccumulatorRegistry};
     use std::io::Cursor;
 
-    fn fixture() -> (tempfile::NamedTempFile, Vec<u8>) {
+    fn fixture() -> tempfile::NamedTempFile {
         let mut registry = AccumulatorRegistry::new();
         let acc = registry
             .register("blk.0.ffn_gate_exps.weight", 2, 2)
@@ -240,7 +190,7 @@ mod tests {
         .into_inner();
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &bytes).unwrap();
-        (file, bytes)
+        file
     }
 
     fn target() -> ImatrixTarget {
@@ -252,50 +202,8 @@ mod tests {
     }
 
     #[test]
-    fn fixture_authenticates_before_parse_and_preserves_experts_and_labels() {
-        let (file, bytes) = fixture();
-        let digest = format!("{:x}", Sha256::digest(&bytes));
-        let (data, receipt) = load_fixture(file.path(), &digest, bytes.len() as u64).unwrap();
-        assert_eq!(receipt.datasets, ["first", "second", "third"]);
-        assert!(!receipt.is_native_1214());
-        assert!(load(file.path())
-            .unwrap_err()
-            .to_string()
-            .contains("not hf2q's Flash-1214 calibration"));
-        assert!(
-            load_fixture(file.path(), &"0".repeat(64), bytes.len() as u64)
-                .unwrap_err()
-                .to_string()
-                .contains("identity mismatch")
-        );
-        let acc = data.loaded.registry.get(&target().name).unwrap();
-        assert_eq!(acc.values, [1.0, 4.0, 9.0, 16.0]);
-        assert_eq!(acc.counts, [2, 3]);
-        validate_targets(&data, &[target()]).unwrap();
-        assert!(load_fixture(file.path(), &digest, bytes.len() as u64 + 1)
-            .unwrap_err()
-            .to_string()
-            .contains("identity mismatch"));
-        std::fs::write(file.path(), b"not a GGUF").unwrap();
-        assert!(load_fixture(file.path(), &digest, bytes.len() as u64)
-            .unwrap_err()
-            .to_string()
-            .contains("identity mismatch"));
-        assert!(load(file.path())
-            .unwrap_err()
-            .to_string()
-            .contains("not hf2q's Flash-1214 calibration"));
-    }
-
-    #[test]
     fn validator_rejects_unknown_dimensions_counts_values_and_empty_registry() {
-        let (file, bytes) = fixture();
-        let (mut data, _) = load_fixture(
-            file.path(),
-            &format!("{:x}", Sha256::digest(&bytes)),
-            bytes.len() as u64,
-        )
-        .unwrap();
+        let (mut data, _) = load(fixture().path()).unwrap();
         assert!(validate_targets(&data, &[]).is_err());
         for (width, matrices) in [(1, 2), (2, 1), (0, 2), (usize::MAX, 2)] {
             let mut t = target();

@@ -1,13 +1,12 @@
 //! Explicit input admission and source-derived Engram calibration spans.
 use super::*;
 use crate::convert::orchestrator::ImatrixRowSegment;
-use crate::quantize::imatrix::third_party::ImatrixInputReceipt;
+use crate::quantize::imatrix::third_party::{self, ImatrixInputReceipt};
 use crate::quantize::imatrix::{ImatrixData, ImatrixError};
 
 pub(super) fn resolve(
     args: &ConvertArgs,
     arch: ArchName,
-    locked_loader: impl FnOnce(&Path) -> Result<(ImatrixData, ImatrixInputReceipt), ImatrixError>,
 ) -> Result<(Option<ImatrixData>, Option<ImatrixInputReceipt>), ConvertError> {
     if args.imatrix.is_some() && args.imatrix_corpus.is_some() {
         return Err(ImatrixError::Parse {
@@ -25,7 +24,7 @@ pub(super) fn resolve(
     }
     if arch == ArchName::Deepseek41 {
         if let Some(path) = &args.imatrix {
-            let (data, mut receipt) = locked_loader(path)?;
+            let (data, mut receipt) = third_party::load(path)?;
             receipt.interim = matches!(
                 args.selector,
                 QuantSelector::Deepseek41(profile) if profile.requires_imatrix()

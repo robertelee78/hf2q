@@ -1169,10 +1169,6 @@ impl<W: Write + Seek> StreamingWriter<W> {
     ///   imatrix file is worse than no imatrix because mis-calibration
     ///   biases the quantization in the wrong direction.
     ///
-    /// Dense weights retain their existing raw-sum behavior. MoE weights
-    /// remain expert-major, normalized by each expert's own count as in
-    /// the peer's GGUF imatrix loader. Unobserved experts receive unit
-    /// weights, exactly as in the pinned peer; experts are never averaged.
     fn tensor_imatrix(
         &self,
         tensor_name: &str,
@@ -1195,22 +1191,7 @@ impl<W: Write + Seek> StreamingWriter<W> {
         if acc.n_mat == 0 || acc.values.is_empty() {
             return Ok(None);
         }
-        if acc.n_mat == 1 {
-            // Dense — `values` is already shaped [n_per_row].
-            return Ok(Some(acc.values[..n_per_row].to_vec()));
-        }
-        let mut weights = acc.values.clone();
-        for (expert, values) in weights.chunks_exact_mut(n_per_row).enumerate() {
-            let count = acc.counts[expert] as f32;
-            if count > 0.0 {
-                for value in values {
-                    *value /= count;
-                }
-            } else {
-                values.fill(1.0);
-            }
-        }
-        Ok(Some(weights))
+        Ok(Some(acc.importance()))
     }
 
     /// Number of tensors remaining to stream.

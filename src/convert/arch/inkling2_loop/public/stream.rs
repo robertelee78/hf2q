@@ -66,18 +66,24 @@ fn emit_values(
     kind: GgmlType,
     width: usize,
     values: &[f32],
+    importance: Option<&[f32]>,
 ) -> Result<()> {
     match kind {
         // Typed host F32 is little endian on all supported Apple Silicon targets.
         GgmlType::F32 => {
             writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?
         }
-        _ => writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?,
+        _ => writer.write_tensor_payload_chunk(index, &quantize(kind, values, width, importance)?)?,
     }
     Ok(())
 }
 
-fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
+fn quantize(
+    kind: GgmlType,
+    values: &[f32],
+    width: usize,
+    importance: Option<&[f32]>,
+) -> Result<Vec<u8>> {
     use rayon::prelude::*;
     // Values of a BF16 source come back exactly.
     if kind == GgmlType::BF16 {
@@ -89,13 +95,14 @@ fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
     let quantizer = quantizer_for(kind)?;
     let rows = values
         .par_chunks(4 * width)
-        .map(|rows| quantizer.quantize(rows, width, None))
+        .map(|rows| quantizer.quantize(rows, width, importance))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows.concat())
 }
 
 pub(super) fn stream(
     entries: &[Entry<'_>],
+    importance: &Importance,
     shards: &Shards,
     model: &Shards,
     writer: &mut GgufWriter<File>,
@@ -105,12 +112,13 @@ pub(super) fn stream(
         eprintln!("hf2q convert: {} {:?}", entry.name, entry.kind);
         writer.begin_tensor_payload(index)?;
         let model = Reader(model);
+        let importance = importance.get(&entry.name).map(Vec::as_slice);
         match entry.source {
             Source::Dense {
                 name,
                 dtype,
                 transform,
-            } => dense(&reader, writer, index, entry, name, dtype, transform)?,
+            } => dense(&reader, writer, index, entry, name, dtype, transform, importance)?,
             Source::Queries { q, kv, first } => {
                 let mut values = vec![0.; 4 * 2304];
                 let mut raw = [];
@@ -127,7 +135,7 @@ pub(super) fn stream(
                         &mut values[row * 2304..][..2304],
                     )?;
                 }
-                emit_values(writer, index, GgmlType::F32, 2304, &values)?;
+                emit_values(writer, index, GgmlType::F32, 2304, &values, None)?;
             }
             Source::Outer { name } => {
                 let factors = reader.factors(name, entry.dims[0] as usize)?;
@@ -135,16 +143,16 @@ pub(super) fn stream(
                     .iter()
                     .map(|codec| codec.outer().expect("NVFP4 codec"))
                     .collect::<Vec<_>>();
-                emit_values(writer, index, GgmlType::F32, values.len(), &values)?;
+                emit_values(writer, index, GgmlType::F32, values.len(), &values, None)?;
             }
             Source::Model { name, dtype } => {
-                dense(&model, writer, index, entry, name, dtype, Transform::Identity)?
+                dense(&model, writer, index, entry, name, dtype, Transform::Identity, importance)?
             }
             Source::Repeat { name } => {
                 let width = entry.dims[0] as usize;
                 let row = reader.bf16(name, 0, width)?;
                 let count = entry.dims[1] as usize;
-                emit_values(writer, index, entry.kind, width, &row.repeat(count))?;
+                emit_values(writer, index, entry.kind, width, &row.repeat(count), None)?;
             }
             Source::Shares { name, row } => {
                 let width = entry.dims[0] as usize;
@@ -153,13 +161,13 @@ pub(super) fn stream(
                 let shares = values.iter().map(|value| (value - peak).exp()).collect::<Vec<_>>();
                 let total = shares.iter().sum::<f32>();
                 let shares = shares.iter().map(|share| share / total).collect::<Vec<_>>();
-                emit_values(writer, index, entry.kind, width, &shares)?;
+                emit_values(writer, index, entry.kind, width, &shares, None)?;
             }
             Source::Head { output, projection } => {
                 head(&reader, &model, writer, index, entry, output, projection)?
             }
             Source::Expert { name, nv, split } => {
-                expert(&reader, writer, index, entry, name, nv, split)?
+                expert(&reader, writer, index, entry, name, nv, split, importance)?
             }
         }
         writer.finish_tensor_payload(index)?;
@@ -206,7 +214,7 @@ fn head(
                     *target = sum as f32;
                 }
             });
-        emit_values(writer, index, entry.kind, width, &folded)?;
+        emit_values(writer, index, entry.kind, width, &folded, None)?;
     }
     Ok(())
 }
@@ -219,6 +227,7 @@ fn dense(
     name: &str,
     dtype: Dtype,
     transform: Transform,
+    importance: Option<&[f32]>,
 ) -> Result<()> {
     let width = entry.dims[0] as usize;
     let rows = entry.dims[1..].iter().product::<u64>() as usize;
@@ -233,7 +242,7 @@ fn dense(
                 *value = patch[3 * (at % pixels) + at / pixels];
             }
         }
-        return emit_values(writer, index, entry.kind, width, &output);
+        return emit_values(writer, index, entry.kind, width, &output, importance);
     }
     if let Transform::Transpose {
         rows: source_rows,
@@ -262,7 +271,7 @@ fn dense(
                 output[row * source_rows + col] = values[source_row * cols + row];
             }
         }
-        return emit_values(writer, index, entry.kind, width, &output);
+        return emit_values(writer, index, entry.kind, width, &output, importance);
     }
     let mut values = vec![0.; BATCH * width];
     let mut raw = vec![
@@ -276,7 +285,7 @@ fn dense(
     for first in (0..rows).step_by(BATCH) {
         let count = BATCH.min(rows - first) * width;
         reader.values(name, dtype, first * width, &mut raw, &mut values[..count])?;
-        emit_values(writer, index, entry.kind, width, &values[..count])?;
+        emit_values(writer, index, entry.kind, width, &values[..count], importance)?;
     }
     Ok(())
 }
@@ -289,6 +298,7 @@ fn expert(
     name: &str,
     nv: bool,
     split: bool,
+    importance: Option<&[f32]>,
 ) -> Result<()> {
     let width = entry.dims[0] as usize;
     let rows = entry.dims[1] as usize;
@@ -317,6 +327,7 @@ fn expert(
     };
     let scale = format!("{name}_scale");
     for (expert, codec) in factors.into_iter().enumerate() {
+        let importance = importance.map(|weights| &weights[expert * width..][..width]);
         for first in (0..plane).step_by(BATCH) {
             let n = BATCH.min(plane - first);
             let physical_rows = n * step;
@@ -339,7 +350,7 @@ fn expert(
             }
             let quantized;
             let output = if reencode {
-                quantized = quantize(entry.kind, &values[..physical_rows * width], width)?;
+                quantized = quantize(entry.kind, &values[..physical_rows * width], width, importance)?;
                 quantized.as_slice()
             } else {
                 &packed[..physical_rows * source_stride]

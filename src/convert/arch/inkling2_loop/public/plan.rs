@@ -108,7 +108,7 @@ pub(crate) fn public_tensor_name(name: &str) -> String {
     name
 }
 
-pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>> {
+pub(super) fn plan(catalog: &Catalog, profile: Profile, imatrix: bool) -> Result<Vec<Entry<'_>>> {
     let mut entries = Vec::new();
     for (name, tensor) in catalog {
         if tensor.component != Component::Text || tensor.group == Group::Companion {
@@ -167,7 +167,7 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
                 let dims = shape.into_iter().rev().collect::<Vec<_>>();
                 entries.push(Entry {
                     kind: if quantizable {
-                        profile.matrix(&destination, &dims)?
+                        profile.matrix(&destination, &dims, imatrix)?
                     } else {
                         GgmlType::F32
                     },
@@ -190,7 +190,7 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
                 let kind = if nv && matches!(profile, Profile::Q4 | Profile::Nvfp4) {
                     GgmlType::NVFP4
                 } else {
-                    profile.matrix(&tensor.destination, &dims)?
+                    profile.matrix(&tensor.destination, &dims, imatrix)?
                 };
                 entries.push(Entry {
                     name: tensor.destination.clone(),

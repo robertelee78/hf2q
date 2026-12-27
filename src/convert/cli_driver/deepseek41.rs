@@ -30,12 +30,12 @@ pub(super) fn check_space(args: &ConvertArgs) -> Result<(), ConvertError> {
 
 /// Decide from the config, tensor names, types and shapes whether this source
 /// converts, before anything is hashed or written. Returns its receipt, whose
-/// hashes only label the source and guard the native imatrix.
+/// hashes only label the source and the imatrix.
 pub(super) fn admit_source(
     args: &ConvertArgs,
     source: &HfModelSource,
     receipt: Option<SourceReceipt>,
-    native_imatrix: bool,
+    imatrix: Option<&mut crate::quantize::imatrix::third_party::ImatrixInputReceipt>,
     announce: bool,
 ) -> Result<Option<SourceReceipt>, ConvertError> {
     check_catalog(args, source)?;
@@ -61,12 +61,11 @@ pub(super) fn admit_source(
         return Ok(receipt);
     };
     let difference = hashed.flash1214_difference().map_err(|error| invalid(error.to_string()))?;
-    if let Some(difference) = difference.as_deref().filter(|_| native_imatrix) {
-        return Err(invalid(format!(
-            "the native Flash-1214 imatrix was measured on the official weights and cannot be \
-             used here: {difference}. Use --quant deepseek41-mxfp4-lossless or deepseek41-mxfp4, \
-             which need no imatrix"
-        )));
+    if let Some(imatrix) = imatrix.filter(|imatrix| difference.is_some() && imatrix.is_native_1214()) {
+        imatrix.interim = true;
+        if announce {
+            eprintln!("hf2q convert: the imatrix was measured on the official weights, not on these");
+        }
     }
     if announce {
         eprintln!("hf2q convert: source weights: {}", match &difference {

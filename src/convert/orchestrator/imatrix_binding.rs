@@ -18,28 +18,6 @@ pub(super) struct BoundImatrixSegment {
     weights: Vec<f32>,
 }
 
-fn consumes_importance(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4_0
-            | GgmlType::Q4_1
-            | GgmlType::Q5_0
-            | GgmlType::Q5_1
-            | GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::Q4_K
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-            | GgmlType::IQ4_NL
-            | GgmlType::IQ4_XS
-            | GgmlType::IQ2_XXS
-            | GgmlType::IQ2_XS
-            | GgmlType::IQ2_S
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ3_S
-    )
-}
-
 impl ConvertOrchestrator {
     pub(crate) fn bind_verified_imatrix(
         &mut self,
@@ -123,7 +101,7 @@ impl ConvertOrchestrator {
                     )
                 };
             let p = &self.planned[tensor_idx];
-            let applied = consumes_importance(p.ggml_type);
+            let applied = p.ggml_type.consumes_importance();
             if member && applied {
                 // These are separate dense inputs. Retain C6's dense raw-sum
                 // semantics; neither average members nor normalize as experts.
@@ -194,7 +172,10 @@ impl ConvertOrchestrator {
                 ),
             ),
         ] {
-            self.add_metadata(key.into(), value);
+            // A foreign file has no origin or lock of ours.
+            if !matches!(&value, MetaValue::String(text) if text.is_empty()) {
+                self.add_metadata(key.into(), value);
+            }
         }
         Ok(())
     }

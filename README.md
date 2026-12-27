@@ -400,6 +400,10 @@ These types convert every expert again, in the mix that other converters use:
 | `q5_k_m` | 19.9 GB | | `q4_0` | 14.9 GB |
 | `q5_k_s` | 18.6 GB | | `iq4_xs` | 14.8 GB |
 
+`--imatrix FILE` weighs the values by a published imatrix for this model. Any
+file with the right tensor names and widths works. It changes the types of
+4 to 6 bits, but not `bf16`, `q8_0` and `nvfp4`.
+
 What each loses against the source weights, measured with llama.cpp on 16
 passages of 2,048 tokens of code and documentation:
 
@@ -511,8 +515,7 @@ architecture: official, re-uploaded, re-sharded or fine-tuned. It checks the
 configuration, the tokenizer and every tensor's name, shape and type, and names
 what is wrong. Only the `mtp.*` tensors are optional: without usable ones the
 result has no DSpark drafter, replies are slower, and one line says so. File
-hashes only decide whether the source is called official and whether the native
-imatrix may be used.
+hashes only decide whether the source is called official.
 
 | Profiles | Source experts |
 |---|---|
@@ -537,9 +540,11 @@ upstream peer instead interprets type 43 as unscaled F8_E4M3 and silently
 misreads it. Do not load these artifacts with the upstream peer.
 
 Experimental `deepseek41-iq3` and `deepseek41-iq2` require an explicit
-`--imatrix <path>`. Use the [audited native Flash-1214 calibration](docs/research/ADR-066-c7b-1214-results.json)
-with the official 1214 weights; it is refused for any other weights. No other imatrix is
-accepted for V4.1, including Unsloth's, whose layout does not fit this model.
+`--imatrix <path>`. Any imatrix whose tensors have the names and widths of the
+model works; otherwise hf2q names the first tensor that does not fit, as with
+Unsloth's file for this model. Only a file made from the official 1214 weights
+with [hf2q's own calibration](docs/research/ADR-066-c7b-1214-results.json) is
+not marked `hf2q.quantization.interim`.
 Both profiles use Q8_0 for other matrices and F32 for controls. The
 hyper-connection and router matrices keep the source precision.
 Conversion alone does not qualify a profile for serving.
