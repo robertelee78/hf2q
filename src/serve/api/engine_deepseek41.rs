@@ -251,6 +251,12 @@ impl Deepseek41LoadedModel {
         ctx: GpuContext,
         started: Instant,
     ) -> Result<Self> {
+        // Token IDs and embeddings are freed while commands that read them
+        // still wait.
+        ensure!(
+            !mlx_native::command_buffer_uses_unretained_references(),
+            "DeepSeek V4.1 Flash cannot run with MLX_UNRETAINED_REFS=1; remove it from the environment"
+        );
         let model_id = gguf
             .metadata_string("general.name")
             .filter(|name| name.to_ascii_lowercase().contains("deepseek"))
