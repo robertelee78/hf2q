@@ -526,8 +526,10 @@ impl Run<'_, '_, '_> {
         }
         self.steer_mixer(layer)?;
         x.pending = Some(Branch::Mixer);
-        let half = self.pass.half_experts(w.experts.as_ref().context("missing Qwen4 experts")?, self.rows)?;
-        self.read(w, FFN, x, self.pass.cut(&w.all(FFN_IN)?, self.rows) | 2 * usize::from(half))?;
+        let cut = self.pass.cut(&w.all(FFN_IN)?, self.rows);
+        // "halves" holds rounded rows, so nobody may need the exact ones.
+        let half = cut & 1 != 0 && self.pass.half_experts(w.experts.as_ref().context("missing Qwen4 experts")?, self.rows)?;
+        self.read(w, FFN, x, cut | 2 * usize::from(half))?;
         self.experts(w, half)?;
         self.steer_experts(layer)?;
         x.pending = Some(Branch::Experts);
