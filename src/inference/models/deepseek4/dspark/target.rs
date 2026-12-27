@@ -210,7 +210,6 @@ pub(super) fn validate_target(
             "hyper_connection.sinkhorn_iterations",
             c.sinkhorn_iterations,
         ),
-        ("expert_count", contract.target.experts),
         ("expert_used_count", contract.target.experts_per_token),
         ("expert_shared_count", c.shared_experts),
         ("expert_feed_forward_length", c.feed_forward_size),

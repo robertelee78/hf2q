@@ -59,6 +59,11 @@ impl Flash1017Config {
         vocab: u32,
         ratios: &[u32],
     ) -> Result<(Self, Vec<LayerPlan>)> {
+        ensure!(
+            gguf.metadata("deepseek41.ple.layers").is_some()
+                || gguf.metadata("deepseek41.engram.primes").is_none(),
+            "this DeepSeek-V4.1 file uses an older layout of the Engram table (deepseek41.engram.* instead of deepseek41.ple.*), which hf2q cannot read yet; use a newer file of this model"
+        );
         // The official list ends with a zero for each optional DSpark layer. A
         // model without them may drop those; the shared parser checks the rest.
         let base = super::verifier_ratios(ratios, layers)?;

@@ -33,7 +33,6 @@ fn synthetic_contract() -> Contract {
         config: c,
         target: TargetGeometry {
             layers: 40,
-            experts: 384,
             experts_per_token: 6,
         },
     }
@@ -197,7 +196,7 @@ fn target_metadata(contract: &Contract) -> Vec<(String, MetaValue)> {
             "hyper_connection.sinkhorn_iterations",
             c.sinkhorn_iterations,
         ),
-        ("expert_count", contract.target.experts),
+        ("expert_count", 16),
         ("expert_used_count", contract.target.experts_per_token),
         ("expert_shared_count", c.shared_experts),
         ("expert_feed_forward_length", c.feed_forward_size),
@@ -406,7 +405,6 @@ fn private_resized_geometry_loads_eight_layer_sixteen_expert_target_and_drafter(
     contract.config.target_layers = [5, 6, 7];
     contract.target = TargetGeometry {
         layers: 8,
-        experts: 16,
         experts_per_token: 2,
     };
     let root = tempfile::tempdir().unwrap();
@@ -444,7 +442,6 @@ fn private_resized_geometry_loads_eight_layer_sixteen_expert_target_and_drafter(
     other.config = contract.config.clone();
     other.target = TargetGeometry {
         layers: 9,
-        experts: 16,
         experts_per_token: 2,
     };
     assert!(

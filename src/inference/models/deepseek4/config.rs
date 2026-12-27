@@ -257,8 +257,9 @@ impl Deepseek4Config {
                 gguf,
                 &format!("{p}.rope.scaling.original_context_length"),
             )?,
-            yarn_beta_fast: required_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_fast"))?,
-            yarn_beta_slow: required_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_slow"))?,
+            // The defaults of the YaRN method itself, for files that leave them out.
+            yarn_beta_fast: optional_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_fast"), 32.0)?,
+            yarn_beta_slow: optional_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_slow"), 1.0)?,
             q_lora_rank: required_u32(gguf, &format!("{p}.attention.q_lora_rank"))?,
             o_lora_rank: required_u32(gguf, &format!("{p}.attention.output_lora_rank"))?,
             output_groups: required_u32(gguf, &format!("{p}.attention.output_group_count"))?,

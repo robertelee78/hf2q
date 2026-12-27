@@ -30,6 +30,7 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::Plan},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
+        flash1017::served_shape,
         residency::{added_bytes, replaced},
         resource_admission::{is_v41_elementwise, ScratchEnvelope},
         weights::{validate_profile_storage, validate_tensor_catalog},
@@ -532,15 +533,7 @@ fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
     let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
         bail!("DeepSeek-V4.1 requires Flash-1017 geometry");
     };
-    let shape = [DeepSeek41Shape::Main, DeepSeek41Shape::SyntheticMain]
-        .into_iter()
-        .find(|shape| {
-            cfg.hidden_size as usize == shape.hidden_dim()
-                && cfg.num_experts as usize == shape.experts()
-                && cfg.expert_intermediate_size as usize == shape.intermediate_dim()
-                && cfg.num_experts_per_tok as usize == shape.top_k()
-        })
-        .context("unsupported DeepSeek-V4.1 verifier geometry")?;
+    let shape = served_shape(cfg)?;
     ensure!(
         cfg.num_attention_heads == 64
             && cfg.rope_head_dim == 64
@@ -551,7 +544,7 @@ fn validate_geometry(cfg: &Deepseek4Config) -> Result<()> {
     );
     let hash = &extra.engram;
     let compatible = match shape {
-        DeepSeek41Shape::Main => {
+        DeepSeek41Shape::Main(_) => {
             cfg.num_hidden_layers == 40
                 && cfg.vocab_size == 129_280
                 && cfg.q_lora_rank == 1280

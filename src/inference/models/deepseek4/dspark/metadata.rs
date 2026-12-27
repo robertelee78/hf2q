@@ -72,7 +72,6 @@ impl DsparkConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TargetGeometry {
     pub layers: usize,
-    pub experts: usize,
     pub experts_per_token: usize,
 }
 
@@ -87,7 +86,6 @@ impl Contract {
             config: DsparkConfig::reference(),
             target: TargetGeometry {
                 layers: 40,
-                experts: 384,
                 experts_per_token: 6,
             },
         }

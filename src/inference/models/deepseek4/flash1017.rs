@@ -154,6 +154,19 @@ struct Encode<'a, 'g> {
     rotary: &'a Rotary,
 }
 
+/// The number of experts comes from the file: pruned models have fewer than 384.
+pub(crate) fn served_shape(cfg: &Deepseek4Config) -> Result<DeepSeek41Shape> {
+    let experts = cfg.num_experts as usize;
+    let found = (cfg.hidden_size, cfg.expert_intermediate_size, cfg.num_experts_per_tok);
+    match found {
+        (5120, 2304, 6) if (6..=384).contains(&experts) => Ok(DeepSeek41Shape::Main(experts)),
+        (1024, 512, 6) if experts == 16 => Ok(DeepSeek41Shape::SyntheticMain),
+        (width, expert_width, picks) => anyhow::bail!(
+            "hf2q implements DeepSeek-V4.1 Flash with width 5120, expert width 2304, 6 experts per token and 6 to 384 experts, but this file has width {width}, expert width {expert_width}, {picks} experts per token and {experts} experts"
+        ),
+    }
+}
+
 impl Flash1017 {
     /// The caller has authenticated the ordered shard set, its excluded table
     /// member, and reserved the requested context and scratch envelope.
@@ -186,7 +199,7 @@ impl Flash1017 {
         let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
         let mut weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
         if model.served.is_some()
-            && matches!(model.shape, DeepSeek41Shape::Main)
+            && matches!(model.shape, DeepSeek41Shape::Main(_))
             && model.ctx.device().name() == "Apple M5 Ultra"
             && weights.storage() == super::dspark::DsparkStorage::Bf16
         {
@@ -253,15 +266,7 @@ impl Flash1017 {
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             anyhow::bail!("expected DeepSeek-V4.1")
         };
-        let shape = [DeepSeek41Shape::Main, DeepSeek41Shape::SyntheticMain]
-            .into_iter()
-            .find(|s| {
-                cfg.hidden_size as usize == s.hidden_dim()
-                    && cfg.num_experts as usize == s.experts()
-                    && cfg.expert_intermediate_size as usize == s.intermediate_dim()
-                    && cfg.num_experts_per_tok as usize == s.top_k()
-            })
-            .context("unsupported V4.1 verifier geometry")?;
+        let shape = served_shape(&cfg)?;
         let glp = glp
             .map(|policy| {
                 load_stage(LoadStage::GlpBinding);
@@ -314,7 +319,7 @@ impl Flash1017 {
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
         let (mut weights, gguf) = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
         load_stage(LoadStage::WeightPreparation);
-        if served && matches!(shape, DeepSeek41Shape::Main) {
+        if served && matches!(shape, DeepSeek41Shape::Main(_)) {
             weights.compact_served(cfg.layer_plans.len())?;
         }
         let served = served
@@ -494,7 +499,7 @@ impl Flash1017 {
                 && (draft.is_none() || self.ctx.device().name() == "Apple M5 Ultra")
                 && self.glp.is_none()
                 && scratch.calibration.is_none()
-                && matches!(self.shape, DeepSeek41Shape::Main);
+                && matches!(self.shape, DeepSeek41Shape::Main(_));
             if grow || replay {
                 scratch.pool.carry_over()?;
             } else {
@@ -578,7 +583,7 @@ impl Flash1017 {
         // Submit only work independent of the lookup. Sampling and
         // cache publication stay outside the submitted prefix.
         let overlap_first = self.served.is_some()
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && scratch.calibration.is_none()
             && text_mask.is_none()
             && super::submission::retained_reference_pipeline_enabled()
@@ -968,7 +973,7 @@ impl<'a> Encode<'a, '_> {
         let prompt = prompt && (taps.is_none() || !scratch.disable_wide_lead);
         let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
         let served_main = self.served.is_some()
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && text_mask.is_none()
             && !glp.is_some_and(steering::Hook::calibrates);
         #[cfg(test)]

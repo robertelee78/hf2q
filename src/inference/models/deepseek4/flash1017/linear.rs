@@ -359,7 +359,7 @@ impl Encode<'_, '_> {
         // a longer prefill. Only the gated pair consumes unrounded products.
         let control_weight = served
             && target
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && source_type == GgmlType::BF16
             && (name.ends_with(".attn_compressor_kv.weight")
                 || name.ends_with(".attn_compressor_gate.weight")
@@ -615,7 +615,7 @@ impl Encode<'_, '_> {
                 && matches!(self.weights, GraphWeights::Target(_))
                 && self.floor.is_none();
             if decode
-                && matches!(self.shape, DeepSeek41Shape::Main)
+                && matches!(self.shape, DeepSeek41Shape::Main(_))
                 && name.ends_with(".ffn_norm.weight")
             {
                 mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_ffn_norm(
@@ -722,7 +722,7 @@ mod tests {
             weights: GraphWeights::Target(&weights),
             served: None,
             floor: None,
-            shape: DeepSeek41Shape::Main,
+            shape: DeepSeek41Shape::MAIN,
             start: 0,
             rows: ROWS,
             invalid: &invalid,
