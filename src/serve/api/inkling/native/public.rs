@@ -150,7 +150,7 @@ fn report_geometry(
         ""
     };
     eprintln!(
-        "Inkling: {slots} slots with {} tokens each, using {:.1} of {:.1} GB.{reduced}{advice}{companion}",
+        "Inkling: {slots} slots with {} tokens each, using up to {:.1} of {:.1} GB.{reduced}{advice}{companion}",
         TokenCount(*capacity),
         *total_bytes as f64 / 1_000_000_000.0,
         budget as f64 / 1_000_000_000.0,

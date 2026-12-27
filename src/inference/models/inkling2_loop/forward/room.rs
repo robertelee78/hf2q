@@ -95,17 +95,6 @@ impl Room {
         })
     }
 
-    /// The first rows of another room, which no command still writes.
-    fn copy(&self, from: &Self, rows: usize) {
-        for (to, from) in self.memory.iter().zip(&from.memory) {
-            // SAFETY: two mappings of the same length, longer than this.
-            unsafe {
-                from.as_ptr()
-                    .copy_to_nonoverlapping(to.as_mut_ptr(), rows * ROW)
-            };
-        }
-    }
-
     fn grow(&mut self, d: &MlxDevice, rows: usize) -> Result<()> {
         *self = Self::over(d, self.memory.clone(), rows, self.full, self.shape)?;
         Ok(())
@@ -122,7 +111,12 @@ fn fits(bytes: usize) -> bool {
 
 impl Target<'_> {
     /// Change every growing history, and the slots' and drafter's hold on it.
-    fn replant(&mut self, mut f: impl FnMut(&mut Room, &MlxDevice) -> Result<()>) -> Result<()> {
+    /// That of a drafter that was switched off only if `all`.
+    fn replant(
+        &mut self,
+        all: bool,
+        mut f: impl FnMut(&mut Room, &MlxDevice) -> Result<()>,
+    ) -> Result<()> {
         let d = self.ops.device;
         for slot in &mut self.slots {
             if let Some(room) = &mut slot.room {
@@ -130,7 +124,7 @@ impl Target<'_> {
                 [slot.keys, slot.values] = room.views.clone();
             }
         }
-        if let Some(memory) = self.memory.as_mut().filter(|memory| memory.active) {
+        if let Some(memory) = self.memory.as_mut().filter(|memory| all || memory.active) {
             f(&mut memory.long, d)?;
             memory.history.planes[1] = memory.long.views.clone();
         }
@@ -161,7 +155,7 @@ impl Target<'_> {
             return Ok(false);
         }
         let rows = self.steps(now);
-        let grown = self.replant(|room, d| {
+        let grown = self.replant(false, |room, d| {
             if room.rows < now {
                 room.grow(d, rows)?;
             }
@@ -188,20 +182,12 @@ impl Target<'_> {
         short.map(grow).sum()
     }
 
-    /// Give back all memory but one step, if the conversation left here fits
-    /// in it: none after a reset, or one that began like a longer one.
+    /// The conversation is over: give its memory back, but for one step.
     pub(super) fn give_back(&mut self) -> Result<()> {
-        let held = self.cursor;
-        if held > STEP {
-            return Ok(());
-        }
-        self.replant(|room, d| {
+        self.replant(true, |room, d| {
             if room.rows > STEP {
                 match Room::new(d, room.full, room.shape) {
-                    Ok(new) => {
-                        new.copy(room, held);
-                        *room = new;
-                    }
+                    Ok(new) => *room = new,
                     Err(error) => tracing::warn!(%error, "Inkling keeps a history's memory"),
                 }
             }
