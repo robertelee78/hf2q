@@ -656,8 +656,9 @@ pub struct ConvertCliArgs {
 
     /// Explicit pre-computed imatrix for standard or APEX quantization.
     /// Required for I-tier APEX; mutually exclusive with --imatrix-corpus.
-    /// DeepSeek-V4.1 and Inkling accept any file whose tensors have the names
-    /// and widths of the model, and name the first one that does not fit.
+    /// DeepSeek-V4.1 and Inkling accept a file from any publisher if its
+    /// tensors have the names and widths of the model. The IQ types of
+    /// DeepSeek-V4.1 need weights for every expert tensor.
     /// No neighboring file is discovered or selected automatically.
     #[arg(long, conflicts_with = "imatrix_corpus")]
     pub imatrix: Option<PathBuf>,

@@ -114,7 +114,10 @@ impl ConvertOrchestrator {
                 };
             let p = &self.planned[tensor_idx];
             let applied = p.ggml_type.consumes_importance();
-            if member && applied {
+            // The Engram writer reads its weights from these spans only, so
+            // weights for the whole table become one span as well.
+            let table = segments.iter().any(|s| s.target_tensor == p.name);
+            if table && applied {
                 // These are separate dense inputs. Retain C6's dense raw-sum
                 // semantics; neither average members nor normalize as experts.
                 self.imatrix_segments.push(BoundImatrixSegment {
