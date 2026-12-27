@@ -206,29 +206,23 @@ impl Drafter {
         if memory.end != start {
             (memory.first, memory.near) = (start, start);
         }
-        let x = self
-            .context
-            .slice_view(0, kept.rows * WIDTH)
-            .with_shape(vec![kept.rows, WIDTH])?;
         let [a, b, c, t] = taps;
         for (layer, planes) in self.layers.iter().zip(&memory.planes) {
-            let params = [kept.rows as u32, kept.first as u32, 4];
-            let buffers = [a, b, c, t, &layer.blend, &layer.context_norm, &x];
-            self.run(e, Kernel::Mix, &params, &buffers, [kept.rows, 1, 1]);
-            e.memory_barrier();
-            let k = rows(&self.k, kept.rows)?;
-            let v = rows(&self.v, kept.rows)?;
-            layer.context_k.encode(e, r, d, &x, &k, &x)?;
-            layer.context_v.encode(e, r, d, &x, &v, &x)?;
-            e.memory_barrier();
             // Of a tile longer than the ring only the last rows stay, and no
             // two rows may write one place.
             let ring = planes[0].shape()[0];
-            let skip = kept.rows.saturating_sub(ring);
-            let stored = kept.rows - skip;
-            let from = (skip * KV * k.dtype().size_of()) as u64;
-            let k = k.slice_view(from, stored * KV);
-            let v = v.slice_view(from, stored * KV);
+            let stored = kept.rows.min(ring);
+            let skip = kept.rows - stored;
+            let x = rows(&self.context, stored)?;
+            let params = [stored as u32, (kept.first + skip) as u32, 4];
+            let buffers = [a, b, c, t, &layer.blend, &layer.context_norm, &x];
+            self.run(e, Kernel::Mix, &params, &buffers, [stored, 1, 1]);
+            e.memory_barrier();
+            let k = rows(&self.k, stored)?;
+            let v = rows(&self.v, stored)?;
+            layer.context_k.encode(e, r, d, &x, &k, &x)?;
+            layer.context_v.encode(e, r, d, &x, &v, &x)?;
+            e.memory_barrier();
             let store = [stored, 8, start + skip, ring].map(|n| n as u32);
             let gain = &layer.context_k_norm;
             let buffers = [&k, gain, &self.frequency, &planes[0]];
