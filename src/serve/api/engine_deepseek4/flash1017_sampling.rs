@@ -27,6 +27,7 @@ pub(in crate::serve::api) struct Flash1017State {
     // A seeded reasoning span is outside *both* the answer language and
     // its optional triggers. Track the prefix of </think> across pieces.
     thinking: Option<usize>,
+    close_is_token: bool,
     // Only these pieces can complete a native marker and carry a suffix.
     merged: Vec<usize>,
     counts: HashMap<u32, usize>,
@@ -86,6 +87,9 @@ impl Flash1017State {
     fn new(params: &SamplingParams) -> Result<Self> {
         let runtime = grammar_runtime(params, Some(&registry::DEEPSEEK41))?;
         let thinking = (params.reasoning_forced_open && runtime.is_some()).then_some(0);
+        let table = params.token_bytes.as_ref();
+        let close_is_token = thinking.is_some()
+            && table.is_some_and(|table| table.iter().any(|piece| piece == THINK_END.as_bytes()));
         let mut merged = Vec::new();
         if runtime
             .as_ref()
@@ -101,6 +105,7 @@ impl Flash1017State {
             sampler: sampler_config(params),
             runtime,
             thinking,
+            close_is_token,
             merged,
             counts: HashMap::new(),
             masked_draws: 0,
@@ -189,7 +194,8 @@ impl Flash1017State {
         }
         for &id in &self.merged {
             let bytes = &table[id];
-            let legal = if let Some(mut n) = self.thinking {
+            let legal = if let Some(n) = self.thinking {
+                let mut n = if self.close_is_token { 0 } else { n };
                 let Some(end) = close_reasoning(&mut n, bytes) else {
                     continue;
                 };
@@ -217,6 +223,10 @@ impl Flash1017State {
                 !bytes.is_empty() && bytes[0] != 0 && !eog.contains(&id),
                 "invalid V4.1 reasoning token {id}"
             );
+            if self.close_is_token {
+                // Spelled by several tokens, the mark is text in the thinking.
+                *matched = 0;
+            }
             if let Some(end) = close_reasoning(matched, bytes) {
                 self.thinking = None;
                 ensure!(

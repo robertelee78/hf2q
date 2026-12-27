@@ -38,9 +38,18 @@ pub(super) fn mark_request(
     };
     let none = |_: &str| false;
     for message in messages {
-        let keep: &dyn Fn(&str) -> bool = if message.role == "assistant" { &looked_for } else { &none };
-        let mark = |text: &mut String| {
-            marker.mark(text, keep);
+        let mut begins = message.role == "assistant";
+        let mut mark = |text: &mut String| {
+            if std::mem::take(&mut begins) {
+                // Only in the thinking that the answer begins with: elsewhere the
+                // template would leave out text before a token that it mentions.
+                let mut answer = text.split_off(thinking_end(text));
+                marker.mark(text, &looked_for);
+                marker.mark(&mut answer, &none);
+                text.push_str(&answer);
+            } else {
+                marker.mark(text, &none);
+            }
             // The next part or message may go on in the middle of a token.
             marker.close(text, false);
         };
@@ -89,6 +98,13 @@ pub(super) fn mark_request(
             mark_json(marker, parameters);
         }
     }
+}
+
+/// Where the thinking ends that an earlier answer begins with.
+fn thinking_end(text: &str) -> usize {
+    let blocks = [("<think>", "</think>"), ("<|channel>", "<channel|>")];
+    let block = blocks.iter().find(|(open, _)| text.trim_start().starts_with(open));
+    block.and_then(|(_, close)| Some(text.find(close)? + close.len())).unwrap_or(0)
 }
 
 fn mark_json(marker: &Marker<'_>, value: &mut Value) {

@@ -55,6 +55,7 @@ use super::schema::{
     TopLogprobEntry, UsageStats,
 };
 use super::state::AppState;
+use super::token_text::without_written;
 use crate::serve::auto_pipeline;
 use crate::serve::multi_model::{
     AdmissionOutcome, AdmissionPlan, HotSwapError, LoadedEngine, NonEvictingLoad, PoolError,
@@ -867,7 +868,7 @@ async fn chat_completions_with_prepared(
     } else if extracted.tool_calls.is_empty() {
         // No tool calls: preserve original text and finish_reason.
         (
-            Some(MessageContent::Text(result.text)),
+            Some(MessageContent::Text(without_written(result.text))),
             None,
             result.finish_reason.to_string(),
         )
@@ -911,7 +912,7 @@ async fn chat_completions_with_prepared(
             message: ChatMessage {
                 role: "assistant".into(),
                 content: message_content,
-                reasoning_content: result.reasoning_text,
+                reasoning_content: result.reasoning_text.map(without_written),
                 tool_calls: message_tool_calls,
                 tool_call_id: None,
                 name: None,
@@ -1104,8 +1105,8 @@ fn extract_tool_calls_from_text_with_wire_kinds(
                                     id,
                                     call_type: "function".to_string(),
                                     function: super::schema::ToolCallFunction {
-                                        name: parsed.name,
-                                        arguments: parsed.arguments_json,
+                                        name: without_written(parsed.name),
+                                        arguments: without_written(parsed.arguments_json),
                                     },
                                 });
                                 tc_index += 1;
@@ -1197,7 +1198,7 @@ fn extract_tool_calls_from_text_with_wire_kinds(
     }
 
     ExtractedToolCalls {
-        content,
+        content: without_written(content),
         tool_calls,
         constrained_parse_failure: parse_failure,
     }
@@ -3710,7 +3711,7 @@ async fn apply_summarize(
     };
     let summary_text = match engine.generate(summary_prompt_tokens, params).await {
         Ok(result) => {
-            let text = result.text.trim().to_string();
+            let text = without_written(result.text).trim().to_string();
             if text.is_empty() {
                 tracing::warn!("summarize produced empty text; falling back to truncate_left");
                 let (initial_tokens, initial_n) = render_and_tokenize_for_overflow(

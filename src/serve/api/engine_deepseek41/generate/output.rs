@@ -14,6 +14,7 @@ use crate::serve::api::engine_deepseek4::{
 };
 use crate::serve::api::registry::{partial_marker, ModelRegistration};
 use crate::serve::api::sse::GenerationEvent;
+use crate::serve::api::token_text::{before_partial_stop, find_stop};
 
 pub(super) struct Answer {
     pub text: String,
@@ -143,20 +144,12 @@ impl Output {
         }
         let mut pending = std::mem::take(&mut self.pending);
         pending.push_str(fragment);
-        let hit = stops
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| pending.find(s))
-            .min();
-        if let Some(at) = hit {
+        let stops = stops.iter().filter(|s| !s.is_empty());
+        if let Some(at) = find_stop(&pending, stops.clone()) {
             self.emit(&pending[..at], events)?;
             return Ok(true);
         }
-        let mut keep = stops
-            .iter()
-            .map(|s| partial_marker(&pending, s))
-            .max()
-            .unwrap_or(0);
+        let mut keep = pending.len() - before_partial_stop(&pending, stops);
         if self.tool_grammar {
             // A length cut can fall inside the opener before ToolCallSplitter
             // has entered a call. Do not flush a partial DSML tag as prose.
@@ -177,9 +170,9 @@ impl Output {
         let length_cut = finish_reason == "length";
         let mut pending = std::mem::take(&mut self.pending);
         if length_cut && self.tool_grammar {
-            // A lone '<' is also ordinary code, not yet a native marker.
+            // The opener's mark is one token, so less than that is text.
             let prefix = partial_marker(&pending, CALLS_START);
-            if prefix > 1 {
+            if prefix > "<｜DSML".len() {
                 pending.truncate(pending.len() - prefix);
             }
         }
