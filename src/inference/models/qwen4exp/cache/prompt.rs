@@ -130,7 +130,7 @@ impl Cache {
         for ((plane, src), out) in self.plan.planes().iter().zip(self.planes()?).zip(copy) {
             let end = plane.undo(self.progress).start;
             if out.len() < end {
-                out.reserve_exact(end - out.len());
+                out.try_reserve_exact(end - out.len())?;
                 out.extend_from_slice(&src[out.len()..end.min(out.len() + most)]);
                 return Ok(true);
             }
@@ -146,11 +146,11 @@ impl Cache {
         let planes = planes
             .map(|((plane, src), mut out)| {
                 let end = plane.undo(self.progress).start;
-                out.reserve_exact(end - out.len());
+                out.try_reserve_exact(end - out.len())?;
                 out.extend_from_slice(&src[out.len()..end]);
-                out
+                Ok(out)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         if marks.last().is_none_or(|m| m.progress != self.progress) {
             marks.push(self.mark(false)?);
         }

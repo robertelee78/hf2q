@@ -19,7 +19,7 @@ pub const GROUP: usize = 4;
 const SHARE: f64 = 0.22;
 
 /// The last few times of one kind of window. The middle one is typical, so a
-/// single slow window changes nothing.
+/// single slow window changes nothing once three are known.
 #[derive(Default)]
 struct Recent(std::collections::VecDeque<f64>);
 

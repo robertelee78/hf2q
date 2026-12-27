@@ -170,6 +170,8 @@ def schedule(ref, model, inputs, recipe, chunks, analytic=False):
         expected[inputs['mm_types'] == kind] = inputs[name+'.features']
     require(not torch.equal(original, expected), 'media replacements missing')
     successor = torch.cat([expected[:, 1:], lm.embed_tokens(torch.tensor([[recipe['next_id']]]))], dim=1)
+    # The harness's choice: one higher than SGLang, mlx-vlm and hf2q, which give a
+    # draft row the position of the row it reads.
     successor_pos = torch.cat([positions[..., 1:], positions[..., -1:] + 1], dim=-1)
     data, snapshots, start = {}, {}, 0
     for size in chunks:

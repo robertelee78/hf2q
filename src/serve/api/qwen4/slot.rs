@@ -158,10 +158,12 @@ impl Slot {
         Ok(())
     }
 
-    /// Keep `most` marks. The first one ends the system prompt and tools.
+    /// Keep `most` marks. The first one ends the system prompt and tools, and
+    /// the one near the end of the last prompt has just been paid for.
     fn thin(&mut self, most: usize) {
         while self.marks.len() > most {
-            let step = self.marks.iter().skip(1).position(|m| !m.turn);
+            let spare = |m: &Mark| !m.turn && m.rows() != self.near;
+            let step = self.marks.iter().skip(1).position(spare);
             self.marks.remove(1 + step.unwrap_or(0));
         }
     }
@@ -192,6 +194,7 @@ impl Slot {
             journal.reset();
         }
         self.marks.clear();
+        self.near = 0;
     }
 
     /// Every published row is exactly what the ledger says, so a cancelled
@@ -651,7 +654,11 @@ impl Conversations {
             return Ok(());
         }
         make_room(&mut self.stash, self.budget - bytes);
-        self.stash.push(cache.stash(slot.marks.clone(), copy)?);
+        match cache.stash(slot.marks.clone(), copy) {
+            Ok(stash) => self.stash.push(stash),
+            // Without the copy that conversation is read again.
+            Err(error) => tracing::warn!("Qwen4 conversation not kept in memory: {error:#}"),
+        }
         Ok(())
     }
 }
