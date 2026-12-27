@@ -32,10 +32,6 @@ pub(super) fn normalized_values(x: &[f32]) -> impl Iterator<Item = f32> + '_ {
     x.iter().map(move |v| v * norm)
 }
 
-pub(super) fn rms(x: &[f32]) -> Vec<f32> {
-    normalized_values(x).collect()
-}
-
 pub(super) fn alloc(d: &MlxDevice, ty: DType, shape: &[usize]) -> Result<MlxBuffer> {
     let size = shape
         .iter()

@@ -358,6 +358,8 @@ impl Cache {
             let old = self.visible(i)?;
             next.write()?[..old.len()].copy_from_slice(old);
             self.storage[i] = next;
+            // Metal keeps the old plane until the change is committed.
+            device.prepare_pending_residency();
         }
         self.owned = self.plan.bytes(capacity, true)?;
         self.capacity = capacity;
