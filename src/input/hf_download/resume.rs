@@ -18,8 +18,6 @@ use super::{
     HubTransferProgress, TransferEstimator,
 };
 
-/// Smaller files stay with the Hub client.
-const WORTHWHILE: u64 = 256 << 20;
 /// An interrupted machine may not have flushed the newest bytes.
 const REDO: u64 = 64 << 20;
 /// Ask again from the last received byte after this long without data.
@@ -39,7 +37,7 @@ pub(super) struct Partial<'a> {
 }
 
 impl Partial<'_> {
-    fn blob(&self) -> PathBuf {
+    pub(super) fn blob(&self) -> PathBuf {
         self.cache_dir
             .join(hub_model_cache_folder(self.repository))
             .join("blobs")
@@ -52,11 +50,14 @@ impl Partial<'_> {
 
     /// Bytes already on disk for this file.
     pub(super) fn written(&self) -> u64 {
-        std::fs::metadata(self.incomplete()).map_or(0, |file| file.len().min(self.bytes))
+        std::fs::metadata(self.blob())
+            .or_else(|_| std::fs::metadata(self.incomplete()))
+            .map_or(0, |file| file.len().min(self.bytes))
     }
 
     /// The Hub client's own lock, so that two processes never write one file.
-    fn lock(&self) -> std::io::Result<Option<File>> {
+    /// It ends with the process that holds it.
+    fn lock(&self, progress: &mut dyn FnMut(HubTransferProgress)) -> std::io::Result<File> {
         let path = self
             .cache_dir
             .join(".locks")
@@ -64,26 +65,31 @@ impl Partial<'_> {
             .join(format!("{}.lock", self.sha256));
         std::fs::create_dir_all(path.parent().expect("lock directory"))?;
         let file = File::create(path)?;
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(file)),
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-            Err(error) => Err(error.into()),
+        let started = Instant::now();
+        let mut estimator = TransferEstimator::new();
+        loop {
+            match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(file),
+                Err(rustix::io::Errno::WOULDBLOCK) => {}
+                Err(error) => return Err(error.into()),
+            }
+            // Another process is downloading this file: show how far it is.
+            progress(self.report(self.written(), started.elapsed(), &mut estimator));
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 
-    /// Complete the blob, keeping any partial file. Returns false for a small
-    /// file or one that another process is writing; the Hub client handles both.
+    /// Complete the blob, keeping any partial file. The caller holds the
+    /// returned lock until the snapshot points to it.
     pub(super) fn finish(
         &self,
         progress: &mut dyn FnMut(HubTransferProgress),
-    ) -> Result<bool, DownloadError> {
+    ) -> Result<File, DownloadError> {
         let blob = self.blob();
-        if blob.exists() || self.bytes < WORTHWHILE {
-            return Ok(false);
+        let lock = self.lock(progress).map_err(download_failed)?;
+        if blob.exists() {
+            return Ok(lock);
         }
-        let Some(_lock) = self.lock().map_err(download_failed)? else {
-            return Ok(false);
-        };
         let path = self.incomplete();
         std::fs::create_dir_all(path.parent().expect("blob directory")).map_err(download_failed)?;
         let mut file = OpenOptions::new()
@@ -91,8 +97,11 @@ impl Partial<'_> {
             .create(true)
             .truncate(false)
             .open(&path).map_err(download_failed)?;
-        let kept = self.written().saturating_sub(REDO);
-        file.set_len(kept).map_err(download_failed)?;
+        // The last part is written again in place: a start without a network
+        // must not shorten the file.
+        let written = self.written();
+        file.set_len(written).map_err(download_failed)?;
+        let kept = written.saturating_sub(REDO);
         tracing::info!(file = self.filename, kept, total = self.bytes, "downloading");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -105,7 +114,7 @@ impl Partial<'_> {
         // Callers check every finished file and discard a bad one. Bytes kept
         // from an earlier run are the likely ones to be bad: check them now,
         // while the file still has its temporary name.
-        if kept > 0 {
+        if written > 0 {
             let digest = crate::core::bounded_file::StableRegularFile::open_operator_path_exact(
                 &path, self.bytes,
             )
@@ -122,7 +131,7 @@ impl Partial<'_> {
             }
         }
         std::fs::rename(&path, &blob).map_err(download_failed)?;
-        Ok(true)
+        Ok(lock)
     }
 
     /// Fetch the rest as ordinary HTTPS ranges, a few at once, written in

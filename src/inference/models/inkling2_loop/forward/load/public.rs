@@ -306,19 +306,40 @@ impl Matrix {
         Ok(())
     }
 
-    pub(in super::super) fn row(&self, index: usize) -> Result<Vec<f32>> {
-        ensure!(index < self.rows, "public embedding index out of range");
-        let bytes: &[u8] = match self.blocks.dtype() {
+    /// The rows of an embedding, for any thread.
+    pub(in super::super) fn table(&self) -> Result<Table<'_>> {
+        let bytes = match self.blocks.dtype() {
             DType::F32 => bytemuck::cast_slice(self.blocks.as_logical_slice::<f32>()?),
             DType::BF16 => bytemuck::cast_slice(self.blocks.as_logical_slice::<bf16>()?),
             DType::F16 => bytemuck::cast_slice(self.blocks.as_logical_slice::<half::f16>()?),
             DType::U8 => self.blocks.as_logical_slice()?,
             _ => anyhow::bail!("unreadable embedding storage"),
         };
+        Ok(Table {
+            bytes,
+            kind: self.kind,
+            row_bytes: self.row_bytes,
+            rows: self.rows,
+            columns: self.columns,
+        })
+    }
+}
+
+pub(in super::super) struct Table<'a> {
+    bytes: &'a [u8],
+    kind: GgmlType,
+    row_bytes: usize,
+    rows: usize,
+    columns: usize,
+}
+
+impl Table<'_> {
+    pub(in super::super) fn row(&self, index: usize) -> Result<Vec<f32>> {
+        ensure!(index < self.rows, "public embedding index out of range");
         let start = index * self.row_bytes;
         let mut values = vec![0.; self.columns];
         decode_ggml_to_f32(
-            &bytes[start..start + self.row_bytes],
+            &self.bytes[start..start + self.row_bytes],
             self.kind,
             &mut values,
         )?;

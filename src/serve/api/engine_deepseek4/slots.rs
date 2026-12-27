@@ -380,9 +380,7 @@ pub(crate) struct Deepseek4SlotState {
     max_tokens: usize,
     generated: Vec<u32>,
     logprobs: Option<Vec<TokenLogprobRecord>>,
-    decode_ids: Vec<u32>,
-    decode_prefix: String,
-    decode_prefix_index: usize,
+    decoder: super::super::token_text::TokenTextDecoder,
     decoded_running: String,
     /// Bytes of `decoded_running` already handed out; an ending that may still
     /// become a stop string is not.
@@ -534,9 +532,7 @@ impl Deepseek4SlotState {
             max_tokens,
             generated: Vec::with_capacity(max_tokens),
             logprobs,
-            decode_ids: Vec::new(),
-            decode_prefix: String::new(),
-            decode_prefix_index: 0,
+            decoder: Default::default(),
             decoded_running: String::new(),
             sent_text: 0,
             finish_reason: "length",
@@ -618,16 +614,8 @@ impl Deepseek4SlotState {
             values.push(value);
         }
         let mut stopped = false;
-        if let Some(fragment) = tokenizers::tokenizer::step_decode_stream(
-            &loaded.tokenizer,
-            vec![token],
-            false,
-            &mut self.decode_ids,
-            &mut self.decode_prefix,
-            &mut self.decode_prefix_index,
-        )
-        .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
-        {
+        let fragment = self.decoder.push(&loaded.tokenizer, token);
+        if !fragment.is_empty() {
             self.decoded_running.push_str(&fragment);
             let (visible, hit) = super::super::token_text::visible_until_stop(
                 &mut self.decoded_running,
