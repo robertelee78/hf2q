@@ -305,29 +305,6 @@ fn exact_source_owners_and_projection_storage() {
 }
 
 #[test]
-fn tokenizer_requires_both_atoms_even_when_the_literal_is_in_the_vocabulary() {
-    let mut tokens = vec![String::new(); 129_280];
-    tokens[128_799] = "<｜System｜>".into();
-    tokens[129_264] = "<｜deepseek_image｜>".into();
-    let mut types = vec![1; tokens.len()];
-    types[128_799] = 3;
-    let kv = [
-        (
-            "general.architecture".into(),
-            M::String("deepseek41".into()),
-        ),
-        ("tokenizer.ggml.pre".into(), M::String("joyai-llm".into())),
-        ("tokenizer.ggml.model".into(), M::String("gpt2".into())),
-        ("tokenizer.ggml.tokens".into(), M::ArrayString(tokens)),
-        ("tokenizer.ggml.token_type".into(), M::ArrayI32(types)),
-        ("tokenizer.ggml.merges".into(), M::ArrayString(vec![])),
-    ];
-    let (_dir, gguf) = open_fixture(&kv);
-    let error = build_tokenizer_from_gguf(&gguf).unwrap_err().to_string();
-    assert!(error.contains("129264"), "{error}");
-}
-
-#[test]
 #[ignore = "pinned Unsloth metadata member and independently verified C3 target; headers only"]
 fn real_v41_metadata_and_directory() {
     let path = std::env::var_os("HF2Q_V41_METADATA_GGUF").unwrap();

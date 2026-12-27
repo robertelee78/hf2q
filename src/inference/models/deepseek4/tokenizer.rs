@@ -27,6 +27,7 @@ pub const MAIN_REGEX: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-
 pub const ACCEPTED_PRE_TYPES: [&str; 2] = ["deepseek-v3", "joyai-llm"];
 
 mod token_type {
+    pub const NORMAL: i32 = 1;
     pub const CONTROL: i32 = 3;
     pub const USER_DEFINED: i32 = 4;
 }
@@ -136,13 +137,16 @@ fn register_atomic_tokens(
     tokenizer: &mut Tokenizer,
 ) -> Result<()> {
     let token_types = read_i32_array(gguf, "tokenizer.ggml.token_type").ok();
-    if let Some(types) = token_types {
+    if let Some(mut types) = token_types {
         if types.len() != tokens.len() {
             bail!(
                 "tokenizer.ggml.token_type length {} != tokens length {}",
                 types.len(),
                 tokens.len()
             );
+        }
+        if gguf.metadata_string("general.architecture") == Some(super::ARCH_DEEPSEEK41) {
+            correct_marker_types(&mut types, tokens);
         }
         let control = types
             .iter()
@@ -172,6 +176,36 @@ fn register_atomic_tokens(
         tokenizer.add_special_tokens(&control);
     }
     Ok(())
+}
+
+/// Some converters type the model's markers, such as `<｜User｜>`, as ordinary
+/// text. They would then be split into pieces that the model never saw in this
+/// place, so in a V4.1 vocabulary they keep the types of the original.
+fn correct_marker_types(types: &mut [i32], tokens: &[String]) {
+    const TEXT: [&str; 5] = ["<think>", "</think>", "｜DSML｜", "<dsml:", "</dsml:"];
+    let mut corrected = 0;
+    for id in (128_799..=128_845).chain([129_264]) {
+        let (Some(token), Some(kind)) = (tokens.get(id), types.get_mut(id)) else {
+            return;
+        };
+        let original = if TEXT.contains(&token.as_str()) {
+            token_type::USER_DEFINED
+        } else if token == "<|EOT|>" || (token.starts_with("<｜") && token.ends_with("｜>")) {
+            token_type::CONTROL
+        } else {
+            continue;
+        };
+        if *kind == token_type::NORMAL {
+            *kind = original;
+            corrected += 1;
+        }
+    }
+    if corrected > 0 {
+        tracing::warn!(
+            "this file types {corrected} of the model's special tokens as ordinary text; \
+             hf2q reads them as special, as in the original model"
+        );
+    }
 }
 
 fn read_string_array(gguf: &GgufFile, key: &str) -> Result<Vec<String>> {
