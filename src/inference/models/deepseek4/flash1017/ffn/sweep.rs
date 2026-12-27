@@ -61,7 +61,10 @@ impl Encode<'_, '_> {
             } else {
                 x
             };
-            let logits = self.route_logits(&moe, &prefix, x)?;
+            let packed = lane(&input, i, rows, hidden)?;
+            self.cast_into(x, &packed)?;
+            let mut operand = linear::ProjectionInput::with_other(x, Some(packed));
+            let logits = self.route_logits(&moe, &prefix, &mut operand)?;
             moe.route_into(
                 self.session,
                 self.registry,
@@ -74,9 +77,6 @@ impl Encode<'_, '_> {
                     weights: lane(&routes.weights, i, rows, k)?,
                 },
             )?;
-            let packed = lane(&input, i, rows, hidden)?;
-            self.cast_into(x, &packed)?;
-            let mut operand = linear::ProjectionInput::with_packed(x, packed);
             shared[i] = Some(self.shared_ffn(&moe, &prefix, &mut operand)?);
         }
         // Consumers of the full roots must observe all disjoint view writes.

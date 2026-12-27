@@ -3,8 +3,7 @@
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_decode_split,
-    dispatch_deepseek41_served_experts,
-    served_expert_input_dtype, SharedWeights,
+    dispatch_deepseek41_served_experts, SharedWeights,
 };
 impl<'a> Encode<'a, '_> {
     /// Whether the fused MXFP4 kernels cover this layer. Other expert formats
