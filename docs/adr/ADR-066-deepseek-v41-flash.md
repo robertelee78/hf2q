@@ -1177,15 +1177,19 @@ because mlx-native 0.29.50 accepts those kernels only there.
 - The former 24 GiB load allowance was the packed second copies of tensors.
   They are charged as resident weights, from the tensors of the file. The stored
   form of a replaced matrix is not mapped, so it is not charged.
-- OS reserve for both graphs: one sixteenth of memory, at least 20 GiB (it was
-  20%; for the plain graph until 2026-12-27). With 20%, a 128 GiB Mac refused
-  ISTA-DASLab IQ1_S on the plain graph even at one slot and 512 tokens: 110.7 GB
-  needed, 110.0 GB allowed. Now one slot fits up to 512K, for 114.5 GB.
-  **Open:** section M asks for 30 minutes of real work without swap growth or
-  memory-pressure warning before a smaller reserve is accepted. That run on the
-  M5 Max has not been done for either graph. It will not cover a full 512K
-  conversation on the plain graph, which takes hours to read: about 2.1 GB of
-  index score buffers stay unfilled.
+- OS reserve for both graphs: one sixteenth of memory, at least 22 GiB. Before
+  2026-12-27 it was 20 GiB for the served graph and 20% for the plain graph.
+  With 20%, a 128 GiB Mac refused ISTA-DASLab IQ1_S on the plain graph even at
+  one slot and 512 tokens: 110.7 GB needed, 110.0 GB allowed.
+  20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): the
+  served graph at 512K and one slot, 115.1 GB, had 0.85 GB free when its own
+  memory grew by 4.6 GB for the first prompt, and 56 pages (0.9 MB) went to swap at
+  normal memory pressure. The same size had passed a check of one minute
+  before that. With 22 GiB that Mac gets one slot at 256K on the served graph
+  (113.5 GB) and four at 128K on the plain graph (113.0 GB), both without
+  restore points.
+  **Open:** 30 minutes of real work at these sizes, without swap growth or
+  memory-pressure warning. Not run yet for either graph.
 - UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
   Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
   tokens: all wired memory on the host, other programs included, peaked at
@@ -1197,7 +1201,7 @@ because mlx-native 0.29.50 accepts those kernels only there.
   to the graph's minimum. Values the user set are never changed, and an explicit
   `dspark` is refused only after the stored matrices were tried too. Every
   reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
-  512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
+  256K for 113.5 GB, below the 113.8 GB budget and the 115.4 GB Metal limit.
 - Why stored and not packed on that Mac, measured on the M5 Ultra without a
   drafter: packed decodes 43-45 tok/s and wires 129.6 GB in all, stored 39-43
   tok/s and 116.4-116.8 GB. The packed form takes 3 bytes per weight, not one,
