@@ -76,6 +76,7 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
+    plain_weights(gguf)?;
     if architecture == crate::arch::entries::qwen4exp::ENTRY.arch {
         crate::serve::qwen4_admission::check_gate()?;
     } else {
@@ -88,6 +89,30 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
             known.join(", ")
         )
     })
+}
+
+/// Some publishers store matrices rotated, and the runtime must rotate each
+/// input to match. The tensors look ordinary, so without this check the model
+/// would load and answer wrongly.
+fn plain_weights(gguf: &GgufFile) -> Result<()> {
+    let has = |key: &str| gguf.metadata(key).is_some();
+    let names_weights =
+        has("prism.hadamard.weight_names") || has("prism.hadamard.inverse_weight_names");
+    if !names_weights && !has("prism.hadamard.version") {
+        return Ok(());
+    }
+    let block = gguf
+        .metadata("prism.hadamard.block_size")
+        .and_then(|value| value.as_u32());
+    let signs = gguf
+        .metadata_string("prism.hadamard.sign_mode")
+        .unwrap_or("not given");
+    // Blocks of one value without signs change nothing.
+    ensure!(
+        block == Some(1) && signs == "identity",
+        "the weights are stored rotated (prism.hadamard.*, sign mode {signs}), and hf2q cannot undo that yet; use a file of this model without the rotation"
+    );
+    Ok(())
 }
 
 /// Refuse a file that the shared engine cannot load, before its settings are
