@@ -19,6 +19,6 @@ jobs:
           ./load v0139.metallib && echo "UNEXPECTED: it loads" || echo "exit code $?"
       - name: fixed library
         run: |
-          python3 -c "import lzma;open('lib40.metallib','wb').write(lzma.open('lib40.metallib.xz').read())"
-          shasum -a 256 lib40.metallib
-          ./load lib40.metallib
+          python3 -c "import lzma;open('lib57.metallib','wb').write(lzma.open('lib57.metallib.xz').read())"
+          shasum -a 256 lib57.metallib
+          ./load lib57.metallib

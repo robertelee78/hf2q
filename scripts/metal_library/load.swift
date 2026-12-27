@@ -65,8 +65,8 @@ for name in library.functionNames.sorted() {
     _ = try device.makeComputePipelineState(function: function)
     built += 1
   } catch {
-    failed.append("\(name): \(error.localizedDescription.prefix(160))")
+    failed.append("\(name): \(error.localizedDescription.prefix(90))")
   }
 }
 print("kernels built \(built), need constants \(constants), failed \(failed.count)")
-failed.prefix(40).forEach { print("  \($0)") }
+failed.prefix(400).forEach { print("  \($0)") }
