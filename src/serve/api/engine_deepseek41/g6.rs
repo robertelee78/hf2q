@@ -3,7 +3,7 @@
 use super::ResourcePlan;
 use crate::inference::models::deepseek4::{
     engram::{reader::EngramReaderConfig, EngramInputs},
-    resource_admission::{add, product, CapacitySnapshot, ScratchBasis},
+    resource_admission::{add, product, ScratchBasis},
     Deepseek4Config, Deepseek4Variant,
 };
 use crate::serve::gpu::GpuContext;
@@ -113,9 +113,11 @@ pub(super) fn plan(
     let arenas = product(&[rows, 11_552, slots], "slot arenas")?;
     plan.prefill_scratch_bytes = Some(add(scratch.max(loading), arenas, "served scratch")?);
     plan.scratch_basis = ScratchBasis::Flash1214Served { wide };
-    // Every term above is counted, so the system keeps a sixteenth, as Metal's
-    // own limit does on large hosts, and never less than 20 GiB.
-    let physical = CapacitySnapshot::for_info().physical_memory_bytes()?;
-    plan.os_reserve_bytes = (physical / 16).max(20 << 30);
     Ok(())
+}
+
+/// Both graphs count every term, so the system keeps a sixteenth, as Metal's
+/// own limit does on large hosts, and never less than 20 GiB.
+pub(super) fn os_reserve(physical: u64) -> u64 {
+    (physical / 16).max(20 << 30)
 }

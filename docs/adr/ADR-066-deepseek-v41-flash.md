@@ -1177,10 +1177,15 @@ because mlx-native 0.29.50 accepts those kernels only there.
 - The former 24 GiB load allowance was the packed second copies of tensors.
   They are charged as resident weights, from the tensors of the file. The stored
   form of a replaced matrix is not mapped, so it is not charged.
-- OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
-  20%). **Open:** section M asks for 30 minutes of real work without swap growth
-  or memory-pressure warning before a smaller reserve is accepted. That run on
-  the M5 Max has not been done.
+- OS reserve for both graphs: one sixteenth of memory, at least 20 GiB (it was
+  20%; for the plain graph until 2026-12-27). With 20%, a 128 GiB Mac refused
+  ISTA-DASLab IQ1_S on the plain graph even at one slot and 512 tokens: 110.7 GB
+  needed, 110.0 GB allowed. Now one slot fits up to 512K, for 114.5 GB.
+  **Open:** section M asks for 30 minutes of real work without swap growth or
+  memory-pressure warning before a smaller reserve is accepted. That run on the
+  M5 Max has not been done for either graph. It will not cover a full 512K
+  conversation on the plain graph, which takes hours to read: about 2.1 GB of
+  index score buffers stay unfilled.
 - UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
   Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
   tokens: all wired memory on the host, other programs included, peaked at
