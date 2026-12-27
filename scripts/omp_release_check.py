@@ -163,14 +163,14 @@ def judge(events, label, name, expected, tool=None):
     used = [e['toolName'] for e in tools]
     restarted = name == 'restarted'
     # A model may look at a file once more; that is no fault of hf2q. After the
-    # restart it may call any tool, but none may tell it the code.
-    require(tool in used if tool else restarted or set(used) <= {'read'}, f'{label}: asked for tool {tool}, used {used}')
-    require(not (restarted and expected in json.dumps([e.get('result') for e in tools])),
-            f'{label}: a tool told the code again, used {used}')
+    # restart it must answer from the conversation, so only an empty command may run.
+    calls = [(e['toolName'], e['args'].get('command')) for e in events if e.get('type') == 'tool_execution_start']
+    allowed = set(calls) <= {('bash', 'true')} if restarted else set(used) <= {'read'}
+    require(tool in used if tool else allowed, f'{label}: asked for tool {tool}, used {calls if restarted else used}')
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
-    # After the restart the code is what counts: a damaged conversation would lose it. A small model may
+    # After the restart the code is what counts, not the rest of the answer. A small model may
     # repeat its last answer, which contains the code too.
     require(expected in text if restarted else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
     usage = replies[0]['usage']
@@ -178,10 +178,10 @@ def judge(events, label, name, expected, tool=None):
             f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
     result = {'turn': name, 'read': usage['input'], 'reused': usage['cacheRead']}
     if restarted:
-        # omp sends the whole conversation again, so only this shows that it was restored.
+        # omp sends the whole conversation again, so only this shows that most of it was restored.
         require(usage['cacheRead'] >= 0.9 * (usage['input'] + usage['cacheRead']),
                 f'{label}: read {usage["input"]} tokens again and restored only {usage["cacheRead"]}')
-        result['extra_tools'] = used
+        result['extra_tools'] = [name for name, _ in calls]
     return result
 
 
