@@ -758,23 +758,23 @@ never divides the advertised context by the slot count.
 Start the launcher for the model family you want to serve:
 
 ```bash
-# Gemma 4 (default port 8081)
-./scripts/serve_gemma4_opencode.sh
+# Gemma 4 (default port 8081; MMPROJ=<projector> adds pictures)
+MODEL=/path/to/gemma4.gguf ./scripts/serve_gemma4_opencode.sh
 
-# Qwen 3.6 (default port 8081)
-./scripts/serve_qwen36_opencode.sh
+# Qwen 3.6 (default port 8081; MMPROJ=<projector> adds pictures)
+MODEL=/path/to/qwen3.6.gguf ./scripts/serve_qwen36_opencode.sh
 
-# Qwen 3.8-27B multimodal (default port 8081)
-./scripts/serve_qwen38_opencode.sh
+# Qwen 3.8-27B multimodal (default port 8081). It also needs the projector:
+# <model>-mmproj.gguf beside the model, or MMPROJ=<projector>.
+MODEL=/path/to/qwen3.8.gguf ./scripts/serve_qwen38_opencode.sh
 
 # Opt into exact, cost-gated MTP/history speculation (off by default at
 # MAX_SLOTS>=4 since ADR-063 D1)
-QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
+MODEL=/path/to/qwen3.8.gguf QWEN38_SPECULATION=auto \
+  ./scripts/serve_qwen38_opencode.sh
 
-# DeepSeek-V4 (default port 8081; run one large family at a time)
-./scripts/serve_deepseek4_opencode.sh
-
-# A different explicitly supported GGUF can be served without hf2q provenance:
+# DeepSeek-V4 (default port 8081; run one large family at a time). Any
+# supported GGUF works, whoever made it.
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
@@ -1200,10 +1200,10 @@ prevents a launcher from accidentally selecting an older repository build:
 
 ```bash
 # Choose one launcher and leave it in the foreground.
-HF2Q_BIN="$PWD/target/release/hf2q" ./scripts/serve_qwen36_opencode.sh
-HF2Q_BIN="$PWD/target/release/hf2q" MMPROJ=/nonexistent \
-  ./scripts/serve_gemma4_opencode.sh
-HF2Q_BIN="$PWD/target/release/hf2q" ./scripts/serve_deepseek4_opencode.sh
+export HF2Q_BIN="$PWD/target/release/hf2q"
+MODEL=/path/to/qwen3.6.gguf ./scripts/serve_qwen36_opencode.sh
+MODEL=/path/to/gemma4.gguf ./scripts/serve_gemma4_opencode.sh
+MODEL=/path/to/deepseek-v4.gguf ./scripts/serve_deepseek4_opencode.sh
 ```
 
 In another terminal, verify readiness and run the matching four-agent gate:
