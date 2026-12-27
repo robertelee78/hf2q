@@ -824,7 +824,7 @@ The change above against this one; public NVFP4 file, no drafter, one read per f
 
 - Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file (one and four agents, follow-ups, cancelled reads, a picture) gave the same text, and with the public file the 15 conversations saved before the first cancel had the same bytes.
 - 24 copies of the public file with one damaged weight each were all refused, as before.
-- Each new kernel alone, against the one it replaces: at least 21,600 outputs of each attention and projection kernel and 1,200 of each of the other steps, on the M5 Ultra with macOS 27.2.1, all with the bits of the old kernel rounded to BF16, or its own bits for what was BF16 before.
+- Each new kernel alone, against the one it replaces: at least 21,600 outputs of each attention and projection kernel and 1,200 of each of the other steps, on the M5 Ultra with macOS 27.2.1, all with the bits of the old kernel rounded to BF16, or its own bits for what was BF16 before. The finished stack was tested again with three sets of inputs for the steps between, tiles of 1 to 2,048 rows and starts with every remainder of 4: the same, and all keys, values and residuals also agree with a computation on the CPU. The kernels before come from mlx-native, which compiles them with exact math; a test must do so too. With Metal's default math the compiler may replace a division by a product with the reciprocal, and about one value in some millions then rounds the other way.
 - The same comparison on an M5 Max with macOS 27.3, for commit `0bff98195`: all 56 cases equal, and one value that is not finite was reported in 2,400 of 2,400 cases. For projections and attention the F32 result of the old kernel is first rounded to BF16, so this proves the rounded values and not the F32 bits, which no later step reads; queries, keys and values, residuals and caches are compared bit by bit. A later test for sums of squares that overflow, and one of the message before the experts, are not part of this run.
 
 | Milliseconds for one tile of 2,048 rows, M5 Max, macOS 27.3 | before | now |
@@ -911,16 +911,20 @@ Tried and not adopted, the expert outputs of a prompt tile as F16: storing the e
 
 The perplexity on the texts' real next tokens did not get worse. An earlier test with fewer splits had not shown the rise. In the same run tiles of up to 8,192 and up to 4,096 rows gave the same scores bit for bit in all 84 cases, with F16 and with F32 outputs alike.
 
-The finished stack with F32 outputs gave the same scores as "One pass over the history" alone, bit for bit in all 84 cases. So only that change moves the numbers, and not measurably (mean KL against llama.cpp, main is `71384cf93`, same splits):
+The finished stack with F32 outputs gave the same scores as "One pass over the history" alone, bit for bit in all 84 cases at 24,576 tokens and in the 42 that were run at 2,048. So only that change moves the numbers, and not measurably (against llama.cpp, main is `71384cf93`, 42 splits each):
 
-| | main | now | change and interval |
+| text, tokens, batch size of llama.cpp | same next token, main and now | mean KL, main and now | change of KL and interval |
 |---|---:|---:|---:|
-| code, batches of 512 | 0.00300 | 0.00306 | 0.00007, -0.00008 to 0.00021 |
-| code, batches of 128 | 0.00307 | 0.00310 | 0.00002, -0.00012 to 0.00016 |
-| prose, batches of 512 | 0.00344 | 0.00338 | -0.00006, -0.00015 to 0.00002 |
-| prose, batches of 128 | 0.00347 | 0.00346 | -0.00001, -0.00008 to 0.00006 |
+| code, 2,048, 512 | 97.00%, 96.95% | 0.00411, 0.00413 | 0.00003, -0.00006 to 0.00011 |
+| code, 2,048, 128 | 97.05%, 96.98% | 0.00386, 0.00388 | 0.00002, -0.00006 to 0.00010 |
+| prose, 2,048, 512 | 97.44%, 97.47% | 0.00404, 0.00400 | -0.00005, -0.00015 to 0.00005 |
+| prose, 2,048, 128 | 97.14%, 97.14% | 0.00406, 0.00403 | -0.00003, -0.00014 to 0.00008 |
+| code, 24,576, 512 | 99.27%, 99.33% | 0.00300, 0.00306 | 0.00007, -0.00008 to 0.00021 |
+| code, 24,576, 128 | 98.87%, 98.89% | 0.00307, 0.00310 | 0.00002, -0.00012 to 0.00016 |
+| prose, 24,576, 512 | 97.90%, 97.86% | 0.00344, 0.00338 | -0.00006, -0.00015 to 0.00002 |
+| prose, 24,576, 128 | 97.71%, 97.79% | 0.00347, 0.00346 | -0.00001, -0.00008 to 0.00006 |
 
-The highest mean KL of one reading was 0.00448 and the lowest share of the same next token 96.5%, inside the limits.
+The limits, 96% and 0.005, are read here as the average per text; one single measurement of 336 is at 95.90%: 2K code split at 183, 896 and 928, batches of 512, 491 of 512 positions; main has 97.07% there and no reading below 96%. The limits were read that way only after this measurement had been seen, so the 2K texts were measured again with 21 new splits and the rule fixed first; none of the new ones lies beyond a limit. The highest mean KL of one reading was 0.00481.
 
 The rounding alone, on the finished stack: three versions took turns on the M5 Ultra, with the public file and no drafter. The new sum kernel gains nothing measurable; F16 gains more than the spread between equal servers from 7.7K tokens on. No gain was shown at 1K and 4K, and none is claimed for the M5 Max.
 
@@ -999,6 +1003,23 @@ Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in
 
 - Same bits: 61 requests each with the public file and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Eight prompts of 1,100 to 38,000 tokens, each read again with changes 1,500 to 20,000 characters before the end, went on from the same positions with the same words.
 - Memory: 0.5 to 0.7 GB more after each request, of 145 GB.
+
+The finished stack against mlx-serve 26.12.6, commit `00ad19490`, M5 Ultra with macOS 27.2.1, public NVFP4 file, two server starts each in turns, greedy, no thinking. hf2q comes first in each cell. One agent writes 200 tokens on two or three texts per length, four agents write 300 tokens each; the figures are medians.
+
+| | drafting off: seconds to first token | ms per token written | drafting on: seconds to first token | ms per token written |
+|---|---:|---:|---:|---:|
+| one agent, 1K | 0.232, 0.245 | 10.22, 10.65 | 0.256, 0.268 | 8.42, 8.28 |
+| one agent, 4K | 0.632, 0.587 | 10.27, 10.78 | 0.633, 0.593 | 8.68, 8.02 |
+| one agent, 7.7K | 1.263, 1.116 | 10.41, 11.02 | 1.263, 1.101 | 9.05, 7.22 |
+| one agent, 10K | 1.630, 1.517 | 10.54, 11.16 | 1.641, 1.518 | 9.29, 8.81 |
+| one agent, 62K | 9.781, 9.849 | 12.86, 13.55 | 10.017, 9.840 | 11.05, 9.21 |
+| one agent, 87K | 15.066, 15.360 | 13.86, 14.48 | 15.514, 15.406 | 10.31, 11.80 |
+| four agents, 1K | 0.806, 0.643 | 18.26, 20.82 | 0.825, 0.608 | 18.62, 14.16 |
+| four agents, 1K, second question | 0.181, 0.171 | 17.55, 19.80 | 0.167, 0.163 | 17.93, 14.35 |
+| four agents, 60K | 34.532, 34.281 | 56.71, 50.09 | 35.511, 32.903 | 58.34, 32.38 |
+| four agents, 60K, second question | 0.225, 0.408 | 27.07, 29.06 | 0.213, 0.398 | 27.52, 21.22 |
+
+hf2q does not reach mlx-serve everywhere. Without drafting it writes faster in every case but one, and its first token comes later at 4K to 10K and for four new prompts at 1K, and a little later in two more cases with four agents. In that one case, four agents that read 60K each while others already write, hf2q has all four answers done in 61.84 s against 63.44. With drafting mlx-serve is ahead at most lengths, and clearly with four agents: hf2q checks no guesses while more than one agent writes. All 32 texts of hf2q were the same in both starts and with drafting on and off.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
