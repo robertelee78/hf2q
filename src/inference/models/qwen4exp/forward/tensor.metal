@@ -151,7 +151,12 @@ kernel void q4_lift(constant Params &p [[buffer(0)]], device const W *w [[buffer
         product.run(x, y, up);
         auto v = product.template get_destination_cooperative_tensor<Rows, Tile, half>();
         v.load(Rows(const_cast<device half *>(norm) + ulong(s * p.rows + row) * 2048 + col, Size(M, n), Step({1, 2048})));
-        UNROLL for (ushort i = 0; i < cells; ++i) sum[i] += 1.0f / (1.0f + exp(-up[i])) * float(v[i]);
+        // Four times -0 stays -0 with BF16 weights, as in q4_mix, and becomes +0
+        // with Q8_0 ones: 0 + (-0) is +0. Fast math fixes neither by itself.
+        UNROLL for (ushort i = 0; i < cells; ++i) {
+            const float part = 1.0f / (1.0f + exp(-up[i])) * float(v[i]);
+            sum[i] = s == 0 && is_same_v<T, bfloat> ? part : sum[i] + part;
+        }
     }
     auto rounded = product.template get_destination_cooperative_tensor<Rows, Tile, half>();
     UNROLL for (ushort i = 0; i < cells; ++i) {
