@@ -780,7 +780,7 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 
 # DeepSeek-V4.1-Flash-1214: audited lossless split set.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
-# On an Apple M5 with macOS 26, the launcher uses served execution and DSpark.
+# On an Apple M5 with macOS 26.2 or later, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
@@ -796,7 +796,7 @@ curl http://127.0.0.1:8081/v1/models
 ```
 
 Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
-on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
+on any Apple M5 with macOS 26.2 or later. Startup says so on a chip hf2q has not
 been tested on. Other Macs run the plain graph, which is slow: prompts take
 long and replies come one token at a time, and startup says so. It has not been
 tested on a real M1 to M4. Vision, GLP and `--kv-persist` keep drafting on;
