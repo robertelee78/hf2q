@@ -485,7 +485,7 @@ Requirement: Implement native draft forward, target block verification and exact
 Acceptance:
 - B2 draft/capture parity and same-policy greedy equality hold for zero/partial/all acceptance, EOS in block, output cap, ties and rejection across QSA/PLE/GDN boundaries.
 - Sampled constrained target law, four-agent isolation, cancellation/restart and prefix/draft reuse pass; proposed/accepted/bonus/delivered tokens and costs are distinct. Measure serial-equivalent/decomposed verification overhead explicitly; row-width arithmetic differences never relax exact decisions.
-Validation: Real native generation and API spec-off/on consumers, synthetic rejection falsifiers and one/four-client receipts on real hardware: correctness, and the matched pairs of drafting on against drafting off in hf2q itself under B3, six per cell. Only the six matched speed pairs per cell against mlx-serve are made and judged in Q2 (#1042), not here.
+Validation: Real native generation and API spec-off/on consumers, synthetic rejection falsifiers and one/four-client receipts on real hardware: correctness, and the matched pairs of drafting on against drafting off in hf2q itself under B3, six per cell. Only the six matched speed pairs per cell against mlx-serve are made and judged in Q2 (#1042), not here. The cells of the on/off pairs made here are one and four agents, each with new prompts of 1K, 8K and 47K tokens (clarification by claude-macstudio, 2026-12-26); the on/off pairs in the other cells of B3's matrix are judged in Q2 (#1042).
 Repository ownership: hf2q.
 Predecessors: D1, G3, E2, E3.
 Priority: High.
@@ -716,6 +716,7 @@ Acceptance:
 - On the same real omp task, with correct results, for one and four agents on the same machine, hf2q's median prefill and median decode are each at least those of mlx-serve's best Qwen4 configuration with no noise discount, first-token and cached-turn latency stay within B3's latency allowance, and the median paired ratio of total task time is at most 1.00. Missing this blocks v0.1.40. `--glp` keeps the fast routes, and its cost is reported.
 - At least five paired warmed runs per frozen cell establish complete-task and stage performance versus valid same-policy peers and controls, preserving quality, semantic latency/fairness and resource limits. No noisy acceptance-only heuristic changes policy mid-generation.
 - The six matched speed pairs per cell of hf2q against mlx-serve that D2 (#1032) reserved are made and judged here under B3 (`comparison` in `scripts/fixtures/adr069-gates.json`): one discarded warm-up per arm, then exactly six pairs in the order AB BA AB BA AB BA, for one and four clients. Missing this blocks v0.1.40.
+- The matched pairs of drafting on against drafting off in hf2q itself, in the cells of B3's matrix that D2 (#1032) does not cover, are made and judged here under B3 (clarification by claude-macstudio, 2026-12-26). D2 covers one and four agents with new prompts of 1K, 8K and 47K tokens.
 Validation: Ordinary no-performance-flag `serve` and request-local runtime evidence, kill-switch/explicit-route consumers, and replayable independently judged performance receipts.
 Repository ownership: hf2q.
 Predecessors: Q1, P1, F4.
