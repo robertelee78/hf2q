@@ -23,6 +23,8 @@ pub(super) struct Slot {
     cursor: usize,
     pub(super) keys: MlxBuffer,
     pub(super) values: MlxBuffer,
+    /// What the keys and values of a global slot are views of.
+    pub(super) room: Option<room::Room>,
     pub(super) history: [MlxBuffer; 4],
     pending: Option<(usize, state::Batch)>,
 }
@@ -264,16 +266,23 @@ impl Slot {
         } else {
             state::Attention::Local
         };
-        let slots = if global { capacity } else { WINDOW };
-        let (kv, dim, k) = (KV_HEADS, DIM, KV);
+        let k = KV;
         let b = |s: &[usize]| alloc(d, DType::BF16, s);
+        let shape = |rows| vec![1, rows, KV_HEADS, DIM];
+        let room = global.then(|| room::Room::new(d, capacity, shape));
+        let room = room.transpose()?;
+        let [keys, values] = match &room {
+            Some(room) => room.views.clone(),
+            None => [b(&shape(WINDOW))?, b(&shape(WINDOW))?],
+        };
         Ok(Self {
             owner,
             steering: None,
             mode,
             cursor: 0,
-            keys: b(&[1, slots, kv, dim])?,
-            values: b(&[1, slots, kv, dim])?,
+            keys,
+            values,
+            room,
             history: [
                 b(&[1, 4, k])?,
                 b(&[1, 4, k])?,
@@ -284,8 +293,18 @@ impl Slot {
         })
     }
 
+    /// Rows that the keys and values hold now.
     pub(super) fn capacity(&self) -> usize {
         self.keys.shape()[1]
+    }
+
+    /// Rows that they can come to hold: where the row of a position lies
+    /// must not depend on how far they have grown.
+    pub(super) fn limit(&self) -> usize {
+        match self.mode {
+            state::Attention::Global { capacity } => capacity as usize,
+            state::Attention::Local => WINDOW,
+        }
     }
 
     pub(super) fn kv_taps<'a>(&self, w: &'a Weights) -> Result<[&'a MlxBuffer; 2]> {
@@ -319,10 +338,16 @@ impl Half<'_> {
             start: self.cursor as u32,
             valid: rows as u32,
         };
+        let mode = match self.mode {
+            state::Attention::Global { .. } => state::Attention::Global {
+                capacity: self.capacity() as u32,
+            },
+            local => local,
+        };
         Ok(if self.row.wide {
-            state::Batch::new(self.mode, lane.valid, &[lane])?
+            state::Batch::new(mode, lane.valid, &[lane])?
         } else {
-            state::Batch::serial_tile(self.mode, lane)?
+            state::Batch::serial_tile(mode, lane)?
         })
     }
 

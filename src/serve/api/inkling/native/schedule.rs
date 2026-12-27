@@ -3,7 +3,7 @@
 //! writing step is one short piece.
 use super::*;
 use crate::inference::models::inkling2_loop::{
-    forward::{draft, graph, Row},
+    forward::{draft, graph, Row, FULL},
     vision,
 };
 use crate::serve::scheduler::{
@@ -93,6 +93,13 @@ impl Active<'_> {
         let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
             "{what}: the computation failed and was undone ({error:#}). Please send the request again. If it fails again, the model file or the --glp file may be damaged."
         )));
+    }
+
+    /// The same when this Mac has no memory left for the conversation.
+    fn refuse(&mut self) {
+        tracing::error!("Inkling request failed: no memory for its conversation");
+        self.job.delivery.ui_outcome = "failed";
+        let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(FULL.into()));
     }
 
     fn sample(
@@ -460,6 +467,15 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                         break;
                     }
                 }
+            }
+        }
+        if ready && !a.pending {
+            let left = a.job.req.prompt.len() - before;
+            let target = execution.target();
+            ready = (before != a.cached || target.has_memory(left)) && target.make_room(left)?;
+            if !ready {
+                a.refuse();
+                failed = true;
             }
         }
         let row = if !ready {

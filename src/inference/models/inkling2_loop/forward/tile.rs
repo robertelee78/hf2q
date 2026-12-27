@@ -161,6 +161,7 @@ impl Target<'_> {
             return self.begin_row(remaining[0], emit);
         }
         self.state.check(&self.slots, self.cursor)?;
+        ensure!(self.make_room(n)?, FULL);
         let ids = &remaining[..n];
         ensure!(
             self.valid == VOCAB && ids.iter().all(|&id| (id as usize) < self.valid),
@@ -197,6 +198,7 @@ impl Target<'_> {
             return self.begin_image_row(span.key(first), values, false);
         }
         self.state.check(&self.slots, self.cursor)?;
+        ensure!(self.make_room(n)?, FULL);
         ensure!(
             values
                 .iter()

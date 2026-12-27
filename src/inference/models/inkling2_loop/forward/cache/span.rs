@@ -53,9 +53,10 @@ impl Span {
         let trim = &mut t.state.staging;
         trim.clear();
         for slot in &mut t.slots {
+            slot.pad(start)?;
             let bands = slot.overwritten(start, end);
             let undo = slot.regions(end - 1, true);
-            let ring = n > slot.capacity();
+            let ring = n > slot.limit();
             // Appended cells aren't live yet. What the final step displaced
             // may come from this tile: always for one of the four writers,
             // and for a key or value if the tile is longer than their ring.

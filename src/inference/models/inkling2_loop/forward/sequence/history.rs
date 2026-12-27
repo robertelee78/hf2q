@@ -38,9 +38,18 @@ impl Slot {
         Ok(())
     }
 
+    /// Zero the rest of the block that a global history of `rows` rows ends
+    /// in, for the same reason.
+    pub(in super::super) fn pad(&mut self, rows: usize) -> Result<()> {
+        if self.owner.global {
+            self.clear(rows, rows.next_multiple_of(experts::BLOCK))?;
+        }
+        Ok(())
+    }
+
     pub(in super::super) fn overwritten(&self, at: usize, until: usize) -> [[Range<usize>; 2]; 6] {
         let k = KV;
-        let kv = overwritten(self.capacity(), k, at, until);
+        let kv = overwritten(self.limit(), k, at, until);
         let input = overwritten(4, k, at, until);
         let output = overwritten(4, WIDTH, at, until);
         [kv.clone(), kv, input.clone(), input, output.clone(), output]
@@ -57,7 +66,7 @@ impl Slot {
 
     pub(in super::super) fn regions(&self, position: usize, undo: bool) -> [Range<usize>; 6] {
         let k = KV;
-        let kv = region(self.capacity(), k, position, undo);
+        let kv = region(self.limit(), k, position, undo);
         let input = region(4, k, position, undo);
         let output = region(4, WIDTH, position, undo);
         [kv.clone(), kv, input.clone(), input, output.clone(), output]
