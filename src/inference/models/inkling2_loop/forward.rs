@@ -381,9 +381,12 @@ impl<'a> Target<'a> {
         if let Some(tile) = self.tile.take() {
             return tile.resume(self, stages, || Instant::now() < until);
         }
+        let row = self.finish_row()?;
+        // The next window replaces the row, so the drafter reads it now.
+        draft::remember(self);
         Ok(Slice {
             stages: 1,
-            result: Poll::Ready(self.finish_row()?),
+            result: Poll::Ready(row),
         })
     }
 

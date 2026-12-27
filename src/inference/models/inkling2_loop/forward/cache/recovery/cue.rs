@@ -162,6 +162,7 @@ impl Cue {
         t.state.prefix = self.prefix;
         t.state.lineage = Rc::new(());
         t.cursor = self.at;
+        t.rewind_drafts();
         Ok(())
     }
 }
