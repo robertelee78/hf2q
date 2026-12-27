@@ -26,7 +26,7 @@ _Static_assert(sizeof(float) == 4 && sizeof(double) == 8 && FLT_RADIX == 2 &&
 
 const char *adr066_source_sha256(void) { return ADR066_SOURCE_SHA256; }
 const char *adr066_build_sha256(void) { return ADR066_BUILD_SHA256; }
-int adr066_abi(void) { return 1; }
+int adr066_abi(void) { return 2; }
 
 /* SIMD lanes are independent output cells, never a reduction over K.
  * Volatile stores retain each named F32 boundary; contraction stays disabled.
@@ -65,7 +65,7 @@ typedef struct {
     size_t rows, n, k, groups, weight_row_stride, weight_k_stride, tile_rows, tasks;
     size_t column_tiles, column_width;
     atomic_size_t *next;
-    int mode, output_bf16; /* 0 group32, 1 plain F32, 2 plain BF16 */
+    int mode, output_bf16, reverse_groups; /* 0 group32, 1 plain F32, 2 plain BF16 */
 } job;
 
 typedef struct pool pool;
@@ -171,7 +171,9 @@ static void columns(const job *j, const double *x, size_t group, size_t first,
                 if (j->mode == 0) running[r][p] = (float2){0., 0.};
                 else total[r][p] = (double2){0., 0.};
             }
-        for (size_t k = 0; k < j->k; k += 32) {
+        for (size_t ordinal = 0; ordinal < ceiling(j->k, 32); ++ordinal) {
+            size_t group_index = j->reverse_groups ? j->k / 32 - 1 - ordinal : ordinal;
+            size_t k = group_index * 32;
             size_t count = minimum(32, j->k - k);
             double weights[32][COL_TILE];
             weight_tile(j, weights, group, col, nc, k, count);
@@ -315,10 +317,11 @@ void *adr066_create(size_t threads) {
 int adr066_project(void *handle, const void *x, const void *weight, const float *scales,
                    const void *bias, void *out, size_t rows, size_t n, size_t k,
                    size_t groups, size_t weight_row_stride, size_t weight_k_stride,
-                   int mode, int output_bf16) {
+                   int mode, int output_bf16, int reverse_groups) {
     pool *p = handle;
     if (!p || !x || !weight || !out || !rows || !n || !k || !groups || rows % groups ||
         mode < 0 || mode > 2 || (output_bf16 != 0 && output_bf16 != 1) ||
+        (reverse_groups != 0 && reverse_groups != 1) || (reverse_groups && mode != 0) ||
         (mode == 0 && (!scales || k % 32 || bias || groups != 1 || !output_bf16)) ||
         (groups != 1 && bias) || rows > SIZE_MAX / n || rows > SIZE_MAX / k ||
         n > SIZE_MAX / k || groups > SIZE_MAX / (n * k) ||
@@ -335,7 +338,7 @@ int adr066_project(void *handle, const void *x, const void *weight, const float 
                     .rows=rows, .n=n, .k=k, .groups=groups,
                     .weight_row_stride=weight_row_stride, .weight_k_stride=weight_k_stride,
                     .tile_rows=tile_rows, .tasks=tasks, .next=&p->next,
-                    .mode=mode, .output_bf16=output_bf16};
+                    .mode=mode, .output_bf16=output_bf16, .reverse_groups=reverse_groups};
     if (tasks < p->count * 2) {
         if (!buffer(p, &p->small_x, &p->small_capacity, rows * k)) {
             fesetenv(&previous); return 3;

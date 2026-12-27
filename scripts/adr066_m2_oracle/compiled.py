@@ -23,7 +23,9 @@ import torch
 _SOURCE = Path(__file__).with_name('deterministic.c')
 _FLAGS = ('-O3', '-std=c11', '-fno-fast-math', '-ffp-contract=off', '-pthread')
 _POLICY = 'ordered-f64-products-sum/f32-dot/f32-scale/f32-add/bf16-rne-v1'
-_SCHEMA = 'adr066-m2-compiled-v1'
+_SCHEMA = 'adr066-m2-compiled-v2'
+_OUTER_POLICY = 'reverse-group32-and-sparse64-v1'
+_OUTER_POLICY_SHA256 = '684d248c27b1c002497886ecfd229b818187c19e9f6050bb933c33518620f5eb'
 _SIZE_MAX = ctypes.c_size_t(-1).value
 _MAX_THREADS = max(12, os.cpu_count() or 1)
 
@@ -113,9 +115,12 @@ class Kernel:
     Separate instances are independent. Inputs must not be mutated concurrently.
     """
 
-    def __init__(self, library: Path, *, threads: int):
+    def __init__(self, library: Path, *, threads: int, reduction_order='forward'):
         if type(threads) is not int or not 1 <= threads <= _MAX_THREADS:
             raise ValueError(f'threads must be an integer in 1..{_MAX_THREADS}')
+        if reduction_order not in ('forward', 'reverse'):
+            raise ValueError('reduction_order must be forward or reverse')
+        self._reduction_order = reduction_order
         self._lock = threading.Lock()
         self._handle = None
         self._threads = threads
@@ -147,7 +152,7 @@ class Kernel:
             function = getattr(native, name)
             function.argtypes = []
             function.restype = ctypes.c_char_p
-        if (native.adr066_abi() != 1 or
+        if (native.adr066_abi() != 2 or
                 native.adr066_source_sha256().decode() != binding['source_sha256'] or
                 native.adr066_build_sha256().decode() != build_sha):
             raise RuntimeError('native ABI/source/build metadata binding differs')
@@ -157,7 +162,7 @@ class Kernel:
         native.adr066_destroy.restype = None
         native.adr066_workspace.argtypes = [ctypes.c_void_p, ctypes.c_int]
         native.adr066_workspace.restype = ctypes.c_size_t
-        native.adr066_project.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_size_t] * 6 + [ctypes.c_int] * 2
+        native.adr066_project.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_size_t] * 6 + [ctypes.c_int] * 3
         native.adr066_project.restype = ctypes.c_int
         self._native = native
         self._handle = native.adr066_create(threads)
@@ -208,11 +213,18 @@ class Kernel:
             self._native.adr066_destroy(handle)
             self._handle = None
 
+    @property
+    def reduction_order(self):
+        """One immutable run policy selects quantized groups and sparse tiles."""
+        return self._reduction_order
+
     def provenance(self):
         """Return detached, verified build evidence and the execution convention."""
         with self._exclusive():
             return {**copy.deepcopy(self._metadata), 'threads': self._threads,
                     'loaded_library': str(self._library), 'policy': _POLICY,
+                    'reduction_order': self._reduction_order, 'outer_order_policy': _OUTER_POLICY,
+                    'outer_order_policy_sha256': _OUTER_POLICY_SHA256,
                     'inner_product_status': 'candidate; NVIDIA T.gemm inner order unspecified',
                     'plain_policy': 'ordered-f64-products-sum/f32-dot/optional-f32-bias/input-dtype-or-explicit-output'}
 
@@ -266,7 +278,8 @@ class Kernel:
             None if scales is None else scales.data_ptr(),
             None if bias is None else bias.data_ptr(), out.data_ptr(),
             rows, n, k, groups,
-            weight_row_stride, weight_k_stride, mode, int(dtype == torch.bfloat16))
+            weight_row_stride, weight_k_stride, mode, int(dtype == torch.bfloat16),
+            int(mode == 0 and self._reduction_order == 'reverse'))
         if status:
             raise RuntimeError(f'native projection failed (status {status})')
         return out

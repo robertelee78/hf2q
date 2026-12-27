@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Frozen-ledger CPU O planning/execution, never production inference or C output.
+"""Frozen-ledger CPU reference planning/execution, never production inference or C output.
 
 Execution must run under the separately declared CPU-reference resource
 supervisor. --stop-file cooperates at complete-layer boundaries. Plan mode is
 read-only and does not open weights. Optional/not-run cells stay unexecuted.
+Execution settings select reduction_order: forward (O, default) or reverse
+(canonical P). A reverse run needs its own authorization and output directory.
 """
 import argparse
 from contextlib import ExitStack
@@ -145,16 +147,20 @@ def main():
                 compute_tokens=sum(row['token_count'] for row in selected),
                 scored_rows=sum(len(row['scored_positions']) for row in selected),
                 optional_cases=[dict(name=row['name'], status=row['status']) for row in document['optional_cases']],
-                not_run=document['not_run'], scope='O inputs only; not caps, C output, task/serving qualification or acceptance')
+                not_run=document['not_run'], scope='Reference inputs only; not caps, C output, task/serving qualification or acceptance')
     if not args.execute:
         print(json.dumps(plan, indent=2))
         return
     _require(args.settings is not None and args.output is not None and args.stop_file is not None,
              '--execute requires settings, output and a cooperating stop-file')
     settings = json.loads(args.settings.read_text())
+    reduction_order = settings.get('reduction_order', 'forward')
+    _require(reduction_order in ('forward', 'reverse'), 'unknown reduction order')
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=True)
-    progress = dict(plan=plan, state='executing', completed=[], completed_layers={}, paused_pass=None)
+    reference_role = 'O' if reduction_order == 'forward' else 'P'
+    progress = dict(plan=plan, reference_role=reference_role, state='executing',
+                    completed=[], completed_layers={}, paused_pass=None)
     _write(output / 'run.json', progress)
     token_map = json.loads(Path(settings['token_map']).read_text())
     text.tokens.checked(token_map, settings['source'])
@@ -163,7 +169,8 @@ def main():
     with ExitStack() as resources:
         reader = resources.enter_context(IstaReader({name: Path(path) for name, path in settings['members'].items()},
                                                    decoder=Path(settings['decoder'])))
-        kernel = resources.enter_context(Kernel(Path(settings['library']), threads=settings['threads']))
+        kernel = resources.enter_context(Kernel(Path(settings['library']), threads=settings['threads'],
+                                               reduction_order=reduction_order))
         projector = None
         if any(row.get('images') for row in selected):
             descriptor = settings['projector']
@@ -237,7 +244,7 @@ def main():
                 progress.update(state='paused-at-layer-boundary', paused_pass=None)
                 _write(output / 'run.json', progress)
                 raise SystemExit(75)
-            _require(text._implementation() == implementation, 'O implementation changed during the cohort')
+            _require(text._implementation() == implementation, 'reference implementation changed during the cohort')
             for row, result in zip(pending, report['cases'], strict=True):
                 completed(row, dict(report, cases=[result]), False)
         aggregate = dict(reports[selected[0]['id']],
@@ -246,7 +253,7 @@ def main():
                          expert_cache_peak=max(report['expert_cache_peak'] for report in reports.values()),
                          expert_cache_peak_scope='cohort')
         _write(output / 'manifest.json', aggregate)
-        progress['state'] = 'selected-O-passes-complete'
+        progress['state'] = f'selected-{reference_role}-passes-complete'
         _write(output / 'run.json', progress)
         print(json.dumps(dict(state=progress['state'], passes=len(progress['completed']),
                               ledger_sha256=args.ledger_sha256), indent=2))

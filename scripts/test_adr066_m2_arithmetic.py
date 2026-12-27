@@ -31,15 +31,19 @@ class DecodedArithmeticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix='adr066-m2-arithmetic-')
-        cls.kernel = Kernel(build(Path(cls.directory.name) / 'build'), threads=1)
+        library = build(Path(cls.directory.name) / 'build')
+        cls.kernel = Kernel(library, threads=1)
+        cls.reverse = Kernel(library, threads=1, reduction_order='reverse')
 
     @classmethod
     def tearDownClass(cls):
         cls.kernel.close()
+        cls.reverse.close()
         cls.directory.cleanup()
 
-    def call(self, x, weight, dtype):
-        return arithmetic.linear(x, weight, None, kernel=self.kernel, source_dtype=dtype, block_size=32,
+    def call(self, x, weight, dtype, kernel=None):
+        return arithmetic.linear(x, weight, None, kernel=self.kernel if kernel is None else kernel,
+                                 source_dtype=dtype, block_size=32,
                                  scale_fmt='ue8m0', scale_dtype=torch.float8_e8m0fnu)
 
     def test_original_quantized_kernels_on_exactly_representable_decoded_operands(self):
@@ -48,14 +52,16 @@ class DecodedArithmeticTests(unittest.TestCase):
         codes, scales = kernels.act_quant(x, 32, 'ue8m0', torch.float8_e8m0fnu)
         packed = kernels.pack_fp4(torch.randint(0, 16, (8, 64), generator=generator, dtype=torch.uint8))
         fp4_scales = torch.ones((8, 2)).to(torch.float8_e8m0fnu)
-        expected = kernels.fp4_gemm(codes, scales, packed, fp4_scales, act_block_size=32)
-        actual = self.call(x, kernels.unpack_fp4(packed), torch.float4_e2m1fn_x2)
-        self.assertTrue(torch.equal(expected, actual))
         fp8 = (torch.randn((8, 64), generator=generator) * 2).to(torch.float8_e4m3fn)
-        expected = kernels.fp8_gemm(codes, scales, fp8, torch.ones((1, 2)).to(torch.float8_e8m0fnu),
-                                    block_size=32)
-        actual = self.call(x, fp8.float(), torch.float8_e4m3fn)
-        self.assertTrue(torch.equal(expected, actual))
+        for order, native in (('forward', self.kernel), ('reverse', self.reverse)):
+            with kernels.reduction_order(order):
+                expected4 = kernels.fp4_gemm(codes, scales, packed, fp4_scales, act_block_size=32)
+                expected8 = kernels.fp8_gemm(codes, scales, fp8,
+                                            torch.ones((1, 2)).to(torch.float8_e8m0fnu), block_size=32)
+            actual4 = self.call(x, kernels.unpack_fp4(packed), torch.float4_e2m1fn_x2, native)
+            actual8 = self.call(x, fp8.float(), torch.float8_e4m3fn, native)
+            self.assertTrue(torch.equal(expected4.view(torch.int16), actual4.view(torch.int16)))
+            self.assertTrue(torch.equal(expected8.view(torch.int16), actual8.view(torch.int16)))
 
     def test_decoded_gguf_weight_is_not_reencoded_to_source_fp4_or_fp8(self):
         x, weight = torch.zeros((1, 32), dtype=torch.bfloat16), torch.zeros((1, 32))

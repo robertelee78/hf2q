@@ -32,14 +32,18 @@ def bf16_bits(value):
     return ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) & 0xffff
 
 
-def quant_reference(codes, weights, scales):
+def quant_reference(codes, weights, scales, *, order='forward'):
     rows = codes.reshape(-1, codes.shape[-1]).tolist()
     scale_rows = scales.reshape(len(rows), -1).tolist()
     result = []
     for row, row_scales in zip(rows, scale_rows):
         for weight in weights.tolist():
             running = 0.0
-            for group, scale in enumerate(row_scales):
+            groups = range(len(row_scales))
+            if order == 'reverse':
+                groups = reversed(groups)
+            for group in groups:
+                scale = row_scales[group]
                 dot = 0.0
                 for lane in range(32):
                     k = group * 32 + lane
@@ -110,6 +114,45 @@ class CompiledTests(unittest.TestCase):
             # A nonzero contiguous storage offset is borrowed without a copy.
             self.assert_bits(kernel.linear(codes.reshape(-1, 96)[1:], weights,
                                            scales.reshape(-1, 3)[1:]), expected[7:])
+
+    def test_reverse_outer_groups_preserves_inner_rounding_plain_products_and_threads(self):
+        generator = torch.Generator().manual_seed(32768)
+        codes = torch.randn(67, 96, generator=generator).to(torch.float8_e4m3fn).float()
+        weights = torch.randn(19, 96, generator=generator)
+        scales = torch.randn(67, 3, generator=generator) * .031415927
+        expected = quant_reference(codes, weights, scales, order='reverse')
+        witness = torch.zeros(1, 96)
+        witness[0, [0, 32, 64]] = 1
+        contributions = torch.zeros(1, 96)
+        # At 2**24 the negative-side step is still one; use 2**25 so
+        # reverse's 1 - 2**25 rounds to -2**25, while forward retains one.
+        contributions[0, [0, 32, 64]] = torch.tensor([2.**25, -(2.**25), 1.])
+        self.assert_bits(self.one.linear(witness, contributions, torch.ones(1, 3)), [0x3f80])
+        for threads in (1, 8, 12, compiled.os.cpu_count() or 1):
+            with compiled.Kernel(self.library, threads=threads, reduction_order='reverse') as kernel:
+                self.assertEqual(kernel.reduction_order, 'reverse')
+                self.assertEqual(kernel.provenance()['reduction_order'], 'reverse')
+                self.assert_bits(kernel.linear(codes, weights, scales), expected)
+                pieces = [kernel.linear(codes[a:b], weights, scales[a:b])
+                          for a, b in ((0, 1), (1, 34), (34, 67))]
+                self.assertEqual(tensor_bits(torch.cat(pieces)), expected)
+                self.assert_bits(kernel.linear(witness, contributions, torch.ones(1, 3)), [0])
+                # Outer reversal must not reverse lanes inside the sole group.
+                inner = torch.zeros(1, 32)
+                inner[0, :3] = torch.tensor([2.**60, -(2.**60), 1.])
+                self.assert_bits(kernel.linear(torch.ones(32), inner, torch.ones(1)), [0x3f80])
+                values = torch.tensor([[-0., 2.**-149] + [0.] * 30])
+                self.assert_bits(kernel.linear(torch.ones(32), values, torch.ones(1)),
+                                 quant_reference(torch.ones(32), values, torch.ones(1), order='reverse'))
+                for dtype in (torch.float32, torch.bfloat16):
+                    x = torch.randn(2, 3, 37, generator=generator).to(dtype)
+                    w = torch.randn(3, 5, 37, generator=generator).to(dtype)
+                    self.assert_bits(kernel.grouped(x, w), plain_reference(x, w, grouped=True))
+                    transposed = torch.randn(65, 19, generator=generator).to(dtype).t()
+                    plain = torch.randn(67, 65, generator=generator).to(dtype)
+                    self.assert_bits(kernel.plain(plain, transposed),
+                                     plain_reference(plain, transposed))
+                self.assertEqual(self.one.provenance()['reduction_order'], 'forward')
 
     def test_scale_rounding_and_nonfused_group_accumulation(self):
         codes = torch.zeros(1, 64)
@@ -279,6 +322,9 @@ class CompiledTests(unittest.TestCase):
         for threads in (0, compiled._MAX_THREADS + 1, True, 1.5):
             with self.assertRaises(ValueError):
                 compiled.Kernel(self.library, threads=threads)
+        for order in ('backward', '', None, True, 1):
+            with self.assertRaisesRegex(ValueError, 'reduction_order'):
+                compiled.Kernel(self.library, threads=1, reduction_order=order)
 
     def test_tile_tails_partition_permutation_and_extended_threads(self):
         generator = torch.Generator().manual_seed(1588)

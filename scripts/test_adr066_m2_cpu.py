@@ -29,7 +29,7 @@ class CompletedOutputTests(unittest.TestCase):
                                                          'positions': [1, 2], 'ids': [3, 4]},
                             expert_cache_bytes=1024, environment={'threads': 1})
         self.implementation = {'prefix.py': 'source-hash'}
-        self.kernel = {'library': 'kernel-hash'}
+        self.kernel = {'library': 'kernel-hash', 'reduction_order': 'forward'}
         self.execution = dict(binding=dict(self.binding, projector=None), compiled_arithmetic=self.kernel,
                               implementation_sha256=self.implementation, model_args={'max_seq_len': 8192},
                               physical_max_seq_len=32768, query_byte_budget=4096, positions=[1, 2],
@@ -83,6 +83,20 @@ class CompletedOutputTests(unittest.TestCase):
         for options in ({'context': 32768}, {'query_byte_budget': 8192}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'differs'):
                 self.completed(**options)
+
+    def test_completed_forward_rows_cannot_be_reused_as_reverse_or_legacy_order(self):
+        self.assertEqual(self.completed(), self.report)
+        reverse = dict(self.kernel, reduction_order='reverse')
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            _completed(self.directory, self.binding, self.implementation, reverse,
+                       context=8192, physical_max_seq_len=32768,
+                       query_byte_budget=4096, projector_binding=None)
+        del self.kernel['reduction_order']
+        self.publish()
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            _completed(self.directory, self.binding, self.implementation, reverse,
+                       context=8192, physical_max_seq_len=32768,
+                       query_byte_budget=4096, projector_binding=None)
 
     def test_subset_resume_cannot_rebind_physical_capacity_to_its_logical_context(self):
         with self.assertRaisesRegex(ValueError, 'differs'):

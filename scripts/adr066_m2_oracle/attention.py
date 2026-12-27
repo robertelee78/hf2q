@@ -19,6 +19,8 @@ def sparse(q, kv, sink, indices, scale, *, kernel):
                     'sparse source operand geometry differs')
     kernels.require(((indices >= -1) & (indices < kv.shape[1])).all().item(),
                     'sparse source index outside cache')
+    order = kernel.reduction_order
+    kernels.require(order in ('forward', 'reverse'), 'unknown sparse tile order')
     output = torch.empty_like(q)
     # The native TileLang kernel always stages 64 keys, including its short
     # final tile. Pad invalid slots here, never reorder the actual supplied IDs.
@@ -32,7 +34,9 @@ def sparse(q, kv, sink, indices, scale, *, kernel):
             denominator = torch.zeros_like(maximum)
             numerator = torch.zeros((q.shape[2], q.shape[-1]), dtype=torch.float32)
             row = indices[batch, position]
-            for tile in range((row.numel() + 63) // 64):
+            count = (row.numel() + 63) // 64
+            tiles = range(count) if order == 'forward' else range(count - 1, -1, -1)
+            for tile in tiles:
                 selected = row[tile * 64:(tile + 1) * 64]
                 ids.fill_(-1)
                 ids[:selected.numel()].copy_(selected)
