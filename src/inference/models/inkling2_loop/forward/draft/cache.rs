@@ -21,7 +21,7 @@ impl Memory {
                 feature: alloc(d, DType::F32, &[WIDTH])?,
                 first: 0,
                 end: 0,
-                written: 0,
+                near: 0,
             },
             prompt: Capture::new(d, prompt_rows)?,
             active: true,
@@ -40,6 +40,7 @@ impl Memory {
         if position < self.history.end {
             self.history.end = position;
             self.history.first = self.history.first.min(position);
+            self.history.near = self.history.near.min(position);
         }
     }
 
@@ -53,21 +54,18 @@ pub(super) struct History {
     pub(super) feature: MlxBuffer,
     pub(super) first: usize,
     pub(super) end: usize,
-    pub(super) written: usize,
+    /// The first row that the short rings still hold.
+    pub(super) near: usize,
 }
 
 impl History {
     pub(super) fn forget(&mut self) {
-        (self.first, self.end, self.written) = (0, 0, 0);
+        (self.first, self.end, self.near) = (0, 0, 0);
     }
 
     pub(super) fn keys(&self, layer: usize) -> Keys {
         let ring = self.planes[layer][0].shape()[0];
-        let first = self
-            .first
-            .max(self.written.saturating_sub(ring))
-            .max(self.end.saturating_sub(ring))
-            .min(self.end);
+        let first = if ring == NEAR { self.near } else { self.first };
         Keys {
             first: first as u32,
             count: (self.end - first) as u32,

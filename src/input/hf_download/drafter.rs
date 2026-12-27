@@ -37,8 +37,9 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
     for record in &plan.drafter_records {
         let (name, sha256) = (record.filename.as_str(), record.sha256.as_deref());
         // The Hub client alone would wait many minutes for a dead connection.
-        if let Some(sha256) = sha256 {
-            resume::Partial {
+        let _lock = match sha256 {
+            None => None,
+            Some(sha256) => Some(resume::Partial {
                 cache_dir: &cache_dir,
                 repository: &plan.repository,
                 revision: &plan.revision,
@@ -46,8 +47,8 @@ pub(crate) fn download_drafter(plan: &NativeSourcePlan) -> Result<(), DownloadEr
                 bytes: record.bytes,
                 sha256,
             }
-            .finish(&mut |_| ())?;
-        }
+            .finish(&mut |_| ())?),
+        };
         let path = download_file(&repo, &plan.repository, &plan.revision, name, None)?;
         if let Err(error) = verify_shard(&plan.repository, &plan.revision, &path, record) {
             let actual = StableRegularFile::open_operator_path_exact(&path, record.bytes)

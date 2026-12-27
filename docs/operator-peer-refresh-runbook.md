@@ -64,7 +64,7 @@ The CLI fallback chat template hf2q applies (see `src/serve/mod.rs::FALLBACK_GEM
 For peer parity, llama-completion must receive the same pre-formatted prompt (raw-completion mode does not auto-apply a chat template). Step 2 builds `llama-completion` via `cmake --build . --config Release --target llama-completion`.
 
 ```sh
-GGUF=/opt/hf2q/models/gemma-4-26B-A4B-it-ara-abliterated-dwq/gemma-4-26B-A4B-it-ara-abliterated-dwq.gguf
+GGUF=/path/to/gemma-4-26B-A4B-it-ara-abliterated-dwq/gemma-4-26B-A4B-it-ara-abliterated-dwq.gguf
 LLAMA_BIN=/opt/llama.cpp/build/bin/llama-completion   # NOT llama-cli
 
 apply_template() {
@@ -148,7 +148,7 @@ Per the live thresholds in `parity_check.sh` (anchored 2026-05-01):
 
 ```sh
 cd /opt/hf2q
-GGUF=/opt/hf2q/models/gemma-4-26B-A4B-it-ara-abliterated-dwq/gemma-4-26B-A4B-it-ara-abliterated-dwq.gguf
+GGUF=/path/to/gemma-4-26B-A4B-it-ara-abliterated-dwq/gemma-4-26B-A4B-it-ara-abliterated-dwq.gguf
 scripts/release-check.sh "$GGUF"
 ```
 

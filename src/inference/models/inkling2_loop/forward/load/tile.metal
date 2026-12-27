@@ -2,12 +2,12 @@
 struct TileRows { uint rows, columns, width; };
 struct TileBlock { packed_uchar2 scale; packed_char4 values[8]; };
 
-// [rows,width] by [columns,width] to F32 [rows,columns]. The input keeps its
+// [rows,width] by [columns,width] to F32 or BF16 [rows,columns]. The input keeps its
 // BF16 values, a weight is rounded to half. Four SIMD groups make 32 rows of
-// 128 columns.
-template <typename T> kernel void inkling_tile_q8(constant TileRows &p [[buffer(0)]],
+// 128 columns. A value that is not finite as BF16 sets bit zero of `status`.
+template <typename T, typename O> kernel void inkling_tile_q8(constant TileRows &p [[buffer(0)]],
         device const T *input [[buffer(1)]], device const TileBlock *weights [[buffer(2)]],
-        device float *out [[buffer(3)]],
+        device O *out [[buffer(3)]], device atomic_uint *status [[buffer(4)]],
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
     const int first = g.y * IT, unit = (int(g.x) * 4 + sg) * IT;
@@ -41,13 +41,20 @@ template <typename T> kernel void inkling_tile_q8(constant TileRows &p [[buffer(
         product.run(x, w, sum);
     }
     float values[IT];
-    IP_UNROLL (int i = 0; i < IT; ++i) values[i] = sum[i];
+    uint peak = 0;
+    IP_UNROLL (int i = 0; i < IT; ++i) {
+        values[i] = sum[i];
+        peak = max(peak, as_type<uint>(values[i]) & 0x7fffffffu);
+    }
+    if (peak >= 0x7f7f8000u) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
     IP_UNROLL (short r = 0; r < 4; ++r) IP_UNROLL (short square = 0; square < 2; ++square) IP_UNROLL (short i = 0; i < 4; ++i) {
         const int row = first + r * 8 + it_row(lane), column = unit + square * 16 + it_column(lane) + i;
-        if (row < rows && column < columns) out[row * columns + column] = values[it_place(square, r) + i];
+        if (row < rows && column < columns) out[row * columns + column] = O(values[it_place(square, r) + i]);
     }
 }
-template [[host_name("inkling_tile_q8_bfloat")]] kernel void inkling_tile_q8<bfloat>(
-    constant TileRows &, device const bfloat *, device const TileBlock *, device float *, uint2, ushort, ushort);
-template [[host_name("inkling_tile_q8_float")]] kernel void inkling_tile_q8<float>(
-    constant TileRows &, device const float *, device const TileBlock *, device float *, uint2, ushort, ushort);
+#define IT_Q8(NAME, T, O) template [[host_name(NAME)]] kernel void inkling_tile_q8<T, O>( \
+    constant TileRows &, device const T *, device const TileBlock *, device O *,          \
+    device atomic_uint *, uint2, ushort, ushort);
+IT_Q8("inkling_tile_q8_bfloat", bfloat, float)
+IT_Q8("inkling_tile_q8_float", float, float)
+IT_Q8("inkling_tile_q8_narrow", bfloat, bfloat)

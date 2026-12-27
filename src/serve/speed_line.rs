@@ -58,6 +58,7 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",
         "diagnostic-target" => "HF2Q_DEEPSEEK41_EXECUTION is diagnostic",
         "gpu-lacks-fast-kernels" => "this Mac's GPU lacks the matrix units its fast graph needs",
+        "macos-lacks-fast-kernels" => "its fast graph needs macOS 26.2 or newer on this Mac",
         "needs-retained-references" => "MLX_UNRETAINED_REFS or MLX_NO_RESIDENCY_SET is set",
         "no-drafter" => {
             "this machine has no usable DSpark drafter for it; to get one: hf download \

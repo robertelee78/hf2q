@@ -82,20 +82,24 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
     /// Remember committed rows even while other writers pause speculation.
     /// A resumed solo writer needs no replay of its target prefix.
     fn draft(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
-        let active = self.lanes.iter().filter(|lane| {
-            lane.active.as_ref().is_some_and(|(a, _)| group.contains(&a.handle))
-        }).count();
-        if active == 0 {
-            return Ok(());
-        }
         // A prompt being read shares the rounds with this step, and guesses
         // would make it wait longer.
         let reading = self.lanes.iter().any(|lane| {
             lane.active.as_ref().is_some_and(|(a, _)| a.decode.is_none())
         });
         let each = if reading { 0 } else { width(writing) };
-        let mut requests = Vec::with_capacity(active);
-        for lane in &mut self.lanes {
+        let mut requests = Vec::with_capacity(group.len());
+        let mut none = vec![Vec::new(); group.len()];
+        let mut none = none.iter_mut();
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            // An answer that just ended: the next turn goes on from its rows.
+            if let Some((target, _)) = &mut lane.idle {
+                if group.iter().any(|handle| handle.slot_id.0 as usize == i) {
+                    let tokens = none.next().context("more lanes than writers")?;
+                    requests.push(draft::Request { target, anchor: 0, count: 0, tokens });
+                }
+                continue;
+            }
             let Some((a, execution)) = &mut lane.active else { continue; };
             let Some(anchor) = a.next.filter(|_| group.contains(&a.handle)) else { continue; };
             // Nothing may delay the first text, so the guesses begin after it.

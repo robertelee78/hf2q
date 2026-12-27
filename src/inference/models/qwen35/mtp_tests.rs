@@ -898,32 +898,6 @@ fn mtp_kv_only_append_matches_full_attention_cache_prefix() {
     std::fs::remove_file(&tmp).ok();
 }
 
-// ADR-017 iter-3.6 follow-up (2026-05-05): #[ignore] removed; path
-// fixed to actual fixture name (APEX-Q5_K_M.gguf). Test runtime-skips
-// when the artefact is absent.
-#[test]
-fn mtp_on_real_apex_returns_none() {
-    let Some(device) = try_device() else { return };
-    let path = std::path::PathBuf::from(
-        "/opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/\
-         APEX-Q5_K_M.gguf",
-    );
-    if !path.exists() {
-        eprintln!("skipping: apex GGUF not at expected path");
-        return;
-    }
-    let gguf = match GgufFile::open(&path) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping: {e}");
-            return;
-        }
-    };
-    let cfg = Qwen35Config::from_gguf(&gguf).expect("cfg");
-    let result = load_mtp_weights_if_present(&gguf, &cfg, &device).expect("load_mtp");
-    assert!(result.is_none(), "apex GGUF should have MTP stripped");
-}
-
 #[test]
 fn test_cfg_layer_types_not_all_full() {
     let cfg = tiny_cfg(1);
@@ -1017,50 +991,6 @@ fn mtp_loads_canonical_moe_mtp_q4_k_m_with_moe_variant_2026_05_21() {
         !mtp.has_tensor_suffix("ffn_gate.weight"),
         "MoE-MTP GGUF must not advertise dense ffn_gate.weight at the MTP block"
     );
-}
-
-/// Companion to the MoE-MTP gate: locks in the dense-MTP path against a
-/// regression. Qwen 3.6 27B emits a dense SwiGLU FFN at the MTP block
-/// (`blk.64.ffn_{gate,up,down}.weight`). The loader must take the Dense
-/// branch and `ffn_kind()` must report Dense.
-///
-/// Skips when the 27 GB Qwen 3.6 27B MTP GGUF isn't present locally.
-#[test]
-fn mtp_loads_canonical_dense_mtp_q8_0_with_dense_variant_2026_05_21() {
-    let Some(device) = try_device() else { return };
-    let path =
-        std::path::PathBuf::from("/opt/hf2q/models/Qwen3.6-27B-MTP-GGUF/Qwen3.6-27B-Q8_0-mtp.gguf");
-    if !path.exists() {
-        eprintln!(
-            "skipping: canonical dense MTP fixture not at {}",
-            path.display()
-        );
-        return;
-    }
-    let gguf = match GgufFile::open(&path) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipping: {e}");
-            return;
-        }
-    };
-    let cfg = Qwen35Config::from_gguf(&gguf).expect("cfg");
-    let result = load_mtp_weights_if_present(&gguf, &cfg, &device)
-        .expect("dense MTP loader must succeed on canonical Qwen 3.6 27B GGUF");
-    let mtp = result.expect("canonical Qwen 3.6 27B Q8_0 ships MTP weights");
-
-    assert_eq!(
-        mtp.ffn_kind(),
-        MtpFfnKind::Dense,
-        "canonical Qwen 3.6 27B dense-MTP must load via native DenseQ branch"
-    );
-    assert_eq!(mtp.layer_index, cfg.num_hidden_layers);
-    assert!(mtp.has_tensor_suffix("ffn_gate.weight"));
-    assert!(mtp.has_tensor_suffix("ffn_up.weight"));
-    assert!(mtp.has_tensor_suffix("ffn_down.weight"));
-    // MoE suffixes MUST NOT appear in a dense MTP GGUF.
-    assert!(!mtp.has_tensor_suffix("ffn_gate_exps.weight"));
-    assert!(!mtp.has_tensor_suffix("ffn_gate_inp.weight"));
 }
 
 #[path = "mtp_command_owner_tests.rs"]

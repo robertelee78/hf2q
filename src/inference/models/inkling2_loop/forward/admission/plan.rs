@@ -39,6 +39,8 @@ pub(super) struct Bank {
     pub(super) page_cache: u64,
     pub(super) staging: u64,
     pub(super) largest: u64,
+    /// The projections of all visits have a kernel for tiles.
+    pub(super) tiles: bool,
 }
 
 impl Bank {
@@ -105,6 +107,7 @@ impl Bank {
         )?;
         let mut bank = Self {
             columns: file.tensor_info("output.weight").context("missing output.weight")?.shape[0],
+            tiles: true,
             // These are the actual shared Metal roots, including their page
             // prefixes and tails. Their file-backed pages are NOT a second
             // filesystem-cache charge.
@@ -132,6 +135,10 @@ impl Bank {
                 || suffix.starts_with("ffn_gate_inp.")
                 || super::super::load::public::projection(suffix)
             {
+                if suffix.starts_with("attn_") {
+                    let info = file.tensor_info(&public_tensor_name(internal));
+                    bank.tiles &= info.is_some_and(|t| t.ggml_type == GgmlType::Q8_0);
+                }
                 continue;
             }
             let name = public_tensor_name(internal);
@@ -354,8 +361,7 @@ impl Lane {
         let local_kv = times(2 * locals, b(K * WINDOW)?)?;
         let conv = times(2 * n, sum(&[b(4 * K)?, b(4 * W)?])?)?;
         // Planes of one row of a prompt tile: projected Q/relative/sink/gate,
-        // raw K,V and two writers, normalized Q/relative/K/V, gated output,
-        // peak and sum of the weights.
+        // raw K,V and two writers, normalized Q/relative/K/V, gated output.
         let q = 24 * 128;
         let rel = 24 * 16;
         let row = sum(&[
@@ -372,7 +378,6 @@ impl Lane {
             b(K)?,
             b(K)?,
             f(q)?,
-            f(24 * 2)?,
         ])?;
         // The journal of the row or tile under way, and the one that can
         // take back the last committed row.
@@ -467,6 +472,8 @@ pub(crate) struct Plan {
     /// Rows of the tile for a conversation that reads alone, one at a time.
     pub(crate) widest_rows: usize,
     pub(crate) reading: Reading,
+    /// Whether a tile can keep positions on its way.
+    pub(crate) tall: bool,
     pub(crate) page: u64,
     head_columns: usize,
     pub(crate) largest_buffer: u64,
@@ -707,6 +714,7 @@ impl Plan {
             prompt_rows,
             widest_rows,
             reading: wide_rows.map_or(Reading::Narrow, |_| Reading::Wide),
+            tall: false,
             page,
             head_columns: bank.columns,
             largest_buffer,

@@ -299,15 +299,15 @@ and only validate the inference + transcript half of the pipeline:
 ```bash
 # 1. Symlink the canonical filename smoke expects (`{arch}-{quant}.gguf`).
 ln -sf qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf \
-       /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen35moe-q4_0.gguf
+       /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen35moe-q4_0.gguf
 
 # 2. Run smoke with --skip-convert + --convert-output-dir pointing at the
 #    same dir as --local-dir.
 ./target/release/hf2q smoke \
     --arch qwen35moe \
     --skip-convert \
-    --local-dir /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex \
-    --convert-output-dir /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex
+    --local-dir /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex \
+    --convert-output-dir /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex
 ```
 
 `--local-dir` skips the HF_TOKEN preflight (exit code 2), and
