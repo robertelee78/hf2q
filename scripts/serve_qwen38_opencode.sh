@@ -17,7 +17,8 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-export MODEL="${MODEL:-/opt/hf2q/models/qwen3.8/Qwen3.8-27B-Abliterated-SFT-Q4_K_M.gguf}"
+[[ -n "${MODEL:-}" ]] || { echo "MODEL is not set: MODEL=/path/to/file.gguf scripts/serve_qwen38_opencode.sh" >&2; exit 3; }
+export MODEL
 export MMPROJ="${MMPROJ:-${MODEL%.gguf}-mmproj.gguf}"
 export VISION_MODE="${QWEN38_VISION:-required}"
 # An unset HF2Q_QWEN_SPECULATION resolves per worker in the engine: `off` on

@@ -3103,8 +3103,7 @@ fn cmd_generate_qwen35(args: cli::GenerateArgs, gguf: mlx_native::gguf::GgufFile
 
     // ADR-034 task #78 Step 4 (2026-05-21) — HF2Q_SPEC_DFLASH=1 opt-in.
     // When set, this branch loads the Qwen35 DFlash drafter from
-    // HF2Q_DFLASH_DRAFTER_PATH (default
-    // /opt/hf2q/models/dflash-drafters/z-lab__Qwen3.6-27B-DFlash),
+    // HF2Q_DFLASH_DRAFTER_PATH (required),
     // runs dispatch_qwen35_dflash_generate, prints the decoded text,
     // and returns Ok(()) before reaching the standard SpecDecode
     // / per-token branch. Greedy accept-walk consistency with the

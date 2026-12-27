@@ -519,53 +519,6 @@ mod tests {
         assert!(w.get("anything").is_none());
     }
 
-    /// End-to-end: validate the on-disk nomic-embed-text-v1.5 GGUF
-    /// against the required-set. The model ships every required tensor
-    /// per the GGUF dump in `bert.cpp` ADR-005 iter 75 notes.
-    #[test]
-    fn validate_tensor_set_passes_on_real_nomic_gguf() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let path = Path::new("/opt/hf2q/models/bert-test/nomic-embed-text-v1.5-f16.gguf");
-        if !path.exists() {
-            eprintln!("skipping: nomic GGUF fixture not at {}", path.display());
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open nomic GGUF");
-        let cfg = NomicBertConfig::from_gguf(&gguf).expect("parse nomic config");
-        validate_tensor_set(&gguf, &cfg).expect("nomic GGUF must satisfy required-set");
-    }
-
-    /// Negative: bge GGUF (which is `arch="bert"` with separate Q/K/V)
-    /// MUST fail nomic-bert validation. Drives the synthetic
-    /// 12-layer cfg through validation against the bge tensor set so
-    /// the failure names a specific missing fused tensor (i.e. the
-    /// validator is naming what's actually wrong, not just throwing).
-    #[test]
-    fn validate_tensor_set_rejects_bert_gguf_naming_missing_fused_tensor() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let path = Path::new("/opt/hf2q/models/bert-test/bge-small-en-v1.5-f16.gguf");
-        if !path.exists() {
-            eprintln!("skipping: bge GGUF fixture not at {}", path.display());
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open bge GGUF");
-        // bge has 12 layers like nomic — drive with a synthetic 12-layer
-        // cfg so the per-layer expansion doesn't generate spurious
-        // missing-tensor noise.
-        let cfg = synthetic_cfg(12);
-        let err = validate_tensor_set(&gguf, &cfg)
-            .expect_err("bge must fail nomic-bert validation (no fused QKV)");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("missing"),
-            "error must say 'missing', got: {msg}"
-        );
-        assert!(
-            msg.contains("attn_qkv.weight") || msg.contains("ffn_gate.weight"),
-            "error must name a nomic-only tensor, got: {msg}"
-        );
-    }
-
     #[test]
     fn synthetic_required_count_matches_layer_count() {
         let _gpu = crate::inference::hf2q_gpu_test_lock();
