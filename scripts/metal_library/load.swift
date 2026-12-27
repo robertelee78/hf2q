@@ -55,7 +55,9 @@ var built = 0
 var constants = 0
 var failed: [String] = []
 for name in library.functionNames.sorted() {
-  guard let function = library.makeFunction(name: name) else {
+  guard let function = library.makeFunction(name: name),
+    !function.functionConstantsDictionary.values.contains(where: { $0.required })
+  else {
     constants += 1
     continue
   }
