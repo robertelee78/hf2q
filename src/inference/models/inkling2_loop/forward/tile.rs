@@ -92,16 +92,17 @@ impl Target<'_> {
     pub(crate) const PREFILL_ROWS: usize = 128;
 
     /// Tiles for the wide kernels, best first; admission takes the first that
-    /// fits. The first is only for a conversation that nobody waits for.
+    /// fits. Those above `SHARED_ROWS` are only for the oldest prompt while
+    /// nobody writes and no shorter prompt may go first.
     pub(super) const WIDE_ROWS: [usize; 7] = [8192, 4096, 2048, 1024, 512, 256, Self::PREFILL_ROWS];
     /// A wider tile than this gives way to a drafter that would not fit.
     pub(super) const PLAIN_ROWS: usize = 2048;
-    /// The most rows of a tile while other conversations are at work: they
-    /// wait for whole visits.
+    /// The most rows of a tile while other conversations write: they wait for
+    /// whole visits.
     pub(super) const SHARED_ROWS: usize = 1024;
     const FEW: usize = 32;
 
-    /// The most prompt tokens of a tile while other conversations are at work.
+    /// The most prompt tokens of a tile while other conversations write.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
     }
