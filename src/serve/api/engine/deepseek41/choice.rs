@@ -1,8 +1,8 @@
 //! Alternate one drained prefill slice with bounded decoder work. Oldest
 //! first is admission order, never the order of reusable physical slots. A
 //! short prompt may go ahead of longer ones at a bounded rate. Short prompts
-//! are read whole and one by one: together they take as long, and then every
-//! one of them waits for all.
+//! are read one by one: together they take as long, and then every one of
+//! them waits for all.
 use super::*;
 
 /// A prompt with at most this many unread tokens may pass longer ones, once

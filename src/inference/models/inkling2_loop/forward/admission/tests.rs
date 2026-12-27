@@ -14,6 +14,7 @@ fn bank() -> Bank {
         page_cache: 20 << 30,
         staging: 512 << 10,
         largest: HEAD,
+        tiles: true,
     }
 }
 

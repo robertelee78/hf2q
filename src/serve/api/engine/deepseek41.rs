@@ -559,7 +559,9 @@ pub(super) fn run(
         }
     };
     let mut worker = Worker {
-        in_order: adaptive || model.draft.is_none(),
+        // Where a prompt cannot stop for others, the last of several read one
+        // by one would start later than when all are read together.
+        in_order: (adaptive || model.draft.is_none()) && cohort.can_interleave(),
         owed: 0,
         read: 0,
         passed: None,

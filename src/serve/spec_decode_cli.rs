@@ -237,23 +237,11 @@ pub fn try_dispatch_dflash_spec_decode(
     Ok(Some(()))
 }
 
-/// ADR-034 task #78 Step 4 (2026-05-21) — default Qwen35 DFlash drafter
-/// path. The z-lab drafter ships at this absolute location after
-/// `hf-download` (see /opt/hf2q/models/dflash-drafters/README).
-///
-/// Default chosen as the Qwen 3.6 27B dense drafter — matches the
-/// production Cell A 27B target. Users can override via
-/// `HF2Q_DFLASH_DRAFTER_PATH` for the 35B-A3B variant or any other
-/// future drafter.
-const DEFAULT_QWEN35_DRAFTER_DIR: &str =
-    "/opt/hf2q/models/dflash-drafters/z-lab__Qwen3.6-27B-DFlash";
-
-/// Resolve the Qwen35 DFlash drafter directory.
+/// The Qwen35 DFlash drafter directory the caller names.
 fn resolve_qwen35_drafter_path() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("HF2Q_DFLASH_DRAFTER_PATH") {
-        return Ok(PathBuf::from(p));
-    }
-    Ok(PathBuf::from(DEFAULT_QWEN35_DRAFTER_DIR))
+    std::env::var_os("HF2Q_DFLASH_DRAFTER_PATH")
+        .map(PathBuf::from)
+        .context("HF2Q_SPEC_DFLASH=1 needs HF2Q_DFLASH_DRAFTER_PATH=/path/to/drafter-folder")
 }
 
 /// ADR-034 task #78 Step 4 (2026-05-21) — dispatch Qwen35 DFlash
@@ -273,8 +261,7 @@ fn resolve_qwen35_drafter_path() -> Result<PathBuf> {
 /// ## Env vars
 ///
 /// - `HF2Q_SPEC_DFLASH` (= "1") — opt in.
-/// - `HF2Q_DFLASH_DRAFTER_PATH` — override the drafter directory.
-///   Default = `/opt/hf2q/models/dflash-drafters/z-lab__Qwen3.6-27B-DFlash`.
+/// - `HF2Q_DFLASH_DRAFTER_PATH` — the drafter directory; required.
 /// - `HF2Q_DFLASH_BLOCK_SIZE` — override the block size K+1 (default
 ///   reads `drafter_cfg.block_size`, falling back to 8 if absent).
 ///
@@ -312,6 +299,7 @@ pub fn try_dispatch_qwen35_dflash_spec_decode(
     if std::env::var("HF2Q_SPEC_DFLASH").as_deref() != Ok("1") {
         return Ok(None);
     }
+    let drafter_dir = resolve_qwen35_drafter_path()?;
     // ADR-034 task #95 closure + 35B-A3B empirical (2026-05-22) — bench
     // result at HEAD 334008e9 on Qwen 3.6 27B Q8_0 + Qwen 3.5 35B-A3B Q4_K_M,
     // 128 tokens, temp=0 greedy, 3-rep paired:
@@ -365,7 +353,6 @@ pub fn try_dispatch_qwen35_dflash_spec_decode(
         weights::{DFlashWeights, DFlashWeightsFile},
     };
 
-    let drafter_dir = resolve_qwen35_drafter_path()?;
     if !drafter_dir.is_dir() {
         anyhow::bail!(
             "HF2Q_SPEC_DFLASH=1 (qwen35 path) but drafter dir {} does not exist. \

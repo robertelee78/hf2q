@@ -28,7 +28,11 @@ const TILE: &str = concat!(
     include_str!("tile.metal")
 );
 
-const TILES: [&str; 2] = ["inkling_tile_q8_bfloat", "inkling_tile_q8_float"];
+const TILES: [&str; 3] = [
+    "inkling_tile_q8_bfloat",
+    "inkling_tile_q8_float",
+    "inkling_tile_q8_narrow",
+];
 
 /// Builds the projections of `Matrix::tile`, so that a host which cannot run
 /// them is known before the first prompt.
@@ -224,8 +228,14 @@ impl Matrix {
         Ok(())
     }
 
+    pub(super) fn has_tile(&self) -> bool {
+        self.kind == GgmlType::Q8_0
+    }
+
     /// BF16 or F32 rows of a prompt tile, for a host whose wide kernels work.
+    /// BF16 rows also give BF16.
     /// Leaves the barrier to the caller. False if the storage has no such kernel.
+    /// Sets bit zero of `status` for a value that is not finite as BF16.
     pub(in super::super) fn tile(
         &self,
         e: &mut mlx_native::CommandEncoder,
@@ -233,16 +243,20 @@ impl Matrix {
         d: &MlxDevice,
         input: &MlxBuffer,
         output: &MlxBuffer,
+        status: &MlxBuffer,
     ) -> Result<bool> {
         let rows = input.element_count() / self.columns;
-        let name = match (self.kind, input.dtype()) {
-            (GgmlType::Q8_0, DType::BF16) => TILES[0],
-            (GgmlType::Q8_0, DType::F32) => TILES[1],
-            _ => return Ok(false),
+        if !self.has_tile() {
+            return Ok(false);
+        }
+        let name = match (input.dtype(), output.dtype()) {
+            (DType::BF16, DType::F32) => TILES[0],
+            (DType::F32, DType::F32) => TILES[1],
+            (DType::BF16, DType::BF16) => TILES[2],
+            _ => anyhow::bail!("invalid types for a projection of a tile"),
         };
         ensure!(
             input.element_count() == rows * self.columns
-                && output.dtype() == DType::F32
                 && output.element_count() == rows * self.rows,
             "invalid public projection of a tile"
         );
@@ -259,6 +273,7 @@ impl Matrix {
                 (1, KernelArg::Buffer(input)),
                 (2, KernelArg::Buffer(&self.blocks)),
                 (3, KernelArg::Buffer(output)),
+                (4, KernelArg::Buffer(status)),
             ],
             mlx_native::metal::MTLSize::new(
                 self.rows.div_ceil(128) as u64,

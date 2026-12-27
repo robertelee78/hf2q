@@ -108,11 +108,7 @@ impl Worker {
                 return Ok(Step::idle(index));
             }
             // Without slices the ordinary step below reads the next piece.
-            let group = self
-                .cohort
-                .can_interleave()
-                .then(|| self.cohort.encode_group(std::iter::once(Some(&slot.pending))))
-                .flatten();
+            let group = self.cohort.slice_group(&slot.pending);
             // The offer is a ceiling: read-ahead can halve even an 8192-row group.
             let span = group.map(|width| slot.pending.next(width, Some(width)));
             // Longer undivided spans hold up running agents, or a short
@@ -122,7 +118,9 @@ impl Worker {
             let divide = if (live > 0 && !short) || slot.prompt.read_ahead() {
                 MIN_SLICE
             } else {
-                4096
+                // Without wide reading every group is cut: such a GPU can
+                // take seconds for one.
+                self.cohort.solo_rows().min(4096)
             };
             if slot.prompt.parked() || span.as_ref().is_some_and(|s| s.len() >= divide)
             {
@@ -192,6 +190,10 @@ impl Worker {
             let Some(token) = slot.token else {
                 // Joint work moves the cursor by its own widths.
                 slot.prompt.drop_read();
+                if self.cohort.solo_rows() < 8192 {
+                    // The memory plan has no room for them beside this pass.
+                    slot.prompt.drop_spent();
+                }
                 prompts += 1;
                 continue;
             };
@@ -254,7 +256,7 @@ impl Worker {
         let mut group = self
             .cohort
             .encode_group(chosen().map(|s| s.token.is_none().then_some(&s.pending)));
-        if matches!(turn, choice::Turn::Prompt { live: 1.., .. }) && !self.cohort.can_interleave() {
+        if matches!(turn, choice::Turn::Prompt { live: 1.., .. }) && self.cohort.solo_rows() < 8192 {
             // Agents that write wait for a whole piece: take one lane's share.
             group = None;
         }
