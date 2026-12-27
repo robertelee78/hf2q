@@ -241,7 +241,7 @@ pub(in crate::serve::api) fn generate_once(
     let mut generated = Vec::with_capacity(max_tokens);
     let mut logprobs = params.logprobs.then(|| Vec::with_capacity(max_tokens));
     let tokenizer = loaded.tokenizer.clone();
-    let mut stream = tokenizer.decode_stream(false);
+    let mut stream = crate::serve::api::token_text::TokenTextDecoder::default();
     let mut raw = String::new();
     let mut finish_reason = "length";
 
@@ -267,12 +267,7 @@ pub(in crate::serve::api) fn generate_once(
         if let (Some(values), Some(value)) = (logprobs.as_mut(), logprob) {
             values.push(value);
         }
-        if let Some(fragment) = stream
-            .step(token)
-            .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
-        {
-            raw.push_str(&fragment);
-        }
+        raw.push_str(&stream.push(&tokenizer, token));
         if crate::serve::api::token_text::cut_at_stop(&mut raw, &params.stop_strings) {
             finish_reason = "stop";
             break;

@@ -19,6 +19,7 @@
 //! is why the full JSON-acceptance test suite below has no fixture cost.
 
 use super::parser::{Grammar, GretElement, GretType};
+use crate::serve::api::token_text::MARKS;
 use regex::bytes::Regex;
 use std::sync::Arc;
 
@@ -889,6 +890,9 @@ pub struct GrammarRuntime {
     /// SAME token.  That last detail matters for tokenizers which merge an
     /// open marker and the first body prefix into one token.
     lazy_trigger: Option<Vec<u8>>,
+    /// The part of `lazy_trigger` that the vocabulary has as one token, which can
+    /// be all of it. Spelled by several, it is text about the mark.
+    trigger_mark: Option<&'static [u8]>,
     /// At most `lazy_trigger.len() - 1` trailing bytes retained so a marker
     /// split across adjacent tokens can still be recognized.
     lazy_trigger_tail: Vec<u8>,
@@ -899,6 +903,24 @@ pub struct GrammarRuntime {
     public_lazy: Option<PublicLazyRuntime>,
     /// Masks that this runtime and its clones have computed.
     pub(super) masks: Option<Arc<super::mask::KeptMasks>>,
+}
+
+fn find(text: &[u8], mark: &[u8]) -> Option<usize> {
+    text.windows(mark.len()).position(|part| part == mark)
+}
+
+/// `tail` and the next token together. A mark that begins in the one and ends in
+/// the other was spelled by several tokens; the scan for a real one goes on behind it.
+fn scanned(mut tail: Vec<u8>, bytes: &[u8], mark: Option<&[u8]>) -> Vec<u8> {
+    let from = tail.len();
+    tail.extend_from_slice(bytes);
+    if let Some(mark) = mark {
+        let ends = (0..from).filter(|&at| tail[at..].starts_with(mark)).map(|at| at + mark.len());
+        if let Some(end) = ends.filter(|&end| end > from).last() {
+            tail.drain(..end);
+        }
+    }
+    tail
 }
 
 impl GrammarRuntime {
@@ -964,6 +986,7 @@ impl GrammarRuntime {
             partial_utf8: PartialUtf8::default(),
             awaiting_trigger: false,
             lazy_trigger: None,
+            trigger_mark: None,
             lazy_trigger_tail: Vec::new(),
             public_lazy: None,
             masks: None,
@@ -1011,6 +1034,19 @@ impl GrammarRuntime {
         self.lazy_trigger = (!marker.is_empty()).then(|| marker.to_vec());
         self.lazy_trigger_tail.clear();
         self.public_lazy = None;
+    }
+
+    /// Tell the runtime the vocabulary, so that it knows whether the trigger and
+    /// the closing tag of a DeepSeek argument hold a mark with a token of its own.
+    pub fn match_marks_to_vocabulary(&mut self, table: &[Vec<u8>]) {
+        let has = |mark: &[u8]| table.iter().any(|piece| piece == mark);
+        if let Some(marker) = &self.lazy_trigger {
+            let mut marks = MARKS.iter().map(|mark| mark.as_bytes());
+            self.trigger_mark = marks.find(|mark| find(marker, mark).is_some() && has(mark));
+        }
+        if self.dsml_guard.is_some() {
+            self.dsml_scan.mark_is_token = has(super::dsml_lexical::MARK.as_bytes());
+        }
     }
 
     /// Suspend this runtime until one of the peer's public token or regex
@@ -1070,7 +1106,9 @@ impl GrammarRuntime {
         // delimiter. A fresh suspended stream has consumed no grammar data.
         if self.awaiting_trigger {
             if let Some(guard) = &self.dsml_guard {
+                let mark_is_token = self.dsml_scan.mark_is_token;
                 self.dsml_scan = guard.initial_scan();
+                self.dsml_scan.mark_is_token = mark_is_token;
             }
         }
         self.awaiting_trigger = false;
@@ -1234,8 +1272,7 @@ impl GrammarRuntime {
                 return true;
             };
 
-            let mut scan = std::mem::take(&mut self.lazy_trigger_tail);
-            scan.extend_from_slice(bytes);
+            let scan = scanned(std::mem::take(&mut self.lazy_trigger_tail), bytes, self.trigger_mark);
             if let Some(marker_start) = scan.windows(marker.len()).position(|w| w == marker) {
                 let body_start = marker_start + marker.len();
                 let body_suffix = scan[body_start..].to_vec();
@@ -1308,9 +1345,25 @@ impl GrammarRuntime {
         self.stacks = stacks_new;
         if self.dsml_guard.is_some() {
             self.dsml_scan=self.dsml_scan.through(&code_points);
+            self.read_written_close_as_data();
         }
         self.partial_utf8 = partial_utf8;
         !self.stacks.is_empty()
+    }
+
+    /// Give up the reading of a written closing tag as the end of the argument,
+    /// if it can also be data. The parser takes it as data too.
+    fn read_written_close_as_data(&mut self) {
+        let (Some(guard), Some(next)) = (&self.dsml_guard, self.dsml_scan.written()) else { return };
+        let closes = |stack: &Stack| {
+            stack.last().is_some_and(|&top| !guard.is_data(top))
+                && !accept_char(&self.grammar, &vec![stack.clone()], next).is_empty()
+        };
+        let data: Stacks = self.stacks.iter().filter(|stack| !closes(stack)).cloned().collect();
+        if !data.is_empty() {
+            self.stacks = data;
+            self.dsml_scan = self.dsml_scan.as_text();
+        }
     }
 
     /// Accept an end-of-generation token only after the grammar is already
@@ -1346,8 +1399,7 @@ impl GrammarRuntime {
                 return true;
             };
 
-            let mut scan = std::mem::take(&mut self.lazy_trigger_tail);
-            scan.extend_from_slice(bytes);
+            let scan = scanned(std::mem::take(&mut self.lazy_trigger_tail), bytes, self.trigger_mark);
             if let Some(marker_start) = scan.windows(marker.len()).position(|w| w == marker) {
                 let body_start = marker_start + marker.len();
                 let body_suffix = scan[body_start..].to_vec();

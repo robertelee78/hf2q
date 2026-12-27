@@ -9,6 +9,7 @@ use mlx_native::gguf::GgufFile;
 use super::api::engine::{Engine, EngineMode, SamplingParams};
 use super::api::schema::{ChatMessage, MessageContent};
 use super::api::sse::{DeltaKind, GenerationEvent};
+use super::api::token_text::without_written;
 use crate::cli;
 use crate::core::deepseek_v41_encoding::V41PromptTokenizer;
 
@@ -97,7 +98,7 @@ async fn stream(engine: &Engine, tokens: Vec<u32>, params: SamplingParams) -> Re
                     write!(stdout, "</think>")?;
                 }
                 thinking = reasoning;
-                write!(stdout, "{text}")?;
+                write!(stdout, "{}", without_written(text))?;
                 stdout.flush()?;
             }
             GenerationEvent::Done { prompt_tokens, completion_tokens, stats, .. } => {
