@@ -424,8 +424,11 @@ After the first streamed text, it proposes two tokens while exactly one
 conversation is writing and no prompt is being read. While a prompt is being
 read, or with several writers, target-only steps keep each conversation's
 draft history current. On the M5 Ultra with the public NVFP4 model and four
-1,048,576-token slots, drafting added about 17 GB of process memory; keeping
-histories current added about 1.9% to four-writer step time.
+1,048,576-token slots, keeping histories current added about 1.9% to four-writer
+step time. A conversation takes memory as it grows: about 1.2 GB for each
+32,768 tokens with a drafter, 1.1 GB without. If this Mac cannot give the memory
+for a prompt, that request ends with a message and the others go on. Activity
+Monitor does not show this memory; the free memory of the Mac does.
 In automatic mode, a missing or unusable drafter leaves text serving available
 with one reason line, naming a damaged `dspark-` companion when present.
 `HF2Q_DFLASH2=1` requires a usable drafter and fails startup with the reason
