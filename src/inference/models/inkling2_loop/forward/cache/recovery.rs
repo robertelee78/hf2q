@@ -669,6 +669,8 @@ impl<'a, 'd> Turn<'a, 'd> {
         if self.owner.committed.is_none() {
             // No conversation is left here, so its memory goes too.
             self.target.reset()?;
+        } else {
+            self.target.give_back()?;
         }
         Ok((self.target, self.owner))
     }

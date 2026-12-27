@@ -368,8 +368,8 @@ Implementation note (2026-12-26), memory that follows the conversations: macOS c
 
 - All histories of a slot, and the drafter's, grow together, in steps of 32,768 rows (1.2 GB with the drafter), before a tile or a row encodes anything. The step is a multiple of the 32-row blocks of wide attention. Such a block is moved back only where a buffer ends, and that must happen only at the full length, as before.
 - Each buffer holds the memory through its release block. Metal keeps a buffer until the last command that uses it, so the memory cannot go earlier.
-- Before its first tile a prompt asks whether this Mac can give the memory for all of it. If not, only this request ends, with a message, and the conversation stays where it was. If macOS refuses a longer buffer, also only this request ends. If the Mac does not say how much is free, hf2q goes on.
-- A new conversation in a slot gives the memory back except for one step. So does a cancelled prompt of a new conversation, when nothing of it was kept.
+- Before a prompt changes its slot, hf2q asks whether this Mac can give the memory for all of it. If not, only this request ends, with a message, and the slot keeps its conversation as it was. Guesses of the drafter never cause a refusal; without room for them they are dropped. If macOS refuses a longer buffer, also only this request ends. If the Mac does not say how much is free, hf2q goes on.
+- A new conversation in a slot gives the memory back except for one step. So does a cancelled prompt of a new conversation, when nothing of it was kept. A new conversation that keeps the beginning of the old one, such as the same system prompt, gives it back at the end of its turn if it fits in one step: its rows are copied to new memory. If it is longer, the slot keeps the memory it has.
 - Rows that a conversation has not written yet are cleared up to the next block of 64 before anything reads them. With all unused memory filled with not-a-number, texts, scores and saved files were the same; without the clearing they were not.
 - Admission still counts the full length for every slot. The context that hf2q offers does not change.
 

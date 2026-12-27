@@ -420,7 +420,7 @@ damaged file is refused with the reason. With thinking turned off, Inkling still
 writes a short thought before it answers, because without it the model often
 ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
 tensor-compatible bundled drafter beside the model is discovered automatically.
-After the first streamed text, it proposes two tokens while exactly one
+After the first streamed text, it proposes up to three tokens while exactly one
 conversation is writing and no prompt is being read. While a prompt is being
 read, or with several writers, target-only steps keep each conversation's
 draft history current. On the M5 Ultra with the public NVFP4 model and four

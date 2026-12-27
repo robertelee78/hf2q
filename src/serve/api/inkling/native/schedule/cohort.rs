@@ -39,9 +39,12 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 self.complete(a, execution, Poll::Pending, service)?;
                 continue;
             }
-            let rows = 1 + a.draft.len().min(proposals);
-            if !execution.target().make_room(rows)? {
-                a.refuse();
+            let guesses = a.draft.len().min(proposals);
+            if guesses > 0 && !execution.target().make_room(1 + guesses)? {
+                a.draft.clear();
+            }
+            if !execution.target().make_room(1)? {
+                a.job.refuse();
                 let mut service = Service::decode(start, before, 0);
                 service.failed = true;
                 self.complete(a, execution, Poll::Pending, service)?;

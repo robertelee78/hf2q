@@ -85,6 +85,15 @@ impl Delivery {
     }
 }
 
+impl Job {
+    /// End it because this Mac has no memory left for its conversation.
+    fn refuse(&mut self) {
+        tracing::error!("Inkling request failed: no memory for its conversation");
+        self.delivery.ui_outcome = "failed";
+        let _ = self.delivery.tx.try_send(GenerationEvent::Error(FULL.into()));
+    }
+}
+
 impl Active<'_> {
     /// End this request with an error; the other conversations go on.
     fn fail(&mut self, what: &str, error: &anyhow::Error) {
@@ -93,13 +102,6 @@ impl Active<'_> {
         let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
             "{what}: the computation failed and was undone ({error:#}). Please send the request again. If it fails again, the model file or the --glp file may be damaged."
         )));
-    }
-
-    /// The same when this Mac has no memory left for the conversation.
-    fn refuse(&mut self) {
-        tracing::error!("Inkling request failed: no memory for its conversation");
-        self.job.delivery.ui_outcome = "failed";
-        let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(FULL.into()));
     }
 
     fn sample(
@@ -305,7 +307,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         })
     }
 
-    fn admit(&mut self, job: Job) -> Result<()> {
+    fn admit(&mut self, mut job: Job) -> Result<()> {
         let images = self
             .pictures
             .as_ref()
@@ -338,6 +340,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let lane = handle.slot_id.0 as usize;
         let idle = self.lanes[lane].idle.take();
         let (target, recovery) = idle.context("Inkling occupied slot")?;
+        if !target.has_memory(job.req.prompt.len()) {
+            job.refuse();
+            self.lanes[lane].idle = Some((target, recovery));
+            self.scheduler.release(handle);
+            return Ok(());
+        }
         let others = self.lanes.iter().filter_map(|l| l.idle.as_ref());
         let others: Vec<_> = others.map(|(t, r)| (&**t, &**r)).collect();
         let execution = recovery.resume_media(
@@ -471,10 +479,9 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         }
         if ready && !a.pending {
             let left = a.job.req.prompt.len() - before;
-            let target = execution.target();
-            ready = (before != a.cached || target.has_memory(left)) && target.make_room(left)?;
+            ready = execution.target().make_room(left)?;
             if !ready {
-                a.refuse();
+                a.job.refuse();
                 failed = true;
             }
         }

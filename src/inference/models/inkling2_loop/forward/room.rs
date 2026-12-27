@@ -95,6 +95,17 @@ impl Room {
         })
     }
 
+    /// The first rows of another room, which no command still writes.
+    fn copy(&self, from: &Self, rows: usize) {
+        for (to, from) in self.memory.iter().zip(&from.memory) {
+            // SAFETY: two mappings of the same length, longer than this.
+            unsafe {
+                from.as_ptr()
+                    .copy_to_nonoverlapping(to.as_mut_ptr(), rows * ROW)
+            };
+        }
+    }
+
     fn grow(&mut self, d: &MlxDevice, rows: usize) -> Result<()> {
         *self = Self::over(d, self.memory.clone(), rows, self.full, self.shape)?;
         Ok(())
@@ -119,17 +130,17 @@ impl Target<'_> {
                 [slot.keys, slot.values] = room.views.clone();
             }
         }
-        if let Some(memory) = &mut self.memory {
+        if let Some(memory) = self.memory.as_mut().filter(|memory| memory.active) {
             f(&mut memory.long, d)?;
             memory.history.planes[1] = memory.long.views.clone();
         }
         Ok(())
     }
 
-    /// Whether there is memory for so many more rows. Ask before the first
-    /// tile of a prompt: a refusal then leaves the conversation where it was.
-    pub(crate) fn has_memory(&self, more: usize) -> bool {
-        let missing = self.missing((self.cursor + more).min(self.capacity));
+    /// Whether there is memory for a conversation of so many rows. Ask before
+    /// a prompt changes the slot: a refusal then leaves it as it was.
+    pub(crate) fn has_memory(&self, rows: usize) -> bool {
+        let missing = self.missing(rows.min(self.capacity));
         missing == 0 || fits(missing)
     }
 
@@ -170,18 +181,27 @@ impl Target<'_> {
     /// Bytes to grow by before these rows fit.
     fn missing(&self, rows: usize) -> usize {
         let slots = self.slots.iter().filter_map(|slot| slot.room.as_ref());
-        let room = slots.chain(self.memory.as_ref().map(|memory| &memory.long));
+        let memory = self.memory.as_ref().filter(|memory| memory.active);
+        let room = slots.chain(memory.map(|memory| &memory.long));
         let short = room.filter(|room| room.rows < rows);
         let grow = |room: &Room| 2 * ROW * (self.steps(rows) - room.rows);
         short.map(grow).sum()
     }
 
-    /// The conversation is over: give its memory back, but for one step.
+    /// Give back all memory but one step, if the conversation left here fits
+    /// in it: none after a reset, or one that began like a longer one.
     pub(super) fn give_back(&mut self) -> Result<()> {
+        let held = self.cursor;
+        if held > STEP {
+            return Ok(());
+        }
         self.replant(|room, d| {
             if room.rows > STEP {
                 match Room::new(d, room.full, room.shape) {
-                    Ok(new) => *room = new,
+                    Ok(new) => {
+                        new.copy(room, held);
+                        *room = new;
+                    }
                     Err(error) => tracing::warn!(%error, "Inkling keeps a history's memory"),
                 }
             }
