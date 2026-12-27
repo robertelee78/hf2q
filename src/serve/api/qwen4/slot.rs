@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 const SMALL: usize = 1024;
 
 /// So many rows that no mark divides get one near their end.
-const FAR: usize = 8192;
+const FAR: usize = 16_384;
 
 pub(super) struct Slot {
     cache: Option<Cache>,
