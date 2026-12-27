@@ -1235,6 +1235,24 @@ The drafter's memory across turns (2026-12-27): the drafter reads the rows of a 
 
 Texts with drafting on and off were equal: 36 of 36 turns, and 47 of 47 answers that a stop string ended, each with the turn after it. In a test build, 32 of those 47 ended on a right guess. When a conversation goes back to a shorter saved place, the two layers with a short memory now keep the rows from before that place that no later row has replaced, and take in new rows at once; before, they could stay empty until the conversation ended. In a normal omp session with one and four agents, 10 of 65 turns that went on from an existing conversation had these layers empty before, now none. A conversation read from disk still starts with an empty drafter.
 
+Two rarer cases had the same cause: an answer without a thought, which moves the conversation back to its start, and a prompt row that is read alone but is not the last one, whose head input was never computed. With the same tokens given to a fresh read, a follow-up turn now gets 1.664 against 1.669 right guesses per round in the first case (8 texts; 1.114 before) and 1.393 against 1.417 in the second (4 texts; 1.299 before). A step for several conversations that fails and is repeated one by one also keeps each row; that was checked only by reading.
+
+A kept memory has a price: the middle layer reads the whole history in every round. At 48K tokens this made a round 2.1 ms longer than with the lost memory, and a token cost 9.89 ms instead of 9.61 although more guesses were right. mlx-serve's drafter reads every position too. In our kernel each of the 24 query heads of each of the 8 rows read the keys and values for itself; now six of these rows share a read. The blocks and the order of the sums are unchanged, and so are the bits (12 history lengths, unrounded sums included) and the number of right guesses (15 turns). One read of the history, GPU time:
+
+| Keys | 700 | 1,024 | 8,192 | 16,384 | 49,152 | 60,000 |
+|---|---|---|---|---|---|---|
+| each row for itself (ms) | 0.064 | 0.111 | 0.412 | 0.752 | 2.447 | 3.052 |
+| six rows share (ms) | 0.082 | 0.113 | 0.222 | 0.364 | 1.000 | 1.215 |
+
+The third turn of a conversation, one agent, drafting on, three texts for each length, equal in all runs, order main, new, new, main (M5 Ultra):
+
+| ms per token | 2K | 9K | 48K |
+|---|---|---|---|
+| before | 9.80 | 8.97 | 9.62 |
+| now | 6.61 | 8.60 | 9.41 |
+
+The time to the first token did not change. The M5 Max has not been measured.
+
 Ownership: hf2q speculation/transaction owner.
 
 Predecessors: D1, D2a, D2b, G3, G5, S3, S4.
