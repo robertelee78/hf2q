@@ -153,6 +153,12 @@ impl Flash1017 {
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
+            && (self.reads_pieces_of_512() || self.ctx.device().name() == "Apple M5 Ultra")
+    }
+
+    /// Four conversations: a group gives the same bits as these pieces.
+    fn reads_pieces_of_512(&self) -> bool {
+        self.max_rows == 512 * self.slot_count()
     }
 
     /// The most rows that one conversation can read in one piece.

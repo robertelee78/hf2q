@@ -355,6 +355,10 @@ impl Cohort {
             .encode_group(self.max_rows.checked_div(count)?, shortest)
     }
 
+    pub(crate) fn can_interleave(&self) -> bool {
+        self.model.can_interleave()
+    }
+
     /// The width of this prompt's next piece if it can stop between layers.
     pub(crate) fn slice_group(&self, pending: &Pending) -> Option<usize> {
         let text = pending.key.pictures.is_empty();

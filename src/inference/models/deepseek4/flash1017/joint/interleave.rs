@@ -148,8 +148,11 @@ impl Flash1017 {
         Ok(vec![0; extra.engram.output_len(rows)?])
     }
 
-    fn can_interleave(&self) -> bool {
-        self.grouped_encode_enabled() && self.identity.graft_sha256.is_none()
+    /// Whether a prompt can stop between layers, so that others go on meanwhile.
+    pub(in super::super::super) fn can_interleave(&self) -> bool {
+        (self.solo_rows == 8192 || self.reads_pieces_of_512())
+            && self.grouped_encode_enabled()
+            && self.identity.graft_sha256.is_none()
     }
 
     /// The width of the next piece if it can stop between layers: 2048 rows
