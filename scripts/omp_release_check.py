@@ -164,10 +164,13 @@ def judge(events, label, name, expected, tool=None):
     restarted = name == 'restarted'
     # A model may look at a file once more; that is no fault of hf2q. After the
     # restart it must answer from the conversation, so only one empty command may run.
-    calls = [(e['toolName'], e['args'].get('command')) for e in events if e.get('type') == 'tool_execution_start']
-    nothing = calls in ([], [('bash', 'true')]) and used == [name for name, _ in calls]
-    allowed = nothing if restarted else set(used) <= {'read'}
-    require(tool in used if tool else allowed, f'{label}: asked for tool {tool}, used {used}, started {calls}')
+    if restarted:
+        began = [e for e in events if e.get('type') == 'tool_execution_start']
+        same = [(e['toolCallId'], e['toolName']) for e in began] == [(e['toolCallId'], e['toolName']) for e in tools]
+        calls = [(e['toolName'], e['args'].get('command')) for e in began]
+        require(same and calls in ([], [('bash', 'true')]), f'{label}: asked for no tool, used {used}, started {calls}')
+    else:
+        require(tool in used if tool else set(used) <= {'read'}, f'{label}: asked for tool {tool}, used {used}')
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
