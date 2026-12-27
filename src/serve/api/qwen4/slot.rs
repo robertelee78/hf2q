@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 /// Recomputing this many rows is cheaper than keeping or copying state.
 const SMALL: usize = 1024;
 
+/// So many rows that no mark divides get one near their end.
+const FAR: usize = 8192;
+
 pub(super) struct Slot {
     cache: Option<Cache>,
     journal: Option<Journal>,
@@ -26,6 +29,8 @@ pub(super) struct Slot {
     /// Rows of the running prompt that still get a mark, ascending. The last
     /// one leaves a single row, which yields the first output token.
     cuts: Vec<usize>,
+    /// The cut near the end of the prompt, or 0.
+    near: usize,
     /// The running prompt, as token rows.
     want: Vec<u8>,
     /// The prompt ends a user's turn, not a tool step.
@@ -146,7 +151,7 @@ impl Slot {
         if self.marks.last().is_some_and(|m| m.rows() == cursor) {
             return Ok(());
         }
-        let turn = !self.cuts.is_empty() || self.turn;
+        let turn = cursor != self.near && (!self.cuts.is_empty() || self.turn);
         let mark = self.cache()?.mark(turn)?;
         self.thin(MARKS - 1);
         self.marks.push(mark);
@@ -302,6 +307,7 @@ impl Conversations {
                     journal: journal(),
                     marks: Vec::new(),
                     cuts: Vec::new(),
+                    near: 0,
                     want: Vec::new(),
                     turn: false,
                     busy: false,
@@ -514,10 +520,19 @@ impl Conversations {
         if cuts.len() > MARKS - 2 {
             cuts.drain(1..cuts.len() - (MARKS - 3));
         }
+        // A client may add to its last message and send it again. Another cut
+        // costs a window, so only a long part without one gets it.
+        let last = cuts.last().copied().unwrap_or(cached);
+        let mut near = 0;
+        if limit - last > FAR {
+            near = whole_groups(want, vec![limit], cached, limit).pop().unwrap_or(0);
+            cuts.extend((near > last + EMITTED).then_some(near));
+        }
         cuts.push(limit);
         self.clock += 1;
         let slot = &mut self.slots[dest];
         slot.cuts = cuts;
+        slot.near = near;
         slot.want = want.to_vec();
         if let Some(journal) = &mut slot.journal {
             if let Err(error) = journal.reserve(&self.plan, want, cached) {
