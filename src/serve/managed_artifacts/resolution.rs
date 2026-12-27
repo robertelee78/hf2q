@@ -1267,14 +1267,23 @@ fn resolve_repository_core_with_sources(
                 None
             }
         };
+        let progress_filename = display_filename(Path::new(&artifact.filename));
         let candidate = if text_destination_exact {
+            restore_hub_table(&artifact, &mut |update| {
+                progress(StartupEvent::HostedDownloadProgress {
+                    filename: progress_filename.clone(),
+                    completed_bytes: update.completed_bytes,
+                    total_bytes: update.total_bytes,
+                    estimate: update.estimate,
+                    elapsed_ms: update.elapsed_ms,
+                });
+            })?;
             bind_hosted_destination(&destination, &artifact, "existing_destination")?
         } else {
             progress(StartupEvent::HostedDownload {
-                filename: display_filename(Path::new(&artifact.filename)),
+                filename: progress_filename.clone(),
                 bytes: artifact.bytes,
             });
-            let progress_filename = display_filename(Path::new(&artifact.filename));
             let cached = download_hub_gguf_with_progress(&artifact, &mut |update| {
                 progress(StartupEvent::HostedDownloadProgress {
                     filename: progress_filename.clone(),

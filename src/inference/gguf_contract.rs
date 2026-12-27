@@ -165,8 +165,8 @@ pub(crate) fn not_a_model(gguf: &GgufFile) -> Option<&'static str> {
     if any(|name| name.starts_with("v.") || name.starts_with("mm.")) {
         return Some("this is a vision projector, not a model; serve its text model and name this file with --mmproj");
     }
-    (names.len() == 1 && has(super::gguf_storage::ENGRAM_TENSOR))
-        .then_some("this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model")
+    let table = gguf.tensor_info(super::gguf_storage::ENGRAM_TENSOR)?;
+    (names.len() == 1).then(|| super::gguf_storage::only_a_table(table.shape.last().copied().unwrap_or(0)))
 }
 
 /// Every tensor lies inside its file. Damage inside a tensor shows only when

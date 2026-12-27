@@ -83,7 +83,7 @@ use crate::input::hf_download::{
     check_hub_artifact_destination, check_hub_artifact_pair_plan_from_state,
     check_hub_artifact_plan, check_local_artifact_pair_plan_with_authorities,
     check_local_text_hosted_projector_plan_with_authorities, download_hub_companion_with_progress,
-    download_hub_gguf_with_progress, hf_hub_cache_dir, managed_hub_cache_link_is_expected_dangling,
+    download_hub_gguf_with_progress, restore_hub_table, hf_hub_cache_dir, managed_hub_cache_link_is_expected_dangling,
     resolve_hub_gguf_catalog, resolve_hub_gguf_catalog_within, retain_managed_hub_cache_link, retain_managed_hub_cache_link_in,
     cached_gguf_catalog, gguf_set, prepare_native_planning_source, resolve_model_reference,
     validate_hub_gguf_header_compatibility, validate_retained_local_hub_gguf_compatibility,
@@ -356,10 +356,13 @@ fn run_before_manual_hosted_projector_fallback() {}
 fn validate_retained_local_runtime_tensor_layout(
     retained: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<()> {
-    let gguf = crate::inference::gguf_storage::prepare(mlx_native::gguf::GgufFile::from_file(
-        retained.try_clone()?,
-    )?)?;
-    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
+    use crate::inference::gguf_storage;
+    let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
+    let gguf = gguf_storage::prepare(match retained.canonical_path_for_identity()? {
+        Some(path) => gguf_storage::join_local_engram(gguf, &path)?,
+        None => gguf,
+    })?;
+    // Complete by its contents: a shard of an ordinary set lacks tensors.
     crate::inference::gguf_contract::check(&gguf)?;
     if !retained.is_stable()? {
         bail!("local GGUF changed during runtime layout admission");
@@ -829,7 +832,6 @@ fn retained_text_projector_contract(
     authority: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<(bool, Option<String>)> {
     let gguf = mlx_native::gguf::GgufFile::from_file(authority.try_clone()?)?;
-    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     let required = text_gguf_requires_projector(&gguf);
     let expected =
         crate::core::provenance::projector_sha256(&gguf).map_err(|error| anyhow!(error))?;

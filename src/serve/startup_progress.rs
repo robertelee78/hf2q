@@ -845,7 +845,7 @@ pub(crate) fn download_status_text(estimate: &TransferEstimate) -> String {
         },
         TransferState::Buffering => {
             let mut text = format!(
-                "buffering: nothing written for {idle} while the network is busy; Xet writes chunks after reconstruction"
+                "buffering: nothing written for {idle}; what arrives waits in memory for a missing piece"
             );
             if let (Some(rate), Some(eta)) = (rate, eta) {
                 text.push_str(&format!("; avg {rate}, {eta}"));

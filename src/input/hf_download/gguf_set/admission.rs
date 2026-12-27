@@ -4,8 +4,9 @@
 use std::os::unix::fs::FileExt;
 
 use super::super::{
-    cached_pinned_file, ensure_sparse_planning_file, fetch_authenticated_file_range,
-    gguf_probe::split, AuthenticatedHubFile, DownloadError,
+    cached_pinned_file, check_artifact_disk_preflight, ensure_sparse_planning_file,
+    fetch_authenticated_file_range, gguf_probe::split, missing_files, resolve_hf_cache_dir,
+    AuthenticatedHubFile, DownloadError,
 };
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
 use crate::inference::{gguf_contract, gguf_storage, vision::beside};
@@ -161,8 +162,8 @@ pub(in crate::input::hf_download) fn not_a_model(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("part.gguf");
     sparse(&path, file.bytes, &header(file)?)?;
-    if gguf_storage::holds_only_engram(&path) {
-        return Ok(Some("this holds only the Engram table of a DeepSeek V4.1 model"));
+    if let Some([_, width]) = gguf_storage::lone_table(&path) {
+        return Ok(Some(gguf_storage::only_a_table(width)));
     }
     // One shard of a set, under whatever name, does not open alone. It says
     // nothing about the set, so it stays on offer as unverified.
@@ -232,6 +233,8 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     let first = directory.path().join(leaf(&set.members[0]));
     let (merged, table) = join_hosted_engram(
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
+        missing_files(&set.repository, &set.revision, set.members.iter().map(SetMember::parts)),
+        directory.path(),
     )?;
     gguf_contract::validate_hosted(&merged)?;
     let resident_bytes = gguf_storage::body_bytes(&merged).ok();
@@ -240,26 +243,39 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
-/// publishes as a file of its own, chosen as the loader chooses. Contents
-/// decide; the size only skips files that cannot hold the table's rows.
+/// publishes as a file of its own, chosen as the loader chooses: the nearest,
+/// and there the largest that the disk has room for beside the `missing` bytes
+/// of the model. Contents decide what is a table; the size only skips files
+/// that cannot hold its rows. The table's header lies in `directory`, which
+/// must outlive every check of the model.
 pub(in crate::input::hf_download) fn join_hosted_engram(
-    gguf: GgufFile, repository: &str, revision: &str, model: &str,
+    gguf: GgufFile, repository: &str, revision: &str, model: &str, missing: u64,
+    directory: &std::path::Path,
 ) -> Result<(GgufFile, Option<SetMember>)> {
     if !gguf_storage::lacks_engram(&gguf) {
         return Ok((gguf_storage::prepare(gguf)?, None));
     }
-    let directory = tempfile::tempdir()?;
     let mut damaged = None;
-    for (index, candidate) in super::super::large_files(repository, revision, model)?.into_iter().enumerate() {
-        // Like the loader, pass over a file that cannot be read.
-        let bytes = match readable_header(&AuthenticatedHubFile {
+    let mut near: Vec<(String, u64, std::path::PathBuf)> = Vec::new();
+    let mut found = Vec::new();
+    let least = gguf_storage::least_table_bytes(&gguf);
+    for (index, candidate) in super::super::large_files(repository, revision, model, least)?.into_iter().enumerate() {
+        let distance = |name: &str| gguf_storage::table_distance(model, name);
+        if near.first().is_some_and(|(name, ..)| distance(name) != distance(&candidate.filename)) {
+            break;
+        }
+        let file = AuthenticatedHubFile {
             repository,
             revision,
             filename: &candidate.filename,
             bytes: candidate.bytes,
             sha256: &candidate.sha256,
             kind: "GGUF",
-        }) {
+        };
+        // The tensor count rules out every model for sixteen bytes. Like the
+        // loader, pass over a file that cannot be read.
+        let one_tensor = fetch(&file, 0, 16).map(|head| head[8..] == 1u64.to_le_bytes());
+        let bytes = match one_tensor.and_then(|one| if one { readable_header(&file) } else { Ok(Err(String::new())) }) {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(_)) => continue,
             // A damaged local copy matters only if no other file is the table.
@@ -269,12 +285,35 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
             }
             Err(error) => return Err(error),
         };
-        let path = directory.path().join(format!("{index}.gguf"));
+        let path = directory.join(format!("table-{index}.gguf"));
         sparse(&path, candidate.bytes, &bytes)?;
-        if gguf_storage::holds_only_engram(&path) {
-            let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
-            return Ok((gguf_storage::prepare(gguf)?, Some(candidate)));
+        if gguf_storage::fits(&gguf, &path) {
+            near.push((candidate.filename.clone(), candidate.bytes, path));
+            found.push(candidate);
         }
+    }
+    if !near.is_empty() {
+        let cache = resolve_hf_cache_dir();
+        let room = |table: &SetMember| {
+            let table = missing_files(repository, revision, [table.parts()]);
+            table == 0 || check_artifact_disk_preflight(repository, &cache, missing + table).is_ok()
+        };
+        // Without room for any, the transfer says what the smallest needs.
+        let best = found.iter().position(room).unwrap_or(found.len() - 1);
+        if near.len() > 1 {
+            for (table, (_, _, path)) in found.iter().zip(&near) {
+                let file = AuthenticatedHubFile {
+                    repository, revision, filename: &table.filename, bytes: table.bytes, sha256: &table.sha256, kind: "GGUF",
+                };
+                let out = std::fs::OpenOptions::new().write(true).open(path)?;
+                for range in gguf_storage::sampled_ranges(path).unwrap_or_default() {
+                    out.write_all_at(&fetch(&file, range.start, range.end)?, range.start)?;
+                }
+            }
+            gguf_storage::settle(&near, best)?;
+        }
+        let gguf = gguf.with_detached_tensor(&near[best].2, gguf_storage::ENGRAM_TENSOR)?;
+        return Ok((gguf_storage::prepare(gguf)?, Some(found.swap_remove(best))));
     }
     if let Some(error) = damaged {
         return Err(error);
@@ -290,7 +329,8 @@ pub(in crate::input::hf_download) fn single_table(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("model.gguf");
     sparse(&path, file.bytes, &bytes)?;
-    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision, file.filename)?.1)
+    let missing = missing_files(file.repository, file.revision, [(file.filename, file.bytes, file.sha256)]);
+    Ok(join_hosted_engram(gguf_storage::part_or_whole(&path)?, file.repository, file.revision, file.filename, missing, directory.path())?.1)
 }
 
 pub(super) struct Admitted {
