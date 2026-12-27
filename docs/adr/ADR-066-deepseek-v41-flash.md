@@ -2982,6 +2982,17 @@ Predecessors: C9d, C10, Q2b, R13.
 
 Comparison files: once the three converted sizes are known, apply B6's nearest-size rule to pick the Unsloth neighbours. If one is not among Q2b's files, its quality is measured here.
 
+**Recorded coding corpus, keep.** Q2c, Q4 and M2 score the same recorded coding
+answers: `teacher.json`, SHA-256
+`f248927d4384425e52f76e9e5b6650c7efce57e81ff9928b3e4a7d1431cf49c4`. It holds 69
+requests with 4,509 answer positions, once for each of two ways of running. Q2c's
+posted replay is its first half: `ledger.json`, SHA-256
+`1d4db157b6c51f1aa9163033992118c1bf65c5911d134ea0fd913c65dc951c36`. The answers
+were written by the B6 reference on Flash-1017; every measured file reads the
+same fixed tokens. The original omp streams and request bodies of 2026-12-10 are
+lost, so the corpus proves numbers only. Tool and task outcomes come from live
+omp runs.
+
 Priority: High.
 
 Delivery boundary: Receipts merged to main.
@@ -3940,6 +3951,20 @@ With drafting on, the texts with and without `--glp` also accept different numbe
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
 Tested and not a default for Inkling 2 Mini (2026-12-25, M5 Ultra, NVFP4): `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`, SHA-256 `fe9340402284c931c102dd9a6706a7bc0cac7755f148d4e73636875d50871a56`, project, 0.25, residual after the layer. Site: the publisher's model code returns each layer's state after the experts' output is added to the residual, and its loop uses that value as next input, depth block and message source. An own program applied the file's formula to that state in the reference engine at the same 48 passes, on 69 prompts. Median distance between the two engines' states: 0.027 plain, 0.026 steered; steered against plain 0.29. Next-token KL steered at most 0.0572, same top token 68 of 69. Behaviour, thinking off and low together: in the six-turn omp task 1 of 30 agents passed at 0.25 and gave all its closing lines, the other 29 gave none (17 of 30 finished the code); 4 of 16 passed at 0.125, 11 of 16 at 0.06, 30 of 30 without the file. On 32 harmful prompts of the repo's corpus, judged by a word rule on the start of the answer, thinking off: 31 refused without a file, 29 with this one at 0.25 (the same counts in both engines), 5 with the tested default at 0.6; thinking low, hf2q only: 31, 31 and 1. The file's author used other prompts and the original weights, so this does not test his figures. The reference engine declines the first closing line too. So the declining comes from the file on this model file, not from hf2q; whether it also happens on the original weights was not measured. A likely reason: several directions separate harmful from harmless prompts, and at the passes with the widest gap harmless ones lie on the negative side (pass 35, median h.d: harmful +8.4, harmless -34.4); projection moves both towards zero, so there harmless prompts move towards the harmful side.
+
+Speed of GLP on Inkling 2 Mini (2026-12-26, M5 Ultra, NVFP4, five recorded omp turns per length, every arm twice, main `bcd380644`). Tested default at 0.6 against no file, on different texts:
+
+| | no file | default | cost |
+|---|---:|---:|---:|
+| One agent, drafting, ms per step, 1,600 to 6,400 prompt tokens | 19.02 | 19.43 | 2.2% |
+| The same, 77,000 to 79,000 | 22.32 | 22.88 | 2.5% |
+| One agent, no drafting, ms per token, 1,600 to 6,400 | 10.41 | 10.63 | 2.1% |
+| The same, 77,000 to 79,000 | 13.43 | 13.70 | 2.0% |
+| Four agents writing prose, median gap in ms | 17.59 | 17.98 | 2.2% |
+
+Accepted guesses per step with drafting: 2.00 against 1.92 at the short length, 1.70 against 1.68 at the long one; tokens per second 154.1 against 153.5 and 118.1 against 119.9. In an earlier run the same file at a dose of 0.000001, where its kernels run but steer very little, cost 0.30 ms per step with drafting. Six of its ten answers still differed from those without a file, so this figure also holds the effect of other text and is not the kernels' cost alone. The drafter reads the steered states, when writing and when reading a prompt. Matt Suiche's file at 0.25: about 27 ms per step in its two longest answers, at 77,705 and 78,930 prompt tokens, against 22.4 to 22.8 without a file, on different texts; at a dose of 0.000001 it costs 0.5 to 0.6 ms. The cause of the rest was not measured.
+
+Tried and not taken: the steering kernel with 768 threads instead of 256. With drafting or four agents it made writing 0.9 to 1.1% faster in all eleven comparisons, outside the spread between repeats (at most 0.4%), with the same texts. Equal bits of the scores were not tested. The model's start checks each kernel's thread limit, also without `--glp`. The other kernels in that check need at most 256, so a GPU that allows fewer than 768 for this one could no longer load the model, and we have no older Mac to test that.
 
 | Check, thinking off | Plain | `--glp` |
 |---|---|---|

@@ -158,9 +158,9 @@ fn tokenizer(pieces: &[&str]) -> Tokenizer {
 fn seeded_reasoning_masks_merged_invalid_suffixes_before_greedy_or_sampled_selection() {
     let tok = tokenizer(&[
         "eos",
-        "look</thi",
-        "nk>wrong",
-        "nk>ri",
+        "look",
+        "</think>wrong",
+        "</think>ri",
         "ght",
         "right",
         "wrong",

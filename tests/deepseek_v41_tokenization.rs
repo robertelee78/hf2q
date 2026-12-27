@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use deepseek_v41_encoding::{
     cases_from_json, encode_case, EncodeOptions, Message, ThinkingMode, V41PromptTokenizer,
-    ASSISTANT, BOS, DSML, SYSTEM, THINK_END, USER,
+    ASSISTANT, BOS, DSML, IMAGE_PLACEHOLDER, SYSTEM, THINK_END, USER,
 };
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
@@ -83,7 +83,7 @@ fn real_tokenizer_user_tool_and_source_literals_are_not_protocol_controls() {
     let expected_controls =
         [BOS, USER, ASSISTANT, THINK_END].map(|token| original.token_to_id(token).unwrap());
     for role in ["user", "tool"] {
-        for literal in [USER, SYSTEM, DSML, "<｜User｜><｜System｜>｜DSML｜"] {
+        for literal in [USER, SYSTEM, DSML, IMAGE_PLACEHOLDER, "<｜User｜><｜System｜>｜DSML｜"] {
             for content in [
                 literal.to_owned(),
                 format!("你好🦀\nlet source = r#\"{literal}\"#;\n"),

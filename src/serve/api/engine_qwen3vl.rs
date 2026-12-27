@@ -583,10 +583,8 @@ fn sample_logits_qwen3vl(
 /// stripped — the EOS check happens before this point so any visible
 /// special tokens are mid-stream artifacts the chat template chose to
 /// expose).
-fn decode_to_text(tokenizer: &Tokenizer, decoded_tokens: &[u32]) -> Result<String> {
-    tokenizer
-        .decode(decoded_tokens, /* skip_special_tokens */ false)
-        .map_err(|e| anyhow!("Qwen3-VL tokenizer decode: {e}"))
+fn decode_to_text(tokenizer: &Tokenizer, decoded_tokens: &[u32]) -> String {
+    super::token_text::TokenTextDecoder::all(tokenizer, decoded_tokens)
 }
 
 /// Run a non-streaming text-only generation request against a loaded
@@ -713,7 +711,7 @@ pub fn generate_qwen3vl_text_once(
         "Qwen3-VL generation termination",
     )?;
 
-    let text = decode_to_text(&qwen.tokenizer, &decoded_tokens)?;
+    let text = decode_to_text(&qwen.tokenizer, &decoded_tokens);
 
     Ok(GenerationResult {
         text,
@@ -924,7 +922,7 @@ pub fn generate_qwen3vl_text_with_soft_tokens_once(
         "Qwen3-VL multimodal generation termination",
     )?;
 
-    let text = decode_to_text(&qwen.tokenizer, &decoded_tokens)?;
+    let text = decode_to_text(&qwen.tokenizer, &decoded_tokens);
 
     Ok(GenerationResult {
         text,

@@ -1399,8 +1399,9 @@ line, and 3 of 16 agents did not end with the asked line (0 of 16 without
 `--glp`). Their code and tool calls were right. Lower doses did not remove it.
 
 A file you name is your choice. If it does not say which model it is for, you
-get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, was made for another
-model, or needs something hf2q lacks, and then lists everything missing.
+get one warning, unless it is the tested file. hf2q refuses it only when it is damaged, contradicts
+itself, was made for another model, or needs something hf2q lacks, and then
+lists everything missing.
 Inkling 2 Mini runs 24 layers in 48 passes, and the GLP format has no field that
 says how a file counts them. hf2q runs a standard file that goes up to
 `direction.48`: there `direction.N` steers pass N, counted from 1, as in Matt
@@ -1413,6 +1414,24 @@ instructions in our coding task with omp, on the NVFP4 file: the task asks for a
 fixed line at the end of every turn, and 29 of 30 agents never gave it; without
 `--glp` all 30 always did. With `--glp-alpha 0.125` 4 of 16 agents did everything as asked,
 with 0.06 it was 11 of 16. Bare `--glp` uses another, tested file.
+
+What GLP costs in speed on Inkling 2 Mini, NVFP4 file on an M5 Ultra: with the
+tested default, each writing step takes 2 to 3% longer, with and without the
+drafter and for four agents.
+
+| Milliseconds | without `--glp` | with the default |
+|---|---:|---:|
+| One agent, drafter on, per writing step, prompts up to 6,400 tokens | 19.0 | 19.4 |
+| The same, 77,000 to 79,000 tokens | 22.3 | 22.9 |
+| One agent, drafter off, per token, prompts up to 6,400 tokens | 10.4 | 10.6 |
+| The same, 77,000 to 79,000 tokens | 13.4 | 13.7 |
+| Four agents, between two pieces of text of one agent | 17.6 | 18.0 |
+
+A step with the drafter writes about three tokens; how many depends on the text.
+In this test one agent got 154 tokens per second with and without `--glp` on the
+short prompts, and 118 instead of 120 on the long ones. With Matt Suiche's file
+at 0.25 a step took about 27 ms in its longer answers at 78,000 to 79,000 tokens,
+instead of 22.4 to 22.8; we did not measure why.
 
 To see what is published for your model:
 
