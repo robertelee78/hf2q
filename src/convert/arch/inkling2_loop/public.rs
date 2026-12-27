@@ -422,7 +422,9 @@ fn importance(path: &Path, entries: &[plan::Entry<'_>], fields: &mut Metadata) -
     let mut renamed = AccumulatorRegistry::new();
     for (name, bank) in data.loaded.registry.iter() {
         let mut bank = bank.clone();
-        bank.name = public_tensor_name(name);
+        if !entries.iter().any(|entry| entry.name == name) {
+            bank.name = public_tensor_name(name);
+        }
         renamed.insert_completed(bank)?;
     }
     data.loaded.registry = renamed;
@@ -443,7 +445,7 @@ fn importance(path: &Path, entries: &[plan::Entry<'_>], fields: &mut Metadata) -
             weights.insert(entry.name.clone(), bank.importance());
         }
     }
-    if weights.is_empty() {
+    if users == 0 {
         eprintln!("hf2q convert: the imatrix changes nothing, because this type does not use one");
     } else {
         eprintln!(

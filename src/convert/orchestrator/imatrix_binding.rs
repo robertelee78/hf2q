@@ -77,6 +77,18 @@ impl ConvertOrchestrator {
                 }
             }
         }
+        if let Some(s) = segments.iter().find(|s| {
+            data.loaded.registry.get(&s.target_tensor).is_some()
+                && data.loaded.registry.get(&s.source_tensor).is_some()
+        }) {
+            return Err(crate::quantize::imatrix::ImatrixError::Parse {
+                detail: format!(
+                    "the imatrix has weights for {} and also for its part {}",
+                    s.target_tensor, s.source_tensor
+                ),
+            }
+            .into());
+        }
         receipt.bindings.clear();
         for (name, acc) in data.loaded.registry.iter() {
             let (tensor_idx, first_row, rows, member) =
@@ -226,16 +238,24 @@ impl<W: Write + Seek> StreamingWriter<W> {
             Vec::with_capacity(p.ggml_type.row_size(p.n_per_row) * (values.len() / p.n_per_row));
         let mut position = element_offset;
         while position < end {
-            let segment = segment_at(position).ok_or_else(|| {
-                OrchestratorError::StreamProtocol("uncalibrated gap in concatenated table".into())
-            })?;
-            let count = (segment.end_element - position).min(end - position);
+            // A table without weights of its own is encoded without any.
+            let segment = segment_at(position);
+            let until = segment.map_or_else(
+                || {
+                    let next = self.imatrix_segments.iter().find(|s| {
+                        s.tensor_idx == tensor_idx && s.first_element > position
+                    });
+                    next.map_or(end, |s| s.first_element)
+                },
+                |s| s.end_element,
+            );
+            let count = until.min(end) - position;
             let offset = position - element_offset;
             let (payload, roundtrip) = encode_planned_tensor_payload(
                 p,
                 &values[offset..offset + count],
                 position,
-                Some(&segment.weights),
+                segment.map(|s| s.weights.as_slice()),
             )?;
             debug_assert!(roundtrip.is_none());
             output.extend_from_slice(&payload);

@@ -268,12 +268,13 @@ fn shape_to_n_per_row_and_n_mat(shape: &[usize]) -> (usize, usize) {
         // shape is [n_mat, n_per_row] after the reader's reverse.
         [n_mat, n_per_row] => (*n_per_row, *n_mat),
         [n_per_row] => (*n_per_row, 1),
-        _ => (shape.iter().product(), 1),
+        _ => unreachable!("checked_shape admits one or two dimensions"),
     }
 }
 
 fn checked_shape(shape: &[usize]) -> Result<(usize, usize), ImatrixError> {
     if shape.is_empty()
+        || shape.len() > 2
         || shape.contains(&0)
         || shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b)).is_none()
     {
