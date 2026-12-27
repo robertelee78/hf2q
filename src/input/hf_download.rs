@@ -1709,15 +1709,6 @@ fn validate_probed_gguf_header(
             ),
         });
     }
-    if header.token_embedding_type.is_none() || !header.has_output_norm || !header.has_block_tensor
-    {
-        return Err(DownloadError::IncompatibleHostedGguf {
-            reason: format!(
-                "selected GGUF {} is missing a required token embedding, output norm, or block-0 tensor sentinel",
-                artifact.filename
-            ),
-        });
-    }
     Ok(())
 }
 
@@ -5083,30 +5074,12 @@ pub(crate) mod tests {
             selectable: true,
             unavailable_reason: None,
         };
-        let missing = gguf_probe::ProbedGgufHeader {
-            architecture: "qwen35".into(),
-            requires_projector: false,
-            file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
-            tensor_count: 1,
-            tensor_data_offset: 256,
-            token_embedding_type: None,
-            has_output_norm: false,
-            has_block_tensor: false,
-        };
-        assert!(matches!(
-            validate_probed_gguf_header(&missing, &artifact),
-            Err(DownloadError::IncompatibleHostedGguf { .. })
-        ));
-
         let mut deepseek = gguf_probe::ProbedGgufHeader {
             architecture: "deepseek4".into(),
             requires_projector: false,
             file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
             tensor_count: 3,
             tensor_data_offset: 256,
-            token_embedding_type: Some(12),
-            has_output_norm: true,
-            has_block_tensor: true,
         };
         // Neither the label nor the publisher decides; the tensors do.
         for (architecture, file_type) in [
