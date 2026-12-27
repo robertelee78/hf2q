@@ -33,6 +33,8 @@ const INNER: usize = 4 * WIDTH;
 const NEAR: usize = 1024;
 /// Parts of a long attention, as in the shader.
 const PARTS: usize = 128;
+/// Query heads that share one read of a kept key or value, as in the shader.
+const SHARE: usize = 6;
 
 const KERNELS: [(&str, u64); 11] = [
     ("inkling_draft_mix", 256),
@@ -302,7 +304,8 @@ impl Drafter {
                 scratch,
                 &this.mixed,
             ];
-            this.run(e, Kernel::Attention, &keys, &buffers, [24, BLOCK, parts]);
+            let groups = [8, 3 * BLOCK / SHARE, parts];
+            this.run(e, Kernel::Attention, &keys, &buffers, groups);
             e.memory_barrier();
             if parts > 1 {
                 this.run(
