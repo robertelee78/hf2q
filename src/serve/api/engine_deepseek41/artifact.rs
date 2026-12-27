@@ -317,8 +317,13 @@ impl Prepared {
                 "memory" => "a smaller quantization".to_owned(),
                 _ => format!("a larger {limit}"),
             };
+            let own = if shape.slots < want.slots && !want.context_set && self.graft.is_none() {
+                format!("--max-slots {} keeps {0} conversations if a shorter context fits", want.slots)
+            } else {
+                "--ctx and --max-slots set your own values".to_owned()
+            };
             format!(
-                "to fit in {limit} this model runs with {}{}; {more} allows more, and --ctx and --max-slots set your own values",
+                "to fit in {limit} this model runs with {}{}; {more} allows more, and {own}",
                 lowered.join(" and "),
                 if shape.context < 32_768 { ", too short for most coding agents" } else { "" }
             )
