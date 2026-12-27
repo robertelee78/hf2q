@@ -264,20 +264,25 @@ mod tests {
 
 #[cfg(test)]
 impl Flash1017 {
-    pub(crate) fn teacher_window(&mut self, tokens: &[u32], draft: &Draft) -> Result<()> {
+    pub(crate) fn teacher_window(&mut self, tokens: &[u32], draft: Option<&Draft>) -> Result<()> {
         ensure!(
-            tokens.len() == WINDOW && self.served.is_some(),
+            tokens.len() == WINDOW
+                && self.served.is_some()
+                && self.identity.has_draft() == draft.is_some(),
             "invalid teacher window"
         );
-        let taps = MainTaps::allocate(self, WINDOW)?;
+        let taps = draft.map(|_| MainTaps::allocate(self, WINDOW)).transpose()?;
         self.forward_inner(
             tokens,
             &[],
-            Some(&taps),
+            taps.as_ref(),
             Step::Slice,
             None,
             &mut PromptScratch::default(),
         )?;
-        draft.capture(self, &taps, 0..WINDOW)
+        if let (Some(draft), Some(taps)) = (draft, taps) {
+            draft.capture(self, &taps, 0..WINDOW)?;
+        }
+        Ok(())
     }
 }
