@@ -86,8 +86,8 @@ static inline float added(float x, float scale, float branch) {
 }
 
 // Normalize one stream of one row: eight values per thread in 256 threads. The
-// order of the sum and the products is fixed, so that the row is the same as
-// from q4_streams after separate steering.
+// order of the sum and the products is fixed. q4_streams leaves it to the
+// compiler, so the two can round a row differently.
 static inline void normalize_stream(thread const float *v, device const float *w, device float *norm, uint at, uint cut,
                                     threadgroup float *cells, device atomic_uint *broken, uint row, uint tid) {
     #pragma METAL fp math_mode(safe)
