@@ -1,0 +1,24 @@
+# Temporary, never merged: does macOS 26 load the kernels of v0.1.39, and the same kernels built as Metal 4.0?
+name: probe-metal-macos26
+on: { push: { branches: [probe/metal-macos26] } }
+permissions: { contents: read }
+jobs:
+  load:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { persist-credentials: false }
+      - run: swiftc -O scripts/metal_library/load.swift -o load
+      - name: v0.1.39 as released (expected to be refused)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release view v0.1.39 --json assets --jq '.assets[].name'
+          gh release download v0.1.39 -p hf2q-aarch64-apple-darwin -O hf2q
+          python3 scripts/metal_library/check.py hf2q v0139.metallib || true
+          ./load v0139.metallib && echo "UNEXPECTED: it loads" || echo "exit code $?"
+      - name: fixed library
+        run: |
+          python3 -c "import lzma;open('lib40.metallib','wb').write(lzma.open('lib40.metallib.xz').read())"
+          shasum -a 256 lib40.metallib
+          ./load lib40.metallib
