@@ -183,9 +183,16 @@ impl Target<'_> {
     }
 
     /// The conversation is over: give its memory back, but for one step. If
-    /// the next one needs as much for its `rows`, it takes the memory over.
+    /// the next one needs as much for its `rows`, it takes the memory over,
+    /// unless a drafter that was switched off holds some, which nobody needs.
     pub(super) fn give_back(&mut self, rows: usize) -> Result<()> {
-        let keep = self.steps(rows.max(1));
+        let unused = |memory: &draft::Memory| !memory.active && memory.long.rows > STEP;
+        let rows = if self.memory.as_ref().is_some_and(unused) {
+            1
+        } else {
+            rows.max(1)
+        };
+        let keep = self.steps(rows);
         self.replant(true, |room, d| {
             if room.rows > keep {
                 match Room::new(d, room.full, room.shape) {
