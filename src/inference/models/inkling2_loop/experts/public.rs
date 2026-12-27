@@ -26,6 +26,9 @@ use mlx_native::{
 const SHADER: &str = concat!(include_str!("public.metal"), include_str!("step.metal"));
 /// Rows that take the two joined NVFP4 launches; more are a prompt's.
 const STEP_ROWS: usize = 8;
+/// The most rows of a lane. Admission gives more than 4,096 only to files
+/// whose experts are NVFP4, which `tile` reads.
+const ROWS: u32 = 8192;
 
 fn scalar(kind: GgmlType) -> Option<DType> {
     match kind {
@@ -567,7 +570,13 @@ pub(super) fn kind(dtype: DType) -> Result<u32> {
 }
 
 fn rows(stride: u32, valid: &[u32]) -> Result<usize> {
-    mlx_native::ops::inkling_expert::Batch::new(stride, valid)?;
+    ensure!(
+        (1..=4).contains(&valid.len())
+            && (1..=ROWS).contains(&stride)
+            && valid.iter().all(|&n| n <= stride)
+            && valid.iter().any(|&n| n > 0),
+        "invalid public MoE lanes"
+    );
     Ok(stride as usize * valid.len())
 }
 

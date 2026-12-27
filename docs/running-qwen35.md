@@ -43,7 +43,7 @@ conventional layout (matching ADR-012 conversion output and the local apex
 checkpoint) is:
 
 ```
-/opt/hf2q/models/<model-name>/
+/path/to/<model-name>/
 ├── <model-name>.gguf            # the weights + GGUF metadata
 ├── tokenizer.json               # HF-style tokenizer (preferred)
 ├── config.json                  # HF source config (sidecar; not required for inference)
@@ -59,10 +59,10 @@ the `.gguf`, falling back to GGUF-embedded vocabulary if the sidecar is
 absent. The `--tokenizer <PATH>` and `--config <PATH>` flags override the
 defaults.
 
-The local apex MoE is at:
+The examples below use this apex MoE:
 
 ```
-/opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/
+/path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/
 └── qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf  (25 GB)
 ```
 
@@ -72,7 +72,7 @@ The local apex MoE is at:
 
 ```bash
 hf2q generate \
-  --model /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf \
+  --model /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf \
   --prompt "Explain the difference between latency and throughput." \
   --max-tokens 256 \
   --temperature 0
@@ -99,7 +99,7 @@ match-or-beat target for the bench gate; sampling adds a per-step
 
 ```bash
 scripts/sourdough_qwen35.sh \
-  /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf
+  /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf
 ```
 
 Runs hf2q and llama-cli on the fixed prompt in
@@ -120,7 +120,7 @@ tool invocation failure.
 
 ```bash
 scripts/qwen35_bench.sh \
-  /opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf
+  /path/to/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex.gguf
 ```
 
 Runs both `llama-bench` and `hf2q generate --benchmark` across a matrix of

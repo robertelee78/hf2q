@@ -1162,7 +1162,7 @@ Do not change the cold chunk widths to manufacture a cache hit.
 below as admission rules, which remain the measurements behind it).** `hf2q info`
 and the loader share one calculation, for any file with the Flash-1214 shape.
 The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
-`Apple M5` family) and an available Metal tensor API (macOS 26 or later);
+`Apple M5` family) and an available Metal tensor API (macOS 26.2 or later);
 otherwise the plain graph runs with portable kernels. Memory size and the exact
 chip do not select a route. A chip other than the M5 Ultra is announced as
 untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,

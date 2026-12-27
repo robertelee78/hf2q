@@ -90,16 +90,16 @@
 #      path is wired and proven.
 #
 # Usage:
-#   scripts/serve_qwen36_opencode.sh            # foreground (default)
-#   PORT=8082 scripts/serve_qwen36_opencode.sh  # override port
+#   MODEL=file.gguf scripts/serve_qwen36_opencode.sh            # foreground (default)
+#   MODEL=file.gguf PORT=8082 scripts/serve_qwen36_opencode.sh  # override port
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/hf2q_process_guard.sh"
 source "$SCRIPT_DIR/hf2q_dflash2_launcher_check.sh"
 
-MODEL="${MODEL:-/opt/hf2q/models/qwen3.6/APEX-Q5_K_M.gguf}"
-MMPROJ="${MMPROJ:-/opt/hf2q/models/qwen3.6/mmproj-qwen36-F16.gguf}"
+[[ -n "${MODEL:-}" ]] || { echo "MODEL is not set: MODEL=/path/to/file.gguf scripts/serve_qwen36_opencode.sh" >&2; exit 3; }
+MMPROJ="${MMPROJ:-}"
 VISION_MODE="${VISION_MODE:-auto}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8081}"
@@ -183,7 +183,7 @@ case "$VISION_MODE" in
         ;;
     required)
         [[ -f "$MMPROJ" ]] || {
-            echo "vision projector required but not found: $MMPROJ" >&2
+            echo "vision projector required but not found: ${MMPROJ:-MMPROJ is not set}" >&2
             exit 3
         }
         MMPROJ_ARGS=(--mmproj "$MMPROJ")
@@ -191,8 +191,10 @@ case "$VISION_MODE" in
     auto)
         if [[ -f "$MMPROJ" ]]; then
             MMPROJ_ARGS=(--mmproj "$MMPROJ")
+        elif [[ -n "$MMPROJ" ]]; then
+            echo "vision projector not found: $MMPROJ; starting without pictures" >&2
         else
-            echo "vision projector not found at $MMPROJ; starting text-only (set MMPROJ to the converted projector path)" >&2
+            echo "MMPROJ is not set; starting without pictures" >&2
         fi
         ;;
 esac

@@ -18,7 +18,8 @@
 # Outputs a table summarising mean + tok/s + accept-rate per config.
 #
 # Usage:
-#   scripts/adr034_workload_bench.sh [gguf_path]
+#   HF2Q_DFLASH_DRAFTER_PATH=/path/to/drafter-folder \
+#     scripts/adr034_workload_bench.sh [gguf_path]
 #
 # Default GGUF: models/Qwen3.6-27B-MTP-GGUF/Qwen3.6-27B-Q8_0-mtp.gguf
 #
@@ -38,6 +39,10 @@ HF2Q="${HF2Q:-./target/release/hf2q}"
 
 if [[ ! -f "$GGUF" ]]; then
     echo "fatal: GGUF not found at $GGUF" >&2
+    exit 2
+fi
+if [[ -z "${HF2Q_DFLASH_DRAFTER_PATH:-}" ]]; then
+    echo "fatal: set HF2Q_DFLASH_DRAFTER_PATH=/path/to/drafter-folder for the DFlash runs" >&2
     exit 2
 fi
 if [[ ! -x "$HF2Q" ]]; then

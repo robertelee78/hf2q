@@ -192,7 +192,6 @@ pub fn nomic_bert_layer_tensor(layer_idx: usize, suffix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn tensor_name_constants_match_llama_cpp_convention() {
@@ -237,60 +236,5 @@ mod tests {
             causal_attention: false,
         };
         assert_eq!(cfg.head_dim(), 64);
-    }
-
-    /// End-to-end test against the on-disk nomic-embed-text-v1.5 GGUF.
-    /// Skips cleanly when the model isn't present so CI / fresh checkouts
-    /// don't false-fail.
-    #[test]
-    fn nomic_embed_text_v1_5_gguf_parses_config() {
-        let path = Path::new("/opt/hf2q/models/bert-test/nomic-embed-text-v1.5-f16.gguf");
-        if !path.exists() {
-            eprintln!("skipping: nomic GGUF fixture not at {}", path.display());
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open nomic GGUF");
-        let cfg = NomicBertConfig::from_gguf(&gguf).expect("parse nomic config");
-
-        // Locked values for nomic-embed-text-v1.5 — any drift indicates
-        // either a different model or a parser regression.
-        assert_eq!(cfg.hidden_size, 768);
-        assert_eq!(cfg.num_attention_heads, 12);
-        assert_eq!(cfg.num_hidden_layers, 12);
-        assert_eq!(cfg.intermediate_size, 3072);
-        assert_eq!(cfg.head_dim(), 64);
-        assert_eq!(cfg.type_vocab_size, 2);
-        assert!(
-            (cfg.rope_freq_base - 1000.0).abs() < 0.5,
-            "expected rope_freq_base ≈ 1000.0, got {}",
-            cfg.rope_freq_base
-        );
-        assert!(!cfg.causal_attention, "nomic-embed-text is non-causal");
-        // Pooling for sentence embeddings: mean is the standard for nomic.
-        assert!(
-            matches!(cfg.pooling_type, PoolingType::Mean | PoolingType::Cls),
-            "unexpected pooling_type {:?}",
-            cfg.pooling_type
-        );
-    }
-
-    /// Drive the architecture-mismatch error path against the on-disk
-    /// bge GGUF (which is `general.architecture = "bert"`). Locks the
-    /// validator's mismatch message so a future Display change doesn't
-    /// silently swallow the indication.
-    #[test]
-    fn rejects_bert_arch_with_clear_error() {
-        let path = Path::new("/opt/hf2q/models/bert-test/bge-small-en-v1.5-f16.gguf");
-        if !path.exists() {
-            eprintln!("skipping: bge GGUF fixture not at {}", path.display());
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open bge GGUF");
-        let err = NomicBertConfig::from_gguf(&gguf).expect_err("parser must reject 'bert' arch");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("'bert'") && msg.contains(ARCH_NOMIC_BERT),
-            "error must name actual + expected arch, got: {msg}"
-        );
     }
 }

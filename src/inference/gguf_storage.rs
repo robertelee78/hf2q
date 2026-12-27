@@ -291,12 +291,35 @@ pub(crate) fn holds_only_engram(path: &Path) -> bool {
 /// One view of every publisher's layout: V4.1 shapes as the runtime names them
 /// and the Engram table kept off the GPU.
 pub(crate) fn prepare(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
+    plain_weights(&gguf)?;
     let gguf = if gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41) {
         restate_shapes(gguf)?
     } else {
         gguf
     };
     exclude_engram(split_joined_projections(gguf)?)
+}
+
+/// Some publishers store matrices rotated, and the runtime must rotate each
+/// input to match. The tensors look ordinary, so without this check the model
+/// would load and compute something else.
+pub(crate) fn plain_weights(gguf: &GgufFile) -> mlx_native::Result<()> {
+    if gguf.metadata("prism.hadamard.version").is_none() {
+        return Ok(());
+    }
+    let block = gguf
+        .metadata("prism.hadamard.block_size")
+        .and_then(|value| value.as_u32());
+    let signs = gguf
+        .metadata_string("prism.hadamard.sign_mode")
+        .unwrap_or("not given");
+    // Blocks of one value without signs change nothing.
+    if block == Some(1) && signs == "identity" {
+        return Ok(());
+    }
+    Err(mlx_native::MlxError::InvalidArgument(format!(
+        "the weights are stored rotated (prism.hadamard.*, sign mode {signs}), and hf2q cannot undo that yet; use a file of this model without the rotation"
+    )))
 }
 
 /// Some converters store two Qwen projections of the same input as one tensor:

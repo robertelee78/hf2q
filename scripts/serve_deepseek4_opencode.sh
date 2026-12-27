@@ -73,21 +73,20 @@
 # No external converter or inference runtime is used.
 #
 # Usage:
-#   scripts/serve_deepseek4_opencode.sh             # foreground (default)
-#   PORT=8090 scripts/serve_deepseek4_opencode.sh   # override port
-#   scripts/serve_deepseek4_opencode.sh --ctx 131072  # lower-memory preset
-#   scripts/serve_deepseek4_opencode.sh --ctx 1048576 # full trained window
-#   CHECK_ONLY=1 scripts/serve_deepseek4_opencode.sh        # preflight only
-#   MAX_SLOTS=8 scripts/serve_deepseek4_opencode.sh         # np8-like
+#   MODEL=file.gguf scripts/serve_deepseek4_opencode.sh             # foreground (default)
+#   MODEL=file.gguf PORT=8090 scripts/serve_deepseek4_opencode.sh   # override port
+#   MODEL=file.gguf scripts/serve_deepseek4_opencode.sh --ctx 131072  # lower-memory preset
+#   MODEL=file.gguf scripts/serve_deepseek4_opencode.sh --ctx 1048576 # full trained window
+#   MODEL=file.gguf CHECK_ONLY=1 scripts/serve_deepseek4_opencode.sh        # preflight only
+#   MODEL=file.gguf MAX_SLOTS=8 scripts/serve_deepseek4_opencode.sh         # np8-like
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/hf2q_process_guard.sh"
 
-# The default is the schema-v2, source-bound reproduction used by the strict
-# coherence/performance gate. Operators may still set MODEL to any explicitly
-# supported DeepSeek-V4 GGUF; serving is not restricted by producer identity.
-MODEL="${MODEL:-/opt/hf2q/models/deepseek4/DeepSeek-V4-Flash-0731-agentic-q2.gguf}"
+# MODEL is any supported DeepSeek-V4 GGUF; serving is not restricted by
+# producer identity.
+[[ -n "${MODEL:-}" ]] || { echo "MODEL is not set: MODEL=/path/to/file.gguf scripts/serve_deepseek4_opencode.sh" >&2; exit 3; }
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8081}"
 CONTEXT_TOKENS=262144

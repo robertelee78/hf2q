@@ -366,7 +366,7 @@ impl<'a> Frame<'a> {
         let Some(mut image) = self.layout.stage(t, quota)? else {
             return Ok(None);
         };
-        mac.read(file, &mut image.data)?;
+        mac.read(file, image.data_mut()?)?;
         // G2's inactive rollback root has no readers at this settled boundary.
         // Verify before swapping it with the *valid* predecessor journal.
         t.state.staging.resize(self.layout.journal / 2, 0);

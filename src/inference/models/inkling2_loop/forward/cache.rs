@@ -38,6 +38,13 @@ impl InputKey {
 pub(super) struct Pool {
     available: Cell<usize>,
     lease: Option<admission::Lease>,
+    /// Memory for the next saved positions, of those that ended or made ahead:
+    /// the first write to each new page costs more than the copy itself. At
+    /// most `SPARE`, and only what the grants of all lanes leave free.
+    spare: RefCell<Vec<recovery::Spare>>,
+    /// Bytes that saved positions use.
+    used: Cell<usize>,
+    grant: usize,
     /// Tile buffers that nobody reads with, for the next prompt. Admission
     /// counts one set for each lane, and the wider one once.
     pub(super) space: RefCell<Option<Box<tile::Space>>>,
@@ -45,7 +52,18 @@ pub(super) struct Pool {
 
 impl Pool {
     pub(super) fn new(lease: Option<admission::Lease>, lanes: usize) -> Rc<Self> {
+        let plan = lease.as_ref().map(|lease| &lease.report.plan);
+        // Beside the images each lane keeps the IDs of a retained and a pending
+        // prompt, 8 bytes a token, and what names their pictures: a stamp takes
+        // less than 32 bytes for each of its tokens.
+        let grant = plan.map_or(0, |plan| {
+            let names = 2 * (4 + 32) * plan.capacity as u64;
+            plan.checkpoint_bytes().saturating_sub(names)
+        });
         Rc::new(Self {
+            spare: RefCell::default(),
+            used: Cell::new(0),
+            grant: usize::try_from(grant).map_or(0, |grant| grant.saturating_mul(lanes)),
             // One more for the candidate from the disk of the lane at work.
             available: Cell::new(lanes * (1 + recovery::TRAIL) + 1),
             lease,

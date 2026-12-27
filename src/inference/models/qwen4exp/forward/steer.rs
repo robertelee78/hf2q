@@ -2,7 +2,7 @@
 //! route goes through `Run::layer`, which calls this at each hook point. The
 //! draft block has no steered layer: it only proposes, and the steered target
 //! decides.
-use super::block::{Run, Streams};
+use super::block::{Branch, Run, Streams};
 use super::gpu::{Size, SMALL};
 use super::*;
 use crate::inference::glp::{
@@ -49,7 +49,7 @@ impl Run<'_, '_, '_> {
     /// not speak of recurrent layers; steering their output too, since it is
     /// written to the streams in the same place, is hf2q's interpretation.
     pub fn steer_mixer(&mut self, layer: usize) -> Result<()> {
-        self.steer(layer, Hook::HcFoldPreEngram, "branch", self.rows, 2048, 1)
+        self.steer(layer, Hook::HcFoldPreEngram, "mixer", self.rows, 2048, 1)
     }
 
     /// The output of a layer's experts, before it is written to the streams.
@@ -62,7 +62,7 @@ impl Run<'_, '_, '_> {
         let Some(seen) = self.seen.filter(|_| (1..LAYERS).contains(&layer)) else {
             return Ok(());
         };
-        self.settle(x, None, 0)?;
+        self.settle(x, None, 0, false)?;
         self.pass.send()?;
         self.pass.wait(usize::MAX)?;
         let streams = self.s.b[x.at].as_logical_slice::<f32>()?;
@@ -81,25 +81,30 @@ impl Run<'_, '_, '_> {
         if glp.hook == Hook::FfnOutPreResidual {
             return Ok(());
         }
-        // For few rows the next layer adds the branch and takes the steering in
-        // one step. Only the coefficients need one of their own.
+        // The next layer adds the branch and takes the steering in one step.
+        // For few rows the coefficients need one of their own.
         let one = glp.streams == Reduction::Concat && glp.rank == 1;
-        if one && self.rows <= SMALL && self.pass.joined() {
+        if one && self.rows > SMALL {
+            x.steer = Some(layer);
+            return Ok(());
+        }
+        if one && self.pass.joined() {
             let bank = glp.bound.bank(layer as u32).context("Qwen4 steering")?;
             let s = self.s;
+            let (branch, coeff) = x.branch();
             self.pass.barrier();
             self.pass.run(
                 "q4_steer",
                 [
                     self.rows,
-                    usize::from(x.pending),
+                    usize::from(x.pending.is_some()),
                     usize::from(glp.bound.relu),
                     0,
                 ],
                 &[
                     (1, &s.b[x.at], 0),
-                    (2, &s.b["coeff"], 0),
-                    (3, &s.b["branch"], 0),
+                    (2, &s.b[coeff], 0),
+                    (3, &s.b[branch], 0),
                     (4, bank.probes.as_ref().unwrap_or(&bank.directions), 0),
                     (5, &bank.biases, 0),
                     (6, &bank.strengths, 0),
@@ -110,7 +115,7 @@ impl Run<'_, '_, '_> {
             x.steer = Some(layer);
             return Ok(());
         }
-        self.settle(x, None, 0)?;
+        self.settle(x, None, 0, false)?;
         let (rows, width, streams) = match glp.streams {
             Reduction::Concat => (self.rows, WIDE, 1),
             // Each stream loses its own component, not that of their mean.
@@ -118,6 +123,51 @@ impl Run<'_, '_, '_> {
             _ => (self.rows, 2048, 4),
         };
         self.steer(layer, glp.hook, x.at, rows, width, streams)
+    }
+
+    /// `settle` for a long window with a steering to take: the experts' branch,
+    /// the steering and the mixer's branch in one step. With `hold` all three are
+    /// taken again the next time.
+    pub fn settle_steered(&mut self, x: &mut Streams, norm: Option<&B>, cut: usize, hold: bool) -> Result<()> {
+        let glp = self.glp.context("Qwen4 steering")?;
+        let bank = x.steer.and_then(|layer| glp.bound.bank(layer as u32)).context("Qwen4 steering")?;
+        let experts = x.held || matches!(x.pending, Some(Branch::Experts));
+        let mixer = matches!(x.pending, Some(Branch::Mixer));
+        let flags = usize::from(experts)
+            + 2 * usize::from(mixer)
+            + 4 * usize::from(norm.is_some())
+            + 8 * usize::from(!hold);
+        let (s, to) = (self.s, x.other());
+        let (branch, coeff) = Branch::Experts.planes();
+        let (mixed, mixed_coeff) = Branch::Mixer.planes();
+        self.pass.barrier();
+        self.pass.run(
+            "q4_streams_steered",
+            [self.rows, flags, cut, usize::from(glp.bound.relu)],
+            &[
+                (1, &s.b[x.at], 0),
+                (2, &s.b[coeff], 0),
+                (3, &s.b[branch], 0),
+                (4, norm.unwrap_or(&s.b["norm"]), 0),
+                (5, &s.b[to], 0),
+                (6, &s.b["norm"], 0),
+                (7, &s.b["broken"], self.flags),
+                (8, &s.b[mixed_coeff], 0),
+                (9, &s.b[mixed], 0),
+                (10, bank.probes.as_ref().unwrap_or(&bank.directions), 0),
+                (11, &bank.biases, 0),
+                (12, &bank.strengths, 0),
+                (13, &bank.directions, 0),
+            ],
+            Size::Groups(self.rows, 1, 256),
+        )?;
+        if hold {
+            (x.pending, x.held) = (None, experts);
+        } else {
+            *x = Streams::new(to);
+        }
+        self.pass.barrier();
+        Ok(())
     }
 
     /// Take a steering whose coefficients are known from settled streams.
@@ -159,7 +209,7 @@ impl Run<'_, '_, '_> {
         let params = [rows, width, streams, glp.rank, usize::from(glp.bound.relu)];
         // `settle` ends with a barrier and whoever reads the result starts
         // with one.
-        if plane == "branch" {
+        if matches!(plane, "branch" | "mixer") {
             self.pass.barrier();
         }
         self.pass.run(

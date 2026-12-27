@@ -18,6 +18,8 @@ pub(super) struct Gpu {
     pub served: bool,
     /// mlx-native accepts grouped prompts of up to 8192 rows only here.
     pub wide: bool,
+    /// The GPU could run the served kernels, but this macOS cannot.
+    pub needs_macos: bool,
 }
 
 impl Gpu {
@@ -25,8 +27,9 @@ impl Gpu {
     pub fn probe(ctx: &mut GpuContext) -> Result<Self> {
         let device = ctx.device().clone();
         let mut gpu = Self::named(&device.name());
-        gpu.served &= flash_attn_prefill_tensor_available(ctx.split().1, &device, 512)?;
-        gpu.wide &= gpu.served;
+        if gpu.served && !flash_attn_prefill_tensor_available(ctx.split().1, &device, 512)? {
+            gpu = Self::OLD_MACOS;
+        }
         Ok(gpu)
     }
 
@@ -36,17 +39,27 @@ impl Gpu {
         {
             use sysctl::Sysctl;
             let read = |name| sysctl::Ctl::new(name).and_then(|c| c.value_string()).ok();
-            let major = read("kern.osproductversion")
-                .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
-            if let (Some(26..), Some(chip)) = (major, read("machdep.cpu.brand_string")) {
-                return Self::named(chip.trim());
+            // mlx-native runs the tensor kernels from macOS 26.2 on.
+            let version = read("kern.osproductversion").and_then(|v| {
+                let mut parts = v.trim().split('.').map(str::parse::<u32>);
+                Some((parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
+            });
+            if let (Some(version), Some(chip)) = (version, read("machdep.cpu.brand_string")) {
+                let gpu = Self::named(chip.trim());
+                return if gpu.served && version < (26, 2) { Self::OLD_MACOS } else { gpu };
             }
         }
         Self::default()
     }
 
+    const OLD_MACOS: Self = Self { served: false, wide: false, needs_macos: true };
+
     fn named(chip: &str) -> Self {
-        Self { served: chip.starts_with("Apple M5"), wide: chip == "Apple M5 Ultra" }
+        Self {
+            served: chip.starts_with("Apple M5"),
+            wide: chip == "Apple M5 Ultra",
+            needs_macos: false,
+        }
     }
 }
 
