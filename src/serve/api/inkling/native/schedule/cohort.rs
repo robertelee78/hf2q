@@ -22,6 +22,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
 
     fn window(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
         let start = Instant::now();
+        let proposals = width(writing);
         let mut jobs = Vec::with_capacity(group.len());
         for handle in group {
             let (mut a, mut execution) = self.lanes[handle.slot_id.0 as usize]
@@ -38,6 +39,17 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 self.complete(a, execution, Poll::Pending, service)?;
                 continue;
             }
+            let guesses = a.draft.len().min(proposals);
+            if guesses > 0 && !execution.target().make_room(1 + guesses)? {
+                a.draft.clear();
+            }
+            if !execution.target().make_room(1)? {
+                a.job.refuse();
+                let mut service = Service::decode(start, before, 0);
+                service.failed = true;
+                self.complete(a, execution, Poll::Pending, service)?;
+                continue;
+            }
             let token = a.next.take().context("missing feedback token")?;
             execution.target().begin_row(token, true)?;
             jobs.push((a, execution, before));
@@ -46,7 +58,6 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             return Ok(());
         }
         let lanes = jobs.len();
-        let proposals = width(writing);
         for (a, execution, _) in &mut jobs {
             let count = a.draft.len().min(proposals);
             execution.target().propose(&a.draft[..count])?;

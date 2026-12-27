@@ -3,7 +3,7 @@
 //! writing step is one short piece.
 use super::*;
 use crate::inference::models::inkling2_loop::{
-    forward::{draft, graph, Row},
+    forward::{draft, graph, Row, FULL},
     vision,
 };
 use crate::serve::scheduler::{
@@ -82,6 +82,15 @@ impl Delivery {
         } else {
             Sample::Cancelled
         })
+    }
+}
+
+impl Job {
+    /// End it because this Mac has no memory left for its conversation.
+    fn refuse(&mut self) {
+        tracing::error!("Inkling request failed: no memory for its conversation");
+        self.delivery.ui_outcome = "failed";
+        let _ = self.delivery.tx.try_send(GenerationEvent::Error(FULL.into()));
     }
 }
 
@@ -298,7 +307,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         })
     }
 
-    fn admit(&mut self, job: Job) -> Result<()> {
+    fn admit(&mut self, mut job: Job) -> Result<()> {
         let images = self
             .pictures
             .as_ref()
@@ -331,6 +340,12 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let lane = handle.slot_id.0 as usize;
         let idle = self.lanes[lane].idle.take();
         let (target, recovery) = idle.context("Inkling occupied slot")?;
+        if !target.has_memory(job.req.prompt.len()) {
+            job.refuse();
+            self.lanes[lane].idle = Some((target, recovery));
+            self.scheduler.release(handle);
+            return Ok(());
+        }
         let others = self.lanes.iter().filter_map(|l| l.idle.as_ref());
         let others: Vec<_> = others.map(|(t, r)| (&**t, &**r)).collect();
         let execution = recovery.resume_media(
@@ -460,6 +475,14 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                         break;
                     }
                 }
+            }
+        }
+        if ready && !a.pending {
+            let left = a.job.req.prompt.len() - before;
+            ready = execution.target().make_room(left)?;
+            if !ready {
+                a.job.refuse();
+                failed = true;
             }
         }
         let row = if !ready {

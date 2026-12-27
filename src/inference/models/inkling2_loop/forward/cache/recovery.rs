@@ -422,6 +422,9 @@ impl Recovery {
         let Some((layout, image)) = found else {
             return Ok(false);
         };
+        if !t.room(layout.position, 0)? {
+            return Ok(false);
+        }
         let prefix = input
             .through(layout.position)
             .context("partial Inkling restore")?;
@@ -510,13 +513,20 @@ impl Recovery {
                 // Neither the old global history nor its rings are reusable.
                 // Release that grant *before* attempting a disk allocation.
                 self.committed = None;
+                t.reset()?;
                 let shared = others.iter().filter_map(|(lane, recovery)| {
                     let same = |i, stamp: &Stamp| media.get(i) == Some(stamp);
                     let session = recovery.session_key(lane, name, images.len());
                     Some((lane, recovery.shared(lane, session, ids, same)?))
                 });
                 let mut held = 0;
-                if let Some((lane, anchor)) = shared.max_by_key(|(_, a)| a.position()) {
+                let shared = shared.max_by_key(|(_, a)| a.position());
+                // Without room for these rows, reading them says so.
+                let room = match &shared {
+                    Some((_, anchor)) => t.room(anchor.position(), 0)?,
+                    None => false,
+                };
+                if let Some((lane, anchor)) = shared.filter(|_| room) {
                     held = anchor.position();
                     let prefix = input.through(held).context("partial Inkling copy")?;
                     let start = std::time::Instant::now();
@@ -528,9 +538,6 @@ impl Recovery {
                     if self.disk(t, session, input, held)? {
                         source = Source::Disk;
                     }
-                }
-                if source == Source::Cold {
-                    t.reset()?;
                 }
             }
             Source::Disk | Source::Copy => unreachable!(),
@@ -658,6 +665,10 @@ impl<'a, 'd> Turn<'a, 'd> {
         self.target.give_space();
         if let Some(ids) = generated {
             self.publish(ids)?;
+        }
+        if self.owner.committed.is_none() {
+            // No conversation is left here, so its memory goes too.
+            self.target.reset()?;
         }
         Ok((self.target, self.owner))
     }

@@ -555,7 +555,8 @@ impl Plan {
         self.target_per_lane.checkpoint
     }
 
-    /// All slots are already allocated; the scheduler need not grow them.
+    /// The full length of all slots, which is promised at the start. They
+    /// take the memory themselves as they grow, not the scheduler.
     pub(crate) fn fixed_kv_budget(&self) -> Result<u64> {
         Ok(self.owners.commitment()?.kv_budget_bytes)
     }

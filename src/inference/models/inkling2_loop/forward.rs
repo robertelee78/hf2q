@@ -24,12 +24,14 @@ mod load;
 mod moe;
 mod ops;
 mod public;
+mod room;
 mod sequence;
 mod steering;
 mod tile;
 mod wide;
 use load::Weights;
 use ops::*;
+pub(crate) use room::FULL;
 use sequence::Slot;
 use wide::Reading;
 
@@ -312,6 +314,7 @@ impl<'a> Target<'a> {
     pub fn begin_row(&mut self, token: u32, emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
+        ensure!(self.make_room(1)?, FULL);
         ensure!(
             (token as usize) < self.valid,
             "padding or invalid Inkling token"
@@ -324,6 +327,7 @@ impl<'a> Target<'a> {
     pub(crate) fn begin_image_row(&mut self, key: [u8; 32], row: &[f32], emit: bool) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         ensure!(self.cursor < self.capacity, "Inkling context exhausted");
+        ensure!(self.make_room(1)?, FULL);
         ensure!(
             row.len() == WIDTH
                 && row

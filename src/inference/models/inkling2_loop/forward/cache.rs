@@ -237,7 +237,7 @@ impl Target<'_> {
         self.state.prefix = self.state.origin;
         self.state.lineage = Rc::new(());
         self.state.previous = None;
-        Ok(())
+        self.give_back()
     }
 
     /// The journal retains one exact predecessor, including evicted local KV

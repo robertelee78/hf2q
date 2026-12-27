@@ -2,7 +2,8 @@
 use super::*;
 
 pub(in super::super) struct Memory {
-    pub(super) history: History,
+    pub(in super::super) history: History,
+    pub(in super::super) long: room::Room,
     pub(in super::super) prompt: Capture,
     pub(in super::super) active: bool,
 }
@@ -15,14 +16,16 @@ impl Memory {
                 alloc(d, DType::BF16, &[rows, KV])?,
             ])
         };
+        let long = room::Room::new(d, capacity, |rows| vec![rows, KV])?;
         Ok(Self {
             history: History {
-                planes: [pair(NEAR)?, pair(capacity)?, pair(NEAR)?],
+                planes: [pair(NEAR)?, long.views.clone(), pair(NEAR)?],
                 feature: alloc(d, DType::F32, &[WIDTH])?,
                 first: 0,
                 end: 0,
                 written: 0,
             },
+            long,
             prompt: Capture::new(d, prompt_rows)?,
             active: true,
         })
@@ -48,8 +51,8 @@ impl Memory {
     }
 }
 
-pub(super) struct History {
-    pub(super) planes: [[MlxBuffer; 2]; LAYERS],
+pub(in super::super) struct History {
+    pub(in super::super) planes: [[MlxBuffer; 2]; LAYERS],
     pub(super) feature: MlxBuffer,
     pub(super) first: usize,
     pub(super) end: usize,

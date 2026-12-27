@@ -47,7 +47,7 @@ impl Sample {
     }
 }
 
-fn page_size() -> Result<u64> {
+pub(super) fn page_size() -> Result<u64> {
     // SAFETY: sysconf reads a process-wide property and takes no pointers.
     let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
     ensure!(page.is_power_of_two(), "invalid Inkling host page size");

@@ -225,6 +225,7 @@ impl Target<'_> {
         let at = self.ahead.next;
         let row = graph.row(at, self.valid)?;
         self.state.check(&self.slots, self.cursor)?;
+        ensure!(self.make_room(1)?, FULL);
         self.state.begin(&self.slots, self.cursor)?;
         graph.copy_row(&mut self.slots, self.cursor, at)?;
         self.state

@@ -364,6 +364,20 @@ Requirement: Implement48 distinct KV/conv owners, local ring offsets and global 
 
 Acceptance: Whole/chunked/token-serial paths obey B3; all48 cursors publish together; global visits retain required context and local eviction has explicit replay limits. Compute/measure memory commitments before allocation, preserve unrepresentable bounds and safety reserve, refuse unsupported requested context/slots. 1M admission never follows from model card alone.
 
+Implementation note (2026-12-26), memory that follows the conversations: macOS counts the whole length of a Metal buffer once the GPU has used any part of it. The keys and values of the 8 visits that see the whole conversation, and of the drafter, were made at full context length for every slot: 38.7 GB for a slot of 1,048,576 tokens, 155 GB for four, held from the start. Now each history reserves only addresses for its full length, and the GPU gets a buffer without a copy over the first rows (`forward/room.rs`). To grow is to make a longer buffer over the same memory: no row moves and there is no second copy.
+
+- All histories of a slot, and the drafter's, grow together, in steps of 32,768 rows (1.2 GB with the drafter), before a tile or a row encodes anything. The step is a multiple of the 32-row blocks of wide attention. Such a block is moved back only where a buffer ends, and that must happen only at the full length, as before.
+- Each buffer holds the memory through its release block. Metal keeps a buffer until the last command that uses it, so the memory cannot go earlier.
+- Before a prompt changes its slot, hf2q asks whether this Mac can give the memory for all of it. If not, only this request ends, with a message, and the slot keeps its conversation as it was. Guesses of the drafter never cause a refusal; without room for them they are dropped. If macOS refuses a longer buffer, also only this request ends. If the Mac does not say how much is free, hf2q goes on.
+- A new conversation in a slot gives the memory back except for one step. So does a cancelled prompt of a new conversation, when nothing of it was kept.
+- A new conversation that keeps the beginning of the old one, such as the same system prompt, leaves the slot's memory as it is. So a slot can hold the memory of its longest conversation, which admission has counted. Copying the kept rows to new memory at the end of the turn was tried and taken out: a saved position can be one row longer than the shorter buffer, and the drafter took its copied rows for overwritten ones.
+- Rows that a conversation has not written yet are cleared up to the next block of 64 before anything reads them. With all unused memory filled with not-a-number, texts, scores and saved files were the same; without the clearing they were not.
+- Admission still counts the full length for every slot. The context that hf2q offers does not change.
+
+MEASURED
+
+Limits: conversations that ask at the same moment each see the same free memory, and another program can take it after the question; macOS then compresses or swaps, as for any program. A prompt that began with enough memory can still be refused halfway if another program takes it. What was read by then is lost, and of the earlier turns perhaps only an earlier saved position is left. Activity Monitor and `footprint` do not show this memory; the free memory of the Mac does.
+
 Validation: Actual cache consumers cover1024 wrap,8192 scaling, pass mapping, divergent positions, overflow, partial submission, corrupt snapshots and memory-pressure refusal without alias/leak. Long-context staged proof culminates at Q3's1M envelope.
 
 Ownership: hf2q cache/admission owner; native owns low-level extensions through N4.
