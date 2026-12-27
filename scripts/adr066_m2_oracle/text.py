@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -267,14 +268,53 @@ def _configure(threads):
     torch.set_default_device('cpu')
 
 
+def _model_args(model, source, case, context):
+    args = runner.real_config(model, source, len(case['ids']))
+    args.max_seq_len = context
+    kernels.require(args.n_layers == 40 and args.dim == 5120 and args.vocab_size == 129280 and
+                    tuple(args.kv_source_layers) == _OWNERS and tuple(args.index_source_layers) == _INDEX
+                    and tuple(args.compress_ratios[:40]) == (0, 0) + (2,) * 18 + (1,) * 20,
+                    'ISTA oracle topology differs')
+    return args
+
+
+def _image_inputs(weights, case, original, projector):
+    from .vision import FrozenImage
+    spans = [FrozenImage(item['start'], item['stop'], Path(item['path']).read_bytes(), item['sha256'])
+             for item in case['images']]
+    prepared = original.prepare(case['ids'], case['token_types'], spans)
+    initial_hidden = weights.embedding()(prepared.input_ids)
+    initial_hidden, proof = projector.merge(prepared, initial_hidden)
+    return initial_hidden, prepared.token_types, proof
+
+
+def _manifest(directory, report):
+    directory.mkdir(parents=True, exist_ok=True)
+    temporary = directory / 'manifest.json.tmp'
+    with temporary.open('w') as stream:
+        json.dump(report, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(directory / 'manifest.json')
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def run(source, reader, token_map_document, cases, output, *, context, expert_cache_bytes, kernel,
         threads=1, stop=None, projector_reader=None, projector_budget_bytes=None,
-        schedule='serial', query_byte_budget=None):
+        schedule='serial', query_byte_budget=None, case_contexts=None, case_outputs=None,
+        on_layer=None):
     """Independent O only; explicit context and schedule bind the frozen proof.
 
-    Serial remains the scalar control. Canonical-prefix explicitly uses the
-    row-independent arithmetic and completed-layer archives, never an implicit
-    fallback from one schedule to another.
+    Serial remains the scalar control. Canonical-prefix prepares the cohort
+    before loading one resident block per layer. ``context`` is its physical
+    capacity; case_contexts retain each pass's logical context. case_outputs
+    publish one-case manifests with traces in root/000. on_layer(index,
+    next_layer) observes only immutable completed-layer publications.
     """
     kernels.require(type(context) is int and 0 < context <= 2 ** 31 - 1 and
                     cases and all(len(case['ids']) <= context for case in cases),
@@ -283,11 +323,24 @@ def run(source, reader, token_map_document, cases, output, *, context, expert_ca
     if schedule == 'canonical-prefix':
         kernels.require(type(query_byte_budget) is int and query_byte_budget > 0,
                         'canonical query byte budget must be a positive integer')
-        from .prefix import prefill as execute_prefill
-        prefill_options = dict(query_byte_budget=query_byte_budget)
+        names = {case['name'] for case in cases}
+        kernels.require(case_contexts is None or
+                        (set(case_contexts) == names and
+                         all(type(value) is int and 0 < value <= context for value in case_contexts.values()) and
+                         all(len(case['ids']) <= case_contexts[case['name']] for case in cases)),
+                        'logical case contexts are invalid or exceed physical context')
+        kernels.require(case_outputs is None or set(case_outputs) == names,
+                        'case output roots must cover exactly the canonical cases')
+        if case_outputs is not None:
+            case_outputs = {name: Path(path).absolute() for name, path in case_outputs.items()}
+            kernels.require(len(set(case_outputs.values())) == len(cases) and
+                            (len(cases) == 1 or Path(output).absolute() not in case_outputs.values()),
+                            'canonical case output roots overlap each other or the aggregate manifest')
+        kernels.require(on_layer is None or callable(on_layer), 'canonical layer callback is not callable')
     else:
         kernels.require(query_byte_budget is None, 'serial control does not accept a query slice budget')
-        execute_prefill, prefill_options = prefill, {}
+        kernels.require(case_contexts is None and case_outputs is None and on_layer is None,
+                        'serial control does not accept canonical cohort options')
     token_map = tokens.checked(token_map_document, source)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -297,44 +350,89 @@ def run(source, reader, token_map_document, cases, output, *, context, expert_ca
     del reader_binding['accesses']
     results = []
     with reference(source, token_map, False) as (model, _image, provenance):
-        for index, case in enumerate(cases):
-            kernels.require(not case.get('image'), 'use explicit ordered images with expanded IDs/types')
-            args = runner.real_config(model, source, len(case['ids']))
-            args.max_seq_len = context
-            kernels.require(args.n_layers == 40 and args.dim == 5120 and args.vocab_size == 129280 and
-                            tuple(args.kv_source_layers) == _OWNERS and tuple(args.index_source_layers) == _INDEX
-                            and tuple(args.compress_ratios[:40]) == (0, 0) + (2,) * 18 + (1,) * 20,
-                            'ISTA oracle topology differs')
+        if schedule == 'canonical-prefix':
+            from .prefix import PrefixInput, prefill as execute_prefill
+            args = _model_args(model, source, cases[0], context)
             weights = Weights(reader, model, args, expert_cache_bytes=expert_cache_bytes)
-            initial_hidden, token_types, projector_proof = None, None, None
-            if case.get('images'):
-                from .vision import FrozenImage, OfficialSource, Projector
+            original, projector = None, None
+            if any(case.get('images') for case in cases):
+                from .vision import OfficialSource, Projector
                 kernels.require(projector_reader is not None, 'image case requires the bound publisher projector')
                 original = OfficialSource(source)
-                spans = [FrozenImage(item['start'], item['stop'], Path(item['path']).read_bytes(), item['sha256'])
-                         for item in case['images']]
-                prepared = original.prepare(case['ids'], case['token_types'], spans)
                 projector = Projector(projector_reader, original, max_parameter_bytes=projector_budget_bytes)
-                initial_hidden = weights.embedding()(prepared.input_ids)
-                initial_hidden, projector_proof = projector.merge(prepared, initial_hidden)
-                token_types = prepared.token_types
-                # No projector/LLM block co-residency is needed for the oracle.
-                del projector, prepared, spans, original
-            else:
-                kernels.require(not case.get('token_types'), 'text case has unexpected image types')
-            trace = execute_prefill(weights, case['ids'], case['positions'], output / f'{index:03}',
-                            binding=dict(source=provenance, reader=reader_binding,
-                                         token_map=token_map_document['token_map_u32le_sha256'], case=case,
-                                         projector=projector_proof,
-                                         expert_cache_bytes=expert_cache_bytes, environment=runner.environment()),
-                            kernel=kernel, stop=stop, capture_positions=case.get('capture_positions', []),
-                            initial_hidden=initial_hidden, token_types=token_types, **prefill_options)
-            results.append(dict(name=case['name'], workload=case['workload'], positions=case['positions'],
-                                model_args=asdict(args), trace=trace, expert_cache_budget=expert_cache_bytes,
-                                expert_cache_peak=weights.peak_expert_bytes))
-            del weights, initial_hidden, token_types
+            inputs = []
+            for index, case in enumerate(cases):
+                kernels.require(not case.get('image'), 'use explicit ordered images with expanded IDs/types')
+                initial_hidden, token_types, projector_proof = None, None, None
+                if case.get('images'):
+                    initial_hidden, token_types, projector_proof = _image_inputs(weights, case, original, projector)
+                else:
+                    kernels.require(not case.get('token_types'), 'text case has unexpected image types')
+                directory = (output / f'{index:03}' if case_outputs is None
+                             else case_outputs[case['name']] / '000')
+                inputs.append(PrefixInput(ids=case['ids'], positions=case['positions'], directory=directory,
+                    binding=dict(source=provenance, reader=reader_binding,
+                                 token_map=token_map_document['token_map_u32le_sha256'], case=case,
+                                 projector=projector_proof, expert_cache_bytes=expert_cache_bytes,
+                                 environment=runner.environment()),
+                    context=context if case_contexts is None else case_contexts[case['name']],
+                    capture_positions=case.get('capture_positions', ()),
+                    initial_hidden=initial_hidden, token_types=token_types))
+            # All image merges finish before any resident LLM block is decoded.
+            del original, projector, initial_hidden, token_types
+
+            results = [None] * len(cases)
+
+            def result(index, trace):
+                case = cases[index]
+                row = dict(name=case['name'], workload=case['workload'], positions=case['positions'],
+                           model_args=trace['execution']['model_args'], trace=trace,
+                           expert_cache_budget=expert_cache_bytes,
+                           expert_cache_peak=None, expert_cache_peak_scope='cohort')
+                results[index] = row
+                if case_outputs is not None:
+                    _manifest(case_outputs[case['name']], dict(
+                        schema='hf2q/adr066-m2-canonical-oracle-v1', source=provenance,
+                        implementation_sha256=trace['execution']['implementation_sha256'],
+                        reader=reader.provenance(), cases=[row],
+                        expert_cache_peak=weights.peak_expert_bytes, expert_cache_peak_scope='cohort'))
+
+            traces = execute_prefill(weights, inputs, kernel=kernel, query_byte_budget=query_byte_budget,
+                                     stop=stop, on_layer=on_layer, on_result=result)
+            kernels.require(len(traces) == len(results) and all(row is not None for row in results),
+                            'canonical cohort result coverage differs')
+            peak = weights.peak_expert_bytes
+            del weights, inputs, traces
+        else:
+            for index, case in enumerate(cases):
+                kernels.require(not case.get('image'), 'use explicit ordered images with expanded IDs/types')
+                args = _model_args(model, source, case, context)
+                weights = Weights(reader, model, args, expert_cache_bytes=expert_cache_bytes)
+                initial_hidden, token_types, projector_proof = None, None, None
+                if case.get('images'):
+                    from .vision import OfficialSource, Projector
+                    kernels.require(projector_reader is not None, 'image case requires the bound publisher projector')
+                    original = OfficialSource(source)
+                    projector = Projector(projector_reader, original, max_parameter_bytes=projector_budget_bytes)
+                    initial_hidden, token_types, projector_proof = _image_inputs(weights, case, original, projector)
+                    del projector, original
+                else:
+                    kernels.require(not case.get('token_types'), 'text case has unexpected image types')
+                trace = prefill(weights, case['ids'], case['positions'], output / f'{index:03}',
+                                binding=dict(source=provenance, reader=reader_binding,
+                                             token_map=token_map_document['token_map_u32le_sha256'], case=case,
+                                             projector=projector_proof,
+                                             expert_cache_bytes=expert_cache_bytes, environment=runner.environment()),
+                                kernel=kernel, stop=stop, capture_positions=case.get('capture_positions', []),
+                                initial_hidden=initial_hidden, token_types=token_types)
+                results.append(dict(name=case['name'], workload=case['workload'], positions=case['positions'],
+                                    model_args=asdict(args), trace=trace, expert_cache_budget=expert_cache_bytes,
+                                    expert_cache_peak=weights.peak_expert_bytes))
+                del weights, initial_hidden, token_types
     report = dict(schema=('hf2q/adr066-m2-serial-oracle-v1' if schedule == 'serial'
                           else 'hf2q/adr066-m2-canonical-oracle-v1'), source=provenance,
                   implementation_sha256=_implementation(), reader=reader.provenance(), cases=results)
-    (output / 'manifest.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    if schedule == 'canonical-prefix':
+        report.update(expert_cache_peak=peak, expert_cache_peak_scope='cohort')
+    _manifest(output, report)
     return report
