@@ -129,8 +129,10 @@ impl Scratch {
         lanes: usize,
         joined: bool,
     ) -> Result<()> {
+        // Room for any window at once, which is while the model loads: to
+        // clear it later would hold up the first long prompts.
+        let rows = if rows <= SMALL { SMALL } else { super::WINDOW };
         if self.rows < rows {
-            let rows = if rows <= SMALL { SMALL } else { rows };
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
             }
@@ -296,7 +298,7 @@ fn bounded(w: &Block) -> Result<bool> {
     Ok(true)
 }
 
-fn blocks(w: &super::load::Bank) -> bool {
+pub(super) fn blocks(w: &super::load::Bank) -> bool {
     !matches!(w.ty, GgmlType::BF16 | GgmlType::F16 | GgmlType::F32)
 }
 
@@ -468,11 +470,11 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         // One kernel for both steps is faster only for the long windows.
         let joined = match up.ty {
-            GgmlType::BF16 if rows > 512 => Some(("q4_lift_tensor", 64)),
-            GgmlType::Q8_0 if rows >= 512 => Some(("q4_lift_q8_tensor", 32)),
+            GgmlType::BF16 if rows >= 512 => Some("q4_lift_tensor"),
+            GgmlType::Q8_0 if rows >= 512 => Some("q4_lift_q8_tensor"),
             _ => None,
         };
-        if let Some((name, columns)) = joined.filter(|_| half && self.pass.halves(up, rows)) {
+        if let Some(name) = joined.filter(|_| half && self.pass.halves(up, rows)) {
             self.pass.run(
                 name,
                 [rows, cut, 0, 0],
@@ -484,7 +486,7 @@ impl Run<'_, '_, '_> {
                     (5, &s.b["halves"], 0),
                     (6, &s.b["broken"], self.flags),
                 ],
-                Size::Groups(2048 / columns, rows.div_ceil(128), 128),
+                Size::Groups(2048 / 32, rows.div_ceil(128), 128),
             )?;
             self.pass.barrier();
             return Ok(());
@@ -526,8 +528,11 @@ impl Run<'_, '_, '_> {
         }
         self.steer_mixer(layer)?;
         x.pending = Some(Branch::Mixer);
-        self.read(w, FFN, x, self.pass.cut(&w.all(FFN_IN)?, self.rows))?;
-        self.experts(w)?;
+        let cut = self.pass.cut(&w.all(FFN_IN)?, self.rows);
+        // "halves" holds rounded rows, so nobody may need the exact ones.
+        let half = cut & 1 != 0 && self.pass.half_experts(w.experts.as_ref().context("missing Qwen4 experts")?, self.rows)?;
+        self.read(w, FFN, x, cut | 2 * usize::from(half))?;
+        self.experts(w, half)?;
         self.steer_experts(layer)?;
         x.pending = Some(Branch::Experts);
         self.steer_streams(layer, x)
@@ -893,10 +898,13 @@ impl Run<'_, '_, '_> {
         self.product(output, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
     }
 
-    fn experts(&mut self, w: &Block) -> Result<()> {
+    /// `half`: the experts read F16 rows.
+    fn experts(&mut self, w: &Block, half: bool) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let b = |name: &str| &s.b[name];
         let [gate, up, down] = w.experts.as_ref().context("missing Qwen4 experts")?;
+        // Nothing else needs this plane until the next layer.
+        let halves = b("wide");
         self.from_mixed(w.get("router")?, b("router"))?;
         self.from_mixed(w.get("ffn_gate_up_shexp.weight")?, b("shared"))?;
         self.pass.barrier();
@@ -943,12 +951,23 @@ impl Run<'_, '_, '_> {
                 Size::Groups(256, rows * 8, 64),
             )?;
         } else {
-            self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
+            let (act, to) = if half {
+                let products = [(gate, b("gate")), (up, b("lift"))];
+                // One call runs them side by side.
+                let calls = if gate.ty == up.ty && gate.stride == up.stride { 2 } else { 1 };
+                for (i, products) in products.chunks(calls).enumerate() {
+                    self.pass.experts_half(products, b("halves"), b("ids"), rows, [false, i != 0])?;
+                }
+                ("q4_swiglu_experts", halves)
+            } else {
+                self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
+                ("q4_swiglu", b("gate"))
+            };
             self.pass.barrier();
             self.pass.run(
-                "q4_swiglu",
+                act,
                 [rows, 512, 0, 0],
-                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, b("gate"), 0), (4, b("broken"), 0)],
+                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, to, 0), (4, b("broken"), 0)],
                 Size::Threads(512, rows * 8, 256),
             )?;
         }
@@ -969,7 +988,11 @@ impl Run<'_, '_, '_> {
                 Size::Groups(1024, rows, 64),
             );
         }
-        self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
+        if half {
+            self.pass.experts_half(&[(down, b("routed"))], halves, b("ids"), rows, [true; 2])?;
+        } else {
+            self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
+        }
         self.pass.barrier();
         self.pass.run(
             "q4_sum",
