@@ -135,6 +135,29 @@ impl GgmlType {
         (n_per_row / self.block_size()) * self.type_size()
     }
 
+    /// Whether the encoder uses importance weights when it gets them.
+    pub const fn consumes_importance(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q2_K
+                | Self::Q3_K
+                | Self::Q4_K
+                | Self::Q5_K
+                | Self::Q6_K
+                | Self::IQ4_NL
+                | Self::IQ4_XS
+                | Self::IQ2_XXS
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ3_XXS
+                | Self::IQ3_S
+        )
+    }
+
     /// Whether the type structurally requires imatrix at quantize time
     /// (matches `ggml_quantize_requires_imatrix` at `ggml.c:7655`).
     ///

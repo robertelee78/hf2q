@@ -18,28 +18,6 @@ pub(super) struct BoundImatrixSegment {
     weights: Vec<f32>,
 }
 
-fn consumes_importance(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::Q4_0
-            | GgmlType::Q4_1
-            | GgmlType::Q5_0
-            | GgmlType::Q5_1
-            | GgmlType::Q2_K
-            | GgmlType::Q3_K
-            | GgmlType::Q4_K
-            | GgmlType::Q5_K
-            | GgmlType::Q6_K
-            | GgmlType::IQ4_NL
-            | GgmlType::IQ4_XS
-            | GgmlType::IQ2_XXS
-            | GgmlType::IQ2_XS
-            | GgmlType::IQ2_S
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ3_S
-    )
-}
-
 impl ConvertOrchestrator {
     pub(crate) fn bind_verified_imatrix(
         &mut self,
@@ -99,6 +77,18 @@ impl ConvertOrchestrator {
                 }
             }
         }
+        if let Some(s) = segments.iter().find(|s| {
+            data.loaded.registry.get(&s.target_tensor).is_some()
+                && data.loaded.registry.get(&s.source_tensor).is_some()
+        }) {
+            return Err(crate::quantize::imatrix::ImatrixError::Parse {
+                detail: format!(
+                    "the imatrix has weights for {} and also for its part {}",
+                    s.target_tensor, s.source_tensor
+                ),
+            }
+            .into());
+        }
         receipt.bindings.clear();
         for (name, acc) in data.loaded.registry.iter() {
             let (tensor_idx, first_row, rows, member) =
@@ -123,8 +113,11 @@ impl ConvertOrchestrator {
                     )
                 };
             let p = &self.planned[tensor_idx];
-            let applied = consumes_importance(p.ggml_type);
-            if member && applied {
+            let applied = p.ggml_type.consumes_importance();
+            // The Engram writer reads its weights from these spans only, so
+            // weights for the whole table become one span as well.
+            let table = segments.iter().any(|s| s.target_tensor == p.name);
+            if table && applied {
                 // These are separate dense inputs. Retain C6's dense raw-sum
                 // semantics; neither average members nor normalize as experts.
                 self.imatrix_segments.push(BoundImatrixSegment {
@@ -194,7 +187,10 @@ impl ConvertOrchestrator {
                 ),
             ),
         ] {
-            self.add_metadata(key.into(), value);
+            // A foreign file has no origin or lock of ours.
+            if !matches!(&value, MetaValue::String(text) if text.is_empty()) {
+                self.add_metadata(key.into(), value);
+            }
         }
         Ok(())
     }
@@ -245,16 +241,24 @@ impl<W: Write + Seek> StreamingWriter<W> {
             Vec::with_capacity(p.ggml_type.row_size(p.n_per_row) * (values.len() / p.n_per_row));
         let mut position = element_offset;
         while position < end {
-            let segment = segment_at(position).ok_or_else(|| {
-                OrchestratorError::StreamProtocol("uncalibrated gap in concatenated table".into())
-            })?;
-            let count = (segment.end_element - position).min(end - position);
+            // A table without weights of its own is encoded without any.
+            let segment = segment_at(position);
+            let until = segment.map_or_else(
+                || {
+                    let next = self.imatrix_segments.iter().find(|s| {
+                        s.tensor_idx == tensor_idx && s.first_element > position
+                    });
+                    next.map_or(end, |s| s.first_element)
+                },
+                |s| s.end_element,
+            );
+            let count = until.min(end) - position;
             let offset = position - element_offset;
             let (payload, roundtrip) = encode_planned_tensor_payload(
                 p,
                 &values[offset..offset + count],
                 position,
-                Some(&segment.weights),
+                segment.map(|s| s.weights.as_slice()),
             )?;
             debug_assert!(roundtrip.is_none());
             output.extend_from_slice(&payload);

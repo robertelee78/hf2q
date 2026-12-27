@@ -651,23 +651,6 @@ fn run_convert_internal(
     if !args.dry_run && !matches!(args.mode, ConvertMode::ProjectorOnly) {
         deepseek41::check_space(&args)?;
     }
-    run_convert_internal_with_imatrix_loader(
-        args, evidence_request, pair_binding, emit_dry_run_summary,
-        crate::quantize::imatrix::third_party::load,
-    )
-}
-
-fn run_convert_internal_with_imatrix_loader(
-    args: ConvertArgs,
-    evidence_request: Option<StoredEvidenceRequest>,
-    pair_binding: PairBinding<'_>,
-    emit_dry_run_summary: bool,
-    locked_loader: impl FnOnce(&Path) -> Result<
-        (crate::quantize::imatrix::ImatrixData,
-         crate::quantize::imatrix::third_party::ImatrixInputReceipt),
-        crate::quantize::imatrix::ImatrixError,
-    >,
-) -> Result<ConvertRunOutcome, ConvertError> {
     if matches!(args.mode, ConvertMode::ProjectorOnly)
         && (args.imatrix.is_some() || args.imatrix_corpus.is_some())
     {
@@ -729,10 +712,9 @@ fn run_convert_internal_with_imatrix_loader(
             ),
         });
     }
-    let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch, locked_loader)?;
+    let (imatrix_data, mut imatrix_receipt) = imatrix_input::resolve(&args, detected_arch)?;
     let conversion_source = if detected_arch == ArchName::Deepseek41 {
-        let native = imatrix_receipt.as_ref().is_some_and(|r| r.is_native_1214());
-        deepseek41::admit_source(&args, &src, conversion_source, native, emit_dry_run_summary)?
+        deepseek41::admit_source(&args, &src, conversion_source, imatrix_receipt.as_mut(), emit_dry_run_summary)?
     } else if conversion_source.is_none() && args.imatrix.is_some() {
         Some(SourceReceipt::from_local_directory(&args.hf_dir)?)
     } else {

@@ -482,6 +482,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                         output,
                         None,
                         None,
+                        None,
                         args.text_only,
                         args.dry_run,
                     ).map(drop).map_err(AppError::Input);
@@ -548,7 +549,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 };
                 // Inkling names its origin only to repeat a download.
                 let origin = claimed.as_deref().filter(|_| family == OwnConverter::Qwen4);
-                return family.convert(source, quant, &output, origin, None, args.text_only, args.dry_run)
+                return family.convert(source, quant, &output, origin, None, args.imatrix.as_deref(), args.text_only, args.dry_run)
                     .map(drop)
                     .map_err(AppError::Input);
             }
@@ -582,14 +583,15 @@ impl OwnConverter {
 
     /// Why the options of this conversion do not apply, if they do not.
     fn check_options(self, args: &cli::ConvertCliArgs) -> Result<(), AppError> {
-        if args.imatrix.is_some() || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
+        if (args.imatrix.is_some() && self == Self::Qwen4)
+            || args.imatrix_corpus.is_some() || args.imatrix_out.is_some()
             || args.imatrix_n_ctx.is_some() || args.mmproj || args.mmproj_output.is_some()
         {
             return Err(AppError::Input(anyhow::anyhow!(match self {
                 Self::Qwen4 => "Qwen4 conversion takes no imatrix and stores its projector as mmproj.gguf inside \
                      the --output set; leave out --imatrix*, --mmproj and --mmproj-output",
-                Self::Inkling => "Inkling conversion takes no imatrix and writes its projector beside the model; \
-                     leave out --imatrix*, --mmproj and --mmproj-output",
+                Self::Inkling => "Inkling conversion takes a finished imatrix (--imatrix FILE) and writes its projector beside \
+                     the model; leave out --imatrix-*, --mmproj and --mmproj-output",
             })));
         }
         Ok(())
@@ -603,12 +605,13 @@ impl OwnConverter {
         output: &std::path::Path,
         origin: Option<&str>,
         drafter_problem: Option<&str>,
+        imatrix: Option<&std::path::Path>,
         text_only: bool,
         dry_run: bool,
     ) -> anyhow::Result<u64> {
         match self {
             Self::Qwen4 => convert::arch::qwen4exp::convert("qwen4exp", root, quant, output, origin, text_only, dry_run),
-            Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, origin, drafter_problem, text_only, dry_run),
+            Self::Inkling => convert::arch::inkling2_loop::convert_public(root, quant, output, origin, drafter_problem, imatrix, text_only, dry_run),
         }
     }
 }
@@ -634,7 +637,7 @@ fn convert_own_download(
         .and_then(|default| resolve_conversion_output(args.output.as_deref(), default, kind, None))
         .map_err(AppError::Input)?;
     let convert = |root: &std::path::Path, drafter_problem: Option<&str>, dry_run| {
-        family.convert(root, quant, output, Some(&origin), drafter_problem, args.text_only, dry_run)
+        family.convert(root, quant, output, Some(&origin), drafter_problem, args.imatrix.as_deref(), args.text_only, dry_run)
             .map_err(AppError::Input)
     };
     let bytes = convert(prepared.path(), plan.drafter_problem.as_deref(), true)?;

@@ -127,7 +127,11 @@ impl LoadedImatrix {
             let info = gguf
                 .tensor_info(name)
                 .expect("name from tensor_names is valid");
-            let (n_per_row, n_mat) = checked_shape(&info.shape)?;
+            let (n_per_row, n_mat) = checked_shape(&info.shape).ok_or_else(|| {
+                ImatrixError::Parse {
+                    detail: format!("{name} has the unusable shape {:?}", info.shape),
+                }
+            })?;
             validate_f32_layout(info, n_per_row.checked_mul(n_mat).unwrap())?;
             let payload = read_f32_tensor(path, &gguf, info).map_err(ImatrixError::from)?;
             let acc = registry.register(stripped, n_per_row, n_mat)?;
@@ -268,20 +272,19 @@ fn shape_to_n_per_row_and_n_mat(shape: &[usize]) -> (usize, usize) {
         // shape is [n_mat, n_per_row] after the reader's reverse.
         [n_mat, n_per_row] => (*n_per_row, *n_mat),
         [n_per_row] => (*n_per_row, 1),
-        _ => (shape.iter().product(), 1),
+        _ => unreachable!("checked_shape admits one or two dimensions"),
     }
 }
 
-fn checked_shape(shape: &[usize]) -> Result<(usize, usize), ImatrixError> {
+fn checked_shape(shape: &[usize]) -> Option<(usize, usize)> {
     if shape.is_empty()
+        || shape.len() > 2
         || shape.contains(&0)
         || shape.iter().try_fold(1usize, |a, b| a.checked_mul(*b)).is_none()
     {
-        return Err(ImatrixError::Parse {
-            detail: format!("invalid imatrix tensor shape {shape:?}"),
-        });
+        return None;
     }
-    Ok(shape_to_n_per_row_and_n_mat(shape))
+    Some(shape_to_n_per_row_and_n_mat(shape))
 }
 
 fn validate_f32_layout(
@@ -356,7 +359,7 @@ mod tests {
     #[test]
     fn rejects_invalid_shapes_before_allocating() {
         for shape in [&[][..], &[0][..], &[1, 0][..], &[usize::MAX, 2][..]] {
-            assert!(checked_shape(shape).is_err());
+            assert!(checked_shape(shape).is_none());
         }
         assert_eq!(checked_shape(&[3, 4]).unwrap(), (4, 3));
     }

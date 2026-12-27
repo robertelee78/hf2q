@@ -101,7 +101,7 @@ impl Profile {
     }
 
     /// Storage of a large matrix that does not stay NVFP4.
-    fn matrix(self, name: &str, dims: &[u64]) -> Result<GgmlType> {
+    fn matrix(self, name: &str, dims: &[u64], imatrix: bool) -> Result<GgmlType> {
         let width = dims[0] as usize;
         Ok(match self {
             // The output matrix is the most sensitive one.
@@ -109,13 +109,13 @@ impl Profile {
                 GgmlType::Q4_K
             }
             Self::Standard(GgufFtype::BF16) => GgmlType::BF16,
-            Self::Standard(ftype) => standard(ftype, name, dims)?,
+            Self::Standard(ftype) => standard(ftype, name, dims, imatrix)?,
             _ => GgmlType::Q8_0,
         })
     }
 }
 
-fn standard(ftype: GgufFtype, name: &str, dims: &[u64]) -> Result<GgmlType> {
+fn standard(ftype: GgufFtype, name: &str, dims: &[u64], imatrix: bool) -> Result<GgmlType> {
     let layer = name
         .strip_prefix("blk.")
         .and_then(|rest| rest.split('.').next())
@@ -128,6 +128,7 @@ fn standard(ftype: GgufFtype, name: &str, dims: &[u64]) -> Result<GgmlType> {
     let hparams = HParams { n_expert: 128, n_head: 24, n_head_kv: 8, n_layer: visits, n_mtp_layers: 0 };
     let mut state = QsState::new(ftype, arch, LlmType::Other, hparams);
     state.has_tied_embeddings = false;
+    state.has_imatrix = imatrix;
     state.n_attention_wv = 24;
     state.n_ffn_down = visits as i32;
     state.n_ffn_gate = visits as i32;
@@ -235,6 +236,7 @@ pub(crate) fn convert_public(
     output: &Path,
     origin: Option<&str>,
     drafter_problem: Option<&str>,
+    imatrix: Option<&Path>,
     text_only: bool,
     dry_run: bool,
 ) -> Result<u64> {
@@ -257,6 +259,7 @@ pub(crate) fn convert_public(
             projector_metadata(),
             plan::projector(&catalog)?,
             None,
+            Importance::new(),
         )?);
     }
     let drafter = || -> Result<Option<Member<'_>>> {
@@ -268,6 +271,7 @@ pub(crate) fn convert_public(
             drafter::metadata(root)?,
             drafter::plan(&catalog)?,
             Some(shards),
+            Importance::new(),
         )
         .map(Some)
     };
@@ -289,18 +293,19 @@ pub(crate) fn convert_public(
             eprintln!(
                 "hf2q convert: no drafter {tense} written: {}. The model works without it, but slower. To try again: {}",
                 problem.trim_end_matches('.'),
-                again(root, origin, quant, output, text_only)
+                again(root, origin, quant, output, imatrix, text_only)
             );
         } else if no_drafter {
             eprintln!("hf2q convert: no drafter {tense} written: the source has none");
         }
     };
-    members.push(Member::new(
-        output.to_owned(),
-        metadata(root, profile)?,
-        plan::plan(&catalog, profile)?,
-        None,
-    )?);
+    let entries = plan::plan(&catalog, profile, imatrix.is_some())?;
+    let mut fields = metadata(root, profile)?;
+    let mut weights = Importance::new();
+    if let Some(path) = imatrix {
+        weights = importance(path, &entries, &mut fields)?;
+    }
+    members.push(Member::new(output.to_owned(), fields, entries, None, weights)?);
     let bytes = members.iter().map(|member| member.bytes).sum::<u64>();
     // One writer per file, together with the other conversions. A second run
     // waits here and then finds the outputs below.
@@ -372,7 +377,14 @@ pub(crate) fn convert_public(
 }
 
 /// The command that converts the same source again, to names that are free.
-fn again(root: &Path, origin: Option<&str>, quant: &str, output: &Path, text_only: bool) -> String {
+fn again(
+    root: &Path,
+    origin: Option<&str>,
+    quant: &str,
+    output: &Path,
+    imatrix: Option<&Path>,
+    text_only: bool,
+) -> String {
     let quote = |text: String| {
         let plain = |c: char| c.is_ascii_alphanumeric() || "/._-@+=:".contains(c);
         if text.chars().all(plain) {
@@ -391,11 +403,64 @@ fn again(root: &Path, origin: Option<&str>, quant: &str, output: &Path, text_onl
         })
         .unwrap_or_default();
     format!(
-        "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert {} --quant {quant} -o {}{}",
+        "HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert {} --quant {quant} -o {}{}{}",
         quote(origin.map_or_else(|| root.display().to_string(), str::to_owned)),
         quote(output.with_file_name(format!("{free}.gguf")).display().to_string()),
+        imatrix.map(|path| format!(" --imatrix {}", quote(path.display().to_string()))).unwrap_or_default(),
         if text_only { " --text-only" } else { "" },
     )
+}
+
+/// The weights of an imatrix by tensor name, one row or one row per expert.
+type Importance = std::collections::HashMap<String, Vec<f32>>;
+
+/// Use any imatrix whose tensors have the names and widths of this model.
+fn importance(path: &Path, entries: &[plan::Entry<'_>], fields: &mut Metadata) -> Result<Importance> {
+    use crate::quantize::imatrix::{third_party, AccumulatorRegistry, ImatrixData};
+    let mut data = ImatrixData::load_from_path(path)?;
+    // Some converters use the source's names for the loop gates.
+    let mut renamed = AccumulatorRegistry::new();
+    for (name, bank) in data.loaded.registry.iter() {
+        let mut bank = bank.clone();
+        if !entries.iter().any(|entry| entry.name == name) {
+            bank.name = public_tensor_name(name);
+        }
+        renamed.insert_completed(bank)?;
+    }
+    data.loaded.registry = renamed;
+    let targets = entries
+        .iter()
+        .map(|entry| third_party::ImatrixTarget {
+            name: entry.name.clone(),
+            n_per_row: entry.dims[0] as usize,
+            n_mat: entry.dims.get(2).map_or(1, |&n| n as usize),
+        })
+        .collect::<Vec<_>>();
+    third_party::validate_targets(&data, &targets)?;
+    let mut weights = Importance::new();
+    let mut users = 0;
+    for entry in entries.iter().filter(|entry| entry.kind.consumes_importance()) {
+        users += 1;
+        if let Some(bank) = data.loaded.accumulator(&entry.name) {
+            weights.insert(entry.name.clone(), bank.importance());
+        }
+    }
+    if users == 0 {
+        eprintln!("hf2q convert: the imatrix changes nothing, because this type does not use one");
+    } else {
+        eprintln!(
+            "hf2q convert: the imatrix covers {} of the {users} matrices that use one",
+            weights.len()
+        );
+    }
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    fields.extend([
+        ("quantize.imatrix.file", M::String(file.into_owned())),
+        ("quantize.imatrix.dataset", M::String(data.loaded.datasets.join(", "))),
+        ("quantize.imatrix.entries_count", M::U32(data.tensor_pair_count() as u32)),
+        ("quantize.imatrix.chunks_count", M::U32(data.loaded.chunk_count)),
+    ]);
+    Ok(weights)
 }
 
 /// One GGUF file of the conversion.
@@ -406,10 +471,11 @@ struct Member<'a> {
     bytes: u64,
     /// Where the tensors of the drafter come from; the others are the model's.
     drafter: Option<Shards>,
+    importance: Importance,
 }
 
 impl<'a> Member<'a> {
-    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>, drafter: Option<Shards>) -> Result<Self> {
+    fn new(path: PathBuf, fields: Metadata, entries: Vec<plan::Entry<'a>>, drafter: Option<Shards>, importance: Importance) -> Result<Self> {
         let header = writer(Cursor::new(Vec::new()), &fields, &entries)?.planned_header()?;
         let payload = entries
             .iter()
@@ -421,6 +487,7 @@ impl<'a> Member<'a> {
             entries,
             bytes: header.len() as u64 + payload,
             drafter,
+            importance,
         })
     }
 
@@ -428,7 +495,7 @@ impl<'a> Member<'a> {
         let staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut writer = writer(staged.as_file().try_clone()?, &self.fields, &self.entries)?;
         let shards = self.drafter.as_ref().unwrap_or(source);
-        stream::stream(&self.entries, shards, source, &mut writer)?;
+        stream::stream(&self.entries, &self.importance, shards, source, &mut writer)?;
         shards.check_stable()?;
         writer.finalize()?;
         let file = writer.into_inner();
