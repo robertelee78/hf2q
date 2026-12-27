@@ -599,7 +599,9 @@ pub struct ConvertCliArgs {
     ///     `apex-compact`, `apex-i-compact`, `apex-mini`.
     ///   - DeepSeek-V4 agent profile: `deepseek4-agentic-q2` (Q2_K
     ///     expert gate/up, Q3_K expert down, Q8_0 context path).
-    ///   - Inkling 2 Mini only: `nvfp4` keeps the source's own 4-bit experts.
+    ///   - Inkling 2 Mini: `bf16`, `q8_0`, `q6_k`, `q5_k_m`, `q5_k_s`, `q4_k_m`,
+    ///     `q4_k_s`, `q4_0`, `iq4_nl`, `iq4_xs`, and `nvfp4`, which keeps the
+    ///     source's own 4-bit experts.
     ///
     /// Reserved / out-of-scope names (per ADR §P7 AC#1 + Decision §6).
     /// Each surfaces a typed `QuantSelectorError` variant with an

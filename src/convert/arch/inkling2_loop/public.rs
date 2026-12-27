@@ -10,7 +10,11 @@ use crate::convert::source_reader::{
 use crate::core::inkling_encoding::InklingTokenizer;
 use crate::core::paired_artifact::ConversionOperationLocks;
 use crate::input::hf_download::check_conversion_output_preflight;
-use crate::quantize::ggml_quants::GgmlType;
+use crate::quantize::ggml_quants::standard_policy::{
+    HParams, LlmType, QsState, StandardPolicy, TensorCategory,
+};
+use crate::quantize::ggml_quants::tensor_ref::{ArchName, SourceDtype, TensorRef};
+use crate::quantize::ggml_quants::{ftype::GgufFtype, GgmlType};
 use anyhow::{ensure, Context, Result};
 
 mod drafter;
@@ -53,15 +57,37 @@ enum Profile {
     Q4,
     /// Keeps the source's NVFP4 experts; everything else large is Q8_0.
     Nvfp4,
+    /// Every expert and large dense matrix is re-encoded in the mix that
+    /// other converters use for this type.
+    Standard(GgufFtype),
 }
+
+const TYPES: &str = "bf16, q8_0, q6_k, q5_k_m, q5_k_s, nvfp4, q4_k_m, q4_k_s, q4_0, iq4_nl or iq4_xs";
 
 impl Profile {
     fn parse(quant: &str) -> Result<Self> {
-        Ok(match quant.to_ascii_lowercase().as_str() {
+        let name = quant.to_ascii_lowercase().replace('-', "_");
+        let name = name.strip_prefix("ud_").unwrap_or(&name);
+        Ok(match name {
             "q8_0" => Self::Q8,
             "q4_k_m" => Self::Q4,
             "nvfp4" => Self::Nvfp4,
-            _ => anyhow::bail!("Inkling has no {quant} conversion; use --quant q8_0, q4_k_m or nvfp4"),
+            "bf16" | "q6_k" | "q5_k_m" | "q5_k_s" | "q4_k_s" | "q4_0" | "iq4_nl" | "iq4_xs" => {
+                Self::Standard(GgufFtype::from_name(name).context("unknown file type")?)
+            }
+            _ if name.ends_with("_xl") => {
+                let nearest = match name {
+                    "q8_k_xl" => "q8_0",
+                    "q6_k_xl" => "q6_k",
+                    "q5_k_xl" => "q5_k_m",
+                    "q4_k_xl" => "nvfp4",
+                    _ => "q4_k_m",
+                };
+                anyhow::bail!(
+                    "{quant} is a mix that its publisher chose by hand, not a standard type; the nearest type hf2q writes for Inkling is --quant {nearest}"
+                )
+            }
+            _ => anyhow::bail!("hf2q does not convert Inkling to {quant}; use --quant {TYPES}"),
         })
     }
 
@@ -70,17 +96,48 @@ impl Profile {
             Self::Q8 => 7,
             Self::Q4 => 15,
             Self::Nvfp4 => 39,
+            Self::Standard(ftype) => ftype as u32,
         }
     }
 
     /// Storage of a large matrix that does not stay NVFP4.
-    fn matrix(self, width: usize) -> GgmlType {
-        if self == Self::Q4 && width % GgmlType::Q4_K.block_size() == 0 {
-            GgmlType::Q4_K
-        } else {
-            GgmlType::Q8_0
-        }
+    fn matrix(self, name: &str, dims: &[u64]) -> Result<GgmlType> {
+        let width = dims[0] as usize;
+        Ok(match self {
+            // The output matrix is the most sensitive one.
+            Self::Q4 if name != "output.weight" && width % GgmlType::Q4_K.block_size() == 0 => {
+                GgmlType::Q4_K
+            }
+            Self::Standard(GgufFtype::BF16) => GgmlType::BF16,
+            Self::Standard(ftype) => standard(ftype, name, dims)?,
+            _ => GgmlType::Q8_0,
+        })
     }
+}
+
+fn standard(ftype: GgufFtype, name: &str, dims: &[u64]) -> Result<GgmlType> {
+    let layer = name
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split('.').next())
+        .map(str::parse::<usize>)
+        .transpose()?;
+    // The recipe asks only whether the architecture is Falcon.
+    let arch = ArchName::Llama3;
+    // It counts 24 layers, and 12 of them again for each of two more passes.
+    let visits = 48;
+    let hparams = HParams { n_expert: 128, n_head: 24, n_head_kv: 8, n_layer: visits, n_mtp_layers: 0 };
+    let mut state = QsState::new(ftype, arch, LlmType::Other, hparams);
+    state.has_tied_embeddings = false;
+    state.n_attention_wv = 24;
+    state.n_ffn_down = visits as i32;
+    state.n_ffn_gate = visits as i32;
+    state.n_ffn_up = visits as i32;
+    // Every layer has one matrix of each kind, so the layer is the count.
+    state.i_attention_wv = layer.unwrap_or(0) as i32;
+    state.i_ffn_down = state.i_attention_wv;
+    let shape = dims.iter().map(|&n| n as usize).collect::<Vec<_>>();
+    let tensor = TensorRef { name, shape: &shape, source_dtype: SourceDtype::BF16, arch, layer_index: layer };
+    Ok(StandardPolicy::new().target_for(&mut state, &tensor, TensorCategory::classify(name))?)
 }
 
 fn metadata(root: &Path, profile: Profile) -> Result<Metadata> {

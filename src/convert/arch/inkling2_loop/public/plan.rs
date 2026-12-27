@@ -166,15 +166,12 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
                     && !tensor.destination.ends_with(".ffn_gate_inp.weight");
                 let dims = shape.into_iter().rev().collect::<Vec<_>>();
                 entries.push(Entry {
-                    name: destination,
-                    // The output matrix is the most sensitive one.
-                    kind: if tensor.destination == "output.weight" {
-                        GgmlType::Q8_0
-                    } else if quantizable {
-                        profile.matrix(dims[0] as usize)
+                    kind: if quantizable {
+                        profile.matrix(&destination, &dims)?
                     } else {
                         GgmlType::F32
                     },
+                    name: destination,
                     dims,
                     source: Source::Dense {
                         name,
@@ -189,14 +186,15 @@ pub(super) fn plan(catalog: &Catalog, profile: Profile) -> Result<Vec<Entry<'_>>
                 ..
             } => {
                 let nv = tensor.group == Group::Nvfp4;
-                let kind = if nv && profile != Profile::Q8 {
+                let dims = gguf_shape.into_iter().map(u64::from).collect::<Vec<_>>();
+                let kind = if nv && matches!(profile, Profile::Q4 | Profile::Nvfp4) {
                     GgmlType::NVFP4
                 } else {
-                    profile.matrix(gguf_shape[0] as usize)
+                    profile.matrix(&tensor.destination, &dims)?
                 };
                 entries.push(Entry {
                     name: tensor.destination.clone(),
-                    dims: gguf_shape.into_iter().map(u64::from).collect(),
+                    dims,
                     kind,
                     source: Source::Expert {
                         name,

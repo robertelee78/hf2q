@@ -1,7 +1,7 @@
 use super::plan::{Entry, Source, Transform};
 use super::*;
 use crate::convert::arch::inkling2_loop::catalog::Dtype;
-use crate::quantize::ggml_quants::{q4_k, q8_0};
+use crate::quantize::ggml_quants::quantizer::{quantizer_for, Quantizer};
 use mlx_native::gguf::inkling::ExpertCodec;
 
 const BATCH: usize = 32;
@@ -72,25 +72,26 @@ fn emit_values(
         GgmlType::F32 => {
             writer.write_tensor_payload_chunk(index, bytemuck::cast_slice(values))?
         }
-        // Values of a BF16 source come back exactly.
-        GgmlType::BF16 => {
-            let bytes = values
-                .iter()
-                .flat_map(|&value| half::bf16::from_f32(value).to_le_bytes())
-                .collect::<Vec<_>>();
-            writer.write_tensor_payload_chunk(index, &bytes)?
-        }
         _ => writer.write_tensor_payload_chunk(index, &quantize(kind, values, width)?)?,
     }
     Ok(())
 }
 
 fn quantize(kind: GgmlType, values: &[f32], width: usize) -> Result<Vec<u8>> {
-    Ok(match kind {
-        GgmlType::Q4_K => q4_k::quantize(values, width, None),
-        GgmlType::Q8_0 => q8_0::quantize(values, width, None)?,
-        _ => anyhow::bail!("Inkling conversion does not write {kind:?} matrices"),
-    })
+    use rayon::prelude::*;
+    // Values of a BF16 source come back exactly.
+    if kind == GgmlType::BF16 {
+        return Ok(values
+            .iter()
+            .flat_map(|&value| half::bf16::from_f32(value).to_le_bytes())
+            .collect());
+    }
+    let quantizer = quantizer_for(kind)?;
+    let rows = values
+        .par_chunks(4 * width)
+        .map(|rows| quantizer.quantize(rows, width, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.concat())
 }
 
 pub(super) fn stream(
