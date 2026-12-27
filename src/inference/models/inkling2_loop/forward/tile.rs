@@ -118,6 +118,14 @@ impl Target<'_> {
         (rows > Self::PLAIN_ROWS).then(|| 2 * (Self::WIDE_ROWS[0] / rows).max(1))
     }
 
+    /// Whether this conversation has the work space for a wider tile than
+    /// those beside others, in a tile or between two.
+    pub(crate) fn holds_wide(&self) -> bool {
+        let tile = self.tile.as_ref().map(|tile| &tile.space);
+        let mut spaces = tile.into_iter().chain(&self.space);
+        spaces.any(|space| space.full > self.prompt_rows)
+    }
+
     /// Rows of the tile at `at` when `rows` more rows follow from there. The
     /// answer must not depend on other conversations, so where tiles end
     /// follows from the start of the read alone. A local ring holds as many

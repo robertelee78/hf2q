@@ -51,7 +51,7 @@ struct Active<'v> {
     cached: usize,
     publish: bool,
     pending: bool,
-    /// Another conversation wrote while this prompt was read.
+    /// Another conversation wrote since this one came.
     shared: bool,
     next: Option<u32>,
     /// Guessed tokens after `next`.
@@ -394,19 +394,22 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
     }
 
     /// Whether the next tile of the prompt `a`, with `left` tokens to go, may
-    /// be a wide one. Work space for one is planned, so only the oldest prompt
-    /// gets it. It gets none while a prompt waits that would pass it, so a
-    /// short follow-up waits for the wide tile that has begun and no other,
-    /// and none any more once somebody writes beside it.
-    fn wide(&mut self, a: &mut Active<'_>, left: usize) -> bool {
+    /// be a wide one: only for the oldest prompt, and only while nobody writes
+    /// and no prompt waits that would pass it now. That one then waits for the
+    /// wide tile that has begun and no other. Work space for one wide tile is
+    /// planned. Narrow tiles may use it too, so nobody else may hold it.
+    fn wide(&mut self, a: &Active<'_>, left: usize) -> bool {
         let oldest = self.scheduler.prefill_handles_fifo().first() == Some(&a.handle);
-        let mut passed = false;
-        for (b, execution) in self.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
-            a.shared |= b.decode.is_some();
-            let theirs = b.job.req.prompt.len() - execution.target().position();
-            passed |= !b.job.delivery.cancelled() && passes(theirs, left);
-        }
-        oldest && !passed && !a.shared
+        let others = self.lanes.iter_mut().filter_map(|l| l.active.as_mut());
+        let mut others = others.map(|(b, execution)| (b, execution.target()));
+        oldest
+            && !a.shared
+            && !others.any(|(b, target)| {
+                b.decode.is_some()
+                    || target.holds_wide()
+                    || !b.job.delivery.cancelled()
+                        && passes(b.job.req.prompt.len() - target.position(), left)
+            })
     }
 
     /// The waiting prompts, the one to read now first. They are read one after
@@ -498,7 +501,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.
                     let left = a.job.req.prompt.len() - before;
-                    let wide = self.wide(&mut a, left);
+                    let wide = self.wide(&a, left);
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
                     execution.before_text(wide, end - before)?;
@@ -738,6 +741,11 @@ fn drive(mut owner: Owner<'_, '_, '_, '_>, jobs: &mut mpsc::Receiver<Job>) -> Re
             SchedulerStep::Mixed { decode_handles, .. } => (decode_handles, true),
         };
         owner.round += 1;
+        if !decoders.is_empty() {
+            for (a, _) in owner.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
+                a.shared = true;
+            }
+        }
         let start = Instant::now();
         owner.decode(&decoders)?;
         if reading {
