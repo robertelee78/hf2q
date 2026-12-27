@@ -56,7 +56,7 @@ var constants = 0
 var failed: [String] = []
 for name in library.functionNames.sorted() {
   guard let function = library.makeFunction(name: name),
-    !function.functionConstantsDictionary.values.contains(where: { $0.required })
+    function.functionConstantsDictionary.isEmpty
   else {
     constants += 1
     continue
