@@ -239,6 +239,8 @@ pub(super) struct Graph {
     fresh: Vec<MlxBuffer>,
     /// Planes of the rows before the visits in `TAPS`.
     taps: [usize; 3],
+    /// What the head would have read of a window without scores.
+    unread: Vec<usize>,
     /// Counts the windows, so that no row of an older one is used.
     window: u64,
     /// Rows of the last window that are in `fresh`.
@@ -339,6 +341,7 @@ impl Graph {
             fresh: (0..48).map(|_| b(&[rows, FRESH])).collect::<Result<_>>()?,
             taps: [0; 3],
             window: 0,
+            unread: Vec::new(),
             fresh_rows: 0,
             steering: match glp {
                 Some(plan) => plan.sites(d, r)?,
@@ -652,8 +655,9 @@ impl Graph {
         let mut experts = self.experts[n - 1].take().unwrap();
         let result = self.encode(r, d, bank, lanes, rows, &mut experts, stop);
         self.experts[n - 1] = Some(experts);
-        let (pass, live, taps) = result?;
+        let (pass, live, taps, unread) = result?;
         self.taps = taps;
+        self.unread = unread;
         pass.finish()?;
         self.check()?;
         Ok(live)
@@ -675,7 +679,7 @@ impl Graph {
         rows: Rows,
         experts: &mut moe::Scratch,
         stop: Option<Stop>,
-    ) -> Result<(Pass<'d>, usize, [usize; 3])> {
+    ) -> Result<(Pass<'d>, usize, [usize; 3], Vec<usize>)> {
         let n = rows.len();
         let plan = VisitPlan::reference().0;
         let visits = stop.map_or(plan.len(), |stop| stop.visits);
@@ -797,11 +801,8 @@ impl Graph {
         let emit = lanes
             .iter()
             .any(|t| t.pending.as_ref().is_some_and(|p| p.emit));
-        // A drafter reads the input of the head also of a row without scores.
-        let drafts = lanes
-            .iter()
-            .any(|t| t.memory.as_ref().is_some_and(|memory| memory.active));
-        if stop.is_none() && (emit || drafts) {
+        blocks.push(live);
+        if stop.is_none() && emit {
             self.head(
                 &mut pass.encoder,
                 r,
@@ -809,11 +810,11 @@ impl Graph {
                 bank,
                 n,
                 &blocks,
-                live,
-                emit.then_some(lanes[0].valid),
+                lanes[0].valid,
             )?;
+            blocks.clear();
         }
-        Ok((pass, live, taps))
+        Ok((pass, live, taps, blocks))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -859,26 +860,11 @@ impl Graph {
         d: &MlxDevice,
         bank: &Bank<'_>,
         n: usize,
-        blocks: &[usize],
-        live: usize,
-        valid: Option<usize>,
+        sources: &[usize],
+        valid: usize,
     ) -> Result<()> {
         let w = &bank.shared;
-        let mut sources = blocks.to_vec();
-        sources.push(live);
-        let depth = Depth {
-            rows: n as u32,
-            sources: sources.len() as u32,
-            gated: 0,
-            queries: 1,
-            message: 0,
-            narrow: 0,
-        };
-        let query = Some("output_depth_query");
-        self.depth(e, w, depth, &sources, None, query, &["output_norm.weight"])?;
-        let Some(valid) = valid else {
-            return Ok(()); // only the input of the head is wanted
-        };
+        self.blend(e, w, n, sources)?;
         let stride = self.scores.shape()[1];
         let (x, y) = (
             view(&self.inputs, &[n, WIDTH])?,
@@ -900,6 +886,26 @@ impl Graph {
             [valid.div_ceil(256), n, 1],
         );
         Ok(())
+    }
+
+    /// The input of the head: the last row of every source, blended.
+    fn blend(
+        &self,
+        e: &mut CommandEncoder,
+        w: &Weights,
+        n: usize,
+        sources: &[usize],
+    ) -> Result<()> {
+        let depth = Depth {
+            rows: n as u32,
+            sources: sources.len() as u32,
+            gated: 0,
+            queries: 1,
+            message: 0,
+            narrow: 0,
+        };
+        let query = Some("output_depth_query");
+        self.depth(e, w, depth, sources, None, query, &["output_norm.weight"])
     }
 
     pub(super) fn window(&self) -> u64 {

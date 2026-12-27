@@ -170,6 +170,20 @@ pub(in super::super) struct Ahead {
 }
 
 impl Graph {
+    /// The drafter also reads the input of the head, which a prompt row
+    /// without scores has skipped. A fault here is the drafter's alone.
+    pub(in super::super) fn blend_unread(&mut self, d: &MlxDevice, w: &Weights) -> Result<()> {
+        let sources = std::mem::take(&mut self.unread);
+        if sources.is_empty() {
+            return Ok(());
+        }
+        self.status.as_mut_slice::<u32>()?[0] = 0;
+        let mut pass = Pass::new(d)?;
+        self.blend(&mut pass.encoder, w, 1, &sources)?;
+        pass.finish()?;
+        self.check()
+    }
+
     /// Row `at` of the last window becomes the row at `position` of a cache.
     fn copy_row(&self, slots: &mut [Slot], position: usize, at: usize) -> Result<()> {
         let rows = self.fresh_rows;
@@ -286,8 +300,7 @@ impl Target<'_> {
         for (plane, source) in graph.planes.iter_mut().zip(sources) {
             plane.as_mut_slice::<f32>()?[..WIDTH].copy_from_slice(source);
         }
-        let blocks: Vec<_> = (0..sources.len() - 1).collect();
-        let live = blocks.len();
+        let sources: Vec<_> = (0..sources.len()).collect();
         let mut pass = Pass::new(d)?;
         graph.head(
             &mut pass.encoder,
@@ -295,9 +308,8 @@ impl Target<'_> {
             d,
             &self.bank,
             1,
-            &blocks,
-            live,
-            Some(self.valid),
+            &sources,
+            self.valid,
         )?;
         pass.finish()?;
         graph.check()?;

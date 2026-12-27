@@ -1233,7 +1233,7 @@ The drafter's memory across turns (2026-12-27): the drafter reads the rows of a 
 | before | 1.507 | 1.003 | 0.665 | 0.39 |
 | now | 1.553 | 1.546 | 0.996 | 0.97 |
 
-Texts with drafting on and off were equal: 36 of 36 turns, and 47 of 47 answers that a stop string ended, each with the turn after it. In a test build, 32 of those 47 ended on a right guess. The two layers with a short memory also keep their rows now when a conversation goes back to a shorter saved place; before, they could stay empty until the conversation ended. In a normal omp session with one and four agents, 10 of 65 turns that went on from an existing conversation had these layers empty before, now none. A conversation read from disk still starts with an empty drafter.
+Texts with drafting on and off were equal: 36 of 36 turns, and 47 of 47 answers that a stop string ended, each with the turn after it. In a test build, 32 of those 47 ended on a right guess. When a conversation goes back to a shorter saved place, the two layers with a short memory now keep the rows from before that place that no later row has replaced, and take in new rows at once; before, they could stay empty until the conversation ended. In a normal omp session with one and four agents, 10 of 65 turns that went on from an existing conversation had these layers empty before, now none. A conversation read from disk still starts with an empty drafter.
 
 Ownership: hf2q speculation/transaction owner.
 

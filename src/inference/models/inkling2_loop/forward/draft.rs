@@ -487,10 +487,17 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
 /// Adds a prompt row that the writing graph computed. A row that is missing
 /// would cost the drafter all rows before it.
 pub(super) fn remember(target: &mut Target<'_>) {
+    let bank = Rc::clone(&target.bank);
+    let window = bank.graph.borrow().window();
+    let active = target.memory.as_ref().is_some_and(|memory| memory.active);
+    if !active || !target.kept.as_ref().is_some_and(|(of, _)| *of == window) {
+        return;
+    }
+    let blended = bank.graph.borrow_mut().blend_unread(target.ops.device, &bank.shared);
     let tokens = &mut Vec::new();
     let request = Request { target, anchor: 0, count: 0, tokens };
     let requests = &mut [request];
-    if let Err(error) = propose(requests) {
+    if let Err(error) = blended.and_then(|()| propose(requests)) {
         requests[0].target.disable_drafts(&error);
     }
 }
