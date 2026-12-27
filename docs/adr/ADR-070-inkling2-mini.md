@@ -884,7 +884,7 @@ The longer pause comes once in an answer, while the wide tile that had begun is 
 - Same words and bytes: long texts of 10,292 to 87,030 tokens, each read again with a change 3,000, 9,000 and 20,000 characters before its end, and texts around a picture, 19 requests, gave the same words, went on from the same saved positions and left saved conversations with the same bytes as tiles of 2,048; also with drafting on. 61 requests each with the public file, with it and --glp, and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Damaged files were refused as before.
 - Memory: the largest footprint in a long run was 139 GB instead of 135.
 
-The activation of a prompt tile's experts: `tanh(g / 4) * 4 * sigmoid(g) * tanh(u / 25) * 25` was computed with products that keep the rounded value of results too small for a normal F32 (`ip_mul`). The tile stores it as F16, where everything below 2^-25 is zero, so plain products give the same stored bits. Checked on an M5 Ultra with macOS 27.2: every finite gate with 14 values of up, every finite up with 14 gates, and 2^31 random pairs, no difference as stored. Kernels for few rows keep `ip_mul`, because they store F32. Gate, up and activation of a tile take 7 to 8% less time; every one of 21,600 stand-alone outputs at 87, 983, 1,111 and 2,048 rows was equal. The run on an M5 Max with macOS 27.3 is still to come.
+The activation of a prompt tile's experts: `tanh(g / 4) * 4 * sigmoid(g) * tanh(u / 25) * 25` was computed with products that keep the rounded value of results too small for a normal F32 (`ip_mul`). The tile stores it as F16, where everything below 2^-25 is zero, so plain products give the same stored bits. Checked on an M5 Ultra with macOS 27.2: every finite gate with 14 values of up, every finite up with 14 gates, and 2^31 random pairs, no difference as stored. Kernels for few rows keep `ip_mul`, because they store F32. Gate, up and activation of a tile take 7 to 8% less time; every one of 21,600 stand-alone outputs at 87, 983, 1,111 and 2,048 rows was equal. The run on an M5 Max with macOS 27.3 gave the same: 128.8 thousand million pairs of gate and up without a difference as stored in F16, which says nothing about the F32 values before they are stored, and 21,600 outputs, all equal.
 
 Time to the first token, main `9d2e5615e` against this change, public NVFP4 file, no drafter, two servers of each in the order main, change, change, main, load average 3 to 4:
 
@@ -897,6 +897,17 @@ Time to the first token, main `9d2e5615e` against this change, public NVFP4 file
 | 10,551 | 1.809, 1.814 s | 1.776, 1.775 s |
 | 86,289 | 18.623, 18.629 s | 18.339, 18.335 s |
 | 87,048 | 19.021, 19.035 s | 18.75, 18.753 s |
+
+Tried and not adopted, the expert outputs of a prompt tile as F16: storing the eight outputs of a row as F16 until they are summed made the first token come 1.2 to 1.6% sooner from 7,700 tokens on, and nothing measurable below. Every reading kept the limits, but the mean KL against llama.cpp rose at 24,576 tokens. The rule for a new rounding is that it must not be measurably worse, so the outputs stay F32. Public NVFP4 file, 42 ways to split each text into turns, 512 positions each, paired; the interval is the 95% bootstrap interval over the splits:
+
+| F16 against F32 | mean KL F32 | mean KL F16 | rise and interval | perplexity |
+|---|---:|---:|---:|---:|
+| code, batches of 512 in llama.cpp | 0.00306 | 0.00333 | 0.00027, 0.00009 to 0.00045 | -0.03% |
+| code, batches of 128 | 0.00310 | 0.00342 | 0.00033, 0.00014 to 0.00051 | |
+| prose, batches of 512 | 0.00338 | 0.00361 | 0.00023, 0.00007 to 0.00039 | -0.39% |
+| prose, batches of 128 | 0.00346 | 0.00365 | 0.00020, 0.00005 to 0.00035 | |
+
+The perplexity on the texts' real next tokens did not get worse. An earlier test with fewer splits had not shown the rise. In the same run tiles of up to 8,192 and up to 4,096 rows gave the same scores bit for bit in all 84 cases, with F16 and with F32 outputs alike.
 
 Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
