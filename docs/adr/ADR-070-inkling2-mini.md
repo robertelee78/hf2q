@@ -445,7 +445,7 @@ Amendment (2026-12-23, first result; ggml-org file, M5 Ultra):
 - Prompts: on GPUs with the Metal tensor API, a prompt is read in tiles of up to 1,024 tokens. Attention and the expert projections of a tile use tensor kernels. Admission takes the largest tile that fits (1,024, 512, 256 or 128 rows). Other Macs, and contexts under 64 tokens, keep the 128-row kernels and their speed; M1 to M4 were not measured.
 - Writing: one graph runs a row for each of up to four conversations through all visits and the head, in one series of command buffers, without a CPU read between visits. It replaces the serial chain, the packed route and the joint route; there is no switch. A row writes into its conversation's cache while the graph runs. The journal holds the cells it replaces. A row counts only after the window has ended and its values are finite. An infinite value that a norm, a softmax or a sigmoid would hide becomes NaN there, so that it reaches the check. A cancelled row is put back alone; after a failed window all rows are put back and each conversation runs once more by itself. Two rows of one conversation in a window are refused, because a later row would replace a ring cell that an earlier row still reads; draft rows (D3) must solve that first.
 - A prompt tile or a row whose values fail a check ends only its own request, with an error. An error of the GPU while a prompt is read still ends the worker.
-- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of 64 keys, and a weight of zero does not hide a NaN beyond the end of the history.
+- A rollback also zeroes the cells that the dropped rows appended. Prompt attention reads whole blocks of keys, and a weight of zero does not hide a NaN beyond the end of the history. This matters for the local windows while they are not full; in the global history each tile writes zeros behind its own end first.
 - A conversation keeps up to two positions in memory besides the end of its first prompt: they follow its newest turns. After a cancel or a changed last message it goes on from the furthest of them that still matches. A turn that is cancelled, or that ends at its token limit, keeps the prompt it read. With `--kv-persist`, a longer matching copy on disk is used when memory holds less.
 - The byte limit alone bounds the copies on disk, not a number of files. At the limit a conversation's older copies go first, then its two newest marks and its first prompt, and the newest copy of every conversation last. A damaged file, or one that can never fit, goes before all others. A lower limit applies at the next start.
 - A control vector acts inside the last writer kernel of its visit. Without `--glp` the graph has no steering kernel. A prompt tile steers its rows in the same command as the visit, with the same shader function; the CPU no longer touches them.
@@ -559,7 +559,7 @@ One kernel with both paths was wrong on macOS 27.3 again, although it copied the
 | M5 Max, before | 0.51 | 1.62 | 4.00 | 19.8 | 90.6 |
 | M5 Max, a trial form of the two kernels | not used | 1.47 | 2.98 | 12.8 | 44.6 |
 
-One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 58 ms on the Max after 87,040 tokens; with the mask computed before the product it takes 18 and 85 to 87 ms. Local attention takes 0.45 ms instead of 0.41 on the Ultra. On the Ultra the bits are the same as before in 11 cases of 17 to 1,024 rows after 0 to 88,064 tokens, for global and local attention, and the four texts above have the same divergence.
+Since replaced by one kernel, see "One pass over the history" below. One kernel with both paths and the barrier takes 22.4 ms on the Ultra and 51 to 58 ms on the Max after 87,040 tokens; with the mask computed before the product it takes 18 and 85 to 87 ms. Local attention takes 0.45 ms instead of 0.41 on the Ultra. On the Ultra the bits are the same as before in 11 cases of 17 to 1,024 rows after 0 to 88,064 tokens, for global and local attention, and the four texts above have the same divergence.
 
 | M5 Ultra, public file, drafting off, seconds to the first token | before | now |
 |---|---:|---:|
@@ -772,7 +772,258 @@ Embeddings of a prompt tile: before each tile one core looked up and normalized 
 
 The kernels of `9d2e5615e` with and without this change; public NVFP4 file, no drafter, one read per figure, load average 3. About 1% from 10K on. 61 requests each with the public file, with `--glp` and with a Q4_K_M file, with one and four agents, cancelled reads and a picture, gave the same text, and the 15 conversations saved before the first cancel had the same bytes. An M5 Max was not timed.
 
-Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
+One pass over the history: global attention of a prompt tile no longer reads the keys past the last learned distance with one kernel and all others with a second. `inkling_tile_append` first copies the tile's keys and values behind the history, with zeros up to the next multiple of 32, and `inkling_tile_global` then reads all keys: first those past the last learned distance, without mask and bias, then the rest. The steps for a block of keys are the same. The small buffer that carried peak and sum from one kernel to the next is gone. A read that starts at token 0 has no history; its kernel, `inkling_tile_global_first`, leaves out the loop for distant keys, because one tile was slower with it.
+
+Rows behind the filled ones, checked on the top of this stack with test switches (`b7037f157`, drafting off, a read that starts at position 967 with 25 such rows in the local windows): 100s with changing sign in them gave the same texts and the same 120 rows of scores; not-a-number in them, or in row 0 of the global histories, made the read fail. In the global histories, not-a-number in all unused rows changed nothing in 20 requests with drafting on, off and with `--glp`, because each tile writes zeros behind its own end first. By reading the code, no failed or cancelled read or step leaves a value that is not finite: the rows that were in use are put back and the added ones are set to zero. A read that starts below position 1,024 after a failed one was not run.
+
+The two-kernel form came from an earlier trial on an M5 Max, where a single kernel was slower (51 to 58 against 44.6 ms, above). That trial kept the tile's keys in a buffer of their own; why it was slower was not found out. The same change in two kernels gains almost nothing after a long history.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, fifth arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.236 | 0.235, 0.241 |
+| 1,111 tokens | 0.248, 0.246 | 0.246, 0.249 |
+| 1,224 tokens | 0.268, 0.263 | 0.262, 0.265 |
+| 10,297 tokens | 1.793, 1.781 | 1.772, 1.764 |
+| 10,551 tokens | 1.829, 1.813 | 1.799, 1.807 |
+| 86,289 tokens | 18.60, 18.60 | 17.55, 17.57 |
+| 87,048 tokens | 19.01, 19.08 | 17.96, 17.97 |
+
+Main `9d2e5615e` against this change; public NVFP4 file, no drafter, one read per figure, load average 3 to 5. The third and fourth arm were another build. Reading 87K gains about 5.5%, 10K about 1%; at 1K nothing is gained or lost.
+
+- Same bits where the history ends at a multiple of 32, as in every read from token 0. Elsewhere the blocks of 32 keys now follow the positions; before, the tile's own keys began a new block. That changes the order of adding and where the running peak of a row moves, and so the rounding. The order no longer depends on where the history ended. Conversations saved by an earlier build are not resumed; they are read again.
+- 61 requests each with the public file, with `--glp` and with a Q4_K_M file: one and four agents, follow-ups, cancelled reads and a picture. All texts were the same, except follow-ups that start at token 1,839 and, with `--glp`, the answer to the picture.
+- The four texts, read from token 0 in tiles of 1,024: all 2,048 rows of scores have the same bits as before, so their divergence from llama.cpp stays as it was.
+- To compare the other order of adding, the two 24K texts were also read in tiles of 700, 900, 950, 1,000 and 1,001 rows (512 positions each). The mean KL against llama.cpp over the five was 0.00331 before and 0.00333 now for code (95% interval of the difference -0.0003 to 0.0004), and 0.00326 and 0.00385 for prose (-0.00004 to 0.0016). The prose difference is one position in one of the five reads: token 20,448 with a KL of 1.12 in tiles of 1,000, which puts that read at 0.0057, above the limit of 0.005. It is the position that also jumped with earlier kernels (1.047 and 1.686, above) and reacts to tiny changes; in the other four reads it stays at or below 0.016. The server reads a new text in tiles of 1,024, not of 1,000.
+- In a stand-alone comparison with macOS 27.2.1 on the M5 Ultra, 7,740 outputs of each form in 14 cases had the bits of the kernels before, or, where the order differs, agreed among themselves.
+- The same comparison on an M5 Max with macOS 27.3: 43,200 outputs of each form in 14 cases, none wrong. In the last case below main adds in another order, so there the outputs were only compared with each other.
+
+| Milliseconds for one tile of global attention, M5 Max, macOS 27.3 | before | now | the same change in two kernels |
+|---|---:|---:|---:|
+| 2,048 rows after 1,024 tokens | 2.94 | 2.87 | 2.59 |
+| 1,024 rows after 6,144 | 3.65 | 3.45 | 3.49 |
+| 1,024 rows after 30,720 | 16.2 | 14.5 | 16.1 |
+| 2,048 rows after 61,440 | 64.5 | 56.7 | 64.3 |
+| 1,000 rows after 86,016 | 43.5 | 39.6 | 43.3 |
+| 109 rows after 90,000 | 5.07 | 4.53 | 5.23 |
+
+Local attention, whose kernel got the same source changes, stays within 2%. These are times of the kernels alone, not of the server, on the M5 Max.
+
+Projections of a prompt tile as BF16: every step of a tile rounds the attention projections to BF16 when it reads them, so storing them as F32 only moved more memory. If all projections of a visit are Q8_0, the raw query, relative, sink, gate, key, value and dynamic taps, the gated output and the attention output are now stored as BF16. `planes.metal` has the steps between the products for this storage: queries, keys and values, the residual with its convolution, and what a tile leaves in the caches. Their arithmetic and roundings are those of the kernels of mlx-native that they replace. A global visit no longer copies its keys and values into the cache a second time. The kernel that writes a value now also tests that it is finite, which replaces two passes over the planes. Only the attention does not: a test at its end made a local visit about a fifth slower, and the projection that reads its output reports a value that is not finite, since such an input makes its whole row so. A file with other projections, such as Q4_K_M, and tiles of fewer than 28 rows keep the F32 route; so does writing.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.236, 0.236 | 0.227, 0.229 |
+| 1,111 tokens | 0.245, 0.244 | 0.236, 0.236 |
+| 1,224 tokens | 0.261, 0.262 | 0.251, 0.251 |
+| 10,297 tokens | 1.766, 1.758 | 1.666, 1.675 |
+| 10,551 tokens | 1.792, 1.795 | 1.695, 1.696 |
+| 86,289 tokens | 17.57, 17.56 | 16.80, 16.79 |
+| 87,048 tokens | 17.99, 17.96 | 17.19, 17.19 |
+
+The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. About 3 to 5% at every length.
+
+- Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file (one and four agents, follow-ups, cancelled reads, a picture) gave the same text, and with the public file the 15 conversations saved before the first cancel had the same bytes.
+- 24 copies of the public file with one damaged weight each were all refused, as before.
+- Each new kernel alone, against the one it replaces: at least 21,600 outputs of each attention and projection kernel and 1,200 of each of the other steps, on the M5 Ultra with macOS 27.2.1, all with the bits of the old kernel rounded to BF16, or its own bits for what was BF16 before. The finished stack was tested again with three sets of inputs for the steps between, tiles of 1 to 2,048 rows and starts with every remainder of 4: the same, and all keys, values and residuals also agree with a computation on the CPU. The kernels before come from mlx-native, which compiles them with exact math; a test must do so too. With Metal's default math the compiler may replace a division by a product with the reciprocal, and about one value in some millions then rounds the other way.
+- The same comparison on an M5 Max with macOS 27.3, for commit `0bff98195`: all 56 cases equal, and one value that is not finite was reported in 2,400 of 2,400 cases. For projections and attention the F32 result of the old kernel is first rounded to BF16, so this proves the rounded values and not the F32 bits, which no later step reads; queries, keys and values, residuals and caches are compared bit by bit. A later test for sums of squares that overflow, and one of the message before the experts, are not part of this run.
+
+| Milliseconds for one tile of 2,048 rows, M5 Max, macOS 27.3 | before | now |
+|---|---:|---:|
+| projection, 2,304 to 3,072 columns | 0.612 | 0.562 |
+| projection, 2,304 to 1,024 columns | 0.180 | 0.184 |
+| queries, local, after 4,096 tokens | 0.179 | 0.124 |
+| residual at a boundary, local, after 4,096 tokens | 0.551 | 0.333 |
+| caches, local, after 4,096 tokens | 0.053 | 0.026 |
+| local attention after 4,096 tokens | 1.562 | 1.560 |
+| global attention after 1,024 tokens | 2.701 | 2.718 |
+
+Whole tiles of attention take between 2% less and 1% more in the ten cases. These are kernels alone, not the server.
+
+Up to 8,192 rows at once: a prompt that is read alone is now read in tiles of up to 8,192 tokens instead of 2,048, and no longer ends a tile where it keeps a position for later. An expert then has more rows for each time its weights are unpacked. The rules for where tiles end stay the same: the tiles joined here are those that give the same bits when read as one (`Target::run`). There is no setting.
+
+- Positions inside a tile: the rings on the way would be gone at the end of the tile, so each visit writes them, the short histories and the row they displaced into the memory of the saved position before it commits (`cache/recovery/border.rs`). The position counts only when the turn does. A tile still ends before the last message of a new prompt. The last visit computes all its rows in a tile that keeps such a position.
+- More than 4,096 rows need Q8_0 projections in every visit, as in the public file, because only the kernels for those take that many. Other files get up to 4,096. Admission takes the largest tile that fits without costing a slot or context below the long-context priority; a tile above 2,048 also gives way to a drafter.
+- Beside another conversation tiles stay at 1,024, and a wide tile that has begun is finished, a few visits in each turn; see the reading order below.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, last arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.228, 0.228 | 0.228, 0.225 |
+| 1,111 tokens | 0.235, 0.235 | 0.234, 0.233 |
+| 1,224 tokens | 0.251, 0.251 | 0.250, 0.249 |
+| 10,297 tokens | 1.668, 1.671 | 1.598, 1.595 |
+| 10,551 tokens | 1.693, 1.698 | 1.640, 1.638 |
+| 86,289 tokens | 16.79, 16.81 | 15.28, 15.25 |
+| 87,048 tokens | 17.20, 17.18 | 15.56, 15.56 |
+
+The change above against this one; public NVFP4 file, no drafter, load average 3. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
+
+| Seconds to first token | hf2q | mlx-serve |
+|---|---:|---:|
+| 65 tokens | 0.104, 0.100 | 0.112, 0.113 |
+| 303 tokens | 0.135, 0.133 | 0.165, 0.156 |
+| 1,056 tokens | 0.231, 0.228 | 0.245, 0.246 |
+| 1,195 tokens | 0.226, 0.242 | 0.241, 0.255 |
+| 3,984 tokens | 0.650, 0.644 | 0.574, 0.564 |
+| 7,728 tokens | 1.182, 1.173 | 1.025, 1.013 |
+| 10,107 tokens | 1.556, 1.549 | 1.368, 1.384 |
+| 61,841 tokens | 10.24, 10.22 | 9.95, 9.93 |
+| 72,639 tokens | 12.36, 12.34 | 12.22, 12.17 |
+
+The two servers count two tokens differently. From 4,000 to 10,000 tokens hf2q still needs 12 to 20 % more time.
+
+A second agent that asks while a prompt of 87,000 tokens is read, five starts between 1.9 and 14.2 s after it, same run conditions:
+
+| | before | now |
+|---|---:|---:|
+| first token, about 1,100 tokens | 0.91 to 1.09 s | 0.55 to 0.76 s |
+| first token, about 4,300 tokens | 2.03 to 2.41 s | 1.36 to 2.45 s |
+| its longest pause while writing | 56 to 68 ms | 11 to 115 ms |
+| the long read itself, second agent with 1,100 tokens | 18.2 to 20.3 s | 16.1 to 20.0 s |
+| third agent beside a reader and a writer | 1.08, 1.21 s | 0.96, 1.00 s |
+
+The longer pause comes once in an answer, while the wide tile that had begun is finished; the median pause stayed at 50 ms or less, and a writer beside the reader paused at most 68 ms.
+
+- Same words and bytes: long texts of 10,292 to 87,030 tokens, each read again with a change 3,000, 9,000 and 20,000 characters before its end, and texts around a picture, 19 requests, gave the same words, went on from the same saved positions and left saved conversations with the same bytes as tiles of 2,048; also with drafting on. 61 requests each with the public file, with it and --glp, and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Damaged files were refused as before.
+- Memory: the largest footprint in a long run was 139 GB instead of 135.
+
+The activation of a prompt tile's experts: `tanh(g / 4) * 4 * sigmoid(g) * tanh(u / 25) * 25` was computed with products that keep the rounded value of results too small for a normal F32 (`ip_mul`). The tile stores it as F16, where everything below 2^-25 is zero, so plain products give the same stored bits. Checked on an M5 Ultra with macOS 27.2: every finite gate with 14 values of up, every finite up with 14 gates, and 2^31 random pairs, no difference as stored. Kernels for few rows keep `ip_mul`, because they store F32. Gate, up and activation of a tile take 7 to 8% less time; every one of 21,600 stand-alone outputs at 87, 983, 1,111 and 2,048 rows was equal. The run on an M5 Max with macOS 27.3 gave the same: 128.8 thousand million pairs of gate and up without a difference as stored in F16, which says nothing about the F32 values before they are stored, and 21,600 outputs, all equal.
+
+Time to the first token, main `9d2e5615e` against this change, public NVFP4 file, no drafter, two servers of each in the order main, change, change, main, load average 3 to 4:
+
+| Prompt tokens | Main | Change |
+| --- | --- | --- |
+| 983 | 0.236, 0.236 s | 0.233, 0.231 s |
+| 1,111 | 0.245, 0.246 s | 0.242, 0.241 s |
+| 1,224 | 0.262, 0.261 s | 0.257, 0.258 s |
+| 10,297 | 1.778, 1.783 s | 1.747, 1.747 s |
+| 10,551 | 1.809, 1.814 s | 1.776, 1.775 s |
+| 86,289 | 18.623, 18.629 s | 18.339, 18.335 s |
+| 87,048 | 19.021, 19.035 s | 18.75, 18.753 s |
+
+Tried and not adopted, the expert outputs of a prompt tile as F16: storing the eight outputs of a row as F16 until they are summed made the first token come 1.2 to 1.6% sooner from 7,700 tokens on, and nothing measurable below. Every reading kept the limits, but the mean KL against llama.cpp rose at 24,576 tokens. The rule for a new rounding is that it must not be measurably worse, so the outputs stay F32. Public NVFP4 file, 42 ways to split each text into turns, 512 positions each, paired; the interval is the 95% bootstrap interval over the splits:
+
+| F16 against F32 | mean KL F32 | mean KL F16 | rise and interval | perplexity |
+|---|---:|---:|---:|---:|
+| code, batches of 512 in llama.cpp | 0.00306 | 0.00333 | 0.00027, 0.00009 to 0.00045 | -0.03% |
+| code, batches of 128 | 0.00310 | 0.00342 | 0.00033, 0.00014 to 0.00051 | |
+| prose, batches of 512 | 0.00338 | 0.00361 | 0.00023, 0.00007 to 0.00039 | -0.39% |
+| prose, batches of 128 | 0.00346 | 0.00365 | 0.00020, 0.00005 to 0.00035 | |
+
+The perplexity on the texts' real next tokens did not get worse. An earlier test with fewer splits had not shown the rise. In the same run tiles of up to 8,192 and up to 4,096 rows gave the same scores bit for bit in all 84 cases, with F16 and with F32 outputs alike.
+
+The finished stack with F32 outputs gave the same scores as "One pass over the history" alone, bit for bit in all 84 cases at 24,576 tokens and in the 42 that were run at 2,048. So only that change moves the numbers, and not measurably (against llama.cpp, main is `71384cf93`, 42 splits each):
+
+| text, tokens, batch size of llama.cpp | same next token, main and now | mean KL, main and now | change of KL and interval |
+|---|---:|---:|---:|
+| code, 2,048, 512 | 97.00%, 96.95% | 0.00411, 0.00413 | 0.00003, -0.00006 to 0.00011 |
+| code, 2,048, 128 | 97.05%, 96.98% | 0.00386, 0.00388 | 0.00002, -0.00006 to 0.00010 |
+| prose, 2,048, 512 | 97.44%, 97.47% | 0.00404, 0.00400 | -0.00005, -0.00015 to 0.00005 |
+| prose, 2,048, 128 | 97.14%, 97.14% | 0.00406, 0.00403 | -0.00003, -0.00014 to 0.00008 |
+| code, 24,576, 512 | 99.27%, 99.33% | 0.00300, 0.00306 | 0.00007, -0.00008 to 0.00021 |
+| code, 24,576, 128 | 98.87%, 98.89% | 0.00307, 0.00310 | 0.00002, -0.00012 to 0.00016 |
+| prose, 24,576, 512 | 97.90%, 97.86% | 0.00344, 0.00338 | -0.00006, -0.00015 to 0.00002 |
+| prose, 24,576, 128 | 97.71%, 97.79% | 0.00347, 0.00346 | -0.00001, -0.00008 to 0.00006 |
+
+The limits, 96% and 0.005, are read here as the average per text; one single measurement of 336 is at 95.90%: 2K code split at 183, 896 and 928, batches of 512, 491 of 512 positions; main has 97.07% there and no reading below 96%. The limits were read that way only after this measurement had been seen, so the 2K texts were measured again with 21 new splits and the rule fixed first; none of the new ones lies beyond a limit. The highest mean KL of one reading was 0.00481.
+
+The rounding alone, on the finished stack: three versions took turns on the M5 Ultra, with the public file and no drafter. The new sum kernel gains nothing measurable; F16 gains more than the spread between equal servers from 7.7K tokens on. No gain was shown at 1K and 4K, and none is claimed for the M5 Max.
+
+| Mean seconds to first token, one per server start | F16 | F32, new sum | F32, old sum | F16 ahead of F32, new sum | spread between equal servers |
+|---|---:|---:|---:|---:|---:|
+| 1K | 0.2302, 0.2317, 0.2273 | 0.2258, 0.2334, 0.2370 | 0.2345, 0.2345 | 2.3 ms (1.01 %) | 11.1 ms |
+| 4K | 0.6384, 0.6384, 0.6334 | 0.6381, 0.6432, 0.6519 | 0.6423, 0.6457 | 7.7 ms (1.19 %) | 13.8 ms |
+| 7.7K | 1.1841, 1.1776, 1.1810 | 1.1900, 1.1991, 1.1986 | 1.1962, 1.1988 | 15.0 ms (1.25 %) | 9.1 ms |
+| 10K | 1.4966, 1.5062, 1.5085 | 1.5274, 1.5277, 1.5297 | 1.5208, 1.5262 | 24.5 ms (1.60 %) | 11.9 ms |
+| 62K | 9.4198, 9.4246, 9.4174 | 9.5424, 9.5519, 9.5354 | 9.5299, 9.5348 | 122.6 ms (1.28 %) | 16.5 ms |
+| 87K | 14.5954, 14.5919, 14.5972 | 14.7748, 14.7829, 14.7686 | 14.7472, 14.7585 | 180.6 ms (1.22 %) | 14.3 ms |
+
+Blends, norms and the inputs of the message gates of a prompt tile in one kernel: the separate kernels wrote each blend and message to memory, and the next one read it again and computed its norm. `wide.metal` now has three merged ones, built for each number of sources and queries that a visit can have. `inkling_tile_fore` makes the four messages, the blends for attention and the inputs of its three gates, `inkling_tile_after` the blend and the gate input before the experts, and `inkling_tile_plain` the blends of a visit without messages under their learned norms. The three gates of attention now run step by step together instead of one after the other. Arithmetic, order and roundings are the same. Writing keeps its own kernels.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.221, 0.222 | 0.219, 0.218 |
+| 1,111 tokens | 0.227, 0.228 | 0.225, 0.225 |
+| 1,224 tokens | 0.243, 0.242 | 0.240, 0.239 |
+| 10,297 tokens | 1.552, 1.567 | 1.503, 1.502 |
+| 10,551 tokens | 1.569, 1.570 | 1.529, 1.529 |
+| 86,289 tokens | 14.76, 14.77 | 14.41, 14.42 |
+| 87,048 tokens | 15.05, 15.06 | 14.69, 14.69 |
+
+The change above against this one; public NVFP4 file, no drafter, one read per figure, load average 3. This run and those of the next step, "Start of a read", still had the F16 expert outputs in every hf2q build, so without them hf2q takes about 1.2 to 1.6% longer from 7,700 tokens on. Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (hf2q first and last, no cache):
+
+| Seconds to first token | hf2q | mlx-serve |
+|---|---:|---:|
+| 303 tokens | 0.132, 0.133 | 0.159, 0.160 |
+| 1,056 tokens | 0.214, 0.212 | 0.236, 0.237 |
+| 3,984 tokens | 0.595, 0.591 | 0.564, 0.577 |
+| 7,728 tokens | 1.101, 1.103 | 1.019, 1.011 |
+| 10,107 tokens | 1.482, 1.459 | 1.352, 1.378 |
+| 61,841 tokens | 9.62, 9.61 | 9.92, 9.93 |
+| 72,639 tokens | 11.64, 11.64 | 12.18, 12.20 |
+
+- Same bits: 61 requests each with the public file, with `--glp` and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. With 24 damaged copies, each with one weight that makes the arithmetic overflow, every prompt was refused and the answer held only the reason.
+- Each merged kernel alone, 20,400 outputs of 1 to 8,192 rows against the separate kernels on an M5 Ultra with macOS 27.2: no difference, and every value that is not finite in one of their sources was reported. The run on an M5 Max with macOS 27.3 gave the same: 20,400 outputs, no difference, every such value reported. Neither run tried rows that `--glp` steered, nor the fourth message, which the kernel before the experts reads; the kernel that writes it tests it, and since then the reading one does too.
+
+| Milliseconds, M5 Max, macOS 27.3, separate and merged | 1,024 rows | 4,096 rows | 8,192 rows |
+|---|---:|---:|---:|
+| before the gates, four sources, three blends | 0.543, 0.361 | 2.814, 1.549 | 5.647, 3.279 |
+| before the experts, four sources | 0.147, 0.130 | 0.650, 0.567 | 1.441, 1.275 |
+| without messages, five sources, three blends | 0.326, 0.130 | 1.590, 0.485 | 3.195, 0.995 |
+
+All 15 merged kernels are faster at the four sizes that were timed, 1,024 to 8,192 rows. These are kernels alone, not the server.
+
+Start of a read: a trace with prompts sent 1.5 s apart showed the GPU waiting 21 to 87 ms for the CPU before prompts of 4,300 to 9,900 tokens (in a trial that already used the memory of ended positions again). Three things filled that time:
+
+- Memory for saved positions. Each takes about 160 MB, and the first write to all its pages takes 14 ms; a prompt of some thousand tokens keeps up to three positions on its way and its end. Up to four such images are now made ahead on another core while a prompt is read (`Pool::prepare`), and those of ended positions serve again. Nothing is made at the start of the server, so its first prompts still wait 14 ms for each position they keep. Together with the saved positions and their journals they stay within what admission granted for these. A dropped image no longer counts from the moment another core is told to unmap it, so for some milliseconds, or longer while all cores are busy, the process can hold more than that.
+- The end of the prompt. The CPU copied it, and computed the checksum of every position, before the first token. A tile of more than 1,024 rows that reaches the end now writes it itself, as it does with positions on its way, and the checksum is computed beside the answer. A cancelled read keeps nothing of it, and older positions make room for it only when the prompt is read. This holds for tiles of up to 8,192 rows, which need Q8_0 projections; other files still copy the end on the CPU. A position inside a tile takes the place of an older one when the tile begins, so a read that is cancelled then can cost one older position. The conversation itself stays.
+- The tokenizer, 9 to 17 ms for 7,600 to 10,100 tokens, now 3 to 8. A long text is cut after a line break that an ASCII letter or digit follows, and the parts are encoded on all cores. No match of the splitter can reach over such a place. 22,000 texts (5,500 source and document files, each also with other line ends) gave the same 182,551,481 tokens as a whole.
+
+| Seconds to first token, M5 Ultra, no cache | before (first, fourth arm) | now (second, third arm) |
+|---|---:|---:|
+| 983 tokens | 0.218, 0.219 | 0.215, 0.215 |
+| 1,111 tokens | 0.224, 0.224 | 0.22, 0.22 |
+| 1,224 tokens | 0.237, 0.238 | 0.233, 0.233 |
+| 10,297 tokens | 1.501, 1.508 | 1.439, 1.441 |
+| 10,551 tokens | 1.528, 1.527 | 1.471, 1.471 |
+| 86,289 tokens | 14.407, 14.426 | 14.319, 14.321 |
+| 87,048 tokens | 14.691, 14.682 | 14.598, 14.581 |
+
+Against mlx-serve 26.12.6 with its own default of 8,192 rows and no drafting, in one run (before, now, mlx-serve twice, now, before):
+
+| Seconds to first token | before | now | mlx-serve |
+|---|---:|---:|---:|
+| 303 tokens | 0.127, 0.128 | 0.124, 0.126 | 0.168, 0.164 |
+| 1,056 tokens | 0.218, 0.216 | 0.204, 0.205 | 0.246, 0.245 |
+| 3,984 tokens | 0.599, 0.600 | 0.571, 0.576 | 0.578, 0.575 |
+| 7,728 tokens | 1.102, 1.101 | 1.053, 1.055 | 1.016, 1.006 |
+| 8,476 tokens | 1.252, 1.250 | 1.201, 1.205 | 1.117, 1.114 |
+| 10,107 tokens | 1.465, 1.461 | 1.408, 1.409 | 1.349, 1.377 |
+| 61,841 tokens | 9.606, 9.613 | 9.531, 9.538 | 9.938, 9.933 |
+| 72,639 tokens | 11.638, 11.645 | 11.546, 11.532 | 12.176, 12.187 |
+
+- Same bits: 61 requests each with the public file and with a Q4_K_M file gave the same texts, and the 15 conversations they saved had the same bytes. Eight prompts of 1,100 to 38,000 tokens, each read again with changes 1,500 to 20,000 characters before the end, went on from the same positions with the same words.
+- Memory: 0.5 to 0.7 GB more after each request, of 145 GB.
+
+The finished stack against mlx-serve 26.12.6, commit `00ad19490`, M5 Ultra with macOS 27.2.1, public NVFP4 file, two server starts each in turns, greedy, asked with effort `none`. hf2q comes first in each cell. One agent writes 200 tokens on two or three texts per length, four agents write 300 tokens each; the figures are medians.
+
+| | drafting off: seconds to first token | ms per token written | drafting on: seconds to first token | ms per token written |
+|---|---:|---:|---:|---:|
+| one agent, 1K | 0.232, 0.245 | 10.22, 10.65 | 0.256, 0.268 | 8.42, 8.28 |
+| one agent, 4K | 0.632, 0.587 | 10.27, 10.78 | 0.633, 0.593 | 8.68, 8.02 |
+| one agent, 7.7K | 1.263, 1.116 | 10.41, 11.02 | 1.263, 1.101 | 9.05, 7.22 |
+| one agent, 10K | 1.630, 1.517 | 10.54, 11.16 | 1.641, 1.518 | 9.29, 8.81 |
+| one agent, 62K | 9.781, 9.849 | 12.86, 13.55 | 10.017, 9.840 | 11.05, 9.21 |
+| one agent, 87K | 15.066, 15.360 | 13.86, 14.48 | 15.514, 15.406 | 10.31, 11.80 |
+| four agents, 1K | 0.806, 0.643 | 18.26, 20.82 | 0.825, 0.608 | 18.62, 14.16 |
+| four agents, 1K, second question | 0.181, 0.171 | 17.55, 19.80 | 0.167, 0.163 | 17.93, 14.35 |
+| four agents, 60K | 34.532, 34.281 | 56.71, 50.09 | 35.511, 32.903 | 58.34, 32.38 |
+| four agents, 60K, second question | 0.225, 0.408 | 27.07, 29.06 | 0.213, 0.398 | 27.52, 21.22 |
+
+hf2q does not reach mlx-serve everywhere. Without drafting it writes faster in every case but one, and its first token comes later at 4K to 10K and for four new prompts at 1K, and a little later in two more cases with four agents. In that one case, four agents that read 60K each while others already write, hf2q has all four answers done in 61.84 s against 63.44. With drafting mlx-serve is ahead at most lengths, and clearly with four agents: hf2q checks no guesses while more than one agent writes. All 32 texts of hf2q were the same in both starts and with drafting on and off.
+
+The rows with four agents do not compare like with like. There hf2q wrote a real thought first, 150 of its 300 tokens, and mlx-serve wrote none. "First token" is the first word of the thought for hf2q and the first word of the answer for mlx-serve; the visible answer of hf2q began about 150 tokens later, and the two wrote different texts. The cause: without tools mlx-serve turns effort `none` into the start of an answer inside the prompt, while hf2q allows a short thought when an answer may be 256 tokens or longer. In the rows with one agent (200 tokens) neither thought, but hf2q writes five marks before its first word and mlx-serve none.
+
+Reading order: waiting prompts are read one after the other, the oldest first, because an answer cannot begin before its whole prompt is read. In every second round a prompt that needs at most half as much as the oldest one goes first, so a short follow-up passes a long read and cannot starve it. It gets three times as long as the last piece of the oldest took. A visit of a wide tile takes about 28 ms on an M5 Ultra, and visits are sent ahead of the clock. Beside others a tile of more than 2,048 rows therefore sends at most as many as read 8,192 rows in all in a turn: one visit of 8,192 rows or two of 4,096. An agent that arrives while a prompt is read alone waits for the visits already sent, up to three. A prompt that waits for its picture, or was cancelled, lets the next one read. Beside conversations that write, reading gets three times the time of their step. Both are fixed; there is no setting.
 
 Named numerical limit: a cold prompt and its cached continuation can produce different greedy text even with correct retained state. On the public NVFP4 file, main `5f8c5b424` retained bit-equal state in all 48 visits at 166 and 1,101 tokens, including the local-ring wrap, but the many-row Q8_0 products and one-row products round differently; close expert-router choices amplify the difference. First-position maximum score differences were 0.38 and 1.64 respectively. This exceeds the 0.05 near-tie rule and is not an application of that exception. F32 prompt products cost 69% reading speed in the measured trial and did not remove the divergence; no such change is adopted. Full measurements and limits: [#1071 evidence](https://github.com/robertelee78/hf2q/issues/1071#issuecomment-8024038940). D3 therefore compares drafting off/on with the same prompt partition: cold with cold on fresh runtimes, and cached with cached. Both comparisons require bit-equal scores, tokens and committed state; this does not waive the separate G6/Q2 quality gate.
 

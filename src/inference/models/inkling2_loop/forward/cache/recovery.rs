@@ -1,6 +1,7 @@
 //! ADR-070 G3/V2: serial B2 control. A Turn exclusively owns both
 //! the lane and publication rights. Dropping it abandons only its pending
 //! capture; never advertise a speculative, cancelled or unconsumed tail.
+use super::super::tile::Passing;
 use super::{
     elements, extend, extend_image, install, MmapMut, Pool, Rc, Row, Target, VisitPlan, VOCAB,
 };
@@ -18,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::mem::size_of_val;
 
 mod archive;
+mod border;
 mod cue;
 mod image;
 mod media;
@@ -25,7 +27,9 @@ mod trail;
 
 pub use archive::Archive;
 use archive::Snapshot;
-use image::{Anchor, Fresh, Layout};
+pub(in super::super) use border::Border;
+pub(super) use image::Spare;
+use image::{Anchor, Journal, Layout};
 use media::{Prefix, Stamp};
 pub(super) use trail::TRAIL;
 
@@ -165,13 +169,8 @@ struct Ledger {
     /// The length of the prompt that `anchor` was kept in.
     opening: usize,
     trail: Vec<Anchor>,
-    prompt_undo: Option<PromptUndo>,
+    prompt_undo: Option<Journal>,
     canonical_cue: bool,
-}
-
-struct PromptUndo {
-    data: MmapMut,
-    charge: usize,
 }
 
 // The single committed parent and its live ledger share an ID allocation.
@@ -184,6 +183,13 @@ pub struct Recovery {
     committed: Option<Ledger>,
     archive: Option<Archive>,
     deferred: bool,
+}
+
+/// Memory for the next positions. From `trail::RINGS` on all take the same.
+fn prepare(t: &Target<'_>) -> Result<()> {
+    let bytes = Anchor::extent(t, t.capacity)?;
+    t.state.pool.prepare(bytes);
+    Ok(())
 }
 
 impl Recovery {
@@ -592,6 +598,9 @@ impl Recovery {
             spilled,
             decoder: "serial-target",
         };
+        t.borders.clear();
+        t.passed.clear();
+        t.finish = None;
         let mut turn = Turn {
             owner: self,
             target: t,
@@ -602,7 +611,7 @@ impl Recovery {
             media,
             anchor: None,
             points,
-            fresh: None,
+            finish: None,
             displaces,
             last_message: crate::core::inkling_encoding::last_message(ids),
             pending: None,
@@ -620,7 +629,7 @@ impl Recovery {
 struct Pending {
     ids: Vec<u32>,
     cue: Option<cue::Cue>,
-    prompt_undo: Option<MmapMut>,
+    prompt_undo: Option<Journal>,
     // The end of this prompt. A failed turn must not leave it with older IDs.
     mark: Option<Anchor>,
 }
@@ -637,7 +646,8 @@ pub struct Turn<'a, 'd> {
     anchor: Option<Anchor>,
     /// Positions inside this prompt. A failed or cancelled read drops them.
     points: Vec<Anchor>,
-    fresh: Option<Fresh>,
+    /// The end of the prompt, kept by the tile that read it.
+    finish: Option<Border>,
     /// Another conversation, which had this lane, ends with this turn.
     displaces: bool,
     last_message: Option<usize>,
@@ -656,6 +666,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         generated: Option<&[u32]>,
     ) -> Result<(&'a mut Target<'d>, &'a mut Recovery)> {
         self.target.give_space();
+        self.target.passed.clear();
         if let Some(ids) = generated {
             self.publish(ids)?;
         }
@@ -686,6 +697,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             self.media.iter().any(|s| s.start == self.target.cursor),
             "wrong Inkling image boundary"
         );
+        self.collect();
         self.keep(1)
     }
 
@@ -694,24 +706,47 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// must still fit beside it. An earlier turn has left such a position
     /// already, unless much of the conversation is read new. A long read keeps
     /// more borders on its way. `alone`: nobody waits for the next tile, so it
-    /// may be a wide one, unless that passes a border to keep. `rows` of text
-    /// follow from here.
+    /// may be a wide one. `rows` of text follow from here.
     pub(crate) fn before_text(&mut self, alone: bool, rows: usize) -> Result<()> {
         let at = self.target.cursor;
-        let pair = self.target.pair(rows).filter(|_| alone);
-        self.target.joined = pair
-            .filter(|&(first, _)| !self.keeps(self.near(at + first, rows - first)))
-            .map(|(first, second)| first + second);
-        if self.media.iter().any(|image| image.cuts(at)) {
-            return Ok(());
+        self.collect();
+        self.target.borders.clear();
+        self.target.finish = None;
+        // The place before the last message is kept only once.
+        let last = self.last_message;
+        let last = last.filter(|_| !self.receipt.preserved && self.anchor.is_none());
+        let run = self.target.run(rows, |after| {
+            let near = self.near(at + after, rows - after);
+            if self.session.is_none() {
+                Passing::Free
+            } else if last.is_some_and(|start| near.contains(&start)) {
+                Passing::Stop
+            } else if self.wanted_inside(near) {
+                Passing::Keep
+            } else {
+                Passing::Free
+            }
+        });
+        let (joined, inside) = run.filter(|_| alone).unzip();
+        self.target.joined = joined;
+        if !self.media.iter().any(|image| image.cuts(at)) {
+            let near = self.near(at, rows);
+            if at >= self.receipt.cached + trail::STEP
+                && self.last_message.is_some_and(|start| near.contains(&start))
+            {
+                self.keep(3)?;
+            }
+            self.mark_inside(rows)?;
         }
-        let near = self.near(at, rows);
-        if at >= self.receipt.cached + trail::STEP
-            && self.last_message.is_some_and(|start| near.contains(&start))
-        {
-            self.keep(3)?;
+        for after in inside.unwrap_or_default() {
+            self.keep_inside(after)?;
         }
-        self.mark_inside(rows)
+        self.keep_finish(rows)?;
+        // While the GPU reads: what the next tile or prompt will want.
+        if self.session.is_some() {
+            prepare(self.target)?;
+        }
+        Ok(())
     }
 
     /// The positions for which the border at `at` is the last one before them,
@@ -730,13 +765,6 @@ impl<'a, 'd> Turn<'a, 'd> {
         at..next
     }
 
-    /// Whether a position may be kept at the border before these.
-    fn keeps(&self, near: std::ops::Range<usize>) -> bool {
-        self.session.is_some()
-            && (self.last_message.is_some_and(|start| near.contains(&start))
-                || self.wanted_inside(near))
-    }
-
     /// Capture the settled position of a new prompt, if it is the first.
     fn keep(&mut self, share: usize) -> Result<()> {
         if self.session.is_none() || self.receipt.preserved || self.anchor.is_some() {
@@ -746,7 +774,7 @@ impl<'a, 'd> Turn<'a, 'd> {
         t.state.check(&t.slots, t.cursor)?;
         ensure!(self.pending.is_none(), "Inkling position after the prompt");
         let quota = self.owner.payload_quota(t, self.media.capacity());
-        self.anchor = Anchor::capture(t, quota / share, self.fresh.take())?;
+        self.anchor = Anchor::capture(t, quota / share)?;
         Ok(())
     }
 
@@ -763,6 +791,8 @@ impl<'a, 'd> Turn<'a, 'd> {
                 && Hash::from(Sha256::digest(bytemuck::cast_slice(prompt))) == self.controls,
             "Inkling prefill does not match the requested prompt"
         );
+        self.collect();
+        let t = &*self.target;
         // The lane moved on. Release the older journal before any capture.
         if let Some(ledger) = &mut self.owner.committed {
             ledger.prompt_undo = None;
@@ -778,10 +808,10 @@ impl<'a, 'd> Turn<'a, 'd> {
                 mark = self.mark(0)?;
             } else {
                 let quota = self.owner.payload_quota(t, self.media.capacity());
-                self.anchor = Anchor::capture(t, quota, self.fresh.take())?;
+                self.anchor = self.settled(quota)?;
             }
         }
-        self.fresh = None;
+        self.finish = None;
         self.pending = Some(Pending {
             ids,
             cue: None,
@@ -883,7 +913,7 @@ impl<'a, 'd> Turn<'a, 'd> {
                             t,
                             session,
                             prompt,
-                            Snapshot::BeforeCue(bytemuck::cast_slice(&undo[..])),
+                            Snapshot::BeforeCue(bytemuck::cast_slice(&undo.data[..])),
                         )?
                         .map(|saved| (self.receipt.prompt, saved));
                     commit.persisted |= publication.is_some();
@@ -914,16 +944,7 @@ impl<'a, 'd> Turn<'a, 'd> {
             }
             trail.append(&mut self.points);
             trail.extend(pending.mark.take());
-            let prompt_undo = pending
-                .prompt_undo
-                .take()
-                .map(|data| {
-                    Ok::<_, anyhow::Error>(PromptUndo {
-                        charge: image::charge(t, data.len())?,
-                        data,
-                    })
-                })
-                .transpose()?;
+            let prompt_undo = pending.prompt_undo;
             let ledger = Ledger {
                 session,
                 ids: pending.ids,
