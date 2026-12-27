@@ -4,15 +4,19 @@
 usage: check.py HF2Q [OUT.metallib]
 
 macOS refuses a whole library when one function is in a newer Metal language
-than it knows: 4.0 needs macOS 26, 4.1 needs macOS 27. Fails when a function is
-newer than 4.0 or when no library is found. OUT receives the library, so that
+than it knows: 4.0 needs macOS 26, 4.1 needs macOS 27. A library built for a
+newer macOS than the user's can also load and then fail in single kernels. Fails
+when a function is newer than 4.0 or built for another macOS than 26.2, whatever
+Mac built it, or when no library is found. OUT receives the library, so that
 load.swift can load it.
 """
 import collections
+import re
 import struct
 import sys
 
 NEWEST = (4, 0)
+TARGET = b"26.2.0"
 
 
 def libraries(data):
@@ -55,16 +59,22 @@ def main():
     if not found:
         sys.exit("no Metal library in this file")
     too_new = False
+    targets = set()
     for library, at in found:
         versions = languages(library, at)
         text = ", ".join(f"{n} in Metal {a}.{b}" for (a, b), n in sorted(versions.items()))
         print(f"Metal library of {len(library)} bytes: {text}")
+        built_for = set(re.findall(rb"-apple-macosx([0-9.]+)", library))
+        print("  built for macOS", b", ".join(sorted(built_for)).decode() or "unknown")
         too_new |= max(versions) > NEWEST
+        targets |= built_for or {b"unknown"}
     if len(sys.argv) > 2:
         with open(sys.argv[2], "wb") as out:
             out.write(max(found, key=lambda f: len(f[0]))[0])
     if too_new:
         sys.exit("newer than Metal 4.0: macOS 26 refuses this library")
+    if targets != {TARGET}:
+        sys.exit("not built for macOS 26.2")
 
 
 if __name__ == "__main__":
