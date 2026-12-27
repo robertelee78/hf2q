@@ -1932,11 +1932,19 @@ fn download_hub_artifact(
             progress,
         )?,
     };
-    authenticate_hub_artifact(&cache_dir, artifact, &path, &record).inspect_err(|error| {
+    authenticate_hub_artifact(&cache_dir, artifact, &path, &record).map_err(|error| match error {
         // Gone from the cache, or the next try would find it again.
-        if let DownloadError::Integrity(IntegrityError::ShardMismatch { actual, .. }) = error {
-            discard_corrupt_blob(&path, actual);
+        DownloadError::Integrity(IntegrityError::ShardMismatch { actual, .. })
+            if discard_corrupt_blob(&path, &actual) =>
+        {
+            DownloadError::DownloadFailed {
+                reason: format!(
+                    "`{}` does not match the Hub's checksum; the damaged copy was removed from the cache, start again to download it",
+                    artifact.filename
+                ),
+            }
         }
+        error => error,
     })
 }
 
