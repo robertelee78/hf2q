@@ -39,11 +39,14 @@ impl Gpu {
         {
             use sysctl::Sysctl;
             let read = |name| sysctl::Ctl::new(name).and_then(|c| c.value_string()).ok();
-            let major = read("kern.osproductversion")
-                .and_then(|v| v.split('.').next()?.parse::<u32>().ok());
-            if let (Some(major), Some(chip)) = (major, read("machdep.cpu.brand_string")) {
+            // mlx-native runs the tensor kernels from macOS 26.2 on.
+            let version = read("kern.osproductversion").and_then(|v| {
+                let mut parts = v.trim().split('.').map(str::parse::<u32>);
+                Some((parts.next()?.ok()?, parts.next().and_then(Result::ok).unwrap_or(0)))
+            });
+            if let (Some(version), Some(chip)) = (version, read("machdep.cpu.brand_string")) {
                 let gpu = Self::named(chip.trim());
-                return if gpu.served && major < 26 { Self::OLD_MACOS } else { gpu };
+                return if gpu.served && version < (26, 2) { Self::OLD_MACOS } else { gpu };
             }
         }
         Self::default()
