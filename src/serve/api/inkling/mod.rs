@@ -24,7 +24,8 @@ use crate::inference::glp::{
     GlpMode,
 };
 use crate::inference::models::inkling2_loop::{
-    forward::recovery::ImageSpan, MAX_IMAGE_TOKENS,
+    forward::{recovery::ImageSpan, FULL},
+    MAX_IMAGE_TOKENS,
 };
 use crate::inference::vision::preprocess::MAX_DECODED_IMAGE_PIXELS;
 use anyhow::{ensure, Result};
@@ -607,6 +608,9 @@ async fn unary(
                     .headers_mut()
                     .insert("x-hf2q-cached-tokens", cached_tokens.into());
                 return Ok(response);
+            }
+            GenerationEvent::Error(reason) if reason.contains(FULL) => {
+                return Err(ApiError::no_memory(FULL))
             }
             GenerationEvent::Error(reason) => return Err(ApiError::generation_error(reason)),
             _ => return Err(ApiError::internal_error()),

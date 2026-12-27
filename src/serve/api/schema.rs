@@ -279,6 +279,20 @@ impl ApiError {
         e
     }
 
+    /// The Mac itself has no memory for this conversation right now. Same
+    /// answer as [`Self::slot_budget_exceeded`], for a cause outside hf2q.
+    pub fn no_memory(message: impl Into<String>) -> Self {
+        let mut e = Self::bare(
+            StatusCode::TOO_MANY_REQUESTS,
+            message,
+            "server_error",
+            Some("slot_budget_exceeded"),
+            None,
+        );
+        e.retry_after_seconds = Some(1);
+        e
+    }
+
     /// **Guarantees tune-up item 4 (2026-08-20)** — the request's
     /// prompt + max_tokens KV demand exceeds a hard ceiling it can
     /// NEVER satisfy (per-slot budget, or the entire shared budget in
