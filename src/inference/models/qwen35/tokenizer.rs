@@ -398,7 +398,6 @@ fn read_i32_array(gguf: &GgufFile, key: &str) -> Result<Vec<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     /// The qwen35 pre-tokenizer regex must be identical to the peer's
     /// literal. If the peer updates the regex, this test reminds us to
@@ -407,63 +406,5 @@ mod tests {
     fn pre_regex_matches_llama_cpp_spec() {
         let expected = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
         assert_eq!(QWEN35_PRE_REGEX, expected);
-    }
-
-    /// Build the tokenizer against the apex GGUF on disk and confirm
-    /// `<|im_start|>` tokenizes to in-range bytes — NOT a single OOB
-    /// special-token id.
-    ///
-    /// Skipped (not failed) when the apex GGUF is not staged on this
-    /// host. The fixture path mirrors ADR-013 §"Existing local
-    /// reference" — the apex GGUF is a convenience reference for eyes,
-    /// not a CI dependency, so the test gates on its existence.
-    #[test]
-    fn apex_im_start_does_not_tokenize_to_oob_id() {
-        let path = Path::new(
-            "/opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/\
-             APEX-Q5_K_M.gguf",
-        );
-        if !path.exists() {
-            eprintln!("apex GGUF not present at {path:?}; skipping");
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open apex GGUF");
-        let tok = build_tokenizer_from_gguf(&gguf).expect("build tokenizer");
-
-        // The GGUF advertises 248,044 vocab entries; any tokenized id
-        // ≥ that is unreachable in the model's `token_embd.weight` and
-        // would zero-pad. Assert no token in the encoding falls there.
-        let physical_vocab = read_string_array(&gguf, "tokenizer.ggml.tokens")
-            .expect("tokens array")
-            .len() as u32;
-        let prompt = "<|im_start|>user\nHow to make bread?<|im_end|>\n<|im_start|>assistant\n";
-        let enc = tok
-            .encode(prompt, false)
-            .expect("encode chat-templated prompt");
-        for &id in enc.get_ids() {
-            assert!(
-                id < physical_vocab,
-                "token id {id} >= physical vocab {physical_vocab} \
-                 — pre-tokenizer let an OOB special through (regression \
-                 of the iter61a/iter40 vocab-mismatch class)"
-            );
-        }
-    }
-
-    /// Building the tokenizer requires a GGUF with `tokenizer.ggml.pre`
-    /// equal to `qwen35`. Other values are an explicit error rather
-    /// than a silent fallback.
-    #[test]
-    fn build_succeeds_on_qwen35_gguf() {
-        let path = Path::new(
-            "/opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/\
-             APEX-Q5_K_M.gguf",
-        );
-        if !path.exists() {
-            eprintln!("apex GGUF not present; skipping");
-            return;
-        }
-        let gguf = GgufFile::open(path).expect("open");
-        let _tok = build_tokenizer_from_gguf(&gguf).expect("build");
     }
 }

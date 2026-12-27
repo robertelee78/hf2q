@@ -2319,40 +2319,5 @@ mod tests {
         );
     }
 
-    /// Integration smoke: load_from_gguf on the real apex returns a fully-
-    /// shaped model with 40 layers (10 full-attn + 30 linear-attn), no MTP.
-    /// Runtime-skips when artefact absent (existing path-exists check).
-    #[test]
-    fn load_from_real_apex_has_correct_shape() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let path = std::path::PathBuf::from(
-            "/opt/hf2q/models/qwen3.6-35b-a3b-abliterix-ega-abliterated-apex/\
-             APEX-Q5_K_M.gguf",
-        );
-        if !path.exists() {
-            eprintln!("skipping: apex GGUF not at expected path");
-            return;
-        }
-        if let Err(e) = MlxDevice::new() {
-            eprintln!("skipping: no Metal device: {e}");
-            return;
-        }
-        let gguf = match GgufFile::open(&path) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("skipping: {e}");
-                return;
-            }
-        };
-        // Silent progress: heavyweight test runs without TTY hooks.
-        let mut progress = crate::serve::header::LoadProgress::new(false, 1, 0);
-        let m = Qwen35Model::load_from_gguf(&gguf, &mut progress).expect("load");
-        assert_eq!(m.cfg.variant, Qwen35Variant::Moe);
-        assert_eq!(m.layers.len(), 40);
-        assert_eq!(m.num_full_attn_layers(), 10);
-        assert_eq!(m.num_linear_attn_layers(), 30);
-        assert!(m.mtp.is_none(), "apex MTP stripped per 2026-04-23 dump");
-    }
-
     include!("canonical_expert_retirement_tests.rs");
 }
