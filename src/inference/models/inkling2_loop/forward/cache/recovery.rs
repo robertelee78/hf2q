@@ -513,7 +513,7 @@ impl Recovery {
                 // Neither the old global history nor its rings are reusable.
                 // Release that grant *before* attempting a disk allocation.
                 self.committed = None;
-                t.reset()?;
+                t.reset_for(ids.len())?;
                 let shared = others.iter().filter_map(|(lane, recovery)| {
                     let same = |i, stamp: &Stamp| media.get(i) == Some(stamp);
                     let session = recovery.session_key(lane, name, images.len());

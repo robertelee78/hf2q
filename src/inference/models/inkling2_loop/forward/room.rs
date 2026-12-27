@@ -182,10 +182,12 @@ impl Target<'_> {
         short.map(grow).sum()
     }
 
-    /// The conversation is over: give its memory back, but for one step.
-    pub(super) fn give_back(&mut self) -> Result<()> {
+    /// The conversation is over: give its memory back, but for one step. If
+    /// the next one needs as much for its `rows`, it takes the memory over.
+    pub(super) fn give_back(&mut self, rows: usize) -> Result<()> {
+        let keep = self.steps(rows.max(1));
         self.replant(true, |room, d| {
-            if room.rows > STEP {
+            if room.rows > keep {
                 match Room::new(d, room.full, room.shape) {
                     Ok(new) => *room = new,
                     Err(error) => tracing::warn!(%error, "Inkling keeps a history's memory"),

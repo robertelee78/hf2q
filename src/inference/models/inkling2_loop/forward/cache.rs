@@ -228,6 +228,11 @@ impl Target<'_> {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        self.reset_for(0)
+    }
+
+    /// Reset for another conversation, which starts with so many rows.
+    fn reset_for(&mut self, rows: usize) -> Result<()> {
         self.state.check(&self.slots, self.cursor)?;
         for slot in &mut self.slots {
             slot.settle(0);
@@ -237,7 +242,7 @@ impl Target<'_> {
         self.state.prefix = self.state.origin;
         self.state.lineage = Rc::new(());
         self.state.previous = None;
-        self.give_back()
+        self.give_back(rows)
     }
 
     /// The journal retains one exact predecessor, including evicted local KV
