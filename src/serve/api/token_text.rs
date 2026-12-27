@@ -10,6 +10,7 @@
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::Tokenizer;
 
+use super::registry::partial_marker;
 use crate::core::tokenizer_adapter::byte_level_byte;
 
 /// The part of `text` behind `sent` that may be shown now, and whether a stop
@@ -21,23 +22,15 @@ pub(crate) fn visible_until_stop(
     stops: &[String],
 ) -> (String, bool) {
     let stops = || stops.iter().filter(|stop| !stop.is_empty());
-    let hit = stops().filter_map(|stop| text[*sent..].find(stop.as_str())).min();
+    let hit = find_stop(&text[*sent..], stops());
     if let Some(at) = hit {
         text.truncate(*sent + at);
     }
-    let held = if hit.is_some() {
-        0
+    let end = if hit.is_some() {
+        text.len()
     } else {
-        stops()
-            .filter_map(|stop| {
-                (1..stop.len()).rev().find(|&n| {
-                    stop.is_char_boundary(n) && text[*sent..].ends_with(&stop[..n])
-                })
-            })
-            .max()
-            .unwrap_or(0)
+        *sent + before_partial_stop(&text[*sent..], stops())
     };
-    let end = text.len() - held;
     let visible = text[*sent..end].to_owned();
     *sent = end;
     (visible, hit.is_some())
@@ -45,15 +38,72 @@ pub(crate) fn visible_until_stop(
 
 /// Whether `text` holds a stop string; cuts it right before the earliest one.
 pub(crate) fn cut_at_stop(text: &mut String, stops: &[String]) -> bool {
-    let at = stops
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop.as_str()))
-        .min();
+    let at = find_stop(text, stops.iter().filter(|stop| !stop.is_empty()));
     if let Some(at) = at {
         text.truncate(at);
     }
     at.is_some()
+}
+
+/// The marks that the readers of an answer look for in its text, as far as a
+/// vocabulary has them as one token. `｜DSML｜` begins every tag of a DeepSeek call.
+pub(crate) const MARKS: [&str; 14] = [
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|turn>",
+    "<turn|>",
+    "<|\"|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "｜DSML｜",
+];
+
+/// Stands inside a mark that the model wrote out in ordinary tokens, so that no
+/// reader takes it for the real one. Neither is a character for use in text.
+const WRITTEN: &str = "\u{FFFF}\u{FFFE}";
+
+/// An answer's text as the client gets it.
+pub(crate) fn without_written(text: String) -> String {
+    if text.contains(WRITTEN) {
+        text.replace(WRITTEN, "")
+    } else {
+        text
+    }
+}
+
+/// Where the first of `stops` begins in `text`, as the client would see it.
+pub(crate) fn find_stop<'a>(text: &str, stops: impl Iterator<Item = &'a String> + Clone) -> Option<usize> {
+    let find = |text: &str| stops.clone().filter_map(|stop| text.find(stop.as_str())).min();
+    if !text.contains(WRITTEN) {
+        return find(text);
+    }
+    find(&without_written(text.to_owned())).map(|at| place(text, at))
+}
+
+/// Where an ending begins that could still become one of `stops`.
+pub(crate) fn before_partial_stop<'a>(text: &str, stops: impl Iterator<Item = &'a String>) -> usize {
+    let longest = |text: &str| stops.map(|stop| partial_marker(text, stop)).max().unwrap_or(0);
+    if !text.contains(WRITTEN) {
+        return text.len() - longest(text);
+    }
+    let shown = without_written(text.to_owned());
+    place(text, shown.len() - longest(&shown))
+}
+
+/// The place in `text` of byte `at` of what the client sees.
+fn place(text: &str, mut at: usize) -> usize {
+    let mut from = 0;
+    while let Some(n) = text[from..].find(WRITTEN).filter(|&n| n < at) {
+        from += n + WRITTEN.len();
+        at -= n;
+    }
+    from + at
 }
 
 /// The bytes token `token` contributes to the output stream.
@@ -123,10 +173,57 @@ fn decoder_contains(decoder: &DecoderWrapper, wanted: &dyn Fn(&DecoderWrapper) -
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TokenTextDecoder {
     pending: Vec<u8>,
+    /// The end of the text since the last real mark, no longer than a mark.
+    recent: String,
 }
 
 impl TokenTextDecoder {
+    /// The text of a whole answer, read as if it came token by token.
+    pub(crate) fn all(tokenizer: &Tokenizer, tokens: &[u32]) -> String {
+        let mut decoder = Self::default();
+        let mut text: String = tokens.iter().map(|&token| decoder.push(tokenizer, token)).collect();
+        text.push_str(&decoder.finish());
+        text
+    }
+
+    /// The text of the next token. A mark that arrives as its own token is
+    /// real. One spelled by several tokens is text, about a mark or in a file
+    /// that the model writes, and gets [`WRITTEN`] before its last character.
     pub(crate) fn push(&mut self, tokenizer: &Tokenizer, token: u32) -> String {
+        let mut text = self.decode(tokenizer, token);
+        if MARKS.contains(&text.as_str()) {
+            self.recent.clear();
+            return text;
+        }
+        let before = self.recent.len();
+        self.recent.push_str(&text);
+        if text.contains(['>', '｜']) {
+            let mut written = Vec::new();
+            for mark in MARKS {
+                let last = mark.len() - mark.chars().next_back().map_or(0, char::len_utf8);
+                // One token that holds more than a whole mark keeps it real.
+                let found = self.recent.match_indices(mark).map(|(start, _)| start);
+                let ends = found.filter(|&start| start < before).map(|start| start + last);
+                let mut new = ends.filter(|&at| at >= before).peekable();
+                if new.peek().is_some() && tokenizer.token_to_id(mark).is_some() {
+                    written.extend(new.map(|at| at - before));
+                }
+            }
+            written.sort_unstable();
+            for at in written.into_iter().rev() {
+                text.insert_str(at, WRITTEN);
+            }
+        }
+        let longest = MARKS.iter().map(|mark| mark.len()).max().unwrap_or(0);
+        let mut old = self.recent.len().saturating_sub(longest);
+        while !self.recent.is_char_boundary(old) {
+            old += 1;
+        }
+        self.recent.drain(..old);
+        text
+    }
+
+    fn decode(&mut self, tokenizer: &Tokenizer, token: u32) -> String {
         let bytes = token_raw_bytes(tokenizer, token);
         if self.pending.is_empty() {
             match String::from_utf8(bytes) {
@@ -176,6 +273,7 @@ impl TokenTextDecoder {
     /// (stop string, grammar-dead re-decode).
     pub(crate) fn discard(&mut self) {
         self.pending.clear();
+        self.recent.clear();
     }
 }
 

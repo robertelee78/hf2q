@@ -333,14 +333,27 @@ impl Conversations {
     }
 
     /// Let a slot hold `rows` rows. A cache grows with its conversation: a
-    /// whole context would take seconds to set up and tens of gigabytes. Near
-    /// its end it grows by one plane per window, so that no answer pauses.
-    pub(super) fn reserve(&mut self, device: &MlxDevice, i: usize, rows: usize) -> Result<()> {
+    /// whole context would take seconds to set up and tens of gigabytes. The
+    /// answers of others must not pause for it: a prompt of `prompt` rows gets
+    /// its memory while it is read, a share with each of its next `more` rows,
+    /// and an answer gets one plane per window near the end.
+    pub(super) fn reserve(
+        &mut self,
+        device: &MlxDevice,
+        i: usize,
+        rows: usize,
+        prompt: usize,
+        more: usize,
+    ) -> Result<()> {
         let context = self.context;
         let cache = self.slots[i].cache()?;
         let have = cache.capacity();
         if have < rows.min(context) {
-            cache.grow(device, room(rows, context), usize::MAX)?;
+            cache.grow(device, room(prompt.max(rows), context), usize::MAX)?;
+        } else if have < prompt.min(context) {
+            let next = room(prompt, context);
+            let share = (cache.short(next)? * more).div_ceil(have - rows + more);
+            cache.grow(device, next, share)?;
         } else if have < context && rows > have - have / 16 {
             cache.grow(device, (2 * have).min(context), 1)?;
         }
@@ -489,13 +502,12 @@ impl Conversations {
             return Ok(rows);
         }
         slot.clear();
-        let prompt = want.len() / Token::BYTES;
         if let Some(cache) = &mut slot.cache {
             cache.reset_for(&self.plan);
         } else {
-            self.slots[dest].cache = Some(self.blank(device, prompt)?);
+            self.slots[dest].cache = Some(self.blank(device, rows)?);
         }
-        self.reserve(device, dest, prompt)?;
+        self.reserve(device, dest, rows, rows, 0)?;
         let exact = |marks: &[Mark]| {
             let mark = marks.iter().find(|m| m.rows() == rows).cloned();
             mark.context("missing Qwen4 mark")

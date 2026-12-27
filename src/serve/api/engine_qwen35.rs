@@ -3774,10 +3774,7 @@ fn generate_qwen35_once_mtp(
         qwen.eos_token_ids.clone(),
         qwen.model.cfg.max_position_embeddings,
     )?;
-    let mut decoded_text = qwen
-        .tokenizer
-        .decode(&result.tokens, false)
-        .unwrap_or_default();
+    let mut decoded_text = super::token_text::TokenTextDecoder::all(&qwen.tokenizer, &result.tokens);
     let finish_reason = if result.tokens.len() < max_tokens {
         "stop"
     } else {

@@ -480,7 +480,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                     // and subsequent text, never a patch, own the final head.
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
-                    execution.before_text(!a.shared)?;
+                    execution.before_text(!a.shared, end - before)?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;

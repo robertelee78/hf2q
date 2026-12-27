@@ -116,27 +116,42 @@ impl Scratch {
 // The convolution and commit both round F32 on first read. Transfer the
 // producer buffer itself to the tile, leaving its previous raw plane in
 // scratch. Both buffers have identical shape and live through completion.
+// Without the first `skip` rows, the rest goes to its place in the raw plane.
 pub(super) fn encode_tile(
     o: &mut Ops<'_>,
     w: &Weights,
     gate: &depth::Gate,
     command: &mut mlx_native::CommandEncoder,
     raw: &mut MlxBuffer,
+    skip: usize,
 ) -> Result<()> {
     let registry = &mut *o.registry.borrow_mut();
     let status = o.scratch.status.clone();
-    let n = raw.shape()[0] as u32;
-    let output = o.scratch.encode(
-        command,
-        registry,
-        o.device,
-        w,
-        n,
-        &[n],
-        &gate.result,
-        &status,
-    )?;
-    std::mem::swap(output, raw);
+    let rows = raw.shape()[0];
+    let mut input = gate.result.clone();
+    let n = match &mut o.scratch.public {
+        Some(space) if skip > 0 && w.public_expert.is_some() => {
+            let n = rows - skip;
+            let part = |plane: &MlxBuffer, size| {
+                plane
+                    .slice_view((skip * WIDTH * size) as u64, n * WIDTH)
+                    .with_shape(vec![n, WIDTH])
+            };
+            input = part(&gate.result, DType::BF16.size_of())?;
+            // The next tile fits the workspace again.
+            space.fit(n)?;
+            space.accumulated = part(raw, DType::F32.size_of())?;
+            o.scratch.rows = n;
+            n
+        }
+        _ => rows,
+    } as u32;
+    let output = o
+        .scratch
+        .encode(command, registry, o.device, w, n, &[n], &input, &status)?;
+    if n as usize == rows {
+        std::mem::swap(output, raw);
+    }
     if gate.device_check() {
         gate.encode_check(command, registry, o.device, &status)?;
     }
