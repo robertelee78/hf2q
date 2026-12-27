@@ -694,19 +694,25 @@ kernel void inkling_graph_steer(
 }
 
 // The same for the rows of a prompt tile, in place. Its writer has already
-// added the residual, unless the convolution is what is steered.
+// added the residual, unless the convolution is what is steered, and has tested
+// what it wrote, but not what comes out here.
 kernel void inkling_tile_steer(
         constant InkDose &s [[buffer(0)]], device float *result [[buffer(1)]],
         device const float *live [[buffer(2)]], device const float *direction [[buffer(3)]],
+        device atomic_uint *status [[buffer(4)]],
         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float t[8];
     float y[9];
     for (uint i = 0; i < 9; ++i) y[i] = result[row * IG_W + i * 256 + tid];
     ig_steer(s, direction, y, t, tid);
+    bool bad = false;
     for (uint i = 0; i < 9; ++i) {
         const uint at = row * IG_W + i * 256 + tid;
-        result[at] = s.writer ? ig_b(live[at] + y[i]) : y[i];
+        const float x = s.writer ? ig_b(live[at] + y[i]) : y[i];
+        bad |= ig_bad(x);
+        result[at] = x;
     }
+    if (bad) ig_flag(status, 1u);
 }
 
 struct InkHead { uint rows, stride, valid; };

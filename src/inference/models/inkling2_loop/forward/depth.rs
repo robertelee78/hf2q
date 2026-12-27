@@ -26,38 +26,56 @@ pub(super) const FORGET_GAIN: [&str; 8] = [
 ];
 
 /// Nothing clears a flag: a tile with one fails and gives up its buffers.
-fn flagged(status: &Option<MlxBuffer>) -> Result<bool> {
+fn flagged(status: Option<&MlxBuffer>) -> Result<bool> {
     Ok(match status {
         Some(status) => status.as_slice::<u32>()?[0] != 0,
         None => false,
     })
 }
 
+/// The narrow kernels write statistics for the host to scan. The wide ones test
+/// what they read and write themselves.
+enum Checks {
+    Stats(MlxBuffer),
+    Status(MlxBuffer),
+}
+
 // Query-major planes keep every token of a stream contiguous for the
 // learned gates. Only the active prefix belongs to this half-visit.
 struct Mix {
     values: MlxBuffer,
-    stats: MlxBuffer,
     rows: usize,
     used: usize,
     pairs: usize,
-    // Set by the wide kernels themselves.
-    status: Option<MlxBuffer>,
+    checks: Checks,
 }
 
 impl Mix {
     fn new(d: &MlxDevice, rows: usize, queries: usize, sources: usize, wide: bool) -> Result<Self> {
         Ok(Self {
             values: alloc(d, DType::F32, &[queries * rows, WIDTH])?,
-            stats: alloc(d, DType::F32, &[queries * rows, 2 * sources])?,
             rows,
             used: 0,
             pairs: 0,
-            status: wide.then(|| alloc(d, DType::U32, &[1])).transpose()?,
+            checks: if wide {
+                Checks::Status(alloc(d, DType::U32, &[1])?)
+            } else {
+                Checks::Stats(alloc(d, DType::F32, &[queries * rows, 2 * sources])?)
+            },
         })
     }
-    fn planes(&mut self) -> [experts::Plane<'_>; 2] {
-        [(&mut self.values, false), (&mut self.stats, false)]
+    fn planes(&mut self) -> impl Iterator<Item = experts::Plane<'_>> {
+        let stats = match &mut self.checks {
+            Checks::Stats(stats) => Some((stats, false)),
+            Checks::Status(_) => None,
+        };
+        [(&mut self.values, false)].into_iter().chain(stats)
+    }
+    fn status(&self) -> Option<&MlxBuffer> {
+        match &self.checks {
+            Checks::Stats(_) => None,
+            Checks::Status(status) => Some(status),
+        }
     }
     fn plane(&self, i: usize) -> Result<MlxBuffer> {
         let n = self.rows * WIDTH;
@@ -78,25 +96,27 @@ impl Mix {
     ) -> Result<()> {
         self.used = query.element_count() / WIDTH * self.rows;
         self.pairs = self.used * sources.len();
-        let stats = self
-            .stats
+        let Checks::Stats(stats) = &self.checks else {
+            anyhow::bail!("a wide blend has its own kernels")
+        };
+        let stats = stats
             .slice_view(0, self.pairs * 2)
             .with_shape(vec![self.used, 2 * sources.len()])?;
         let dest = self
             .values
             .slice_view(0, self.used * WIDTH)
             .with_shape(vec![self.used, WIDTH])?;
-        if let Some(status) = &self.status {
-            wide::mix(e, r, d, sources, query, &stats, &dest, status)
-        } else {
-            Ok(ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?)
-        }
+        Ok(ctl.chain_mix(e, r, d, sources, query, &stats, &dest)?)
     }
     fn check_stats(&self) -> Result<()> {
-        if self.status.is_some() && !flagged(&self.status)? {
-            return Ok(());
-        }
-        for pair in self.stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
+        let stats = match &self.checks {
+            Checks::Stats(stats) => stats,
+            Checks::Status(_) => {
+                ensure!(!flagged(self.status())?, "nonfinite prompt blend");
+                return Ok(());
+            }
+        };
+        for pair in stats.as_logical_slice::<f32>()?[..2 * self.pairs].chunks_exact(2) {
             ensure!(
                 pair[0] > 0. && pair[0].is_finite() && pair[1].is_finite(),
                 "invalid prompt depth statistics"
@@ -106,6 +126,9 @@ impl Mix {
     }
     fn check(&self) -> Result<()> {
         self.check_stats()?;
+        if self.status().is_some() {
+            return Ok(());
+        }
         sequence::finite(
             "prompt mix",
             &self.values.as_logical_slice::<f32>()?[..self.used * WIDTH],
@@ -205,23 +228,6 @@ impl Gate {
         msg: Option<&MlxBuffer>,
     ) -> Result<()> {
         self.gated = msg.is_some();
-        if let Some(status) = &self.status {
-            let Some(message) = msg else {
-                return wide::norm(e, r, d, x, gamma, &self.result, status);
-            };
-            let gate = wide::Gate {
-                pair: &self.pair,
-                mid: &self.mid,
-                forget: &self.forget,
-                gain: &self.gain,
-                weights: [
-                    w.get(DOWN[i])?,
-                    w.get(FORGET_GAIN[2 * i])?,
-                    w.get(FORGET_GAIN[2 * i + 1])?,
-                ],
-            };
-            return wide::gate(e, r, d, x, message, &gate, gamma, &self.result, status);
-        }
         if let Some(message) = msg {
             ctl.tile(
                 e,
@@ -244,6 +250,32 @@ impl Gate {
         }
 
         Ok(())
+    }
+
+    /// As the wide kernels run it, with the blend and the message it reads.
+    fn wide<'a>(
+        &'a self,
+        w: &'a Weights,
+        i: usize,
+        [state, message]: [MlxBuffer; 2],
+        gamma: &'a MlxBuffer,
+    ) -> Result<wide::Gate<'a>> {
+        Ok(wide::Gate {
+            state,
+            message,
+            pair: &self.pair,
+            mid: &self.mid,
+            forget: &self.forget,
+            gain: &self.gain,
+            weights: [
+                w.get(DOWN[i])?,
+                w.get(FORGET_GAIN[2 * i])?,
+                w.get(FORGET_GAIN[2 * i + 1])?,
+            ],
+            gamma,
+            dest: &self.result,
+            status: self.status.as_ref().context("narrow prompt gate")?,
+        })
     }
 
     // A separate GPU scan loses to the vectorized host check on short tiles.
@@ -272,7 +304,7 @@ impl Gate {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
-        if self.status.is_some() && !flagged(&self.status)? {
+        if self.status.is_some() && !flagged(self.status.as_ref())? {
             return Ok(());
         }
         if self.gated {
@@ -290,6 +322,38 @@ impl Gate {
         );
         Ok(())
     }
+}
+
+/// The input of the experts, by the wide kernels.
+#[allow(clippy::too_many_arguments)]
+fn wide_experts(
+    e: &mut mlx_native::CommandEncoder,
+    r: &mut KernelRegistry,
+    d: &MlxDevice,
+    w: &Weights,
+    sources: &[&MlxBuffer],
+    message: Option<&MlxBuffer>,
+    mix: &Mix,
+    gate: &mut Gate,
+) -> Result<()> {
+    gate.gated = message.is_some();
+    // Without a message the kernel ends with the learned norm of the gate.
+    let status = match message {
+        Some(_) => mix.status(),
+        None => gate.status.as_ref(),
+    };
+    let stack = wide::Stack {
+        sources,
+        query: w.get("ffn_depth_query")?,
+        status: status.context("narrow prompt blend")?,
+    };
+    let gamma = w.get("ffn_norm.weight")?;
+    let Some(message) = message else {
+        return wide::plain(e, r, d, stack, &[gamma], &[&gate.result]);
+    };
+    wide::after(e, r, d, stack, message, &mix.values, &gate.pair)?;
+    let inputs = [mix.plane(0)?, message.clone()];
+    wide::gates(e, r, d, &[gate.wide(w, 3, inputs, gamma)?])
 }
 
 // The FFN can consume the fourth message before the attention fence.
@@ -337,8 +401,13 @@ impl Follow {
             planes[n] = live;
             n += 1;
         }
+        let sources = &planes[..=n];
+        if self.mix.status().is_some() {
+            wide_experts(e, r, d, w, sources, message, &self.mix, &mut self.gate)?;
+            return Ok(&self.gate.result);
+        }
         self.mix
-            .encode(e, r, d, ctl, &planes[..=n], w.get("ffn_depth_query")?)?;
+            .encode(e, r, d, ctl, sources, w.get("ffn_depth_query")?)?;
         self.gate.encode(
             e,
             r,
@@ -357,7 +426,7 @@ impl Follow {
     }
     /// For visits that were not checked one by one.
     pub(super) fn flagged(&self) -> Result<bool> {
-        Ok(flagged(&self.mix.status)? || flagged(&self.gate.status)?)
+        Ok(flagged(self.mix.status())? || flagged(self.gate.status.as_ref())?)
     }
     pub(super) fn check_mix(&self) -> Result<()> {
         self.mix.check()
@@ -367,11 +436,8 @@ impl Follow {
 impl Gates {
     /// For visits that were not checked one by one.
     pub(super) fn flagged(&self) -> Result<bool> {
-        let paths = self.paths.iter().map(|gate| &gate.status);
-        for status in [&self.depth.status, &self.messages.status]
-            .into_iter()
-            .chain(paths)
-        {
+        let paths = self.paths.iter().map(|gate| gate.status.as_ref());
+        for status in paths.chain([self.depth.status()]) {
             if flagged(status)? {
                 return Ok(true);
             }
@@ -387,6 +453,7 @@ impl Gates {
         let gate = || Gate::new(d, rows, wide);
         Ok(Self {
             depth: Mix::new(d, rows, 3, 5, wide)?,
+            // The wide kernel reports a bad message in the status of `depth`.
             messages: Mix::new(d, rows, 4, 2, wide)?,
             paths: [gate()?, gate()?, gate()?],
         })
@@ -400,6 +467,74 @@ impl Gates {
             mix.planes()
         });
         mixes.chain(self.paths.iter_mut().flat_map(Gate::planes))
+    }
+
+    /// Returns how many paths this half visit has.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_wide(
+        &mut self,
+        e: &mut mlx_native::CommandEncoder,
+        r: &mut KernelRegistry,
+        d: &MlxDevice,
+        w: &Weights,
+        v: Visit,
+        blocks: &[MlxBuffer],
+        live: &MlxBuffer,
+        bank: &[MlxBuffer],
+        ffn: bool,
+    ) -> Result<usize> {
+        let gated = v.pass > 1;
+        let sources: Vec<_> = blocks.iter().chain([live]).collect();
+        if ffn {
+            let message = gated.then(|| self.messages.plane(3)).transpose()?;
+            let gate = &mut self.paths[0];
+            wide_experts(e, r, d, w, &sources, message.as_ref(), &self.depth, gate)?;
+            return Ok(1);
+        }
+        let count = if gated || v.global { 3 } else { 1 };
+        let gammas = (0..count).map(|j| {
+            w.get(if v.global {
+                QKV_NORMS[j]
+            } else {
+                "attn_norm.weight"
+            })
+        });
+        let gammas = gammas.collect::<Result<Vec<_>, _>>()?;
+        for path in &mut self.paths[..count] {
+            path.gated = gated;
+        }
+        let paths = &self.paths[..count];
+        if blocks.is_empty() {
+            ensure!(count == 1, "missing depth stack");
+            let status = paths[0].status.as_ref().context("narrow prompt gate")?;
+            wide::norm(e, r, d, live, gammas[0], &paths[0].result, status)?;
+            return Ok(count);
+        }
+        let stack = wide::Stack {
+            sources: &sources,
+            query: w.get("attn_depth_query")?,
+            status: self.depth.status().context("narrow prompt blend")?,
+        };
+        let [q, k, value] = &self.paths;
+        if !gated {
+            let dests = [&q.result, &k.result, &value.result];
+            wide::plain(e, r, d, stack, &gammas, &dests[..count])?;
+            return Ok(count);
+        }
+        let [a, b] = bank else {
+            anyhow::bail!("missing prompt message bank")
+        };
+        let query = w.get("message_query")?;
+        let planes = [&self.depth.values, &self.messages.values];
+        let pairs = [&q.pair, &k.pair, &value.pair];
+        wide::fore(e, r, d, stack, [a, b], query, planes, pairs)?;
+        let gates = (0..count).map(|j| {
+            let state = self.depth.plane(if v.global { j } else { 0 })?;
+            let inputs = [state, self.messages.plane(j)?];
+            paths[j].wide(w, j, inputs, gammas[j])
+        });
+        wide::gates(e, r, d, &gates.collect::<Result<Vec<_>>>()?)?;
+        Ok(count)
     }
 
     // Message four is consumed by FFN, potentially after a scheduler yield.
@@ -420,6 +555,14 @@ impl Gates {
         let mut e = d.command_encoder()?;
         let r = &mut *o.registry.borrow_mut();
         let gated = v.pass > 1;
+        if self.depth.status().is_some() {
+            let count = self.encode_wide(&mut e, r, d, w, v, blocks, live, bank, ffn)?;
+            let mixes = Mixes {
+                depth: Some(&self.depth),
+                messages: None,
+            };
+            return Ok((&self.paths[..count], e, mixes));
+        }
         if !ffn && gated {
             let [a, b] = bank else {
                 anyhow::bail!("missing prompt message bank")

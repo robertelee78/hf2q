@@ -378,6 +378,7 @@ pub(super) fn reserve_public(
     let request = preflight.request;
     // The wide kernels read the history in blocks of 64 rows.
     let wide = reading != Reading::Narrow && request.capacity >= 64;
+    let tall = reading == Reading::Tiles && preflight.bank.tiles;
     let minimum_slots = if request.slots_explicit {
         request.slots
     } else {
@@ -488,6 +489,9 @@ pub(super) fn reserve_public(
                 let [wider @ .., narrow] = super::Target::WIDE_ROWS;
                 let base = fit_rows(projector, Some(narrow), None)?;
                 for rows in wider {
+                    if rows > super::sequence::Half::BATCH && !tall {
+                        continue;
+                    }
                     if let Ok(fitted) = fit_rows(projector, Some(rows), None) {
                         if fitted.0.slots == base.0.slots
                             && fitted.0.capacity >= base.0.capacity.min(priority)
@@ -507,18 +511,32 @@ pub(super) fn reserve_public(
             };
             // The drafter takes memory by the same rule: it may shorten the
             // implicit context down to the long-context priority, but costs
-            // neither a slot nor the prompt tile.
+            // neither a slot nor a plain prompt tile.
             let mut drafter_constraint = None;
             if preflight.drafter.is_some() {
                 let projector = projector.filter(|_| selected_projector);
-                let rows = (plan.reading != Reading::Narrow).then_some(plan.widest_rows);
+                let (widest, slots) = (plan.widest_rows, plan.slots);
                 let shortest = plan.capacity.min(priority);
-                let least = build(projector, rows, preflight.drafter, shortest, plan.slots)?;
-                match check(&least) {
-                    Ok(()) => {
-                        (plan, constraint) = fit_rows(projector, rows, preflight.drafter)?;
+                // A wider tile gives way to it, down to a plain one.
+                let widths = super::Target::WIDE_ROWS.into_iter();
+                let widths = widths
+                    .filter(|&n| n == widest || (super::Target::PLAIN_ROWS..widest).contains(&n))
+                    .map(Some);
+                let widths = if plan.reading == Reading::Narrow {
+                    vec![None]
+                } else {
+                    widths.collect::<Vec<_>>()
+                };
+                for rows in widths {
+                    let least = build(projector, rows, preflight.drafter, shortest, slots)?;
+                    match check(&least) {
+                        Ok(()) => {
+                            (plan, constraint) = fit_rows(projector, rows, preflight.drafter)?;
+                            drafter_constraint = None;
+                            break;
+                        }
+                        Err(error) => drafter_constraint = Some(error.to_string()),
                     }
-                    Err(error) => drafter_constraint = Some(error.to_string()),
                 }
             }
             if let Some(reason) = &drafter_constraint {
@@ -529,6 +547,7 @@ pub(super) fn reserve_public(
             }
             if plan.reading != Reading::Narrow {
                 plan.reading = reading;
+                plan.tall = tall;
             }
             let commitment = plan.owners.commitment()?;
             Ok((
@@ -571,8 +590,8 @@ pub(super) fn reserve_public(
                 // round differently, so neither route may resume the other's.
                 arithmetic: match plan.reading {
                     Reading::Narrow => "inkling2-public-gguf-v3",
-                    Reading::Wide => "inkling2-public-gguf-v4-wide",
-                    Reading::Tiles => "inkling2-public-gguf-v5-wide-tiles",
+                    Reading::Wide => "inkling2-public-gguf-v6-wide",
+                    Reading::Tiles => "inkling2-public-gguf-v7-wide-tiles",
                 },
                 qualified: false,
                 swap_warned: Cell::new(false),
