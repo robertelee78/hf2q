@@ -153,24 +153,36 @@ def turn(client, name, prompt, expected, evidence, tool=None):
     (evidence / f'{name}.jsonl').write_bytes(stdout)
     label = f'{evidence.name}, turn {name}'
     require(receipt['exit'] == 0 and not receipt.get('error'), f'{label}: omp failed')
-    events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    return judge([json.loads(line) for line in stdout.splitlines() if line.strip()], label, name, expected, tool)
+
+
+def judge(events, label, name, expected, tool=None):
+    """Whether the turn went well, from the events that omp printed."""
     tools = [e for e in events if e.get('type') == 'tool_execution_end']
     require(not any(e.get('isError') for e in tools), f'{label}: a tool call failed')
     used = [e['toolName'] for e in tools]
+    restarted = name == 'restarted'
     # A model may look at a file once more; that is no fault of hf2q. After the
-    # restart it must answer from the conversation, so it may use no tool.
-    extra = set() if name == 'restarted' else {'read'}
-    require(tool in used if tool else set(used) <= extra, f'{label}: asked for tool {tool}, used {used}')
+    # restart it may call any tool, but none may tell it the code.
+    require(tool in used if tool else restarted or set(used) <= {'read'}, f'{label}: asked for tool {tool}, used {used}')
+    require(not (restarted and expected in json.dumps([e.get('result') for e in tools])),
+            f'{label}: a tool told the code again, used {used}')
     replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
     require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
     text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
-    # After the restart the code is what counts: only the saved conversation holds it. A small model may
+    # After the restart the code is what counts: a damaged conversation would lose it. A small model may
     # repeat its last answer, which contains the code too.
-    require(expected in text if name == 'restarted' else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
+    require(expected in text if restarted else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
     usage = replies[0]['usage']
     require(name == 'start' or usage['cacheRead'] > usage['input'],
             f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
-    return {'turn': name, 'read': usage['input'], 'reused': usage['cacheRead']}
+    result = {'turn': name, 'read': usage['input'], 'reused': usage['cacheRead']}
+    if restarted:
+        # omp sends the whole conversation again, so only this shows that it was restored.
+        require(usage['cacheRead'] >= 0.9 * (usage['input'] + usage['cacheRead']),
+                f'{label}: read {usage["input"]} tokens again and restored only {usage["cacheRead"]}')
+        result['extra_tools'] = used
+    return result
 
 
 def coding_task(root, omp, model, thinking, evidence):
