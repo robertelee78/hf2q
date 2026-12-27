@@ -378,8 +378,8 @@ M5 Ultra, Unsloth UD-Q4_K_XL, drafting off, answers of 400 tokens, medians of fo
 | 4, 8K | First text, mean | 2.89 s | 3.05 s | 3.35 s |
 | | ms per token | 14.4 | 17.7 | 15.8 |
 | | Longest pause | 147 ms | 185 ms | 102 ms |
-| 4, 47K | First text, mean | 18.6 s | 18.7 s | 20.9 s |
-| | First text, last agent | 31.5 s | 32.5 s | 36.5 s |
+| 4, 47K | First text, mean | 18.5 s | 18.7 s | 20.9 s |
+| | First text, last agent | 31.5 s | 32.4 s | 36.5 s |
 | | ms per token | 24.8 | 29.3 | 37.2 |
 | | Longest pause | 167 ms | 176 ms | 116 ms |
 
