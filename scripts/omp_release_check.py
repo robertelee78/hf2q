@@ -1,283 +1,282 @@
 #!/usr/bin/env python3
-"""Use a model as an omp user does, and judge what the user gets.
+"""Work with omp on a local model as a user does, and list what went wrong for the user.
 
-omp_release_check.py FAMILY OUT_DIR [--port N] [SERVE OPTIONS]
-FAMILY is qwen4, inkling or deepseek41; serve options, such as --glp, go to hf2q.
-Set {FAMILY}_MODEL, OMP_BIN and HF2Q_BIN. {FAMILY}_MODEL_SHA256 binds the file;
-for a split GGUF it is the hash of all parts joined in order.
-One picture question (on deepseek41 only if the server takes pictures), a
-six-turn coding task alone, the same task by four agents at once, a restart,
-and one more turn in the first conversation.
-An unset setting skips the check, unless CACHE_RELEASE_REQUIRE_OMP=1.
+omp_release_check.py MODEL OUT_DIR [--short] [--port N] [--mlx-serve] [SERVE OPTIONS, such as --glp]
+Set OMP_BIN and HF2Q_BIN. omp has its own tools and the settings of https://hf2q.us/omp.sh. One agent
+changes a small Rust project: tests, follow-ups, a picture if the server takes pictures, Esc in the middle
+of an answer, a new wish. Then four agents do so at once, each in its own project; then the server and omp
+restart and the first conversation goes on. --short is the first agent only.
+A fault (exit 1) is what a user would call broken: an error, a hang, an answer cut short or empty, a tool
+call omp could not read, control signs, another agent's project, or old text that was read again.
+RULE for a wrong solution (exit 3), set before the first run: the project's tests do not pass or were not
+added, or the picture is described wrongly. Run it again with --mlx-serve (MLX_SERVE_BIN) and its MODEL:
+wrong at the same step there too, it is the model's mistake; right there, it is ours until the cause is known.
 """
-import argparse
+import argparse, atexit
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
-import json
-import os
+import json, os, queue, re, signal, subprocess, sys, tempfile, threading, time, urllib.request
 from pathlib import Path
-import re
-import shutil
-import signal
-import socket
-import subprocess
-import sys
-import tempfile
-import time
-import urllib.request
 
-from adr066_reference_task_client import FLAGS, _session_path, prepare_client, verify_client
-from adr066_reference_task_fixture import (IMAGE_DATA_URL, IMAGE_EXPECTED, IMAGE_PROMPT, TURNS,
-    bootstrap_content, confined_command, expected_call, final_content, fixture_files)
-from deepseek_omp_task import SETTINGS
+from adr066_reference_task_client import sandbox_policy
+from adr066_reference_task_fixture import IMAGE_DATA_URL, isolated_env
 
-PORT = 18084
-STUCK = 300  # seconds without any output; a slow run that still writes goes on
-AFTER_RESTART = 'Without calling a tool, repeat the exact text that sentinel.txt contained. Reply with only that text.'
-
-
-def require(condition, message):
-    if not condition:
-        raise SystemExit('FAIL: ' + message)
+STUCK = 300    # seconds without a word for any agent and without work in the server
+REREAD = 2048  # tokens of the old conversation that may be read again
+UNREADABLE = re.compile(r'Validation failed for tool|Tool [^\n]{0,80}not found|not valid JSON')
+CONTROL = re.compile(r'<\|[a-z_]+|<｜|</?tool_call>|<function=|</?think>')
+# project: the code, one test, then what the user types: a change and a follow-up
+PROJECTS = {
+    'ledger': ('pub fn checked_total(values: &[i64]) -> i64 { values.iter().sum() }', 'checked_total(&[2, 3]), 5',
+               'Make checked_total return an error on overflow', 'an empty list'),
+    'harbor': ('pub fn wait(all: &[u32]) -> u32 { all.iter().sum::<u32>() / all.len() as u32 }', 'wait(&[10, 20]), 15',
+               'wait should be the average and panics on an empty list. Make it return an error', 'an overflow'),
+    'lantern': ('pub fn brightness(text: &str) -> u8 { text.parse().unwrap() }', 'brightness("40"), 40',
+                'brightness panics on bad input. Make it return an error instead', 'anything above 100'),
+    'meadow': ("pub fn word(text: &str) -> &str { text.split(' ').max_by_key(|w| w.len()).unwrap() }", 'word("a tree"), "tree"',
+               'word finds the longest word. Make it return an error for an empty text', 'a text of only spaces'),
+    'cobalt': ("pub fn hours(clock: &str) -> u32 { clock.split_once(':').unwrap().0.parse().unwrap() }", 'hours("12:05"), 12',
+               'hours panics on something like "abc". Make it return an error instead', '24 or more')}
+faults, wrong = [], []
 
 
-def model_parts(first):
-    split = re.fullmatch(r'(.*)-00001-of-(\d{5})\.gguf', first.name)
-    if not split:
-        return [first]
-    return [first.with_name(f'{split[1]}-{n:05d}-of-{split[2]}.gguf') for n in range(1, int(split[2]) + 1)]
-
-
-def joined_sha256(parts):
-    digest = hashlib.sha256()
-    for part in parts:
-        with part.open('rb') as stream:
-            while block := stream.read(1 << 24):
-                digest.update(block)
-    return digest.hexdigest()
-
-
-def request(path, body=None):
-    data = None if body is None else json.dumps(body).encode()
-    call = urllib.request.Request(f'http://127.0.0.1:{PORT}{path}', data, {'Content-Type': 'application/json'})
-    with urllib.request.urlopen(call, timeout=STUCK if body else 3) as reply:
-        if body is None:
-            return json.load(reply)
-        chunks, heard, done = [], time.monotonic(), False
-        for line in reply:
-            done = done or line.startswith(b'data: [DONE]')
-            if line.startswith(b'data: {'):
-                chunks.append(json.loads(line[6:]))
-                heard = time.monotonic()
-            # Keep-alive lines come from the HTTP side, even if the model is stuck.
-            require(time.monotonic() - heard < STUCK, f'{path}: no text for {STUCK} seconds')
-        require(done and not any('error' in chunk for chunk in chunks), f'{path}: the stream broke off or failed')
-        return chunks
+def note(found, who, step, message):
+    found.append(f'{who}, {step}: {message}')
+    print(('FAULT ' if found is faults else 'WRONG SOLUTION ') + found[-1], flush=True)
 
 
 class Server:
-    def __init__(self, model, work, log, options):
-        binary = os.environ.get('HF2Q_BIN') or Path(__file__).parent.parent / 'target/release/hf2q'
-        self.argv = [str(binary), 'serve', '--model', str(model), '--host', '127.0.0.1', '--port', str(PORT),
-                     '--state-root', str(work / 'state'), '--kv-persist', str(work / 'conversations'), *options]
-        with socket.socket() as probe:
-            require(probe.connect_ex(('127.0.0.1', PORT)), f'port {PORT} is in use')
-        (work / 'state').mkdir(exist_ok=True)
-        self.log, self.work, self.process = log, work, None
+    def __init__(self, argv, port, log):
+        self.port, self.log, self.work, self.moved = port, log, (0, 0), time.monotonic()
+        self.process = subprocess.Popen([*argv, '--host', '127.0.0.1', '--port', str(port)], stdout=log.open('xb'),
+                                        stderr=subprocess.STDOUT)
+        atexit.register(self.process.kill)
 
     def __enter__(self):
-        try:
-            with self.log.open('xb') as stream:
-                self.process = subprocess.Popen(self.argv, stdout=stream, stderr=stream)
-            self.watch()
-            while True:
-                require(self.process.poll() is None, f'the server stopped while starting; see {self.log.name}')
+        while True:
+            self.check('the server starts')
+            owner = subprocess.run(['/usr/sbin/lsof', '-nP', f'-iTCP:{self.port}', '-sTCP:LISTEN', '-t'],
+                                   capture_output=True, text=True).stdout.split()
+            if owner == [str(self.process.pid)]:
                 try:
-                    self.model_row = request('/v1/models')['data'][0]
-                    self.model = self.model_row['id']
+                    with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/v1/models', timeout=3) as reply:
+                        self.model = json.load(reply)['data'][0]
                     return self
                 except OSError:
-                    self.watch('starting')
-        except BaseException:
-            # An error or SIGTERM here never reaches __exit__.
-            if self.process:
-                self.process.kill()
-                self.process.wait()
-            raise
+                    pass
 
     def __exit__(self, failed, *_):
-        began = time.monotonic()
-        try:
-            if self.process.poll() is None:
-                self.process.send_signal(signal.SIGINT)
-            self.watch()
-            while self.process.poll() is None:
-                self.watch('stopping')
-        finally:
-            if self.process.poll() is None:
-                self.process.kill()
-                self.process.wait()
-            self.stop_seconds = round(time.monotonic() - began, 1)
-            print(f'the server ended {self.stop_seconds} seconds after it was asked to stop', flush=True)
-        require(failed or self.process.returncode == 0,
-                f'the server ended with code {self.process.returncode}; see {self.log.name}')
+        self.moved = time.monotonic()
+        self.process.send_signal(signal.SIGINT)
+        while self.process.poll() is None:
+            self.check('the server stops')
+        if not failed and self.process.returncode:
+            note(faults, 'server', 'stop', f'it ended with code {self.process.returncode}; see {self.log.name}')
 
-    def watch(self, doing=None):
-        """Wait a moment. Fail once a server that is starting or stopping shows no work for STUCK seconds:
-        its log, its saved files and its CPU seconds all stay the same."""
-        cpu = subprocess.run(['/bin/ps', '-o', 'time=', '-p', str(self.process.pid)],
-                             capture_output=True, text=True).stdout.partition('.')[0]
-        now = [cpu, self.log.stat().st_size]
-        for folder in ('state', 'conversations'):
-            for path in (self.work / folder).rglob('*'):
-                try:
-                    now.append((str(path), path.stat().st_size, path.stat().st_mtime_ns))
-                except FileNotFoundError:
-                    pass  # a finished file was just renamed
-        if doing is None or now != self.seen:
-            self.seen, self.moved = now, time.monotonic()
-        require(time.monotonic() - self.moved < STUCK,
-                f'the server is stuck while {doing}: no work for {STUCK} seconds; see {self.log.name}')
-        time.sleep(0.2)
+    def check(self, doing):
+        """Fail if the server is gone, or once nothing moved for STUCK seconds: no agent got a word, the
+        log did not grow and the server used less than three seconds of CPU time. Slow work goes on."""
+        time.sleep(0.5)
+        clock = subprocess.run(['/bin/ps', '-o', 'time=', '-p', str(self.process.pid)], capture_output=True, text=True)
+        cpu = sum(float(part) * 60 ** n for n, part in enumerate(reversed(clock.stdout.split(':'))) if part.strip())
+        if cpu >= self.work[0] + 3 or self.log.stat().st_size != self.work[1]:
+            self.work, self.moved = (cpu, self.log.stat().st_size), time.monotonic()
+        if self.process.poll() is not None and doing != 'the server stops':
+            raise SystemExit(f'the server ended while {doing}; see {self.log.name}')
+        if time.monotonic() - self.moved > STUCK:
+            self.process.kill()  # no agent needs to wait any longer
+            raise SystemExit(f'stuck while {doing}: nothing happened for {STUCK} seconds')
 
 
-def turn(client, name, prompt, expected, evidence, tool=None):
-    """One omp run; returns the prompt tokens its first request read and reused."""
-    argv = [client['binary'], *FLAGS, '--provider', client['provider'], '--model', client['model'],
-            '--thinking', client['thinking'], '--session-dir', client['session_dir']]
-    argv += ['--session-id', client['session_id']] if name == 'start' else ['--resume', str(_session_path(client))]
-    receipt = confined_command(client, [*argv, '--', prompt], Path(client['root']) / 'turns' / name,
-                               STUCK, silence=True)
-    stdout = Path(receipt['stdout_path']).read_bytes()
-    evidence.mkdir(parents=True, exist_ok=True)
-    (evidence / f'{name}.jsonl').write_bytes(stdout)
-    label = f'{evidence.name}, turn {name}'
-    require(receipt['exit'] == 0 and not receipt.get('error'), f'{label}: omp failed')
-    return judge([json.loads(line) for line in stdout.splitlines() if line.strip()], label, name, expected, tool)
+def omp_settings(server):
+    """The two files that https://hf2q.us/omp.sh writes for the loaded model."""
+    row, window = server.model, server.model.get('context_length') or 131072
+    name, roles = 'hf2q/' + row['id'], 'default smol slow plan task advisor commit vision memory tiny widget judge'
+    compat = {'supportsDeveloperRole': False, 'supportsStore': False, 'supportsReasoningEffort': True,
+              'maxTokensField': 'max_tokens', 'thinkingFormat': 'openai', 'reasoningDisableMode': 'none-effort',
+              'extraBody': {'response_format': {'type': 'text'}}}
+    model = {'id': row['id'], 'name': 'Local hf2q', 'supportsTools': True, 'reasoning': True, 'compat': compat,
+             'input': [kind for kind in row.get('input_modalities') or ['text'] if kind in ('text', 'image')],
+             'thinking': {'mode': 'effort', 'efforts': ['low', 'medium', 'high', 'xhigh']},
+             'contextWindow': window, 'maxTokens': min(32768, window // 2),
+             'cost': dict.fromkeys(('input', 'output', 'cacheRead', 'cacheWrite'), 0)}
+    provider = {'baseUrl': f'http://127.0.0.1:{server.port}/v1', 'auth': 'none', 'api': 'openai-completions', 'models': [model]}
+    return {'models.yml': {'providers': {'hf2q': provider}}, 'config.yml': {
+        'modelRoles': dict.fromkeys(roles.split(), name), 'enabledModels': [name], 'defaultThinkingLevel': 'medium',
+        'providers': {'maxInFlightRequests': {'hf2q': 4}}, 'task': {'maxConcurrency': 4, 'maxRecursionDepth': 1},
+        'retry': {'modelFallback': False}, 'startup': {'quiet': True}}}
 
 
-def judge(events, label, name, expected, tool=None):
-    """Whether the turn went well, from the events that omp printed."""
-    tools = [e for e in events if e.get('type') == 'tool_execution_end']
-    require(not any(e.get('isError') for e in tools), f'{label}: a tool call failed')
-    used = [e['toolName'] for e in tools]
-    restarted = name == 'restarted'
-    # A model may look at a file once more; that is no fault of hf2q. After the
-    # restart it must answer from the conversation, so only one empty command may run.
-    if restarted:
-        began = [e for e in events if e.get('type') == 'tool_execution_start']
-        same = [(e['toolCallId'], e['toolName']) for e in began] == [(e['toolCallId'], e['toolName']) for e in tools]
-        calls = [(e['toolName'], e['args'].get('command')) for e in began]
-        require(same and calls in ([], [('bash', 'true')]), f'{label}: asked for no tool, used {used}, started {calls}')
-    else:
-        require(tool in used if tool else set(used) <= {'read'}, f'{label}: asked for tool {tool}, used {used}')
-    replies = [e['message'] for e in events if e.get('type') == 'message_end' and e['message']['role'] == 'assistant']
-    require(replies and replies[-1].get('stopReason') == 'stop', f'{label}: the reply did not finish')
-    text = ''.join(block.get('text', '') for block in replies[-1]['content'] if block['type'] == 'text')
-    # After the restart the code is what counts, not the rest of the answer. A small model may
-    # repeat its last answer, which contains the code too.
-    require(expected in text if restarted else text.strip().endswith(expected), f'{label}: expected {expected!r}, got {text[-200:]!r}')
-    usage = replies[0]['usage']
-    require(name == 'start' or usage['cacheRead'] > usage['input'],
-            f'{label}: read {usage["input"]} tokens again and reused only {usage["cacheRead"]}')
-    result = {'turn': name, 'read': usage['input'], 'reused': usage['cacheRead']}
-    if restarted:
-        # omp sends the whole conversation again, so only this shows that most of it was restored.
-        require(usage['cacheRead'] >= 0.9 * (usage['input'] + usage['cacheRead']),
-                f'{label}: read {usage["input"]} tokens again and restored only {usage["cacheRead"]}')
-        result['extra_tools'] = used
-    return result
+class Agent:
+    """One omp window on one project. A sandbox keeps the model's commands inside it."""
 
+    def __init__(self, name, work, omp, out):
+        self.name, self.root, self.omp, self.out, self.process = name, work / name, omp, out, None
+        self.turns, self.before, self.latest, self.tests = [], 0, 0, 1
+        self.folder, self.env = self.root / 'workspace' / name, isolated_env(self.root)
+        (self.folder / 'src').mkdir(parents=True)
+        (self.root / 'sessions').mkdir()
+        (self.folder / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n')
+        (self.folder / 'src/lib.rs').write_text(
+            PROJECTS[name][0] + '\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn works() {\n'
+            f'        assert_eq!({PROJECTS[name][1]});\n    }}\n}}\n')
+        for command in ('init -q', 'add -A', '-c user.name=user -c user.email=user@localhost commit -qm Start'):
+            subprocess.run(['git', *command.split()], cwd=self.folder, env=self.env, check=True)
 
-def coding_task(root, omp, model, thinking, evidence):
-    """The six turns, then compare the files the agent left with the ones it was asked for."""
-    sentinel = 'gate' + os.urandom(6).hex()
-    settings = SETTINGS if thinking == 'off' else {**SETTINGS, 'max_tokens': 8192}
-    client = prepare_client(root, omp, PORT, model, thinking, sentinel, settings, hf2q_family='gate')
-    began = time.monotonic()
-    turns = [turn(client, 'start', client['bootstrap_prompt'], bootstrap_content(sentinel), evidence)]
-    for index in range(len(TURNS)):
-        turns.append(turn(client, str(index), client['prompts'][index], final_content(index, sentinel), evidence,
-                          expected_call(index, Path(client['workspace']), sentinel)['name']))
-    seconds = round(time.monotonic() - began, 1)
-    for name, wanted in fixture_files(sentinel, final=True).items():
-        found = (Path(client['workspace']) / name).read_text()
-        require(found.rstrip('\n') == wanted.rstrip('\n'), f'{evidence.name}: {name} is not the requested file')
-    return client, {'agent': evidence.name, 'thinking': thinking, 'seconds': seconds, 'turns': turns}
+    def open(self, server, *options):
+        self.server, self.lines = server, queue.Queue()
+        for name, value in omp_settings(server).items():
+            (self.root / 'agent' / name).write_text(json.dumps(value))
+        self.box = ['/usr/bin/sandbox-exec', '-p', sandbox_policy(self.root, self.omp, self.env, server.port)]
+        self.process = subprocess.Popen(
+            [*self.box, str(self.omp), '--mode', 'rpc', '--no-ui', '--auto-approve', '--session-dir', str(self.root / 'sessions'),
+             *options], cwd=self.folder, env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=(self.out / f'{self.name}.stderr').open('a'), start_new_session=True)
+        threading.Thread(target=self.listen, args=(self.process.stdout, self.lines), daemon=True).start()
+        self.until('start', ('ready',))
 
+    def listen(self, stream, lines):
+        with (self.out / f'{self.name}.jsonl').open('a') as kept:
+            for line in stream:
+                kept.write(line)
+                lines.put(json.loads(line))
+        lines.put(None)
 
-def check(family, model, omp, out, work, options):
-    (work / 'omp').mkdir()
-    verify_client(omp, work / 'omp')
-    with Server(model, work, out / 'server.log', options) as server:
-        picture = None
-        if family != 'deepseek41' or 'image' in (server.model_row.get('input_modalities') or []):
-            # Streamed, so that silence shows a stuck server and not a slow one.
-            chunks = request('/v1/chat/completions', {
-                'model': server.model, 'stream': True, 'stream_options': {'include_usage': True},
-                'temperature': 0, 'max_tokens': 2048, 'messages': [{'role': 'user', 'content': [
-                    {'type': 'image_url', 'image_url': {'url': IMAGE_DATA_URL}},
-                    {'type': 'text', 'text': IMAGE_PROMPT}]}]})
-            # Kept whole: an empty answer is explained only by its thinking, stop reason and token count.
-            (out / 'picture.json').write_text(json.dumps(chunks, indent=2) + '\n')
-            choices = [c for chunk in chunks for c in chunk.get('choices') or []]
-            picture = ''.join(c['delta'].get('content') or '' for c in choices)
-            stopped = [c['finish_reason'] for c in choices if c.get('finish_reason')]
-            tokens = next((c['usage']['completion_tokens'] for c in reversed(chunks) if c.get('usage')), None)
-            require(picture.strip().lower() == IMAGE_EXPECTED and stopped == ['stop'],
-                    f'picture: expected {IMAGE_EXPECTED!r}, got {picture!r}; stopped by {stopped} '
-                    f'after {tokens} tokens, see picture.json')
-        client, alone = coding_task(work / 'alone', omp, server.model, 'off', out / 'alone')
-        with ThreadPoolExecutor(4) as pool:
-            jobs = [pool.submit(coding_task, work / f'agent{n}', omp, server.model, 'low', out / f'agent{n}')
-                    for n in range(1, 5)]
+    def until(self, step, ends):
+        """Every event up to the first of a type in `ends`."""
+        events = []
+        while not events or events[-1]['type'] not in ends:
             try:
-                together = [job.result()[1] for job in jobs]
-            except BaseException:
-                # The pool waits for its agents, also after SIGTERM. Without a server they end soon.
-                server.process.kill()
-                raise
-    with Server(model, work, out / 'server-restarted.log', options) as again:
-        restarted = turn(client, 'restarted', AFTER_RESTART, client['sentinel'], out / 'alone')
-    return {'picture': picture, 'alone': alone, 'four_agents': together, 'after_restart': restarted,
-            'stop_seconds': [server.stop_seconds, again.stop_seconds]}
+                event = self.lines.get(timeout=5)
+            except queue.Empty:
+                self.server.check(f'{self.name} waits in step "{step}"')
+                continue
+            if event is None:
+                raise SystemExit(f'{self.name}, {step}: omp ended; see {self.name}.stderr')
+            self.server.moved = time.monotonic()
+            events.append(event)
+        return events
+
+    def send(self, command):
+        self.process.stdin.write(json.dumps(command) + '\n')
+        self.process.stdin.flush()
+
+    def say(self, step, text, picture=None, cancel=False, tests=None):
+        """Type one message and judge the answer. cancel: press Esc once the model writes. tests: run the
+        project's tests afterwards; there must be 'more' or at least 'some'."""
+        def fault(message):
+            note(faults, self.name, step, message)
+        began = time.monotonic()
+        self.send({'type': 'prompt', 'message': text, **({'images': [picture]} if picture else {})})
+        events = self.until(step, ('message_update', 'prompt_result'))
+        first = round(time.monotonic() - began, 2)
+        if cancel:
+            self.send({'type': 'abort_and_restore_queue'})
+        if events[-1]['type'] == 'message_update':
+            events += self.until(step, ('prompt_result',))
+        result = events[-1]
+        if result.get('sessionSettled') is False:
+            events += self.until(step, ('session_settled',))
+        replies = [e['message'] for e in events if e['type'] == 'message_end' and e['message']['role'] == 'assistant']
+        blocks = [block for reply in replies for block in reply['content']]
+        words = ''.join(b['text'] for b in (replies[-1]['content'] if replies else []) if b['type'] == 'text')
+        if result.get('status') != ('aborted' if cancel else 'completed'):
+            fault(f'the answer ended as {result.get("status")}: {json.dumps(result.get("error"))}')
+        elif not cancel and (not words.strip() or replies[-1].get('stopReason') != 'stop'):
+            fault(f'the answer is empty or cut short ({replies[-1].get("stopReason") if replies else "no answer"})')
+        for event in events:
+            said = json.dumps(event.get('result'), ensure_ascii=False) if event.get('isError') else ''
+            if event['type'] == 'tool_execution_end' and UNREADABLE.search(said):
+                fault(f'omp could not use a call of {event["toolName"]}: {said[:300]}')
+        shown = ' '.join(b['text'] for b in blocks if b['type'] == 'text')
+        for sign in set(CONTROL.findall(shown)):
+            fault(f'control signs in the answer: {sign!r}')
+        for other in {name for name in PROJECTS if name != self.name and name in json.dumps(blocks)}:
+            fault(f'it shows something of the project {other}')
+        # After a new message, all that was there before the last message must come from memory; a
+        # template may drop the thinking after that. Inside a turn, the whole last request must.
+        # An answer stopped by Esc may have no count.
+        reads = [(u['input'], u['cacheRead']) for u in (r['usage'] for r in replies) if u['input'] + u['cacheRead']]
+        for n, (new, reused) in enumerate(reads):
+            old = self.latest if n else self.before
+            if reused + REREAD < old:
+                fault(f'the server read {new} tokens; only {reused} of {old} old ones came from memory')
+            self.latest = new + reused
+        self.before = sum(reads[0]) if reads else self.before
+        self.turns.append({'step': step, 'first_words_s': first, 'seconds': round(time.monotonic() - began, 1),
+                           'read_and_reused': reads, 'tools': [b['name'] for b in blocks if b['type'] == 'toolCall']})
+        if tests:
+            done = subprocess.run([*self.box, 'cargo', 'test', '--offline'], cwd=self.folder, env=self.env,
+                                  capture_output=True, text=True, timeout=STUCK)
+            before, self.tests = self.tests, sum(map(int, re.findall(r'(\d+) passed', done.stdout)))
+            if done.returncode or not self.tests:
+                note(wrong, self.name, step, 'the tests do not pass: ' + (done.stdout + done.stderr)[-600:])
+            elif tests == 'more' and self.tests <= before:
+                note(wrong, self.name, step, f'no new test: {self.tests} now, {before} before')
+        return words
+
+    def work(self, server, picture=False):
+        _, test, change, also = PROJECTS[self.name]
+        self.open(server)
+        self.say('change', f'{change}, and add tests for it.', tests='more')
+        self.say('run tests', 'Run the tests.')
+        self.say('follow-up', f'Now also handle {also}: that should be an error too.', tests='some')
+        if picture:
+            seen = self.say('picture', 'Which two colours do you see in this picture?',
+                            {'type': 'image', 'mimeType': 'image/png', 'data': IMAGE_DATA_URL.partition(',')[2]})
+            if not ('red' in seen.lower() and 'blue' in seen.lower()):
+                note(wrong, self.name, 'picture', f'it is red and blue; the answer: {seen[:300]}')
+        self.say('summary', 'What did you change?')
+        self.say('Esc', 'Write a long README that explains every function with examples.', cancel=True)
+        self.say('new wish', f'Forget the README. Add a doc comment to {test.partition("(")[0]} instead.', tests='some')
+        self.close()
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait(STUCK)
 
 
 def main():
-    global PORT
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('family', choices=('qwen4', 'inkling', 'deepseek41'))
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
+    parser.add_argument('model')
     parser.add_argument('out', type=Path)
-    parser.add_argument('--port', type=int, default=PORT)
+    parser.add_argument('--port', type=int, default=18084)
+    parser.add_argument('--mlx-serve', action='store_true')
+    parser.add_argument('--short', action='store_true')
     args, options = parser.parse_known_args()
-    family, out, PORT = args.family, args.out, args.port
-    name = family.upper() + '_MODEL'
-    required = os.environ.get('CACHE_RELEASE_REQUIRE_OMP') == '1'
+    out, sysroot = args.out.absolute(), subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
+    os.environ.setdefault('ADR066_RUST_TOOLCHAIN_BIN', sysroot + '/bin')
     out.mkdir(parents=True)
-    summary = {'family': family, 'serve_options': options}
-    needed = [name, 'OMP_BIN', *([name + '_SHA256'] if required else [])]
-    missing = [key for key in needed if not os.environ.get(key)]
-    if missing:
-        require(not required, f'{family}: a release needs {", ".join(missing)}')
-        print(f'{family}: skipped, {", ".join(missing)} not set')
-        summary |= {'status': 'skipped', 'reason': ', '.join(missing) + ' not set'}
-    else:
-        model = Path(os.environ[name])
-        wanted = os.environ.get(name + '_SHA256')
-        digest = joined_sha256(model_parts(model)) if wanted else None
-        require(not wanted or wanted == digest, f'{name} has SHA-256 {digest}, not {wanted}')
-        if not os.environ.get('ADR066_RUST_TOOLCHAIN_BIN'):
-            sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
-            os.environ['ADR066_RUST_TOOLCHAIN_BIN'] = sysroot + '/bin'
-        work = Path(tempfile.mkdtemp(prefix='hf2q-omp-')).resolve()
+    with tempfile.TemporaryDirectory(prefix='hf2q-omp-', ignore_cleanup_errors=True) as folder:
+        work, omp = Path(folder).resolve(), Path(os.environ['OMP_BIN']).resolve()
+        argv = [os.environ['HF2Q_BIN'], 'serve', '--model', args.model, '--state-root', str(work),
+                '--kv-persist', str(work / 'conversations'), *options]
+        if args.mlx_serve:
+            argv = [os.environ['MLX_SERVE_BIN'], '--serve', '--model', args.model, '--max-concurrent', '4', *options]
+        agents = [Agent(name, work, omp, out) for name in list(PROJECTS)[:1 if args.short else None]]
         try:
-            summary |= {'status': 'pass', 'model_sha256': digest,
-                        **check(family, model, Path(os.environ['OMP_BIN']), out, work, options)}
+            with Server(argv, args.port, out / 'server.log') as server:
+                agents[0].work(server, 'image' in (server.model.get('input_modalities') or []))
+                with ThreadPoolExecutor(4) as pool:
+                    for job in [pool.submit(agent.work, server) for agent in agents[1:]]:
+                        job.result()
+            if not args.short:
+                with Server(argv, args.port, out / 'server-restarted.log') as server:
+                    agents[0].open(server, '--continue')
+                    agents[0].say('after the restart', 'Add one more test, for an input that is refused.', tests='more')
+                    agents[0].close()
+        except (SystemExit, subprocess.TimeoutExpired) as error:
+            note(faults, 'the session', 'ended early', error)
         finally:
-            shutil.rmtree(work, ignore_errors=True)
-    (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    print(json.dumps(summary))
+            for agent in agents:
+                if agent.process and agent.process.poll() is None:
+                    os.killpg(agent.process.pid, signal.SIGKILL)
+    status = 'fault' if faults else 'wrong solution' if wrong else 'pass'
+    (out / 'summary.json').write_text(json.dumps({
+        'status': status, 'server': argv, 'faults': faults, 'wrong_solutions': wrong,
+        'turns': {agent.name: agent.turns for agent in agents}}, indent=2) + '\n')
+    print(f'{status}; see {out / "summary.json"}')
+    sys.exit(1 if faults else 3 if wrong else 0)
 
 
 if __name__ == '__main__':
