@@ -249,11 +249,11 @@ impl Profile<'_> {
         // and a separate process allowance, in addition to the B3 reserve.
         let logits = logits_bytes(crate::inference::models::qwen4exp::forward::EMITTED, page);
         let provisional = Provisional {
-            // Matrix units read the index blocks in three parts, which grow
-            // with the context.
+            // Matrix units read the index blocks in F16, which grow with the
+            // context.
             graph_scratch: (3 << 30) * self.window.div_ceil(crate::inference::models::qwen4exp::forward::WINDOW) as u64
                 + if self.matrix_units {
-                    (self.context as u64 / 4).next_power_of_two() * 768
+                    (self.context as u64 / 4).next_power_of_two() * 256
                 } else {
                     0
                 },

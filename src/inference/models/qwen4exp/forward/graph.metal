@@ -529,24 +529,13 @@ kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [
     out[96] = bfloat(z[3]);
 }
 
-// The inputs of q4_score_tensor, each in three parts of F16: multiples of 1/128,
-// and the rest in units of 1/256 in one or two parts. Norms bound the values
-// (see "bounded" in block.rs), so nothing overflows. Digits below 2^-24 are lost.
-kernel void q4_cut_query(device const float *q [[buffer(1)]], device half *qc [[buffer(2)]], device half *q1 [[buffer(3)]],
-                         device half *q2 [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    const float c = clamp(rint(q[i] * 128.0f), -2048.0f, 2048.0f) / 128.0f, r = (q[i] - c) * 256.0f;
-    const half h = half(r);
-    qc[i] = half(c);
-    q1[i] = h;
-    q2[i] = half((r - float(h)) * 2048.0f);
+// The inputs of q4_score_tensor.
+kernel void q4_half_query(device const float *x [[buffer(1)]], device half *y [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    y[i] = half(x[i]);
 }
 
-kernel void q4_cut_pools(device const bfloat *k [[buffer(1)]], device half *all [[buffer(2)]], device half *kc [[buffer(3)]],
-                         device half *kr [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    const float v = float(k[i]), c = clamp(rint(v * 128.0f), -2048.0f, 2048.0f) / 128.0f;
-    all[i] = half(v);
-    kc[i] = half(c);
-    kr[i] = half((v - c) * 256.0f);
+kernel void q4_half_pools(device const bfloat *x [[buffer(1)]], device half *y [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    y[i] = half(float(x[i]));
 }
 
 // a: committed rows. b: width of the score sheet.
@@ -618,6 +607,146 @@ kernel void q4_select(constant Params &p [[buffer(0)]], device const float *scor
     for (uint i = first; i < end; ++i) {
         if (s[i] > cutoff) dst[at++] = i;
         else if (s[i] == cutoff && ties++ < remaining) dst[at++] = i;
+    }
+}
+
+// The score of a block, summed in parts: products of multiples of 1/128 are exact in
+// F32, and so are sums of them up to 1024. The other products are small, and so are
+// their errors. "bounded" in block.rs limits the values.
+static inline float exact(device const float *x, device const bfloat *k, uint lane) {
+    float two[2] = {0, 0};
+    for (uint h = 0; h < 4; ++h) {
+        float a = 0, b = 0, c = 0, d = 0;
+        for (uint j = lane; j < 128; j += 32) {
+            const float q = x[h * 128 + j], v = float(k[j]);
+            const float qc = clamp(rint(q * 128.0f), -2048.0f, 2048.0f) / 128.0f, r = (q - qc) * 256.0f;
+            const float q1 = float(half(r)), q2 = float(half((r - q1) * 2048.0f));
+            const float kc = clamp(rint(v * 128.0f), -2048.0f, 2048.0f) / 128.0f, kr = float(half((v - kc) * 256.0f));
+            a += qc * kc; b += qc * kr; c += q1 * v; d += q2 * v;
+        }
+        const float4 s = simd_sum(float4(a, b, c, d));
+        two[h / 2] += max(fma(s.y + fma(s.w, 1.0f / 2048.0f, s.z), 1.0f / 256.0f, s.x), 0.0f);
+    }
+    return two[0] + two[1];
+}
+
+// q4_select for the scores of q4_score_tensor, which are at most "eps" away from the
+// exact ones: the blocks within twice that of the cutoff are scored again. With too
+// many of those all blocks are, in place. c: no block is longer, as the bits of an F32.
+constant uint BEST = 512, ROOM = 1024;
+kernel void q4_pick(constant Params &p [[buffer(0)]], device float *scores [[buffer(1)]], device uint *out [[buffer(2)]],
+                    device const float *q [[buffer(3)]], device const bfloat *pools [[buffer(4)]],
+                    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                    uint threads [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = (p.a + row + 1) / 4;
+    device uint *dst = out + row * BEST;
+    if (n <= BEST) {
+        for (uint i = tid; i < n; i += threads) dst[i] = i;
+        return;
+    }
+    device float *near = scores + ulong(row) * p.b;
+    device const uint *s = reinterpret_cast<device const uint *>(near);
+    device const float *x = q + row * 512;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint next[2];
+    threadgroup uint2 sums[32];
+    threadgroup uint list[ROOM];
+    threadgroup float value[ROOM];
+    threadgroup bool chosen[ROOM];
+    const uint first = ulong(tid) * n / threads, end = ulong(tid + 1) * n / threads, groups = threads / 32;
+    // How far F16 queries and the sums of the matrix units can be off, and with
+    // "keys" the digits below 2^-24 that F16 blocks lose.
+    float eps = 0, keys = 0;
+    for (uint h = 0; h < 4; ++h) {
+        float2 z = 0;
+        if (sg == 0) for (uint j = lane; j < 128; j += 32) { const float v = x[h * 128 + j], e = v - float(half(v)); z += float2(e * e, v * v); }
+        z = sqrt(simd_sum(z));
+        eps += z.x + z.y * (132.0f / 8388608.0f);
+        keys += z.y * (12.0f / 33554432.0f);
+    }
+    eps = (eps * as_type<float>(p.c) + keys) * 1.001f;
+    if (tid == 0) value[0] = eps;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    eps = value[0];
+    bool all = false;
+    while (true) {
+        uint cutoff = 0, remaining = BEST, mask = 0;
+        // The lowest 8 bits do not matter unless the scores are exact.
+        for (int shift = 24; shift >= (all ? 0 : 8); shift -= 8) {
+            if (tid < 256) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = first; i < end; ++i)
+                if ((s[i] & mask) == cutoff) atomic_fetch_add_explicit(&hist[(s[i] >> shift) & 255], 1u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint size = tid < 256 ? atomic_load_explicit(&hist[255 - tid], memory_order_relaxed) : 0;
+            uint upto = simd_prefix_inclusive_sum(size);
+            if (lane == 31) sums[sg].x = upto;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint g = 0; g < min(sg, 8u); ++g) upto += sums[g].x;
+            if (upto >= remaining && upto - size < remaining && tid < 256) {
+                next[0] = cutoff | (255 - tid) << shift;
+                next[1] = remaining - (upto - size);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            cutoff = next[0];
+            remaining = next[1];
+            mask |= 255u << shift;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float low = all ? as_type<float>(cutoff) : as_type<float>(cutoff) - 2.0f * eps;
+        const float high = all ? as_type<float>(cutoff) : as_type<float>(cutoff | 255u) + 2.0f * eps;
+        // How many are above, and how many have to be looked at.
+        uint2 mine = 0;
+        for (uint i = first; i < end; ++i) mine += uint2(near[i] > high, near[i] >= low && near[i] <= high);
+        uint2 before = simd_prefix_exclusive_sum(mine);
+        if (lane == 31) sums[sg] = before + mine;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint2 total = 0;
+        for (uint g = 0; g < groups; ++g) { if (g < sg) before += sums[g]; total += sums[g]; }
+        const uint need = BEST - total.x;
+        if (all) {
+            uint ties = before.y, at = before.x + min(ties, need);
+            for (uint i = first; i < end; ++i) {
+                if (near[i] > high) dst[at++] = i;
+                else if (near[i] == low && ties++ < need) dst[at++] = i;
+            }
+            return;
+        }
+        if (total.y > ROOM) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = sg; i < n; i += groups) { const float v = exact(x, pools + ulong(i) * 128, lane); if (lane == 0) near[i] = v; }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            all = true;
+            continue;
+        }
+        uint at = before.y;
+        for (uint i = first; i < end; ++i) if (near[i] >= low && near[i] <= high) list[at++] = i;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = sg; c < total.y; c += groups) { const float v = exact(x, pools + ulong(list[c]) * 128, lane); if (lane == 0) value[c] = v; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = tid; c < total.y; c += threads) {
+            uint better = 0;
+            for (uint o = 0; o < total.y; ++o) better += value[o] > value[c] || (value[o] == value[c] && o < c);
+            chosen[c] = better < need;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Where the output of this thread begins.
+        uint c = before.y, taken = 0;
+        for (uint i = first; i < end; ++i) {
+            if (near[i] > high) ++taken;
+            else if (near[i] >= low) taken += chosen[c++];
+        }
+        uint from = simd_prefix_exclusive_sum(taken);
+        if (lane == 31) sums[sg].x = from + taken;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint g = 0; g < sg; ++g) from += sums[g].x;
+        c = before.y;
+        for (uint i = first; i < end; ++i) {
+            if (near[i] > high) dst[from++] = i;
+            else if (near[i] >= low && chosen[c++]) dst[from++] = i;
+        }
+        return;
     }
 }
 

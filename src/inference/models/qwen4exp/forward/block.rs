@@ -69,7 +69,7 @@ pub(super) struct Scratch {
     /// a span of one row, convolution tails. The cache takes them by a swap.
     pub states: Vec<Vec<(Component, B)>>,
     scores: Option<B>,
-    /// The index blocks in the three parts that "q4_score_tensor" reads.
+    /// The index blocks in F16, for "q4_score_tensor".
     pools: Option<B>,
 }
 
@@ -94,8 +94,8 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("index", F32, 640),
     ("query", F32, 4096),
     ("ranker", F32, 512),
-    // The three parts of "ranker" that "q4_score_tensor" reads.
-    ("cuts", F16, 3 * 512),
+    // "ranker" in F16, for "q4_score_tensor".
+    ("cuts", F16, 512),
     ("picks", U32, 512),
     // For the target rows and for the draft rows of a window.
     ("phase", BF16, 2 * 128),
@@ -287,17 +287,20 @@ pub(super) struct Streams {
     pub steer: Option<usize>,
 }
 
-/// Whether the index values of a layer are small enough for the parts that
-/// "q4_score_tensor" reads. A normalized and rotated value is at most 16 times
-/// the largest weight of its norm, and the parts hold values up to 271.
-fn bounded(w: &Block) -> Result<bool> {
+/// What no index block of a layer is longer than, if its values are small enough
+/// for "q4_pick". A normalized and rotated value is at most 16 times the largest
+/// weight of its norm, and the parts that the kernel sums hold values up to 271.
+fn bounded(w: &Block) -> Result<Option<f32>> {
+    let mut most = 0f32;
     for name in ["indexer.q_norm.weight", "indexer.k_norm.weight"] {
         let weights = w.get(name)?.data.as_logical_slice::<f32>()?;
         if !weights.iter().all(|v| v.abs() <= 16.0) {
-            return Ok(false);
+            return Ok(None);
         }
+        most = weights.iter().fold(0.0, |a, v| a.max(v.abs()));
     }
-    Ok(true)
+    // 128 normalized values, rounded to BF16.
+    Ok(Some(most * 128f32.sqrt() * 1.01))
 }
 
 pub(super) fn blocks(w: &super::load::Bank) -> bool {
@@ -744,64 +747,56 @@ impl Run<'_, '_, '_> {
                 let step = (SHEET / width).min(span.rows);
                 let threads = self.pass.picks();
                 let cuts = &s.b["cuts"];
-                let query = |part: usize, row: usize| (span.start * 3 + part * span.rows + row) * 512;
-                let ranks = self.pass.tensor() && span.rows > SMALL && bounded(w)?;
-                let parts = s.pools.as_ref().filter(|_| ranks);
-                if let Some(parts) = parts {
+                let ranks = self.pass.tensor() && span.rows > SMALL;
+                let near = s.pools.as_ref().zip(if ranks { bounded(w)? } else { None });
+                if let Some((halves, _)) = near {
                     self.pass.run(
-                        "q4_cut_query",
+                        "q4_half_query",
                         [0],
-                        &[
-                            (1, &s.b["ranker"], span.start * 512),
-                            (2, cuts, query(0, 0)),
-                            (3, cuts, query(1, 0)),
-                            (4, cuts, query(2, 0)),
-                        ],
+                        &[(1, &s.b["ranker"], span.start * 512), (2, cuts, span.start * 512)],
                         Size::Threads(span.rows * 512, 1, 256),
                     )?;
-                    let n = width * 128;
                     self.pass.run(
-                        "q4_cut_pools",
+                        "q4_half_pools",
                         [0],
-                        &[(1, pools, 0), (2, parts, 0), (3, parts, n), (4, parts, 2 * n)],
-                        Size::Threads(n, 1, 256),
+                        &[(1, pools, 0), (2, halves, 0)],
+                        Size::Threads(width * 128, 1, 256),
                     )?;
                     self.pass.barrier();
                 }
                 for at in (0..span.rows).step_by(step) {
                     let (rows, row) = (step.min(span.rows - at), span.start + at);
                     let params = [rows, span.prefix + at, width, 0];
-                    if let Some(parts) = parts {
-                        let n = width * 128;
+                    let (ranker, picks) = ((&s.b["ranker"], row * 512), (&s.b["picks"], row * 512));
+                    if let Some((halves, longest)) = near {
                         self.pass.run(
                             "q4_score_tensor",
                             params,
-                            &[
-                                (1, cuts, query(0, at)),
-                                (2, cuts, query(1, at)),
-                                (3, cuts, query(2, at)),
-                                (4, parts, 0),
-                                (5, parts, n),
-                                (6, parts, 2 * n),
-                                (7, sheet, 0),
-                            ],
+                            &[(1, cuts, row * 512), (2, halves, 0), (3, sheet, 0)],
                             Size::Groups(width.div_ceil(64), rows.div_ceil(32), 128),
+                        )?;
+                        self.pass.barrier();
+                        self.pass.run(
+                            "q4_pick",
+                            [rows, span.prefix + at, width, longest.to_bits() as usize],
+                            &[(1, sheet, 0), (2, picks.0, picks.1), (3, ranker.0, ranker.1), (4, pools, 0)],
+                            Size::Groups(rows, 1, threads),
                         )?;
                     } else {
                         self.pass.run(
                             "q4_score",
                             params,
-                            &[(1, &s.b["ranker"], row * 512), (2, pools, 0), (3, sheet, 0)],
+                            &[(1, ranker.0, ranker.1), (2, pools, 0), (3, sheet, 0)],
                             Size::Groups(width.div_ceil(8), rows, 256),
                         )?;
+                        self.pass.barrier();
+                        self.pass.run(
+                            "q4_select",
+                            params,
+                            &[(1, sheet, 0), (2, picks.0, picks.1)],
+                            Size::Groups(rows, 1, threads),
+                        )?;
                     }
-                    self.pass.barrier();
-                    self.pass.run(
-                        "q4_select",
-                        [rows, span.prefix + at, width, 0],
-                        &[(1, sheet, 0), (2, &s.b["picks"], row * 512)],
-                        Size::Groups(rows, 1, threads),
-                    )?;
                     self.pass.barrier();
                 }
             }
@@ -1091,7 +1086,7 @@ impl Run<'_, '_, '_> {
 
 impl Scratch {
     /// Room for the index scores of streams that are `end` rows long. The
-    /// blocks in three parts are for the matrix units only.
+    /// blocks in F16 are for the matrix units only.
     pub fn sheet(&mut self, device: &MlxDevice, spans: &[Span], tensor: bool) -> Result<()> {
         let need = spans
             .iter()
@@ -1107,9 +1102,9 @@ impl Scratch {
         }
         let long = spans.iter().filter(|s| tensor && s.prefix + s.rows > ALL && s.rows > SMALL);
         let need = long.map(|s| (s.prefix + s.rows) / 4).max().unwrap_or(0);
-        if self.pools.as_ref().is_none_or(|b| b.element_count() < need * 3 * 128) && need != 0 {
+        if self.pools.as_ref().is_none_or(|b| b.element_count() < need * 128) && need != 0 {
             // qwen4_admission counts these bytes.
-            self.pools = Some(Self::plane(device, F16, need.next_power_of_two() * 3 * 128)?);
+            self.pools = Some(Self::plane(device, F16, need.next_power_of_two() * 128)?);
         }
         Ok(())
     }
