@@ -5,7 +5,7 @@ use attention::{DIM, HEADS};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT;
 
 // Seven rows can change expert and vocabulary reduction order.
-pub(super) const SHORT_ROWS: usize = 6;
+pub(super) const SHORT_ROWS: usize = WRITING_ROWS;
 
 pub(super) struct Batch {
     input: MlxBuffer,

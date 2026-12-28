@@ -12,6 +12,7 @@ use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4};
 use mlx_native::ops::dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params};
 use mlx_native::ops::elementwise::{cast, CastDirection};
+use mlx_native::ops::row_exact_matvec::RowExactWeight;
 use mlx_native::GgmlType;
 
 use super::super::forward_support::alloc_persistent;
@@ -21,7 +22,9 @@ use mlx_native::ops::deepseek41_served_dense::{
 };
 use mlx_native::ops::deepseek41_served_linear::dispatch_deepseek41_served_linear;
 use mlx_native::ops::deepseek41_served_norm::{dispatch_deepseek41_served_norm, ServedNorm};
-use mlx_native::ops::deepseek41_served_qmv::dispatch_deepseek41_served_qmv;
+use mlx_native::ops::deepseek41_served_qmv::{
+    dispatch_deepseek41_served_qmv, dispatch_deepseek41_served_shared_rows,
+};
 
 fn matrix_shape(shape: &[usize], name: &str) -> Result<(usize, usize)> {
     let &[rows, width] = shape else {
@@ -349,11 +352,15 @@ impl Encode<'_, '_> {
             GraphWeights::Target(weights) if short || packed_engram => weights.decode_weights(name),
             _ => None,
         };
+        // The shared expert of a writing step adds up every row as if it were
+        // alone. Files with MXFP4 experts do the same in their fused kernel.
+        let writing = mxfp8 && target && shared && self.writing();
         // Unlike the paired target Q-A/KV projection, the standalone
         // DSpark window projection is too narrow for the striped kernel.
         // Retained verification rows 6..=11 still use the vector fold.
         let vector = mxfp8
-            && ((!target && n == 512 && rows < 12)
+            && (writing
+                || (!target && n == 512 && rows < 12)
                 || ((!target || shared) && rows <= 5)
                 // Main Engram and retained draft FC need the same reduction
                 // as one-row decode through the largest verification block.
@@ -428,6 +435,23 @@ impl Encode<'_, '_> {
                 self.device,
                 input,
                 &out,
+            )?;
+        } else if weight.ggml_type == GgmlType::F16 && self.writing() {
+            // A fine-tuned matrix kept as F16. From two rows on, the general
+            // route takes tiles that round the input to 16 bits. This kernel
+            // gives every row the bits of its one-row product.
+            super::super::forward_support::row_exact_matmul(
+                self.session,
+                self.registry,
+                self.device,
+                RowExactWeight::F16,
+                input,
+                &weight,
+                &out,
+                rows,
+                n,
+                k,
+                name,
             )?;
         } else if !matches!(weight.ggml_type, GgmlType::F32 | GgmlType::BF16) {
             // Another publisher's quantized matrix. The source-exact kernels
@@ -508,6 +532,8 @@ impl Encode<'_, '_> {
         } else if short || vector || wide {
             let project = if short {
                 dispatch_deepseek41_served_linear
+            } else if writing {
+                dispatch_deepseek41_served_shared_rows
             } else if vector {
                 dispatch_deepseek41_served_qmv
             }
