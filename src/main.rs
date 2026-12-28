@@ -443,6 +443,15 @@ fn run(cli: Cli) -> Result<(), AppError> {
                     .map_err(AppError::Conversion);
             }
             let operator_config = load_operator_config(state_root.as_deref())?;
+            if let Some(line) = serve::operator_settings::describe_configured_serial(
+                &args.planning,
+                operator_config.as_ref().map(|config| &config.serve),
+                &setup::config_path(state_root.as_deref())
+                    .map_err(|e| AppError::Input(e.into()))?,
+                state_root.as_deref(),
+            ) {
+                eprintln!("{line}");
+            }
             serve::cmd_serve(
                 args,
                 log_format,

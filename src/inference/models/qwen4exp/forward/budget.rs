@@ -123,11 +123,16 @@ pub fn allot(
             left -= n;
         }
     } else if prompts.first().is_some_and(|p| p.4 > SMALL) {
+        // They come shortest first, unless a long one had to wait.
+        let short = prompts.iter().take_while(|p| p.1 <= PIECE).count();
         if answers.is_empty() {
-            left = capacity;
+            // The wide window is for one prompt with nothing beside it.
+            left = if demand.len() == 1 { capacity } else { capacity.min(super::WINDOW) };
+            // Short ones do not wait for rows of a long one in their window.
+            if short > 0 {
+                prompts.truncate(short);
+            }
         } else {
-            // They come shortest first, unless a long one had to wait.
-            let short = prompts.iter().take_while(|p| p.1 <= PIECE).count();
             prompts.truncate(short.clamp(1, TOGETHER));
             left = (prompts.len() * PIECE).min(capacity);
         }

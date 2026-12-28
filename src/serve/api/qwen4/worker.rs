@@ -8,11 +8,15 @@ use super::{
 };
 use crate::{
     core::qwen4_encoding::Qwen4Tokenizer,
-    inference::models::qwen4exp::{cache::Token, forward::{self, PROPOSALS}, ple},
+    inference::{
+        glp::flash1017::AdmittedStandard,
+        models::qwen4exp::{cache::Token, forward::{self, PROPOSALS}, ple},
+    },
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
+use serde_json::{json, Value};
 use std::{
     io::Write,
     sync::{
@@ -64,6 +68,7 @@ impl<'d> Lane<'d> {
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
         );
+        graph.widen(charge.envelope.tokens);
         graph.steer(runtime.glp.as_ref())?;
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
         let mut lane = Self {
@@ -131,11 +136,26 @@ impl<'d> Lane<'d> {
     }
 }
 
+/// What the server may say about a model once it is loaded.
+pub(super) struct Loaded {
+    pub peak: u64,
+    /// The steering this worker applies, or none.
+    pub glp: Option<Value>,
+}
+
+/// Named as in Inkling's report. Never the file's path.
+fn steering(glp: &AdmittedStandard) -> Value {
+    json!({
+        "identity": hex::encode(glp.cache_identity()), "alpha": glp.alpha(),
+        "hook": glp.standard().hook, "mode": glp.standard().mode,
+    })
+}
+
 pub(super) fn run(
     runtime: Runtime,
     vocab: &Vocabulary,
     jobs: mpsc::Receiver<Job>,
-    ready: SyncSender<u64>,
+    ready: SyncSender<Loaded>,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     let device = MlxDevice::new()?;
@@ -143,7 +163,9 @@ pub(super) fn run(
     // Nothing in memory continues an answer of an earlier load.
     vocab.written.clear();
     lane.conversations.saved(&runtime, |rows| vocab.learn(rows, 0));
-    ready.send(runtime.peak).context("Qwen4 launch abandoned")?;
+    ready
+        .send(Loaded { peak: runtime.peak, glp: runtime.glp.as_ref().map(steering) })
+        .context("Qwen4 launch abandoned")?;
     let result = super::schedule::run(&mut lane, runtime.slots, jobs, &shutdown);
     lane.conversations.save(true);
     runtime.reservation.teardown_marker().begin();

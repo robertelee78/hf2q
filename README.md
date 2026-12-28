@@ -141,7 +141,7 @@ hf2q setup --accept-defaults
 The canonical Qwen3.8 guide profile records Q4_K_M conversion, localhost port
 8081, and inflight-batched serving with four active slots, the same scheduler and slot
 count a plain `hf2q serve` uses with no config. Interactive setup can
-change those choices for another workload or model family. Explicit command
+change those choices, except the scheduler, which only `--serve-scheduler` sets. Explicit command
 flags still win. The active-slot count accepts 1-8 on every family (default
 4); a value above 8 is rejected because raising the bound requires a
 hands-on qualification at the new width. Use the global
@@ -396,14 +396,15 @@ passages of 2,048 tokens of code and documentation:
 
 | `--quant` | Mean KL divergence | Same most likely token | Perplexity (source: 2.3563) |
 |---|---:|---:|---:|
-| `q8_0` | 0.0045 | 98.05% | 2.3547 |
-| `nvfp4` | 0.0046 | 97.95% | 2.3555 |
-| `q4_k_m` | 0.0128 | 96.53% | 2.3698 |
+| `q8_0` | 0.0042 | 98.11% | 2.3547 |
+| `nvfp4` | 0.0042 | 98.14% | 2.3589 |
+| `q4_k_m` | 0.0127 | 96.51% | 2.3698 |
 
-`q4_k_m` is the smallest. If you want more quality, take `nvfp4`: `q8_0` is
-10 GB larger and nearly identical in this test, because most experts have only 4 bits in
-the source. The `nvfp4` figures are from ggml-org's file, which stores the
-matrices in the same types.
+`q4_k_m` is the smallest. For less loss in this test take `nvfp4`: `q8_0` is
+10 GB larger and nearly identical in it, because most experts have only 4 bits in
+the source. The sizes are for the files; serving also needs memory for the
+conversations. `hf2q convert` makes these three types of Inkling for now; files
+that others publish in other types load as well.
 
 `hf2q convert` says which tensors it kept. The vision projector goes to
 `NAME-mmproj.gguf` beside the model, with every source value kept, and is found
@@ -420,10 +421,10 @@ damaged file is refused with the reason. With thinking turned off, Inkling still
 writes a short thought before it answers, because without it the model often
 ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
 tensor-compatible bundled drafter beside the model is discovered automatically.
-After the first streamed text, it proposes two tokens while exactly one
-conversation is writing and no prompt is being read. While a prompt is being
-read, or with several writers, target-only steps keep each conversation's
-draft history current. On the M5 Ultra with the public NVFP4 model and four
+After the first streamed text, it proposes up to seven tokens for one
+conversation that writes, and up to three for each of two to four. While a
+short prompt waits or is being read, it makes no new guesses, but keeps each
+conversation's draft history current. On the M5 Ultra with the public NVFP4 model and four
 1,048,576-token slots, drafting added about 17 GB of process memory; keeping
 histories current added about 1.9% to four-writer step time.
 In automatic mode, a missing or unusable drafter leaves text serving available
@@ -807,6 +808,9 @@ For inflight chat, an omitted completion limit fits the remaining context.
 An explicit limit must fit alongside the prompt, even with one drafting slot.
 `hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
 loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
+With one model loaded, `measurement_snapshot.active_controls.glp.active` there
+says whether it is steered with `--glp`. With several, each entry of
+`pool.resident` says it as `engine_config.glp_active`.
 Device or memory limits can prevent activation. A four-slot server can
 stream prose one token at a time and speculate inside tool calls; check
 the server's per-request proposal and acceptance counts for actual use.

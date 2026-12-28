@@ -405,6 +405,27 @@ fn default_kv_persist_budget(directory: &Path) -> u64 {
     }
 }
 
+/// The start line for a configuration that still names the serial scheduler.
+/// Whoever passes `--scheduler` means it and gets no line.
+pub(crate) fn describe_configured_serial(
+    planning: &cli::ServePlanningArgs,
+    defaults: Option<&ServeDefaultsV2>,
+    config: &Path,
+    state_root: Option<&Path>,
+) -> Option<String> {
+    let serial = defaults.is_some_and(|d| d.scheduler.as_cli() == cli::SchedulerArg::FifoSerial);
+    (serial && planning.scheduler.is_none()).then(|| {
+        // The same folder again, or setup would change another file.
+        let root = state_root.map_or(String::new(), |root| format!("--state-root {root:?} "));
+        format!(
+            "Scheduler: fifo_serial, from {}. It serves one request at a time, \
+             and Qwen 3.x and Gemma 4 refuse prompts over 2,048 and 4,096 tokens with it. \
+             To change that, run `hf2q {root}setup`, or pass --scheduler inflight-batched.",
+            config.display()
+        )
+    })
+}
+
 /// The start line of `serve --kv-persist`, the same for every model family.
 pub(crate) fn describe_kv_persist(directory: &Path, budget: ResolvedKvBudget) -> String {
     let limit = match budget.bytes {

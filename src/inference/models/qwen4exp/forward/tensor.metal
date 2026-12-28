@@ -54,12 +54,13 @@ kernel void q4_half_bf16_tensor(constant Params &p [[buffer(0)]], device const b
 }
 
 // The same with a Q8_0 matrix, whose blocks of 32 weights are unpacked here,
-// STEP of a row at a time.
+// STEP of a row at a time. With 256 rows at once the inputs of 8,192 rows are read
+// from memory half as often, which an M5 Max needs.
 struct BlockQ8 { half scale; char weights[32]; };
 kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const BlockQ8 *w [[buffer(1)]],
                               device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr int M = 32, N = 128, STEP = 256;
+    constexpr int M = 32, N = 256, STEP = 256;
     const uint col = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
@@ -170,47 +171,28 @@ kernel void q4_lift(constant Params &p [[buffer(0)]], device const W *w [[buffer
 template [[host_name("q4_lift_tensor")]] kernel decltype(q4_lift<bfloat, bfloat>) q4_lift<bfloat, bfloat>;
 template [[host_name("q4_lift_q8_tensor")]] kernel decltype(q4_lift<BlockQ8, half>) q4_lift<BlockQ8, half>;
 
-// Index scores of many rows, from what q4_cut_query and q4_cut_pools wrote:
-// "qc" and "kc" are multiples of 1/128, so that their products are exact in F32,
-// and so are sums of them up to 1024. The other products are small, and so are
-// their errors.
-// a: committed rows. b: width of the score sheet.
-kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *qc [[buffer(1)]], device half *q1 [[buffer(2)]],
-                            device half *q2 [[buffer(3)]], device half *k [[buffer(4)]], device half *kc [[buffer(5)]],
-                            device half *kr [[buffer(6)]], device float *scores [[buffer(7)]],
-                            uint2 g [[threadgroup_position_in_grid]]) {
-    constexpr int M = 64, N = 64;
+// Index scores of many rows, from rows and blocks in F16. They are not exact, and
+// "q4_pick" knows how far off they can be. a: committed rows. b: width of the score sheet.
+kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *q [[buffer(1)]], device half *k [[buffer(2)]],
+                            device float *scores [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]]) {
+    constexpr int M = 64, N = 32;
     const uint block = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - block), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
     typedef tensor<device half, Size, tensor_inline> Half;
-    matmul2d<matmul2d_descriptor(N, M, 128, false, true, false, matmul2d_descriptor::mode::multiply),
-             execution_simdgroups<4>> product;
-    const ulong key = ulong(block) * 128;
-    Half y0(kc + key, Size(128, m), Step({1, 128})), y1(kr + key, Size(128, m), Step({1, 128})),
-         y2(k + key, Size(128, m), Step({1, 128}));
-    auto left = product.template get_destination_cooperative_tensor<Half, Half, float>();
-    const ushort cells = left.get_capacity();
-    auto right = left;
-    UNROLL for (ushort i = 0; i < cells; ++i) left[i] = right[i] = 0.0f;
+    matmul2d<matmul2d_descriptor(N, M, 128, false, true, false, matmul2d_descriptor::mode::multiply), execution_simdgroups<4>> product;
+    Half y(k + ulong(block) * 128, Size(128, m), Step({1, 128}));
+    auto sum = product.template get_destination_cooperative_tensor<Half, Half, float>();
+    const ushort cells = sum.get_capacity();
+    UNROLL for (ushort i = 0; i < cells; ++i) sum[i] = 0.0f;
     UNROLL for (int h = 0; h < 4; ++h) {
-        const ulong at = ulong(row) * 512 + h * 128;
-        Half x0(qc + at, Size(128, n), Step({1, 512})), x1(q1 + at, Size(128, n), Step({1, 512})),
-             x2(q2 + at, Size(128, n), Step({1, 512}));
+        Half x(q + ulong(row) * 512 + h * 128, Size(128, n), Step({1, 512}));
         auto a = product.template get_destination_cooperative_tensor<Half, Half, float>();
-        auto b = a, c = a, d = a;
-        product.run(x0, y0, a);
-        product.run(x0, y1, b);
-        product.run(x1, y2, c);
-        product.run(x2, y2, d);
-        UNROLL for (ushort i = 0; i < cells; ++i) {
-            const float v = max(fma(b[i] + fma(d[i], 1.0f / 2048.0f, c[i]), 1.0f / 256.0f, a[i]), 0.0f);
-            if (h > 1) right[i] += v; else left[i] += v;
-        }
+        product.run(x, y, a);
+        UNROLL for (ushort i = 0; i < cells; ++i) sum[i] += max(a[i], 0.0f);
     }
-    UNROLL for (ushort i = 0; i < cells; ++i) left[i] += right[i];
-    left.store(tensor<device float, Size, tensor_inline>(scores + ulong(row) * p.b + block, Size(m, n), Step({1, int(p.b)})));
+    sum.store(tensor<device float, Size, tensor_inline>(scores + ulong(row) * p.b + block, Size(m, n), Step({1, int(p.b)})));
 }
 
 // Eight query heads of four rows against 64 keys of one key head at a time,

@@ -108,8 +108,8 @@ log).
 
 ### J3 Agentic coding
 
-Follow the [getting-started guide](getting-started.md) to configure omp's
-isolated hf2q profile. Run `omp-hf2q` in a scratch git repo and ask for a
+Follow the [getting-started guide](getting-started.md) to connect omp to
+hf2q. Run `omp` in a scratch git repo, pick the hf2q model, and ask for a
 small real task, for example: "Add a function `slugify(s)` to `util.py` with
 three tests, run the tests, and fix any failure."
 

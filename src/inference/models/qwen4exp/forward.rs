@@ -4,6 +4,7 @@
 //! other, and only the rows up to the first difference are kept.
 mod block;
 mod budget;
+mod experts;
 mod gpu;
 mod load;
 mod steer;
@@ -36,6 +37,8 @@ use std::{
 
 /// Rows of all lanes in one window.
 pub const WINDOW: usize = 4096;
+/// The same for one prompt that nobody waits beside, where memory allows it.
+pub const LONG: usize = 2 * WINDOW;
 /// Most rows of one window that something is sampled from.
 pub const EMITTED: usize = SMALL;
 /// Rows a lane can propose at once.
@@ -44,6 +47,15 @@ pub const PROPOSALS: usize = 7;
 /// Likeliest tokens of a draft. Those from the small output matrix are scored
 /// exactly.
 const NEAR: usize = 8;
+
+/// Drafts look for these tokens only, which saves most of the time that reading
+/// the small output matrix takes. Token numbers follow how common a token was
+/// when the vocabulary was made: 99.99% of the tokens in recorded coding
+/// sessions are among them. The last ones are marks such as the start of a tool
+/// call. Once one of the last `RECENT` tokens is another one, as in Chinese
+/// text, drafts read the whole matrix.
+const COMMON: [Range<usize>; 2] = [0..96 << 10, VOCAB - 288..VOCAB];
+const RECENT: usize = 32;
 
 /// Drafting ends with the token that makes it less likely than this that all
 /// proposals hold.
@@ -152,6 +164,10 @@ fn embed(decoder: &Stored, table: &[u8], id: u32, out: &mut [f32]) -> Result<()>
     decoder.decode(raw, out)
 }
 
+fn common(id: u32) -> bool {
+    COMMON.iter().any(|ids| ids.contains(&(id as usize)))
+}
+
 /// Replace the scores in `near` by exact ones.
 fn rescore(full: &Lin, x: &[f32], near: &mut [(usize, f32)]) -> Result<()> {
     let mut row = vec![0.; full.width];
@@ -193,6 +209,11 @@ impl Graph<'_> {
         std::mem::replace(&mut self.seen, on.then(RefCell::default))
             .map(RefCell::into_inner)
             .unwrap_or_default()
+    }
+
+    /// Before the first window: the most rows that memory was reserved for.
+    pub fn widen(&mut self, rows: usize) {
+        self.scratch.most = rows;
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -290,7 +311,7 @@ impl Graph<'_> {
             rows += n;
         }
         ensure!(
-            rows <= WINDOW
+            rows <= LONG
                 && (rows <= SMALL || lanes.iter().all(|l| l.proposed.unwrap_or(0) == 0)),
             Refusal::History
         );
@@ -527,9 +548,16 @@ impl Graph<'_> {
                 for &token in &lane.tokens[..kept[i].rows] {
                     cursor.push(token, false)?;
                 }
+                let held = lane.slot.positions(Stream::Target)?;
+                let old = held.len().saturating_sub(RECENT);
+                let mut plain = common(id) && lane.tokens[..kept[i].rows].iter().all(|t| common(t.id));
+                for token in held.skip(old) {
+                    plain &= common(token?.id);
+                }
                 lead.push(Lead {
                     lane: i,
                     id,
+                    plain,
                     depth,
                     sure: 1.0,
                     row: Span { rows: 1, prefix: end - 1, ..*t },
@@ -613,6 +641,14 @@ impl Graph<'_> {
         stop: &AtomicBool,
     ) -> Result<Vec<(usize, Vec<u32>)>> {
         let mut found: Vec<_> = lead.iter().map(|l| (l.lane, Vec::new())).collect();
+        let full = self.head.get("output.weight")?;
+        let parts: Vec<_> = match &self.sketch {
+            Some(sketch) if lead.iter().all(|l| l.plain) => {
+                COMMON.map(|ids| (ids.start, sketch.part(ids))).into()
+            }
+            Some(sketch) => vec![(0, sketch.part(0..VOCAB))],
+            None => vec![(0, full.part(0..VOCAB))],
+        };
         let mut undo = undo;
         for step in 0.. {
             if undo.is_empty() && lead.is_empty() {
@@ -643,8 +679,12 @@ impl Graph<'_> {
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;
                 run.read(w, DRAFT, &mut x, 0)?;
-                let output = self.sketch.as_ref().unwrap_or(self.head.get("output.weight")?);
-                run.pass.lin(output, &s.b["mixed"], &s.b["logits"], rows)?;
+                let mut at = 0;
+                for (_, part) in &parts {
+                    let logits = s.b["logits"].slice_view((at * 4) as u64, rows * part.rows);
+                    run.pass.lin(part, &s.b["mixed"], &logits, rows)?;
+                    at += rows * part.rows;
+                }
             }
             pass.send()?;
             pass.wait(usize::MAX)?;
@@ -652,11 +692,18 @@ impl Graph<'_> {
             let logits = s.b["logits"].as_logical_slice::<f32>()?;
             let hidden = s.b[x.at].as_logical_slice::<f32>()?;
             for (row, l) in lead.iter_mut().enumerate() {
-                let logits = &logits[row * VOCAB..][..VOCAB];
-                let mut near = best(logits, NEAR);
+                let mut near = Vec::with_capacity(NEAR * parts.len());
+                let mut at = 0;
+                for (first, part) in &parts {
+                    let found = best(&logits[at + row * part.rows..][..part.rows], NEAR);
+                    near.extend(found.into_iter().map(|(id, score)| (first + id, score)));
+                    at += rows * part.rows;
+                }
+                near.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                near.truncate(NEAR);
                 if self.sketch.is_some() {
                     let x = &s.b["mixed"].as_logical_slice::<f32>()?[row * 2048..][..2048];
-                    rescore(self.head.get("output.weight")?, x, &mut near)?;
+                    rescore(full, x, &mut near)?;
                 }
                 let (id, likely) = likeliest(&near);
                 let id = id as u32;
@@ -694,6 +741,8 @@ struct Stage {
 struct Lead {
     lane: usize,
     id: u32,
+    /// All its last tokens are in `COMMON`.
+    plain: bool,
     depth: usize,
     /// How likely all its proposals hold.
     sure: f32,
