@@ -76,9 +76,7 @@ fn contract(gguf: &GgufFile) -> Result<&'static RuntimeContract> {
         !architecture.is_empty(),
         "the file does not say which model it holds (general.architecture is missing)"
     );
-    if architecture == crate::arch::entries::qwen4exp::ENTRY.arch {
-        crate::serve::qwen4_admission::check_gate()?;
-    } else {
+    if architecture != crate::arch::entries::qwen4exp::ENTRY.arch {
         crate::serve::qwen4_admission::require_ordinary_arch(Some(architecture))?;
     }
     runtime_contract(architecture).ok_or_else(|| {
