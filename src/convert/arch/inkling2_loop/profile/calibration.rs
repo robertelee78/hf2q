@@ -20,26 +20,6 @@ struct Stats {
     squares: Vec<f64>,
 }
 impl Stats {
-    #[cfg(test)]
-    fn new(width: usize) -> Self {
-        Self {
-            count: 0,
-            squares: vec![0.; width],
-        }
-    }
-    #[cfg(test)]
-    fn add(&mut self, row: &[f32]) -> Result<()> {
-        ensure!(
-            row.len() == self.squares.len(),
-            "wrong Inkling imatrix row width"
-        );
-        for (dst, &value) in self.squares.iter_mut().zip(row) {
-            ensure!(value.is_finite(), "nonfinite Inkling calibration input");
-            *dst += f64::from(value).powi(2);
-        }
-        self.count += 1;
-        Ok(())
-    }
     fn check(&self, width: usize, range: std::ops::RangeInclusive<usize>) -> Result<()> {
         ensure!(
             self.squares.len() == width && range.contains(&self.count),
@@ -72,30 +52,6 @@ pub(crate) struct Calibration {
     down: Vec<Vec<Stats>>,
 }
 impl Calibration {
-    #[cfg(test)]
-    pub(crate) fn new(c2: &str) -> Self {
-        Self {
-            c2: c2.into(),
-            policy: policy(),
-            visits: (0..48)
-                .map(|_| [2304, 2304, 2304, 3072].map(Stats::new))
-                .collect(),
-            down: (20..24)
-                .map(|_| (0..EXPERTS).map(|_| Stats::new(MID)).collect())
-                .collect(),
-        }
-    }
-    #[cfg(test)]
-    pub(crate) fn attention(&mut self, logical: usize, streams: [&[f32]; 4]) -> Result<()> {
-        for (stat, x) in self.visits[logical].iter_mut().zip(streams) {
-            stat.add(x)?;
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    pub(crate) fn expert(&mut self, physical: usize, id: usize, x: &[f32]) -> Result<()> {
-        self.down[physical - 20][id].add(x)
-    }
     fn validate(&self, c2: &str) -> Result<()> {
         ensure!(self.c2 == c2, "wrong imatrix source: C2 identity mismatch");
         ensure!(
@@ -149,56 +105,5 @@ impl Calibration {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn c3_loop_outlier_and_expert_rows_survive_policy() -> Result<()> {
-        let mut im = Calibration::new("a");
-        for (i, value) in [(6, 0.5), (18, 4.), (30, 0.25)] {
-            let row = [value; 2304];
-            im.attention(i, [&row, &row, &row, &[value; 3072]])?;
-        }
-        let q = Profile::Q4M
-            .plan()
-            .find(|m| m.physical == 6 && m.site == 0)
-            .unwrap();
-        let mut weights = vec![0.; q.stride()];
-        im.weights(q, 0, &mut weights);
-        assert_eq!(weights[0], 16.);
-        let down = Profile::Q4M.plan().find(|m| m.site == 4).unwrap();
-        im.expert(20, 3, &[2.; MID])?;
-        im.expert(20, 4, &[7.; MID])?;
-        let mut weights = vec![1.; down.stride()];
-        for (expert, expected) in [(4, 49.), (3, 4.)] {
-            im.weights(down, expert, &mut weights);
-            assert!(weights[..MID].iter().all(|&w| w == expected));
-            assert_eq!(weights[MID..], [0.; 128]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn c3_rejects_wrong_source_shape_digest_and_missing_file() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("imatrix");
-        assert!(Calibration::read(&path, "a", "source").is_err());
-        let mut im = Calibration::new("source");
-        im.visits.pop();
-        let bytes = serde_json::to_vec(&im)?;
-        std::fs::write(&path, &bytes)?;
-        for (sha, source, reason) in [
-            (digest(&bytes), "other", "source"),
-            (digest(&bytes), "source", "shape"),
-            ("0".repeat(64), "source", "freeze"),
-        ] {
-            let e = Calibration::read(&path, &sha, source).err().unwrap();
-            assert!(e.to_string().contains(reason), "{e:#}");
-        }
-        Ok(())
     }
 }

@@ -6,8 +6,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::core::provenance::tensor_execution::ArtifactEvidence;
-#[cfg(test)]
-use crate::intelligence::calibration::VerifiedTeacherPredictionPlan;
 
 use super::types::*;
 
@@ -22,15 +20,10 @@ pub(crate) use reference::{
 };
 
 pub(crate) use reservation::UnpublishedStructuralTeacherTargetReservation;
-#[cfg(test)]
-pub(crate) use stream::StructuralTeacherTargetPreflight;
 pub(crate) use stream::{
     preflight_structural_teacher_target, StructuralTeacherTargetStream,
     UnpublishedStructuralTeacherTargetArtifact,
 };
-
-#[cfg(test)]
-pub(super) use verify::verify_for_test;
 
 const TARGET_MAGIC: &[u8] = b"hf2q-exact-teacher-targets-v1\0";
 const ROW_MAGIC: &[u8; 4] = b"ROW1";
@@ -245,40 +238,4 @@ fn digest_to_array(value: &str) -> Result<[u8; 32], ExactTeacherTargetError> {
     bytes
         .try_into()
         .map_err(|_| ExactTeacherTargetError::Invalid("invalid SHA-256 length".into()))
-}
-
-/// Write and independently reread a bounded target artifact supplied by an
-/// arbitrary logit source. The returned type is structural only and therefore
-/// cannot authorize sensitivity or allocation.
-#[cfg(test)]
-pub(crate) fn write_structural_teacher_target_artifact<LF, GF>(
-    plan: &VerifiedTeacherPredictionPlan,
-    output: &Path,
-    vocabulary_size: usize,
-    limits: TeacherTargetArtifactLimits,
-    mut logits_for: LF,
-    mut greedy_for: GF,
-) -> Result<StructurallyVerifiedTeacherTargetArtifact, ExactTeacherTargetError>
-where
-    LF: FnMut(TeacherTargetLogitRequest<'_>) -> Result<Vec<f32>, ExactTeacherTargetError>,
-    GF: FnMut(TeacherGreedyRequest<'_>) -> Result<Vec<u32>, ExactTeacherTargetError>,
-{
-    let preflight: StructuralTeacherTargetPreflight<'_> =
-        preflight_structural_teacher_target(plan, vocabulary_size, limits)?;
-    let mut stream: StructuralTeacherTargetStream<'_> = preflight.begin(output)?;
-    plan.visit_prediction_points(|point, prefix_token_ids| {
-        let logits = logits_for(TeacherTargetLogitRequest {
-            point,
-            prefix_token_ids,
-        })?;
-        stream.write_row(point, &logits).map(|_| ())
-    })?;
-    plan.visit_greedy_prompts(|prompt, prompt_token_ids| {
-        let token_ids = greedy_for(TeacherGreedyRequest {
-            prompt,
-            prompt_token_ids,
-        })?;
-        stream.write_trajectory(prompt, &token_ids)
-    })?;
-    stream.finish()
 }

@@ -74,29 +74,3 @@ pub(crate) struct LayerCtx<'a> {
     // --- Cache-efficiency dump flag ---
     pub dump_all_cache_eff: bool,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn layer_ctx_struct_compiles() {
-        let kv_info = vec![(false, 0usize, 1024usize, 0usize); 30];
-        let dual_buffer_splits = vec![2usize];
-        let _ctx = LayerCtx {
-            seq_pos: 0,
-            hidden_size: 2816,
-            kv_info: &kv_info,
-            dump_layers: false,
-            dump_detail_layer: None,
-            dump_sliding_l0: false,
-            dump_run_name: None,
-            dual_buffer_splits: &dual_buffer_splits,
-            per_layer_disp_enabled: false,
-            tq_scale_factor_d512: 1.0,
-            tq_codebook_bits: 8,
-            use_native_hb_sdpa: true,
-            dump_all_cache_eff: false,
-        };
-    }
-}

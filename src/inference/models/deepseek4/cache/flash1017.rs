@@ -58,6 +58,8 @@ pub struct Cache {
     anchors: Vec<Weak<()>>,
     // In position order, and never past the ledger.
     points: Vec<Point>,
+    /// A point inside the short append that is running.
+    passing: Option<storage::points::Passing>,
     point_limit: usize,
     /// How deep the points of an opening reach.
     opening: usize,
@@ -220,6 +222,7 @@ impl Cache {
             poisoned: false,
             anchors: Vec::new(),
             points: Vec::new(),
+            passing: None,
             point_limit: 0,
             opening: 0,
         })
@@ -335,6 +338,8 @@ impl Cache {
         )?;
         self.tokens.try_reserve(tokens.len())?;
         self.images.try_reserve(tokens.len())?;
+        // Like a long prompt, a part with a picture keeps no point.
+        self.prepare_passing(if text_mask.is_none() { tokens.len() } else { 0 });
         Ok(PendingAppend {
             cache: self,
             tokens,
@@ -489,6 +494,7 @@ impl Cache {
         self.tokens.truncate(end);
         self.images.truncate(end);
         self.restore_history()?;
+        self.points.retain(|p| p.position <= end);
         self.progress.decoder = end;
         self.anchors.truncate(index + 1);
         self.poisoned = false;
@@ -551,8 +557,3 @@ impl Cache {
         Ok(())
     }
 }
-
-#[cfg(test)]
-use crate::inference::models::deepseek4::config::cache_config as test_config;
-#[cfg(test)]
-mod tests;

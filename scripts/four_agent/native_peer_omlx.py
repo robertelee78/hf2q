@@ -139,7 +139,7 @@ NATIVE_COMPARISON = ('native-comparison campaign; not the verdict of record: the
                      'from the campaign of record, and the oMLX arm is reported separately as native_peer '
                      '(ADR-063 Q4)')
 # native_peers.py interface (the registry resolves kind 'omlx' to this module).
-CLIENT_MODULES = ('native_peers.py', 'native_peer_omlx.py', 'native_peer_omlx_ready.py', 'test_native_peer_omlx.py')
+CLIENT_MODULES = ('native_peers.py', 'native_peer_omlx.py', 'native_peer_omlx_ready.py')
 PROCESSES = ('omlx', 'omlx-server')     # pyproject.toml:233-234 console script; process_title.py:8 setproctitle
 PYTHON_MODULES = ()                     # the server runs as the omlx console script (PROCESSES)
 BASELINES = {f'omlx_{q3}_native': label for q3, label in LABELS.items()}

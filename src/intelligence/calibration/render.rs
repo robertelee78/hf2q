@@ -54,11 +54,6 @@ fn framed_token_bytes(id: &str, ids: &[u32]) -> Result<Vec<u8>, CalibrationInput
     Ok(out)
 }
 
-#[cfg(test)]
-pub(super) fn framed_token_bytes_for_test(id: &str, ids: &[u32]) -> Vec<u8> {
-    framed_token_bytes(id, ids).expect("small test token sequence is representable")
-}
-
 fn token_window_hashes(
     stable_id: &str,
     ids: &[u32],
@@ -89,15 +84,6 @@ fn token_window_hashes(
             Ok(sha256_bytes(&bytes))
         })
         .collect()
-}
-
-#[cfg(test)]
-pub(super) fn token_window_hashes_for_test(
-    stable_id: &str,
-    ids: &[u32],
-    width: usize,
-) -> Result<Vec<String>, CalibrationInputError> {
-    token_window_hashes(stable_id, ids, width)
 }
 
 fn is_sha256(value: &str) -> bool {

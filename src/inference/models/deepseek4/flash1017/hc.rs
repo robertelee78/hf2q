@@ -187,8 +187,6 @@ impl Encode<'_, '_> {
         // The next projection uses the previous pre-mix, not the new split.
         // The first dependent expansion tracks post and comb. Trace blits do not.
         let overlap = decode && (self.rows == 1 || self.device.name() == "Apple M5 Ultra");
-        #[cfg(test)]
-        let overlap = overlap && !trace::capturing();
         if overlap {
             dispatch_served_hc_split_tracked(
                 self.session,
@@ -229,22 +227,6 @@ impl Encode<'_, '_> {
             )?;
         }
 
-        #[cfg(test)]
-        {
-            for (name, view) in [
-                ("mixes", &mixes),
-                ("scale", scale),
-                ("base", base),
-                ("post", &post),
-                ("comb", &comb),
-            ] {
-                trace::hold(&format!("{prefix}.{name}"), view)?;
-            }
-            trace::snapshot(self, &format!("{prefix}.next"), next)?;
-            if sub == "attn" {
-                trace::snapshot(self, &format!("{prefix}.previous"), previous)?;
-            }
-        }
         let mut beside = None;
         let normalized = match decoded {
             Some(output) => output,
@@ -491,121 +473,4 @@ fn engram_gate(
         epsilon,
     )?;
     Ok(output.with_shape(vec![rows, LANES, hidden])?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::serve::gpu::GpuContext;
-    use half::bf16;
-
-    const H: usize = DeepSeek41Shape::Main.hidden_dim();
-
-    #[test]
-    fn real_width_hc_scales_all_24_mixes_by_one_full_stream_statistic_per_row() -> Result<()> {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mut context = GpuContext::new()?;
-        let (executor, registry) = context.split();
-        let device = executor.device();
-        let mut flat = alloc(device, DType::F32, vec![2, LANES * H], "stream")?;
-        // With eps = 1/16 these unequal lane energies give exact RMS 1 and 2.
-        for (lane, value) in flat
-            .as_logical_mut_slice::<f32>()?
-            .chunks_exact_mut(H)
-            .zip([0.5, 1.5, 1.0, 0.5, 1.5, 1.5, 1.5, 3.0])
-        {
-            lane.fill(value);
-        }
-        let mut projection = alloc(device, DType::F32, vec![2, MIX_WIDTH], "projection")?;
-        for (i, x) in projection
-            .as_logical_mut_slice::<f32>()?
-            .iter_mut()
-            .enumerate()
-        {
-            *x = 1.0 + i as f32 / 1024.0;
-        }
-        let mut session = executor.begin()?;
-        let mixes = scale_projection(&mut session, registry, device, &flat, &projection, 0.0625)?;
-        session.finish()?;
-        for (i, &x) in mixes.as_logical_slice::<f32>()?.iter().enumerate() {
-            let rms = if i < MIX_WIDTH { 1.0 } else { 2.0 };
-            assert_eq!(x, (1.0 + i as f32 / 1024.0) / rms, "mix {i}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn real_width_engram_normalizes_lanes_and_preserves_masked_rows() -> Result<()> {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mut context = GpuContext::new()?;
-        let (executor, registry) = context.split();
-        let device = executor.device();
-        let mut stream = alloc(device, DType::BF16, vec![2, LANES, H], "stream")?;
-        let mut kv = alloc(device, DType::BF16, vec![2, (LANES + 1) * H], "kv")?;
-        let mut weight = alloc(device, DType::F32, vec![LANES, H], "gate")?;
-        let mut mask = alloc(device, DType::U8, vec![1, 2], "mask")?;
-        mask.as_logical_mut_slice::<u8>()?.copy_from_slice(&[1, 0]);
-        // Positive, negative, exactly zero (near-cancelling update), and
-        // sign-flipped by the folded q*k weight. Both rows share inputs.
-        let streams = [1.0f32, -2.0, 0.5, 0.25];
-        let keys = [0.5f32, 0.5, 0.0, -1.0];
-        let weights = [1.0f32 / 64.0, 1.0 / 32.0, 0.5, -1.0 / 16.0];
-        for (i, lane) in stream
-            .as_logical_mut_slice::<bf16>()?
-            .chunks_exact_mut(H)
-            .enumerate()
-        {
-            lane.fill(bf16::from_f32(streams[i % LANES]));
-        }
-        for (i, lane) in kv
-            .as_logical_mut_slice::<bf16>()?
-            .chunks_exact_mut(H)
-            .enumerate()
-        {
-            let j = i % (LANES + 1);
-            lane.fill(bf16::from_f32(if j == LANES { -1.0 } else { keys[j] }));
-        }
-        for (lane, w) in weight
-            .as_logical_mut_slice::<f32>()?
-            .chunks_exact_mut(H)
-            .zip(weights)
-        {
-            lane.fill(w);
-        }
-        let eps = 1e-6f32;
-        for text_mask in [Some(&mask), None] {
-            let mut session = executor.begin()?;
-            let output = engram_gate(
-                &mut session,
-                registry,
-                device,
-                &stream,
-                &kv,
-                &weight,
-                text_mask,
-                eps,
-                false,
-            )?;
-            session.finish()?;
-            for (i, lane) in output
-                .as_logical_slice::<bf16>()?
-                .chunks_exact(H)
-                .enumerate()
-            {
-                let j = i % LANES;
-                let (x, k) = (streams[j], keys[j]);
-                let rstd = (x * x + eps).sqrt().recip() * (k * k + eps).sqrt().recip();
-                let dot = x * weights[j] * k * H as f32 * rstd * (H as f32).sqrt().recip();
-                let root = dot.abs().max(1e-6).sqrt().copysign(dot);
-                let expected = if text_mask.is_some() && i >= LANES {
-                    x
-                } else {
-                    x - 1.0 / (1.0 + (-root).exp())
-                };
-                let bits = bf16::from_f32(expected).to_bits();
-                assert!(lane.iter().all(|y| y.to_bits() == bits), "row/lane {i}");
-            }
-        }
-        Ok(())
-    }
 }

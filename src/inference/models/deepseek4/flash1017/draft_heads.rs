@@ -80,8 +80,6 @@ impl Encode<'_, '_> {
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Dspark)
             && self.device.name() == "Apple M5 Ultra";
-        #[cfg(test)]
-        let distributed = distributed && !trace::capturing() && TEACHER.get().is_none();
         let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch { .. }));
         let leads = matches!(output, HeadOutput::ProposalScratch { leads: true });
         let logits = self.vocabulary(&normalized, output)?;
@@ -162,27 +160,8 @@ impl Encode<'_, '_> {
             n_tokens: 1,
         };
         let id = |i: usize| ids.slice_view((i * size_of::<u32>()) as u64, 1);
-        #[cfg(test)]
-        let teacher = if let Some(values) = TEACHER.get() {
-            ensure!(values.len() == self.rows, "wrong teacher width");
-            let mut buf = alloc_host_input(
-                self.device,
-                DType::U32,
-                vec![self.rows],
-                "teacher predecessors",
-            )?;
-            buf.as_mut_slice::<u32>()?.copy_from_slice(&values);
-            Some(buf)
-        } else {
-            None
-        };
         for i in 0..self.rows {
             let token = id(i);
-            #[cfg(test)]
-            let token = match &teacher {
-                Some(values) => values.slice_view((i * size_of::<u32>()) as u64, 1),
-                None => token,
-            };
             let next = id(i + 1);
             let offset = (i * width + hidden) * size_of::<f32>();
             let embed = features
@@ -293,35 +272,5 @@ impl Encode<'_, '_> {
             },
             leads,
         })
-    }
-}
-
-// At a fixed teacher state score all five conditionals under the same
-// predecessors, even if the candidate would have chosen a different argmax.
-#[cfg(test)]
-thread_local! {
-    static TEACHER: std::cell::Cell<Option<[u32;5]>>=const{std::cell::Cell::new(None)};
-}
-#[cfg(test)]
-impl Draft {
-    pub(crate) fn teacher_block(
-        &self,
-        model: &mut Flash1017,
-        predecessors: [u32; 5],
-    ) -> Result<DraftBlock> {
-        ensure!(
-            predecessors.iter().all(|&id| id < model.cfg.vocab_size),
-            "invalid teacher predecessor"
-        );
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                TEACHER.set(None);
-            }
-        }
-        ensure!(TEACHER.get().is_none(), "nested teacher block");
-        TEACHER.set(Some(predecessors));
-        let _reset = Reset;
-        self.propose(model, predecessors[0])
     }
 }

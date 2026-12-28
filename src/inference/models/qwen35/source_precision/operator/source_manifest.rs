@@ -236,8 +236,3 @@ fn require_lower_hex(value: &str, length: usize, field: &str) -> Result<()> {
     );
     Ok(())
 }
-
-#[cfg(test)]
-pub(super) fn manifest_bytes_for_test() -> &'static [u8] {
-    MANIFEST_BYTES
-}

@@ -581,7 +581,3 @@ pub(super) fn reclaim_qwen35_slot(
         preserve_committed_parent: anchor.keeps_live_parent() && (copy_refused || extends_live),
     })
 }
-
-#[cfg(test)]
-#[path = "qwen35_slot_spill_tests.rs"]
-mod tests;

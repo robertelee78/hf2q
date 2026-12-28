@@ -3,20 +3,9 @@ use anyhow::{anyhow, bail, Result};
 use mlx_native::ops::quantized_matmul_id_ggml::{self as native, GgmlQuantizedMatmulIdParams, IdMmScratch, quantized_matmul_id_ggml_pooled};
 use mlx_native::{CommandEncoder, GgmlRoutingPolicy, KernelRegistry, MlxBuffer, MlxDevice};
 use super::expert_storage::ExpertRoleRef;
-#[cfg(test)]
-use super::expert_storage::{ExpertRole, MoeExpertStorage};
 
 fn routing_policy(registry: &KernelRegistry) -> GgmlRoutingPolicy {
     registry.ggml_routing_policy().copied().unwrap_or_else(mlx_native::ggml_routing_policy_from_environment)
-}
-
-/// Borrow a GGML fixture without retaining an obsolete source in an affine role.
-#[cfg(test)]
-pub(super) fn raw_expert(storage: &MoeExpertStorage, role: ExpertRole) -> Result<&MlxBuffer> {
-    match storage.role(role) {
-        ExpertRoleRef::Ggml(weight) => Ok(weight),
-        _ => bail!("GGML fixture access requires raw GGML expert storage"),
-    }
 }
 
 /// The Q4_0 tree route also accepts the loaded DWQ overlay domain. Validate

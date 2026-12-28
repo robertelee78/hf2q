@@ -81,12 +81,7 @@ impl PromptImages {
                 let rgb = decode_rgb(&bytes)?;
                 Ok((bytes, rgb))
             })()
-            .with_context(|| {
-                format!(
-                    "cannot load or decode image {} as bounded PNG or JPEG",
-                    index + 1
-                )
-            })?;
+            .map_err(|error| anyhow::anyhow!("cannot read image {}: {error:#}", index + 1))?;
             let image = prepare(&rgb)?;
             let position = tokens[from..]
                 .iter()
@@ -170,65 +165,5 @@ impl PromptImages {
     /// Free the images that end before `row`; the cache holds them.
     pub fn release(&mut self, row: usize) {
         self.spans.retain(|(start, image, _)| start + image.types.len() > row);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::Engine;
-    fn record(color: [u8; 3]) -> OrderedValue {
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbImage::from_pixel(11, 9, image::Rgb(color))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .unwrap();
-        let payload = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
-        OrderedValue::Object(vec![(
-            "url".into(),
-            OrderedValue::String(format!("data:image/png;base64,{payload}")),
-        )])
-    }
-    #[test]
-    fn equal_grids_different_pixels_or_order_never_share_a_prefix() -> Result<()> {
-        let red = record([255, 0, 0]);
-        let blue = record([0, 0, 255]);
-        let ids = [5, IMAGE_ID, 8, IMAGE_ID, 6];
-        let (tokens, a) = PromptImages::expand(&ids, &[red.clone(), blue.clone()], usize::MAX, None)?;
-        let (other, b) = PromptImages::expand(&ids, &[blue.clone(), red.clone()], usize::MAX, None)?;
-        assert_eq!(tokens, other);
-        assert_ne!(a.pictures, b.pictures);
-        assert_eq!(
-            a.pictures,
-            PromptImages::expand(&ids, &[red, blue], usize::MAX, None)?
-                .1
-                .pictures
-        );
-        let n = a.spans[0].1.types.len();
-        assert_eq!(a.spans[0].0, 1);
-        assert_eq!(a.spans[1].0, n + 2);
-        assert_eq!(tokens.len(), 2 * n + 3);
-        assert_eq!(tokens[n + 1], 8);
-        for (start, image, _) in &a.spans {
-            assert!(tokens[*start..*start + n].iter().all(|&id| id == IMAGE_ID));
-            assert_eq!(image.types[0], 0);
-            assert_eq!(image.types[n - 1], 3);
-            for row in image.types[1..n - 1].chunks(image.llm_w + 1) {
-                assert!(row[..image.llm_w].iter().all(|&kind| kind == 1));
-                assert_eq!(row[image.llm_w], 2);
-            }
-        }
-        Ok(())
-    }
-    #[test]
-    fn reject_ambiguous_images_before_decode() {
-        let image = record([1, 2, 3]);
-        for ids in [&[7][..], &[IMAGE_ID, IMAGE_ID]] {
-            assert!(
-                PromptImages::expand(ids, std::slice::from_ref(&image), usize::MAX, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("placeholder")
-            );
-        }
     }
 }

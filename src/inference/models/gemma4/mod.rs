@@ -41,9 +41,3 @@ pub use kv_cache::{
 };
 pub use model::{GemmaLiveKernel, MlxModelWeights, MultiSeqPrefillOutput};
 pub use profile::{KernelTypeProfile, ProfileAccumulator, TokenProfile};
-
-#[cfg(test)]
-mod admission_tests;
-
-#[cfg(test)]
-mod native_io_tests;

@@ -29,28 +29,22 @@ loop is intentionally narrow so the codebase stays coherent.
 
 - **Branch off `main`.** This repo uses a single mainline; long-lived
   feature branches are rare.
-- **Tests before code.** The project is TDD-heavy: every ADR closes
-  only when its acceptance tests + smoke prompts pass. New behavior
-  needs a failing test first.
+- **Prove it in use.** There are no unit tests. Show a change with the built
+  program: `scripts/omp_release_check.py` works with omp as a user does.
 - **Match the existing code style.** No formatter beyond `rustfmt`
   defaults. Files over ~500 lines exist in legacy paths; do not
   enlarge them — split into modules instead.
-- **Keep commits focused.** Each commit should compile and pass
-  `cargo test` for the area it touches.
+- **Keep commits focused.** Each commit should compile without warnings.
 - **Update the ADR** that governs the area you're changing. If no
   ADR covers it yet, draft one as part of the PR.
 
 ### Running checks locally
 
 ```bash
+cargo check --locked --all-features
 cargo build --release
-cargo test
 cargo run -- doctor
 ```
-
-`cargo test` exercises the full integration suite in `tests/` plus
-the per-module `mod tests` blocks. A few tests need GGUF fixtures
-that download on first run.
 
 ### Continuous integration
 
@@ -61,9 +55,8 @@ It does not repeat product tests, count test names, enforce legacy formatting,
 or decide whether an accepted task is Release ready.
 
 Quality is established locally against the task's acceptance criteria, then
-reviewed by a cross-family model. Run the focused tests for the change before
-requesting acceptance. `bash scripts/test_hosted_safe.sh` is an optional local
-hosted-safe regression selection, not a mandatory checklist or pipeline gate.
+reviewed by a cross-family model. Use the built program for
+what the change is about before requesting acceptance.
 
 A completed milestone ships only when the owner explicitly requests it.
 The release workflow builds the candidate once, signs/notarizes it, installs

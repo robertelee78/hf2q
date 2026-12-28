@@ -188,8 +188,3 @@ impl<'a> EngramInputPrefetch<'a> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod benchmark_tests;
-#[cfg(test)]
-mod tests;

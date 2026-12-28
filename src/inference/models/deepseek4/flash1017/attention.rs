@@ -95,21 +95,12 @@ impl Rotary {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static WIDEN_SUFFIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn vector_output_tail(rows: usize) -> bool {
     rows < 1024 && (1..=17).contains(&(rows % SPAN))
 }
 
 impl<'a> Encode<'a, '_> {
     fn compact_attention(&self) -> bool {
-        #[cfg(test)]
-        if trace::capturing() || (self.rows < 2048 && WIDEN_SUFFIX.get()) {
-            return false;
-        }
         self.rows >= 32
             && self.served.is_some()
             && matches!(self.weights, GraphWeights::Target(_))
@@ -269,9 +260,11 @@ impl<'a> Encode<'a, '_> {
             )?;
         }
         for point in buffers.captures {
-            // The encoder keys that a restore at this point needs in its ring.
-            let offset = ((point.position - WINDOW - self.start) * DIM * 2) as u64;
-            let rows = window.slice_view(offset, WINDOW * DIM);
+            // The encoder keys that a restore at this point needs in its ring,
+            // as far as they are in this append.
+            let end = point.position - self.start;
+            let count = end.min(WINDOW);
+            let rows = window.slice_view(((end - count) * DIM * 2) as u64, count * DIM);
             self.session.barrier_between(&[&rows], &[&point.windows]);
             dispatch_kv_cache_copy(
                 self.session.encoder_mut(),
@@ -279,9 +272,9 @@ impl<'a> Encode<'a, '_> {
                 self.device.metal_device(),
                 &rows,
                 &point.windows,
-                (WINDOW * layer) as u32,
+                (WINDOW * (layer + 1) - count) as u32,
                 DIM as u32,
-                WINDOW as u32,
+                count as u32,
                 (point.windows.element_count() / DIM) as u32,
                 false,
             )?;
@@ -475,37 +468,8 @@ impl<'a> Encode<'a, '_> {
                 offset += n;
             }
         }
-        #[cfg(test)]
-        {
-            for (name, view) in [("q", &q), ("output", output), ("sinks", sinks)] {
-                trace::hold(&format!("blk.{layer}.{name}"), view)?;
-            }
-            if let Some(ids) = top_k {
-                trace::snapshot(self, &format!("blk.{layer}.top_k"), ids)?;
-            }
-        }
         if self.served.is_none() || (self.rows <= 16 && self.floor.is_none()) {
             self.commit_window(&window, output, slab, &p, self.rows)?;
-        }
-        #[cfg(test)]
-        {
-            let ring = slab.slice_view((buffers.window_offset * DIM * 2) as u64, WINDOW * DIM);
-            let end = self.start + self.rows;
-            trace::snapshot(
-                self,
-                &format!("blk.{layer}.ring"),
-                &ring.slice_view(0, end.min(WINDOW) * DIM),
-            )?;
-            if let Some(offset) = buffers.compressed_offset {
-                let rows = end / ratio as usize;
-                if rows > 0 {
-                    trace::snapshot(
-                        self,
-                        &format!("blk.{layer}.compressed"),
-                        &slab.slice_view((offset * DIM * 2) as u64, rows * DIM),
-                    )?;
-                }
-            }
         }
         Ok(())
     }
@@ -640,19 +604,10 @@ impl<'a> Encode<'a, '_> {
         kv: &MlxBuffer,
         phases: &MlxBuffer,
     ) -> Result<MlxBuffer> {
-        #[cfg(not(test))]
         let _ = layer;
         let rotated = self.rotate(&kv.with_shape(vec![self.rows, 1, DIM])?, phases, false)?;
-        #[cfg(test)]
-        let raw = trace::capturing()
-            .then(|| self.f32(&rotated.with_shape(vec![self.rows, 1, DIM])?))
-            .transpose()?;
         self.quant_bf16_in_place(&rotated.with_shape(vec![self.rows, DIM])?, FP8)?;
         let window = rotated.with_shape(vec![1, self.rows, DIM])?;
-        #[cfg(test)]
-        if let Some(raw) = raw {
-            trace::quant(&format!("blk.{layer}.window"), &raw, &window)?;
-        }
         Ok(window)
     }
 
@@ -671,8 +626,6 @@ impl<'a> Encode<'a, '_> {
             let rotated = self.f32(&rotated.with_shape(values.shape().to_vec())?)?;
             let values =
                 self.fake_quant(&rotated.with_shape(vec![self.rows, HEADS * DIM])?, FP8)?;
-            #[cfg(test)]
-            trace::quant(&format!("blk.{layer}.values"), &rotated, &values)?;
             values
         };
         self.project_heads(layer, &values, expansion)
@@ -727,8 +680,6 @@ impl<'a> Encode<'a, '_> {
             && matches!(self.shape, DeepSeek41Shape::Main)
             && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
             && self.device.name() == "Apple M5 Ultra";
-        #[cfg(test)]
-        let verify = verify && !trace::capturing();
         if let (true, GraphWeights::Target(target)) = (verify, &self.weights) {
             let a_name = format!("blk.{layer}.attn_output_a.weight");
             if let (Some(a), Some(b)) =

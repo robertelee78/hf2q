@@ -2,10 +2,10 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.39`. Treat it as a release
+Release line described by this checkout: `v0.1.40`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.39`. It also defines
+This document defines the public hf2q product surface for `v0.1.40`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
@@ -41,8 +41,8 @@ requires the source-bound plan on the 512 GiB M5 Ultra. Ordinary default routes
 need no performance opt-in or experimental acknowledgement. Native DSpark
 and the verified L40 GLP remain active together at this operating boundary;
 a requested policy never silently disappears. Extended modifier, agentic,
-matched-performance and hardware qualification moves to v0.1.40; this release
-does not claim those campaigns passed.
+matched-performance and hardware qualification was left out; that release
+did not claim those campaigns passed.
 
 The v0.1.38 corrective candidate keeps those inference defaults and uses the
 working Studio build rather than substituting an independently rebuilt
@@ -59,6 +59,10 @@ larger saved `max_slots` uses four and says so. GLP remains opt-in through
 `--glp`. In v0.1.39, `hf2q convert` for V4.1 accepts only the official
 DeepSeek-V4.1-Flash-1214 release. From v0.1.40 it accepts any complete source
 with that architecture, including re-sharded and fine-tuned weights.
+
+The v0.1.40 release adds Qwen4-35B-A3B and runs Flash-1214 files from any
+publisher. Inkling 2 Mini stays behind `HF2Q_UNSAFE_EXPERIMENTS=1` and is planned
+for v0.1.41. M5 Macs on macOS 26 are untested by us.
 
 `hf2q info` and `hf2q serve` make the same check and give the same reason. A
 missing or unusable extra, such as a drafter or a chat template, costs one line
@@ -88,7 +92,8 @@ family's graph, cache, or scheduler contract by approximation.
 | Legacy Qwen 3 MoE (`qwen3moe`) | Supported | None | Conversion-only. It is not silently routed through the `qwen35moe` runtime. |
 | Standalone Qwen3-VL dense (`qwen3vl` / `qwen3_vl`) | Supported | None | CLI generation and server startup fail closed before loading weights pending the ADR-041 engine seam. Qwen3-VL MoE conversion/runtime is unsupported. This is distinct from the qualified Qwen3.8 text/projector pair. |
 | DeepSeek-V4 (`deepseek4`) | Supported | CLI generation and OpenAI-compatible chat, SSE, tools, and retained-prefix reuse | Uses the DeepSeek-V4 graph and compressed-cache contract only. No embedding path: `/v1/embeddings` against a DeepSeek-V4 serve returns 400 `embeddings_unsupported` (ADR-062 D2) until an embedding path lands. |
-| DeepSeek-V4.1-Flash-1214 (`deepseek41`) | Audited `deepseek41-mxfp4-lossless` profile | Text CLI generation on the serving engine and native OpenAI-compatible chat, SSE, tools, retained-prefix reuse and checkpoint-bound standard GLP | Four-slot 1M capacity is source/artifact/hardware-bound. No 0731 fallback or embeddings. Other profiles keep their existing gates. |
+| DeepSeek-V4.1-Flash-1214 (`deepseek41`) | Any complete source with this architecture; every type except `deepseek41-mxfp4-lossless` needs `HF2Q_UNSAFE_EXPERIMENTS=1` | Text CLI generation on the serving engine and native OpenAI-compatible chat, SSE, tools, retained-prefix reuse and checkpoint-bound standard GLP | Four-slot 1M capacity is source/artifact/hardware-bound. No 0731 fallback or embeddings. Other profiles keep their existing gates. |
+| Qwen4-35B-A3B (`qwen4exp`) | Supported: `bf16`, `q8_0`, `q4_k_m` | Text CLI generation and OpenAI-compatible chat, SSE, tools, pictures, video, retained-prefix reuse and `--glp` | Runs alone: no second model, embedding model or `--kv-graft` in the same server. |
 | BERT / Nomic-BERT (`bert`, `nomic-bert`) | Supported | OpenAI-compatible `/v1/embeddings` when loaded with `--embedding-model` | Embeddings-only; no chat generation. |
 | Llama 3 / MiniMax M2.7 (`llama`, `minimax_m2`) | Supported | None | Conversion-only; no native generation or serving graph. |
 
@@ -559,8 +564,8 @@ convert-only.
 | Tensor naming | Every tensor name matches the ADR-012 Decision 8 naming spec |
 | Peer load | `llama-cli --model out.gguf -p "Hello" -n 8` exits 0 |
 | Sidecar set | `tokenizer.json`, `tokenizer_config.json`, `config.json`, `generation_config.json`, `special_tokens_map.json` (and `chat_template.jinja` when present) are byte-identical copies alongside the GGUF |
-| MTP tensors (when `mtp_num_hidden_layers > 0`) | Round-trip integrity gate at `tests/convert_qwen35_mtp_roundtrip.rs` (Decision 19); 4 tensors land at `blk.{num_hidden_layers}.nextn.{enorm,hnorm,embed_tokens,eh_proj}.weight` |
-| mmproj (when `--emit-vision-tower` and `vision_config` present) | Pure-Rust emitter at `src/models/vit/`; produces `mmproj-<slug>-F16.gguf` per Decision 18 with three layers of structural / round-trip / spec-driven test coverage |
+| MTP tensors (when `mtp_num_hidden_layers > 0`) | 4 tensors land at `blk.{num_hidden_layers}.nextn.{enorm,hnorm,embed_tokens,eh_proj}.weight` |
+| mmproj (when `--emit-vision-tower` and `vision_config` present) | Pure-Rust emitter at `src/models/vit/`; produces `mmproj-<slug>-F16.gguf` per Decision 18 |
 | Smoke harness | `hf2q smoke --arch <qwen35\|qwen35moe> --quant q4_0` exits 0 with byte-identical transcripts across two fresh runs (Decision 16) |
 
 ### DWQ activation-based quantization for qwen35/qwen35moe
@@ -596,13 +601,6 @@ Real-model artifact production for the four end-deliverable GGUFs
   draft/accept loops are owned by ADR-013.
 - ViT compute path for the converted mmproj — ADR-005 phase 2c. ADR-012 P10
   ships the GGUF emitter; forward-pass execution is ADR-005's deliverable.
-
-### CI integration tests
-
-`tests/convert_qwen35_integration.rs` and
-`tests/convert_qwen35moe_integration.rs` run the full convert pipeline on
-synthetic tiny models (4 layers, hidden=64, 4 experts) to validate structural
-correctness and sidecar behavior without downloading real model weights.
 
 ---
 
@@ -640,13 +638,6 @@ Justification (P7 iter-3x/3y dequant round-trip RMSE bounds): Q4_K
 Q6_K-level regression even if the imatrix port introduced noise at the
 Q4_K-precision level. Callers wanting tighter or looser tolerances
 pass them explicitly.
-
-The `#[ignore]`-gated cell `xvalidation_vs_llama_imatrix_qwen35_smoke`
-(at `tests/imatrix_xvalidation.rs`) wires this comparator against the
-external `llama-imatrix` binary on a Qwen3.5-0.6B fixture; that cell
-is the pre-P11 close gate proving hf2q's pure-Rust port produces
-per-tensor `in_sum2` + `counts` numerically equivalent to the peer's
-C++ implementation.
 
 ---
 

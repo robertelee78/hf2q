@@ -2,6 +2,7 @@
 //! The same target layer runs for solo, cohort, replay and verification.
 use super::*;
 use crate::inference::glp::{apply_layer_gpu_in_session, apply_layer_gpu_mhc_in_session};
+use mlx_native::ops::deepseek41_served_hc::{dispatch_served_hc_post_steered, ServedHcSteer};
 
 /// A calibration hook is borrowed for one cold prompt, never installed on
 /// the loaded model or published as part of any reusable prefix.
@@ -129,6 +130,81 @@ impl Encode<'_, '_> {
         )?))
     }
 
+    /// Whether one kernel can expand this layer's updates and steer them.
+    /// The others take the separate steps, with the same bits. Directions over
+    /// the four streams have no such kernel.
+    pub(super) fn joins_steering(
+        &self,
+        layer: usize,
+        glp: Option<Hook<'_>>,
+        state: &MlxBuffer,
+    ) -> bool {
+        matches!(glp, Some(Hook::Standard(bound))
+            if bound.rank(layer as u32) == Some(1) && !bound.is_identity(layer as u32) && !bound.joined())
+            && self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && state.dtype() == DType::F32
+    }
+
+    /// The residual between a steered layer's attention and FFN. Expansion has
+    /// rounded it to BF16 already, so a wide prompt stores it that way.
+    pub(super) fn steered_mid(&self, state: &MlxBuffer) -> Result<MlxBuffer> {
+        if self.rows < super::joint::MIN_SLICE {
+            return self.hc_output(state);
+        }
+        alloc(
+            self.device,
+            DType::BF16,
+            state.shape().to_vec(),
+            "HC expansion",
+        )
+    }
+
+    /// `hc_post_into` and the layer's steering before (the attention output)
+    /// or after it (`streams`, the finished layer).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hc_post_steered(
+        &mut self,
+        layer: usize,
+        glp: Option<Hook<'_>>,
+        residual: &MlxBuffer,
+        y: &MlxBuffer,
+        post: &MlxBuffer,
+        comb: &MlxBuffer,
+        output: &MlxBuffer,
+        streams: bool,
+    ) -> Result<()> {
+        let Some(Hook::Standard(bound)) = glp else {
+            anyhow::bail!("joined steering without a GLP file");
+        };
+        let bank = bound
+            .bank(layer as u32)
+            .context("joined steering of a plain layer")?;
+        self.session
+            .barrier_between(&[y, residual, post, comb], &[output]);
+        dispatch_served_hc_post_steered(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            y,
+            residual,
+            post,
+            comb,
+            output,
+            ServedHcSteer {
+                direction: &bank.directions,
+                probe: bank.probes.as_ref(),
+                bias: &bank.biases,
+                strength: &bank.strengths,
+                relu: bound.relu,
+                streams,
+            },
+            u32::try_from(self.rows)?,
+            self.cfg.hidden_size,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn steer_standard(
         &mut self,
         layer: usize,
@@ -141,25 +217,10 @@ impl Encode<'_, '_> {
             return Ok(());
         };
         let layer = u32::try_from(layer)?;
-        if bound.rank(layer).is_none() {
+        if bound.rank(layer).is_none() || (!fold && bound.joined()) {
             return Ok(());
         }
-        #[cfg(test)]
-        let label = format!(
-            "blk.{layer}.glp_standard.{}",
-            if fold { "fold" } else { "writer" }
-        );
-        #[cfg(test)]
-        if trace::capturing() {
-            self.session.barrier();
-            trace::snapshot(self, &format!("{label}.before"), activation)?;
-        }
         if bound.is_identity(layer) {
-            #[cfg(test)]
-            if trace::capturing() {
-                self.session.barrier();
-                trace::snapshot(self, &format!("{label}.after"), activation)?;
-            }
             return Ok(());
         }
         let coefficients = coefficients.context("missing layer-owned GLP coefficients")?;
@@ -187,10 +248,44 @@ impl Encode<'_, '_> {
             )?;
         }
         self.session.barrier();
-        #[cfg(test)]
-        if trace::capturing() {
-            trace::snapshot(self, &format!("{label}.after"), activation)?;
+        Ok(())
+    }
+
+    /// The attention output `y` for directions that span the four streams.
+    /// Such a direction cannot act on `y` itself. It acts on what the
+    /// expansion has just added to each stream of `state`: `post * y`.
+    pub(super) fn steer_lifted(
+        &mut self,
+        layer: usize,
+        glp: Option<Hook<'_>>,
+        coefficients: Option<&MlxBuffer>,
+        state: &MlxBuffer,
+        y: &MlxBuffer,
+        post: &MlxBuffer,
+    ) -> Result<()> {
+        let Some(Hook::Standard(bound)) = glp else {
+            return Ok(());
+        };
+        let layer = u32::try_from(layer)?;
+        if !bound.joined() || bound.rank(layer).is_none() {
+            return Ok(());
         }
+        if !bound.is_identity(layer) {
+            let coefficients = coefficients.context("missing layer-owned GLP coefficients")?;
+            self.session.barrier();
+            bound.apply_lifted_writer(
+                self.session,
+                self.registry,
+                state,
+                y,
+                post,
+                coefficients,
+                layer,
+                u32::try_from(self.rows)?,
+                self.cfg.hidden_size,
+            )?;
+        }
+        self.session.barrier();
         Ok(())
     }
 
@@ -229,11 +324,6 @@ impl Encode<'_, '_> {
         let Some(direction) = bound.direction_for(layer as u32) else {
             return Ok(());
         };
-        #[cfg(test)]
-        if trace::capturing() {
-            self.session.barrier();
-            trace::snapshot(self, &format!("blk.{layer}.glp_input"), activation)?;
-        }
         if bound.alpha == 0.0 {
             return Ok(());
         }

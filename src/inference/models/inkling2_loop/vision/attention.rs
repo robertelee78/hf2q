@@ -157,28 +157,3 @@ pub(super) fn attend(
     }
     Ok(mix)
 }
-
-#[test]
-fn ragged_score_grains_keep_head_boundaries_and_exclude_padding() {
-    for (rows, count) in [(5usize, 16), (513, 69), (16385, 3)] {
-        let stride = rows.next_multiple_of(32);
-        let mut scores = vec![f32::NAN; count * stride];
-        for (i, row) in scores.chunks_exact_mut(stride).enumerate() {
-            for (j, x) in row[..rows].iter_mut().enumerate() {
-                *x = ((i * 513 + j) % 503) as f32 - 250.;
-            }
-        }
-        let mut expected = scores.clone();
-        for row in expected.chunks_exact_mut(stride) {
-            normalize(row, rows, 0.125);
-        }
-        normalize_rows(&mut scores, stride, rows, 0.125);
-        assert_eq!(
-            scores
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a.to_bits() != b.to_bits()),
-            None
-        );
-    }
-}

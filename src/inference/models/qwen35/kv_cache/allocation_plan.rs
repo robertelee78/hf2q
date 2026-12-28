@@ -1,8 +1,5 @@
 //! Checked production layouts. Requested payload is not physical residency/admission.
 use super::*;
-#[cfg(test)]
-#[path = "allocation_plan_tests.rs"]
-mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Init {

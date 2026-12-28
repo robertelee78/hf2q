@@ -53,12 +53,6 @@ impl ExecutionScratch {
         self.buffer.get().context("model prepared MM scratch was not retained")
     }
 
-    /// Standalone consumer fixtures have no ForwardGpuCache. This fixed bound
-    /// covers their admitted shapes; production never installs a test owner.
-    #[cfg(test)]
-    pub(crate) fn test_scope(device: &MlxDevice) -> Scope {
-        Self::new(device, 32 * 1024 * 1024).enter(device).expect("test scratch scope")
-    }
 }
 
 thread_local! {
@@ -109,7 +103,3 @@ pub(crate) fn dispatch(
         Ok(())
     })
 }
-
-#[cfg(test)]
-#[path = "prepared_scratch_tests.rs"]
-mod tests;

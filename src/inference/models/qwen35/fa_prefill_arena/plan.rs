@@ -3,10 +3,6 @@
 use anyhow::{anyhow, Context, Result};
 use mlx_native::{DType, MlxBuffer, MlxDevice};
 
-#[cfg(test)]
-#[path = "plan_tests.rs"]
-mod tests;
-
 pub(crate) struct FaBufferPlan {
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,

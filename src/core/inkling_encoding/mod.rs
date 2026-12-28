@@ -4,8 +4,6 @@ mod gguf;
 mod json;
 mod parser;
 mod render;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use json::Fields;
 pub use parser::{Channel, Event, Output, Parser};

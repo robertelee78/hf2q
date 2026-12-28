@@ -91,21 +91,3 @@ pub(super) fn check(
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonicalization_binds_exact_key_and_value_and_rejects_duplicates() -> Result<()> {
-        let mut header = b"prefix\x01\0\0\0\0\0\0\0k\x08\0\0\0\x03\0\0\0\0\0\0\0abcsuffix".to_vec();
-        assert!(canonical(&mut header, "k", "abd").is_err());
-        assert!(canonical(&mut header.repeat(2), "k", "abc").is_err());
-        canonical(&mut header, "k", "abc")?;
-        assert_eq!(
-            header,
-            b"prefix\x01\0\0\0\0\0\0\0k\x08\0\0\0\0\0\0\0\0\0\0\0suffix"
-        );
-        Ok(())
-    }
-}

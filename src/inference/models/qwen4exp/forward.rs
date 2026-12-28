@@ -20,7 +20,7 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand, Pace, GROUP};
+pub use budget::{allot, Demand, Pace, GROUP, PIECE};
 pub use gpu::matrix_units;
 use gpu::{Gpu, Size, SMALL};
 use half::bf16;
@@ -92,6 +92,10 @@ const FFN_IN: [&str; 2] = ["router", "ffn_gate_up_shexp.weight"];
 pub struct Graph<'d> {
     gpu: Gpu<'d>,
     scratch: Scratch,
+    /// For the short windows between two parts of a long one.
+    beside: Scratch,
+    open: Option<Window>,
+    parts: bool,
     descriptor: Descriptor,
     blocks: Vec<Block>,
     head: Block,
@@ -127,6 +131,18 @@ pub struct Lane<'a> {
     pub proposed: Option<usize>,
     /// How many tokens to propose for the next window at most.
     pub draft: usize,
+}
+
+/// A window between two parts. What it has computed is in the scratch; the
+/// conversations do not have it before its end.
+struct Window {
+    spans: Vec<Span>,
+    /// The draft block's rows.
+    trail: Vec<Span>,
+    held: Vec<ple::Held>,
+    x: Streams,
+    /// The next layer.
+    layer: usize,
 }
 
 #[derive(Debug, Default)]
@@ -211,9 +227,30 @@ impl Graph<'_> {
             .unwrap_or_default()
     }
 
-    /// Before the first window: the most rows that memory was reserved for.
-    pub fn widen(&mut self, rows: usize) {
+    /// Before the first window: the most rows that memory was reserved for, and
+    /// whether that has room for the short windows between two parts.
+    pub fn widen(&mut self, rows: usize, parts: bool) -> Result<()> {
         self.scratch.most = rows;
+        self.parts = parts;
+        if parts {
+            self.beside.reserve(self.gpu.device, SMALL, 3, self.gpu.joined)?;
+        }
+        Ok(())
+    }
+
+    /// Whether other lanes can run between the parts of a long window.
+    pub fn parts(&self) -> bool {
+        self.parts
+    }
+
+    /// The next layer of the window that `part` has begun.
+    pub fn reached(&self) -> usize {
+        self.open.as_ref().map_or(0, |w| w.layer)
+    }
+
+    /// Forget the window that `part` has begun. Its lanes are as before it.
+    pub fn abandon(&mut self) {
+        self.open = None;
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -293,6 +330,8 @@ impl Graph<'_> {
     /// gets the logits of one row and returns the token that follows and any
     /// proposals after it, or None when this lane has ended. Nothing is
     /// published before all lanes are ready, and nothing at all after an error.
+    ///
+    /// Between two parts of a long window this runs short ones of other lanes.
     pub fn step(
         &mut self,
         lanes: &mut [Lane<'_>],
@@ -300,8 +339,32 @@ impl Graph<'_> {
         stop: &AtomicBool,
         sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<(u32, Vec<u32>)>>,
     ) -> Result<Vec<Kept>> {
+        let open = self.open.take();
+        if open.is_some() {
+            ensure!(lanes.iter().map(|l| l.tokens.len()).sum::<usize>() <= SMALL, Refusal::History);
+            std::mem::swap(&mut self.scratch, &mut self.beside);
+        }
+        let kept = self.part(lanes, table, stop, sample, LAYERS);
+        if open.is_some() {
+            std::mem::swap(&mut self.scratch, &mut self.beside);
+            self.open = open;
+        }
+        kept?.context("Qwen4 window not finished")
+    }
+
+    /// Like `step`, but only up to layer `until`. Below `LAYERS` the result is
+    /// None, and the next call goes on with the same lanes and tokens.
+    pub fn part(
+        &mut self,
+        lanes: &mut [Lane<'_>],
+        table: &mut ple::Reader<'_>,
+        stop: &AtomicBool,
+        sample: &mut dyn FnMut(usize, &mut [f32]) -> Result<Option<(u32, Vec<u32>)>>,
+        until: usize,
+    ) -> Result<Option<Vec<Kept>>> {
         check(stop)?;
         ensure!((1..=4).contains(&lanes.len()), Refusal::History);
+        let open = self.open.take();
         let mut spans = Vec::with_capacity(lanes.len());
         let mut rows = 0;
         for (i, lane) in lanes.iter().enumerate() {
@@ -315,17 +378,25 @@ impl Graph<'_> {
                 && (rows <= SMALL || lanes.iter().all(|l| l.proposed.unwrap_or(0) == 0)),
             Refusal::History
         );
-        let device = self.gpu.device;
-        self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
-        self.scratch.sheet(device, &spans, self.gpu.tensor)?;
-        if let Some(glp) = &self.glp {
-            self.scratch.steering(device, rows, glp.rank)?;
-        }
-        self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
-        self.embeddings(lanes, rows)?;
-        for (lane, &span) in lanes.iter().zip(&spans) {
-            for layer in (0..QSA).map(|i| 4 * i + 3) {
-                self.scratch.open(lane.slot, layer, span)?;
+        if let Some(open) = &open {
+            let same = |(a, b): (&Span, &Span)| (a.rows, a.prefix) == (b.rows, b.prefix);
+            ensure!(
+                open.spans.len() == spans.len() && open.spans.iter().zip(&spans).all(same),
+                Refusal::History
+            );
+        } else {
+            let device = self.gpu.device;
+            self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
+            self.scratch.sheet(device, &spans, self.gpu.tensor)?;
+            if let Some(glp) = &self.glp {
+                self.scratch.steering(device, rows, glp.rank)?;
+            }
+            self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
+            self.embeddings(lanes, rows)?;
+            for (lane, &span) in lanes.iter().zip(&spans) {
+                for layer in (0..QSA).map(|i| 4 * i + 3) {
+                    self.scratch.open(lane.slot, layer, span)?;
+                }
             }
         }
         let caches: Vec<&Cache> = lanes.iter().map(|l| &*l.slot).collect();
@@ -340,60 +411,77 @@ impl Graph<'_> {
             })
             .collect();
         let mut pass = self.gpu.pass()?;
-        let mut x = Streams::new("x0");
         let blocks = &self.blocks;
-        // Only the first layer is independent of the n-gram rows.
-        let batches = {
-            let s = &self.scratch;
-            table.gather_lanes(&inputs, stop, || {
-                Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
-                    .layer(&blocks[0], 0, &mut x)?;
-                pass.send()
-            })?
-        };
-        let mut ngrams = Vec::with_capacity(rows * 2048);
-        for batch in &batches {
-            ngrams.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
-        }
-        self.scratch.write("ngram", 0, &ngrams)?;
-        // The first layer, which runs meanwhile, reads none of this.
-        self.scratch
-            .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
-
-        // The draft block trails by one row: it reads a row's last streams
-        // together with the token after it.
-        let mut trail = Vec::new();
-        if self.draft.is_some() {
-            let mut start = 0;
-            for (lane, span) in lanes.iter().zip(&spans) {
-                let n = span.rows - usize::from(span.prefix == 0);
-                let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
-                self.scratch.open(lane.slot, LAYERS, t)?;
-                if span.prefix != 0 {
-                    let last = bytemuck::pod_collect_to_vec::<u8, f32>(lane.slot.read(Component::PreMixer)?);
-                    self.scratch.write("first", span.lane * 8192, &last)?;
+        // A model pruned of its n-gram table has no matrices for it either.
+        let ngrams = blocks[PLE_LAYER].has("ple_key_value");
+        let Window { trail, held, mut x, layer: first, .. } = if let Some(open) = open {
+            open
+        } else {
+            let mut x = Streams::new("x0");
+            // Only the first layer is independent of the n-gram rows.
+            let batches = {
+                let s = &self.scratch;
+                table.gather_lanes(&inputs, stop, || {
+                    Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
+                        .layer(&blocks[0], 0, &mut x)?;
+                    pass.send()
+                })?
+            };
+            if ngrams {
+                let mut values = Vec::with_capacity(rows * 2048);
+                for batch in &batches {
+                    values.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
                 }
-                let before = match span.prefix {
-                    0 => None,
-                    _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
-                };
-                let positions = before.into_iter().chain(lane.tokens.iter().copied());
-                self.scratch.phases(rows + start, positions.take(n))?;
-                start += n;
-                trail.push(t);
+                self.scratch.write("ngram", 0, &values)?;
             }
-        }
+            let held = batches.into_iter().map(ple::Batch::hold).collect();
+            // The first layer, which runs meanwhile, reads none of this.
+            self.scratch
+                .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
+
+            // The draft block trails by one row: it reads a row's last streams
+            // together with the token after it.
+            let mut trail = Vec::new();
+            if self.draft.is_some() {
+                let mut start = 0;
+                for (lane, span) in lanes.iter().zip(&spans) {
+                    let n = span.rows - usize::from(span.prefix == 0);
+                    let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
+                    self.scratch.open(lane.slot, LAYERS, t)?;
+                    if span.prefix != 0 {
+                        let last = bytemuck::pod_collect_to_vec::<u8, f32>(lane.slot.read(Component::PreMixer)?);
+                        self.scratch.write("first", span.lane * 8192, &last)?;
+                    }
+                    let before = match span.prefix {
+                        0 => None,
+                        _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
+                    };
+                    let positions = before.into_iter().chain(lane.tokens.iter().copied());
+                    self.scratch.phases(rows + start, positions.take(n))?;
+                    start += n;
+                    trail.push(t);
+                }
+            }
+            Window { spans: spans.clone(), trail, held, x, layer: 1 }
+        };
         let s = &self.scratch;
         let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
-        for (layer, block) in blocks.iter().enumerate().skip(1) {
-            if layer == PLE_LAYER {
+        for (layer, block) in blocks.iter().enumerate().take(until).skip(first) {
+            if layer == PLE_LAYER && ngrams {
                 run.ngrams(block, &mut x)?;
             }
             run.layer(block, layer, &mut x)?;
             // Keep the GPU busy while the rest is encoded.
-            if layer % 8 == 1 {
+            if (layer - first) % 8 == 0 {
                 run.pass.send()?;
             }
+        }
+        if until < LAYERS {
+            pass.send()?;
+            pass.wait(usize::MAX)?;
+            drop(pass);
+            self.open = Some(Window { spans, trail, held, x, layer: until.max(first) });
+            return Ok(None);
         }
         let emitted: usize = emit.iter().map(|r| r.len()).sum();
         if emitted != 0 {
@@ -580,6 +668,7 @@ impl Graph<'_> {
         let mut states = std::mem::take(&mut self.scratch.states);
         let s = &self.scratch;
         let mut ready = Vec::with_capacity(lanes.len());
+        let batches = table.resume(&held, lanes.iter().map(|l| l.tokens), stop);
         for (((((lane, span), batch), stage), state), kept) in lanes
             .iter_mut()
             .zip(&spans)
@@ -626,7 +715,7 @@ impl Graph<'_> {
             lane.publish();
         }
         self.scratch.states = states;
-        Ok(kept)
+        Ok(Some(kept))
     }
 
     /// Restore the recurrent states of partly kept windows, and let the draft

@@ -57,7 +57,7 @@ def contract():
     paths = ['scripts/adr069_graft.py', 'scripts/generate_qwen4_encoding.py',
              'scripts/adr069_oracle/controls.py', 'scripts/adr069_oracle/reference.py',
              'scripts/graft_probe/qwen4_bank.py', 'scripts/graft_probe/qwen4_panel.py',
-             'scripts/graft_probe/qwen4_teacher.py', 'scripts/test_adr069_graft.py',
+             'scripts/graft_probe/qwen4_teacher.py',
              'src/inference/models/qwen4exp/reserved.rs']
     return dict(schema='hf2q.adr069.f2.v1', source=bank.SOURCE, revision=bank.REV,
                 oracle=bank.REVIEW, positions=bank.POSITIONS, c2=bank.C2, mode=bank.MODE,

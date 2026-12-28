@@ -10,7 +10,7 @@
 //! converter keeps the parts when a source cannot be joined.
 use super::files::{Files, Gguf, Stored};
 use crate::input::config_parser::qwen4::{self, Layer, LAYERS, PLE_LAYER};
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 pub(super) const OUTER_NORM: &str = "hc_attn_norm.weight";
 pub(super) const VOCAB: usize = crate::core::qwen4_encoding::VOCAB as usize;
@@ -40,7 +40,8 @@ fn joined(key: &'static str, width: usize, parts: &[(&'static str, usize)]) -> R
     }
 }
 
-fn block(layer: usize) -> Vec<Recipe> {
+/// `count` experts in the layer, and a shared one of `shared` rows.
+fn block(layer: usize, count: usize, shared: usize) -> Vec<Recipe> {
     let mut list = vec![
         vector(OUTER_NORM, 8192),
         joined(
@@ -59,14 +60,14 @@ fn block(layer: usize) -> Vec<Recipe> {
         joined(
             "router",
             2048,
-            &[("ffn_gate_inp.weight", 256), ("ffn_gate_inp_shexp.weight", 1)],
+            &[("ffn_gate_inp.weight", count), ("ffn_gate_inp_shexp.weight", 1)],
         ),
         joined(
             "ffn_gate_up_shexp.weight",
             2048,
-            &[("ffn_gate_shexp.weight", 512), ("ffn_up_shexp.weight", 512)],
+            &[("ffn_gate_shexp.weight", shared), ("ffn_up_shexp.weight", shared)],
         ),
-        whole("ffn_down_shexp.weight", 2048, 512),
+        whole("ffn_down_shexp.weight", 2048, shared),
     ];
     match qwen4::plan()[layer] {
         Layer::DeltaNet => list.extend([
@@ -175,19 +176,65 @@ pub(super) struct ExpertBank {
     pub first: usize,
     pub stride: usize,
     pub rows: usize,
+    pub count: usize,
 }
 
+/// The most experts of a layer that the kernels take.
 pub(super) const EXPERTS: usize = 256;
+/// How many of them one token can use. With one there is no usable answer to
+/// compare with llama.cpp's. The kernels take groups of `SLOTS`.
+const USED: std::ops::RangeInclusive<u64> = 2..=64;
+pub(super) const SLOTS: usize = 8;
 
-fn experts(file: &Gguf, prefix: &str) -> Result<[ExpertBank; 3]> {
+/// How many experts each token uses.
+pub(super) fn used(file: &Gguf) -> Result<usize> {
+    let key = "qwen4exp.expert_used_count";
+    let used = match file.integer(key) {
+        None if file.metadata(key).is_some() => bail!("{key} must be a whole number"),
+        used => used.unwrap_or(SLOTS as u64),
+    };
+    ensure!(
+        USED.contains(&used),
+        "hf2q implements Qwen4 with {} to {} experts per token, but this file has {used}",
+        USED.start(),
+        USED.end()
+    );
+    Ok(used as usize)
+}
+
+/// The widest shared expert that the planes have room for.
+const SHARED: usize = 2048;
+
+/// Pruned models have fewer experts, and some a wider shared one.
+fn sizes(file: &Gguf, prefix: &str) -> Result<(usize, usize)> {
+    let read = |key: &str, each: usize, step: usize, most: usize| {
+        let name = format!("{prefix}{key}");
+        let info = file.tensor_info(&name).with_context(|| format!("{name} is missing"))?;
+        let values = info.shape.iter().product::<usize>();
+        ensure!(
+            values % (each * step) == 0 && (8..=most).contains(&(values / each)),
+            "{name} has shape {:?}, which hf2q does not implement for Qwen4",
+            info.shape
+        );
+        anyhow::Ok(values / each)
+    };
+    Ok((
+        read("ffn_down_exps.weight", 2048 * 512, 1, EXPERTS)?,
+        // The matrix kernels take whole blocks of 32.
+        read("ffn_down_shexp.weight", 2048, 32, SHARED)?,
+    ))
+}
+
+fn experts(file: &Gguf, prefix: &str, count: usize) -> Result<[ExpertBank; 3]> {
     let bank = |name: &str, first: usize, stride: usize, rows: usize, width: usize| {
         let name = format!("{prefix}{name}");
         anyhow::Ok(ExpertBank {
-            stored: file.stored(&name, EXPERTS * stride, width)?,
+            stored: file.stored(&name, count * stride, width)?,
             name,
             first,
             stride,
             rows,
+            count,
         })
     };
     let both = "ffn_gate_up_exps.weight";
@@ -208,17 +255,28 @@ pub(super) struct Parts<'a> {
     pub file: &'a Gguf,
     pub matrices: Vec<Matrix>,
     pub experts: Option<[ExpertBank; 3]>,
+    /// How many of them each token uses.
+    pub used: usize,
 }
 
 fn layer(file: &Gguf, index: usize) -> Result<Parts<'_>> {
     let prefix = format!("blk.{index}.");
+    let table = index != PLE_LAYER || file.has_table();
+    let (count, shared) = sizes(file, &prefix)?;
+    let used = used(file)?;
+    ensure!(
+        used.next_multiple_of(SLOTS) <= count,
+        "{prefix}: hf2q cannot use {used} of {count} experts per token"
+    );
     Ok(Parts {
         file,
-        matrices: block(index)
+        matrices: block(index, count, shared)
             .into_iter()
+            .filter(|r| table || !r.key.starts_with("ple_"))
             .map(|r| Matrix::bind(file, &prefix, r))
             .collect::<Result<_>>()?,
-        experts: Some(experts(file, &prefix)?),
+        experts: Some(experts(file, &prefix, count)?),
+        used,
     })
 }
 
@@ -237,6 +295,7 @@ fn head(file: &Gguf) -> Result<Parts<'_>> {
         .map(|r| Matrix::bind(file, "", r))
         .collect::<Result<_>>()?,
         experts: None,
+        used: SLOTS,
     })
 }
 

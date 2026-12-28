@@ -146,15 +146,10 @@
             "{REPO}/scripts/four_agent/qwen38_n1_tools.py",
             "{REPO}/scripts/four_agent/qwen38_n1_verdict.py",
             "{REPO}/scripts/four_agent/qwen38_n1_process.py",
-            "{REPO}/scripts/four_agent/test_qwen38_n1_verdict.py",
             "{REPO}/scripts/four_agent/qwen_n4_live_smoke.py",
-            "{REPO}/scripts/four_agent/test_qwen_n4_live_smoke.py",
             "{REPO}/scripts/four_agent/coding_family.py",
-            "{REPO}/scripts/four_agent/test_coding_family.py",
             "{REPO}/scripts/four_agent/qwen_n4_peer.py",
-            "{REPO}/scripts/four_agent/test_qwen_n4_peer.py",
             "{REPO}/scripts/four_agent/family_peer.py",
-            "{REPO}/scripts/four_agent/test_family_peer.py",
             "{REPO}/scripts/four_agent/f2_semantic.py"
           ]
         }

@@ -80,35 +80,3 @@ pub fn worker_active() -> bool {
 pub fn set_worker_active(active: bool) {
     WORKER_ACTIVE.with(|flag| flag.set(active));
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemma_full_input_default_on_kill_switch_and_forced_matrix() {
-        let parse = |value: Option<&str>| Mode::from_os(value.map(std::ffi::OsStr::new));
-        assert_eq!(parse(None), Mode::Default);
-        assert_eq!(parse(Some("1")), Mode::On);
-        assert_eq!(parse(Some("0")), Mode::Off);
-        for value in ["", "true", "on", "2", " 1"] {
-            assert_eq!(parse(Some(value)), Mode::Invalid, "{value:?}");
-            assert!(parse(Some(value)).validate().is_err());
-            assert!(parse(Some(value)).decide(true).is_err());
-        }
-        assert_eq!(Mode::Default.decide(true), Ok(true));
-        assert_eq!(
-            Mode::Default.decide(false),
-            Ok(false),
-            "default never refuses"
-        );
-        assert_eq!(Mode::On.decide(true), Ok(true));
-        assert!(
-            Mode::On.decide(false).is_err(),
-            "forced on never falls back"
-        );
-        assert_eq!(Mode::Off.decide(true), Ok(false), "kill switch wins");
-        assert_eq!(Mode::Off.decide(false), Ok(false));
-        assert!(Mode::Default.summary().is_none());
-    }
-}

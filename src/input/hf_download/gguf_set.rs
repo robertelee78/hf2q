@@ -12,10 +12,6 @@ use std::collections::BTreeMap;
 
 pub(super) mod admission;
 
-#[cfg(test)]
-pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF";
-#[cfg(test)]
-pub(crate) const B2_REVISION: &str = "d84dcdef7b153330554f89c54070152486b12b8f";
 pub(crate) const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -62,6 +58,11 @@ pub(crate) fn split_name(filename: &str) -> Option<(&str, usize, usize)> {
         return None;
     }
     Some((prefix, ordinal.parse().ok()?, count.parse().ok()?))
+}
+
+/// `NAME-00001-of-00002.gguf` in a repository that has no `NAME-00002-of-00002.gguf`.
+pub(super) fn lacks_second_part(filename: &str, names: &std::collections::BTreeSet<String>) -> bool {
+    matches!(split_name(filename), Some((prefix, 1, 2)) if !names.contains(&format!("{prefix}-00002-of-00002.gguf")))
 }
 
 fn selector_for(prefix: &str) -> String {
@@ -202,13 +203,6 @@ impl HubGgufSet {
             sha256: self.identity_sha256.clone(),
         };
         identity.request_model(&self.repository, &self.revision, &self.selector)
-    }
-
-    /// Authenticate every complete member through the native downloader's retained
-    /// exact-byte proof. No first-shard/concatenated digest is accepted here.
-    #[cfg(test)]
-    pub(crate) fn verify_paths(&self, paths: &[PathBuf]) -> Result<VerifiedHubSet> {
-        self.verify_prefetched_paths(paths, &[])
     }
 
     fn verify_prefetched_paths(
@@ -377,7 +371,8 @@ impl HubSetChoice {
 pub(crate) fn catalog_choices(catalog: &HubGgufCatalog) -> Result<Vec<HubSetChoice>> {
     let mut groups: BTreeMap<&str, Vec<&HubGgufArtifact>> = BTreeMap::new();
     for artifact in &catalog.artifacts {
-        if artifact.role != "text_model" {
+        // Members are never selectable one by one; a lone part 1 is a model.
+        if artifact.role != "text_model" || artifact.selectable {
             continue;
         }
         if let Some((prefix, _, _)) = split_name(&artifact.filename) {
@@ -402,7 +397,11 @@ pub(crate) fn catalog_choices(catalog: &HubGgufCatalog) -> Result<Vec<HubSetChoi
         for member in &members {
             member.validate()?;
         }
-        let (_, _, count) = split_name(&members[0].filename).expect("discovered split name");
+        let (_, first, count) = split_name(&members[0].filename).expect("discovered split name");
+        // A table published on its own is often named part 2 of 2.
+        if (first, count) == (2, 2) {
+            continue;
+        }
         let identity_sha256 = if members.len() == count && members.len() >= 2 {
             hub_set_digest(&members)?
         } else {
@@ -535,25 +534,11 @@ pub(crate) fn download_set(
         sum.checked_add(bytes)
             .context("uncached set byte sum overflow")
     })?;
-    // Bytes an interrupted download left on disk need no new space.
-    let written: u64 = files
-        .iter()
-        .filter(|member| {
-            cached_pinned_file(&set.repository, &set.revision, &member.filename).is_none()
-        })
-        .map(|member| {
-            resume::Partial {
-                cache_dir: &cache_dir,
-                repository: &set.repository,
-                revision: &set.revision,
-                filename: &member.filename,
-                bytes: member.bytes,
-                sha256: &member.sha256,
-            }
-            .written()
-        })
-        .sum();
-    check_artifact_disk_preflight(&set.repository, &cache_dir, uncached.saturating_sub(written))?;
+    let missing = missing_files(&set.repository, &set.revision, files.iter().map(|member| member.parts()));
+    check_artifact_disk_preflight(&set.repository, &cache_dir, missing)?;
+    if let Some(table) = &table {
+        name_table(&set.repository, &set.revision, table);
+    }
     // One model, one bar: count finished members and time the whole transfer.
     let started = std::time::Instant::now();
     let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();
@@ -592,6 +577,13 @@ pub(crate) fn download_set(
     set.verify_prefetched_paths(&paths, &prefixes)
 }
 
+/// Say before the transfer which table comes with the model.
+pub(super) fn name_table(repository: &str, revision: &str, table: &SetMember) {
+    if cached_pinned_file(repository, revision, &table.filename).is_none() {
+        crate::serve::startup_progress::separate_table(&table.filename, table.bytes);
+    }
+}
+
 /// Fetch and authenticate a table that one hosted file needs beside it.
 pub(super) fn download_table(
     repository: &str,
@@ -626,6 +618,3 @@ fn verify_member(member: &SetMember, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

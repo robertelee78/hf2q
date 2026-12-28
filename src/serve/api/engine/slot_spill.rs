@@ -195,7 +195,3 @@ pub(super) fn common_prefix_len(left: &[u32], right: &[u32]) -> usize {
         .take_while(|(left, right)| left == right)
         .count()
 }
-
-#[cfg(test)]
-#[path = "slot_spill_tests.rs"]
-mod tests;

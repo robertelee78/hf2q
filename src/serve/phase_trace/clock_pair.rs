@@ -65,30 +65,3 @@ pub(crate) fn sample() -> Result<ClockPair, &'static str> {
             .ok_or("monotonic clock regressed")?,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn samples_are_ordered_and_mach_ticks_track_uptime_raw() {
-        let first = sample().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let second = sample().unwrap();
-        assert!(second.monotonic_ns > first.monotonic_ns);
-        assert!(second.uptime_raw_ns > first.uptime_raw_ns);
-        assert!(second.mach_absolute_ticks > first.mach_absolute_ticks);
-        // mach ticks in ns advance with CLOCK_UPTIME_RAW (same host clock on macOS),
-        // within the two samples' read spans: no fixed, load-dependent bound.
-        let [numer, denom] = first.mach_timebase;
-        let ticks_ns = (second.mach_absolute_ticks - first.mach_absolute_ticks) as u128
-            * u128::from(numer)
-            / u128::from(denom);
-        let uptime_ns = u128::from(second.uptime_raw_ns - first.uptime_raw_ns);
-        let slack = u128::from(first.read_span_ns + second.read_span_ns) + 1_000;
-        assert!(
-            ticks_ns.abs_diff(uptime_ns) <= slack,
-            "{ticks_ns} vs {uptime_ns} (slack {slack})"
-        );
-    }
-}

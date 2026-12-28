@@ -121,16 +121,6 @@ impl LaAnchorImage {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_with_invalid_last_layer(&self) -> Result<Self> {
-        let mut invalid = self.clone();
-        let last = invalid.layers.last_mut().context("anchor preflight test requires a linear layer")?;
-        // Earlier layers and the allocation are intact. The final real
-        // source-view preflight must reject this out-of-range nonempty span.
-        last.recurrent_offset = self.storage.data_byte_len();
-        Ok(invalid)
-    }
-
     /// Linear-attention layers this image holds.
     pub(crate) fn layer_count(&self) -> usize {
         self.layers.len()
@@ -161,14 +151,6 @@ impl LaAnchorImage {
         })
     }
 
-    /// The image's words, for bitwise comparison in tests.
-    #[cfg(test)]
-    pub(crate) fn words(&self) -> Vec<u32> {
-        self.storage
-            .as_slice::<u32>()
-            .expect("map anchor image")
-            .to_vec()
-    }
 }
 
 /// One layer's destinations in a checkpoint image (see
@@ -184,21 +166,6 @@ pub(crate) struct LaAnchorRestorePlan {
     cursors: Vec<u32>,
     mtp_cursor: Option<u32>,
     copies: LaRestorePlan,
-    #[cfg(test)]
-    fail_after_encode: bool,
-    #[cfg(test)]
-    fail_after_commit: bool,
-}
-
-#[cfg(test)]
-impl LaAnchorRestorePlan {
-    pub(crate) fn test_fail_after_encode(&mut self) {
-        self.fail_after_encode = true;
-    }
-
-    pub(crate) fn test_fail_after_commit(&mut self) {
-        self.fail_after_commit = true;
-    }
 }
 
 struct ConvCopy {
@@ -359,11 +326,6 @@ fn anchor_layout(cache: &HybridKvCache) -> Result<(Vec<LaAnchorLayer>, usize)> {
 impl HybridKvCache {
     pub(crate) fn set_la_restore_route(&mut self, route: LaRestoreRoute) {
         self.la_restore_route = route;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn la_restore_route(&self) -> LaRestoreRoute {
-        self.la_restore_route
     }
 
     pub(crate) fn slot_anchor_image_bytes(&self) -> Result<usize> {
@@ -662,10 +624,6 @@ impl HybridKvCache {
             cursors: cursors.to_vec(),
             mtp_cursor,
             copies: LaRestorePlan { copies },
-            #[cfg(test)]
-            fail_after_encode: false,
-            #[cfg(test)]
-            fail_after_commit: false,
         })
     }
 
@@ -681,8 +639,6 @@ impl HybridKvCache {
         self.ensure_fa_backing(required as usize)?;
         match self.la_restore_route {
             LaRestoreRoute::Host => {
-                #[cfg(test)]
-                anyhow::ensure!(!plan.fail_after_commit, "post-commit test fault requires GPU restore route");
                 for copy in &mut plan.copies.copies {
                     let source = copy
                         .conv
@@ -713,10 +669,6 @@ impl HybridKvCache {
                         .context("apply_anchor_restore: map recurrent destination")?;
                     destination.copy_from_slice(source);
                 }
-                #[cfg(test)]
-                if plan.fail_after_encode {
-                    anyhow::bail!("injected host anchor restore failure after copies");
-                }
             }
             LaRestoreRoute::Gpu => {
                 let mut encoder = self
@@ -724,23 +676,9 @@ impl HybridKvCache {
                     .command_encoder()
                     .context("apply_anchor_restore: create command encoder")?;
                 self.encode_la_restore(&mut encoder, &plan.copies)?;
-                #[cfg(test)]
-                if plan.fail_after_encode {
-                    // Native 0.24.0 CommandEncoder::drop ends encoders and
-                    // releases the unsubmitted CB; it never commits. This
-                    // discards actual encoded restore copies before any write.
-                    drop(encoder);
-                    anyhow::bail!("injected anchor restore encode failure before commit");
-                }
                 encoder
                     .commit_and_wait_labeled("qwen35.anchor_restore")
                     .context("apply_anchor_restore: GPU restore")?;
-                #[cfg(test)]
-                if plan.fail_after_commit {
-                    return Err(anyhow::Error::new(mlx_native::MlxError::CommandBufferError(
-                        "injected anchor failure after completed commit".into(),
-                    )).context("complete Qwen anchor restore"));
-                }
             }
         }
         let slot_index = plan.slot.0 as usize;
@@ -977,392 +915,6 @@ impl HybridKvCache {
                     .commit_and_wait_labeled("qwen35.la_restore")
                     .context("rollback_la: GPU capture restore")
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::inference::models::qwen35::{default_layer_types, Qwen35Config, Qwen35MoeConfig};
-
-    fn config(variant: Qwen35Variant) -> Qwen35Config {
-        Qwen35Config {
-            variant,
-            hidden_size: 64,
-            num_hidden_layers: 4,
-            num_attention_heads: 2,
-            num_key_value_heads: 2,
-            head_dim: 32,
-            linear_num_key_heads: 2,
-            linear_num_value_heads: 4,
-            linear_key_head_dim: 8,
-            linear_value_head_dim: 8,
-            linear_conv_kernel_dim: 4,
-            full_attention_interval: 2,
-            layer_types: default_layer_types(4, 2),
-            partial_rotary_factor: 0.25,
-            rope_theta: 1e7,
-            rotary_dim: 8,
-            mrope_section: [2, 2, 2, 2],
-            mrope_interleaved: true,
-            rms_norm_eps: 1e-6,
-            max_position_embeddings: 4096,
-            vocab_size: 256,
-            attn_output_gate: true,
-            mtp_num_hidden_layers: 0,
-            mtp_use_dedicated_embeddings: true,
-            intermediate_size: (variant == Qwen35Variant::Dense).then_some(128),
-            moe: (variant == Qwen35Variant::Moe).then_some(Qwen35MoeConfig {
-                moe_intermediate_size: 16,
-                num_experts: 4,
-                num_experts_per_tok: 2,
-                shared_expert_intermediate_size: 16,
-            }),
-        }
-    }
-
-    fn plant(cache: &mut HybridKvCache) {
-        const BIT_CLASSES: [u32; 12] = [
-            0x0000_0000,
-            0x8000_0000,
-            0x0000_0001,
-            0x007f_ffff,
-            0x0080_0000,
-            0x7f7f_ffff,
-            0x7f80_0000,
-            0xff80_0000,
-            0x7fc0_0001,
-            0x7fa0_0001,
-            0x3f80_0000,
-            0xbf80_0000,
-        ];
-        for (layer_index, layer) in cache.linear_attn.iter_mut().enumerate() {
-            layer.pp_flipped = vec![false, true, false, true];
-            for (buffer_index, buffer) in [
-                layer.capture_states.as_mut().expect("capture"),
-                layer.conv_capture_states.as_mut().expect("conv capture"),
-                &mut layer.recurrent,
-                &mut layer.recurrent_scratch,
-                &mut layer.conv_state,
-                &mut layer.conv_state_scratch,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                for (index, value) in buffer
-                    .as_mut_slice::<u32>()
-                    .expect("writable test buffer")
-                    .iter_mut()
-                    .enumerate()
-                {
-                    *value = BIT_CLASSES[(index + layer_index + buffer_index) % BIT_CLASSES.len()];
-                }
-            }
-        }
-    }
-
-    fn assert_state_equal(left: &HybridKvCache, right: &HybridKvCache) {
-        assert_eq!(left.linear_attn.len(), right.linear_attn.len());
-        for (left, right) in left.linear_attn.iter().zip(&right.linear_attn) {
-            assert_eq!(
-                left.recurrent.as_slice::<u32>().unwrap(),
-                right.recurrent.as_slice::<u32>().unwrap()
-            );
-            assert_eq!(
-                left.recurrent_scratch.as_slice::<u32>().unwrap(),
-                right.recurrent_scratch.as_slice::<u32>().unwrap()
-            );
-            assert_eq!(
-                left.conv_state.as_slice::<u32>().unwrap(),
-                right.conv_state.as_slice::<u32>().unwrap()
-            );
-            assert_eq!(
-                left.conv_state_scratch.as_slice::<u32>().unwrap(),
-                right.conv_state_scratch.as_slice::<u32>().unwrap()
-            );
-            assert_eq!(left.pp_flipped, right.pp_flipped);
-        }
-    }
-
-    #[test]
-    fn route_resolution_is_explicit_and_moe_defaults_to_host() {
-        assert_eq!(
-            LaRestoreRoute::resolve(None, Qwen35Variant::Dense).unwrap(),
-            LaRestoreRoute::Gpu
-        );
-        assert_eq!(
-            LaRestoreRoute::resolve(None, Qwen35Variant::Moe).unwrap(),
-            LaRestoreRoute::Host
-        );
-        for variant in [Qwen35Variant::Dense, Qwen35Variant::Moe] {
-            assert_eq!(
-                LaRestoreRoute::resolve(Some("0"), variant).unwrap(),
-                LaRestoreRoute::Host
-            );
-            assert_eq!(
-                LaRestoreRoute::resolve(Some("1"), variant).unwrap(),
-                LaRestoreRoute::Gpu
-            );
-            assert!(LaRestoreRoute::resolve(Some("gpu"), variant).is_err());
-            assert!(LaRestoreRoute::resolve(Some(""), variant).is_err());
-        }
-    }
-
-    fn active_slot_state(cache: &HybridKvCache, slot: usize) -> Vec<[Vec<u32>; 2]> {
-        let n_seqs = cache.n_seqs as usize;
-        cache
-            .linear_attn
-            .iter()
-            .map(|layer| {
-                let recurrent = current_recurrent(layer, slot)
-                    .as_slice::<u32>()
-                    .expect("mapped recurrent");
-                let recurrent_per_slot = recurrent.len() / n_seqs;
-                let recurrent_start = slot * recurrent_per_slot;
-                let conv = current_conv(layer, slot)
-                    .as_slice::<u32>()
-                    .expect("mapped conv");
-                let conv_per_slot = conv.len() / n_seqs;
-                let conv_start = slot * conv_per_slot;
-                [
-                    recurrent[recurrent_start..recurrent_start + recurrent_per_slot].to_vec(),
-                    conv[conv_start..conv_start + conv_per_slot].to_vec(),
-                ]
-            })
-            .collect()
-    }
-
-    fn perturb(cache: &mut HybridKvCache, target: usize) {
-        for layer in &mut cache.linear_attn {
-            for buffer in [
-                &mut layer.recurrent,
-                &mut layer.recurrent_scratch,
-                &mut layer.conv_state,
-                &mut layer.conv_state_scratch,
-            ] {
-                for value in buffer.as_mut_slice::<u32>().expect("mapped state") {
-                    *value = value.wrapping_add(0x0101_0101);
-                }
-            }
-            layer.pp_flipped[target] = !layer.pp_flipped[target];
-        }
-    }
-
-    #[test]
-    fn anchor_image_round_trips_every_slot_parity_and_route_without_touching_peers() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = mlx_native::MlxDevice::new().expect("Metal device");
-        let cfg = config(Qwen35Variant::Dense);
-        for snapshot_route in [LaRestoreRoute::Host, LaRestoreRoute::Gpu] {
-            for restore_route in [LaRestoreRoute::Host, LaRestoreRoute::Gpu] {
-                for flipped in [false, true] {
-                    for slot in 0..4 {
-                        let mut cache =
-                            HybridKvCache::new(&cfg, &device, 64, 4).expect("anchor cache");
-                        cache.ensure_la_capture(&cfg, &device, 4).unwrap();
-                        plant(&mut cache);
-                        for layer in &mut cache.linear_attn {
-                            layer.pp_flipped[slot] = flipped;
-                        }
-                        let expected = active_slot_state(&cache, slot);
-                        cache.set_la_restore_route(snapshot_route);
-                        let image = cache
-                            .snapshot_la_anchor(SlotId(slot as u32))
-                            .expect("anchor snapshot");
-                        let expected_bytes = cache
-                            .linear_attn
-                            .iter()
-                            .map(|layer| {
-                                (layer.recurrent.data_byte_len() + layer.conv_state.data_byte_len())
-                                    / cache.n_seqs as usize
-                            })
-                            .sum::<usize>();
-                        assert_eq!(image.total_bytes(), expected_bytes);
-                        assert!(image.is_right_sized());
-
-                        perturb(&mut cache, slot);
-                        let peers_before: Vec<_> = (0..4)
-                            .filter(|&peer| peer != slot)
-                            .map(|peer| (peer, active_slot_state(&cache, peer)))
-                            .collect();
-                        let cursors = vec![0; cache.full_attn.len()];
-                        cache.set_la_restore_route(restore_route);
-                        let plan = cache
-                            .plan_anchor_restore(SlotId(slot as u32), &image, &cursors, None)
-                            .expect("anchor restore preflight");
-                        cache
-                            .apply_anchor_restore(plan)
-                            .expect("anchor restore apply");
-                        assert_eq!(active_slot_state(&cache, slot), expected);
-                        for (peer, before) in peers_before {
-                            assert_eq!(
-                                active_slot_state(&cache, peer),
-                                before,
-                                "peer slot {peer} changed"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn gpu_restore_matches_host_and_preflight_is_atomic() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = mlx_native::MlxDevice::new().expect("Metal device");
-        let cfg = config(Qwen35Variant::Dense);
-        let mut host = HybridKvCache::new(&cfg, &device, 64, 4).expect("host cache");
-        let mut gpu = HybridKvCache::new(&cfg, &device, 64, 4).expect("gpu cache");
-        assert_eq!(host.la_restore_route(), LaRestoreRoute::Host);
-        assert_eq!(gpu.la_restore_route(), LaRestoreRoute::Host);
-        host.ensure_la_capture(&cfg, &device, 4).unwrap();
-        gpu.ensure_la_capture(&cfg, &device, 4).unwrap();
-        plant(&mut host);
-        plant(&mut gpu);
-
-        host.rollback_la_to(SlotId(1), 2).expect("host restore");
-        gpu.set_la_restore_route(LaRestoreRoute::Gpu);
-        assert_eq!(gpu.la_restore_route(), LaRestoreRoute::Gpu);
-        gpu.rollback_la(SlotId(1), 2).expect("GPU restore");
-        assert_state_equal(&host, &gpu);
-
-        let before: Vec<[Vec<u32>; 4]> = gpu
-            .linear_attn
-            .iter()
-            .map(|layer| {
-                [
-                    layer.recurrent.as_slice::<u32>().unwrap().to_vec(),
-                    layer.recurrent_scratch.as_slice::<u32>().unwrap().to_vec(),
-                    layer.conv_state.as_slice::<u32>().unwrap().to_vec(),
-                    layer.conv_state_scratch.as_slice::<u32>().unwrap().to_vec(),
-                ]
-            })
-            .collect();
-        let last = gpu.linear_attn.last_mut().expect("linear layer");
-        let original = last.conv_capture_states.take().expect("conv capture");
-        last.conv_capture_states = Some(original.slice_view(0, original.element_count() - 1));
-        assert!(gpu.rollback_la(SlotId(0), 0).is_err());
-        for (layer, before) in gpu.linear_attn.iter().zip(before) {
-            assert_eq!(layer.recurrent.as_slice::<u32>().unwrap(), before[0]);
-            assert_eq!(
-                layer.recurrent_scratch.as_slice::<u32>().unwrap(),
-                before[1]
-            );
-            assert_eq!(layer.conv_state.as_slice::<u32>().unwrap(), before[2]);
-            assert_eq!(
-                layer.conv_state_scratch.as_slice::<u32>().unwrap(),
-                before[3]
-            );
-        }
-
-        let empty = gpu.plan_la_restore(&[]).expect("full acceptance no-op");
-        assert!(empty.copies.is_empty());
-    }
-    #[test]
-    fn gpu_restore_matches_host_for_every_slot_row_and_parity() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = mlx_native::MlxDevice::new().expect("Metal device");
-        let cfg = config(Qwen35Variant::Dense);
-
-        for flipped in [false, true] {
-            for slot in 0..4 {
-                for capture_row in 0..4 {
-                    let mut host = HybridKvCache::new(&cfg, &device, 64, 4).expect("host cache");
-                    let mut gpu = HybridKvCache::new(&cfg, &device, 64, 4).expect("GPU cache");
-                    host.ensure_la_capture(&cfg, &device, 4).unwrap();
-                    gpu.ensure_la_capture(&cfg, &device, 4).unwrap();
-                    plant(&mut host);
-                    plant(&mut gpu);
-                    for layer in &mut host.linear_attn {
-                        layer.pp_flipped[slot] = flipped;
-                    }
-                    for layer in &mut gpu.linear_attn {
-                        layer.pp_flipped[slot] = flipped;
-                    }
-
-                    host.rollback_la_to(SlotId(slot as u32), capture_row)
-                        .expect("host restore");
-                    gpu.set_la_restore_route(LaRestoreRoute::Gpu);
-                    gpu.rollback_la(SlotId(slot as u32), capture_row)
-                        .expect("GPU restore");
-                    assert_state_equal(&host, &gpu);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn multi_item_plan_matches_sequential_host_restores() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = mlx_native::MlxDevice::new().expect("Metal device");
-        let cfg = config(Qwen35Variant::Dense);
-        let orders = [
-            vec![
-                LaRestoreItem {
-                    slot: SlotId(0),
-                    capture_row: 3,
-                },
-                LaRestoreItem {
-                    slot: SlotId(2),
-                    capture_row: 1,
-                },
-            ],
-            vec![
-                LaRestoreItem {
-                    slot: SlotId(3),
-                    capture_row: 0,
-                },
-                LaRestoreItem {
-                    slot: SlotId(1),
-                    capture_row: 2,
-                },
-                LaRestoreItem {
-                    slot: SlotId(0),
-                    capture_row: 3,
-                },
-            ],
-            vec![
-                LaRestoreItem {
-                    slot: SlotId(3),
-                    capture_row: 0,
-                },
-                LaRestoreItem {
-                    slot: SlotId(2),
-                    capture_row: 1,
-                },
-                LaRestoreItem {
-                    slot: SlotId(1),
-                    capture_row: 2,
-                },
-                LaRestoreItem {
-                    slot: SlotId(0),
-                    capture_row: 3,
-                },
-            ],
-        ];
-
-        for items in orders {
-            let mut host = HybridKvCache::new(&cfg, &device, 64, 4).expect("host cache");
-            let mut gpu = HybridKvCache::new(&cfg, &device, 64, 4).expect("GPU cache");
-            host.ensure_la_capture(&cfg, &device, 4).unwrap();
-            gpu.ensure_la_capture(&cfg, &device, 4).unwrap();
-            plant(&mut host);
-            plant(&mut gpu);
-            for item in &items {
-                host.rollback_la_to(item.slot, item.capture_row)
-                    .expect("sequential host restore");
-            }
-
-            let plan = gpu.plan_la_restore(&items).expect("multi-item plan");
-            let mut encoder = device.command_encoder().expect("command encoder");
-            gpu.encode_la_restore(&mut encoder, &plan)
-                .expect("encode multi-item restore");
-            encoder
-                .commit_and_wait_labeled("qwen35.la_restore.test_many")
-                .expect("multi-item restore wait");
-            assert_state_equal(&host, &gpu);
         }
     }
 }

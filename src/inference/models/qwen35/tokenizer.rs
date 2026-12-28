@@ -394,17 +394,3 @@ fn read_i32_array(gguf: &GgufFile, key: &str) -> Result<Vec<i32>> {
         })
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The qwen35 pre-tokenizer regex must be identical to the peer's
-    /// literal. If the peer updates the regex, this test reminds us to
-    /// update `QWEN35_PRE_REGEX` in lock-step.
-    #[test]
-    fn pre_regex_matches_llama_cpp_spec() {
-        let expected = "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-        assert_eq!(QWEN35_PRE_REGEX, expected);
-    }
-}

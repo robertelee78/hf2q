@@ -41,7 +41,7 @@ network reader checks format and extents; it does not define kernel support.
 
 mlx-native owns GGUF storage loading, Metal buffers, operation capabilities,
 kernels, and command submission. The exact published pin is authoritative in
-`Cargo.toml`; v0.1.40 uses 0.29.57, including the FP32 raw-bank standard-GLP
+`Cargo.toml`; v0.1.40 uses 0.29.58, including the FP32 raw-bank standard-GLP
 projection primitive, native BF16 dense matmul and F32/F16/BF16 expert-ID matmul. hf2q's shared dense
 and expert dispatchers select those operations from actual tensor storage.
 Block-quantized tensors retain their quantized routes. No publisher label is
@@ -101,12 +101,10 @@ Extended composition/performance qualification and DFlash2 remain in v0.1.38.
 ## 2. Crate layout
 
 ```
-hf2q (one binary `hf2q`, one narrow [lib] facade for tests)
+hf2q (one binary `hf2q`)
 ├── src/main.rs          process entry, exit-code classification
 ├── src/operator_ui.rs   global exact-SVG-derived brand emitter:
 │                        Kitty/iTerm2/ANSI, stderr-only and scrollback-safe
-├── src/lib.rs           narrow library facade (kv-persist only,
-│                        for tests under `tests/`)
 ├── src/cli.rs           clap derive — every subcommand + arg
 ├── src/doctor.rs        `hf2q doctor` runtime diagnostic
 ├── src/chat/            ADR-047 diagnostic terminal client: discovery,
@@ -131,10 +129,6 @@ hf2q (one binary `hf2q`, one narrow [lib] facade for tests)
 │                       exact packed build → protected ephemeral Developer ID
 │                       sign/notary from the verified checkout, without
 │                       executing candidate bytes
-├── .github/workflows/cache-lifecycle.yml
-│                       optional model/cache/performance qualification that
-│                       consumes, but cannot redefine or publish, the exact
-│                       signed standalone candidate
 ├── .github/workflows/release.yml
 │                       one-dispatch candidate invocation and proof consumer,
 │                       complete immutable draft, crate publication,
@@ -268,12 +262,6 @@ hf2q (one binary `hf2q`, one narrow [lib] facade for tests)
 │
 └── src/bin/             one-off audit binaries (iter23/24/25, dump_gguf_*)
 ```
-
-The library facade (`src/lib.rs`) deliberately re-exports only
-`serve::kv_persist::{block_store, format, index, metrics, recovery,
-writer, lcp_registry}` — everything else stays binary-private. Tests
-under `tests/` are integration-style; they bind to either the public
-CLI surface (via `assert_cmd`) or to that narrow lib facade.
 
 ---
 
@@ -519,9 +507,7 @@ queue.
 The persistent block-prefix cache (`serve/kv_persist/`) is the most
 operationally interesting piece: it makes the first prefill of a
 recurring system prompt nearly free across process restarts.
-`block_store.rs` is the atomic-rename-under-SIGKILL surface that's
-proved by a child-process kill-9 integration test
-(`tests/kv_persist_writer_kill_minus_9.rs`).
+`block_store.rs` is the atomic-rename-under-SIGKILL surface.
 
 ---
 
@@ -632,40 +618,11 @@ every new arch paid pre-`src/arch/`. The canonical reference is
 
 ## 8. Testing
 
-`tests/` hosts integration tests; `src/**/*.rs` carries unit tests inline. The
-harness leans on three patterns:
-
-1. **Spec-citation tests.** Every K-quant codec has a hand-authored
-   spec-driven test that matches `llama.cpp`'s block layout byte-for-
-   byte without linking against `llama.cpp`.
-2. **Round-trip gates.** Convert → reload via our own GGUF reader →
-   assert tensor name + shape + dtype + (for float passes) byte
-   identity.
-3. **End-gate smoke prompts.** `hf2q smoke` runs the arch's canonical
-   prompts and asserts the model emits the expected first / stop
-   tokens. Failure modes get distinct exit codes (see §7).
-4. **Reachable distribution contracts.** The standalone installer/updater owns
-   one exact signed executable, one channel marker, one lock, and one retained
-   rollback executable. Tests exercise install, rollback, corrupt-candidate
-   rejection, and data-preserving uninstall through the same code shipped in
-   the CLI; retained release evidence additionally proves the public
-   already-current update journey. Apple signing and notarization are performed
-   by the protected release workflow; the runtime verifies exact size/digest,
-   thin-arm64 shape, Developer ID continuity, and the online notarization
-   requirement before atomic replacement. The removed TUF verifier, metadata
-   journal, archive parser, prepared-version graph, and installation-identity
-   experiment remain available in git history but are not product architecture.
-   The external-model input boundary parses bounded Hugging Face references,
-   resolves them through the official Hub to an immutable commit, downloads
-   only the authenticated index-selected source inventory, and writes an
-   adjacent conversion receipt after hf2q-native conversion succeeds. It does
-   not own model-selection recipes, prepared-model registration, source
-   retention, or calibration orchestration. ADR-046's Qwen source-teacher gate
-   separately embeds a minimal exact source manifest under its own module; that
-   evidence cannot download, convert, register, or serve a model.
-
-Benchmarks live in `benches/` and `scripts/`; the latter directory
-also carries every ADR's repro runbook.
+There are no unit tests. Changes are checked the way a user meets them: `scripts/omp_release_check.py` works
+with omp on the built program.
+`hf2q smoke` runs an architecture's canonical prompts; failure modes get distinct
+exit codes (see §7). `tests/` holds prompts, reference outputs and fixtures that
+scripts read.
 
 ---
 

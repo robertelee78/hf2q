@@ -8,38 +8,13 @@ mod sweep;
 mod tails;
 mod verify;
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static POISON_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static SWAP_SEEDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    pub(super) static REJECT_PROJECTION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    pub(super) static DISABLE_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static SWEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static CARRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static PACKED_VERIFY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static DISABLE_PACKED_PROMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static DISABLE_PACKED_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static PACKED_LEADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static FAIL_AFTER_TAILS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static SPLIT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static DISABLE_TAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static EARLY_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static HOLD_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static VERIFY_SUBMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static USED_FORECAST_SEED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(super) static JOIN_NS: std::cell::Cell<Option<(bool, u128)>> = const { std::cell::Cell::new(None) };
-}
 use super::super::cache::flash1017::PendingAppend;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
 
 fn join_rows(read: EngramPrefetch<'_>, _late: bool) -> Result<&[half::bf16]> {
-    #[cfg(test)]
-    let start = std::time::Instant::now();
     let rows = read.wait()?;
-    #[cfg(test)]
-    JOIN_NS.set(Some((_late, start.elapsed().as_nanos())));
     Ok(rows)
 }
 
@@ -226,24 +201,6 @@ impl Flash1017 {
         .context("missing Flash-1017 joint logits")
     }
 
-    #[cfg(test)]
-    pub(crate) fn forward_batch_vision(
-        &mut self,
-        lanes: &[(usize, &[u32], &[ImageSpan])],
-    ) -> Result<Vec<MlxBuffer>> {
-        self.forward_lanes(
-            lanes
-                .iter()
-                .map(|&(slot, ids, images)| (slot, ids, images, Intent::All)),
-            None,
-            None,
-            &[],
-        )?
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .context("missing Flash-1017 vision logits")
-    }
-
     pub(crate) fn serve_batch(
         &mut self,
         lanes: &[(usize, &[u32], &[ImageSpan], Option<usize>)],
@@ -340,8 +297,6 @@ impl Flash1017 {
         let project = round.is_some()
             && self.served.is_some()
             && super::super::submission::retained_reference_pipeline_enabled();
-        #[cfg(test)]
-        let project = project && !trace::capturing();
         for (index, (slot, tokens, images, intent)) in requests.enumerate() {
             ensure!(
                 slot <= self.extra_slots.len()
@@ -425,14 +380,10 @@ impl Flash1017 {
                 // Exact buckets only. Retire untouched roots before growing
                 // a score plane so old and new high-water marks don't add.
                 scratch.carry_over()?;
-                #[cfg(test)]
-                CARRIED.set(CARRIED.get() + 1);
             }
         }
         let grouped = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
         let retain = grouped;
-        #[cfg(test)]
-        let retain = retain && !trace::capturing();
         let cfg = &self.cfg;
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
             unreachable!()
@@ -447,8 +398,6 @@ impl Flash1017 {
             && self.cache.plan().context() <= 1_048_576
             && device.name() == "Apple M5 Ultra"
             && matches!(self.shape, DeepSeek41Shape::Main);
-        #[cfg(test)]
-        let independent_tails = independent_tails && !EARLY_JOIN.get() && !DISABLE_TAILS.get();
         let group = project
             && count > 1
             && total == count
@@ -458,15 +407,6 @@ impl Flash1017 {
                 .iter()
                 .flatten()
                 .all(|(_, _, images, _)| images.is_empty());
-        // With one row each, a served prompt must be Last (or fail the
-        // stale-window check). It shares the target pass, not the draw.
-        #[cfg(test)]
-        let group = group
-            && (!DISABLE_PACKED_PROMPT.get()
-                || order
-                    .iter()
-                    .flatten()
-                    .all(|(_, _, _, intent)| matches!(intent, Intent::All)));
         let mut bank = group
             .then(|| draft::PackedTaps::new(device, cfg, count))
             .transpose()?;
@@ -588,10 +528,6 @@ impl Flash1017 {
         if front != 0 {
             lanes[..=front].rotate_right(1);
         }
-        #[cfg(test)]
-        if let Some(first) = SWAP_SEEDS.get() {
-            seeds.as_mut().expect("DSpark test").swap(first, first + 1);
-        }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let hashes = &self.hashes[..offset];
         // A short prompt alone: the layers before the second table need only
@@ -612,10 +548,6 @@ impl Flash1017 {
             }
             _ => None,
         };
-        #[cfg(test)]
-        if trace::capturing() {
-            staged = None;
-        }
         let (ready, prefetch) = if primed {
             // Recompute and compare every row in selection order, including
             // duplicates. Slot and position alone cannot authenticate a read.
@@ -625,10 +557,6 @@ impl Flash1017 {
                 .context("joint Engram lookahead mismatch")?;
             (rows, None)
         } else if verifier.is_some() && seed == Some(lanes[0].tokens[0]) {
-            // The slot and cursor matched above. Also authenticate the complete
-            // recomputed selection in order, including any repeated IDs.
-            #[cfg(test)]
-            USED_FORECAST_SEED.set(true);
             let first = extra.engram.output_len(1)?;
             (
                 &[][..],
@@ -692,8 +620,6 @@ impl Flash1017 {
                         && lane.image.is_none()
                         && matches!(lane.step, Step::All | Step::Last)
                 });
-            #[cfg(test)]
-            let decode = decode && !trace::capturing();
             let packed = count > 1 && decode && (draft.is_none() || bank.is_some());
             // A split verifier builds its own embeddings in whole-lane groups.
             // All singleton lanes still use the shared tap bank above.
@@ -713,19 +639,16 @@ impl Flash1017 {
                     lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
                 })
                 && (0..cfg.layer_plans.len()).all(|i| graph.packed_experts(&format!("blk.{i}")));
-            #[cfg(test)]
-            let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             // Only the wide four-slot profile includes the compact sweep
             // in its measured reservation. Each lane owns its ID upload.
-            // GLP writes unrounded F32 between layers. A compact residual
-            // would round its result, so steering keeps the wide F32 stream.
-            let compact = (whole || full_replay || (sweep && self.solo_rows == 8192))
+            // The sweep steers in F32 streams only.
+            let compact = (whole
+                || full_replay
+                || (sweep && self.solo_rows == 8192 && self.glp.is_none()))
                 && retain
-                && self.glp.is_none()
+                && compact::compacts(&self.glp)
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
-            #[cfg(test)]
-            let compact = compact && !DISABLE_DIRECT_GATHER.get();
             for lane in &lanes {
                 graph.select_lane(lane, &phases);
                 graph.prepare_phases(graph.rotary, lane.start)?;
@@ -758,8 +681,6 @@ impl Flash1017 {
                         let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
                         bank.project(i, draft, lane.slot, seed, &mut graph)?;
                     }
-                    #[cfg(test)]
-                    PACKED_VERIFY.set(PACKED_VERIFY.get() + 1);
                 }
                 return Ok(());
             }
@@ -770,8 +691,6 @@ impl Flash1017 {
                 && (lanes[0].step == Step::Encode || whole || full_replay)
                 && graph.first_layer_independent()
                 && super::super::submission::retained_reference_pipeline_enabled();
-            #[cfg(test)]
-            let encode_lead = encode_lead && !EARLY_JOIN.get();
             if split {
                 return split_tails.insert(tails::Tails::new(count)).encode(
                     &mut graph,
@@ -798,11 +717,7 @@ impl Flash1017 {
             let late = pending.is_some()
                 && (count > 1 || verifier.is_some())
                 && extra.engram.layers().len() == 2;
-            #[cfg(test)]
-            let late = late && !EARLY_JOIN.get();
             let submit_verify = late && verifier.is_some() && extra.engram.layers() == [1, 14];
-            #[cfg(test)]
-            let submit_verify = submit_verify && !HOLD_VERIFY.get();
             let mut mids = [const { None }; MAX_SLOTS];
             let sweep_layers = if sweep {
                 for lane in &lanes {
@@ -842,8 +757,6 @@ impl Flash1017 {
                         &mut scratch,
                         self.glp.as_ref().map(steering::Hook::from_policy),
                     )?;
-                    #[cfg(test)]
-                    SWEPT.set(SWEPT.get() + 1);
                     continue;
                 }
                 for lane in &mut lanes {
@@ -859,6 +772,7 @@ impl Flash1017 {
                                 &mut lane.pass,
                                 &input,
                                 &mut scratch,
+                                self.glp.as_ref().map(steering::Hook::from_policy),
                             )?;
                             if lane.step == Step::Encode {
                                 if compact && whole {
@@ -868,9 +782,11 @@ impl Flash1017 {
                             }
                             lane.cropped = ced::tail_mask(lane.image.map(|x| &x.mask), graph.rows)?;
                             *state = Some(graph.replay_tail(
+                                layer,
                                 &mut lane.pass,
                                 &input,
                                 tails[lane.order].as_ref().expect("decoder phases"),
+                                self.glp.as_ref().map(steering::Hook::from_policy),
                             )?);
                             lane.replaying = true;
                         } else if layer > split {
@@ -930,8 +846,6 @@ impl Flash1017 {
                     bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
                     first = prefix.take();
                     prefix = graph.submit_layer_prefix()?;
-                    #[cfg(test)]
-                    VERIFY_SUBMITS.set(VERIFY_SUBMITS.get() + 1);
                 } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
                     debug_assert!(pending.is_none());
                     prefix = graph.submit_layer_prefix()?;
@@ -1010,13 +924,6 @@ impl Flash1017 {
             lane.append.commit();
         }
         if let Some(round) = round {
-            #[cfg(test)]
-            if let Some(slot) = REJECT_PROJECTION.get() {
-                seeds.as_mut().unwrap()[slot]
-                    .as_mut()
-                    .unwrap()
-                    .reject_projection()?;
-            }
             round.settle(
                 self,
                 draft.expect("verification draft"),

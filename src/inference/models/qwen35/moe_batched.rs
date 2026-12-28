@@ -394,7 +394,7 @@ fn dispatch_expert_mv(
 /// renormalized weights, row-major. Pooled; valid until the next decode-pool
 /// reset. Production callers drop it; the batched-vs-serial tests read the
 /// routing back.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) struct MoeBatchedRouting {
     pub ids: MlxBuffer,
     pub weights: MlxBuffer,
@@ -867,28 +867,8 @@ pub(crate) fn build_moe_ffn_layer_gpu_batched_route_into(
     )
     .map_err(|e| anyhow!("batched MoE layer {layer_idx} weighted reduce: {e}"))?;
 
-    #[cfg(test)]
-    retain_routing_for_tests(&logits, &ids, &routing_weights, r, ne as usize, top_k)?;
-
     Ok(MoeBatchedRouting {
         ids,
         weights: routing_weights,
     })
-}
-
-/// Retain a layer's routing for the ADR-063 invariance captures.
-#[cfg(test)]
-pub(super) fn retain_routing_for_tests(
-    logits: &MlxBuffer,
-    ids: &MlxBuffer,
-    routing_weights: &MlxBuffer,
-    rows: usize,
-    experts: usize,
-    top_k: usize,
-) -> Result<()> {
-    use crate::adr063_invariance::qwen::retain_current;
-    retain_current("moe_router_logits", logits, vec![rows, experts]).map_err(anyhow::Error::msg)?;
-    retain_current("moe_router_ids", ids, vec![rows, top_k]).map_err(anyhow::Error::msg)?;
-    retain_current("moe_router_weights", routing_weights, vec![rows, top_k])
-        .map_err(anyhow::Error::msg)
 }

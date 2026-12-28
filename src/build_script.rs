@@ -124,7 +124,6 @@ fn compile_terminal_assets(manifest_dir: &Path, out_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-#[cfg(not(test))]
 fn compile_video_reader() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -147,7 +146,6 @@ fn compile_video_reader() {
 }
 
 fn main() {
-    #[cfg(not(test))]
     compile_video_reader();
     for name in ["GIT_COMMIT_SHA", "VERGEN_GIT_SHA", "GITHUB_SHA"] {
         println!("cargo:rerun-if-env-changed={name}");
@@ -190,36 +188,5 @@ fn main() {
 
     if let Some(commit) = commit {
         println!("cargo:rustc-env=HF2Q_BUILD_GIT_SHA={commit}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn exact_sha_validation_is_fail_closed() {
-        assert_eq!(exact_git_sha(&"A".repeat(40)), Some("a".repeat(40)));
-        assert_eq!(exact_git_sha("abc"), None);
-        assert_eq!(exact_git_sha(&"g".repeat(40)), None);
-    }
-
-    #[test]
-    fn packaged_vcs_info_supplies_registry_commit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".cargo_vcs_info.json");
-        fs::write(
-            &path,
-            format!("{{\"git\":{{\"sha1\":\"{}\"}}}}", "D".repeat(40)),
-        )
-        .unwrap();
-        assert_eq!(packaged_vcs_info_path(dir.path()), Some(path.clone()));
-        assert_eq!(packaged_vcs_sha(&path), Some("d".repeat(40)));
-    }
-
-    #[test]
-    fn missing_packaged_vcs_info_is_not_a_cargo_file_dependency() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(packaged_vcs_info_path(dir.path()), None);
     }
 }

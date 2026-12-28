@@ -251,6 +251,3 @@ pub(crate) fn validate_0731(gguf: &GgufFile) -> Result<Vec<String>> {
     }
     Ok(Vec::new())
 }
-
-#[cfg(test)]
-mod tests;

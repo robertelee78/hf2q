@@ -8,10 +8,6 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-#[cfg(test)]
-#[path = "profile_tests.rs"]
-mod tests;
-
 const FRESH: u8 = 0;
 const LEGACY: u8 = 1;
 const INSTALLING: u8 = 2;

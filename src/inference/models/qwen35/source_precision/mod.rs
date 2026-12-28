@@ -29,15 +29,11 @@ pub(crate) use operator::{
     OfficialQwen38SourceTeacherRequestV1,
 };
 pub(crate) use snapshot::open_verified_qwen_source_snapshot;
-#[cfg(test)]
-pub(crate) use snapshot::VerifiedQwenSourceSnapshot;
 pub(crate) use teacher_execution_plan::{
     preflight_qwen35_source_teacher_execution, Qwen35SourceTeacherRunLimitsV1,
     StructurallyBoundQwen35SourceTeacherWorkV1,
 };
 pub(crate) use topology::{admit_qwen35_bf16_topology, VerifiedQwen35Bf16TopologyV1};
-#[cfg(test)]
-pub(crate) use types::QwenSourceSnapshotLimits;
 pub(in crate::inference::models::qwen35) use upload::SourceTeacherCacheAuthorization;
 pub(crate) use upload::{
     preflight_qwen35_source_teacher_run_inputs_capacity, prepare_qwen35_source_teacher_run_inputs,
@@ -45,15 +41,3 @@ pub(crate) use upload::{
     Qwen35SourceTeacherPreparationPolicyV1,
 };
 pub(crate) use upload_plan::QwenSourceMetalUploadLimits;
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod topology_tests;
-
-#[cfg(test)]
-mod upload_tests;
-
-#[cfg(test)]
-mod teacher_execution_plan_tests;

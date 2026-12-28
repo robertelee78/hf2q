@@ -19,10 +19,6 @@ impl<'a> Encode<'a, '_> {
         {
             return Ok(None);
         }
-        #[cfg(test)]
-        if trace::capturing() {
-            return Ok(None);
-        }
         let GraphWeights::Target(target) = &self.weights else {
             return Ok(None);
         };
@@ -78,9 +74,6 @@ impl<'a> Encode<'a, '_> {
             },
             _ => false,
         } && !self.session.encoder_mut().is_capturing();
-        #[cfg(test)]
-        let deferred =
-            deferred && (self.rows == 1 || super::super::index::OPEN_GATHERS.get().is_some());
         query::dispatch_ordered(
             self.session.encoder_mut(),
             self.registry,

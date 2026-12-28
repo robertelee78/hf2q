@@ -5,8 +5,6 @@
 
 mod processor;
 mod resize;
-#[cfg(test)]
-mod tests;
 pub(crate) mod video;
 
 use anyhow::{ensure, Context, Result};

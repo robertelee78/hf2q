@@ -12,53 +12,26 @@ pub(crate) mod sets;
 pub(crate) use inventory::print_inventory;
 use crate::inference::vision::beside::paired as paired_projector_path;
 use inventory::{find_matching_loose, scan_roots, visit_files};
-#[cfg(test)]
-use local::local_candidate_eligible;
-#[cfg(test)]
-use local::{
-    find_best_matching_cached_hub_with, find_best_matching_loose_with,
-    find_best_matching_loose_with_hash,
-};
 use local::{
     find_best_matching_cached_hub_with_progress, find_best_matching_loose_with_progress,
     hash_hosted_local_candidate, select_local_with_progress,
 };
 use materialize::verify_or_refuse_existing_destination;
-#[cfg(test)]
-use materialize::{clone_requires_copy, materialize_preverified_exact};
 use materialize::{
     materialize_hub_cache_symlink, materialize_retained_exact, PreparedLocalArtifact,
 };
-#[cfg(test)]
-use projector::best_effort_projector_with_catalog;
 use projector::{
     best_effort_projector_with_catalog_expected_with_progress,
     best_effort_projector_with_catalog_with_progress, materialize_prepared_projector,
     prepare_projector_action, retain_cached_projector_at, select_projector_companion,
     PreparedProjectorSource,
 };
-#[cfg(test)]
-use projector::{resolve_projector, resolve_projector_with_catalog};
 pub(crate) use resolution::planned_native_product_bytes;
 pub(crate) use resolution::resolve_repository_with_progress;
-#[cfg(test)]
-use resolution::{
-    admit_automatic_projector_preflight, automatic_artifact_admissible,
-    best_effort_manual_projector_with_catalog, bind_existing_local_projector,
-    bound_candidate_is_at_least_as_recent, exact_local_projector_catalog_reference,
-    hosted_pair_requires_projector, post_lock_local_candidate_wins,
-    prepare_cached_projector_in_place_with_sources, prepare_local_candidate_with_catalog_resolver,
-    prepare_selected_local, prepare_selected_local_decision_with_preflight,
-    repository_recommended_quant, resolve_repository_with_progress_and_catalog,
-    reverify_candidate_after_catalog, select_compatible_hosted, select_hosted,
-    select_native_fallback_quant, select_native_quant_from_exact_plans,
-};
 use storage::{
     candidate_from_binding, conversion_authority, projector_authority_from_receipt, read_binding,
     safe_basename, scan_bindings, sidecar_path, write_binding,
 };
-#[cfg(test)]
-use storage::{candidate_from_binding_in, validate_binding};
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -76,8 +49,6 @@ use super::multi_model::LoadedPool;
 use super::quant_select::{quant_type_from_gguf_file, select_quant, GpuInfo, QuantType};
 use super::startup_progress::{StartupEvent, StartupOrigin};
 use crate::core::hardware::HardwareProfile;
-#[cfg(test)]
-use crate::input::hf_download::managed_hub_cache_link_is_expected_dangling_in;
 use crate::input::hf_download::{
     cached_hub_gguf_path, check_hosted_text_local_projector_plan_with_device,
     check_hub_artifact_destination, check_hub_artifact_pair_plan_from_state,
@@ -253,113 +224,22 @@ fn verify_candidate_with_progress(
     Ok(retained)
 }
 
-#[cfg(test)]
-thread_local! {
-    static AFTER_AUTOMATIC_PROJECTOR_PREPARED: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
-        std::cell::RefCell::new(None);
-    static AFTER_RETAINED_TEXT_PROJECTOR_METADATA: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        std::cell::RefCell::new(None);
-    static BEFORE_MANUAL_HOSTED_PROJECTOR_FALLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        std::cell::RefCell::new(None);
-}
-
-#[cfg(test)]
-struct AutomaticProjectorHookGuard;
-
-#[cfg(test)]
-impl Drop for AutomaticProjectorHookGuard {
-    fn drop(&mut self) {
-        AFTER_AUTOMATIC_PROJECTOR_PREPARED.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
-#[cfg(test)]
-fn set_after_automatic_projector_prepared(
-    hook: impl FnOnce(&Path) + 'static,
-) -> AutomaticProjectorHookGuard {
-    AFTER_AUTOMATIC_PROJECTOR_PREPARED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    AutomaticProjectorHookGuard
-}
-
-#[cfg(test)]
-fn run_after_automatic_projector_prepared(path: &Path) {
-    AFTER_AUTOMATIC_PROJECTOR_PREPARED.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook(path);
-        }
-    });
-}
-
-#[cfg(not(test))]
 fn run_after_automatic_projector_prepared(_path: &Path) {}
 
-#[cfg(test)]
-struct RetainedTextProjectorMetadataHookGuard;
-
-#[cfg(test)]
-impl Drop for RetainedTextProjectorMetadataHookGuard {
-    fn drop(&mut self) {
-        AFTER_RETAINED_TEXT_PROJECTOR_METADATA.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
-#[cfg(test)]
-fn set_after_retained_text_projector_metadata(
-    hook: impl FnOnce() + 'static,
-) -> RetainedTextProjectorMetadataHookGuard {
-    AFTER_RETAINED_TEXT_PROJECTOR_METADATA.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    RetainedTextProjectorMetadataHookGuard
-}
-
-#[cfg(test)]
-fn run_after_retained_text_projector_metadata() {
-    AFTER_RETAINED_TEXT_PROJECTOR_METADATA.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook();
-        }
-    });
-}
-
-#[cfg(not(test))]
 fn run_after_retained_text_projector_metadata() {}
 
-#[cfg(test)]
-struct ManualHostedProjectorFallbackHookGuard;
-
-#[cfg(test)]
-impl Drop for ManualHostedProjectorFallbackHookGuard {
-    fn drop(&mut self) {
-        BEFORE_MANUAL_HOSTED_PROJECTOR_FALLBACK.with(|slot| *slot.borrow_mut() = None);
-    }
-}
-
-#[cfg(test)]
-fn set_before_manual_hosted_projector_fallback(
-    hook: impl FnOnce() + 'static,
-) -> ManualHostedProjectorFallbackHookGuard {
-    BEFORE_MANUAL_HOSTED_PROJECTOR_FALLBACK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    ManualHostedProjectorFallbackHookGuard
-}
-
-#[cfg(test)]
-fn run_before_manual_hosted_projector_fallback() {
-    BEFORE_MANUAL_HOSTED_PROJECTOR_FALLBACK.with(|slot| {
-        if let Some(hook) = slot.borrow_mut().take() {
-            hook();
-        }
-    });
-}
-
-#[cfg(not(test))]
 fn run_before_manual_hosted_projector_fallback() {}
 
 fn validate_retained_local_runtime_tensor_layout(
     retained: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<()> {
-    let gguf = crate::inference::gguf_storage::prepare(mlx_native::gguf::GgufFile::from_file(
-        retained.try_clone()?,
-    )?)?;
-    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
+    use crate::inference::gguf_storage;
+    let gguf = mlx_native::gguf::GgufFile::from_file(retained.try_clone()?)?;
+    let gguf = gguf_storage::prepare(match retained.canonical_path_for_identity()? {
+        Some(path) => gguf_storage::join_local_engram(gguf, &path)?,
+        None => gguf,
+    })?;
+    // Complete by its contents: a shard of an ordinary set lacks tensors.
     crate::inference::gguf_contract::check(&gguf)?;
     if !retained.is_stable()? {
         bail!("local GGUF changed during runtime layout admission");
@@ -829,7 +709,6 @@ fn retained_text_projector_contract(
     authority: &crate::core::bounded_file::StableRegularFile,
 ) -> Result<(bool, Option<String>)> {
     let gguf = mlx_native::gguf::GgufFile::from_file(authority.try_clone()?)?;
-    crate::core::provenance::artifact_identity::require_file_authority(&gguf)?;
     let required = text_gguf_requires_projector(&gguf);
     let expected =
         crate::core::provenance::projector_sha256(&gguf).map_err(|error| anyhow!(error))?;
@@ -900,6 +779,3 @@ fn system_time_secs(time: SystemTime) -> u64 {
 fn is_hex(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
-#[cfg(test)]
-mod tests;

@@ -98,44 +98,6 @@ impl VerifiedQwenSourceSnapshot {
         &self.tensor_partition_manifest_sha256
     }
 
-    #[cfg(test)]
-    pub(super) fn tensor_names_for_test(&self) -> Vec<&str> {
-        self.tensors
-            .iter()
-            .map(|tensor| tensor.name.as_str())
-            .collect()
-    }
-
-    /// Copy one retained BF16/F16 payload directly into its final u16 view.
-    /// The source bytes are reread positionally and rehashed during the copy;
-    /// no whole-tensor host allocation or pathname reopen occurs.
-    #[cfg(test)]
-    pub(crate) fn read_tensor_u16(&self, name: &str, output: &mut [u16]) -> Result<()> {
-        let tensor = self
-            .tensor_record(name)
-            .ok_or_else(|| anyhow::anyhow!("source tensor {name} is absent"))?;
-        let expected_elements = usize::try_from(tensor.byte_len / 2)
-            .context("source tensor element count is not representable")?;
-        ensure!(
-            tensor.byte_len % 2 == 0 && output.len() == expected_elements,
-            "source tensor {name} destination has the wrong u16 length"
-        );
-        let mut scratch = Vec::new();
-        let mut output_offset = 0;
-        self.visit_tensor_le_bytes(name, &mut scratch, |_, bytes| {
-            for pair in bytes.chunks_exact(2) {
-                output[output_offset] = u16::from_le_bytes([pair[0], pair[1]]);
-                output_offset += 1;
-            }
-            Ok(())
-        })?;
-        ensure!(
-            output_offset == output.len(),
-            "source tensor {name} copied the wrong element count"
-        );
-        Ok(())
-    }
-
     /// Visit one retained BF16/F16 payload as bounded little-endian byte
     /// chunks while reproducing its authenticated source hash. The caller
     /// owns and reuses `scratch`; this method never allocates a whole tensor

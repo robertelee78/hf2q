@@ -5,7 +5,7 @@ use attention::{DIM, HEADS};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT;
 
 // Seven rows can change expert and vocabulary reduction order.
-pub(super) const SHORT_ROWS: usize = 6;
+pub(super) const SHORT_ROWS: usize = WRITING_ROWS;
 
 pub(super) struct Batch {
     input: MlxBuffer,
@@ -45,8 +45,6 @@ impl<'a> Encode<'a, '_> {
         // Encode layer zero while the reader gathers later layers. Join
         // before any Engram consumer or submission, including during verify.
         let lead = self.first_layer_independent();
-        #[cfg(test)]
-        let lead = lead && !DISABLE_PACKED_LEAD.get();
         let (mut selected, mut pending) = if lead {
             (&[][..], Some(prefetch))
         } else {
@@ -73,8 +71,6 @@ impl<'a> Encode<'a, '_> {
                     *first = self.submit_layer_prefix()?;
                 }
                 selected = read.wait()?;
-                #[cfg(test)]
-                PACKED_LEADS.set(PACKED_LEADS.get() + 1);
             }
             if layer + 1 == DECODE_PREFIX_LAYERS {
                 *prefix = self.submit_layer_prefix()?;
@@ -148,12 +144,26 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .packed_attention(layer, &x, lanes, phases)
             .with_context(|| format!("V4.1 joint attention at layer {layer}"))?;
-        self.steer_standard(layer, glp, coefficients.as_ref(), &y, false)?;
-        let state = self.hc_post(state, &y, &post, &comb)?;
+        let joined = self.joins_steering(layer, glp, state);
+        let state = if joined {
+            let out = self.hc_output(state)?;
+            self.hc_post_steered(layer, glp, state, &y, &post, &comb, &out, false)?;
+            out
+        } else {
+            self.steer_standard(layer, glp, coefficients.as_ref(), &y, false)?;
+            let state = self.hc_post(state, &y, &post, &comb)?;
+            self.steer_lifted(layer, glp, coefficients.as_ref(), &state, &y, &post)?;
+            state
+        };
         let (x, post, comb) = self.hc_pre(layer, "ffn", &state, attn, ffn)?;
         let y = self
             .ffn(layer, linear::ProjectionInput::new(&x), None, &mut None, glp)
             .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
+        if joined {
+            self.hc_post_steered(layer, glp, &state, &y, &post, &comb, input, true)?;
+            self.session.barrier();
+            return Ok(());
+        }
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         self.hc_post_into(&state, &y, &post, &comb, input)?;
         self.session.barrier();

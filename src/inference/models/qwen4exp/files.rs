@@ -3,6 +3,7 @@
 //! decided from the architecture, the geometry and the tensors; never from
 //! who made it, its name, its quantization label or hf2q's own metadata.
 use crate::arch::entries::qwen4exp::ENTRY;
+use crate::inference::gguf_storage;
 use crate::input::config_parser::qwen4::{LAYERS, PLE_LAYER};
 use crate::models::vit::qwen4::Projector;
 use anyhow::{bail, ensure, Context, Result};
@@ -64,17 +65,21 @@ impl std::ops::Deref for Gguf {
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self> {
         Self::new(
-            GgufFile::open(path)
-                .with_context(|| format!("{} is damaged or incomplete", path.display()))?,
+            gguf_storage::published(path)
+                .with_context(|| format!("{} cannot be opened", path.display()))?,
         )
     }
 
     /// Read an open header a second time.
     fn again(gguf: &GgufFile) -> Result<Self> {
-        Self::new(match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
+        let mut header = match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
             Some(path) => GgufFile::open(path)?,
             None => GgufFile::from_file(gguf.try_clone_shard_file(0)?)?,
-        })
+        };
+        if let Some(table) = gguf_storage::joined_table(gguf) {
+            header = header.with_detached_tensor(table, gguf_storage::ENGRAM_TENSOR)?;
+        }
+        Self::new(header)
     }
 
     fn new(header: GgufFile) -> Result<Self> {
@@ -125,6 +130,18 @@ impl Gguf {
             ty,
             scale,
         })
+    }
+
+    /// Some published models were pruned of the n-gram table and the matrices
+    /// that read it. A file that has only some of it, or that names a layer for
+    /// it, is incomplete without the rest.
+    pub fn has_table(&self) -> bool {
+        self.metadata("qwen4exp.ple.layers").is_some()
+            || self.tensor_info(super::ple::TABLE).is_some()
+            || self
+                .tensor_names()
+                .iter()
+                .any(|name| name.starts_with(&format!("blk.{PLE_LAYER}.ple_")))
     }
 
     pub fn integer(&self, key: &str) -> Option<u64> {
@@ -237,7 +254,9 @@ fn check_geometry(file: &Gguf) -> Result<()> {
         LAYERS
     );
     // A key the writer left out is settled by the tensor shapes below; a
-    // key that is present must describe the graph hf2q implements.
+    // key that is present must describe the graph hf2q implements. The number
+    // of experts and the width of the shared one come from the tensors alone,
+    // and `layout::used` reads how many of them a token uses.
     for (key, want) in [
         ("embedding_length", 2048),
         ("attention.head_count", 16),
@@ -250,10 +269,7 @@ fn check_geometry(file: &Gguf) -> Result<()> {
         ("full_attention_interval", 4),
         ("hyper_connection.count", 4),
         ("hyper_connection.low_rank", 256),
-        ("expert_count", 256),
-        ("expert_used_count", 8),
         ("expert_feed_forward_length", 512),
-        ("expert_shared_feed_forward_length", 512),
         ("ssm.conv_kernel", 4),
         ("ssm.state_size", 128),
         ("ssm.group_count", 16),
@@ -303,6 +319,8 @@ pub struct Descriptor {
     pub token_map: [u8; 32],
     /// The weights of the draft (MTP) block, when there is one.
     pub draft: Option<[u8; 32]>,
+    /// Experts per token, which the weights do not tell.
+    pub used: usize,
     pub hidden: usize,
     pub block: usize,
 }
@@ -318,6 +336,9 @@ impl Files {
     }
 
     fn new(text: Gguf) -> Result<Self> {
+        if let Some(kind) = crate::inference::gguf_contract::not_a_model(&text) {
+            bail!("{kind}");
+        }
         check_geometry(&text)?;
         let first = format!("blk.0.{}", super::layout::OUTER_NORM);
         ensure!(
@@ -330,6 +351,7 @@ impl Files {
             model_set,
             draft: has_draft(&text).then_some(model_set),
             token_map: token_map(&text)?,
+            used: super::layout::used(&text)?,
             hidden: 2048,
             block: LAYERS,
         };
@@ -341,7 +363,8 @@ impl Files {
             descriptor,
         };
         ensure!(
-            integers(&files.text, "qwen4exp.ple.layers")? == [PLE_LAYER as u64],
+            !files.text.has_table()
+                || integers(&files.text, "qwen4exp.ple.layers")? == [PLE_LAYER as u64],
             "hf2q implements Qwen4 with its n-gram table at layer {PLE_LAYER}"
         );
         super::layout::check(&files).context("this Qwen4 file cannot be used")?;

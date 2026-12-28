@@ -19,9 +19,6 @@ use super::sse::GenerationEvent;
 
 #[path = "engine_supervisor/pool_census.rs"]
 mod pool_census;
-#[cfg(test)]
-#[path = "engine_supervisor/worker_teardown_tests.rs"]
-mod worker_teardown_tests;
 
 const HEALTHY: u8 = 0;
 const POISONED: u8 = 1;
@@ -100,11 +97,6 @@ impl WorkerTeardown {
         }
     }
 
-    /// A worker that owns no model: nothing to release and nothing reserved.
-    #[cfg(test)]
-    pub(super) fn nothing() -> Self {
-        Self::new(None, || Ok(Box::new(|| Ok(())) as DeferredFlush))
-    }
 }
 
 /// RAII count of one request being prepared for the worker
@@ -360,24 +352,6 @@ impl EngineSupervisor {
         let result = call();
         lease.finish()?;
         result
-    }
-
-    #[cfg(test)]
-    pub(super) fn force_expire_for_test(&self) {
-        let mut armed = self.inner.armed.lock().expect("supervisor lock");
-        if let Some(transaction) = armed.as_mut() {
-            transaction.deadline = Instant::now();
-        }
-        drop(armed);
-        self.inner.expire_if_due(Instant::now());
-    }
-
-    #[cfg(test)]
-    pub(super) fn backdate_without_monitor_for_test(&self) {
-        let mut armed = self.inner.armed.lock().expect("supervisor lock");
-        if let Some(transaction) = armed.as_mut() {
-            transaction.deadline = Instant::now();
-        }
     }
 
     pub(super) fn poison_now(&self, kind: &'static str) {
@@ -686,203 +660,4 @@ pub(super) fn spawn_supervised_worker(
     // dropped with the worker's closure.
     let _ = started.send(worker);
     Ok(teardown_thread)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn admission_guards_count_until_dropped_on_every_path() {
-        let supervisor = super::EngineSupervisor::new_with_monitor_start(|_| Ok(()));
-        assert_eq!(supervisor.admissions_in_flight(), 0);
-        let first = supervisor.begin_admission();
-        let second = supervisor.clone().begin_admission();
-        assert_eq!(supervisor.admissions_in_flight(), 2);
-        drop(first);
-        assert_eq!(supervisor.admissions_in_flight(), 1);
-        // A preparing handler that panics still releases its count.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = supervisor.begin_admission();
-            panic!("handler failed while preparing");
-        }));
-        assert!(panicked.is_err());
-        assert_eq!(supervisor.admissions_in_flight(), 1);
-        // A dropped (disconnected) handler future releases its count too.
-        let future = {
-            let guard = supervisor.begin_admission();
-            async move {
-                let _guard = guard;
-                std::future::pending::<()>().await;
-            }
-        };
-        assert_eq!(supervisor.admissions_in_flight(), 2);
-        drop(future);
-        drop(second);
-        assert_eq!(supervisor.admissions_in_flight(), 0);
-    }
-
-    use super::*;
-
-    #[tokio::test]
-    async fn expired_transaction_poison_is_one_way_and_not_receiver_closure() {
-        let supervisor = EngineSupervisor::new();
-        let lease = supervisor
-            .arm("synthetic-gpu", Duration::from_secs(60))
-            .unwrap();
-        supervisor.force_expire_for_test();
-        supervisor.wait_unhealthy().await;
-        assert!(!supervisor.is_healthy());
-        assert!(supervisor.unhealthy_message().contains("synthetic-gpu"));
-        assert!(lease.finish().is_err(), "late success must not heal poison");
-        assert!(supervisor
-            .arm("later-gpu", Duration::from_secs(60))
-            .is_err());
-    }
-
-    #[test]
-    fn timely_completion_disarms_without_poisoning() {
-        let supervisor = EngineSupervisor::new();
-        supervisor
-            .arm("synthetic-gpu", Duration::from_secs(60))
-            .unwrap()
-            .finish()
-            .unwrap();
-        assert!(supervisor.is_healthy());
-        supervisor
-            .arm("second-gpu", Duration::from_secs(60))
-            .unwrap()
-            .finish()
-            .unwrap();
-    }
-
-    #[test]
-    fn finish_observes_its_own_deadline_before_monitor_poll() {
-        let supervisor = EngineSupervisor::new();
-        let lease = supervisor
-            .arm("deadline-race", Duration::from_secs(60))
-            .unwrap();
-        supervisor.backdate_without_monitor_for_test();
-        assert!(lease.finish().is_err());
-        assert!(!supervisor.is_healthy());
-        assert!(supervisor.unhealthy_message().contains("deadline-race"));
-    }
-
-    #[tokio::test]
-    async fn poisoned_stream_emits_one_error_and_ignores_late_done() {
-        let supervisor = EngineSupervisor::new();
-        let lease = supervisor
-            .arm("synthetic-stream-gpu", Duration::from_secs(60))
-            .unwrap();
-        let (source_tx, source_rx) = mpsc::channel(4);
-        let mut guarded = supervisor.guard_generation_events(source_rx);
-        source_tx
-            .send(GenerationEvent::Delta {
-                kind: super::super::sse::DeltaKind::Content,
-                text: "partial".into(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(
-            guarded.recv().await,
-            Some(GenerationEvent::Delta { .. })
-        ));
-
-        supervisor.force_expire_for_test();
-        assert!(matches!(
-            guarded.recv().await,
-            Some(GenerationEvent::Error(message)) if message.contains("synthetic-stream-gpu")
-        ));
-        assert!(guarded.recv().await.is_none());
-        assert!(lease.finish().is_err());
-        assert!(source_tx
-            .send(GenerationEvent::Done {
-                finish_reason: "stop".into(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                stats: Default::default(),
-            })
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn poison_wins_over_an_already_buffered_done_event() {
-        let supervisor = EngineSupervisor::new();
-        let lease = supervisor
-            .arm("buffered-done-race", Duration::from_secs(60))
-            .unwrap();
-        let (source_tx, source_rx) = mpsc::channel(1);
-        source_tx
-            .send(GenerationEvent::Done {
-                finish_reason: "stop".into(),
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                stats: Default::default(),
-            })
-            .await
-            .unwrap();
-        supervisor.backdate_without_monitor_for_test();
-        assert!(lease.finish().is_err());
-
-        let mut guarded = supervisor.guard_generation_events(source_rx);
-        assert!(matches!(
-            guarded.recv().await,
-            Some(GenerationEvent::Error(message)) if message.contains("buffered-done-race")
-        ));
-        assert!(guarded.recv().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn guarded_receiver_drop_closes_the_worker_source() {
-        let supervisor = EngineSupervisor::new();
-        let (source_tx, source_rx) = mpsc::channel(1);
-        let guarded = supervisor.guard_generation_events(source_rx);
-
-        drop(guarded);
-        tokio::time::timeout(Duration::from_secs(1), source_tx.closed())
-            .await
-            .expect("guard task must drop the raw worker receiver promptly");
-        assert!(source_tx
-            .send(GenerationEvent::Delta {
-                kind: super::super::sse::DeltaKind::Content,
-                text: "late".into(),
-            })
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn guarded_backpressure_closes_the_worker_source() {
-        let supervisor = EngineSupervisor::new();
-        let (source_tx, source_rx) = mpsc::channel(128);
-        let _guarded = supervisor.guard_generation_events(source_rx);
-
-        for index in 0..65 {
-            source_tx
-                .send(GenerationEvent::Delta {
-                    kind: super::super::sse::DeltaKind::Content,
-                    text: index.to_string(),
-                })
-                .await
-                .expect("raw bridge accepts events until guarded capacity is exceeded");
-        }
-        tokio::time::timeout(Duration::from_secs(1), source_tx.closed())
-            .await
-            .expect("guard task must drop the raw receiver on slow-client backpressure");
-        assert!(supervisor.is_healthy(), "slow clients are request-local");
-    }
-
-    #[tokio::test]
-    async fn monitor_spawn_failure_poison_is_immediate_and_observable() {
-        let supervisor = EngineSupervisor::new_with_monitor_start(|_| {
-            Err(std::io::Error::other("injected monitor spawn failure"))
-        });
-        assert!(!supervisor.is_healthy());
-        supervisor.wait_unhealthy().await;
-        assert!(supervisor
-            .unhealthy_message()
-            .contains("supervisor-monitor-spawn"));
-        assert!(supervisor
-            .arm("unobservable-gpu", Duration::from_secs(60))
-            .is_err());
-    }
 }

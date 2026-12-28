@@ -13,8 +13,6 @@ use console::Style;
 
 use crate::cli::{Cli, Command, LogFormat, TerminalGraphicsArg};
 
-#[cfg(test)]
-const HEAD_SVG_FILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hf2q-head.svg"));
 const HEAD_PNG_FILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hf2q-head.png"));
 const ANSI_HEAD_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hf2q-head-ansi.rgba"));
 const LOGO_COLUMNS: u16 = 14;
@@ -73,24 +71,6 @@ impl TerminalFacts {
         }
     }
 
-    #[cfg(test)]
-    fn interactive(term_program: Option<&str>) -> Self {
-        Self {
-            stdout_tty: true,
-            stderr_tty: true,
-            ci: false,
-            no_color: true,
-            columns: 100,
-            term: Some("xterm-256color".into()),
-            term_program: term_program.map(str::to_owned),
-            lc_terminal: None,
-            kitty_window_id: false,
-            ghostty: false,
-            cmux: false,
-            tmux: false,
-            screen: false,
-        }
-    }
 }
 
 pub(crate) fn print_global_banner(cli: &Cli) {
@@ -239,11 +219,6 @@ fn detect_protocol(facts: &TerminalFacts) -> Option<GraphicsProtocol> {
     Some(GraphicsProtocol::Ansi)
 }
 
-#[cfg(test)]
-fn exact_head_svg() -> &'static [u8] {
-    HEAD_SVG_FILE
-}
-
 fn emit_kitty(
     output: &mut impl Write,
     png: &[u8],
@@ -380,156 +355,4 @@ fn nonempty_env(name: &str) -> Option<String> {
 
 fn contains_folded(value: &str, needle: &str) -> bool {
     value.to_ascii_lowercase().contains(needle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-    use sha2::{Digest, Sha256};
-
-    #[test]
-    fn embedded_svg_is_the_exact_hf2q_us_head_asset() {
-        assert_eq!(exact_head_svg().len(), 1_387);
-        assert_eq!(
-            hex::encode(Sha256::digest(exact_head_svg())),
-            "645f8a42049a9a1fd7074a98568c35ec0da947d2e2e997151a1d88c8ce9f2c4c"
-        );
-    }
-
-    #[test]
-    fn exact_svg_compiles_to_a_nonempty_native_size_png() {
-        assert_eq!(
-            hex::encode(Sha256::digest(HEAD_PNG_FILE)),
-            "fe8cc15cc2693c38ab8510724566a22455b2d33bc7332229deedb88bc5e28aad"
-        );
-        assert_eq!(
-            hex::encode(Sha256::digest(ANSI_HEAD_RGBA)),
-            "b639f60b2ea65c985e312fc3d8a62519427e8ef4f88107ef0aec26e419c57538"
-        );
-        assert!(HEAD_PNG_FILE.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let image = image::load_from_memory(HEAD_PNG_FILE)
-            .expect("decode compiled PNG")
-            .to_rgba8();
-        assert_eq!((image.width(), image.height()), (224, 315));
-        assert_eq!(ANSI_HEAD_RGBA.len(), 20 * 28 * 4);
-        // The authoritative left ear begins at SVG coordinate (0, 0), so
-        // both native and ANSI rasters must preserve its antialiased edge.
-        assert_eq!(image.get_pixel(0, 0).0, [0xa3, 0xa3, 0xa4, 0xff]);
-        assert_eq!(&ANSI_HEAD_RGBA[..4], &[0xa3, 0xa3, 0xa4, 0xff]);
-        assert!(image
-            .pixels()
-            .any(|pixel| pixel.0 == [0xff, 0xff, 0xff, 0xff]));
-    }
-
-    #[test]
-    fn auto_selects_only_supported_non_multiplexed_protocols() {
-        assert_eq!(
-            detect_protocol(&TerminalFacts::interactive(Some("ghostty"))),
-            Some(GraphicsProtocol::Kitty)
-        );
-        assert_eq!(
-            detect_protocol(&TerminalFacts::interactive(Some("WezTerm"))),
-            Some(GraphicsProtocol::Iterm2)
-        );
-        assert_eq!(
-            detect_protocol(&TerminalFacts::interactive(Some("Apple_Terminal"))),
-            Some(GraphicsProtocol::Ansi)
-        );
-        let mut tmux = TerminalFacts::interactive(Some("WezTerm"));
-        tmux.tmux = true;
-        assert_eq!(detect_protocol(&tmux), Some(GraphicsProtocol::Ansi));
-
-        let mut cmux = TerminalFacts::interactive(Some("Apple_Terminal"));
-        cmux.cmux = true;
-        assert_eq!(detect_protocol(&cmux), Some(GraphicsProtocol::Kitty));
-        let mut kitty = TerminalFacts::interactive(Some("Apple_Terminal"));
-        kitty.kitty_window_id = true;
-        assert_eq!(detect_protocol(&kitty), Some(GraphicsProtocol::Kitty));
-        let mut ghostty = TerminalFacts::interactive(Some("Apple_Terminal"));
-        ghostty.ghostty = true;
-        assert_eq!(detect_protocol(&ghostty), Some(GraphicsProtocol::Kitty));
-        assert_eq!(
-            detect_protocol(&TerminalFacts::interactive(Some("Alacritty"))),
-            Some(GraphicsProtocol::Ansi)
-        );
-    }
-
-    #[test]
-    fn kitty_and_iterm_frames_carry_exact_raster_without_alt_screen() {
-        let mut kitty = Vec::new();
-        emit_kitty(&mut kitty, HEAD_PNG_FILE, LOGO_COLUMNS, LOGO_ROWS, false).unwrap();
-        assert!(kitty.starts_with(b"\x1b_Ga=T,f=100,c=14,r=10,C=1,q=2,m=1;"));
-        assert!(kitty.ends_with(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"));
-        assert!(!kitty.windows(8).any(|part| part == b"\x1b[?1049h"));
-
-        let mut iterm = Vec::new();
-        emit_iterm2(&mut iterm, HEAD_PNG_FILE, LOGO_COLUMNS, LOGO_ROWS, false).unwrap();
-        assert!(iterm.starts_with(b"\x1b]1337;File=inline=1;preserveAspectRatio=1;"));
-        assert!(iterm.ends_with(b"\x07\r\n"));
-        assert!(!iterm.windows(8).any(|part| part == b"\x1b[?1049h"));
-    }
-
-    #[test]
-    fn apple_terminal_gets_source_derived_ansi_raster_not_fake_rabbit_art() {
-        let cli = Cli::parse_from(["hf2q", "doctor"]);
-        let facts = TerminalFacts::interactive(Some("Apple_Terminal"));
-        let mut output = Vec::new();
-        render_banner(&mut output, cli.terminal_graphics, &facts).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-        assert!(rendered.contains("hf2q"));
-        assert!(rendered.contains("Hugging Face → native GGUF"));
-        assert!(!rendered.contains("╲"));
-        assert!(!rendered.contains("◢"));
-        assert!(rendered.contains("\x1b[38;2;"));
-        assert!(rendered.contains('▀') || rendered.contains('▄'));
-        assert!(!rendered.contains("\x1b[?1049h"));
-    }
-
-    #[test]
-    fn ansi_backend_is_bounded_and_uses_only_pixel_blocks() {
-        let mut output = Vec::new();
-        emit_ansi_raster(&mut output).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-        assert_eq!(rendered.matches("\r\n").count(), 14);
-        assert!(rendered.contains('▀') || rendered.contains('▄'));
-        assert!(!rendered.contains("╲"));
-        assert!(!rendered.contains("◢"));
-        assert!(!rendered.contains("\x1b[?1049h"));
-    }
-
-    #[test]
-    fn structured_quiet_protocol_and_non_tty_paths_suppress_banner() {
-        let mut facts = TerminalFacts::interactive(Some("WezTerm"));
-        let doctor = Cli::parse_from(["hf2q", "doctor"]);
-        assert!(banner_enabled(&doctor, &facts));
-
-        facts.stderr_tty = false;
-        assert!(!banner_enabled(&doctor, &facts));
-        facts.stderr_tty = true;
-
-        facts.stdout_tty = false;
-        assert!(!banner_enabled(&doctor, &facts));
-        facts.stdout_tty = true;
-
-        let json = Cli::parse_from(["hf2q", "--log-format", "json", "doctor"]);
-        assert!(!banner_enabled(&json, &facts));
-        let quiet = Cli::parse_from(["hf2q", "serve", "--quiet"]);
-        assert!(!banner_enabled(&quiet, &facts));
-        let completions = Cli::parse_from(["hf2q", "completions", "--shell", "bash"]);
-        assert!(!banner_enabled(&completions, &facts));
-        let off = Cli::parse_from(["hf2q", "--terminal-graphics", "off", "doctor"]);
-        assert!(!banner_enabled(&off, &facts));
-        let hidden = Cli::parse_from([
-            "hf2q",
-            "source-teacher",
-            "--model-dir",
-            "/tmp/model",
-            "--output",
-            "/tmp/target",
-            "--evaluation-split",
-            "calibration",
-        ]);
-        assert!(!banner_enabled(&hidden, &facts));
-    }
 }

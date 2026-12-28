@@ -3,6 +3,9 @@
 //! `SPACING`, so a prompt that changes near its end is not read again from
 //! far back. The compressed rows are append-only and need no copy; a point
 //! holds no decoder rows, so a full replay window must follow it.
+//! Follow-ups are short and answers are written token by token, so an append
+//! may pass a multiple with only some of the rows before it. The window still
+//! holds the others when the append begins.
 use std::sync::Arc;
 
 use super::super::{Cache, Progress, Snapshot};
@@ -13,6 +16,8 @@ pub(crate) const SPACING: usize = 2048;
 const _: () = assert!(SPACING % WINDOW == 0 && SPACING % 2 == 0);
 /// All slots' points and the saved openings. Charged by model admission.
 pub(crate) const BUDGET: usize = 1 << 30;
+/// The same where [`BUDGET`] does not fit: about 20 points and no openings.
+pub(crate) const FEW: usize = 56 << 20;
 /// Clients start every conversation with the same system prompt and tools.
 /// Points up to here are never dropped for newer ones. Four slots leave less
 /// room for the points of each.
@@ -33,6 +38,22 @@ pub(crate) struct Point {
 pub(crate) struct Capture {
     pub(crate) position: usize,
     pub(crate) windows: MlxBuffer,
+    /// Rows that the append does not contain.
+    before: Before,
+}
+
+/// The last rows before an append, up to `end` of every encoder layer's
+/// window. A point needs them if the append starts inside its window.
+#[derive(Default)]
+struct Before {
+    end: usize,
+    rows: Vec<u8>,
+}
+
+/// A point that an append no longer than the window passes.
+pub(crate) struct Passing {
+    position: usize,
+    before: Before,
 }
 
 /// The start of a conversation, which another slot can continue from any of
@@ -43,6 +64,18 @@ pub(crate) struct Opening {
     points: Vec<Point>,
     /// The append-only sections, in plan order.
     rows: Vec<Vec<u8>>,
+}
+
+impl Before {
+    fn fill(&self, windows: &mut [u8]) {
+        if self.end > 0 {
+            for (window, rows) in
+                windows.chunks_exact_mut(WINDOW_BYTES).zip(self.rows.chunks_exact(self.end))
+            {
+                window[..self.end].copy_from_slice(rows);
+            }
+        }
+    }
 }
 
 impl Opening {
@@ -73,16 +106,57 @@ impl Cache {
             return;
         };
         let start = self.position();
+        let near = self.next_point(rows).filter(|_| rows > WINDOW);
         let first = (start + WINDOW).next_multiple_of(SPACING);
-        for position in (first..=start + rows).step_by(SPACING) {
+        for position in near.into_iter().chain((first..=start + rows).step_by(SPACING)) {
+            let before = if near == Some(position) { self.before() } else { Ok(Before::default()) };
+            let Ok(before) = before else { continue };
             // Without room for a copy the prompt is read all the same.
             let shape = vec![split, WINDOW, HEAD];
             let Ok(windows) = device.alloc_buffer(split * WINDOW_BYTES, DType::BF16, shape) else {
                 break;
             };
-            self.storage.captures.push(Capture { position, windows });
+            self.storage.captures.push(Capture { position, windows, before });
         }
         self.storage.capture_split = split;
+    }
+
+    /// The next multiple of the spacing, if an append of `rows` reaches it but
+    /// starts inside the window before it.
+    fn next_point(&self, rows: usize) -> Option<usize> {
+        let start = self.position();
+        let next = (start + 1).next_multiple_of(SPACING);
+        // Going back needs a replay, which only the served graph has.
+        let kept = self.point_limit > 0 && self.identity.is_approximate();
+        (kept && next <= start + rows && next - start < WINDOW).then_some(next)
+    }
+
+    fn before(&self) -> Result<Before> {
+        let end = self.position() % WINDOW * ROW_BYTES;
+        let mut rows = Vec::new();
+        for layer in 0..self.plan().point_bytes() / WINDOW_BYTES {
+            let window = self.storage.section(Section::Window(layer), self.position())?;
+            rows.extend_from_slice(&window[..end]);
+        }
+        Ok(Before { end, rows })
+    }
+
+    /// Writing and short reads: the window holds the whole append afterwards.
+    pub(in super::super) fn prepare_passing(&mut self, rows: usize) {
+        let position = self.next_point(rows).filter(|_| rows <= WINDOW);
+        // A point is optional, also when its rows cannot be read.
+        self.passing = position
+            .and_then(|position| Some(Passing { position, before: self.before().ok()? }));
+    }
+
+    fn passed(&self, passing: Passing) -> Result<Point> {
+        let mut windows = Vec::with_capacity(self.plan().point_bytes());
+        for layer in 0..self.plan().point_bytes() / WINDOW_BYTES {
+            let window = self.storage.section(Section::Window(layer), self.position())?;
+            windows.extend_from_slice(window);
+        }
+        passing.before.fill(&mut windows);
+        Ok(Point { position: passing.position, windows: windows.into() })
     }
 
     /// Call after the append has completed on the GPU.
@@ -92,14 +166,20 @@ impl Cache {
             let Ok(windows) = capture.windows.as_logical_slice::<u16>() else {
                 continue;
             };
-            self.points.push(Point {
-                position: capture.position,
-                windows: bytemuck::cast_slice(windows).into(),
-            });
-            if self.points.len() > self.point_limit {
-                let oldest = self.points.partition_point(|p| p.position <= self.opening);
-                self.points.remove(oldest.min(self.points.len() - 1));
-            }
+            let mut windows: Vec<u8> = bytemuck::cast_slice(windows).to_vec();
+            capture.before.fill(&mut windows);
+            self.push_point(Point { position: capture.position, windows: windows.into() });
+        }
+        if let Some(Ok(point)) = self.passing.take().map(|passing| self.passed(passing)) {
+            self.push_point(point);
+        }
+    }
+
+    fn push_point(&mut self, point: Point) {
+        self.points.push(point);
+        if self.points.len() > self.point_limit {
+            let oldest = self.points.partition_point(|p| p.position <= self.opening);
+            self.points.remove(oldest.min(self.points.len() - 1));
         }
     }
 
@@ -214,6 +294,9 @@ impl Cache {
         self.poisoned = true;
         self.anchors.clear();
         self.points.clear();
+        // A cancelled prompt may have left its own.
+        self.storage.cut = None;
+        self.storage.captures.clear();
         self.storage.sections_mut(tokens.len(), true, |kind, dst| {
             if kind.append_only() {
                 return rows(kind, dst);

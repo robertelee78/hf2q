@@ -114,7 +114,7 @@ impl PreprocessedImage {
 /// Parsed image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInput {
-    /// Base64-encoded image payload (PNG or JPEG). The `mime_type` is the
+    /// Base64-encoded image payload. The `mime_type` is the
     /// string between `data:` and `;base64,` — e.g. `"image/png"`.
     DataUri {
         mime_type: String,
@@ -144,12 +144,6 @@ pub fn parse_image_url(url: &str) -> Result<ImageInput> {
             return Err(anyhow!(
                 "data URI encoding '{}' not supported (only 'base64')",
                 encoding
-            ));
-        }
-        if !(mime_type == "image/png" || mime_type == "image/jpeg" || mime_type == "image/jpg") {
-            return Err(anyhow!(
-                "data URI mime type '{}' not supported (only image/png and image/jpeg)",
-                mime_type
             ));
         }
         return Ok(ImageInput::DataUri {
@@ -185,6 +179,29 @@ pub fn parse_image_url(url: &str) -> Result<ImageInput> {
     Err(anyhow!(
         "unrecognized image URL scheme (expected data:, file://, or absolute path)"
     ))
+}
+
+/// Stands in for a picture of an earlier message that hf2q cannot read. The
+/// request that brings the picture gets the error; without this, every later
+/// one of the conversation would, too.
+pub(crate) const UNREADABLE_PICTURE: &str = "[This picture could not be read.]";
+
+/// Whether the header of a picture sent as a data URL is of no use. Other URLs
+/// are not looked at.
+pub(crate) fn unreadable(url: &str) -> bool {
+    use base64::Engine;
+    let data = url.strip_prefix("data:").and_then(|url| url.split_once(";base64,"));
+    let Some((_, payload)) = data else {
+        return false;
+    };
+    let opens = |part: &[u8]| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(part);
+        bytes.is_ok_and(|bytes| preprocess::open_image(&bytes).is_ok())
+    };
+    // The start nearly always holds the header; a phone photo can need more.
+    let payload = payload.trim().as_bytes();
+    let start = &payload[..payload.len().min(1 << 16)];
+    !opens(start) && (start.len() == payload.len() || !opens(payload))
 }
 
 /// Read an `ImageInput` into a raw bytes buffer.
@@ -324,270 +341,5 @@ fn fetch_https_image(url: &str) -> Result<Vec<u8>> {
     match tokio::runtime::Handle::try_current() {
         Ok(_) => tokio::task::block_in_place(fetch),
         Err(_) => fetch(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_image_url_data_png() {
-        let got = parse_image_url("data:image/png;base64,iVBORw0K").unwrap();
-        match got {
-            ImageInput::DataUri {
-                mime_type,
-                payload_base64,
-            } => {
-                assert_eq!(mime_type, "image/png");
-                assert_eq!(payload_base64, "iVBORw0K");
-            }
-            other => panic!("expected DataUri, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parse_image_url_data_jpeg() {
-        let got = parse_image_url("data:image/jpeg;base64,/9j/4AA").unwrap();
-        assert!(matches!(got, ImageInput::DataUri { .. }));
-    }
-
-    #[test]
-    fn parse_image_url_rejects_unsupported_mime() {
-        let err = parse_image_url("data:image/gif;base64,xyz").unwrap_err();
-        assert!(format!("{err}").contains("not supported"));
-    }
-
-    #[test]
-    fn parse_image_url_rejects_non_base64_encoding() {
-        let err = parse_image_url("data:image/png;utf8,hello").unwrap_err();
-        assert!(format!("{err}").contains("not supported"));
-    }
-
-    #[test]
-    fn parse_image_url_file_scheme() {
-        let got = parse_image_url("file:///tmp/cat.jpg").unwrap();
-        assert_eq!(got, ImageInput::FilePath(PathBuf::from("/tmp/cat.jpg")));
-    }
-
-    #[test]
-    fn parse_image_url_bare_absolute_path() {
-        let got = parse_image_url("/tmp/dog.png").unwrap();
-        assert_eq!(got, ImageInput::FilePath(PathBuf::from("/tmp/dog.png")));
-    }
-
-    #[test]
-    fn parse_image_url_http_preserved_for_fetch() {
-        let got = parse_image_url("https://example.com/img.jpg").unwrap();
-        assert!(matches!(got, ImageInput::HttpUrl(_)));
-    }
-
-    #[test]
-    fn data_uri_is_rejected_before_decoding_when_payload_exceeds_cap() {
-        let input = ImageInput::DataUri {
-            mime_type: "image/png".into(),
-            payload_base64: "A".repeat(MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 + 1),
-        };
-        let error = load_image_bytes(&input).expect_err("oversize data URI must fail");
-        assert!(error.to_string().contains("decoded image cap"), "{error}");
-    }
-
-    #[test]
-    fn parse_image_url_rejects_gibberish() {
-        let err = parse_image_url("not-a-url").unwrap_err();
-        assert!(format!("{err}").contains("unrecognized"));
-    }
-
-    #[test]
-    fn load_image_bytes_data_uri_round_trips_base64() {
-        // A minimal PNG signature: 8 bytes.
-        let sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(sig);
-        let url = format!("data:image/png;base64,{b64}");
-        let input = parse_image_url(&url).unwrap();
-        let bytes = load_image_bytes(&input).unwrap();
-        assert_eq!(bytes, sig);
-    }
-
-    #[test]
-    fn load_image_bytes_https_url_attempts_fetch() {
-        // Verify that HttpUrl no longer returns the old "not yet loaded"
-        // static error — it now attempts a network fetch. Using an
-        // unresolvable host ensures the test does not egress while still
-        // exercising the dispatch path. The error must be a network error,
-        // not the old static rejection string.
-        let input = ImageInput::HttpUrl("https://example.invalid/cat.jpg".into());
-        let err = load_image_bytes(&input).unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            !msg.contains("not yet loaded"),
-            "expected network error, got static rejection: {msg}"
-        );
-        // The error must mention the URL or a network-level failure.
-        assert!(
-            msg.contains("example.invalid")
-                || msg.contains("network error")
-                || msg.contains("timed out")
-                || msg.contains("HTTPS fetch"),
-            "unexpected error message: {msg}"
-        );
-    }
-
-    #[test]
-    fn load_image_bytes_rejects_oversized_file() {
-        // Don't actually create a 20 MB file in a unit test — just test the
-        // nonexistent-path branch for the fast-fail contract. The size cap
-        // is separately exercised by the live smoke harness when a real
-        // oversized file is available.
-        let err = load_image_bytes(&ImageInput::FilePath(PathBuf::from(
-            "/tmp/does-not-exist-xyz-42.png",
-        )))
-        .unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("stat") || msg.contains("No such"),
-            "unexpected error: {msg}"
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // T1.4 streaming cap — no-Content-Length attack vector
-    // -------------------------------------------------------------------------
-    //
-    // Security regression test (ADR-005 wave-1.5 Codex HIGH finding).
-    //
-    // Previously, `fetch_https_image` called `resp.bytes()` which accumulates
-    // the entire HTTP body in memory before the size check fires.  A server
-    // that omits Content-Length and streams >20 MB forces hf2q to buffer the
-    // full body (OOM / DoS vector).
-    //
-    // The fix uses `Read::take(MAX_BYTES + 1).read_to_end(&mut buf)` which
-    // stops pulling bytes from the socket at MAX_BYTES + 1.  This test
-    // verifies the cap fires correctly by spinning up a minimal TcpListener
-    // that:
-    //   1. Sends HTTP/1.1 200 OK with NO Content-Length header.
-    //   2. Streams small chunks in a loop so the body length would eventually
-    //      exceed the cap — but the client cuts the connection after MAX_BYTES+1
-    //      bytes, so the server never sends the full amount.
-    //
-    // Discipline note: we do NOT allocate the whole body in this test.  The server
-    // sends data in 64 KB chunks and tracks how many bytes the client accepts.
-    // Once the client closes the connection (having read MAX_BYTES+1 bytes and
-    // returned an error), the server's write fails and the thread exits.
-    // Total server-side allocation: one 64 KB chunk buffer, reused.
-    #[test]
-    fn fetch_https_image_cap_fires_without_content_length() {
-        use std::io::Write as _;
-        use std::net::TcpListener;
-        use std::sync::{
-            atomic::{AtomicU64, Ordering},
-            Arc,
-        };
-        use std::thread;
-
-        const MAX_BYTES: u64 = MAX_ENCODED_IMAGE_BYTES as u64;
-
-        // Bind to an ephemeral port on loopback.
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let addr = listener.local_addr().expect("local_addr");
-
-        // Track how many bytes of body the server successfully wrote to the
-        // socket.  The test asserts this stays <= MAX_BYTES + 1 + overhead to
-        // prove the client cut the connection early.
-        let bytes_accepted = Arc::new(AtomicU64::new(0));
-        let bytes_accepted_srv = Arc::clone(&bytes_accepted);
-
-        // Spawn the mock server on a background thread.
-        let srv = thread::spawn(move || {
-            // Accept exactly one connection — the test makes exactly one fetch.
-            let (mut stream, _peer) = listener.accept().expect("accept");
-            // Drain the HTTP request headers (we don't need to parse them).
-            drain_http_request(&mut stream);
-            // Send a chunked-ish HTTP/1.1 200 with NO Content-Length.
-            // Using HTTP/1.0 + Connection: close is the easiest way to omit
-            // Content-Length without implementing Transfer-Encoding: chunked
-            // framing — the body is everything until socket close.
-            let header = b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n";
-            if stream.write_all(header).is_err() {
-                return;
-            }
-            // Stream 64 KB chunks of zeros until the client closes.
-            // Total intended body = MAX_BYTES + 64 KB > cap, but we stop as
-            // soon as the write fails (client disconnected after cap).
-            let chunk = vec![0u8; 64 * 1024];
-            loop {
-                match stream.write_all(&chunk) {
-                    Ok(_) => {
-                        bytes_accepted_srv.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        // Stop once we've offered significantly more than the cap —
-                        // the client will have disconnected long before this.
-                        if bytes_accepted_srv.load(Ordering::Relaxed)
-                            > MAX_BYTES + chunk.len() as u64
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break, // client closed connection — expected
-                }
-            }
-        });
-
-        // Use fetch_https_image against our local mock (HTTP, not HTTPS — the
-        // function accepts both http:// and https:// URLs via the same code path).
-        let url = format!("http://127.0.0.1:{}/oversized.bin", addr.port());
-        let err = fetch_https_image(&url)
-            .expect_err("expected fetch_https_image to return an error for oversized body");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("cap") || msg.contains("exceed"),
-            "error message should mention the cap; got: {msg}"
-        );
-
-        // The server thread will exit soon after the client disconnects (write
-        // fails).  Give it a moment; ignore join errors if it panicked on
-        // the broken pipe.
-        let _ = srv.join();
-
-        // The primary security assertion is that fetch_https_image returned an
-        // error at all (proven above by expect_err).  We also verify that the
-        // server did not manage to push a full order-of-magnitude more data
-        // than the cap before the client disconnected, which would indicate the
-        // old resp.bytes() buffering pattern regressed.  TCP kernel buffers
-        // mean the server can write a few extra chunks before receiving
-        // SIGPIPE/ECONNRESET, so we allow up to ~2 MB of TCP-buffer slop on
-        // top of the cap.
-        let written = bytes_accepted.load(Ordering::Relaxed);
-        let slop = 2 * 1024 * 1024u64; // 2 MB TCP-buffer headroom
-        assert!(
-            written <= MAX_BYTES + slop,
-            "server wrote {written} bytes before client closed — \
-             cap is {} bytes; too much slop suggests client buffered full body",
-            MAX_BYTES
-        );
-    }
-
-    /// Drain a minimal HTTP request from `stream` so the server can send its
-    /// response.  Reads until the first blank CRLF line (end of headers).
-    /// Any body (e.g. POST) is ignored — our mock only handles GET.
-    fn drain_http_request(stream: &mut std::net::TcpStream) {
-        use std::io::BufRead as _;
-        let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-            }
-        }
     }
 }

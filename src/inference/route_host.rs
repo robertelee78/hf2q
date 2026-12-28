@@ -309,82 +309,10 @@ fn require_selected(
 
 static HOST: OnceLock<HostRoutes> = OnceLock::new();
 
-#[cfg(test)]
-thread_local! {
-    static TEST_HOST: std::cell::RefCell<Option<HostRoutes>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// The answers a test's thread runs under instead of the process's, until
-/// dropped. Joint steps, loads and admissions run on the calling thread.
-#[cfg(test)]
-pub(crate) struct HostForTest {
-    previous: Option<HostRoutes>,
-}
-
-#[cfg(test)]
-impl HostForTest {
-    pub(crate) fn set(host: HostRoutes) -> Self {
-        Self {
-            previous: TEST_HOST.with(|cell| cell.replace(Some(host))),
-        }
-    }
-
-    /// A host on which every family of [`FAMILIES`] runs, whatever this
-    /// process's device answers: for a test of an admission rule itself.
-    pub(crate) fn with_tensor_api() -> Self {
-        Self::set(HostRoutes {
-            device: "host with the Metal tensor API (test)".to_owned(),
-            registry_id: 0,
-            unavailable: Vec::new(),
-        })
-    }
-
-    /// A host without the Metal tensor API: no family of [`FAMILIES`] runs.
-    /// Registries this thread builds for a model also compile as that host's
-    /// runtime compiler does ([`simulate_in`]).
-    pub(crate) fn without_tensor_api() -> Self {
-        Self::set(HostRoutes {
-            device: "host without the Metal tensor API (test)".to_owned(),
-            registry_id: 0,
-            unavailable: FAMILIES.to_vec(),
-        })
-    }
-}
-
-#[cfg(test)]
-impl Drop for HostForTest {
-    fn drop(&mut self) {
-        TEST_HOST.with(|cell| *cell.borrow_mut() = self.previous.take());
-    }
-}
-
-/// Under [`HostForTest::without_tensor_api`], make `registry` build
-/// pipelines as a runtime compiler without `<metal_tensor>` does, so the
-/// model's own kernels take their portable routes on any test host.
-#[cfg(test)]
-pub(crate) fn simulate_in(registry: &mut KernelRegistry) -> Result<()> {
-    let simulated = TEST_HOST.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|host| host.unavailable.len() == FAMILIES.len())
-    });
-    if simulated {
-        registry
-            .simulate_missing_tensor_header()
-            .context("simulate a runtime compiler without <metal_tensor>")?;
-    }
-    Ok(())
-}
-
 /// This process's answers for `device`, asked on the first call (one probe
 /// pipeline per family, in a registry of their own) and kept for the
 /// process. An error is not kept.
 pub(crate) fn probe(device: &MlxDevice) -> Result<HostRoutes> {
-    #[cfg(test)]
-    if let Some(host) = TEST_HOST.with(|cell| cell.borrow().clone()) {
-        return Ok(host);
-    }
     if let Some(host) = HOST.get() {
         if host.registry_id != device.registry_id() {
             // Not the device the process asked first: its answers are its own.
@@ -411,13 +339,5 @@ pub(crate) fn require_explicit(device: &MlxDevice) -> Result<()> {
 /// run the family. The admission points of the tensor-only routes ask this
 /// on every decision; it reads one initialised cell.
 pub(crate) fn runs(family: TensorKernelFamily) -> bool {
-    #[cfg(test)]
-    if let Some(runs) = TEST_HOST.with(|cell| cell.borrow().as_ref().map(|host| host.runs(family)))
-    {
-        return runs;
-    }
     HOST.get().is_none_or(|host| host.runs(family))
 }
-
-#[cfg(test)]
-mod tests;

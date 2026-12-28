@@ -59,6 +59,9 @@ impl<'a> Encode<'a, '_> {
         self.sweep_ffn(layer, inputs, |graph, i, y| {
             let order = lanes[i].order;
             let (_, post, comb) = mixes(i);
+            if graph.joins_steering(layer, glp, state(order)) {
+                return graph.hc_post_steered(layer, glp, mid(order), y, post, comb, state(order), true);
+            }
             graph.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, y)?;
             graph.hc_post_into(mid(order), y, post, comb, state(order))?;
             if glp.is_none() {

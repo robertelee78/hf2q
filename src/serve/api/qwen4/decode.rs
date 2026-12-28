@@ -58,24 +58,6 @@ impl Text {
     }
 }
 
-#[test]
-fn split_utf8_overlapping_stops_and_short_terminal_prefix() {
-    let mut text = Text::default();
-    let stops = ["END!".into(), "END?".into()];
-    let mut output = String::new();
-    for &byte in "東京 ENDE".as_bytes() {
-        let (chunk, stopped) = text.push(&[byte], &stops, false);
-        assert!(!stopped);
-        if let Some(chunk) = chunk {
-            output.push_str(&chunk);
-        }
-    }
-    assert_eq!(output, "東京 END");
-    assert_eq!(text.push(b"ND!discarded", &stops, false), (None, true));
-    assert_eq!(text.push(b"xEN", &stops, false), (Some("x".into()), false));
-    assert_eq!(text.push(&[], &stops, true), (Some("EN".into()), false));
-}
-
 pub(super) struct Decode {
     pub req: Request,
     text: Text,

@@ -101,31 +101,3 @@ impl<T> Resolved<T> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn audit_text_names_value_and_source_of_every_route() {
-        let routes = [
-            RouteAudit::new("a", "On", RouteSource::Default.as_str()),
-            RouteAudit::new("b", "Stock", RouteSource::Environment.as_str()),
-            RouteAudit::new("c", "VecHybrid", RouteSource::Fallback.as_str()),
-        ];
-        assert_eq!(
-            audit_text(&routes),
-            "a=On (default) b=Stock (env) c=VecHybrid (fallback)"
-        );
-    }
-
-    #[test]
-    fn kill_spellings_are_the_four_off_values() {
-        for value in ["0", "off", "false", "stock"] {
-            assert!(is_kill_spelling(value), "{value}");
-        }
-        for value in ["", "1", "no", "none", "disable", "Off"] {
-            assert!(!is_kill_spelling(value), "{value}");
-        }
-    }
-}

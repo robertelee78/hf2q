@@ -627,7 +627,3 @@ pub fn validate_graft_for_model(
     }
     Ok(bank)
 }
-
-#[cfg(test)]
-#[path = "compatibility_tests.rs"]
-mod tests;

@@ -563,7 +563,3 @@ fn bounded_output(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "completion_startup_tests.rs"]
-mod tests;

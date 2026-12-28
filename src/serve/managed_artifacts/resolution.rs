@@ -326,24 +326,6 @@ pub(super) fn resolve_repository_operand_with_sources(
     )
 }
 
-#[cfg(test)]
-pub(super) fn resolve_repository_with_progress_and_catalog(
-    spec: &RepositoryModelSpec,
-    explicit_output: Option<&Path>,
-    model_dirs: &[PathBuf],
-    cache: &mut ModelCache,
-    hardware: &HardwareProfile,
-    prepare_projector: bool,
-    configured_quant: Option<&str>,
-    progress: &mut StartupProgress<'_>,
-    resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
-) -> Result<ResolvedRepositoryArtifact> {
-    resolve_repository_core_with_sources(
-        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
-        configured_quant, progress, resolve_catalog, sets::catalog::prepare,
-    )
-}
-
 fn resolve_repository_core_with_sources(
     spec: &RepositoryModelSpec,
     explicit_output: Option<&Path>,
@@ -490,17 +472,26 @@ fn resolve_repository_core_with_sources(
     let set_named = |filename: &str| sets.iter().find(|set| set.members[0].filename == filename);
     let mut too_large = false;
     let choices = sets.iter().map(|set| set.as_choice()).collect::<Result<Vec<_>>>()?;
-    // A set may hold a table that stays on the SSD. Its file size decides if it
-    // fits; if not, its headers say what it keeps in memory.
+    // A model may hold a table that stays on the SSD. Its file size decides if
+    // it fits; if not, its headers say what it keeps in memory.
     let fits_now = |bytes| {
         automatic_artifact_admissible(bytes, hardware.available_memory_bytes, pool_budget_bytes)
     };
     let mut probed = std::collections::BTreeMap::new();
-    let large = choices.iter().filter(|set| !fits_now(set.bytes)).collect::<Vec<_>>();
+    let files = catalog.artifacts.iter().filter(|artifact| {
+        spec.requested_selector().is_none() && artifact.selectable && artifact.role == "text_model"
+    });
+    let large = files.chain(&choices).filter(|model| !fits_now(model.bytes)).collect::<Vec<_>>();
     for batch in large.chunks(16) {
         std::thread::scope(|scope| {
             let probes = batch.iter().map(|artifact| {
-                scope.spawn(|| Some((artifact.filename.clone(), set_named(&artifact.filename)?.probe().ok()?)))
+                scope.spawn(|| {
+                    let header = match set_named(&artifact.filename) {
+                        Some(set) => set.probe(),
+                        None => validate_hub_gguf_header_compatibility(artifact),
+                    };
+                    Some((artifact.filename.clone(), header.ok()?))
+                })
             }).collect::<Vec<_>>();
             probed.extend(probes.into_iter().filter_map(|probe| probe.join().expect("header probe")));
         });
@@ -553,11 +544,11 @@ fn resolve_repository_core_with_sources(
             let probes = batch.iter().map(|artifact| {
                 scope.spawn(|| match (&artifact.quant_hint, set_named(&artifact.filename)) {
                     (Some(_), _) => None,
-                    (None, Some(set)) => Some(match probed.get(&artifact.filename) {
-                        Some(known) => Ok(known.clone()),
-                        None => set.probe(),
+                    (None, set) => Some(match (probed.get(&artifact.filename), set) {
+                        (Some(known), _) => Ok(known.clone()),
+                        (None, Some(set)) => set.probe(),
+                        (None, None) => validate_hub_gguf_header_compatibility(artifact),
                     }),
-                    (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)),
                 })
             }).collect::<Vec<_>>();
             headers.extend(probes.into_iter().map(|probe| probe.join().expect("header probe")));
@@ -1438,33 +1429,6 @@ pub(super) fn select_native_quant_from_exact_plans(
     )
 }
 
-#[cfg(test)]
-pub(super) fn admit_automatic_projector_preflight(
-    projector_plan: Result<Option<(HubGgufArtifact, PathBuf)>>,
-    pair_preflight: impl FnOnce(Option<&(HubGgufArtifact, PathBuf)>) -> Result<()>,
-    text_preflight: impl FnOnce() -> Result<()>,
-    warnings: &mut Vec<String>,
-) -> Result<bool> {
-    let projector_plan = match projector_plan {
-        Ok(plan) => plan,
-        Err(error) => {
-            warnings.push(format!(
-                "automatic mmproj planning failed; serving text-only: {error}"
-            ));
-            text_preflight()?;
-            return Ok(true);
-        }
-    };
-    if let Err(error) = pair_preflight(projector_plan.as_ref()) {
-        warnings.push(format!(
-            "automatic text/mmproj pair preflight failed; serving text-only: {error}"
-        ));
-        text_preflight()?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn planned_hosted_projector(
     text: &HubGgufArtifact,
     text_destination: &Path,
@@ -1887,35 +1851,6 @@ pub(super) fn repository_recommended_quant(
     }
 }
 
-#[cfg(test)]
-pub(super) fn select_native_fallback_quant(
-    exact: Option<QuantType>,
-    recommended: QuantType,
-    output_upper_bound_bytes: Option<u64>,
-    available_memory_bytes: u64,
-    pool_budget_bytes: u64,
-) -> Result<QuantType> {
-    if let Some(exact) = exact {
-        return Ok(exact);
-    }
-    let Some(output_upper_bound_bytes) = output_upper_bound_bytes else {
-        bail!(
-            "cannot establish a bounded native output plan for automatic conversion; request an exact repo:QUANT to override automatic admission"
-        );
-    };
-    if automatic_artifact_admissible(
-        output_upper_bound_bytes,
-        available_memory_bytes,
-        pool_budget_bytes,
-    ) {
-        Ok(recommended)
-    } else {
-        bail!(
-            "the conservative native output bound has insufficient runtime headroom; request an exact repo:QUANT only after confirming it fits"
-        );
-    }
-}
-
 /// Bound every artifact produced by one native conversion before transferring
 /// source weights. A paired multimodal conversion writes a quantized text
 /// model plus an F16 projector; the exact source-byte total is a conservative
@@ -2206,16 +2141,6 @@ fn prepare_selected_local_decision(
         warnings,
         |_, _, _, _, _, _| Ok(()),
     )
-}
-
-#[cfg(test)]
-pub(super) fn prepare_selected_local(
-    candidate: Candidate,
-    explicit_output: Option<&Path>,
-    warnings: &mut Vec<String>,
-) -> Result<Candidate> {
-    prepare_selected_local_decision(candidate, explicit_output, warnings)
-        .map(|(candidate, _)| candidate)
 }
 
 pub(super) fn prepare_selected_local_decision_with_preflight(

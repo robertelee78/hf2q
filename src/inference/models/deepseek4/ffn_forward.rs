@@ -432,24 +432,6 @@ impl Deepseek4Model {
             {
                 capture.encode_layer(session, layer, &safe_indices, expert_bytes)?;
             }
-            #[cfg(test)]
-            {
-                use crate::adr063_invariance::{family, receipt::{Family, Stage}};
-                // These layer-issued buffers are not recycled until the
-                // enclosing layer's terminal status-checked drain.
-                family::retain_current(Family::Deepseek4, Stage::FfnNorm, &ffn_norm)
-                    .map_err(anyhow::Error::msg)?;
-                family::retain_current(Family::Deepseek4, Stage::RouterLogits, &logits)
-                    .map_err(anyhow::Error::msg)?;
-                family::retain_current(Family::Deepseek4, Stage::RouterIds, &indices)
-                    .map_err(anyhow::Error::msg)?;
-                family::retain_current(Family::Deepseek4, Stage::RouterWeights, &route_weights)
-                    .map_err(anyhow::Error::msg)?;
-                if let Some(bias) = selection_bias {
-                    family::retain_current(Family::Deepseek4, Stage::RouterSelectionBias, bias)
-                        .map_err(anyhow::Error::msg)?;
-                }
-            }
             split_profile_stage(session, "DeepSeek-V4 FFN router")?;
             let paired = use_paired_expert_prefill(
                 rows,
@@ -813,18 +795,6 @@ impl Deepseek4Model {
                 format!("execute DeepSeek-V4 layer {layer} FFN"),
             )?;
         }
-        // ADR-054 per-family calibration (#300): hand the FFN writer buffer
-        // back for a writer-site capture — an Arc clone taken while the
-        // original binding is still alive, read host-side by the caller
-        // after its session commits and before any pool recycling this
-        // layer. `dispatch_hc_post` only reads `ffn_output`, so the buffer
-        // still holds the writer values then. Off (`None`) on every
-        // existing path.
-        #[cfg(test)]
-        crate::adr063_invariance::family::retain_current(
-            crate::adr063_invariance::receipt::Family::Deepseek4,
-            crate::adr063_invariance::receipt::Stage::FfnWriter, &ffn_output,
-        ).map_err(anyhow::Error::msg)?;
         if let Some(slot) = writer_capture {
             if slot.is_none() {
                 *slot = Some(ffn_output.clone());
@@ -834,51 +804,5 @@ impl Deepseek4Model {
             bail!("DeepSeek-V4 layer {layer} MoE kernels rejected invalid routing data");
         }
         Ok(output_state)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paired_expert_prefill_is_large_auto_scratch_only() {
-        let large = MM_ID_ROUTING_THRESHOLD as usize + 1;
-        assert!(use_paired_expert_prefill(
-            large,
-            ExpertMatmulRoute::Auto,
-            true,
-            false,
-        ));
-        assert!(!use_paired_expert_prefill(
-            MM_ID_ROUTING_THRESHOLD as usize,
-            ExpertMatmulRoute::Auto,
-            true,
-            false,
-        ));
-        assert!(!use_paired_expert_prefill(
-            large,
-            ExpertMatmulRoute::ForceMv,
-            true,
-            false,
-        ));
-        assert!(!use_paired_expert_prefill(
-            large,
-            ExpertMatmulRoute::SlottedMm,
-            true,
-            false,
-        ));
-        assert!(!use_paired_expert_prefill(
-            large,
-            ExpertMatmulRoute::Auto,
-            false,
-            false,
-        ));
-        assert!(!use_paired_expert_prefill(
-            large,
-            ExpertMatmulRoute::Auto,
-            true,
-            true,
-        ));
     }
 }

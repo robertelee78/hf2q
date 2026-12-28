@@ -1,11 +1,6 @@
 //! Independent five-row proposal graphs, not a wider numerical schedule.
 use super::*;
 
-#[cfg(test)]
-thread_local! {
-    pub(in super::super) static FAIL_AFTER_SUBMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 impl Draft {
     pub(crate) fn predict_cohort(
         &self,
@@ -27,8 +22,6 @@ impl Draft {
             && matches!(self.shape, DeepSeek41Shape::Dspark)
             && model.ctx.device().name() == "Apple M5 Ultra"
             && super::super::super::submission::retained_reference_pipeline_enabled();
-        #[cfg(test)]
-        let pipeline = pipeline && !trace::capturing();
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
                 if let Some(token) = first {
@@ -103,8 +96,6 @@ impl Draft {
                 remaining -= 1;
                 if remaining != 0 {
                     *free.next().expect("reserved proposal tail") = graph.submit_layer_prefix()?;
-                    #[cfg(test)]
-                    ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
                 }
                 outputs[slot] = Some((invalid, block));
             }

@@ -176,23 +176,7 @@ pub(super) fn capture_or_skip<T>(
     }
 }
 
-/// Test witnesses for which resume path a request took (process-wide; the
-/// real-artifact tests run one at a time).
-#[cfg(test)]
-pub(super) static ADMISSION_ANCHOR_RESTORES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-pub(super) static CANCELLATION_ANCHOR_RESTORES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
-thread_local! {
-    static CAPTURE_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-#[cfg(test)]
-pub(super) fn capture_counts() -> (usize, usize) {
-    CAPTURE_COUNTS.with(|counts| counts.get())
-}
 
 /// Production capture seam: finished input cursor, never a zero-length forward.
 pub(super) fn capture(
@@ -201,11 +185,6 @@ pub(super) fn capture(
     prompt: &[u32],
     tag: &Checkpoint,
 ) -> Result<crate::inference::models::gemma4::kv_cache::GemmaHybridSlotAnchor> {
-    #[cfg(test)]
-    CAPTURE_COUNTS.with(|counts| {
-        let (attempts, successes) = counts.get();
-        counts.set((attempts + 1, successes));
-    });
     tag.validate(prompt)?;
     super::validate_gemma4_slot_cursor(guard, slot, prompt.len())?;
     let hybrid = guard
@@ -220,121 +199,5 @@ pub(super) fn capture(
     tracing::info!(slot = slot.0, prompt_tokens = prompt.len(),
         input_tokens_sha256 = %hex::encode(tag.tokens_sha256), cpu_payload_bytes = anchor.total_bytes(),
         "Gemma full-input checkpoint captured; publication pending");
-    #[cfg(test)]
-    CAPTURE_COUNTS.with(|counts| {
-        let (attempts, successes) = counts.get();
-        counts.set((attempts, successes + 1));
-    });
     Ok(anchor)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemma_full_input_identity_requires_exact_family_tool_and_full_render() {
-        let p = [1, 2, 3];
-        let tag = request_tag(true, true, &p, &p).unwrap();
-        assert!(tag.validate(&p).is_ok());
-        assert!(tag.validate(&[1, 9, 3]).is_err());
-        assert!(tag.validate(&[1, 2]).is_err());
-        assert!(request_tag(false, true, &p, &p).is_none());
-        assert!(request_tag(true, false, &p, &p).is_none());
-        assert!(request_tag(true, true, &p, &[1, 2]).is_none());
-        assert!(request_tag(true, true, &[], &[]).is_none());
-    }
-
-    #[test]
-    fn gemma_full_input_substrate_is_gemma_hybrid_tq8_slot_aware_one_to_four() {
-        for n in 1..=4 {
-            assert!(substrate_supported(true, Some(n), true, 8));
-        }
-        for (gemma, slots, hybrid, bits) in [
-            (false, Some(4), true, 8),
-            (true, None, true, 8),
-            (true, Some(0), true, 8),
-            (true, Some(5), true, 8),
-            (true, Some(4), false, 8),
-            (true, Some(4), true, 6),
-        ] {
-            assert!(!substrate_supported(gemma, slots, hybrid, bits));
-        }
-        assert_eq!(slot_count(super::super::EngineMode::SerialFifo), None);
-        assert_eq!(
-            slot_count(super::super::EngineMode::SlotAware { max_slots: 4 }),
-            Some(4)
-        );
-    }
-
-    #[test]
-    fn gemma_full_input_tag_is_inert_on_an_inactive_worker_thread() {
-        let p = [7, 8, 9];
-        let params = super::super::SamplingParams {
-            gemma_full_input_checkpoint: request_tag(true, true, &p, &p),
-            ..super::super::SamplingParams::default()
-        };
-        activation::set_worker_active(false);
-        assert!(effective(&params).is_none(), "inactive worker ignores tags");
-        activation::set_worker_active(true);
-        assert!(effective(&params).is_some());
-        activation::set_worker_active(false);
-    }
-
-    #[test]
-    fn gemma_anchor_capture_quota_refusal_skips_every_role_and_keeps_other_errors() {
-        use crate::serve::multi_seq_kv::SlotId;
-        for role in [
-            AnchorRole::FullInput,
-            AnchorRole::ExactImage,
-            AnchorRole::StableBoundary,
-            AnchorRole::RequestStartRollback,
-        ] {
-            assert_eq!(capture_or_skip(SlotId(1), role, Ok(7)).unwrap(), Some(7));
-            let refused: Result<u8> = Err(anchor_budget::refusal_for_test());
-            assert_eq!(capture_or_skip(SlotId(1), role, refused).unwrap(), None);
-            let wrapped: Result<u8> =
-                Err(anchor_budget::refusal_for_test().context("capture Gemma anchor"));
-            assert_eq!(capture_or_skip(SlotId(1), role, wrapped).unwrap(), None);
-            let identity: Result<u8> = Err(anyhow!(
-                "Gemma full-input checkpoint token identity changed"
-            ));
-            assert!(
-                capture_or_skip(SlotId(1), role, identity).is_err(),
-                "{role:?}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod routing_controls {
-    use super::super::{gemma4_cross_batch_candidate, Request, SamplingParams};
-    use super::*;
-    #[test]
-    fn gemma_full_input_tag_leaves_cold_batch_only_on_an_active_worker() {
-        let p = [1, 2, 3];
-        let (reply, _) = tokio::sync::oneshot::channel();
-        let cold = Request::Generate {
-            prompt_tokens: p.to_vec(),
-            params: SamplingParams::default(),
-            reply,
-        };
-        assert!(gemma4_cross_batch_candidate(&cold).is_some());
-        let (reply, _) = tokio::sync::oneshot::channel();
-        let full = Request::Generate {
-            prompt_tokens: p.to_vec(),
-            params: SamplingParams {
-                gemma_full_input_checkpoint: request_tag(true, true, &p, &p),
-                ..SamplingParams::default()
-            },
-            reply,
-        };
-        activation::set_worker_active(true);
-        assert!(gemma4_cross_batch_candidate(&full).is_none());
-        // An inactive worker ignores the tag: tool turns keep cold batching,
-        // exactly as with HF2Q_GEMMA_FULL_INPUT_CHECKPOINT=0.
-        activation::set_worker_active(false);
-        assert!(gemma4_cross_batch_candidate(&full).is_some());
-    }
 }

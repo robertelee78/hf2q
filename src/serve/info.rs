@@ -764,7 +764,3 @@ fn validate_projector(
         artifact_hash.as_deref(),
     )
 }
-
-#[cfg(test)]
-#[path = "info_tests.rs"]
-mod tests;

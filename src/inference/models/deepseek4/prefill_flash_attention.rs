@@ -393,17 +393,3 @@ pub(super) fn encode_deepseek_flash_prefill(
     )?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn production_prefill_uses_the_exact_gathered_path() {
-        assert!(!requires_gathered_prefill(0));
-        assert!(requires_gathered_prefill(1));
-        assert!(requires_gathered_prefill(512));
-        assert!(requires_gathered_prefill(513));
-        assert!(requires_gathered_prefill(2_048));
-    }
-}

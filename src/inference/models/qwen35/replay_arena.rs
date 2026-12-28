@@ -47,19 +47,11 @@ pub(crate) const QWEN_VERIFY_REPLAY_REUSE_ENV: &str = "HF2Q_QWEN_VERIFY_REPLAY_R
 
 thread_local! {
     static RETAINED: RefCell<Option<MlxBuffer>> = const { RefCell::new(None) };
-    #[cfg(test)]
-    static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    #[cfg(test)]
-    static FRESH_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether this model's resolved routes retain the replay storage.
 pub(crate) fn enabled() -> bool {
     const SWITCH: route_profile::Switch = route_profile::switch(QWEN_VERIFY_REPLAY_REUSE_ENV);
-    #[cfg(test)]
-    if let Some(forced) = TEST_OVERRIDE.get() {
-        return forced;
-    }
     route_profile::is_one(SWITCH)
 }
 
@@ -81,8 +73,6 @@ impl ReplayArena {
                 return Ok(Self { buffer, retain });
             }
         }
-        #[cfg(test)]
-        FRESH_ALLOCATIONS.set(FRESH_ALLOCATIONS.get() + 1);
         let buffer = device
             .alloc_buffer(elements * 4, DType::F32, vec![elements])
             .map_err(|e| anyhow!("allocate Qwen joint verify replay storage: {e}"))?;
@@ -111,44 +101,4 @@ impl Drop for ReplayArena {
             }
         });
     }
-}
-
-/// Force the switch on this thread; `None` restores the environment's value.
-#[cfg(test)]
-pub(crate) fn set_test_override(forced: Option<bool>) {
-    TEST_OVERRIDE.set(forced);
-}
-
-/// Fill this thread's retained arena, if any, with `value`. Returns whether
-/// an arena was retained.
-#[cfg(test)]
-pub(crate) fn fill_retained(value: f32) -> bool {
-    RETAINED.with(|cell| match cell.borrow_mut().as_mut() {
-        Some(buffer) => {
-            buffer
-                .as_mut_slice::<f32>()
-                .expect("retained replay arena is host-writable")
-                .fill(value);
-            true
-        }
-        None => false,
-    })
-}
-
-/// Drop this thread's retained arena.
-#[cfg(test)]
-pub(crate) fn release_retained() {
-    RETAINED.with(|cell| cell.borrow_mut().take());
-}
-
-/// Whether this thread holds a retained arena.
-#[cfg(test)]
-pub(crate) fn has_retained() -> bool {
-    RETAINED.with(|cell| cell.borrow().is_some())
-}
-
-/// Fresh replay allocations made on this thread so far.
-#[cfg(test)]
-pub(crate) fn fresh_allocations() -> usize {
-    FRESH_ALLOCATIONS.get()
 }

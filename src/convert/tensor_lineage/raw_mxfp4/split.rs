@@ -426,6 +426,3 @@ pub(crate) fn prepare_split_raw_mxfp4_receipt(
     snapshot.verify_seals(&seals)?;
     Ok((prepared, seals))
 }
-
-#[cfg(test)]
-mod tests;

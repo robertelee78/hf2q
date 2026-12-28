@@ -10,8 +10,7 @@ benchmark and parity peer. The peer build is pinned in
 compatibility with GGUF consumers is maintained deliberately.
 
 The Rust IQ2/IQ3 encoders and compressed search grids in
-`src/quantize/ggml_quants/iq*.rs`, and their developer-only fixture generator
-under `scripts/ggml_quants_harness/`, derive from `ggml-quants.c` at
+`src/quantize/ggml_quants/iq*.rs` derive from `ggml-quants.c` at
 `74bca3950054eed1795f525cb9cf06bfe796492d`. IQ2_XXS reuses mlx-native's
 canonical decoded grid; no peer code is linked into the production CLI.
 
@@ -59,13 +58,6 @@ https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e1
 The developer-only CPU oracle's six numerical kernel stand-ins in
 `scripts/adr066_oracle/kernels.py` are derived from `inference/kernel.py`
 at the same pinned revision and are covered by the following MIT notice.
-
-The comparison-only Engram metadata prefix in
-`tests/fixtures/deepseek41/engram-shard1.gguf-prefix` comes from Unsloth's
-`DeepSeek-V4.1-Flash-1017-GGUF` at
-`8a6ec9cf118e785a362ea94ee123c61c70553be6`, derived from the same DeepSeek
-checkpoint. Its bounded retrieval and original-byte identities are recorded
-in the adjacent `engram-reference.json`; it contains no tensor payload.
 
 The span-aware V4.1 prompt/tokenizer implementation is also derived from
 DeepSeek's MIT-licensed `deepseek-recipe` at

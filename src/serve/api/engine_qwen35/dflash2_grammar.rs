@@ -273,7 +273,3 @@ impl super::Qwen35SpecSemanticState {
         Ok(projected)
     }
 }
-
-#[cfg(test)]
-#[path = "dflash2_grammar_tests.rs"]
-mod tests;

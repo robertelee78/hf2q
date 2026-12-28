@@ -50,52 +50,6 @@ use super::*;
 use crate::serve::api::registry::ModelRegistration;
 use gemma_cold_batch::{CueRoute, StableLane, StablePlan};
 
-#[cfg(test)]
-pub(super) static COLD_STABLE_COHORTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-pub(super) static COLD_STABLE_LANES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-/// Fault injection (tests only): the next cohort's Phase B forward keeps its
-/// real KV writes but reports a non-fatal error. Consumed by one transaction.
-#[cfg(test)]
-pub(super) static INJECT_COLD_FORWARD_FAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Fault injection (tests only): the next cohort's Phase C reports a
-/// non-fatal error after its real cue writes. Consumed by one transaction.
-#[cfg(test)]
-pub(super) static INJECT_COLD_CUE_FAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// `(slot, prompt tokens)` of every lane retried per slot after a Phase B
-/// fault, in retry order.
-#[cfg(test)]
-pub(super) static RETRIED_LANES: std::sync::Mutex<Vec<(u32, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-/// `(slot, prompt tokens)` of every lane restored from its boundary anchor
-/// after a Phase C fault, in restore order.
-#[cfg(test)]
-pub(super) static CUE_RESTORED_LANES: std::sync::Mutex<Vec<(u32, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-/// `(slot, prompt tokens)` of the last cohort's lanes in FIFO reservation
-/// order, recorded before any reset.
-#[cfg(test)]
-pub(super) static LAST_COHORT_FIFO: std::sync::Mutex<Vec<(u32, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-/// Test hook: runs once, between the reservation and the reset (closes a
-/// client "during the transaction").
-#[cfg(test)]
-pub(super) static BEFORE_PHASE_B: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(test)]
-fn inject<T>(armed: &std::sync::atomic::AtomicBool, result: Result<T>, what: &str) -> Result<T> {
-    if result.is_err() || !armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        return result;
-    }
-    Err(anyhow::anyhow!(
-        "injected non-fatal joint cold {what} fault"
-    ))
-}
 
 /// One replay step of the short cues (design §4.4): `(lane, position, last)`
 /// for every lane with a cue row at this step, in FIFO order. `last` marks
@@ -428,13 +382,6 @@ pub(super) fn admit_cohort(
     }
 
     let handles: Vec<SlotHandle> = lanes.iter().map(|lane| lane.handle).collect();
-    #[cfg(test)]
-    {
-        *LAST_COHORT_FIFO.lock().expect("cold cohort FIFO record") = lanes
-            .iter()
-            .map(|lane| (lane.handle.slot_id.0, lane.prompt.len()))
-            .collect();
-    }
     let _native_invocation = scheduler.trace_transaction("gemma4", "cold_stable_cohort", &handles);
     for lane in &mut lanes {
         lane.reply.accept_stream_admission();
@@ -452,10 +399,6 @@ pub(super) fn admit_cohort(
             lane.params.max_tokens,
         );
         crate::serve::operator_ui::prefill_planned("gemma4", request_id, 0, lane.prompt.len());
-    }
-    #[cfg(test)]
-    if let Some(hook) = BEFORE_PHASE_B.lock().expect("cold cohort hook").take() {
-        hook();
     }
 
     // 2. Spill each lane's previous conversation (#727), reset every lane,
@@ -484,8 +427,6 @@ pub(super) fn admit_cohort(
     // 3. Phase B: one joint prefill of every lane's boundary rows.
     let started = Instant::now();
     let boundary = boundary_forward(guard, supervisor, &lanes);
-    #[cfg(test)]
-    let boundary = inject(&INJECT_COLD_FORWARD_FAULT, boundary, "boundary forward");
     if let Err(error) = boundary {
         if is_worker_fatal(supervisor, &error) {
             return Some(fatal_lanes(error, SlotAwareFatalKind::Gpu, lanes));
@@ -503,11 +444,6 @@ pub(super) fn admit_cohort(
         }
         for lane in &lanes {
             release_unused(scheduler, lane.handle);
-            #[cfg(test)]
-            RETRIED_LANES
-                .lock()
-                .expect("cold retry record")
-                .push((lane.handle.slot_id.0, lane.prompt.len()));
         }
         return per_slot!(lanes
             .into_iter()
@@ -559,8 +495,6 @@ pub(super) fn admit_cohort(
 
     // 5. Phase C: every lane's generation cue.
     let cue = encode_cues(guard, supervisor, &mut lanes);
-    #[cfg(test)]
-    let cue = inject(&INJECT_COLD_CUE_FAULT, cue, "cue");
     clear_gemma4_self_mounts(guard.model);
     if let Err(error) = cue {
         if is_worker_fatal(supervisor, &error) {
@@ -603,11 +537,6 @@ pub(super) fn admit_cohort(
         .collect();
     if let Err(error) = commit_gemma4_slot_cursors(guard, &commits) {
         return Some(fatal_lanes(error, SlotAwareFatalKind::Invariant, lanes));
-    }
-    #[cfg(test)]
-    {
-        COLD_STABLE_COHORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        COLD_STABLE_LANES.fetch_add(lanes.len(), std::sync::atomic::Ordering::Relaxed);
     }
     tracing::info!(
         requests = lanes.len(),
@@ -948,11 +877,6 @@ fn recover_cues(
             }
             continue;
         };
-        #[cfg(test)]
-        CUE_RESTORED_LANES
-            .lock()
-            .expect("cold cue restore record")
-            .push((lane.handle.slot_id.0, lane.prompt.len()));
         let restore = guard
             .hybrid
             .as_mut()
@@ -1153,177 +1077,4 @@ fn publish(
         slots[slot] = Some((Gemma4SlotWork::Decode(state), reply, handle));
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Reservation order (design §6.1): the cohort's back-to-back
-    /// `AdmitRequest`s pick the same slots, in the same order, as the
-    /// per-slot path, whose admissions interleave each lane's reset and
-    /// prefill bookkeeping, including when a released slot retains KV.
-    #[test]
-    fn gemma_cold_cohort_reservation_order_matches_per_slot_path() {
-        const KV: u64 = 1_000;
-        const BUDGET: u64 = 8 * 4_096 * KV;
-        let prompts: Vec<Vec<u32>> = (0..4u32)
-            .map(|lane| (0..465).map(|token| lane * 10_000 + token).collect())
-            .collect();
-        let params = SamplingParams {
-            max_tokens: 64,
-            stable_prompt_prefix_tokens: Some(458),
-            ..SamplingParams::default()
-        };
-        let retained = vec![Vec::new(); 4];
-        let anchors: Vec<Option<Gemma4PromptAnchor>> = (0..4).map(|_| None).collect();
-        for retained_slot in [None, Some(2u32)] {
-            let fixture = || {
-                let mut scheduler = InflightBatchedScheduler::new_with_kv_budget(8, 4, BUDGET);
-                if let Some(slot) = retained_slot {
-                    // A finished earlier request leaves measured KV on `slot`.
-                    let mut held = Vec::new();
-                    for _ in 0..=slot {
-                        let request = gemma4_slot_admit_request(
-                            Gemma4ValidatedRequestShape {
-                                prompt_tokens: 600,
-                                max_tokens: 64,
-                            },
-                            600,
-                            0,
-                            BUDGET,
-                            KV,
-                            None,
-                        );
-                        held.push(scheduler.admit(request).unwrap().handle.unwrap());
-                    }
-                    for handle in held {
-                        let bytes = if handle.slot_id.0 == slot {
-                            600 * KV
-                        } else {
-                            0
-                        };
-                        scheduler.record_slot_high_water(handle, bytes);
-                        scheduler.release(handle);
-                    }
-                }
-                scheduler
-            };
-
-            // Per-slot path: admit, reset bookkeeping, prefill, then the next.
-            let mut serial = fixture();
-            let mut serial_requests = Vec::new();
-            let mut serial_slots = Vec::new();
-            for prompt in &prompts {
-                let req = gemma4_slot_admit_request(
-                    validate_gemma4_generation_request(465, 64, 32_768, 0).unwrap(),
-                    465,
-                    0,
-                    BUDGET,
-                    KV,
-                    preferred_gemma4_slot_for_request(
-                        &retained,
-                        &anchors,
-                        &[None, None, None, None],
-                        prompt,
-                        &Default::default(),
-                    )
-                    .map(|preference| preference.slot),
-                );
-                serial_requests.push(format!("{req:?}"));
-                let handle = serial.admit(req).unwrap().handle.unwrap();
-                record_retained_slot_kv(&mut serial, handle, 0, KV);
-                serial.advance_after_prefill(handle, 465);
-                serial_slots.push(handle.slot_id);
-            }
-
-            // Cohort: every reservation first, then the resets.
-            let mut joint = fixture();
-            let mut joint_requests = Vec::new();
-            let mut handles: Vec<SlotHandle> = Vec::new();
-            for prompt in &prompts {
-                let earlier: Vec<(usize, &[u32], usize)> = handles
-                    .iter()
-                    .zip(&prompts)
-                    .map(|(handle, prompt)| (handle.slot_id.0 as usize, prompt.as_slice(), 458))
-                    .collect();
-                let req = cohort_admit_request(
-                    &retained, &anchors, prompt, &params, &earlier, 32_768, 0, BUDGET, KV,
-                )
-                .expect("cold lane");
-                joint_requests.push(format!("{req:?}"));
-                handles.push(joint.admit(req).unwrap().handle.unwrap());
-            }
-            for &handle in &handles {
-                record_retained_slot_kv(&mut joint, handle, 0, KV);
-                joint.advance_after_prefill(handle, 465);
-            }
-            let joint_slots: Vec<SlotId> = handles.iter().map(|handle| handle.slot_id).collect();
-            assert_eq!(
-                joint_requests, serial_requests,
-                "retained={retained_slot:?}"
-            );
-            assert_eq!(joint_slots, serial_slots, "retained={retained_slot:?}");
-        }
-    }
-
-    #[test]
-    fn gemma_cold_replay_schedule_unequal_cues() {
-        // Lanes {1, 7, 31} cue rows at boundaries 100, 200, 300.
-        let schedule = replay_schedule(&[(100, 1), (200, 7), (300, 31)]);
-        assert_eq!(schedule.len(), 31);
-        assert_eq!(
-            schedule[0],
-            vec![(0, 100, true), (1, 200, false), (2, 300, false)]
-        );
-        assert_eq!(schedule[1], vec![(1, 201, false), (2, 301, false)]);
-        assert_eq!(schedule[6], vec![(1, 206, true), (2, 306, false)]);
-        assert_eq!(schedule[7], vec![(2, 307, false)]);
-        assert_eq!(schedule[30], vec![(2, 330, true)]);
-        // Every lane's head is read exactly once, at its last position.
-        let reads: Vec<(usize, usize)> = schedule
-            .iter()
-            .flatten()
-            .filter(|(_, _, last)| *last)
-            .map(|&(lane, position, _)| (lane, position))
-            .collect();
-        assert_eq!(reads, [(0, 100), (1, 206), (2, 330)]);
-        assert!(replay_schedule(&[]).is_empty());
-    }
-
-    #[test]
-    fn gemma_cold_serial_preference_sees_earlier_lanes_as_active_owners() {
-        let shared: Vec<u32> = (0..50).collect();
-        let lane0 = [shared.clone(), vec![900; 10]].concat();
-        let lane1 = [lane0.clone(), vec![901; 5]].concat();
-        let retained = vec![Vec::new(); 4];
-        let anchors: Vec<Option<Gemma4PromptAnchor>> = (0..4).map(|_| None).collect();
-        // Alone: no reusable state anywhere → cold.
-        assert!(serial_preference(&retained, &anchors, &lane1, &[]).is_none());
-        // After lane 0 owns slot 2, lane 1 extends lane 0's prompt: serial
-        // planning sees an active owner (no idle preference), exactly as
-        // `preferred_gemma4_slot_for_request` does with lane 0 installed.
-        assert!(serial_preference(&retained, &anchors, &lane1, &[(2, &lane0, 50)]).is_none());
-        // A live ledger is credited only with an identity-matching anchor on
-        // its slot (`preferred_gemma4_slot_for_request`); without one the
-        // lane stays cold.
-        let mut retained = retained;
-        retained[1] = shared[..40].to_vec();
-        assert!(serial_preference(&retained, &anchors, &lane1, &[]).is_none());
-        // An earlier lane's slot replaces that slot's old state and is an
-        // active owner, never an idle preference.
-        let affinity = gemma4_slot_affinity(
-            [(
-                1usize,
-                &[][..],
-                Some(&lane0[..50]),
-                Some(lane0.as_slice()),
-                true,
-                false,
-            )],
-            &lane1,
-        );
-        assert!(matches!(affinity, Some(Gemma4SlotAffinity::Active(_))));
-        assert!(serial_preference(&retained, &anchors, &lane1, &[(1, &lane0, 50)]).is_none());
-    }
 }

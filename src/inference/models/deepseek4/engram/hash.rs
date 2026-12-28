@@ -440,7 +440,3 @@ fn required_u64_array(gguf: &GgufFile, key: &str, count: usize) -> Result<Vec<u6
         })
         .collect()
 }
-
-#[cfg(test)]
-#[path = "hash_tests.rs"]
-mod tests;

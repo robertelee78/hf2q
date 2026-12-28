@@ -1,6 +1,6 @@
 use super::super::{
     files::{Descriptor, Files, Gguf, Stored},
-    layout::{self, ExpertBank, Matrix, EXPERTS, VOCAB},
+    layout::{self, ExpertBank, Matrix, VOCAB},
 };
 use super::*;
 use crate::quantize::ggml_quants::q3_k;
@@ -63,12 +63,15 @@ pub(super) struct Bank {
     pub stride: usize,
     pub rows: usize,
     pub width: usize,
+    pub count: usize,
 }
 
 pub(super) struct Block {
     matrices: HashMap<&'static str, Lin>,
     /// Gate, up and down; none in the output head.
     pub experts: Option<[Bank; 3]>,
+    /// How many of them each token uses.
+    pub used: usize,
 }
 
 impl Block {
@@ -76,6 +79,10 @@ impl Block {
         self.matrices
             .get(key)
             .with_context(|| format!("missing Qwen4 weight {key}"))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.matrices.contains_key(key)
     }
 
     pub fn all<const N: usize>(&self, keys: [&str; N]) -> Result<[&Lin; N]> {
@@ -100,6 +107,8 @@ fn run_type(m: &Matrix) -> GgmlType {
         first.ty,
         BF16 | Q4_0 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS
     );
+    // A single row's kernel reads two blocks of Q5_0 at a time.
+    let native = native && (first.ty != Q5_0 || m.width % 64 == 0);
     if native && m.parts.iter().all(|(_, s, _)| s.ty == first.ty && s.plain()) {
         first.ty
     } else {
@@ -209,10 +218,11 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
             stride: b.stride * row,
             rows: b.rows,
             width,
+            count: b.count,
         });
     }
     let each = b.rows * width;
-    let mut data = device.alloc_buffer(EXPERTS * each * 2, DType::BF16, vec![EXPERTS * each])?;
+    let mut data = device.alloc_buffer(b.count * each * 2, DType::BF16, vec![b.count * each])?;
     for (i, out) in data
         .as_logical_mut_slice::<bf16>()?
         .chunks_mut(each)
@@ -226,6 +236,7 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
         stride: each * 2,
         rows: b.rows,
         width,
+        count: b.count,
     })
 }
 
@@ -284,9 +295,9 @@ fn measure(files: &Files) -> Result<(usize, usize)> {
                 continue;
             }
             sizes.push(if runs(b) {
-                EXPERTS * b.stride * b.stored.row_bytes
+                b.count * b.stride * b.stored.row_bytes
             } else {
-                EXPERTS * b.rows * b.stored.width * 2
+                b.count * b.rows * b.stored.width * 2
             });
         }
     }
@@ -380,9 +391,11 @@ impl Source {
                             ])
                         })
                         .transpose()?,
+                    used: part.used,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let used = blocks.iter().map(|b| b.used).max().context("no Qwen4 blocks")?;
         let draft = self.files.draft().is_some().then(|| blocks.pop()).flatten();
         let head = blocks.pop().context("missing Qwen4 output head")?;
         let extra = self.sketch_bytes()?;
@@ -395,7 +408,10 @@ impl Source {
         let embedding = layout::embedding(&self.files)?;
         Ok(Graph {
             gpu: Gpu::new(device),
-            scratch: Scratch::default(),
+            scratch: Scratch::new(used),
+            beside: Scratch::new(used),
+            open: None,
+            parts: false,
             descriptor: self.descriptor.clone(),
             blocks,
             head,

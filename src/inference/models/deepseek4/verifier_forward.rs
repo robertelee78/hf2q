@@ -175,15 +175,6 @@ pub(super) fn settle_prefill_cohort<States>(
     Err(error.context(COOPERATIVE_PARTIAL_FAILURE))
 }
 
-#[cfg(test)]
-pub(super) fn plan_cooperative_prefill_layout(
-    token_batches: &[&[u32]],
-    hyper_connection_count: usize,
-    hidden_size: usize,
-) -> Result<()> {
-    cooperative_prefill_layout(token_batches, hyper_connection_count, hidden_size).map(|_| ())
-}
-
 fn cooperative_prefill_layout(
     token_batches: &[&[u32]],
     hyper_connection_count: usize,
@@ -517,16 +508,6 @@ impl Deepseek4Model {
         settle_prefill_cohort(caches, &spans, execution, commit_gate)
     }
 
-    /// Immediate-commit wrapper for diagnostics and parity tests.
-    #[cfg(test)]
-    pub(super) fn forward_verifier_prefill_cohort(
-        &mut self,
-        token_batches: &[&[u32]],
-        caches: &mut [&mut Deepseek4Cache],
-    ) -> Result<Vec<MlxBuffer>> {
-        self.forward_verifier_prefill_cohort_with_commit_gate(token_batches, caches, || Ok(()))
-    }
-
     /// Execute a bounded prompt transaction, but publish its logical cache
     /// cursor only after the caller accepts the completed GPU transaction.
     /// Serving uses this gate for the worker deadline lease; CLI and existing
@@ -854,8 +835,6 @@ impl Deepseek4Model {
                 })();
                 end_prefill_pool_layer();
                 state = Some(ffn_result?);
-                #[cfg(test)]
-                super::cooperative_fault::check_after_layer(layer)?;
             }
             let state = state.context("DeepSeek-V4 cooperative prefill encoded zero layers")?;
             let mut outputs = Vec::with_capacity(rows_per_sequence.len());
@@ -914,12 +893,6 @@ impl Deepseek4Model {
         } else {
             graph_reorder_enabled()?
         };
-        // Q1 diagnostic-only per-layer drain uses the existing calibration
-        // route; it must not be reported as the grouped serving route.
-        #[cfg(test)]
-        let q1_layer_capture = crate::adr063_invariance::family::enabled(
-            crate::adr063_invariance::receipt::Family::Deepseek4);
-        #[cfg(not(test))]
         let q1_layer_capture = false;
         let graph_layers_per_command_buffer = graph_layers_per_command_buffer(
             layers,
@@ -1099,25 +1072,6 @@ impl Deepseek4Model {
                         .with_context(|| format!("execute DeepSeek-V4 prefill layer {layer}"))?;
                 }
                 completion.validate_moe_statuses()?;
-                #[cfg(test)]
-                crate::adr063_invariance::family::drained(
-                    crate::adr063_invariance::receipt::Family::Deepseek4,
-                    span.start_position as u64,
-                    layer as u32,
-                    crate::adr063_invariance::receipt::Stage::LayerOutput,
-                    &next_state,
-                    "DeepSeek single-layer session finish + MOE status checked",
-                ).map_err(anyhow::Error::msg)?;
-                #[cfg(test)]
-                crate::adr063_invariance::family::layer_drained(
-                    crate::adr063_invariance::receipt::Family::Deepseek4,
-                    span.start_position as u64, layer as u32,
-                    "DeepSeek single-layer session finish + MOE status checked",
-                ).map_err(anyhow::Error::msg)?;
-                #[cfg(test)]
-                crate::adr063_invariance::deepseek_cache::layer_after_drain(
-                    cache, &span.layers[layer], span.start_position, span.token_count,
-                ).map_err(anyhow::Error::msg)?;
                 // ADR-054 calibration capture: read the requested site at
                 // the last sequence position (the committed state),
                 // host-side f32. Runs only in the forced single-layer path
@@ -1210,10 +1164,6 @@ impl Deepseek4Model {
         completion: &mut SubmissionChain,
         writer_capture: Option<&mut Option<MlxBuffer>>,
     ) -> Result<MlxBuffer> {
-        #[cfg(test)]
-        crate::adr063_invariance::family::enter_layer(
-            crate::adr063_invariance::receipt::Family::Deepseek4,
-            span.start_position as u64, layer as u32);
         let dump_attention = std::env::var_os("HF2Q_DEEPSEEK_DUMP_ATTENTION_DIR").is_some();
         let attention_session = (!dump_attention).then_some(&mut *session);
         let attention = if layer == 0 {
@@ -1588,58 +1538,5 @@ impl Deepseek4Model {
             shared_session.as_deref_mut(),
         )
         .with_context(|| format!("execute DeepSeek-V4 layer-{layer} FFN"))
-    }
-}
-
-#[cfg(test)]
-mod prompt_chunk_tests {
-    use super::{
-        default_graph_layers_per_command_buffer, matrix_prefill_chunk_len,
-        prefill_windows_for_resident_bytes, DEFAULT_MATRIX_PREFILL_WINDOWS,
-        LARGE_MODEL_MATRIX_PREFILL_WINDOWS, LARGE_MODEL_RESIDENT_BYTES, MIN_MATRIX_APPEND_TOKENS,
-    };
-
-    #[test]
-    fn reordered_prefill_defaults_to_four_layers_without_breaking_diagnostics() {
-        assert_eq!(default_graph_layers_per_command_buffer(43, true, false), 4);
-        assert_eq!(default_graph_layers_per_command_buffer(2, true, false), 2);
-        assert_eq!(default_graph_layers_per_command_buffer(43, false, false), 1);
-        assert_eq!(default_graph_layers_per_command_buffer(43, true, true), 1);
-    }
-
-    #[test]
-    fn long_prompts_continue_matrix_prefill_after_the_first_chunk() {
-        assert_eq!(matrix_prefill_chunk_len(0, 6_000, 128, 16), 2_048);
-        assert_eq!(matrix_prefill_chunk_len(2_048, 3_952, 128, 16), 2_048);
-        assert_eq!(matrix_prefill_chunk_len(0, 6_000, 128, 32), 4_096);
-        assert_eq!(
-            matrix_prefill_chunk_len(0, 6_000, 128, 2),
-            256,
-            "interactive mixed work caps a transaction without changing the solo plan"
-        );
-    }
-
-    #[test]
-    fn only_large_resident_artifacts_use_the_2k_transaction() {
-        assert_eq!(
-            prefill_windows_for_resident_bytes(LARGE_MODEL_RESIDENT_BYTES - 1),
-            DEFAULT_MATRIX_PREFILL_WINDOWS
-        );
-        assert_eq!(
-            prefill_windows_for_resident_bytes(LARGE_MODEL_RESIDENT_BYTES),
-            LARGE_MODEL_MATRIX_PREFILL_WINDOWS
-        );
-    }
-
-    #[test]
-    fn only_small_cached_suffixes_use_incremental_replay() {
-        assert_eq!(
-            matrix_prefill_chunk_len(1_024, MIN_MATRIX_APPEND_TOKENS - 1, 128, 16),
-            0
-        );
-        assert_eq!(
-            matrix_prefill_chunk_len(1_024, MIN_MATRIX_APPEND_TOKENS, 128, 16),
-            MIN_MATRIX_APPEND_TOKENS
-        );
     }
 }

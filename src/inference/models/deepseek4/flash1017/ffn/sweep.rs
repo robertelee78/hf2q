@@ -44,23 +44,6 @@ impl Encode<'_, '_> {
         let mut routes = Routes::allocate(self.device, total, k)?;
         let mut shared = [const { None }; 4];
         for (i, x) in xs.into_iter().enumerate() {
-            #[cfg(test)]
-            let mut broken;
-            #[cfg(test)]
-            let x = if i == 3 && layer == 0 && super::super::joint::POISON_SWEEP.get() {
-                broken = alloc_persistent(
-                    self.device,
-                    DType::F32,
-                    vec![rows, hidden],
-                    "poisoned FFN input",
-                )?;
-                let values = broken.as_mut_slice::<f32>()?;
-                values.fill(0.0);
-                values[0] = f32::NAN;
-                &broken
-            } else {
-                x
-            };
             let packed = lane(&input, i, rows, hidden)?;
             self.cast_into(x, &packed)?;
             let mut operand = linear::ProjectionInput::with_other(x, Some(packed));

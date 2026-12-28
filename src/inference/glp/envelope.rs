@@ -162,8 +162,17 @@ const V41: Family = Family {
 
 /// How a published file steers `model` when the file itself does not say.
 pub(crate) fn published_use(model: &mlx_native::gguf::GgufFile, bytes: &[u8]) -> Option<String> {
-    let inkling = model.metadata_string("general.architecture") == Some(inkling::ARCH);
-    inkling.then(|| inkling::published_use(bytes)).flatten()
+    match model.metadata_string("general.architecture")? {
+        inkling::ARCH => inkling::published_use(bytes),
+        // Only the residual hook has streams there; see `support::problems`.
+        "deepseek4" => {
+            let file = super::standard::StandardGlp::from_bytes(bytes).ok()?;
+            let residual = file.hook.as_str() == Residual.as_str();
+            (residual && file.stream_convention.is_none())
+                .then(|| "one direction on each of the four residual streams".into())
+        }
+        _ => None,
+    }
 }
 
 /// Source identity for a model independently verified against the 1214 lock.
@@ -523,10 +532,3 @@ fn cache_identity(bytes: &[u8], target: &Target<'_>, alpha: f32) -> [u8; 32] {
     hash.update(bytes);
     hash.finalize().into()
 }
-
-#[cfg(test)]
-#[path = "envelope_controls.rs"]
-mod envelope_controls;
-#[cfg(test)]
-#[path = "envelope_tests.rs"]
-mod envelope_tests;

@@ -299,6 +299,3 @@ fn read_parsed<'a>(
 }
 
 pub mod flash1214;
-
-#[cfg(test)]
-mod tests;

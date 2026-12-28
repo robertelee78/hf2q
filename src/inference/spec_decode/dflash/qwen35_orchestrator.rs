@@ -513,20 +513,3 @@ pub fn dispatch_qwen35_dflash_generate(
 
     Ok(output)
 }
-
-#[cfg(test)]
-mod tests {
-    // Real-model integration tests live under
-    // /opt/hf2q/tests/ — they require GGUF + drafter weights on disk.
-    // This module ships only with unit-testable scaffolding; the
-    // top-level orchestrator function is exercised end-to-end by the
-    // `cell_b_qwen35_dflash_e2e_2026_05_21` integration test (see
-    // /opt/hf2q/tests/ for the Qwen35 DFlash harness once Step 4
-    // serve/mod.rs routing lands).
-    //
-    // Until then, the orchestrator is type-checked by `cargo check` +
-    // the building-block tests (Qwen35Model::embed_tokens_gpu,
-    // per_position_argmax_from_normed_hidden, forward_gpu_with_hidden_dflash,
-    // and DFlashCaptureSession::* are individually validated in their
-    // own modules' tests).
-}

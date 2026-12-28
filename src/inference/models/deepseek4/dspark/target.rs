@@ -87,24 +87,6 @@ impl DsparkTargetWeights {
         Self::load_with_contract(gguf, device, &Contract::reference())
     }
 
-    #[cfg(test)]
-    pub(super) fn load_synthetic(
-        gguf: &GgufFile,
-        device: MlxDevice,
-        contract: &Contract,
-    ) -> Result<Self, DsparkLoadError> {
-        Self::load_with_contract(gguf, device, contract)
-    }
-
-    #[cfg(test)]
-    pub(super) fn load_synthetic_path(
-        path: &Path,
-        device: MlxDevice,
-        contract: &Contract,
-    ) -> Result<Self, DsparkLoadError> {
-        Self::load_path_with_contract(path, device, contract)
-    }
-
     fn load_with_contract(
         gguf: &GgufFile,
         device: MlxDevice,

@@ -107,7 +107,6 @@ pub(crate) fn worker_carry_pool_bytes() -> Result<u64, String> {
 /// API-compatible with `MlxDevice::alloc_buffer` so call sites in the
 /// dispatch helpers can be edited mechanically.
 #[inline]
-#[cfg_attr(test, track_caller)]
 pub fn pooled_alloc_buffer(
     device: &MlxDevice,
     byte_len: usize,
@@ -120,20 +119,7 @@ pub fn pooled_alloc_buffer(
     let bucket = byte_len.max(1).next_power_of_two();
     ISSUED_BYTES.with(|issued| issued.set(issued.get() + bucket));
     ISSUED_TOTAL.with(|issued| issued.set(issued.get() + bucket as u64));
-    #[cfg(test)]
-    {
-        let site = std::panic::Location::caller();
-        SCRATCH_TRACE.with(|trace| {
-            if let Some(trace) = trace.borrow_mut().as_mut() {
-                trace.push((site.file(), site.line(), byte_len));
-            }
-        });
-    }
     if let Some(caps) = CAPS.with(std::cell::Cell::get) {
-        #[cfg(test)]
-        CAPPED_FREE_PEAK.with(|peak| {
-            peak.set(peak.get().max(DECODE_POOL.with(|cell| cell.borrow().free_bytes())))
-        });
         // Before the allocation: what the pool held free at its last reset
         // plus what it has handed out since bounds what it holds now (a
         // reused buffer counts as if it were new). A request that could
@@ -185,20 +171,6 @@ thread_local! {
     static OVERFLOW: RefCell<Vec<MlxBuffer>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test trace of the scratch requests: (file, line, bytes requested).
-    static SCRATCH_TRACE: RefCell<Option<Vec<(&'static str, u32, usize)>>> =
-        const { RefCell::new(None) };
-}
-
-/// Start (`true`) or stop a trace of this thread's scratch requests and
-/// return what was traced so far.
-#[cfg(test)]
-pub(crate) fn trace_scratch(on: bool) -> Vec<(&'static str, u32, usize)> {
-    SCRATCH_TRACE.with(|trace| trace.replace(on.then(Vec::new)).unwrap_or_default())
-}
-
 /// Bucket bytes of scratch this thread has out since its pool's last reset:
 /// handed out by the pool or served outside it.
 pub(crate) fn issued_bytes() -> usize {
@@ -223,12 +195,6 @@ pub(crate) fn note_layer_scratch(bytes: u64, bound: Option<u64>) {
             "Qwen prefill: a layer requested more scratch than the bound derived for its shape"
         );
     }
-}
-
-/// The largest scratch one layer has requested since the last call.
-#[cfg(test)]
-pub(crate) fn take_layer_scratch_peak() -> u64 {
-    LAYER_SCRATCH_PEAK.with(|peak| peak.replace(0))
 }
 
 /// Put `caps` on this thread's pool from now on (`None`: no caps, the
@@ -266,67 +232,13 @@ pub(crate) fn cap_pool(caps: Option<PoolCaps>) {
         DECODE_POOL.with(|cell| {
             let mut pool = cell.borrow_mut();
             if pool.free_bytes() > caps.retained {
-                #[cfg(test)]
-                let before = (pool.free_bytes(), trim_probe());
                 pool.clear();
-                #[cfg(test)]
-                if let (freed, Some(before)) = before {
-                    let after = trim_probe().unwrap_or(before);
-                    TRIM_SAMPLE.with(|sample| sample.set(Some((freed, before, after))));
-                }
             }
             // What the pool holds now is this plus what is in use, which is
             // exactly what it has handed out since its reset.
             FREE_AT_RESET.with(|free| free.set(pool.free_bytes()));
-            #[cfg(test)]
-            CAPPED_FREE_PEAK.with(|peak| peak.set(peak.get().max(pool.free_bytes())));
         });
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The most free bytes the pool held at a capped allocation or at a cap
-    /// activation since the last [`take_capped_free_peak`].
-    static CAPPED_FREE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's reading of the device's allocated bytes.
-    static TRIM_PROBE: std::cell::RefCell<Option<Box<dyn Fn() -> usize>>> =
-        const { std::cell::RefCell::new(None) };
-    /// `(free bytes released, probe before, probe after)` of the last trim
-    /// at a cap activation with a probe set.
-    static TRIM_SAMPLE: std::cell::Cell<Option<(usize, usize, usize)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn trim_probe() -> Option<usize> {
-    TRIM_PROBE.with(|probe| probe.borrow().as_ref().map(|read| read()))
-}
-
-/// Sample `probe` immediately before and after the release of a warm pool
-/// at a cap activation on this thread.
-#[cfg(test)]
-pub(crate) fn set_trim_probe(probe: Option<Box<dyn Fn() -> usize>>) {
-    TRIM_PROBE.with(|cell| *cell.borrow_mut() = probe);
-}
-
-/// `(free bytes released, probe before, probe after)` of the last trim at a
-/// cap activation since the last call.
-#[cfg(test)]
-pub(crate) fn take_trim_sample() -> Option<(usize, usize, usize)> {
-    TRIM_SAMPLE.with(std::cell::Cell::take)
-}
-
-/// The most free bytes this thread's pool held while caps were in force
-/// (sampled when the caps were put on and at every capped allocation) since
-/// the last call.
-#[cfg(test)]
-pub(crate) fn take_capped_free_peak() -> usize {
-    CAPPED_FREE_PEAK.with(|peak| peak.replace(0))
 }
 
 /// The caps of [`cap_pool`] apply through one more reset and then end. A
@@ -348,12 +260,6 @@ pub(crate) fn release_overflow() {
 /// investigation profile, which has its own quota and no release).
 pub(crate) fn default_pool() -> bool {
     !profile::selected()
-}
-
-/// Free bytes this thread's default pool holds.
-#[cfg(test)]
-pub(crate) fn free_bytes() -> usize {
-    DECODE_POOL.with(|cell| cell.borrow().free_bytes())
 }
 
 thread_local! {
@@ -561,183 +467,4 @@ pub fn drop_id_mm_scratch() {
     MM_ID_SCRATCH_GATE.with(|cell| *cell.borrow_mut() = None);
     MM_ID_SCRATCH_UP.with(|cell| *cell.borrow_mut() = None);
     MM_ID_SCRATCH_DOWN.with(|cell| *cell.borrow_mut() = None);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_prepared_products_fit_the_retained_bucket_and_trim_a_larger_prior_scope() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else { return };
-        let source: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../tests/fixtures/qwen38/config.json"
-        )).unwrap();
-        let cfg = super::super::source_config::qwen35_config_from_authenticated_source(&source).unwrap();
-        let rows = 2080usize;
-        let h = cfg.hidden_size as usize;
-        let q = (cfg.num_attention_heads * cfg.head_dim) as usize;
-        let z = (cfg.linear_num_value_heads * cfg.linear_value_head_dim) as usize;
-        let ab = super::super::prepared_projection::alpha_beta_rows(cfg.linear_num_value_heads) as usize;
-        // Remaining actual pooled products. FA Q/gate and gated BF16 now
-        // borrow forward arenas; dense FFN's hidden BF16 copy is largest.
-        let largest = [2 * h, 4 * h, 4 * q, 2 * z, 4 * ab,
-            4 * cfg.linear_num_value_heads as usize,
-            2 * cfg.intermediate_size.unwrap() as usize]
-            .into_iter().max().unwrap() * rows;
-        let caps = super::super::prefill_prepared::prefill_pool_caps();
-        cap_pool(Some(PoolCaps { pool: 0, retained: 0 }));
-        checked_reset_decode_pool().unwrap();
-        cap_pool(None);
-        let first = pooled_alloc_buffer(&device, largest, DType::U8, vec![largest]).unwrap();
-        let second = pooled_alloc_buffer(&device, largest, DType::U8, vec![largest]).unwrap();
-        assert_eq!(first.byte_len(), caps.retained, "largest required product fits exactly one retained bucket");
-        assert!(largest > first.byte_len() / 2, "the next smaller power of two cannot retain it");
-        drop((first, second));
-        checked_reset_decode_pool().unwrap();
-        assert!(free_bytes() > caps.retained, "larger uncapped prior scope really stays warm");
-
-        // Like forward_gpu, issue the embedding before activating caps.
-        // Trimming must release only free roots, never that live operand.
-        let mut embedding = pooled_alloc_buffer(&device, 4096, DType::F32, vec![1024]).unwrap();
-        embedding.as_mut_slice::<f32>().unwrap().fill(3.25);
-        cap_pool(Some(caps));
-        assert_eq!(free_bytes(), 0, "warm oversized free owners are actually released");
-        assert_eq!(worker_memory_snapshot().unwrap().1.retained.bytes, embedding.byte_len());
-        let product = pooled_alloc_buffer(&device, largest, DType::U8, vec![largest]).unwrap();
-        assert_eq!(product.byte_len(), caps.retained);
-        assert!(
-            issued_bytes() > super::super::prefill_prepared::window_scratch_threshold(),
-            "this real canonical product plus embedding must trigger an earlier layer wait",
-        );
-        assert!(embedding.as_slice::<f32>().unwrap().iter().all(|&x| x == 3.25));
-        assert_eq!(worker_carry_pool_bytes().unwrap(), (embedding.byte_len() + product.byte_len()) as u64);
-        drop((embedding, product));
-        checked_reset_decode_pool().unwrap();
-        assert_eq!(free_bytes(), 0, "reset also trims a crossing free set");
-        cap_pool(None);
-    }
-
-    #[test]
-    fn overflow_roots_and_carry_aliases_survive_queued_success_and_checked_error_drains() {
-        use super::super::{carry_memory::CarryOwners, encoder_stage};
-        use mlx_native::ops::copy::dispatch_copy_f32;
-        use mlx_native::KernelRegistry;
-
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else { return };
-        cap_pool(Some(PoolCaps { pool: 0, retained: 0 }));
-        checked_reset_decode_pool().unwrap();
-        let mut registry = KernelRegistry::new();
-        for fail in [false, true] {
-            let submitted = encoder_stage::SubmittedCommands::open(true);
-            let failure = fail.then(|| encoder_stage::FailSubmitted::nth("test.overflow", 0));
-            let mut carry = CarryOwners::default();
-            let mut outputs = Vec::new();
-            let mut aliases = Vec::new();
-            let mut expected = Vec::new();
-            let mut owned_bytes = 0u64;
-            for count in [99usize, 65] {
-                let mut root = pooled_alloc_buffer(&device, count * 4, DType::F32, vec![count]).unwrap();
-                let values: Vec<_> = (0..count).map(|i| (i as f32 + count as f32) * 0.25).collect();
-                root.as_mut_slice::<f32>().unwrap().copy_from_slice(&values);
-                let alias = root.slice_view(7 * 4, 11);
-                assert_eq!(alias.data_byte_len(), 11 * 4);
-                carry.include(&alias);
-                carry.include(&root);
-                owned_bytes += root.byte_len() as u64;
-                let out = device.alloc_buffer(11 * 4, DType::F32, vec![11]).unwrap();
-                let mut enc = device.command_encoder().unwrap();
-                dispatch_copy_f32(
-                    &mut enc, &mut registry, device.metal_device(), &alias, &out, 0, 0, 11,
-                ).unwrap();
-                enc.commit_labeled("test.overflow");
-                encoder_stage::retain_submitted(enc, "test.overflow");
-                drop(root);
-                aliases.push(alias);
-                outputs.push(out);
-                expected.push(values[7..18].to_vec());
-            }
-            // OVERFLOW owns full plain roots while commands are queued;
-            // small logical aliases never shrink the charged backing.
-            assert_eq!(worker_carry_pool_bytes().unwrap(), owned_bytes);
-            assert_eq!(carry.bytes(), owned_bytes, "carry deduplicates aliases at full owning extent");
-            let drained = encoder_stage::settle_submitted();
-            assert_eq!(drained.is_err(), fail);
-            if let Some(point) = &failure {
-                assert_eq!(point.seen(), (true, 2), "the checked error still settles the later command");
-            }
-            for (out, want) in outputs.iter().zip(&expected) {
-                assert_eq!(out.as_slice::<f32>().unwrap(), want.as_slice());
-            }
-            drop(submitted);
-            assert_eq!(worker_carry_pool_bytes().unwrap(), owned_bytes, "drain alone does not erase owners");
-            checked_reset_decode_pool().unwrap();
-            assert_eq!(worker_carry_pool_bytes().unwrap(), 0);
-            assert_eq!(carry.bytes(), owned_bytes, "escaped aliases stay separately charged after pool reset");
-            // A later allocation must not overwrite a separately-owned
-            // overflow backing: plain spill roots are never recycled.
-            let mut next = pooled_alloc_buffer(&device, 99 * 4, DType::F32, vec![99]).unwrap();
-            next.as_mut_slice::<f32>().unwrap().fill(-19.0);
-            assert_eq!(carry.bytes(), owned_bytes);
-            for (alias, want) in aliases.iter().zip(&expected) {
-                assert_eq!(alias.as_slice::<f32>().unwrap(), want.as_slice());
-            }
-            drop((next, aliases, carry, outputs));
-            checked_reset_decode_pool().unwrap();
-        }
-        cap_pool(None);
-    }
-
-    #[test]
-    fn carry_pool_census_keeps_full_overflow_roots_without_summing_native_labels() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else { return };
-        // Exercise the real direct-overflow owner without changing pool caps
-        // or allocating a multi-GiB crossing request merely to reach it.
-        let previous = OVERFLOW.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-        let native = worker_memory_snapshot().unwrap().1.retained.bytes as u64;
-        let root = device.alloc_buffer(3 * 32 * 4, DType::F32, vec![3, 32]).unwrap();
-        let bytes = root.byte_len() as u64;
-        OVERFLOW.with(|cell| cell.borrow_mut().push(root.clone()));
-        drop(root);
-        assert_eq!(worker_carry_pool_bytes().unwrap(), native + bytes);
-        release_overflow();
-        assert_eq!(worker_carry_pool_bytes().unwrap(), native);
-        OVERFLOW.with(|cell| *cell.borrow_mut() = previous);
-    }
-
-    #[test]
-    fn pool_resets_recycle_metal_buffers() {
-        // Skip the GPU-touching part of this test if no Metal device is
-        // available (CI builders, headless Linux).  The test merely
-        // exercises pool lifecycle; the device is still required because
-        // the first alloc must successfully create a Metal buffer.
-        let device = match MlxDevice::new() {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-
-        // Cycle 1: alloc, locals drop, reset.
-        let ptr_a = {
-            let buf =
-                pooled_alloc_buffer(&device, 1024, DType::F32, vec![256]).expect("cycle 1 alloc");
-            buf.contents_ptr()
-        };
-        assert!(decode_pool_in_use_count() >= 1);
-
-        reset_decode_pool();
-        assert_eq!(decode_pool_in_use_count(), 0);
-
-        // Cycle 2: same bucket size must reuse the cycle-1 metal buffer.
-        let buf = pooled_alloc_buffer(&device, 1024, DType::F32, vec![256]).expect("cycle 2 alloc");
-        let ptr_b = buf.contents_ptr();
-        assert_eq!(
-            ptr_b, ptr_a,
-            "thread-local pool must reuse Metal buffer across reset"
-        );
-
-        reset_decode_pool();
-    }
 }

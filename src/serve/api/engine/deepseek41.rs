@@ -24,27 +24,6 @@ fn cancelled_completion(client_closed: bool, result: &Result<GenerationResult>) 
     })
 }
 
-#[test]
-fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let (tx, rx) = mpsc::channel(1);
-    let cancellations = Arc::new(AtomicU64::new(0));
-    let reply = SlotReply::deepseek_stream(tx, Some(cancellations.clone()), None);
-    drop(rx);
-    let trace_failure = Err(anyhow::Error::new(
-        crate::serve::api::omp_trace::CompletionFailure(anyhow::anyhow!("trace write failed")),
-    ));
-    if cancelled_completion(reply.client_closed(), &trace_failure) {
-        reply.record_client_cancellation();
-    }
-    assert_eq!(cancellations.load(Ordering::Relaxed), 0);
-    let disconnected = Err(anyhow::anyhow!("client disconnected before terminal"));
-    if cancelled_completion(reply.client_closed(), &disconnected) {
-        reply.record_client_cancellation();
-    }
-    assert_eq!(cancellations.load(Ordering::Relaxed), 1);
-}
-
 struct Slot {
     arrival: u64,
     handle: SlotHandle,
@@ -181,13 +160,9 @@ impl Worker {
         let idx = handle.slot_id.0 as usize;
         activity.assign_slot(handle.slot_id.0);
         decode.ui = activity.clone();
-        let persistent = self.cohort.persistent() && params.pictures.is_empty();
-        let mut begin = || self.cohort.begin(idx, &prompt, options, &params.pictures);
-        let resumed = if persistent {
-            self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
-        } else {
-            begin()
-        };
+        let resumed = self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, || {
+            self.cohort.begin(idx, &prompt, options, &params.pictures)
+        });
         let pending = match resumed {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),

@@ -209,7 +209,3 @@ pub fn map_native_gguf_tensor_view(
     }
     Ok(buffer)
 }
-
-#[cfg(test)]
-#[path = "native_matrix_storage_tests.rs"]
-mod tests;

@@ -21,7 +21,7 @@ KEEP_LINES = 16
 FIXTURE = Path(__file__).with_name("fixtures") / f"{ID}.txt"
 FIXTURE_REPO_PATH = f"{{REPO}}/scripts/four_agent/fixtures/{ID}.txt"
 FIXTURE_SHA256 = "b6a671e3c52adc8bb0bbdd62584973f3720fd97c7a92b2c2f4eaadbd20849991"
-MODULES = ("coding_long_context.py", "coding_divergent_edit.py", "test_coding_divergent_edit.py")
+MODULES = ("coding_long_context.py", "coding_divergent_edit.py")
 CLIENT = "{REPO}/scripts/four_agent/qwen_n4_live_smoke.py"
 
 

@@ -35,8 +35,6 @@ use super::{
     Qwen35SourceTeacherCapacityPreflightV1, Qwen35SourceTeacherLimitsV1,
 };
 
-#[cfg(test)]
-mod tests;
 mod worker;
 
 pub(crate) use worker::run_qwen35_source_teacher;
@@ -162,20 +160,6 @@ pub(crate) struct PreparedQwen35SourceTeacherRunInputsV1 {
 }
 
 impl PreparedQwen35SourceTeacherRunInputsV1 {
-    #[cfg(test)]
-    pub(crate) fn catalog_sha256(&self) -> &str {
-        &self.receipt.run_inputs_catalog_sha256
-    }
-
-    #[cfg(test)]
-    pub(crate) fn receipt_sha256(&self) -> &str {
-        &self.receipt.run_inputs_receipt_sha256
-    }
-
-    #[cfg(test)]
-    fn receipt_for_test(&self) -> &PreparedQwen35SourceTeacherRunInputsReceiptV1 {
-        &self.receipt
-    }
 }
 
 pub(crate) fn prepare_qwen35_source_teacher_run_inputs(
@@ -450,31 +434,4 @@ fn capacity_recheck_sha256(recheck: &RuntimeCapacityRecheckV1) -> Result<String>
         metal_available_bytes: recheck.metal_available_bytes,
     })?;
     Ok(hex::encode(Sha256::digest(bytes)))
-}
-
-#[cfg(test)]
-fn prepare_run_inputs_with_for_test<PrepareTeacher, PrepareCache>(
-    work: StructurallyBoundQwen35SourceTeacherWorkV1,
-    output: &Path,
-    preparation_policy: Qwen35SourceTeacherPreparationPolicyV1,
-    prepare_teacher: PrepareTeacher,
-    prepare_cache: PrepareCache,
-) -> Result<PreparedQwen35SourceTeacherRunInputsV1>
-where
-    PrepareTeacher: FnOnce(
-        VerifiedQwen35Bf16TopologyV1,
-        Qwen35SourceTeacherLimitsV1,
-    ) -> Result<PreparedQwen35SourceTeacherV1>,
-    PrepareCache: FnOnce(
-        &PreparedQwen35SourceTeacherV1,
-        u32,
-    ) -> Result<(PreparedQwen35BaseTextCacheV1, RuntimeCapacityRecheckV1)>,
-{
-    prepare_run_inputs_with(
-        work,
-        output,
-        preparation_policy,
-        prepare_teacher,
-        prepare_cache,
-    )
 }

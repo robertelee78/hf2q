@@ -1,10 +1,14 @@
 use super::admission::{BLOCK, STACK};
-use super::{check, filled, Descriptor, Envelope, Placement, HEADS};
-use anyhow::{ensure, Context, Result};
+use super::{check, filled, Capacity, Descriptor, Envelope, Placement, Stored, HEADS};
+use anyhow::{bail, ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// Wall intervals on the submitting host. Overlap is the intersection of the
@@ -25,33 +29,119 @@ pub(super) enum Storage {
     Gpu(Box<Gpu>),
     /// Rows stay in the file. Many small reads of one file wait for each
     /// other in the kernel, so it is mapped.
-    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap),
+    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap, Ahead),
+    /// The model has no table; its rows are never read.
+    None,
+}
+
+/// Windows with fewer rows find their pages quickly enough themselves.
+const LARGE: usize = 1024;
+
+/// Brings the whole table into the file cache while the GPU works, and pauses
+/// while a window waits for its own rows: a slow disk has no time for both.
+/// The system takes the pages back when it needs the memory.
+#[derive(Default)]
+pub(super) struct Ahead {
+    running: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    waits: Arc<AtomicBool>,
+}
+
+/// A window waits for its rows until this is dropped.
+struct Waits(Arc<AtomicBool>);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl Ahead {
+    fn pause(&self) -> Waits {
+        self.waits.store(true, Ordering::Release);
+        Waits(self.waits.clone())
+    }
+
+    fn start(&mut self, table: &Stored, rows: usize, map: &[u8]) {
+        if self.running.as_ref().is_some_and(|t| !t.is_finished()) || cached(map) {
+            return;
+        }
+        // Without this much memory the pages would push out others.
+        let room = Capacity::read(None).map_or(0, |c| c.available_bytes);
+        if room < map.len() as u64 {
+            return;
+        }
+        let table = table.clone();
+        let (stop, waits) = (self.stop.clone(), self.waits.clone());
+        let read = move || {
+            let step = BLOCK / table.row_bytes;
+            let mut raw = vec![0; step * table.row_bytes];
+            for row in (0..rows).step_by(step) {
+                let n = step.min(rows - row) * table.row_bytes;
+                while waits.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                // A window that needs these rows reports the error.
+                if stop.load(Ordering::Acquire) || table.read(row, &mut raw[..n]).is_err() {
+                    break;
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("qwen4-ple-ahead".into());
+        self.running = thread.stack_size(STACK).spawn(read).ok();
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.running.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Whether nine of ten pages, judged by 256 of them, are in memory.
+fn cached(map: &[u8]) -> bool {
+    const LOOKS: usize = 256;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let first = map.as_ptr() as usize / page * page;
+    let pages = (map.as_ptr() as usize + map.len() - first).div_ceil(page);
+    let found = (0..LOOKS)
+        .filter(|i| {
+            let mut state = 0;
+            let at = first + i * pages / LOOKS * page;
+            // SAFETY: the page is part of the mapping, and one byte is written.
+            let done = unsafe { libc::mincore(at as *const _, page, &mut state) };
+            done == 0 && state & 1 != 0
+        })
+        .count();
+    found * 10 >= LOOKS * 9
 }
 
 fn raw_rows(
-    source: &Descriptor,
+    table: &Stored,
     first_row: usize,
     dst: &mut [u8],
     cancel: &AtomicBool,
 ) -> Result<()> {
-    let stride = BLOCK / source.table.row_bytes;
-    for (i, chunk) in dst.chunks_mut(stride * source.table.row_bytes).enumerate() {
+    let stride = BLOCK / table.row_bytes;
+    for (i, chunk) in dst.chunks_mut(stride * table.row_bytes).enumerate() {
         check(cancel)?;
-        source
-            .table
+        table
             .read(first_row + i * stride, chunk)
             .context("Qwen4 n-gram table")?;
     }
     Ok(())
 }
 
-fn fill(source: &Descriptor, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
-    let count = BLOCK / source.table.row_bytes;
-    let mut raw = vec![0; count.min(dst.len() / source.width) * source.table.row_bytes];
-    for (i, out) in dst.chunks_mut(count * source.width).enumerate() {
-        let raw = &mut raw[..out.len() / source.width * source.table.row_bytes];
-        raw_rows(source, first_row as usize + i * count, raw, cancel)?;
-        source.table.narrow(raw, bytemuck::cast_slice_mut(out))?;
+fn fill(table: &Stored, first_row: u64, dst: &mut [u16], cancel: &AtomicBool) -> Result<()> {
+    let count = BLOCK / table.row_bytes;
+    let mut raw = vec![0; count.min(dst.len() / table.width) * table.row_bytes];
+    for (i, out) in dst.chunks_mut(count * table.width).enumerate() {
+        let raw = &mut raw[..out.len() / table.width * table.row_bytes];
+        raw_rows(table, first_row as usize + i * count, raw, cancel)?;
+        table.narrow(raw, bytemuck::cast_slice_mut(out))?;
     }
     Ok(())
 }
@@ -71,6 +161,7 @@ pub(super) struct Gpu {
 impl Gpu {
     fn load(
         source: &Descriptor,
+        stored: &Stored,
         device: &MlxDevice,
         count: usize,
         cancel: &AtomicBool,
@@ -83,7 +174,7 @@ impl Gpu {
             let mut table =
                 device.alloc_buffer(rows * width * 2, DType::BF16, vec![rows, width])?;
             fill(
-                source,
+                stored,
                 source.hash.offsets[h],
                 table.as_logical_mut_slice::<u16>()?,
                 cancel,
@@ -172,10 +263,13 @@ impl Storage {
         device: Option<&MlxDevice>,
         cancel: &AtomicBool,
     ) -> Result<Self> {
+        let Some(table) = &source.table else {
+            return Ok(Self::None);
+        };
         match placement {
             Placement::Cpu => {
-                let mut data = filled(source.hash.extent()? * source.table.row_bytes, 0u8)?;
-                raw_rows(source, 0, &mut data, cancel)?;
+                let mut data = filled(source.hash.extent()? * table.row_bytes, 0u8)?;
+                raw_rows(table, 0, &mut data, cancel)?;
                 Ok(Self::Cpu(data))
             }
             Placement::Gpu => {
@@ -186,6 +280,7 @@ impl Storage {
                 );
                 Ok(Self::Gpu(Box::new(Gpu::load(
                     source,
+                    table,
                     device,
                     envelope.tokens,
                     cancel,
@@ -197,12 +292,9 @@ impl Storage {
                     .stack_size(STACK)
                     .thread_name(|n| format!("qwen4-ple-{n}"))
                     .build()?;
-                let map = source.table.map(source.rows)?;
+                let map = table.map(source.rows)?;
                 map.advise(memmap2::Advice::Random)?;
-                // The system reads the table while the first prompts arrive,
-                // and takes the pages back when it needs the memory.
-                map.advise(memmap2::Advice::WillNeed)?;
-                Ok(Self::SsdPrefetch(pool, map))
+                Ok(Self::SsdPrefetch(pool, map, Ahead::default()))
             }
         }
     }
@@ -229,10 +321,26 @@ impl Storage {
             Ok((begin, Instant::now()))
         };
         let width = source.width;
+        let Some(table) = &source.table else {
+            let native = run_layer()?;
+            return Ok(Timing {
+                combined_ns: start.elapsed().as_nanos() as u64,
+                reader_ns: 0,
+                layer_ns: (native.1 - native.0).as_nanos() as u64,
+                overlap_ns: 0,
+                selected_bytes: 0,
+                pread_payload_bytes: 0,
+            });
+        };
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch(pool, map) => {
-                let table = &source.table;
+            Self::None => bail!("the Qwen4 n-gram table is not loaded"),
+            Self::SsdPrefetch(pool, map, ahead) => {
                 let map = &map[..];
+                let _waits = ahead.pause();
+                // The first windows of a start are large enough, too.
+                if rows.len() >= LARGE {
+                    ahead.start(table, source.rows, map);
+                }
                 let stop = AtomicBool::new(false);
                 let failed = std::sync::OnceLock::new();
                 let mut clocks = [None; HEADS];
@@ -293,9 +401,9 @@ impl Storage {
                         .zip(output.chunks_exact_mut(width))
                     {
                         check(cancel)?;
-                        let at = id as usize * source.table.row_bytes;
-                        source.table.narrow(
-                            &data[at..at + source.table.row_bytes],
+                        let at = id as usize * table.row_bytes;
+                        table.narrow(
+                            &data[at..at + table.row_bytes],
                             bytemuck::cast_slice_mut(dst),
                         )?;
                     }

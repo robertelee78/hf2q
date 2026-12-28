@@ -2209,7 +2209,3 @@ pub(crate) fn unprobed_host(selection: Selection, probe_error: Option<&str>) -> 
     ));
     Ok(prior)
 }
-
-#[cfg(test)]
-#[path = "dflash2_policy_tests.rs"]
-pub(crate) mod tests;

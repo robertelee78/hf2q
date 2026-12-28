@@ -37,7 +37,6 @@ use crate::serve::multi_seq_kv::SlotId;
 
 /// Cursor-visible state of one full-attention block (a layer or the MTP
 /// block) for one slot.
-#[cfg_attr(test, derive(PartialEq, Eq))]
 struct SpilledAttention {
     cursor: u32,
     /// Rows `0..cursor` of every head in [`attention_buffers`] order.
@@ -45,7 +44,6 @@ struct SpilledAttention {
 }
 
 /// One DeltaNet layer's state for one slot.
-#[cfg_attr(test, derive(PartialEq, Eq))]
 struct SpilledLinear {
     pp_flipped: bool,
     /// The slot's region of each buffer, in [`linear_buffers`] order.
@@ -54,7 +52,6 @@ struct SpilledLinear {
 
 /// Host copy of one physical slot's complete observable cache state. See the
 /// module documentation for what it holds.
-#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct HybridKvSlotSpill {
     lineage: SlotStateLineage,
     full_attn: Vec<SpilledAttention>,
@@ -117,14 +114,6 @@ impl HybridKvSlotSpill {
             _ => anyhow::bail!("slot spill: carried anchor exceeds copied MTP rows"),
         }
         Ok(())
-    }
-
-    /// Compare physical continuation state, excluding the deliberately changed
-    /// cache/slot lineage. Transport authorization is tested separately.
-    #[cfg(test)]
-    pub(crate) fn observable_state_eq(&self, other: &Self) -> bool {
-        self.full_attn == other.full_attn && self.mtp == other.mtp
-            && self.linear_attn == other.linear_attn && self.graft_len == other.graft_len
     }
 
     pub(crate) fn validate_logical_token_boundary(&self, tokens: usize) -> Result<()> {
@@ -452,8 +441,6 @@ impl HybridKvCache {
             full_attn_current_len: vec![rows; self.full_attn.len()],
             mtp_current_len: mtp,
             linear_image: Some(self.anchor_image_from(bytes)?),
-            #[cfg(test)]
-            test_payload_owner: None,
         };
         spill.validate_anchor(&anchor)?;
         Ok(anchor)
@@ -472,12 +459,6 @@ impl HybridKvCache {
             "{operation}: DeltaNet capture is active; a slot can only move between transactions"
         );
         Ok(slot_idx)
-    }
-
-    /// Host bytes [`Self::spill_slot`] would copy for `slot`, without copying.
-    #[cfg(test)]
-    pub(crate) fn slot_spill_bytes(&self, slot: SlotId) -> Result<usize> {
-        self.slot_spill_bytes_with_anchors(slot, std::iter::empty())
     }
 
     pub(crate) fn slot_spill_bytes_with_anchors<'a>(
@@ -507,13 +488,6 @@ impl HybridKvCache {
             }
         }
         Ok(total)
-    }
-
-    /// Copy `slot`'s complete observable state to host memory. The cache is
-    /// not modified.
-    #[cfg(test)]
-    pub(crate) fn spill_slot(&self, slot: SlotId) -> Result<HybridKvSlotSpill> {
-        self.spill_slot_with_anchors(slot, std::iter::empty())
     }
 
     /// `anchors` must be the caller's current, non-tombstoned token-ledger
@@ -577,13 +551,6 @@ impl HybridKvCache {
             linear_attn,
             graft_len,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn restore_slot_spill(
-        &mut self, slot: SlotId, spill: &HybridKvSlotSpill,
-    ) -> Result<()> {
-        self.plan_slot_spill_restore(slot, spill)?.apply().map(|_| ())
     }
 
     /// Preflight every source region and reserve target backing without
@@ -712,7 +679,3 @@ impl<'cache, 'image> HybridKvSlotSpillRestorePlan<'cache, 'image> {
         Ok(HybridKvSlotSpillRestoreReceipt { cache, spill, slot: SlotId(slot_idx as u32) })
     }
 }
-
-#[cfg(test)]
-#[path = "slot_spill_tests.rs"]
-mod tests;

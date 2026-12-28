@@ -12,8 +12,7 @@ from qwen38_n1_verdict import FILE_LIMIT, loads, require, test_harness
 import qwen38_n1_process as child
 
 PROFILE = "gemma-matched-v1"
-EXTRA_MODULES = ("gemma_matched_profile.py", "gemma_matched_stats.py",
-                 "test_gemma_matched_profile.py", "test_gemma_matched_stats.py")
+EXTRA_MODULES = ("gemma_matched_profile.py", "gemma_matched_stats.py")
 TESTS = {"ports": ("accepts_u16_ports", "rejects_invalid_ports"),
          "qwen38_n1_fixture": ("tests::boundary_ports_accepted", "tests::zero_and_overflow_rejected")}
 

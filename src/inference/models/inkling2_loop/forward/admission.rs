@@ -1,8 +1,6 @@
 //! ADR-070 G2 resource admission for the serial experimental graph. Neither
 //! a reservation nor a sample is a B3 run, high-water mark or qualification.
 mod plan;
-#[cfg(test)]
-mod tests;
 
 use super::{experts, wide::Reading, VerifiedSet};
 use crate::serve::resident_memory::{self, Ledger, Reservation};

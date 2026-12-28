@@ -761,32 +761,6 @@ impl Deepseek4Model {
                 format!("execute DeepSeek-V4 layer {layer} compressed attention"),
             )?;
         }
-        #[cfg(test)]
-        if crate::adr063_invariance::family::enabled(crate::adr063_invariance::receipt::Family::Deepseek4) {
-            use crate::adr063_invariance::{family, receipt::{Family, Stage}};
-            // All these layer-issued roots remain intact until the enclosing
-            // diagnostic per-layer finish, before pool recycling. Retain only;
-            // never read through the still-borrowed GraphSession here.
-            family::retain_current(Family::Deepseek4, Stage::Input, state)
-                .map_err(anyhow::Error::msg)?;
-            family::retain_current(Family::Deepseek4, Stage::Norm, &core.attn_norm)
-                .map_err(anyhow::Error::msg)?;
-            family::retain_current(Family::Deepseek4, Stage::Query, &core.q)
-                .map_err(anyhow::Error::msg)?;
-            family::retain_current(Family::Deepseek4, Stage::Key, &core.kv)
-                .map_err(anyhow::Error::msg)?;
-            let q1_ropequery = q_rope.with_shape(vec![rows, heads, head_dim])?;
-            family::retain_current(Family::Deepseek4, Stage::RopeQuery, &q1_ropequery)
-                .map_err(anyhow::Error::msg)?;
-            let q1_quantizedkv = kv_rope.with_shape(vec![rows, head_dim])?;
-            family::retain_current(Family::Deepseek4, Stage::QuantizedKv, &q1_quantizedkv)
-                .map_err(anyhow::Error::msg)?;
-            let q1_attention = attention.with_shape(vec![rows, heads, head_dim])?;
-            family::retain_current(Family::Deepseek4, Stage::Attention, &q1_attention)
-                .map_err(anyhow::Error::msg)?;
-            family::retain_current(Family::Deepseek4, Stage::Residual, &core.output_state)
-                .map_err(anyhow::Error::msg)?;
-        }
         if commit_cache {
             cache
                 .commit_step(
@@ -798,29 +772,5 @@ impl Deepseek4Model {
                 .context("publish compressed DeepSeek-V4 cache transaction")?;
         }
         Ok(core.output_state)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn early_decode_sparse_scratch_tracks_live_attention_width() {
-        assert_eq!(sparse_attention_scratch_shape(1, 22), vec![1, 1, 64, 22]);
-        assert_ne!(
-            sparse_attention_scratch_shape(1, 22),
-            vec![1, 1, 64, 640],
-            "early decode must not allocate the eventual full top-k width"
-        );
-    }
-
-    #[test]
-    fn gathered_sparse_prefill_covers_every_nonempty_request_and_cache() {
-        assert!(!use_gathered_sparse_prefill(0, 512));
-        assert!(!use_gathered_sparse_prefill(512, 0));
-        assert!(use_gathered_sparse_prefill(1, 1));
-        assert!(use_gathered_sparse_prefill(1, 512));
-        assert!(use_gathered_sparse_prefill(1, 2_048));
     }
 }

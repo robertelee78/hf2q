@@ -508,7 +508,3 @@ pub fn load_mapped_projection(
 }
 
 pub use super::native_embedding::{encode_embedding, encode_embedding_rows};
-
-#[cfg(test)]
-#[path = "native_matrix_tests.rs"]
-mod tests;

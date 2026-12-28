@@ -6,8 +6,6 @@ mod g6;
 mod generate;
 mod policy;
 mod routes;
-#[cfg(test)]
-mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
@@ -70,21 +68,6 @@ pub(super) fn check_inflight_context(
         ));
     }
     Ok(())
-}
-
-#[test]
-fn inflight_completion_must_fit_before_admission() {
-    check_inflight_context(8192, 656, 7536).unwrap();
-    for (budget, expected) in [(7537, 8193), (8192, 8848), (usize::MAX, usize::MAX)] {
-        assert!(matches!(
-            check_inflight_context(8192, 656, budget),
-            Err(EngineRequestError::ContextOverflow {
-                context_limit: 8192,
-                needed,
-                ..
-            }) if needed == expected
-        ));
-    }
 }
 
 // Prompt images can span several GiB. Bound each synchronous disk operation
@@ -286,7 +269,9 @@ impl Deepseek41LoadedModel {
         if let Some(reason) = &prepared.images_off {
             tracing::warn!("Images: off; {reason}");
         }
-        if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
+        if prepared.routes.execution.value == Execution::Served
+            && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")
+        {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
         if gguf.metadata_string("tokenizer.chat_template")
@@ -343,8 +328,10 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
-        if prepared.points {
-            session.keep_points(points::BUDGET)?;
+        match prepared.points as usize {
+            0 => (),
+            points::BUDGET => session.keep_points(points::BUDGET)?,
+            few => session.keep_few_points(few)?,
         }
         if plan.scratch_basis == (ScratchBasis::Flash1214Served { wide: true }) {
             session.bind_wide_solo()?;

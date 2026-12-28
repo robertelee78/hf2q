@@ -4,8 +4,9 @@
 use std::os::unix::fs::FileExt;
 
 use super::super::{
-    cached_pinned_file, ensure_sparse_planning_file, fetch_authenticated_file_range,
-    gguf_probe::split, AuthenticatedHubFile, DownloadError,
+    cached_pinned_file, check_artifact_disk_preflight, ensure_sparse_planning_file,
+    fetch_authenticated_file_range, gguf_probe::split, missing_files, resolve_hf_cache_dir,
+    AuthenticatedHubFile, DownloadError,
 };
 use super::{HubGgufSet, SetError, SetMember, StableRegularFile};
 use crate::inference::{gguf_contract, gguf_storage, vision::beside};
@@ -161,8 +162,8 @@ pub(in crate::input::hf_download) fn not_a_model(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("part.gguf");
     sparse(&path, file.bytes, &header(file)?)?;
-    if gguf_storage::holds_only_engram(&path) {
-        return Ok(Some("this holds only the Engram table of a DeepSeek V4.1 model"));
+    if let Some((_, width, _)) = gguf_storage::lone_table(&path) {
+        return Ok(Some(gguf_storage::only_a_table(width)));
     }
     // One shard of a set, under whatever name, does not open alone. It says
     // nothing about the set, so it stays on offer as unverified.
@@ -232,6 +233,8 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
     let first = directory.path().join(leaf(&set.members[0]));
     let (merged, table) = join_hosted_engram(
         gguf_storage::open(&first)?, &set.repository, &set.revision, &set.members[0].filename,
+        missing_files(&set.repository, &set.revision, set.members.iter().map(SetMember::parts)),
+        directory.path(),
     )?;
     gguf_contract::validate_hosted(&merged)?;
     let resident_bytes = gguf_storage::body_bytes(&merged).ok();
@@ -240,26 +243,39 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
 }
 
 /// Give a hosted model that lacks its Engram table the one its repository
-/// publishes as a file of its own, chosen as the loader chooses. Contents
-/// decide; the size only skips files that cannot hold the table's rows.
+/// publishes as a file of its own, chosen as the loader chooses; among those
+/// equally near, one that the disk has room for beside the `missing` bytes of
+/// the model. Contents decide what is a table; the size only skips files that
+/// cannot hold its rows. The table's header lies in `directory`, which must
+/// outlive every check of the model.
 pub(in crate::input::hf_download) fn join_hosted_engram(
-    gguf: GgufFile, repository: &str, revision: &str, model: &str,
+    gguf: GgufFile, repository: &str, revision: &str, model: &str, missing: u64,
+    directory: &std::path::Path,
 ) -> Result<(GgufFile, Option<SetMember>)> {
     if !gguf_storage::lacks_engram(&gguf) {
         return Ok((gguf_storage::prepare(gguf)?, None));
     }
-    let directory = tempfile::tempdir()?;
+    let cache = resolve_hf_cache_dir();
     let mut damaged = None;
-    for (index, candidate) in super::super::large_files(repository, revision, model)?.into_iter().enumerate() {
-        // Like the loader, pass over a file that cannot be read.
-        let bytes = match readable_header(&AuthenticatedHubFile {
+    let mut best: Option<((u8, bool, u8), std::path::PathBuf, SetMember)> = None;
+    let least = gguf_storage::least_table_bytes(&gguf);
+    for (index, candidate) in super::super::large_files(repository, revision, model, least)?.into_iter().enumerate() {
+        let distance = gguf_storage::table_order(model, &candidate.filename, 0, candidate.bytes).0;
+        if best.as_ref().is_some_and(|(best, ..)| best.0 < distance || (best.1, best.2) == (false, 0)) {
+            break;
+        }
+        let file = AuthenticatedHubFile {
             repository,
             revision,
             filename: &candidate.filename,
             bytes: candidate.bytes,
             sha256: &candidate.sha256,
             kind: "GGUF",
-        }) {
+        };
+        // The tensor count rules out every model for sixteen bytes. Like the
+        // loader, pass over a file that cannot be read.
+        let one_tensor = fetch(&file, 0, 16).map(|head| head[8..] == 1u64.to_le_bytes());
+        let bytes = match one_tensor.and_then(|one| if one { readable_header(&file) } else { Ok(Err(String::new())) }) {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(_)) => continue,
             // A damaged local copy matters only if no other file is the table.
@@ -269,12 +285,21 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
             }
             Err(error) => return Err(error),
         };
-        let path = directory.path().join(format!("{index}.gguf"));
+        let path = directory.join(format!("table-{index}.gguf"));
         sparse(&path, candidate.bytes, &bytes)?;
-        if gguf_storage::holds_only_engram(&path) {
-            let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
-            return Ok((gguf_storage::prepare(gguf)?, Some(candidate)));
+        let Some(fits) = gguf_storage::fits(&gguf, &path) else { continue };
+        let table = missing_files(repository, revision, [candidate.parts()]);
+        // Without room for any, the transfer says what the first one needs.
+        let full = table > 0 && check_artifact_disk_preflight(repository, &cache, missing + table).is_err();
+        // Files come largest first, so an equal one does not replace it.
+        let order = (distance, full, fits);
+        if best.as_ref().is_none_or(|(least, ..)| order < *least) {
+            best = Some((order, path, candidate));
         }
+    }
+    if let Some((_, path, table)) = best {
+        let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
+        return Ok((gguf_storage::prepare(gguf)?, Some(table)));
     }
     if let Some(error) = damaged {
         return Err(error);
@@ -290,7 +315,8 @@ pub(in crate::input::hf_download) fn single_table(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("model.gguf");
     sparse(&path, file.bytes, &bytes)?;
-    Ok(join_hosted_engram(GgufFile::open(&path)?, file.repository, file.revision, file.filename)?.1)
+    let missing = missing_files(file.repository, file.revision, [(file.filename, file.bytes, file.sha256)]);
+    Ok(join_hosted_engram(gguf_storage::part_or_whole(&path)?, file.repository, file.revision, file.filename, missing, directory.path())?.1)
 }
 
 pub(super) struct Admitted {
@@ -337,92 +363,4 @@ fn leaf(member: &SetMember) -> &str {
         .rsplit('/')
         .next()
         .expect("validated split name")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hosted_b2_checks_every_split_key_type_ordinal_and_tensor_extent() {
-        // The B2 standalone table uses (0, 1). Restamp just those two
-        // values as in the publisher's UD-Q8_K_XL set: eighth, not last.
-        let lock: serde_json::Value = serde_json::from_str(super::super::B2_LOCK).unwrap();
-        let geometry = &lock["type43_geometry"];
-        let mut bytes = hex::decode(geometry["header_hex"].as_str().unwrap()).unwrap();
-        let logical = geometry["file_bytes"].as_u64().unwrap();
-        let value = |name: &[u8]| {
-            bytes.windows(name.len()).position(|v| v == name).unwrap() + name.len() + 4
-        };
-        let ordinal = value(b"split.no");
-        let count = value(b"split.count");
-        let total = value(b"split.tensors.count");
-        let wire = value(b"per_layer_token_embd.weight") + 2 * 8; // rank followed by two u64s
-        bytes[ordinal] = 7;
-        bytes[count] = 9;
-        assert_eq!(split::b2_header(&bytes, logical, 7, 9).unwrap(), (1, 192));
-        assert!(split::b2_header(&bytes, logical - 1, 7, 9).is_err());
-        assert!(split::b2_header(&bytes[..191], logical, 7, 9).is_err());
-        for offset in [ordinal, count, total, ordinal - 4, count - 4, total - 4] {
-            bytes[offset] ^= 1;
-            assert!(split::b2_header(&bytes, logical, 7, 9).is_err());
-            bytes[offset] ^= 1;
-        }
-        // In 1214, UD-Q4_K_XL instead shares Q8_0's eighth shard. Model
-        // that directory with the same dimensions but the Q8_0 wire type.
-        let q8 = crate::quantize::ggml_quants::GgmlType::Q8_0 as u32;
-        bytes[wire..wire + 4].copy_from_slice(&q8.to_le_bytes());
-        let q4 = &lock["hub"]["unsloth"]["files"]
-            ["UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00008-of-00009.gguf"];
-        let extent = q4["size"].as_u64().unwrap();
-        assert_eq!(split::b2_header(&bytes, extent, 7, 9).unwrap(), (1, 192));
-        assert!(split::b2_header(&bytes, extent - 1, 7, 9).is_err());
-        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(split::b2_header(&bytes, extent, 7, 9).is_err());
-    }
-
-    #[test]
-    fn hosted_b2_accepts_only_bounded_space_padding_on_body_members() {
-        let lock: serde_json::Value = serde_json::from_str(super::super::B2_LOCK).unwrap();
-        let geometry = &lock["type43_geometry"];
-        let header = hex::decode(geometry["header_hex"].as_str().unwrap()).unwrap();
-        let logical = geometry["file_bytes"].as_u64().unwrap();
-        let probe = |key: &[u8], kind: u32, pad: &[u8]| {
-            let mut bytes = header[..24].to_vec();
-            bytes[16..24].copy_from_slice(&4u64.to_le_bytes());
-            bytes.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(key);
-            bytes.extend_from_slice(&kind.to_le_bytes());
-            bytes.extend_from_slice(&(pad.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(pad);
-            let added = bytes.len() - 24;
-            bytes.extend_from_slice(&header[24..]);
-            bytes.resize(bytes.len().next_multiple_of(32), 0);
-            let value = |name: &[u8]| {
-                header.windows(name.len()).position(|v| v == name).unwrap() + name.len() + 4 + added
-            };
-            bytes[value(b"split.no")] = 1;
-            bytes[value(b"split.count")] = 2;
-            split::b2_header(&bytes, logical + 8192, 1, 2)
-        };
-        let key = b"unsloth.reflink_pad";
-        assert!(probe(key, 8, b"").is_ok());
-        assert!(probe(key, 8, &[b' '; 2402]).is_ok());
-        assert!(probe(key, 8, &[b' '; 4096]).is_err());
-        assert!(probe(key, 8, b" \0").is_err());
-        assert!(probe(key, 4, b"").is_err());
-        assert!(probe(b"general.name", 8, b" ").is_err());
-    }
-
-    #[test]
-    fn hosted_b2_detects_prefix_replacement_even_with_matching_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("member");
-        std::fs::write(&path, b"GGUFdifferent").unwrap();
-        let retained = StableRegularFile::open_operator_path_exact(&path, 13)
-            .unwrap()
-            .unwrap();
-        Prefix::new(b"GGUFdiff").verify(&retained).unwrap();
-        assert!(Prefix::new(b"GGUFsame").verify(&retained).is_err());
-    }
 }

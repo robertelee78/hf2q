@@ -46,11 +46,6 @@ impl Encode<'_, '_> {
                         false,
                         allocate,
                     )?;
-                    #[cfg(test)]
-                    {
-                        trace::hold(&format!("blk.{layer}.pair_kv"), &kv)?;
-                        trace::hold(&format!("blk.{layer}.pair_gate"), &gate)?;
-                    }
                     self.pool_pairs(&kv, &gate, &norm, compressed, buffers)?;
                     if let Some(cut) = buffers.cut {
                         let saved = cut.pools(layer).context("missing encoder cut pair")?;
@@ -90,8 +85,6 @@ impl Encode<'_, '_> {
                     (self.norm(&kv, &norm)?, self.start, &self.rotary.compressed)
                 }
             };
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.latent"), &latent)?;
 
             let keys = keys.context("V4.1 compressed rows need index keys")?;
             let k = self.index_keys(layer, &latent, compressor)?;
@@ -101,11 +94,7 @@ impl Encode<'_, '_> {
                 phases,
                 keys,
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
-                #[cfg(test)]
-                &format!("blk.{layer}.key_raw"),
             )?;
-            #[cfg(test)]
-            trace::snapshot(self, &format!("blk.{layer}.key"), keys)?;
             self.append_compressed(
                 keys,
                 buffers.index.context("missing V4.1 key cache")?,
@@ -117,11 +106,7 @@ impl Encode<'_, '_> {
                 phases,
                 compressed,
                 DeepSeek41ActivationFormat::KvFp4E2m1E4m3Block16,
-                #[cfg(test)]
-                &format!("blk.{layer}.latent_rotary_raw"),
             )?;
-            #[cfg(test)]
-            trace::snapshot(self, &format!("blk.{layer}.latent_rotary"), compressed)?;
             let offset = buffers
                 .compressed_offset
                 .context("missing V4.1 KV offset")?;
@@ -141,7 +126,6 @@ impl Encode<'_, '_> {
         phases: &MlxBuffer,
         output: &MlxBuffer,
         format: DeepSeek41ActivationFormat,
-        #[cfg(test)] label: &str,
     ) -> Result<()> {
         let rows = phases.shape()[0];
         let width = input.shape()[1];
@@ -152,11 +136,6 @@ impl Encode<'_, '_> {
             &output.with_shape(shape)?,
             false,
         )?;
-        #[cfg(test)]
-        if trace::capturing() {
-            let raw = self.f32(&output.with_shape(vec![rows, 1, width])?)?;
-            trace::hold(label, &raw)?;
-        }
         self.quant_bf16_in_place(&output.with_shape(vec![rows, width])?, format)
     }
 

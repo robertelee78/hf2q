@@ -190,24 +190,3 @@ fn verified_corpus(
     );
     Ok(corpus)
 }
-
-#[cfg(test)]
-pub(super) fn embedded_corpus_bytes_for_test() -> [(&'static [u8], &'static str, DatasetSplit); 3] {
-    [
-        (
-            CALIBRATION,
-            "962ad640b9dab5beabcec535fca068b114dccace74d7735d2547fe4facd474e0",
-            DatasetSplit::Calibration,
-        ),
-        (
-            POLICY_VALIDATION,
-            "b5bd050535a9d8effa5deb0552b77d7fb8f4a3f55dd3189771121ca2953fe662",
-            DatasetSplit::PolicyValidation,
-        ),
-        (
-            ACCEPTANCE_HOLDOUT,
-            "29c619efbee46623dea3fdc0c60ce82f2dd7d4fc01cedeb199ad5f774a3ad018",
-            DatasetSplit::AcceptanceHoldout,
-        ),
-    ]
-}

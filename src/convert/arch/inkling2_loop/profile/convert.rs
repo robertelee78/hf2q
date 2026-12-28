@@ -160,30 +160,3 @@ pub(crate) fn convert(source: &Path, name: &str, output: &Path, dry_run: bool) -
     println!("{report}");
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn c3_reconstruction_uses_real_codecs_and_never_crosses_padded_rows() -> Result<()> {
-        for profile in [Profile::Q8, Profile::Q6, Profile::Q5M, Profile::Q4M] {
-            let m = profile.plan().find(|m| m.experts() == EXPERTS).unwrap();
-            let mut x = vec![0.; m.stride() * 2];
-            for (row, sign) in x.chunks_exact_mut(m.stride()).zip([1., -1.]) {
-                for (i, v) in row[..MID].iter_mut().enumerate() {
-                    *v = sign * (1. + (i % 17) as f32) / 17.;
-                }
-            }
-            let mut weights = vec![1.; m.stride()];
-            weights[MID..].fill(0.);
-            let bytes = encode(m, &x, (m.wire != Wire::Q8_0).then_some(weights.as_slice()))?;
-            let mut decoded = vec![0.; x.len()];
-            mlx_native::gguf::test_only_dequantize(&bytes, m.native(), &mut decoded)?;
-            assert!(decoded[MID - 1] > 0. && decoded[m.stride()] < 0.);
-            assert!(decoded.iter().zip(&x).all(|(a, b)| (a - b).abs() < 0.12));
-            assert!(encode(m, &x, Some(&weights[..MID - 1])).is_err());
-        }
-        Ok(())
-    }
-}

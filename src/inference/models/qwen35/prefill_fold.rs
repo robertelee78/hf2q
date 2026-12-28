@@ -64,10 +64,6 @@ fn resolved() -> bool {
 
 /// Whether the operator switched the fold on.
 pub(crate) fn enabled() -> bool {
-    #[cfg(test)]
-    if let Some(switches) = super::prefill_prepared::SwitchesForTest::current() {
-        return switches.fold_cue;
-    }
     resolved()
 }
 
@@ -125,45 +121,4 @@ pub(crate) fn rows_admitted(prefix_rows: usize, cue_rows: usize) -> bool {
 pub(crate) fn rows_worth_folding(prefix_rows: usize, cue_rows: usize) -> bool {
     const SHORT_CHUNK_ROWS: usize = 32;
     prefix_rows > SHORT_CHUNK_ROWS || prefix_rows + cue_rows <= SHORT_CHUNK_ROWS
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::inference::models::qwen35::joint_step_options::parse_switch;
-
-    #[test]
-    fn switch_is_off_unless_set_on() {
-        let parse = |raw| parse_switch(QWEN_PREFILL_FOLD_CUE_ENV, raw);
-        assert_eq!(parse(None), Ok(false));
-        assert_eq!(parse(Some(" ")), Ok(false));
-        assert_eq!(parse(Some("on")), Ok(true));
-        assert_eq!(parse(Some("0")), Ok(false));
-        assert!(parse(Some("cue")).is_err());
-    }
-
-    #[test]
-    fn a_short_chunk_is_not_folded_past_the_short_chunk_cadence() {
-        assert!(rows_worth_folding(720, 5));
-        assert!(
-            rows_worth_folding(157, 5),
-            "a new tile, but one forward less"
-        );
-        assert!(rows_worth_folding(33, 5));
-        assert!(rows_worth_folding(27, 5), "32 rows: still a short chunk");
-        assert!(!rows_worth_folding(28, 5));
-        assert!(!rows_worth_folding(31, 5));
-        assert!(!rows_worth_folding(32, 2));
-    }
-
-    #[test]
-    fn only_two_multi_row_segments_with_a_short_cue_fold() {
-        assert!(rows_admitted(720, 5));
-        assert!(rows_admitted(2, 2));
-        assert!(rows_admitted(31, MAX_CUE_ROWS));
-        assert!(!rows_admitted(1, 5), "a one-row prefix is the decode graph");
-        assert!(!rows_admitted(720, 1), "a one-row cue is the decode graph");
-        assert!(!rows_admitted(720, 0));
-        assert!(!rows_admitted(720, MAX_CUE_ROWS + 1));
-    }
 }

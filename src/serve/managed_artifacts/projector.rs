@@ -228,58 +228,6 @@ pub(super) fn download_projector_with_progress(
     )?)
 }
 
-#[cfg(test)]
-pub(super) fn resolve_projector(
-    candidate: &mut Candidate,
-    model_dirs: &[PathBuf],
-    warnings: &mut Vec<String>,
-) -> Result<Option<PathBuf>> {
-    if !text_requires_projector(&candidate.path)? {
-        return Ok(None);
-    }
-    match verify_candidate_projector(candidate) {
-        Ok(Some(path)) => return Ok(Some(path)),
-        Ok(None) => {}
-        Err(error) => warnings.push(format!(
-            "local mmproj verification failed; serving text-only: {error}"
-        )),
-    }
-    let reference = HfModelReference::parse(&candidate.repository, Some(&candidate.revision))?;
-    match resolve_hub_gguf_catalog(reference) {
-        Ok(catalog) => Ok(best_effort_projector_with_catalog(
-            candidate,
-            model_dirs,
-            &catalog,
-            catalog.requires_projector,
-            warnings,
-        )),
-        Err(error) => {
-            warnings.push(format!(
-                "multimodal projector metadata unavailable; serving text-only: {error}"
-            ));
-            Ok(None)
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn best_effort_projector_with_catalog(
-    candidate: &mut Candidate,
-    model_dirs: &[PathBuf],
-    catalog: &HubGgufCatalog,
-    repository_requires_projector: bool,
-    warnings: &mut Vec<String>,
-) -> Option<PathBuf> {
-    best_effort_projector_with_catalog_with_progress(
-        candidate,
-        model_dirs,
-        catalog,
-        repository_requires_projector,
-        warnings,
-        &mut |_| {},
-    )
-}
-
 pub(super) fn best_effort_projector_with_catalog_with_progress(
     candidate: &mut Candidate,
     model_dirs: &[PathBuf],
@@ -325,24 +273,6 @@ pub(super) fn best_effort_projector_with_catalog_expected_with_progress(
             None
         }
     }
-}
-
-#[cfg(test)]
-pub(super) fn resolve_projector_with_catalog(
-    candidate: &mut Candidate,
-    model_dirs: &[PathBuf],
-    catalog: &HubGgufCatalog,
-    warnings: &mut Vec<String>,
-) -> Result<Option<PathBuf>> {
-    resolve_projector_with_catalog_requirement(
-        candidate,
-        model_dirs,
-        catalog,
-        catalog.requires_projector,
-        None,
-        warnings,
-        &mut |_| {},
-    )
 }
 
 fn resolve_projector_with_catalog_requirement(
@@ -466,7 +396,7 @@ pub(super) fn select_projector_companion(
     // The other companions of a model, by what the catalog says they are.
     companions.retain(|artifact| {
         let what = artifact.unavailable_reason.as_deref().unwrap_or_default();
-        !["drafter", "MTP", "Engram"].iter().any(|other| what.contains(other))
+        !["drafter", "MTP", "Engram", "n-gram"].iter().any(|other| what.contains(other))
     });
     match companions.as_slice() {
         [] => return Ok(None),

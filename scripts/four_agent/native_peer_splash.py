@@ -115,8 +115,7 @@ TIMINGS = frozenset({'prompt_n', 'prompt_ms', 'prompt_per_second', 'predicted_n'
 SAME_GGUF_UNAVAILABLE = None
 NATIVE_COMPARISON = None
 PEER_CASE_REFUSAL = 'a Splash case is the Q3 arm --splash-case, never --peer-case (ADR-063 Splash peer of record)'
-CLIENT_MODULES = ('native_peers.py', 'native_peer_splash.py', 'native_peer_splash_ready.py',
-                  'test_native_peer_splash.py')
+CLIENT_MODULES = ('native_peers.py', 'native_peer_splash.py', 'native_peer_splash_ready.py')
 PROCESSES = ('splash',)                  # build/splash serve-native (the engine child of the Python server)
 PYTHON_MODULES = ('server.server',)     # the Python server under the pinned .venv (server/server.py), engine or not
 BASELINES = {}

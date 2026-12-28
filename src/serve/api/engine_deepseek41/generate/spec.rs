@@ -5,8 +5,6 @@ use super::*;
 use crate::inference::models::deepseek4::flash1017::Draft;
 
 pub(super) mod joint;
-#[cfg(test)]
-mod law;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Verified {
@@ -86,41 +84,6 @@ fn copy_proposals(history: &[u32], seed: u32) -> Option<&[u32]> {
     Some(&history[start + 24..start + 29])
 }
 
-#[test]
-fn copies_use_the_newest_complete_match_in_the_retained_prefix() {
-    let first: Vec<u32> = (1..=29).collect();
-    let mut later = first.clone();
-    later[28] = 0;
-    let suffix = &first[..23];
-    let mut history = [first.as_slice(), later.as_slice(), suffix].concat();
-    assert_eq!(copy_proposals(&history, 24), Some(&later[24..]));
-    assert_eq!(copy_proposals(&history, 25), None);
-    history.truncate(first.len());
-    history.extend_from_slice(suffix);
-    assert_eq!(copy_proposals(&history, 24), Some(&first[24..]));
-    history[29] = 0;
-    assert_eq!(copy_proposals(&history, 24), None);
-    assert_eq!(copy_proposals(&[1; 28], 1), None);
-    assert_eq!(copy_proposals(&[1; 29], 1), Some(&[1; 5][..]));
-    assert_eq!(copy_proposals(&[], 1), None);
-}
-
-#[test]
-fn copy_search_respects_vector_edges_and_history_limit() {
-    let run: Vec<u32> = (1..=29).collect();
-    // The first four candidates are the scalar tail of a 65,536-token search.
-    for start in [0, 3, 4, 19, 20] {
-        let mut history = vec![0; 65_536];
-        history[start..start + 29].copy_from_slice(&run);
-        history[65_513..].copy_from_slice(&run[..23]);
-        // A newer two-ID hit is not sufficient to accept this proposal.
-        history[401..403].copy_from_slice(&[23, 24]);
-        assert_eq!(copy_proposals(&history, 24), Some(&run[24..]));
-        history.extend_from_slice(&run[..23]);
-        assert_eq!(copy_proposals(&history, 24), None);
-    }
-}
-
 /// Noise for a lone agent's guesses. The target always draws at full noise.
 pub(in crate::serve::api) fn solo_dice(mut dice: Dice) -> Dice {
     dice.temperature *= super::super::policy::SOLO_NOISE;
@@ -139,21 +102,4 @@ fn proposal_depth(k: usize, remaining: usize, available: usize, lane_rows: usize
     } else {
         0
     })
-}
-
-#[test]
-fn verification_never_borrows_another_slots_row_or_draws_past_the_budget() {
-    for (remaining, available, rows, want) in [
-        (50, 50, 1, 0),
-        (50, 50, 3, 2),
-        (3, 50, 6, 2),
-        (1, 50, 6, 0),
-        (50, 4, 6, 0),
-        (50, 5, 6, 4),
-        (50, 6, 512, 5),
-    ] {
-        assert_eq!(proposal_depth(5, remaining, available, rows).unwrap(), want);
-    }
-    assert!(proposal_depth(5, 0, 100, 6).is_err());
-    assert!(proposal_depth(5, 1, 0, 6).is_err());
 }

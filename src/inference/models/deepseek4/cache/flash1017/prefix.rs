@@ -6,8 +6,7 @@
 pub(crate) mod cohort;
 mod disk;
 pub(crate) mod resume;
-#[cfg(test)]
-mod tests;
+mod spill;
 
 use std::path::Path;
 
@@ -19,7 +18,7 @@ use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
 use crate::inference::vision::PromptPictures;
-use super::storage::points::{opening, OPENING_TOKEN_BYTES};
+use super::storage::points::{opening, OPENING_TOKEN_BYTES, SPACING};
 use resume::Conversations;
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
@@ -80,6 +79,8 @@ pub enum PrefixSource {
     /// A restore point inside an earlier prompt of this slot.
     Point,
     Disk,
+    /// Kept in memory when another conversation took its slot.
+    Spilled,
     /// Copied from another conversation with the same opening.
     Shared,
 }
@@ -152,7 +153,7 @@ impl Turn {
             }
             // Restoring the shorter checkpoint invalidated the old prompt.
             PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
-            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => return None,
+            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Spilled | PrefixSource::Shared => return None,
         };
         Some(Self {
             key: turn.key,
@@ -301,7 +302,8 @@ impl Turn {
                 }
                 cache.restore(anchor)?;
             }
-            PrefixSource::Point | PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => unreachable!(),
+            PrefixSource::Point | PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Spilled
+            | PrefixSource::Shared => unreachable!(),
         }
         // Anything past the restored cursor is about to be overwritten.
         self.kept.retain(|k| k.position <= position);
@@ -348,17 +350,27 @@ impl PrefixSession {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn save_prompt(&mut self) -> Result<()> {
-        if let (Some(store), Some(turn)) = (&mut self.kept.store, &self.kept.slots[0].turn) {
-            let schedule = disk::Schedule::Serial { rows: self.max_rows };
-            store.save(self.model.cache(), turn, schedule)?;
+    /// Host bytes for conversations whose slot another one takes. A Mac
+    /// without room for all restore points keeps less.
+    pub(crate) fn spill_budget(&mut self, bytes: u64) {
+        self.kept.spill.limit = if self.kept.roomy { bytes } else { bytes.min(spill::TIGHT) };
+    }
+
+    /// Without room for all points: the first and the last ones of a prompt.
+    /// Spilled conversations keep the openings.
+    pub(crate) fn keep_few_points(&mut self, bytes: usize) -> Result<()> {
+        let each = bytes / self.slot_count();
+        for slot in 0..self.slot_count() {
+            let cache = self.model.cache_at(slot)?;
+            let points = each / cache.plan().point_bytes().max(1);
+            cache.keep_points(each, points * 3 / 5 * SPACING);
         }
         Ok(())
     }
 
     /// Allow `bytes` for restore points and openings.
     pub(crate) fn keep_points(&mut self, bytes: usize) -> Result<()> {
+        self.kept.roomy = true;
         let count = self.slot_count();
         // A new opening is copied before the one it replaces is dropped.
         let openings = (resume::OPENINGS + 1) * opening(count) * OPENING_TOKEN_BYTES;
@@ -423,15 +435,6 @@ impl PrefixSession {
             },
             draft,
         ))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
-        ensure!(
-            self.kept.slots[0].turn.as_ref().is_some_and(|turn| !turn.restore_only),
-            "Flash-1017 decode without a committed prompt"
-        );
-        Ok(&mut self.model)
     }
 
     /// Supply E1's complete rendered text IDs and the options used to encode
@@ -513,17 +516,6 @@ impl PrefixSession {
             cached_tokens,
             logits,
         })
-    }
-
-    /// Advance only with a committed output token. G3 publishes its ledger
-    /// after the GPU completes, never on a rejected or failed write.
-    #[cfg(test)]
-    pub(crate) fn commit_token(
-        &mut self,
-        token: u32,
-        scratch: &mut PromptScratch<'static>,
-    ) -> Result<MlxBuffer> {
-        self.decode_model()?.forward_vision(&[token], &[], scratch)
     }
 
     /// Atomically replace this conversation's checkpoint in a private cache

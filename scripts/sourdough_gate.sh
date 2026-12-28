@@ -192,7 +192,7 @@ fi
 #       1 blank line
 # Both formats end with `prefill: ...\n\n<decoded>` and contain no other
 # blank line in the banner prefix, so finding the first `\n\n` strips both
-# correctly. Mirrors `tests/coherence_matrix.rs::strip_hf2q_header`.
+# correctly.
 #
 # Write TSV to a temp file instead of process substitution — the python
 # heredoc contains literal ) which bash's <( ... ) parser miscounts.

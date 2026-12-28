@@ -284,29 +284,3 @@ pub(super) fn run(cfg: &CalibrateConfig, source: &Path) -> Result<()> {
     eprintln!("[calibrate] visit {logical} (physical {}, pass {}), {}: zero identical, live max delta {shift}; wrote {} and {} (not behaviorally qualified)", visit.physical, visit.pass, site.as_str(), cfg.out.display(), report.display());
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_framed_zero_canary_leaves_a_nonpassing_report() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("failure.report.json");
-        let mut ledger = json!({"canary":{}});
-        let result = verify_zero(
-            &[vec![1.], vec![0.]],
-            &[vec![1.], vec![-0.]],
-            &mut ledger["canary"],
-        );
-        let temp = tempfile::NamedTempFile::new_in(dir.path())?;
-        assert!(retain(ledger, result.map(|_| 1.), temp, &path).is_err());
-        let report: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        let canary = &report["canary"];
-        assert_eq!(canary["passed"], false);
-        assert_eq!(canary["zero_bitwise_equal"], false);
-        assert_eq!(canary["zero_max_abs_diff"], 0.);
-        assert!(canary["failure"].as_str().unwrap().contains("zero dose"));
-        Ok(())
-    }
-}

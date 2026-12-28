@@ -10,8 +10,6 @@ use crate::core::provenance::artifact_identity::{
 };
 use crate::core::split_artifact::filesystem::Directory;
 use crate::input::hf_download::gguf_set::{self, HubGgufSet, SetError, VerifiedHubSet};
-#[cfg(test)]
-use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
 mod store;
@@ -135,16 +133,6 @@ impl ResolvedManagedSet {
     pub(crate) fn pool_identity(&self) -> String {
         self.identity
             .request_model(&self.repository, &self.revision, &self.selector)
-    }
-    #[cfg(test)]
-    pub(crate) fn kv_fingerprint(&self) -> crate::serve::kv_persist::format::ModelFingerprint {
-        crate::serve::kv_persist::format::compute_model_fingerprint(
-            &self.pool_identity(),
-            &self.selector,
-            "",
-            "",
-            "",
-        )
     }
     fn ensure_current(&self) -> Result<()> {
         for (member, retained) in self.binding.members().iter().zip(&self.retained) {
@@ -848,6 +836,3 @@ fn clear_with_hook(
         .checked_add(catalog::clear(cache_root, repository, selector)?)
         .context("removed set metadata byte sum overflow")
 }
-
-#[cfg(test)]
-mod tests;

@@ -5,12 +5,6 @@ use mlx_native::graph::GraphSession;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use mlx_native::{KernelRegistry, MlxBuffer, MlxDevice};
 
-#[cfg(test)]
-thread_local! { static OMIT_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[cfg(test)]
-pub(super) fn set_omit_copy(value: bool) {
-    OMIT_COPY.with(|flag| flag.set(value));
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_window_write(
@@ -27,10 +21,6 @@ pub(super) fn encode_window_write(
     head_dim: usize,
 ) -> Result<()> {
     session.barrier_between(window_write_inputs, &[&layer_cache.window_kv]);
-    #[cfg(test)]
-    if OMIT_COPY.with(std::cell::Cell::get) {
-        return Ok(());
-    }
     dispatch_kv_cache_copy(
         session.encoder_mut(),
         registry,

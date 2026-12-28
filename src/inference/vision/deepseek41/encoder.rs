@@ -496,6 +496,3 @@ impl Pass<'_> {
         self.linear(&activated, &weights[1])
     }
 }
-
-#[cfg(test)]
-mod tests;

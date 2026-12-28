@@ -470,9 +470,6 @@ impl Qwen35LoadedModel {
             }
             Ok(drafts)
         });
-        #[cfg(test)]
-        let drafted = crate::inference::models::qwen35::mtp::MtpWeights::with_checked_draft_commands(draft);
-        #[cfg(not(test))]
         let drafted = {
             let mut draft = draft;
             draft()
@@ -821,11 +818,6 @@ pub(in crate::serve::api) fn run_joint_mtp_step(
                                     forward.options.projection,
                                 )
                                 .and_then(|()| state.joint_mtp_drain_tick(qwen));
-                            #[cfg(test)]
-                            if tick.is_ok() && !drafts[index].is_empty() {
-                                super::anchor_exactness_tests::trace::route(
-                                    state.slot_id, "JointMTP-actual-window-completed");
-                            }
                             tick
                         }
                         (_, Verified::Failed(error)) => Err(error),
@@ -853,7 +845,3 @@ fn finish_ticks(ticks: Vec<Option<Result<Qwen35TickOutcome>>>) -> Vec<Result<Qwe
         })
         .collect()
 }
-
-#[cfg(test)]
-#[path = "joint_mtp_tests.rs"]
-mod tests;

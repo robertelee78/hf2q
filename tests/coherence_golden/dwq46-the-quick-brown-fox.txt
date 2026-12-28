@@ -1,8 +1,0 @@
- jumps over the lazy dog.
-
-```python
-import sys
-import time
-
-
-

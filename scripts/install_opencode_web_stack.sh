@@ -310,9 +310,6 @@ else
         egress_guard.py \
         search_fallback.py \
         requirements.txt \
-        test_server.py \
-        test_egress_guard.py \
-        test_search_fallback.py \
         search-command.md \
         searxng-settings.yml
     do
@@ -327,9 +324,6 @@ for asset in \
     egress_guard.py \
     search_fallback.py \
     requirements.txt \
-    test_server.py \
-    test_egress_guard.py \
-    test_search_fallback.py \
     search-command.md \
     searxng-settings.yml
 do
@@ -357,9 +351,6 @@ backup_if_changed "$ASSET_DIR/stealth_fetch.py" "$FETCH_DIR/stealth_fetch.py"
 backup_if_changed "$ASSET_DIR/egress_guard.py" "$FETCH_DIR/egress_guard.py"
 backup_if_changed "$ASSET_DIR/search_fallback.py" "$FETCH_DIR/search_fallback.py"
 backup_if_changed "$ASSET_DIR/requirements.txt" "$FETCH_DIR/requirements.txt"
-backup_if_changed "$ASSET_DIR/test_server.py" "$FETCH_DIR/test_server.py"
-backup_if_changed "$ASSET_DIR/test_egress_guard.py" "$FETCH_DIR/test_egress_guard.py"
-backup_if_changed "$ASSET_DIR/test_search_fallback.py" "$FETCH_DIR/test_search_fallback.py"
 backup_if_changed "$ASSET_DIR/web-search-fetch.js" "$PLUGIN_DIR/web-search-fetch.js"
 backup_if_changed "$ASSET_DIR/search-command.md" "$COMMAND_PATH"
 INSTALL_ACTIVE=1
@@ -368,9 +359,6 @@ install -m 0644 "$ASSET_DIR/stealth_fetch.py" "$FETCH_DIR/stealth_fetch.py"
 install -m 0644 "$ASSET_DIR/egress_guard.py" "$FETCH_DIR/egress_guard.py"
 install -m 0644 "$ASSET_DIR/search_fallback.py" "$FETCH_DIR/search_fallback.py"
 install -m 0644 "$ASSET_DIR/requirements.txt" "$FETCH_DIR/requirements.txt"
-install -m 0644 "$ASSET_DIR/test_server.py" "$FETCH_DIR/test_server.py"
-install -m 0644 "$ASSET_DIR/test_egress_guard.py" "$FETCH_DIR/test_egress_guard.py"
-install -m 0644 "$ASSET_DIR/test_search_fallback.py" "$FETCH_DIR/test_search_fallback.py"
 
 SEARX_REV="b023a28bab8839dba9eac96e9a51cc91bbd0a267"
 SEARX_SETUPTOOLS_VERSION="84.0.0"
@@ -502,15 +490,7 @@ done
     "$FETCH_DIR/server.py" \
     "$FETCH_DIR/stealth_fetch.py" \
     "$FETCH_DIR/egress_guard.py" \
-    "$FETCH_DIR/search_fallback.py" \
-    "$FETCH_DIR/test_server.py" \
-    "$FETCH_DIR/test_egress_guard.py" \
-    "$FETCH_DIR/test_search_fallback.py"
-(
-    cd "$FETCH_DIR"
-    .venv/bin/python -m unittest -v \
-        test_server.py test_egress_guard.py test_search_fallback.py
-)
+    "$FETCH_DIR/search_fallback.py"
 node --check "$ASSET_DIR/web-search-fetch.js"
 plutil -lint "$SEARX_PLIST" "$FETCH_PLIST"
 

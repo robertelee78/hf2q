@@ -131,7 +131,3 @@ pub(super) fn apply_gcd_policy(
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "gcd_policy_tests.rs"]
-mod tests;

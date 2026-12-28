@@ -34,7 +34,6 @@ On a topic branch from current `main`:
 cargo update --workspace --offline   # refresh the hf2q entry in Cargo.lock
 # Move the [Unreleased] notes in CHANGELOG.md under a new [0.1.22] heading
 # Update the release line in docs/shipping-contract.md and the README status row
-# (scripts/test_shipping_contract.sh checks it)
 cargo package --locked --allow-dirty --no-verify
 ls -l target/package/hf2q-0.1.22.crate   # MUST be under 10 MiB
 ```
@@ -43,10 +42,7 @@ When the published `mlx-native` pin changes, update the one reviewed identity
 in `scripts/verify_release_dependency_provenance.sh` together with Cargo.toml and
 Cargo.lock. Its `identity` entry checks both the actual manifest requirement and
 registry lock version/source/checksum; release/cache/cohort/matched-reference
-producers and validators consume that identity. Run
-`bash scripts/test_release_dependency_provenance_contract.sh` before release:
-it checks the real source inputs as well as synthetic refusal cases, so a
-self-consistent stale fixture cannot hide a missed pin update. Historical
+producers and validators consume that identity. Historical
 receipts remain bound to their original source; do not rewrite them for a new
 release. A build or installation failure must be corrected, reviewed and merged
 before a new explicitly authorized workflow attempt, never retried as the same

@@ -23,7 +23,7 @@ NATIVE_COMPARISON = "native-comparison campaign; not the verdict of record"
 VERDICTS = ("Win", "Loss", "Unavailable", "Failed", "Inconclusive", "Pending")
 GATE_STATUSES = ("Pass", "Pending", "Halted", "Fail")
 STOCK_REFERENCE = "stock-hf2q"
-# quality_campaign.py --reference-kind vocabulary (test_f2_q3_tier binds it to quality_campaign.REFERENCE_KINDS).
+# quality_campaign.py --reference-kind vocabulary.
 REFERENCES = {STOCK_REFERENCE: "v0.1.28 stock", "peer": "peer", "splash": "Splash",
               **{f"{kind}-native": f"{kind} native" for kind in native_peers.KINDS}}
 # Same-artifact peer of record of the Qwen families (ADR-063 "Splash peer of record for the Qwen families"): its own
