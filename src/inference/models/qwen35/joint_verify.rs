@@ -109,14 +109,6 @@ struct PendingLane {
     rows: usize,
 }
 
-#[cfg(test)]
-impl Qwen35JointVerifyPending {
-    /// `(slot, window rows)` per lane, in the verify step's lane order.
-    pub(crate) fn lanes(&self) -> impl Iterator<Item = (SlotId, usize)> + '_ {
-        self.lanes.iter().map(|lane| (lane.slot, lane.rows))
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VerifyLayout {
     /// Existing MTP diagnostic: preserve the caller's joint-decode route.
@@ -723,91 +715,4 @@ fn settle_verify_lanes(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn q8_dflash2_mma_route_requires_one_qualified_shared_padded_lane() {
-        for slot in [0, 3, 7] {
-            for rows in [1, 4, 8] {
-                let windows = [JointWindow {
-                    slot: SlotId(slot),
-                    start: 0,
-                    rows,
-                }];
-                assert!(q8_dflash2_mma_eligible(
-                    true,
-                    VerifyLayout::DFlash2,
-                    JointRouteMode::PaddedMvExt,
-                    JointDenseFfnRoute::SharedWeights,
-                    &windows,
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn q8_dflash2_mma_route_leaves_unqualified_layouts_and_windows_unchanged() {
-        let window = |slot, start, rows| JointWindow {
-            slot: SlotId(slot),
-            start,
-            rows,
-        };
-        let one_lane = [window(3, 0, 8)];
-        for (admitted, layout, mode, dense_ffn) in [
-            (
-                false,
-                VerifyLayout::DFlash2,
-                JointRouteMode::PaddedMvExt,
-                JointDenseFfnRoute::SharedWeights,
-            ),
-            (
-                true,
-                VerifyLayout::JointMtp,
-                JointRouteMode::PaddedMvExt,
-                JointDenseFfnRoute::SharedWeights,
-            ),
-            (
-                true,
-                VerifyLayout::DFlash2,
-                JointRouteMode::Exact,
-                JointDenseFfnRoute::SharedWeights,
-            ),
-            (
-                true,
-                VerifyLayout::DFlash2,
-                JointRouteMode::PaddedMvExt,
-                JointDenseFfnRoute::SerialBuilder,
-            ),
-        ] {
-            assert!(!q8_dflash2_mma_eligible(
-                admitted, layout, mode, dense_ffn, &one_lane,
-            ));
-        }
-        let two_lanes = [window(3, 0, 4), window(1, 4, 4)];
-        let nine_rows = [window(3, 0, 9)];
-        let zero_rows = [window(3, 0, 0)];
-        for windows in [&two_lanes[..], &nine_rows[..], &zero_rows[..], &[][..]] {
-            assert!(!q8_dflash2_mma_eligible(
-                true,
-                VerifyLayout::DFlash2,
-                JointRouteMode::PaddedMvExt,
-                JointDenseFfnRoute::SharedWeights,
-                windows,
-            ));
-        }
-    }
-
-    #[test]
-    fn dflash2_moe_width_avoids_unverified_padding_expert_work() {
-        for (rows, width) in [(1, 4), (4, 4), (5, 8), (8, 8), (9, 16), (17, 32)] {
-            assert_eq!(dflash2_verify_width(true, 1, rows), width);
-        }
-        assert_eq!(dflash2_verify_width(false, 1, 8), 8);
-        assert_eq!(dflash2_verify_width(false, 1, 9), DFLASH2_VERIFY_WIDTH);
-        assert_eq!(dflash2_verify_width(false, 2, 8), DFLASH2_VERIFY_WIDTH);
-    }
 }

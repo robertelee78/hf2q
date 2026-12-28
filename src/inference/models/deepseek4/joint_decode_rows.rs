@@ -338,12 +338,6 @@ pub(super) fn encode_window_layer(
 }
 
 impl JointWindowLayer {
-    /// Per-row attention widths.
-    #[cfg(test)]
-    pub(super) fn widths(&self) -> &[usize] {
-        &self.widths
-    }
-
     /// Sparse attention over every row's window (after the window writes).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_attention(
@@ -867,31 +861,6 @@ fn encode_rows_compressor(
 }
 
 impl JointCompressedLayer {
-    /// Row `row`'s `(attention width, physical KV length, flash path)`.
-    #[cfg(test)]
-    pub(super) fn row_shape(&self, row: usize) -> (usize, usize, bool) {
-        let plan = &self.rows[row];
-        let flash = self
-            .flash
-            .as_ref()
-            .is_some_and(|flash| flash.rows.contains(&row));
-        (plan.attention_width, plan.physical_kv_len, flash)
-    }
-
-    /// Row `row`'s attention index storage (window, graft and indexer slots).
-    #[cfg(test)]
-    pub(super) fn row_index_storage(&self, row: usize) -> Vec<i32> {
-        let packed = self
-            .indices
-            .as_logical_slice::<i32>()
-            .expect("packed indices");
-        let end = self
-            .rows
-            .get(row + 1)
-            .map_or(packed.len(), |next| next.index_offset);
-        packed[self.rows[row].index_offset..end].to_vec()
-    }
-
     /// Every row's window write, main compressor, indexer and sparse
     /// attention, phase by phase.
     #[allow(clippy::too_many_arguments)]

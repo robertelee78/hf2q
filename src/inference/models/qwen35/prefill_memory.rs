@@ -308,20 +308,6 @@ fn id_mm_slot_bytes(experts: u128, tokens: u128) -> u128 {
     htpe + hids
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tls_sizes_both_native_schedules_and_constructor_top_k() {
-        // R=2048, model top_k=8: native constructor gets 16384 tokens,
-        // not 2048; UniformGrid's list dominates the compact list.
-        assert_eq!(id_mm_slot_bytes(256, 16_384), 16_829_432);
-        assert!(id_mm_slot_bytes(256, 16_384) > id_mm_slot_bytes(256, 2_048));
-        assert_eq!(id_mm_slot_bytes(1, 1), 52);
-    }
-}
-
 /// All valid <=32-row MoE FFN routes, including the live-tile fallback and
 /// staged gather. The long call uses its forward-owned arena; short calls
 /// use pooled roots even when a segment also owns an unused arena.

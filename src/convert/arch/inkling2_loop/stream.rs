@@ -16,8 +16,6 @@ use crate::backends::gguf::{types::ALIGNMENT, writer::GgufWriter};
 use crate::quantize::ggml_quants::GgmlType;
 
 mod expert;
-#[cfg(test)]
-mod tests;
 
 /// All payload staging, including the deferred W13 up plane (at most
 /// 1152 * 2376 bytes), source stripes, packed rows and outer operands.

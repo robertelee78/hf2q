@@ -218,5 +218,4 @@ follow-up ADR:
 - `docs/converting-qwen35.md` — HF → GGUF conversion howto.
 - `scripts/sourdough_qwen35.sh` — byte-prefix correctness gate.
 - `scripts/qwen35_bench.sh` — match-or-beat performance gate.
-- `tests/integration_qwen35moe.rs` / `tests/integration_qwen35_dense.rs` —
-  CI-visible (opt-in via `--ignored`) generate-smoke tests.
+

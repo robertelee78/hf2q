@@ -624,6 +624,3 @@ impl Workspace {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

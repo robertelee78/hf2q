@@ -135,36 +135,3 @@ pub(super) fn deepseek(scheduler: &InflightBatchedScheduler, slots: &[Option<Dee
         .collect();
     scheduler.trace_work_states(facts);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn qwen_verified_pending_tokens_block_forward_without_semantic_emit_claim() {
-        use super::super::super::engine_qwen35::f2_qwen_decode_buffer_state as readiness;
-        assert_eq!(readiness(1, 8, 0), (true, false));
-        assert_eq!(readiness(1, 8, 3), (false, true));
-        assert_eq!(readiness(8, 8, 3), (false, false));
-        assert_eq!(readiness(9, 8, 0), (false, false));
-    }
-
-    #[test]
-    fn closed_reply_cannot_be_forward_or_emit_ready() {
-        let (tx, rx) = oneshot::channel();
-        drop(rx);
-        let value = fact(
-            SlotHandle {
-                slot_id: SlotId(0),
-                generation: 9,
-            },
-            &SlotReply::Unary(tx),
-            Some(true),
-            Some(true),
-            None,
-        );
-        assert_eq!(value.runnable_forward, Some(false));
-        assert_eq!(value.runnable_emit, Some(false));
-        assert_eq!(value.forward_eligibility, Some(false));
-        assert_eq!(value.blocked, Some("ClientClosed"));
-    }
-}

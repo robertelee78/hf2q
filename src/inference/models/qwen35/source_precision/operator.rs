@@ -44,6 +44,3 @@ pub(crate) use source::{
     preflight_official_qwen38_source_teacher, run_official_qwen38_source_teacher,
     OfficialQwen38SourceTeacherRequestV1,
 };
-
-#[cfg(test)]
-mod tests;

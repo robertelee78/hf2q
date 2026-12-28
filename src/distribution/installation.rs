@@ -150,14 +150,6 @@ pub(crate) fn detect(executable: &Path) -> Result<Installation, InstallationErro
     )
 }
 
-#[cfg(test)]
-pub(super) fn detect_with_manifest_root(
-    executable: &Path,
-    manifest_root: &Path,
-) -> Result<Installation, InstallationError> {
-    detect_for_context(executable, env!("CARGO_PKG_VERSION"), manifest_root)
-}
-
 fn detect_for_context(
     executable: &Path,
     expected_version: &str,

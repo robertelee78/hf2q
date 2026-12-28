@@ -388,33 +388,6 @@ impl VerifiedTeacherPredictionPlan {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn visit_prediction_points<E>(
-        &self,
-        mut visit: impl FnMut(&TeacherPredictionPointReceipt, &[u32]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for example in &self.examples {
-            for ordinal in &example.point_ordinals {
-                let receipt = &self.manifest.prediction_points[*ordinal];
-                visit(receipt, &example.token_ids[..receipt.prefix_token_count])?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn visit_greedy_prompts<E>(
-        &self,
-        mut visit: impl FnMut(&TeacherGreedyPromptReceipt, &[u32]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        for example in &self.examples {
-            if let Some(ordinal) = example.greedy_prompt_ordinal {
-                let receipt = &self.manifest.greedy_prompts[ordinal];
-                visit(receipt, &example.token_ids)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Error)]

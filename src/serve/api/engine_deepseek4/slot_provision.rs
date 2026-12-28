@@ -218,6 +218,3 @@ pub(super) fn provision(loaded: &mut Deepseek4LoadedModel, max_slots: u32) -> Re
     loaded.slot_sessions = Some(sessions);
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

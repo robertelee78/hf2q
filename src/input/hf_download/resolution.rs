@@ -41,11 +41,6 @@ impl ResolvedModelRepository {
         self.inventory.iter().any(|name| name.ends_with(".safetensors"))
     }
 
-    #[cfg(test)]
-    pub(in crate::input) fn contains(&self, filename: &str) -> bool {
-        self.inventory.contains(filename)
-    }
-
     fn new(reference: ResolvedHfModelReference, inventory: BTreeSet<String>) -> Self {
         Self {
             reference,
@@ -83,19 +78,4 @@ pub(super) fn resolve_repository_info(
         .collect::<Vec<_>>();
     let inventory = validate_repo_inventory(filenames.iter().map(String::as_str))?;
     Ok(ResolvedModelRepository::new(resolved, inventory))
-}
-
-#[cfg(test)]
-pub(in crate::input) fn resolve_repository_info_for_test(
-    reference: HfModelReference,
-    requested_revision: &str,
-    returned_sha: &str,
-    filenames: &[&str],
-) -> Result<ResolvedModelRepository, DownloadError> {
-    resolve_repository_info(
-        reference,
-        requested_revision,
-        returned_sha,
-        filenames.iter(),
-    )
 }

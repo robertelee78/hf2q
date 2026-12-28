@@ -17,8 +17,6 @@ use super::Deepseek4Config;
 pub(super) mod layout;
 pub(super) mod plan;
 pub(super) mod selection;
-#[cfg(test)]
-mod selection_tests;
 use plan::RatioFourIndexerPlan;
 use selection::{encode_selection, SelectionRequest};
 

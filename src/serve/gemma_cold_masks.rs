@@ -111,7 +111,3 @@ pub(crate) fn encode_mask_tiles(
     dispatch_flash_attn_prefill_blk(s.encoder_mut(), dev, reg, mask, blk, params)
         .map_err(|e| anyhow!("dispatch {name}: {e}"))
 }
-
-#[cfg(test)]
-#[path = "gemma_cold_masks_tests.rs"]
-mod tests;

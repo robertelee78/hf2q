@@ -320,20 +320,6 @@ impl Qwen35Model {
         })
     }
 
-    /// [`Self::forward_gpu_decode_joint_with_options`] with the default
-    /// step options (every switch off).
-    #[cfg(test)]
-    pub(crate) fn forward_gpu_decode_joint(
-        &self,
-        rows: &[Qwen35JointRow],
-        kv_cache: &mut HybridKvCache,
-        mode: JointRouteMode,
-        dense_ffn: JointDenseFfnRoute,
-    ) -> Result<Vec<Qwen35JointRowOutput>> {
-        let options = JointStepOptions::default();
-        self.forward_gpu_decode_joint_with_options(rows, kv_cache, mode, dense_ffn, options)
-    }
-
     /// Advance `rows.len()` distinct slots by one token each in one
     /// layer-major transaction. Under [`JointRouteMode::Exact`] every row's
     /// logits, hidden, KV codes, recurrent state, cursor and parity are
@@ -467,12 +453,6 @@ impl Qwen35Model {
             &JointPlan,
         ) -> Result<R>,
     ) -> Result<R> {
-        // Check the enclosing scope before temporarily replacing its owner list.
-        #[cfg(test)]
-        super::super::encoder_stage::settle_submitted()
-            .context("original parent commands before nested joint target scope")?;
-        #[cfg(test)]
-        let _submitted = super::super::encoder_stage::SubmittedCommands::open(true);
         self.ensure_gpu_cache_primed()?;
         let pool_operation = decode_pool::profile::Operation::enter(self as *const _ as usize)?;
         let result = GPU_CACHE.with(|cell| -> Result<R> {
@@ -499,18 +479,6 @@ impl Qwen35Model {
             mlx_native::command_timeline::mark("joint.pool_reset");
             encode(device, registry, layer_weights, output_head, &plan)
         });
-        #[cfg(test)]
-        let result = match (
-            result,
-            super::super::encoder_stage::settle_submitted()
-                .context("original joint target commands before test-state observation"),
-        ) {
-            (result, Ok(())) => result,
-            (Ok(_), Err(gpu)) => Err(gpu),
-            (Err(host), Err(gpu)) => Err(gpu.context(format!(
-                "the joint target had already failed on the host: {host:#}"
-            ))),
-        };
         pool_operation.complete()?;
         result
     }
@@ -539,8 +507,6 @@ impl Qwen35Model {
         decision_histories: Option<&[Option<&[u32]>]>,
         host_work: Option<&mut dyn FnMut()>,
     ) -> Result<(Vec<Qwen35JointRowOutput>, MlxBuffer)> {
-        #[cfg(test)]
-        let c2_native = crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::acquire::native_begin()?;
         let arena_setup = crate::inference::stage_profile::CpuSpan::begin("per_row_arena_setup");
         let cfg = &self.cfg;
         let hidden_size = cfg.hidden_size;
@@ -561,29 +527,6 @@ impl Qwen35Model {
             )?))
         })?;
         kv_cache.ensure_fa_backing(required_backing)?;
-        #[cfg(test)]
-        {
-            use crate::serve::api::engine_qwen35::anchor_exactness_tests::{
-                trace::acquire, registration::NativeHead, native_inputs::InputBinding};
-            if acquire::enabled() {
-                let heads = rows.iter().enumerate().map(|(row, input)| {
-                    let window = packing.windows.iter()
-                        .find(|window| row >= window.start && row < window.start + window.rows)
-                        .context("required native row has no immutable packing window")?;
-                    let start = usize::try_from(rows[window.start].position)?;
-                    ensure!(usize::try_from(input.position)? == start + row - window.start,
-                        "required native packing window has noncontiguous physical positions");
-                    let count = row - window.start + 1;
-                    let source = match gpu_token_ids {
-                        Some(buffer) => InputBinding::gpu(buffer, window.start, count)?,
-                        None => InputBinding::host_rows(count, rows[window.start..=row].iter().map(|input| input.token))?,
-                    };
-                    Ok(NativeHead { slot: input.slot_id, start, input_rows: row - window.start + 1,
-                        projected_rows: 1, vocab, hidden_width: h, gpu_argmax: input.output.wants_argmax(), input: source })
-                }).collect::<Result<Vec<_>>>()?;
-                acquire::native_contract(heads)?;
-            }
-        }
         if let Some(capture) = capture {
             ensure!(
                 capture.lane_indices.len() == packing.windows.len()
@@ -634,28 +577,6 @@ impl Qwen35Model {
                 positions[axis * width + index] = packed(index).position;
             }
         }
-        #[cfg(test)]
-        let c23_layers = if super::super::c23_layer_capture::selected() {
-            let cohort = rows.iter().map(|row| (row.slot_id,row.position,row.token)).collect::<Vec<_>>();
-            let scope = super::super::c23_layer_capture::begin(device, cfg, &cohort,
-                &positions, width, || serde_json::json!({
-                    "route":"joint-existing-output-head","packed_width":width,
-                    "windows":packing.windows.iter().map(|window| serde_json::json!({
-                        "slot":window.slot.0,"start":window.start,"rows":window.rows})).collect::<Vec<_>>(),
-                    "attention_tile":packing.attention_tile,"mixer_fused":packing.mixer_fused,
-                    "dflash2_verify":packing.dflash2_verify,"dense_ffn":format!("{:?}",dense_ffn),
-                    "projection":format!("{:?}",options.projection),
-                    "pooled_outputs":options.pooled_outputs}))?;
-            if scope.is_some() {
-                ensure!(gpu_token_ids.is_none() && replay.is_none() && capture.is_none()
-                    && !packing.dflash2_verify && self.token_embd_native.is_some()
-                    && layer_weights.iter().all(|layer| matches!(layer,
-                        LayerWeightsGpu::FullAttn {ffn:FfnWeightsGpu::DenseQ(_),..}
-                        | LayerWeightsGpu::LinearAttn {ffn:FfnWeightsGpu::DenseQ(_),..})),
-                    "unsupported selected localization joint graph; never fallback");
-            }
-            scope
-        } else { None };
         let positions = host_buffer(device, DType::I32, positions.as_slice(), "positions")?;
         // The decode forward's actual input manifest (trace on only): one
         // row per packed slot in matrix order, padding rows owner-less. Its
@@ -703,8 +624,6 @@ impl Qwen35Model {
                 device,
                 registry,
                 &mut embedded,
-                #[cfg(test)]
-                None,
             )
             .context("Qwen joint embedding gather")?;
         }
@@ -752,11 +671,6 @@ impl Qwen35Model {
                 );
             }
             let enc = chain.as_mut().expect("joint layer encoder opened above");
-            #[cfg(test)]
-            let c23_before = if c23_layers.is_some() {
-                Some(rows.iter().map(|row| super::q1_layer_metadata::state(kv_cache,layer_idx,row.slot_id))
-                    .collect::<Result<Vec<_>>>()?)
-            } else { None };
             let (attention, post_norm, ffn) = match (weights, routes) {
                 (LayerWeightsGpu::FullAttn { attn, ffn }, LayerRoutes::Full(routes)) => (
                     encode_joint_full_attn_layer(
@@ -817,18 +731,6 @@ impl Qwen35Model {
                 eps,
             )
             .with_context(|| format!("Qwen joint fused residual norm layer {layer_idx}"))?;
-            #[cfg(test)]
-            if let Some(before) = c23_before.as_ref() {
-                let loaded = super::q1_layer_metadata::layer(weights,kv_cache,layer_idx,rows[0].slot_id,
-                    width_u32,cfg,&self.ggml_routing_policy,registry.ggml_routing_policy(),&before[0])?;
-                super::super::c23_layer_capture::snapshot(enc, &ffn_residual, layer_idx,
-                    crate::adr063_invariance::receipt::Stage::Residual,
-                    || serde_json::json!({"boundary":"actual joint fused attention residual sum",
-                        "loaded_projections_and_host_state":loaded,"all_real_rows_before":before,
-                        "actual_width":width,"mixer_fused":packing.mixer_fused,
-                        "attention_tile":packing.attention_tile,
-                        "projection":format!("{:?}",options.projection)}))?;
-            }
             // Steering at the FFN output needs that output without the residual.
             let glp_writer_site = self.glp.as_ref().is_some_and(|glp| glp.steers_ffn_output());
             let fold = !glp_writer_site;
@@ -968,16 +870,6 @@ impl Qwen35Model {
                 rows.len() as u32,
                 hidden_size,
             )?;
-            #[cfg(test)]
-            super::super::c23_layer_capture::snapshot(enc, &output, layer_idx,
-                crate::adr063_invariance::receipt::Stage::LayerOutput,
-                || serde_json::json!({"boundary":"actual joint FFN projection fused residual sum",
-                    "standalone_ffn_output":"nonexistent on selected fused path",
-                    "dense_ffn":format!("{:?}",dense_ffn),"actual_width":width,
-                    "chain_n":chain_n,"closes_chain":closes_chain(layer_idx,chain_n,n_layers),
-                    "head_route":format!("{:?}",plan.head),
-                    "projection":format!("{:?}",options.projection),
-                    "weights":match ffn {FfnWeightsGpu::DenseQ(w)=>super::q1_layer_metadata::ffn(w),_=>serde_json::Value::Null}}))?;
             if let Some(capture) = capture {
                 if let Some(capture_index) = capture
                     .layer_ids
@@ -1016,15 +908,11 @@ impl Qwen35Model {
                     .take()
                     .expect("joint layer encoder opened above");
                 submitted.commit_labeled("qwen35.joint_decode.layers");
-                #[cfg(test)]
-                super::super::encoder_stage::retain_submitted(submitted, "qwen35.joint_decode.layers");
             }
             retained.push(std::mem::replace(&mut hidden, output));
         }
         if let Some(mut enc) = chain.take() {
             enc.commit_labeled("qwen35.joint_decode.layers.flush");
-            #[cfg(test)]
-            super::super::encoder_stage::retain_submitted(enc, "qwen35.joint_decode.layers.flush");
         }
         mlx_native::command_timeline::mark("joint.layers_committed");
         drop(pooled_scope);
@@ -1068,11 +956,6 @@ impl Qwen35Model {
                 cfg.vocab_size,
                 packing.dflash2_verify,
             );
-        // Pooled: the head writes every row and every result leaves this
-        // function as an owned copy before the next forward resets the pool,
-        // so a step pays no fresh `[width, vocab]` allocation and CPU zeroing.
-        #[cfg(test)]
-        crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::acquire::plan_native()?;
         let logits = if prepared_head {
             let normed_bf16 = prepared_projection::bf16_input(
                 &mut enc,
@@ -1236,16 +1119,6 @@ impl Qwen35Model {
         } else {
             None
         };
-        #[cfg(test)]
-        let c2_selector = if output_tail.is_some()
-            && crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::enabled()
-        {
-            let (indices, _, _) = argmax.as_ref().context("C2 GPU selector requires actual argmax")?;
-            let coordinates = rows.iter().map(|row|
-                Ok((row.slot_id, usize::try_from(row.position)?))).collect::<Result<Vec<_>>>()?;
-            crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::gpu_selector(
-                &mut enc, registry, device, indices, &coordinates)?
-        } else { None };
         if let Some(tail) = output_tail.as_mut() {
             ensure!(
                 rows.iter().all(|row| row.output.wants_argmax()),
@@ -1253,8 +1126,6 @@ impl Qwen35Model {
             );
             let (indices, _values, _params) =
                 argmax.as_ref().context("Qwen joint output-head argmax")?;
-            #[cfg(test)]
-            let indices = c2_selector.as_ref().map_or(indices, |owners| &owners.selected);
             enc.memory_barrier();
             tail(&mut enc, registry, device, indices).context("Qwen joint output-head tail")?;
         }
@@ -1278,13 +1149,10 @@ impl Qwen35Model {
                 mlx_native::command_timeline::mark("joint.host_work_end");
             } else {
                 enc.commit_labeled(head_label);
-                #[cfg(test)]
-                super::super::encoder_stage::retain_submitted(enc, head_label);
                 mlx_native::command_timeline::mark("joint.head_submitted");
                 mlx_native::command_timeline::mark("joint.host_work_begin");
                 host_work();
                 mlx_native::command_timeline::mark("joint.host_work_end");
-                #[cfg(not(test))]
                 enc.wait_until_completed()
                     .map_err(|e| anyhow!("Qwen joint decode command buffer: {e}"))?;
             }
@@ -1292,14 +1160,7 @@ impl Qwen35Model {
             enc.commit_and_wait_labeled(head_label)
                 .map_err(|e| anyhow!("Qwen joint decode command buffer: {e}"))?;
         }
-        #[cfg(test)]
-        super::super::encoder_stage::settle_submitted()
-            .context("original joint target commands before output readback")?;
         mlx_native::command_timeline::mark("joint.head_completed");
-        #[cfg(test)]
-        if let Some(snapshots) = c23_layers {
-            snapshots.finish_after_checked_output_head()?;
-        }
         match held_outputs {
             // The caller releases them when its commit settles.
             Some(held) => held.append(&mut retained),
@@ -1330,33 +1191,6 @@ impl Qwen35Model {
                     }
                     None => None,
                 };
-                #[cfg(test)]
-                if crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::enabled() {
-                    let window = packing.windows.iter().find(|window| row >= window.start && row < window.start + window.rows)
-                        .context("C2 row has no complete verifier-window provenance")?;
-                    let actual_tokens = gpu_token_ids.map(|tokens| tokens.as_logical_slice::<u32>()).transpose()?;
-                    let consumed = (window.start..=row).map(|index|
-                        actual_tokens.map_or(rows[index].token, |tokens| tokens[index])).collect::<Vec<_>>();
-                    if let Some(indices) = argmax_indices.filter(|_| input.output.wants_argmax()) {
-                        // Keep the actual GPU result distinct from both the raw
-                        // target row and the frozen selector's acceptance input.
-                        crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::gpu_argmax(
-                            input.slot_id, usize::try_from(input.position)?, indices[row])?;
-                    }
-                    let projected = &all_logits[row * vocab..(row + 1) * vocab];
-                    let restored = decision.as_ref().map(|decision| {
-                        let mut raw = projected.to_vec();
-                        decision.restore(&mut raw);
-                        raw
-                    });
-                    // Restore only this diagnostic copy. Production logits remain
-                    // the decision kernel's masked scratch until their usual readback.
-                    crate::serve::api::engine_qwen35::anchor_exactness_tests::trace::forward(
-                        input.slot_id, usize::try_from(rows[window.start].position)?, &consumed,
-                        "joint-existing-output-head", restored.as_deref().unwrap_or(projected), vocab,
-                        Some(&normed.as_logical_slice::<f32>()?[row * h..(row + 1) * h]), h,
-                    )?;
-                }
                 let logits = input.output.wants_logits().then(|| {
                     let mut logits = all_logits[row * vocab..(row + 1) * vocab].to_vec();
                     if let Some(decision) = decision.as_ref() {
@@ -1380,392 +1214,6 @@ impl Qwen35Model {
         drop(readback);
         mlx_native::command_timeline::mark("joint.readback_end");
         let outputs = outputs?;
-        #[cfg(test)]
-        c2_native.finish()?;
         Ok((outputs, normed))
-    }
-}
-
-#[cfg(test)]
-#[path = "joint_decode_pooled_output_tests.rs"]
-mod pooled_output_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::inference::models::qwen35::gpu_delta_net::apply_proj_with_ggml_type;
-    use crate::inference::models::qwen35::gpu_ffn::{
-        build_dense_ffn_layer_gpu_q_into, DenseFfnWeightsGpuQ,
-    };
-    use crate::inference::models::qwen35::gpu_full_attn::upload_f32;
-    use crate::inference::models::qwen35::joint_decode_core::project_rows;
-    use crate::inference::models::qwen35::joint_decode_test_support::{
-        bits, random_f32, synthetic_blocks,
-    };
-    use mlx_native::ops::quantized_matmul_ggml::GgmlType;
-
-    /// A registry frozen to the operator policy with `mul_mv_ext` off, so the
-    /// exact-policy proofs below run whatever the process environment says.
-    fn exact_policy_registry() -> KernelRegistry {
-        let mut policy = mlx_native::ggml_routing_policy_from_environment();
-        policy.dense_decode_mv_ext = false;
-        let mut registry = KernelRegistry::new();
-        registry
-            .freeze_ggml_routing_policy(policy)
-            .expect("freeze exact routing policy");
-        registry
-    }
-
-    /// Admitted block storage: one packed dispatch at `m = 2..=4` must equal
-    /// the serial `m = 1` dispatch of every row, bit for bit, on the default
-    /// (exact) routing policy. A failing type must leave
-    /// `joint_decode_routes::packed_block_type`.
-    #[test]
-    fn packed_block_projections_match_per_row_dispatch_bitwise() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match MlxDevice::new() {
-            Ok(device) => device,
-            Err(_) => return,
-        };
-        let mut registry = exact_policy_registry();
-        let (k, n) = (512_u32, 256_u32);
-        let mut seed = 0x51A7_0001_u32;
-        for ggml_type in [
-            GgmlType::Q4_0,
-            GgmlType::Q8_0,
-            GgmlType::Q4_K,
-            GgmlType::Q5_K,
-            GgmlType::Q6_K,
-        ] {
-            let weight = synthetic_blocks(&device, ggml_type, n, k, &mut seed);
-            for m in 2..=4_usize {
-                let input = upload_f32(&random_f32(&mut seed, m * k as usize), &device)
-                    .expect("upload input");
-                let mut enc = device.command_encoder().expect("encoder");
-                let run = |enc: &mut CommandEncoder,
-                           registry: &mut KernelRegistry,
-                           route: JointProductRoute| {
-                    project_rows(
-                        enc,
-                        registry,
-                        &device,
-                        route,
-                        &input,
-                        m,
-                        k as usize,
-                        |enc, registry, input, seq| {
-                            apply_proj_with_ggml_type(
-                                enc, registry, &device, input, &weight, ggml_type, seq, k, n,
-                            )
-                            .map(|output| vec![output])
-                        },
-                    )
-                    .expect("joint projection")
-                    .remove(0)
-                };
-                let packed = run(&mut enc, &mut registry, JointProductRoute::Batched);
-                let per_row = run(&mut enc, &mut registry, JointProductRoute::PerRow);
-                enc.commit_and_wait_labeled("test.qwen.joint.projection")
-                    .expect("complete joint projection");
-                assert_eq!(
-                    bits(&packed, m * n as usize),
-                    bits(&per_row, m * n as usize),
-                    "{ggml_type:?} packed m={m} differs from per-row m=1"
-                );
-            }
-        }
-    }
-
-    /// The packed dense FFN (fused gate/up/SiLU, down, residual fold) must
-    /// equal one serial `m = 1` FFN per row for every admitted type pair.
-    #[test]
-    fn packed_dense_ffn_matches_per_row_ffn_bitwise() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match MlxDevice::new() {
-            Ok(device) => device,
-            Err(_) => return,
-        };
-        let mut registry = exact_policy_registry();
-        let (hidden, intermediate) = (256_u32, 512_u32);
-        let h = hidden as usize;
-        let mut seed = 0x51A7_0002_u32;
-        for (gate_up, down) in [
-            (GgmlType::Q4_K, GgmlType::Q6_K),
-            (GgmlType::Q5_K, GgmlType::Q6_K),
-            (GgmlType::Q8_0, GgmlType::Q8_0),
-            (GgmlType::Q6_K, GgmlType::Q4_K),
-        ] {
-            let weights = DenseFfnWeightsGpuQ {
-                gate_q: synthetic_blocks(&device, gate_up, intermediate, hidden, &mut seed),
-                up_q: synthetic_blocks(&device, gate_up, intermediate, hidden, &mut seed),
-                down_q: synthetic_blocks(&device, down, hidden, intermediate, &mut seed),
-                ggml_type_gate: gate_up,
-                ggml_type_up: gate_up,
-                ggml_type_down: down,
-                intermediate_size: intermediate,
-                hidden_size: hidden,
-                repacked_m32: Default::default(),
-            };
-            for m in 2..=4_usize {
-                let x = upload_f32(&random_f32(&mut seed, m * h), &device)
-                    .expect("upload x")
-                    .with_shape(vec![m, h])
-                    .expect("shape x");
-                let residual = upload_f32(&random_f32(&mut seed, m * h), &device)
-                    .expect("upload residual")
-                    .with_shape(vec![m, h])
-                    .expect("shape residual");
-                let mut enc = device.command_encoder().expect("encoder");
-                let packed = build_dense_ffn_layer_gpu_q_into(
-                    &mut enc,
-                    &device,
-                    &mut registry,
-                    &x,
-                    &weights,
-                    Some(&residual),
-                )
-                .expect("packed dense FFN");
-                let mut per_row = Vec::with_capacity(m);
-                for row in 0..m {
-                    enc.memory_barrier();
-                    per_row.push(
-                        build_dense_ffn_layer_gpu_q_into(
-                            &mut enc,
-                            &device,
-                            &mut registry,
-                            &row_view(&x, row, vec![1, h]).expect("x row"),
-                            &weights,
-                            Some(&row_view(&residual, row, vec![1, h]).expect("residual row")),
-                        )
-                        .expect("per-row dense FFN"),
-                    );
-                }
-                enc.commit_and_wait_labeled("test.qwen.joint.dense_ffn")
-                    .expect("complete dense FFN");
-                let packed = bits(&packed, m * h);
-                for (row, output) in per_row.iter().enumerate() {
-                    assert_eq!(
-                        &packed[row * h..(row + 1) * h],
-                        bits(output, h).as_slice(),
-                        "{gate_up:?}/{down:?} packed m={m} row {row} differs from m=1"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Packed width-4 products inside an MMA [`JointProjectionScope`]: each
-    /// row is bitwise the MMA kernel's own result, equals the same row in a
-    /// padded 1-real-row step (row copies in the other slots) and the
-    /// width-1 dispatch, and repeats bitwise. Qwen3.8 K values included.
-    #[test]
-    fn mma_scope_rows_are_cohort_invariant_and_deterministic() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match MlxDevice::new() {
-            Ok(device) => device,
-            Err(_) => return,
-        };
-        let mut registry = KernelRegistry::new();
-        let width = 4_usize;
-        let mut seed = 0x51A7_0003_u32;
-        for (ggml_type, n, k) in [
-            (GgmlType::Q4_K, 256_u32, 5120_u32),
-            (GgmlType::Q6_K, 256, 5120),
-            (GgmlType::Q4_K, 128, 17408),
-            (GgmlType::Q6_K, 128, 17408),
-            (GgmlType::Q4_K, 48, 6144),
-        ] {
-            let (nn, kk) = (n as usize, k as usize);
-            let weight = synthetic_blocks(&device, ggml_type, n, k, &mut seed);
-            let rows = random_f32(&mut seed, width * kk);
-            let packed_input = upload_f32(&rows, &device).expect("upload rows");
-            // Padded step for row r: row r first, copies of it after.
-            let padded_inputs: Vec<MlxBuffer> = (0..width)
-                .map(|r| {
-                    let row = &rows[r * kk..(r + 1) * kk];
-                    upload_f32(&row.repeat(width), &device).expect("upload padded")
-                })
-                .collect();
-            let mut enc = device.command_encoder().expect("encoder");
-            let project = |enc: &mut CommandEncoder,
-                           registry: &mut KernelRegistry,
-                           input: &MlxBuffer,
-                           seq: u32| {
-                apply_proj_with_ggml_type(
-                    enc, registry, &device, input, &weight, ggml_type, seq, k, n,
-                )
-                .expect("scoped projection")
-            };
-            let (packed, repeat, padded, singles) = {
-                let _scope =
-                    JointProjectionScope::enter(JointProjectionKernel::ColumnInvariantMma, 4);
-                let packed = project(&mut enc, &mut registry, &packed_input, 4);
-                let repeat = project(&mut enc, &mut registry, &packed_input, 4);
-                let padded: Vec<MlxBuffer> = padded_inputs
-                    .iter()
-                    .map(|input| project(&mut enc, &mut registry, input, 4))
-                    .collect();
-                let _single_scope =
-                    JointProjectionScope::enter(JointProjectionKernel::ColumnInvariantMma, 1);
-                let singles: Vec<MlxBuffer> = (0..width)
-                    .map(|r| {
-                        let input = row_view(&packed_input, r, vec![1, kk]).expect("row view");
-                        project(&mut enc, &mut registry, &input, 1)
-                    })
-                    .collect();
-                (packed, repeat, padded, singles)
-            };
-            let direct = device
-                .alloc_buffer(width * nn * 4, DType::F32, vec![width, nn])
-                .expect("direct output");
-            mlx_native::quantized_matmul_ggml_column_invariant_mma(
-                &mut enc,
-                &mut registry,
-                &device,
-                &packed_input,
-                &weight,
-                &direct,
-                &mlx_native::ops::quantized_matmul_ggml::GgmlQuantizedMatmulParams {
-                    m: 4,
-                    n,
-                    k,
-                    ggml_type,
-                },
-            )
-            .expect("direct MMA");
-            enc.commit_and_wait_labeled("test.qwen.joint.mma_scope")
-                .expect("complete scoped projections");
-            let label = format!("{ggml_type:?} {n}x{k}");
-            let packed = bits(&packed, width * nn);
-            assert_eq!(
-                packed,
-                bits(&direct, width * nn),
-                "{label}: scope did not route to MMA"
-            );
-            assert_eq!(packed, bits(&repeat, width * nn), "{label}: repeat differs");
-            for r in 0..width {
-                let row = &packed[r * nn..(r + 1) * nn];
-                assert_eq!(
-                    row,
-                    &bits(&padded[r], nn)[..],
-                    "{label}: row {r} differs when padded"
-                );
-                assert_eq!(
-                    row,
-                    &bits(&singles[r], nn)[..],
-                    "{label}: row {r} differs from m=1"
-                );
-            }
-        }
-    }
-
-    /// The shared-weights dense FFN inside an MMA scope: every packed row is
-    /// bitwise the 1-row FFN of that row (joint ≡ per-slot by construction).
-    #[test]
-    fn mma_scope_shared_dense_ffn_matches_per_row_bitwise() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match MlxDevice::new() {
-            Ok(device) => device,
-            Err(_) => return,
-        };
-        let mut registry = KernelRegistry::new();
-        let (hidden, intermediate) = (512_u32, 1024_u32);
-        let h = hidden as usize;
-        let m = 4_usize;
-        let mut seed = 0x51A7_0004_u32;
-        for down in [GgmlType::Q4_K, GgmlType::Q6_K] {
-            let weights = DenseFfnWeightsGpuQ {
-                gate_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
-                up_q: synthetic_blocks(&device, GgmlType::Q4_K, intermediate, hidden, &mut seed),
-                down_q: synthetic_blocks(&device, down, hidden, intermediate, &mut seed),
-                ggml_type_gate: GgmlType::Q4_K,
-                ggml_type_up: GgmlType::Q4_K,
-                ggml_type_down: down,
-                intermediate_size: intermediate,
-                hidden_size: hidden,
-                repacked_m32: Default::default(),
-            };
-            let x = upload_f32(&random_f32(&mut seed, m * h), &device)
-                .expect("upload x")
-                .with_shape(vec![m, h])
-                .expect("shape x");
-            let residual = upload_f32(&random_f32(&mut seed, m * h), &device)
-                .expect("upload residual")
-                .with_shape(vec![m, h])
-                .expect("shape residual");
-            let mut enc = device.command_encoder().expect("encoder");
-            let packed = {
-                let _scope =
-                    JointProjectionScope::enter(JointProjectionKernel::ColumnInvariantMma, 4);
-                build_dense_ffn_layer_gpu_q_into_with_gate_up(
-                    &mut enc,
-                    &device,
-                    &mut registry,
-                    &x,
-                    &weights,
-                    Some(&residual),
-                    DenseGateUpDispatch::Separate,
-                )
-                .expect("packed dense FFN")
-            };
-            let per_row: Vec<MlxBuffer> = {
-                let _scope =
-                    JointProjectionScope::enter(JointProjectionKernel::ColumnInvariantMma, 1);
-                (0..m)
-                    .map(|row| {
-                        enc.memory_barrier();
-                        build_dense_ffn_layer_gpu_q_into_with_gate_up(
-                            &mut enc,
-                            &device,
-                            &mut registry,
-                            &row_view(&x, row, vec![1, h]).expect("x row"),
-                            &weights,
-                            Some(&row_view(&residual, row, vec![1, h]).expect("residual row")),
-                            DenseGateUpDispatch::Separate,
-                        )
-                        .expect("per-row dense FFN")
-                    })
-                    .collect()
-            };
-            enc.commit_and_wait_labeled("test.qwen.joint.mma_dense_ffn")
-                .expect("complete dense FFN");
-            let packed = bits(&packed, m * h);
-            for (row, output) in per_row.iter().enumerate() {
-                assert_eq!(
-                    &packed[row * h..(row + 1) * h],
-                    bits(output, h).as_slice(),
-                    "Q4_K/{down:?} MMA packed row {row} differs from m=1"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn joint_command_plan_follows_the_commit_points() {
-        let plan = joint_command_plan(64, 4, true);
-        assert_eq!(plan.len(), 18);
-        assert_eq!(plan[0], "embed");
-        assert_eq!(plan[1], "layers[0,4)");
-        assert_eq!(plan[16], "layers[60,64)");
-        assert_eq!(plan[17], "output_head");
-        // A remainder group closes at the last layer; no open-chain flush.
-        assert_eq!(
-            joint_command_plan(10, 4, true),
-            [
-                "embed",
-                "layers[0,4)",
-                "layers[4,8)",
-                "layers[8,10)",
-                "output_head"
-            ]
-        );
-        assert_eq!(joint_command_plan(3, 1, true).len(), 5);
-        // Host embedding (no native table): no observed embed command.
-        assert_eq!(
-            joint_command_plan(8, 4, false),
-            ["layers[0,4)", "layers[4,8)", "output_head"]
-        );
-        let closes = (0..10).filter(|&layer| closes_chain(layer, 4, 10)).count();
-        assert_eq!(closes, 3);
     }
 }

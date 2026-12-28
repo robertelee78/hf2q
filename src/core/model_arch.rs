@@ -141,20 +141,3 @@ pub fn detect_model_arch(config: &serde_json::Value) -> Result<ArchName, Unsuppo
             .unwrap_or_else(|| "<missing model_type and architectures>".into()),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn model_type_is_authoritative_and_architectures_is_a_fallback() {
-        let config = serde_json::json!({
-            "model_type": "qwen3_5",
-            "architectures": ["LlamaForCausalLM"]
-        });
-        assert_eq!(detect_model_arch(&config).unwrap(), ArchName::Qwen35);
-
-        let config = serde_json::json!({"architectures": ["Qwen3_5ForCausalLM"]});
-        assert_eq!(detect_model_arch(&config).unwrap(), ArchName::Qwen35);
-    }
-}

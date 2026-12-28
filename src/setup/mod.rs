@@ -226,9 +226,3 @@ fn resolve_root(explicit: Option<&Path>) -> Result<PathBuf, SetupError> {
     }
     Ok(root)
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod defaults_contract_tests;

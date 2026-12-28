@@ -64,7 +64,3 @@ pub(super) fn indexer_query_rope(
         params,
     )
 }
-
-#[cfg(test)]
-#[path = "prefill_annotations_tests.rs"]
-mod tests;

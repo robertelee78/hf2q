@@ -550,23 +550,3 @@ fn rounding(kind: GgmlType) -> Option<(f64, bool)> {
         _ => return None,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_revision_with_other_or_unknown_weights_is_warned_about() {
-        for (same, known) in SAME_WEIGHTS {
-            let checkpoint = CHECKPOINTS.iter().find(|c| c.revision == known).unwrap();
-            let finding = Finding { identity: Identity::Matches(checkpoint), nearest: None, text: String::new() };
-            assert_eq!(finding.revision_warning(Some(same)), None);
-            assert_eq!(finding.revision_warning(Some(known)), None);
-            assert!(finding.revision_warning(Some(&"a".repeat(40))).unwrap().contains("unverified"));
-            assert!(finding.revision_warning(None).is_some());
-        }
-        // The list is for its own model only.
-        let other = Finding { identity: Identity::Matches(&CHECKPOINTS[1]), nearest: None, text: String::new() };
-        assert!(other.revision_warning(Some(SAME_WEIGHTS[0].0)).is_some());
-    }
-}

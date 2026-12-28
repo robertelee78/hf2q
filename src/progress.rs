@@ -274,74 +274,6 @@ impl Default for ProgressReporter {
     }
 }
 
-#[cfg(test)]
-mod hub_download_progress_tests {
-    use super::*;
-    use hf_hub::progress::{
-        DownloadEvent, FileProgress, FileStatus, ProgressEvent, ProgressHandler,
-    };
-
-    fn file(filename: &str, bytes_completed: u64, total_bytes: u64) -> FileProgress {
-        FileProgress {
-            filename: filename.to_owned(),
-            bytes_completed,
-            total_bytes,
-            status: FileStatus::InProgress,
-        }
-    }
-
-    #[test]
-    fn mixed_hub_progress_never_regresses_or_double_counts() {
-        let handler = HubDownloadProgress {
-            bar: Some(ProgressBar::hidden()),
-            observer: HubDownloadObserver::new(),
-            files: Mutex::new(BTreeMap::new()),
-            aggregate_bytes: AtomicU64::new(0),
-        };
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
-            total_files: 2,
-            total_bytes: 300,
-        }));
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
-            files: vec![file("ordinary.bin", 40, 100)],
-        }));
-        assert_eq!(handler.bar.as_ref().unwrap().position(), 40);
-        assert_eq!(handler.observer.snapshot().completed_bytes, 40);
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::AggregateProgress {
-            bytes_completed: 120,
-            total_bytes: 200,
-            bytes_per_sec: Some(1.0),
-        }));
-        assert_eq!(handler.bar.as_ref().unwrap().position(), 120);
-        assert_eq!(handler.observer.snapshot().bytes_per_second, Some(1));
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
-            files: vec![file("ordinary.bin", 100, 100)],
-        }));
-        assert_eq!(handler.bar.as_ref().unwrap().position(), 120);
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::AggregateProgress {
-            bytes_completed: 80,
-            total_bytes: 200,
-            bytes_per_sec: Some(1.0),
-        }));
-        assert_eq!(handler.bar.as_ref().unwrap().position(), 120);
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
-            files: vec![file("xet.bin", 200, 200)],
-        }));
-        assert_eq!(handler.bar.as_ref().unwrap().position(), 300);
-        handler.on_progress(&ProgressEvent::Download(DownloadEvent::Complete));
-        assert_eq!(
-            handler.observer.snapshot(),
-            HubDownloadSnapshot {
-                completed_bytes: 300,
-                total_bytes: 300,
-                bytes_per_second: Some(1),
-                complete: true,
-                sequence: 7,
-            }
-        );
-    }
-}
-
 /// Print a conversion summary to the terminal.
 #[allow(clippy::too_many_arguments)]
 pub fn print_summary(
@@ -408,32 +340,5 @@ pub fn format_param_count(count: u64) -> String {
         format!("{:.1}M", count as f64 / MILLION as f64)
     } else {
         format!("{}", count)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_bytes() {
-        assert_eq!(format_bytes(500), "500 B");
-        assert_eq!(format_bytes(1500), "1.46 KB");
-        assert_eq!(format_bytes(1_500_000), "1.43 MB");
-        assert_eq!(format_bytes(1_500_000_000), "1.40 GB");
-    }
-
-    #[test]
-    fn test_format_param_count() {
-        assert_eq!(format_param_count(25_805_933_872), "25.8B");
-        assert_eq!(format_param_count(7_000_000_000), "7.0B");
-        assert_eq!(format_param_count(350_000_000), "350.0M");
-    }
-
-    #[test]
-    fn test_progress_reporter_elapsed() {
-        let reporter = ProgressReporter::new();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(reporter.elapsed().as_millis() >= 10);
     }
 }

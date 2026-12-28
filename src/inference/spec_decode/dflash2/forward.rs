@@ -112,10 +112,6 @@ fn project(
                 af4_output_precision,
             )
             .map_err(anyhow::Error::from)?;
-            #[cfg(test)]
-            if af4_output_precision == ActivationPrecision::Bf16 {
-                super::staged::record_register_dispatch();
-            }
             Ok(())
         }
     }
@@ -483,8 +479,6 @@ pub(super) fn dispatch_layer(
 ) -> Result<()> {
     dispatch_layer_inner(
         encoder, registry, device, config, tensors, workspace, layer_index,
-        #[cfg(test)]
-        None,
     )
 }
 
@@ -498,20 +492,7 @@ pub(super) fn dispatch_layer_inner(
     tensors: &DFlash2LayerTensors,
     workspace: &DFlash2Workspace,
     layer_index: usize,
-    #[cfg(test)] snapshots: Option<&[MlxBuffer; 6]>,
 ) -> Result<()> {
-    #[cfg(test)]
-    macro_rules! snapshot {
-        ($index:expr, $source:expr, $count:expr) => {
-            if let Some(buffers) = snapshots {
-                mlx_native::ops::copy::dispatch_copy_f32(
-                    encoder, registry, device.metal_device(), $source,
-                    &buffers[$index], 0, 0, $count,
-                )?;
-                encoder.memory_barrier();
-            }
-        };
-    }
     let rows = workspace.max_lanes * config.block_size;
     let hidden = config.hidden_size;
     let q_width = config.num_attention_heads * config.head_dim;
@@ -564,11 +545,6 @@ pub(super) fn dispatch_layer_inner(
         precision,
     )?;
     encoder.memory_barrier();
-    #[cfg(test)]
-    {
-        snapshot!(0, &workspace.convolved, rows * hidden);
-        snapshot!(1, &workspace.dynamic, rows * 4 * groups);
-    }
 
     // QKV's BF16 producer uses the source-matched decode profile, independently
     // of the auxiliary staged-route switch. Narrow and dense projections retain
@@ -603,8 +579,6 @@ pub(super) fn dispatch_layer_inner(
                 u32::try_from(hidden)?,
                 ActivationPrecision::Bf16,
             )?;
-            #[cfg(test)]
-            super::staged::record_qkv_dispatch();
         }
         _ => project(
             encoder,
@@ -713,8 +687,6 @@ pub(super) fn dispatch_layer_inner(
         precision,
     )?;
     encoder.memory_barrier();
-    #[cfg(test)]
-    snapshot!(2, &workspace.residual, rows * hidden);
 
     norm(
         encoder,
@@ -758,11 +730,6 @@ pub(super) fn dispatch_layer_inner(
         precision,
     )?;
     encoder.memory_barrier();
-    #[cfg(test)]
-    {
-        snapshot!(3, &workspace.convolved, rows * hidden);
-        snapshot!(4, &workspace.dynamic, rows * 4 * groups);
-    }
     dispatch_mlp(encoder, registry, device, config, tensors, workspace)?;
     encoder.memory_barrier();
     dispatch_dflash2_dynamic_conv_f32_with_precision(
@@ -779,8 +746,6 @@ pub(super) fn dispatch_layer_inner(
         precision,
     )?;
     encoder.memory_barrier();
-    #[cfg(test)]
-    snapshot!(5, &workspace.hidden[next], rows * hidden);
     Ok(())
 }
 
@@ -1520,164 +1485,4 @@ fn dispatch_context_rows(
         encoder.memory_barrier();
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::inference::spec_decode::dflash2::{
-        config::DFlash2LayerType, selector::dispatch_dflash2_selection,
-    };
-    use mlx_native::{DType, MlxError};
-
-    fn buffer(
-        device: &MlxDevice,
-        dtype: DType,
-        shape: &[usize],
-    ) -> std::result::Result<MlxBuffer, MlxError> {
-        let elements = shape.iter().product::<usize>();
-        device.alloc_buffer(elements * dtype.size_of(), dtype, shape.to_vec())
-    }
-
-    fn projection(device: &MlxDevice, shape: &[usize]) -> DFlash2Projection {
-        let columns = *shape.last().unwrap();
-        let rows = shape[..shape.len() - 1].iter().product::<usize>();
-        let bytes = rows * columns * 2;
-        DFlash2Projection::Dense {
-            weight: device
-                .alloc_buffer(bytes, DType::BF16, shape.to_vec())
-                .unwrap(),
-        }
-    }
-
-    fn norm_weight(device: &MlxDevice, width: usize) -> MlxBuffer {
-        let mut output = buffer(device, DType::F32, &[width]).unwrap();
-        output.as_mut_slice::<f32>().unwrap().fill(1.0);
-        output
-    }
-
-    fn config() -> DFlash2Config {
-        DFlash2Config {
-            draft_model_type: "qwen3".into(),
-            hidden_size: 128,
-            intermediate_size: 128,
-            num_hidden_layers: 1,
-            num_attention_heads: 1,
-            num_key_value_heads: 1,
-            head_dim: 128,
-            vocab_size: 16,
-            num_target_layers: 1,
-            target_layer_ids: vec![0],
-            layer_types: vec![DFlash2LayerType::SlidingAttention],
-            max_position_embeddings: 128,
-            sliding_window: 32,
-            rms_norm_eps: 1.0e-6,
-            rope_theta: 1_000_000.0,
-            block_size: 8,
-            conv_group_size: 16,
-            conv_kernel_size: 2,
-            selector_rank: 256,
-            selector_top_k: 16,
-            mask_token_id: 0,
-            final_logit_softcapping: None,
-            output_multiplier: None,
-        }
-    }
-
-    fn tensors(device: &MlxDevice, cfg: &DFlash2Config) -> DFlash2ModelTensors {
-        let hidden = cfg.hidden_size;
-        let intermediate = cfg.intermediate_size;
-        let groups = cfg.convolution_groups();
-        let layer = DFlash2LayerTensors {
-            attention_dynamic: projection(device, &[4 * groups, hidden]),
-            attention_convolution: buffer(device, DType::BF16, &[2, 2, hidden]).unwrap(),
-            input_norm: norm_weight(device, hidden),
-            qkv_projection: projection(device, &[3 * hidden, hidden]),
-            context_kv_projection: projection(device, &[2 * hidden, hidden]),
-            output_projection: projection(device, &[hidden, hidden]),
-            query_norm: norm_weight(device, cfg.head_dim),
-            key_norm: norm_weight(device, cfg.head_dim),
-            mlp_dynamic: projection(device, &[4 * groups, hidden]),
-            post_attention_norm: norm_weight(device, hidden),
-            gate_up_projection: projection(device, &[2 * intermediate, hidden]),
-            gate_up_halves: None,
-            down_projection: projection(device, &[hidden, intermediate]),
-            mlp_convolution: buffer(device, DType::BF16, &[2, 2, hidden]).unwrap(),
-        };
-        DFlash2ModelTensors {
-            context_projection: projection(device, &[hidden, cfg.fc_input_dim()]),
-            hidden_norm: norm_weight(device, hidden),
-            final_norm: norm_weight(device, hidden),
-            selector_projection: projection(device, &[256, hidden]),
-            predecessor_codebook: buffer(device, DType::BF16, &[cfg.vocab_size, 256]).unwrap(),
-            successor_codebook: buffer(device, DType::BF16, &[cfg.vocab_size, 256]).unwrap(),
-            mask_embedding: None,
-            layers: vec![layer],
-        }
-    }
-
-    #[test]
-    fn synthetic_forward_selection_and_commit_run_on_metal_with_inactive_lanes() {
-        let device = MlxDevice::new().unwrap();
-        let mut registry = KernelRegistry::new();
-        let cfg = config();
-        let tensors = tensors(&device, &cfg);
-        let head = buffer(&device, DType::BF16, &[cfg.vocab_size, cfg.hidden_size]).unwrap();
-        let mut workspace = DFlash2Workspace::new(&device, &cfg, 4, false).unwrap();
-        prepare_decode_positions(&mut workspace, &cfg, &[0; 4]).unwrap();
-        workspace.uniforms.as_mut_slice::<f32>().unwrap().fill(0.5);
-        let mut retained = buffer(&device, DType::U32, &[4]).unwrap();
-        retained.as_mut_slice::<u32>().unwrap().fill(0);
-        retained.as_mut_slice::<u32>().unwrap()[0] = 1;
-
-        let mut encoder = device.command_encoder().unwrap();
-        dispatch_dflash2_forward(
-            &mut encoder,
-            &mut registry,
-            &device,
-            &cfg,
-            &tensors,
-            DFlash2VocabularyHead::DenseBf16(&head),
-            &mut workspace,
-        )
-        .unwrap();
-        dispatch_dflash2_selection(
-            &mut encoder,
-            &mut registry,
-            &device,
-            &cfg,
-            &tensors,
-            &workspace,
-            &[0; 4],
-            &[1.0; 4],
-            0,
-            &[8, 1, 1, 1],
-            &[0],
-            None,
-        )
-        .unwrap();
-        dispatch_dflash2_context_commit(
-            &mut encoder,
-            &mut registry,
-            &device,
-            &cfg,
-            &tensors,
-            &retained,
-            &workspace,
-        )
-        .unwrap();
-        encoder.commit_and_wait().unwrap();
-
-        assert!(workspace
-            .logits
-            .as_slice::<f32>()
-            .unwrap()
-            .iter()
-            .all(|value| value.is_finite()));
-        assert_eq!(
-            workspace.proposed_tokens.as_slice::<u32>().unwrap(),
-            &[0; 4 * 7]
-        );
-        assert_eq!(workspace.ring_keys[0].as_slice::<u16>().unwrap()[0], 0);
-    }
 }

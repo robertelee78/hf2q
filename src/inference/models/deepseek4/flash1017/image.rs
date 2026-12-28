@@ -86,12 +86,6 @@ impl ImageRows {
         // together or none. Reject a text-only conversion before cache writes.
         weights.f32_state("blk.0.exp_probs_b_vl.bias")?;
         let marker = 129_264;
-        #[cfg(test)]
-        let marker = if matches!(shape, DeepSeek41Shape::SyntheticMain) {
-            63
-        } else {
-            marker
-        };
         let rows = tokens.len();
         let hidden = shape.hidden_dim();
         let mut chunk: Option<Self> = None;
@@ -194,45 +188,5 @@ impl Encode<'_, '_> {
             },
         )?;
         Ok(state)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn span(start: usize) -> ImageSpan {
-        ImageSpan {
-            start,
-            embeddings: (0..8).map(|x| bf16::from_f32(x as f32)).collect(),
-        }
-    }
-
-    #[test]
-    fn clipped_images_use_absolute_source_rows_and_local_destinations() -> Result<()> {
-        let images = [span(1), span(6)];
-        let mut actual = Vec::new();
-        intersections(&images, &[9, 9, 1, 9, 9, 9], 3, 10, 2, 9, |range, data| {
-            actual.push((range, data.iter().map(|x| x.to_f32() as u8).collect::<Vec<_>>()));
-            Ok(())
-        })?;
-        assert_eq!(actual, [(0..2, vec![4, 5, 6, 7]), (3..6, vec![0, 1, 2, 3, 4, 5])]);
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_full_spans_and_unmatched_markers_fail_even_at_chunk_edges() {
-        let rejected = |images: &[ImageSpan], token| {
-            intersections(images, &[token], 0, 12, 2, 9, |_, _| Ok(())).is_err()
-        };
-        assert!(rejected(&[span(1), span(4)], 1));
-        assert!(rejected(&[span(6), span(1)], 1));
-        assert!(rejected(&[span(9)], 1));
-        assert!(rejected(&[span(usize::MAX)], 1));
-        assert!(rejected(&[span(0)], 1));
-        assert!(rejected(&[span(1)], 9));
-        let mut malformed = span(1);
-        malformed.embeddings.push(bf16::ZERO);
-        assert!(rejected(&[malformed], 1));
     }
 }

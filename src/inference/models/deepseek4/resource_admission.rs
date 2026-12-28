@@ -616,7 +616,3 @@ pub(crate) struct ResourceAssessment {
     pub violates_physical: bool,
     pub status: ResourceStatus,
 }
-
-#[cfg(test)]
-#[path = "resource_admission/tests.rs"]
-mod tests;

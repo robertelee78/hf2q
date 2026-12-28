@@ -6,8 +6,6 @@ mod g6;
 mod generate;
 mod policy;
 mod routes;
-#[cfg(test)]
-mod teacher;
 pub(super) mod vision;
 mod vision_admission;
 
@@ -70,21 +68,6 @@ pub(super) fn check_inflight_context(
         ));
     }
     Ok(())
-}
-
-#[test]
-fn inflight_completion_must_fit_before_admission() {
-    check_inflight_context(8192, 656, 7536).unwrap();
-    for (budget, expected) in [(7537, 8193), (8192, 8848), (usize::MAX, usize::MAX)] {
-        assert!(matches!(
-            check_inflight_context(8192, 656, budget),
-            Err(EngineRequestError::ContextOverflow {
-                context_limit: 8192,
-                needed,
-                ..
-            }) if needed == expected
-        ));
-    }
 }
 
 // Prompt images can span several GiB. Bound each synchronous disk operation

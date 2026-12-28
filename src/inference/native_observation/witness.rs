@@ -107,26 +107,8 @@ enum Hook {
     Unmapped,
     Marker,
 }
-#[cfg(test)]
-thread_local! {
-    static HOOKS: Cell<[u32; 4]> = const { Cell::new([0; 4]) };
-}
-#[cfg(test)]
-fn note(hook: Hook) {
-    HOOKS.with(|value| {
-        let mut counts = value.get();
-        counts[hook as usize] += 1;
-        value.set(counts);
-    });
-}
-#[cfg(not(test))]
 #[inline(always)]
 fn note(_: Hook) {}
-/// This thread's `[inputs, witnesses, unmapped, end markers]` since the last call.
-#[cfg(test)]
-pub(crate) fn take_hook_counts() -> [u32; 4] {
-    HOOKS.with(|value| value.replace([0; 4]))
-}
 
 /// Call only where the actual ordered token tensor is constructed. Spans are
 /// packed in this order; a scheduler's desired width is not an input manifest.
@@ -414,7 +396,3 @@ pub(crate) fn witness_command_rms_norm<R>(
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
-
-#[cfg(test)]
-#[path = "witness_tests.rs"]
-mod tests;

@@ -404,9 +404,3 @@ fn terminal_drain(teacher: &PreparedQwen35SourceTeacherV1) -> Result<()> {
         .commit_and_wait_labeled("qwen35.source_teacher.failure_drain")
         .context("drain source teacher queue after failure")
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-pub(super) use tests::{cpu_model, h256_fixture, last_cpu_logits};

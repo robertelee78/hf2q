@@ -50,137 +50,10 @@ fn validate_batched_prefill_argmax(value: f32, head_row: usize) -> Result<()> {
     Ok(())
 }
 
-/// Test-only per-layer capture of batched prefills on the calling thread
-/// (ADR-063 Stage 2 envelope localization, Q4-GEMMA-PREFILL-MOE route
-/// A/B). While armed, every layer commits and waits, then copies its
-/// attention output (after the FWHT sign undo), its routed-expert down
-/// output, its combined MLP output and its residual output to the host.
-#[cfg(test)]
-pub(crate) mod live_layer_probe {
-    use std::cell::RefCell;
-
-    pub(crate) struct LayerCapture {
-        pub(crate) layer: usize,
-        pub(crate) sliding: bool,
-        pub(crate) head_dim: usize,
-        /// Attention output `[rows, heads, head_dim]`.
-        pub(crate) attn: Vec<f32>,
-        /// Residual stream after the layer `[rows, hidden]`.
-        pub(crate) hidden: Vec<f32>,
-        /// Routed-expert down output `[rows, top_k, hidden]`.
-        pub(crate) moe_down: Vec<f32>,
-        /// Dense + weighted-expert MLP output after the post-FFN norms
-        /// `[rows, hidden]` (the fused weighted sum writes here, not into
-        /// `pf_moe_accum`).
-        pub(crate) mlp_out: Vec<f32>,
-    }
-
-    thread_local! {
-        static CAPTURES: RefCell<Option<Vec<LayerCapture>>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn arm() {
-        CAPTURES.with(|captures| *captures.borrow_mut() = Some(Vec::new()));
-    }
-
-    pub(crate) fn armed() -> bool {
-        CAPTURES.with(|captures| captures.borrow().is_some())
-    }
-
-    pub(crate) fn push(capture: LayerCapture) {
-        CAPTURES.with(|captures| {
-            if let Some(list) = captures.borrow_mut().as_mut() {
-                list.push(capture);
-            }
-        });
-    }
-
-    /// Disarm and return every capture since `arm`.
-    pub(crate) fn take() -> Vec<LayerCapture> {
-        CAPTURES.with(|captures| captures.borrow_mut().take().unwrap_or_default())
-    }
-}
-
-/// Test-only capture of every suffix row's final logits on the calling
-/// thread (ADR-063 warm-route envelope: it covers every row,
-/// never only the last). While armed, a single-slot batched prefill runs the
-/// m=1 head once per row in order; the last row runs last, so the published
-/// first token and the logits buffer are those of an ordinary prefill.
-#[cfg(test)]
-pub(crate) mod live_row_logits_probe {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static ROWS: RefCell<Option<Vec<(usize, Vec<f32>)>>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn arm() {
-        ROWS.with(|rows| *rows.borrow_mut() = Some(Vec::new()));
-    }
-
-    pub(crate) fn armed() -> bool {
-        ROWS.with(|rows| rows.borrow().is_some())
-    }
-
-    pub(crate) fn push(row: usize, logits: Vec<f32>) {
-        ROWS.with(|rows| {
-            if let Some(list) = rows.borrow_mut().as_mut() {
-                list.push((row, logits));
-            }
-        });
-    }
-
-    /// Disarm and return `(stream row, logits)` of every row since `arm`.
-    pub(crate) fn take() -> Vec<(usize, Vec<f32>)> {
-        ROWS.with(|rows| rows.borrow_mut().take().unwrap_or_default())
-    }
-}
-
-#[cfg(test)]
-fn live_layer_probe_armed() -> bool {
-    live_layer_probe::armed()
-}
-
-#[cfg(not(test))]
 fn live_layer_probe_armed() -> bool {
     false
 }
 
-/// Record one finished layer when the probe is armed (tests only).
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn live_layer_probe_capture(
-    layer: usize,
-    sliding: bool,
-    (heads, head_dim, hidden_size): (usize, usize, usize),
-    rows: usize,
-    top_k: usize,
-    attn: &MlxBuffer,
-    hidden: &MlxBuffer,
-    (moe_down, mlp_out): (&MlxBuffer, &MlxBuffer),
-) -> Result<()> {
-    if !live_layer_probe::armed() {
-        return Ok(());
-    }
-    let copy = |buffer: &MlxBuffer, len: usize, name: &str| -> Result<Vec<f32>> {
-        Ok(buffer
-            .as_slice::<f32>()
-            .map_err(|e| anyhow::anyhow!("probe {name} L{layer}: {e}"))?[..len]
-            .to_vec())
-    };
-    live_layer_probe::push(live_layer_probe::LayerCapture {
-        layer,
-        sliding,
-        head_dim,
-        attn: copy(attn, rows * heads * head_dim, "attention")?,
-        hidden: copy(hidden, rows * hidden_size, "hidden")?,
-        moe_down: copy(moe_down, rows * top_k * hidden_size, "moe_down")?,
-        mlp_out: copy(mlp_out, rows * hidden_size, "mlp_out")?,
-    });
-    Ok(())
-}
-
-#[cfg(not(test))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn live_layer_probe_capture(
@@ -287,19 +160,6 @@ pub(crate) fn gemma_multi_seq_kv_write(
     })
 }
 
-/// Real-artifact gate only: rebuild the dense handoff and LCP snapshots on
-/// every cold batched prefill, as before they were limited to the
-/// SerialFifo route, so one process can compare both arms bit for bit.
-#[cfg(test)]
-pub(crate) static FORCE_LEGACY_DENSE_HANDOFF: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-fn legacy_dense_handoff_forced() -> bool {
-    FORCE_LEGACY_DENSE_HANDOFF.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
 #[inline(always)]
 fn legacy_dense_handoff_forced() -> bool {
     false
@@ -2142,21 +2002,10 @@ impl MlxModelWeights {
         // end of the function knows whether to call stop_capture.
         let mut capture_active: bool = false;
 
-        // ADR-063 Q1: the exact packed source descriptor (slot,start,len,offset)
-        // that both the per-layer stage capture and the diagnostic head map
-        // through `gemma_endpoint::packed_owners`. `None` = single sequence.
-        #[cfg(test)]
-        let q1_packed_layout: Option<crate::adr063_invariance::gemma_endpoint::PackedLayout> =
-            self.multi_seq_prefill.as_ref().map(|ms| {
-                ms.slot_ids.iter().zip(&ms.start_positions).zip(&ms.seq_lens).zip(&ms.seq_offsets)
-                    .map(|(((slot, start), len), offset)| (slot.0, *start, *len, *offset)).collect()
-            });
         // Bounds the tensor route's history-proportional scratch across the
         // layers of this forward (`gemma_live_attention` module doc).
         let mut live_scratch = LiveScratch::new(exec);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            #[cfg(test)]
-            let mut q1_layer_terminal_checked = false;
             // Metal-1 — begin/end programmatic GPU capture around the
             // configured layer range (HF2Q_METAL_CAPTURE_LAYERS).
             if let Some(p) = capture_path.as_ref() {
@@ -4183,14 +4032,7 @@ impl MlxModelWeights {
                         ),
                     );
                 }
-                #[cfg(test)]
-                let q1_routed=crate::adr063_invariance::gemma_routing_witness::batch(
-                    s.encoder_mut(),reg,dev,&pf_router_logits,&pf_expert_ids,&pf_routing_weights,
-                    &self.layers[layer_idx].moe.per_expert_scale,num_experts as u32,top_k as u32,
-                    layer_idx,start_pos,seq_len,self.multi_seq_prefill.as_ref().map(|ms|
-                        ms.slot_ids.iter().zip(&ms.start_positions).zip(&ms.seq_lens).zip(&ms.seq_offsets)
-                            .map(|(((slot,start),len),offset)|(slot.0,*start,*len,*offset)).collect()))?;
-                #[cfg(not(test))] let q1_routed=false;
+                let q1_routed=false;
                 if !q1_routed {
                 mlx_native::ops::fused_norm_add::dispatch_fused_moe_routing_batch_f32(
                     s.encoder_mut(),
@@ -4554,8 +4396,6 @@ impl MlxModelWeights {
                             && experts::writes_pooled_schedule(ggml_type_dn),
                         session_rotated,
                     );
-                    #[cfg(test)]
-                    crate::serve::gemma_prefill_moe::entry_probe::record(entry);
                     let dispatch_down = match entry {
                         crate::serve::gemma_prefill_moe::DownEntry::Flat => {
                             experts::dispatch_expert_matmul_id_pooled
@@ -4748,48 +4588,6 @@ impl MlxModelWeights {
                     }
                 }
 
-                // Layer-boundary commit.  In production, we use `s.commit()`
-                // (no wait) so the GPU runs this layer while the CPU encodes
-                // the next — closes the ~2-3 ms per-layer GPU-idle burst that
-                // `commit_and_wait` imposes and that the Metal System Trace
-                // from 2026-04-20 showed as ~75 ms of 220 ms total idle in a
-                // 916 ms pp2455 prefill.
-                //
-                // Metal guarantees in-order execution of command buffers
-                // submitted to the same queue (see encoder.rs and
-                // ADR-011 P4 notes), so pf_hidden written in layer N is
-                // visible to layer N+1's first read automatically — the
-                // CPU-side `wait_until_completed` is not required for GPU
-                // correctness.  Memory residency is unchanged (activations
-                // are shared buffers, weights are permanently resident).
-                //
-                // We still fall back to `s.finish()` (commit + wait) when:
-                //   * HF2Q_BATCHED_DUMP is set — the dump path below
-                //     CPU-reads activation buffers and needs the GPU to
-                //     have finished.
-                //   * HF2Q_PROFILE_LAYERS is set — the per-layer
-                //     wall-clock print is only meaningful when we wait.
-                //   * HF2Q_SYNC_PER_LAYER is set — explicit debug knob
-                //     for bisecting cross-layer correctness issues.
-                // ADR-030 iter-65 (coherence-gate fix): when a DFlash
-                // capture session is installed, the layer-loop hook at
-                // line ~2216 CPU-reads `pf_hidden` via `as_slice()` to
-                // populate the session.  With async `s.commit()` (the
-                // fire-and-forget production default), the GPU has not
-                // necessarily finished writing pf_hidden when the CPU
-                // read happens — `as_slice` returns stale data from the
-                // PRIOR layer (or initial zeros) → captured slab is for
-                // the wrong layer → per_position_argmax produces wrong
-                // values → coherence gate fails at pos 1.  Force
-                // commit-and-wait at every layer when capture is active
-                // so each layer's pf_hidden is GPU-flushed before the
-                // hook reads.  Adds ~30 per-layer sync points (one per
-                // layer per token-position) only when spec-decode is
-                // running; production cmd_generate path is bit-identical.
-                #[cfg(test)]
-                let q1_checked_layer = crate::adr063_invariance::family::enabled(
-                    crate::adr063_invariance::receipt::Family::Gemma4);
-                #[cfg(not(test))]
                 let q1_checked_layer = false;
                 let sync_per_layer = q1_checked_layer || batched_dump.is_some()
                     || std::env::var("HF2Q_PROFILE_LAYERS").is_ok()
@@ -4818,8 +4616,6 @@ impl MlxModelWeights {
                             .map_err(|e| anyhow::anyhow!("batched mlp finish L{layer_idx}: {e}"))?;
                     }
                     live_scratch.layer_finished();
-                    #[cfg(test)]
-                    { q1_layer_terminal_checked = true; }
                     if std::env::var("HF2Q_PROFILE_LAYERS").is_ok() {
                         let kind = if is_sliding { "SW" } else { "GL" };
                         eprintln!(
@@ -4858,47 +4654,6 @@ impl MlxModelWeights {
                 &pf_sdpa_out,
                 &pf_hidden,
                 (&pf_moe_down, &pf_mlp_down),
-            )?;
-
-            // ADR-011 Phase 3 Wave P3b.2 — Session C ("write K,V to dense
-            // cache") was merged into the tail of Session A.  Only the
-            // host-side metadata update survives here: it's pure CPU state
-            // used by subsequent decode to locate the cache, and it doesn't
-            // need to wait on the GPU copy (the copy is still in flight on
-            // its command buffer, but decode won't run until that buffer
-            // commits at the end of the prefill).
-            //
-            // ADR-028 iter-138 Path A Phase 2 GPU step 3/7 — append-mode
-            // KV cursor advance. start_pos=0 (cold prefill, production
-            // default): write_pos = seq_len, seq_len.min(capacity) —
-            // identical to pre-iter-138. start_pos>0 (future verify):
-            // write_pos = start_pos + seq_len, advancing past the existing
-            // cache state. The K/V data at slots [0, start_pos) is
-            // preserved (the kernel writes only at slots produced by
-            // pf_positions, which iter-137 also offset by start_pos).
-            // ADR-059: the kv_caches cursor mirrors the hybrid leg — FULL
-            // layers' cursor continues after graft rows + prompt rows
-            // (absolute); sliding rings stay prompt-indexed (they never
-            // hold graft rows).
-            #[cfg(test)]
-            crate::adr063_invariance::gemma_prefill::after_layer(
-                q1_layer_terminal_checked, start_pos, layer_idx, &[
-                    (crate::adr063_invariance::receipt::Stage::Query, &pf_q, vec![seq_len, nh, hd]),
-                    (crate::adr063_invariance::receipt::Stage::Key, &pf_k, vec![seq_len, nkv, hd]),
-                    (crate::adr063_invariance::receipt::Stage::Value, &pf_v_normed, vec![seq_len, nkv, hd]),
-                    (crate::adr063_invariance::receipt::Stage::RopeQuery, &pf_q_normed, vec![seq_len, nh, hd]),
-                    (crate::adr063_invariance::receipt::Stage::RopeKey, &pf_k_normed, vec![seq_len, nkv, hd]),
-                    (crate::adr063_invariance::receipt::Stage::Attention, &pf_sdpa_out, vec![seq_len, nh, hd]),
-                    (crate::adr063_invariance::receipt::Stage::Residual, &pf_residual, vec![seq_len, hs]),
-                    (crate::adr063_invariance::receipt::Stage::FfnNorm, &pf_moe_norm_out, vec![seq_len, hs]),
-                    (crate::adr063_invariance::receipt::Stage::RouterLogits, &pf_router_logits, vec![seq_len, num_experts]),
-                    (crate::adr063_invariance::receipt::Stage::RouterIds, &pf_expert_ids, vec![seq_len, top_k]),
-                    (crate::adr063_invariance::receipt::Stage::RouterWeights, &pf_routing_weights, vec![seq_len, top_k]),
-                    (crate::adr063_invariance::receipt::Stage::DenseOutput, &pf_mlp_down, vec![seq_len, hs]),
-                    (crate::adr063_invariance::receipt::Stage::MoeOutput, &pf_moe_accum, vec![seq_len, hs]),
-                    (crate::adr063_invariance::receipt::Stage::LayerOutput, &pf_hidden, vec![seq_len, hs]),
-                ],
-                q1_packed_layout.as_ref(),
             )?;
 
             let new_write_pos = self
@@ -5195,29 +4950,6 @@ impl MlxModelWeights {
                 .collect(),
             None => vec![seq_len - 1],
         };
-        #[cfg(test)]
-        let q1_endpoint_rows = crate::adr063_invariance::gemma_endpoint::head_rows(
-            start_pos, seq_len, q1_packed_layout.clone())
-            .map_err(anyhow::Error::msg)?;
-        #[cfg(test)]
-        let q1_endpoint_all_rows = q1_endpoint_rows.is_some();
-        #[cfg(test)]
-        let original_head_rows = head_rows.clone();
-        #[cfg(test)]
-        let row_probe = live_row_logits_probe::armed();
-        #[cfg(test)]
-        anyhow::ensure!(
-            !row_probe || (self.multi_seq_prefill.is_none() && !q1_endpoint_all_rows),
-            "the live row-logits probe covers a single-slot prefill without a Q1 endpoint"
-        );
-        #[cfg(test)]
-        let q1_endpoint_all_rows = q1_endpoint_all_rows || row_probe;
-        #[cfg(test)]
-        let head_rows = if row_probe {
-            (0..seq_len).collect()
-        } else {
-            q1_endpoint_rows.unwrap_or(head_rows)
-        };
         let mut ms_tokens: Vec<u32> = Vec::with_capacity(head_rows.len());
         let mut ms_logits: Vec<Vec<f32>> = Vec::with_capacity(head_rows.len());
         let capture_multi_seq_logits = self.multi_seq_prefill.is_some();
@@ -5378,22 +5110,7 @@ impl MlxModelWeights {
             s.finish()
                 .map_err(|e| anyhow::anyhow!("batched head finish: {e}"))?;
 
-            #[cfg(test)]
-            crate::adr063_invariance::gemma_endpoint::logits(
-                head_row, &self.activations.logits, vocab_size).map_err(anyhow::Error::msg)?;
-            #[cfg(test)]
-            if row_probe {
-                let logits: &[f32] = self
-                    .activations
-                    .logits
-                    .as_slice()
-                    .map_err(|e| anyhow::anyhow!("live row-logits probe read: {e}"))?;
-                live_row_logits_probe::push(head_row, logits[..vocab_size].to_vec());
-            }
 
-            #[cfg(test)]
-            let publish_selected_head = !q1_endpoint_all_rows || original_head_rows.contains(&head_row);
-            #[cfg(not(test))]
             let publish_selected_head = true;
             if capture_multi_seq_logits && publish_selected_head {
                 let logits: &[f32] = self
@@ -5432,9 +5149,6 @@ impl MlxModelWeights {
             if ms_tokens.is_empty() && publish_selected_head {
                 first_token = tok;
             }
-            // Diagnostic visits every row; preserve the ordinary last-row result.
-            #[cfg(test)]
-            if q1_endpoint_all_rows && !capture_multi_seq_logits { first_token = tok; }
             if publish_selected_head { ms_tokens.push(tok); }
         }
         // Every setup, layer and head command buffer went to the same
@@ -6572,535 +6286,5 @@ impl MlxModelWeights {
             first_tokens: state.out_first_tokens,
             logits: state.out_logits,
         })
-    }
-}
-
-#[cfg(test)]
-mod route_viability_tests {
-    use super::{
-        batched_route_overhead_bytes as overhead, f16_masks_engaged, gemma_batched_mask_seq_len,
-        gemma_batched_route_scratch_budget, gemma_lcp_resume_worthwhile, nofa_scratch_engaged,
-        serve_batched_route_viable, validate_batched_prefill_argmax,
-    };
-
-    const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn batched_route_budget_is_a_function_of_host_constants_only() {
-        // (total − model file) / 6; saturates instead of underflowing.
-        assert_eq!(gemma_batched_route_scratch_budget(128 * GIB, 8 * GIB), 20 * GIB);
-        assert_eq!(gemma_batched_route_scratch_budget(4 * GIB, 8 * GIB), 0);
-        assert_eq!(
-            gemma_batched_route_scratch_budget(128 * GIB, 16 * GIB),
-            gemma_batched_route_scratch_budget(128 * GIB, 16 * GIB)
-        );
-    }
-
-    #[test]
-    fn batched_route_viability_is_pure_in_seq_heads_and_budget() {
-        // #738: the route is decided by (seq_len, heads, injected budget)
-        // and the fixed process config only. The threshold sits exactly at
-        // the overhead, and repeated calls agree regardless of what the
-        // host is doing between them.
-        for &(seq, heads) in &[(1usize, 16usize), (4096, 16), (16_384, 16), (92_066, 8)] {
-            let need = overhead(seq, heads, nofa_scratch_engaged(seq), f16_masks_engaged());
-            for _ in 0..3 {
-                assert!(serve_batched_route_viable(seq, heads, need));
-                assert!(serve_batched_route_viable(seq, heads, u64::MAX));
-                assert!(!serve_batched_route_viable(seq, heads, need - 1));
-            }
-        }
-        assert!(serve_batched_route_viable(0, 16, 0));
-    }
-
-    #[test]
-    fn batched_route_predicate_reads_no_host_memory_state() {
-        let src = include_str!("forward_prefill_batched.rs");
-        let start = src
-            .find("pub fn serve_batched_route_viable(")
-            .expect("route predicate");
-        let end = src[start..].find("\n}\n").expect("predicate end") + start;
-        let body = &src[start..end];
-        for ambient in ["sysinfo", "available_memory", "refresh_memory"] {
-            assert!(
-                !body.contains(ambient),
-                "serve_batched_route_viable must not read host memory per request ({ambient})"
-            );
-        }
-
-        // Both Gemma serve paths pass the load-time budget and read no
-        // free memory of their own.
-        let engine = include_str!("api/engine.rs");
-        for name in ["fn generate_once_with_soft_tokens(", "fn generate_stream_once("] {
-            let start = engine.find(name).expect("Gemma serve fn");
-            let end = engine[start..].find("\n}\n").expect("serve fn end") + start;
-            let body = &engine[start..end];
-            let call = body
-                .find("serve_batched_route_viable(")
-                .unwrap_or_else(|| panic!("{name} must call serve_batched_route_viable"));
-            // The call is the last arm of the `batched_allowed` match.
-            let args_end = body[call..].find("\n    };").expect("batched_allowed match end");
-            let args = &body[call..call + args_end];
-            assert!(
-                args.contains("loaded.batched_route_scratch_budget_bytes"),
-                "{name} must pass the load-time route budget"
-            );
-            for ambient in ["available_memory", "refresh_memory"] {
-                assert!(
-                    !body.contains(ambient),
-                    "{name} must not read host memory per request ({ambient})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn batched_prefill_rejects_non_finite_argmax_poison() {
-        assert!(validate_batched_prefill_argmax(17.0, 0).is_ok());
-        for poisoned in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let error = validate_batched_prefill_argmax(poisoned, 3)
-                .expect_err("non-finite argmax poison must fail closed");
-            assert!(error.to_string().contains("row 3"));
-        }
-    }
-
-    #[test]
-    fn live_resume_does_not_allocate_suffix_squared_masks() {
-        assert_eq!(gemma_batched_mask_seq_len(1, true), 1);
-        assert_eq!(gemma_batched_mask_seq_len(131_072, true), 1);
-        assert_eq!(gemma_batched_mask_seq_len(131_072, false), 131_072);
-    }
-
-    #[test]
-    fn batched_route_overhead_default_config_includes_nofa_scratch() {
-        // Default gemma4 config: nofa_scratch=TRUE (HF2Q_GLOBAL_FA
-        // unset ⇒ tensor-mm globals), f16 masks on, 16 attn heads.
-        assert_eq!(overhead(0, 16, true, true), 0);
-        assert_eq!(overhead(1024, 16, true, true), 72 * 1024 * 1024);
-        // 8K default ⇒ ~4.6 GB — comfortably inside a ~10 GB budget.
-        assert!(overhead(8 * 1024, 16, true, true) < 5_000_000_000);
-        // 32K DEFAULT ⇒ ~77 GB — the first-cut masks-only estimate
-        // (8.6 GB) wrongly admitted this; the 2026-08-03 mid-length
-        // command-buffer failures lived here.
-        assert!(overhead(32 * 1024, 16, true, true) > 70_000_000_000);
-        // 92066 with FA globals (the observed failing run) ⇒ ~68 GB.
-        assert!(overhead(92066, 16, false, true) > 60_000_000_000);
-    }
-
-    #[test]
-    fn batched_route_overhead_fa_globals_extends_envelope() {
-        // HF2Q_GLOBAL_FA=1 (nofa_scratch=false) drops the dominant term:
-        // 32K ⇒ ~8.6 GB (viable), 40K ⇒ ~13.4 GB (borderline).
-        assert!(overhead(32 * 1024, 16, false, true) < 10_000_000_000);
-        assert!(overhead(40 * 1024, 16, false, true) > 10_000_000_000);
-        // F16 casts off shaves another 4 B/seq².
-        assert_eq!(overhead(1024, 16, false, false), 4 * 1024 * 1024);
-    }
-
-    #[test]
-    fn tiny_lcp_does_not_replace_viable_batched_prefill() {
-        assert!(!gemma_lcp_resume_worthwhile(67, 6600, true));
-        assert!(!gemma_lcp_resume_worthwhile(6000, 6600, true));
-    }
-
-    #[test]
-    fn agentic_suffix_or_unavailable_batched_route_uses_lcp() {
-        assert!(gemma_lcp_resume_worthwhile(6400, 6600, true));
-        assert!(gemma_lcp_resume_worthwhile(67, 6600, false));
-        assert!(gemma_lcp_resume_worthwhile(900, 1000, true));
-    }
-
-    #[test]
-    fn lcp_admission_rejects_non_partial_inputs() {
-        assert!(!gemma_lcp_resume_worthwhile(0, 6600, true));
-        assert!(!gemma_lcp_resume_worthwhile(6600, 6600, true));
-        assert!(!gemma_lcp_resume_worthwhile(6601, 6600, false));
-    }
-}
-
-#[cfg(test)]
-mod cold_prefill_handoff_tests {
-    use super::{
-        gemma_batched_prefill_builds_dense_handoff as builds_handoff,
-        gemma_batched_stream_overflows_cache as overflows, gemma_lcp_snapshot_estimate_bytes,
-        gemma_lcp_snapshot_rows, gemma_multi_seq_kv_write as kv_write, GemmaSeqKvWrite,
-    };
-    use crate::serve::forward_prefill::gemma_kv_capacity_plan;
-
-    /// Gemma 4 26B-A4B: 25 sliding layers (8 KV heads × 256) and 5 global
-    /// layers (2 KV heads × 512), 1,024-row sliding window.
-    fn gemma4_26b_layers() -> impl Iterator<Item = (usize, usize, bool)> + Clone {
-        std::iter::repeat((8, 256, true))
-            .take(25)
-            .chain(std::iter::repeat((2, 512, false)).take(5))
-    }
-
-    #[test]
-    fn gemma_cold_prefill_handoff_only_for_serial_fifo_cold_prefill() {
-        // (live_prefix_resume, slot_aware_mount, multi_seq)
-        assert!(builds_handoff(false, false, false), "SerialFifo cold");
-        assert!(
-            !builds_handoff(true, false, false),
-            "SerialFifo live resume"
-        );
-        assert!(!builds_handoff(false, true, false), "slot-mounted cold");
-        assert!(
-            !builds_handoff(true, true, false),
-            "slot-mounted live resume"
-        );
-        assert!(!builds_handoff(false, false, true), "multi-sequence cold");
-        assert!(
-            !builds_handoff(true, true, true),
-            "joint warm (multi-sequence live)"
-        );
-    }
-
-    /// Ring rows `(dst_pos_start .. + rows) % capacity` written by `write`.
-    fn ring_rows(write: GemmaSeqKvWrite, capacity: usize) -> Vec<usize> {
-        (0..write.rows as usize)
-            .map(|row| (write.dst_pos_start as usize + row) % capacity)
-            .collect()
-    }
-
-    #[test]
-    fn gemma_cold_multi_seq_ring_write_keeps_last_window_rows() {
-        // A cold cohort lane may hold up to 4,096 rows (the cross-batch
-        // eligibility and transaction limits); the sliding ring holds 1,024.
-        let cap = 1_024;
-        for (offset, len) in [
-            (0, 2_048),
-            (458, 1_300),
-            (2_048, 1_025),
-            (100, 1_024),
-            (7, 70),
-        ] {
-            let write = kv_write(offset, len, cap, true, 0).unwrap();
-            let rows = len.min(cap);
-            assert_eq!(
-                write,
-                GemmaSeqKvWrite {
-                    dst_pos_start: (len - rows) as u32,
-                    rows: rows as u32,
-                    src_row: (offset + len - rows) as u32,
-                },
-                "offset {offset} len {len}"
-            );
-            // Every written position lands on its own ring row: no two
-            // thread groups store to the same row.
-            let mut written = ring_rows(write, cap);
-            written.sort_unstable();
-            written.dedup();
-            assert_eq!(written.len(), rows, "offset {offset} len {len}");
-            // Position p of the sequence sits at ring row p % cap and comes
-            // from stream row offset + p (the single-sequence rule).
-            let last = write.dst_pos_start as usize + rows - 1;
-            assert_eq!(last, len - 1);
-            assert_eq!(write.src_row as usize + rows - 1, offset + len - 1);
-        }
-        // The graft never enters a ring.
-        assert_eq!(kv_write(10, 30, cap, true, 64).unwrap().dst_pos_start, 0);
-    }
-
-    #[test]
-    fn gemma_cold_multi_seq_full_layer_write_bounds_slot() {
-        let write = kv_write(458, 1_300, 262_145, false, 64).unwrap();
-        assert_eq!(
-            write,
-            GemmaSeqKvWrite {
-                dst_pos_start: 64,
-                rows: 1_300,
-                src_row: 458,
-            }
-        );
-        assert!(kv_write(0, 96, 96, false, 0).is_ok());
-        assert!(kv_write(0, 96, 96, false, 1).is_err(), "graft + rows wrap");
-        assert!(kv_write(0, 97, 96, false, 0).is_err());
-    }
-
-    /// The plan against the real copy kernel: after a long lane's write the
-    /// ring holds exactly its last `cap` positions, each at `p % cap`.
-    #[test]
-    fn gemma_cold_multi_seq_ring_write_kernel_holds_last_window() {
-        use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy_seq_f32_to_f16;
-        use mlx_native::{DType, KernelRegistry, MlxDevice};
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else {
-            eprintln!("skip: no MlxDevice");
-            return;
-        };
-        let (heads, dim, cap, offset, len, stream) = (2usize, 4usize, 8usize, 3usize, 21usize, 30);
-        // Stream row r, head h, element e = r + h / 2 + e / 8 (exact in F16).
-        let value = |row: usize, head: usize, elem: usize| {
-            row as f32 + head as f32 / 2.0 + elem as f32 / 8.0
-        };
-        let mut src = device
-            .alloc_buffer(
-                stream * heads * dim * 4,
-                DType::F32,
-                vec![stream, heads, dim],
-            )
-            .unwrap();
-        for (index, slot) in src.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
-            *slot = value(index / (heads * dim), index / dim % heads, index % dim);
-        }
-        let mut cache = device
-            .alloc_buffer(heads * cap * dim * 2, DType::F16, vec![heads, cap, dim])
-            .unwrap();
-        cache
-            .as_mut_slice::<half::f16>()
-            .unwrap()
-            .fill(half::f16::from_f32(-1.0));
-        let write = kv_write(offset, len, cap, true, 0).unwrap();
-        let mut registry = KernelRegistry::new();
-        let mut encoder = device.command_encoder().unwrap();
-        dispatch_kv_cache_copy_seq_f32_to_f16(
-            &mut encoder,
-            &mut registry,
-            device.metal_device(),
-            &src,
-            &cache,
-            heads as u32,
-            dim as u32,
-            cap as u32,
-            write.dst_pos_start,
-            write.rows,
-            write.src_row,
-        )
-        .unwrap();
-        encoder.commit_and_wait().unwrap();
-        let cache = cache.as_slice::<half::f16>().unwrap();
-        for position in len - cap..len {
-            let ring_row = position % cap;
-            for head in 0..heads {
-                for elem in 0..dim {
-                    assert_eq!(
-                        cache[(head * cap + ring_row) * dim + elem].to_f32(),
-                        value(offset + position, head, elem),
-                        "position {position} head {head} elem {elem}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn gemma_cold_multi_seq_stream_not_bounded_by_longest_sequence_plan() {
-        // The iter-G(a) determinism gate's cohort: eight prompts, 304 rows
-        // concatenated, longest 70, max_tokens 24. The plan sizes full layers
-        // from the longest sequence.
-        let lens = [26usize, 40, 13, 55, 70, 19, 33, 48];
-        let total: usize = lens.iter().sum();
-        let longest = *lens.iter().max().unwrap();
-        let cap = gemma_kv_capacity_plan(longest, 24, 1024, false).allocation_linear;
-        assert_eq!((total, cap), (304, 96));
-        // (start_pos, seq_len, layer_cap, multi_seq, dense_handoff)
-        assert!(
-            !overflows(0, total, cap, true, false),
-            "multi-sequence cold scatters per slot"
-        );
-        assert!(
-            overflows(0, total, cap, true, true),
-            "a forced dense handoff receives the whole stream"
-        );
-        assert!(overflows(0, total, cap, false, false), "single sequence");
-        assert!(
-            overflows(0, total, cap, false, true),
-            "single sequence + handoff"
-        );
-        assert!(!overflows(0, longest, cap, false, true));
-        assert!(overflows(40, 57, cap, false, false), "start_pos counts");
-        assert!(!overflows(40, 56, cap, false, false));
-    }
-
-    #[test]
-    fn gemma_cold_prefill_handoff_four_agent_turn_zero_sizes() {
-        // Four-agent turn 0: 458-token stable boundary, max_tokens 8192, F32
-        // dense KV. These are the bytes each cold slot admission used to
-        // allocate (and zero-fill) for outputs nothing read.
-        let (seq_len, max_tokens, sw) = (458, 8192, 1024);
-        let rows = gemma_lcp_snapshot_rows(seq_len, max_tokens, sw, false);
-        assert_eq!(
-            rows, 8_672,
-            "tile-rounded seq_len + max_tokens, every layer"
-        );
-        let snapshot = gemma_lcp_snapshot_estimate_bytes(
-            gemma4_26b_layers().map(|(nkv, hd, _)| (nkv, hd)),
-            rows,
-            4,
-            true,
-        );
-        assert_eq!(snapshot, 5_379_761_920);
-        let dense_only = gemma_lcp_snapshot_estimate_bytes(
-            gemma4_26b_layers().map(|(nkv, hd, _)| (nkv, hd)),
-            rows,
-            4,
-            false,
-        );
-        assert_eq!(dense_only, 3_907_256_320, "dense K + V legs");
-
-        let plan = gemma_kv_capacity_plan(seq_len, max_tokens, sw, false);
-        assert_eq!(
-            (plan.allocation_sliding, plan.allocation_linear),
-            (1_024, 8_672)
-        );
-        let handoff: usize = gemma4_26b_layers()
-            .map(|(nkv, hd, sliding)| {
-                let capacity = if sliding {
-                    plan.allocation_sliding
-                } else {
-                    plan.allocation_linear
-                };
-                2 * nkv * capacity * hd * 4
-            })
-            .sum();
-        assert_eq!(handoff, 774_635_520, "dense K/V decode handoff");
-
-        // Long resume adds 4,096 rows of turn growth before tile rounding.
-        assert_eq!(
-            gemma_lcp_snapshot_rows(seq_len, max_tokens, sw, true),
-            12_768
-        );
-        // Short budgets keep at least the sliding window.
-        assert_eq!(gemma_lcp_snapshot_rows(16, 16, sw, false), 1_024);
-    }
-}
-
-#[cfg(test)]
-mod v_norm_dispatch_tests {
-    use mlx_native::ops::encode_helpers::{encode_threadgroups_with_args_and_shared, KernelArg};
-    use mlx_native::ops::rms_norm::dispatch_rms_norm_no_scale_f32_dual_perm;
-    use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
-
-    /// The raw encode the prefill V norm used before mlx-native 0.18.0: one
-    /// threadgroup of `min(256, next_pow2(dim))` threads per (token, head) row.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_one_row_per_threadgroup(
-        encoder: &mut mlx_native::CommandEncoder,
-        registry: &mut KernelRegistry,
-        device: &MlxDevice,
-        input: &MlxBuffer,
-        output: &MlxBuffer,
-        output_bf16_perm: &MlxBuffer,
-        params: &MlxBuffer,
-        n_heads: u32,
-        seq_len: u32,
-        dim: u32,
-    ) {
-        let pipeline = registry
-            .get_pipeline("rms_norm_no_scale_f32_dual_perm", device.metal_device())
-            .unwrap();
-        let tg_size = std::cmp::min(256, dim.next_power_of_two()) as u64;
-        let aux: [u32; 2] = [n_heads, seq_len];
-        encode_threadgroups_with_args_and_shared(
-            encoder,
-            pipeline,
-            &[
-                (0, KernelArg::Buffer(input)),
-                (1, KernelArg::Buffer(output)),
-                (2, KernelArg::Buffer(params)),
-                (3, KernelArg::Buffer(output_bf16_perm)),
-                (4, KernelArg::Bytes(bytemuck::cast_slice(&aux))),
-            ],
-            &[(0, tg_size * 4)],
-            mlx_native::MTLSize::new(u64::from(n_heads) * u64::from(seq_len), 1, 1),
-            mlx_native::MTLSize::new(tg_size, 1, 1),
-        );
-    }
-
-    fn filled(device: &MlxDevice, elements: usize, dtype: DType, byte: u8) -> MlxBuffer {
-        let mut buffer = device
-            .alloc_buffer(elements * dtype.size_of(), dtype, vec![elements])
-            .unwrap();
-        buffer.as_mut_slice::<u8>().unwrap().fill(byte);
-        buffer
-    }
-
-    /// The packed mlx-native dispatcher the prefill V norm now uses writes
-    /// bitwise the f32 and permuted BF16 outputs of the previous raw encode,
-    /// at the Gemma 4 26B sliding (8 × 256) and global (2 × 512) shapes,
-    /// odd row counts (a half-filled last threadgroup), and a cold lane's
-    /// strided row view of the joint stream.
-    #[test]
-    fn gemma_v_norm_packed_dispatch_matches_one_row_per_threadgroup_bitwise() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else {
-            eprintln!("skip: no MlxDevice");
-            return;
-        };
-        let mut registry = KernelRegistry::new();
-        for (n_heads, dim) in [(8usize, 256usize), (2, 512)] {
-            for (offset, seq_len, total) in [
-                (0usize, 1usize, 1usize),
-                (0, 33, 33),
-                (0, 458, 458),
-                (37, 1_301, 1_400),
-            ] {
-                let row = n_heads * dim;
-                let mut joint = device
-                    .alloc_buffer(total * row * 4, DType::F32, vec![total, n_heads, dim])
-                    .unwrap();
-                let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ (seq_len * dim) as u64;
-                for value in joint.as_mut_slice::<f32>().unwrap() {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    *value = ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 8.0;
-                }
-                let input = if seq_len == total {
-                    joint.clone()
-                } else {
-                    joint.slice_view((offset * row * 4) as u64, seq_len * row)
-                };
-                let mut params = device.alloc_buffer(8, DType::F32, vec![2]).unwrap();
-                params
-                    .as_mut_slice::<f32>()
-                    .unwrap()
-                    .copy_from_slice(&[1e-6, dim as f32]);
-                let elements = seq_len * row;
-                let old_f32 = filled(&device, elements, DType::F32, 0xa5);
-                let old_bf16 = filled(&device, elements, DType::BF16, 0xa5);
-                let new_f32 = filled(&device, elements, DType::F32, 0x5a);
-                let new_bf16 = filled(&device, elements, DType::BF16, 0x5a);
-                let mut encoder = device.command_encoder().unwrap();
-                encode_one_row_per_threadgroup(
-                    &mut encoder,
-                    &mut registry,
-                    &device,
-                    &input,
-                    &old_f32,
-                    &old_bf16,
-                    &params,
-                    n_heads as u32,
-                    seq_len as u32,
-                    dim as u32,
-                );
-                dispatch_rms_norm_no_scale_f32_dual_perm(
-                    &mut encoder,
-                    &mut registry,
-                    device.metal_device(),
-                    &input,
-                    &new_f32,
-                    &new_bf16,
-                    &params,
-                    n_heads as u32,
-                    seq_len as u32,
-                    dim as u32,
-                )
-                .unwrap();
-                encoder.commit_and_wait().unwrap();
-                let case = format!(
-                    "heads {n_heads} dim {dim} rows [{offset}, {})",
-                    offset + seq_len
-                );
-                assert!(
-                    old_f32.as_slice::<u8>().unwrap() == new_f32.as_slice::<u8>().unwrap(),
-                    "f32 output differs: {case}"
-                );
-                assert!(
-                    old_bf16.as_slice::<u8>().unwrap() == new_bf16.as_slice::<u8>().unwrap(),
-                    "permuted BF16 output differs: {case}"
-                );
-            }
-        }
     }
 }

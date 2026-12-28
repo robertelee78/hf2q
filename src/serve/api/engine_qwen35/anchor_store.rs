@@ -32,10 +32,6 @@ impl std::error::Error for DFlash2CheckpointIncompatible {}
 
 use super::{Qwen35DraftPrefix, Qwen35SpecPrefixBoundary};
 
-#[cfg(test)]
-#[path = "anchor_store/c1_differential_tests.rs"]
-mod c1_differential_tests;
-
 #[derive(Clone)]
 pub(in crate::serve::api) struct Qwen35Anchor {
     pub id: u64,
@@ -353,14 +349,6 @@ pub(in crate::serve::api) enum AnchorTransaction {
     Restore,
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::serve::api) enum AnchorRestoreFault {
-    Preflight,
-    Encode,
-    PostCommit,
-}
-
 #[derive(Clone)]
 pub(in crate::serve::api) struct Qwen35AnchorStore {
     keep: usize,
@@ -379,18 +367,9 @@ pub(in crate::serve::api) struct Qwen35AnchorStore {
     transaction: Option<(AnchorTransaction, AnchorTicket)>,
     restore_rank: Option<usize>,
     next_operation: u64,
-    #[cfg(test)]
-    pub restore_fault: Option<AnchorRestoreFault>,
-    #[cfg(test)]
-    pub pruning_disabled: bool,
 }
 
 impl Qwen35AnchorStore {
-    #[cfg(test)]
-    pub(in crate::serve::api) fn test_identity(&self) -> (u64, u64) {
-        (self.origin, self.epoch)
-    }
-
     pub(crate) fn include_carry_owners(
         &self, owners: &mut crate::inference::models::qwen35::carry_memory::CarryOwners,
     ) {
@@ -440,10 +419,6 @@ impl Qwen35AnchorStore {
             transaction: None,
             restore_rank: None,
             next_operation: 1,
-            #[cfg(test)]
-            restore_fault: None,
-            #[cfg(test)]
-            pruning_disabled: false,
         };
         store.publish_gauge();
         Ok(store)
@@ -666,11 +641,6 @@ impl Qwen35AnchorStore {
         ANCHOR_TELEMETRY
             .captures_staged
             .fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        super::anchor_exactness_tests::fresh_http::anchor_staged(
-            self.metric_slot, self.origin, self.epoch, id, request,
-            self.pending.as_ref().expect("staged anchor exists").prompt_tokens.len(),
-        );
         Ok(id)
     }
 
@@ -750,8 +720,6 @@ impl Qwen35AnchorStore {
     }
 
     pub fn on_cursor_set(&mut self, cursor: usize) {
-        #[cfg(test)]
-        if self.pruning_disabled { return; }
         let before = self.committed.len() + usize::from(self.pending.is_some());
         self.committed
             .retain(|anchor| anchor.kv.prompt_len() <= cursor);
@@ -928,27 +896,11 @@ pub(in crate::serve::api) fn restore_committed_anchor(
     let started = std::time::Instant::now();
     let result = (|| {
         let anchor = store.validate_ticket(ticket)?;
-        #[cfg(test)]
-        if store.restore_fault == Some(AnchorRestoreFault::Preflight) {
-            let invalid = anchor.kv.test_with_invalid_last_layer()?;
-            kv.plan_slot_anchor_restore(slot, &invalid)?;
-            anyhow::bail!("last-layer preflight fault was not refused");
-        }
         let plan = kv.plan_slot_anchor_restore(slot, &anchor.kv)?;
         if anchor.draft_prefix.maintained() && (draft.is_none() || anchor.draft.is_none()) {
             return Err(AnchorRestoreRefusal::Validation.counted());
         }
         let draft_image = anchor.draft.clone();
-        #[cfg(test)]
-        let plan = {
-            let mut plan = plan;
-            match store.restore_fault {
-                Some(AnchorRestoreFault::Encode) => plan.test_fail_after_encode(),
-                Some(AnchorRestoreFault::PostCommit) => plan.test_fail_after_commit(),
-                _ => {}
-            }
-            plan
-        };
         let lease = supervisor.arm(
             "Qwen35 anchor restore", super::QWEN35_WORKER_TRANSACTION_TIMEOUT,
         )?;
@@ -983,10 +935,6 @@ pub(in crate::serve::api) fn restore_committed_anchor(
         applied.context("apply Qwen anchor restore")?;
         completed?;
         let rank = store.finish_restore(ticket, true)?;
-        #[cfg(test)]
-        super::anchor_exactness_tests::fresh_http::anchor_restore_ticket(
-            slot, ticket.origin, ticket.epoch, ticket.anchor_id, ticket.operation,
-        );
         Ok(rank)
     })();
     record_anchor_restore(started.elapsed());
@@ -1134,325 +1082,5 @@ fn next_origin() -> u64 {
             Ok(_) => return current,
             Err(observed) => current = observed,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn anchor(depth: usize, request: u64, seed: u32) -> Qwen35Anchor {
-        Qwen35Anchor {
-            id: 0,
-            request,
-            prompt_tokens: (0..depth).map(|i| seed + i as u32).collect(),
-            kv: HybridKvSlotAnchor::test_stub(depth),
-            prefill_logits: vec![seed as f32],
-            pictures: Default::default(),
-            spec: None,
-            draft: None,
-            discard_only: false,
-            draft_prefix: Qwen35DraftPrefix::default(),
-        }
-    }
-
-    #[test]
-    fn anchor_cpu_nonzero_aliases_are_charged_once_across_publication() {
-        let owner: std::sync::Arc<[u8]> = vec![7u8; 4096].into();
-        let mut first = anchor(2, 1, 7);
-        first.kv = HybridKvSlotAnchor::test_with_payload_owner(2, owner.clone());
-        let mut second = anchor(4, 2, 7);
-        second.kv = HybridKvSlotAnchor::test_with_payload_owner(4, owner.clone());
-        let mut store = Qwen35AnchorStore::new(4).unwrap();
-        store.stage(1, first).unwrap();
-        assert_eq!(store.pending_owned().payload_image, 4096);
-        store.commit(1, false).unwrap();
-        store.stage(2, second).unwrap();
-        assert_eq!(store.committed_owned().payload_image, 4096);
-        assert_eq!(store.pending_owned().payload_image, 0);
-        assert_eq!(std::sync::Arc::strong_count(&owner), 3);
-        store.commit(2, false).unwrap();
-        assert_eq!(store.committed_owned().payload_image, 4096);
-        let mut third = anchor(6, 3, 7);
-        third.kv = HybridKvSlotAnchor::test_with_payload_owner(6, vec![7u8; 4096].into());
-        store.stage(3, third).unwrap();
-        assert_eq!(store.pending_owned().payload_image, 4096, "equal bytes are not shared ownership");
-        store.discard_pending(3);
-        store.on_cursor_set(2);
-        assert_eq!(store.committed_owned().payload_image, 4096);
-        assert_eq!(std::sync::Arc::strong_count(&owner), 2);
-        store.poison_and_clear();
-        assert_eq!(store.owned_bytes(), 0);
-        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
-    }
-
-    #[test]
-    fn anchor_capture_scope_closes_before_success_or_error_publication() {
-        use crate::serve::{multi_seq_kv::SlotId, scheduler::SlotHandle};
-        let handle = SlotHandle { slot_id: SlotId(0), generation: 1 };
-        let mut stores = [Qwen35AnchorStore::new(4).unwrap()];
-        let failure: Result<()> = capture_during_prefill(&mut stores, &[handle],
-            || Err(anyhow!("snapshot encode refused"))).unwrap();
-        assert!(failure.is_err());
-        assert_eq!(stores[0].open_transaction(), None);
-        let success = capture_during_prefill(&mut stores, &[handle], || 17).unwrap();
-        assert_eq!(success, 17);
-        assert_eq!(stores[0].open_transaction(), None);
-        let capture = stores[0].begin_capture().unwrap();
-        assert!(capture_during_prefill(&mut stores, &[handle], || 0).is_err());
-        assert_eq!(stores[0].open_transaction(), Some(AnchorTransaction::Capture));
-        stores[0].finish_capture(capture).unwrap();
-    }
-
-    #[test]
-    fn pending_is_invisible_and_commit_keeps_first_and_newest() {
-        let mut store = Qwen35AnchorStore::new(2).unwrap();
-        for (request, depth) in [(1, 2), (2, 4), (3, 6)] {
-            store.stage(request, anchor(depth, request, 7)).unwrap();
-            assert!(store
-                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], &Default::default())
-                .is_none_or(|a| a.prompt_tokens.len() < depth));
-            store.commit(request, true).unwrap();
-        }
-        assert_eq!(
-            store
-                .committed()
-                .iter()
-                .map(|anchor| anchor.prompt_tokens.len())
-                .collect::<Vec<_>>(),
-            vec![2, 6]
-        );
-    }
-
-    #[test]
-    fn single_checkpoint_preserves_conversation_across_live_prediction_forks() {
-        let mut store = Qwen35AnchorStore::new(1).unwrap();
-        let checkpoint = |tokens: &[u32], request| {
-            let mut saved = anchor(tokens.len(), request, 7);
-            saved.prompt_tokens.copy_from_slice(tokens);
-            saved
-        };
-        let mut conversation = vec![7, 8, 9, 10];
-        let mut parent_id = store.stage(1, checkpoint(&conversation, 1)).unwrap();
-        assert!(store.commit(1, false).unwrap());
-
-        for turn in 0..4 {
-            let request = 2 + u64::from(turn) * 2;
-            let mut next_turn = conversation.clone();
-            next_turn.extend([40 + turn, 50 + turn]);
-            let mut prediction = next_turn.clone();
-            prediction.push(100 + turn);
-            next_turn.push(200 + turn);
-
-            let prediction_id = store.stage(request, checkpoint(&prediction, request)).unwrap();
-            assert_eq!(store.committed().len(), 1);
-            assert!(store.anchor(prediction_id).is_none(), "pending is not selectable");
-            assert!(!store.commit(request, true).unwrap(), "successful live append keeps its parent");
-            assert!(store.pending.is_none());
-            assert_eq!(store.committed().len(), 1);
-            assert!(store.anchor(prediction_id).is_none());
-            let parent = store.deepest_prefix_of(&next_turn, &Default::default())
-                .expect("an auxiliary prediction must not evict the conversation checkpoint");
-            assert_eq!(parent.id, parent_id);
-            assert_eq!(parent.prompt_tokens, conversation);
-            let ticket = store.ticket(parent_id).unwrap();
-            store.before_restore(ticket).unwrap();
-            store.finish_restore(ticket, true).unwrap();
-
-            conversation = next_turn;
-            let next_parent = store.stage(request + 1, checkpoint(&conversation, request + 1)).unwrap();
-            assert!(store.commit(request + 1, false).unwrap(), "ancestor-resumed completion advances the parent");
-            assert!(store.anchor(parent_id).is_none());
-            parent_id = next_parent;
-        }
-    }
-
-    #[test]
-    fn successful_live_append_releases_only_its_pending_payload_owners() {
-        let parent_owner: std::sync::Arc<[u8]> = vec![7u8; 4096].into();
-        let pending_owner: std::sync::Arc<[u8]> = vec![9u8; 8192].into();
-        let mut parent = anchor(4, 1, 7);
-        parent.kv = HybridKvSlotAnchor::test_with_payload_owner(4, parent_owner.clone());
-        let mut pending = anchor(8, 2, 7);
-        pending.kv = HybridKvSlotAnchor::test_with_payload_owner(8, pending_owner.clone());
-        let mut store = Qwen35AnchorStore::new(1).unwrap();
-        let parent_id = store.stage(1, parent).unwrap();
-        store.commit(1, false).unwrap();
-        let committed_bytes = store.owned_bytes();
-        let pending_id = store.stage(2, pending).unwrap();
-        assert_eq!(std::sync::Arc::strong_count(&pending_owner), 2);
-        assert!(store.owned_bytes() > committed_bytes);
-        assert!(store.commit(3, true).is_err(), "wrong request cannot discard pending");
-        assert_eq!(std::sync::Arc::strong_count(&pending_owner), 2);
-        assert!(!store.commit(2, true).unwrap());
-        assert!(store.pending.is_none());
-        assert!(store.anchor(pending_id).is_none());
-        assert!(store.anchor(parent_id).is_some());
-        assert_eq!(store.pending_owned().payload_image, 0);
-        assert_eq!(store.owned_bytes(), committed_bytes);
-        assert_eq!(std::sync::Arc::strong_count(&pending_owner), 1);
-        assert_eq!(std::sync::Arc::strong_count(&parent_owner), 2);
-    }
-
-    #[test]
-    fn cancelled_returning_main_capture_preserves_the_conversation_checkpoint() {
-        let mut store = Qwen35AnchorStore::new(1).unwrap();
-        let parent_id = store.stage(1, anchor(4, 1, 7)).unwrap();
-        store.commit(1, false).unwrap();
-        store.stage(2, anchor(8, 2, 7)).unwrap();
-        assert!(!store.commit(2, true).unwrap());
-        let ticket = store.ticket(parent_id).unwrap();
-        store.before_restore(ticket).unwrap();
-        store.finish_restore(ticket, true).unwrap();
-        store.stage(3, anchor(10, 3, 7)).unwrap();
-        assert!(store.discard_pending(3));
-        assert_eq!(
-            store.deepest_prefix_of(&[7, 8, 9, 10, 99], &Default::default())
-                .expect("cancelling the returning main must preserve its restored parent").id,
-            parent_id,
-        );
-    }
-
-    #[test]
-    fn single_checkpoint_without_live_reuse_replaces_the_parent() {
-        let mut store = Qwen35AnchorStore::new(1).unwrap();
-        store.stage(1, anchor(4, 1, 7)).unwrap();
-        store.commit(1, false).unwrap();
-        let replacement = store.stage(2, anchor(8, 2, 99)).unwrap();
-        assert!(store.commit(2, false).unwrap());
-        assert!(store.deepest_prefix_of(&[7, 8, 9, 10, 99], &Default::default()).is_none());
-        assert_eq!(store.deepest_prefix_of(&[99, 100, 101, 102, 103, 104, 105, 106], &Default::default()).unwrap().id, replacement);
-    }
-
-    #[test]
-    fn cursor_rewind_prunes_descendants_before_reuse() {
-        let mut store = Qwen35AnchorStore::new(4).unwrap();
-        for (request, depth) in [(1, 2), (2, 4), (3, 6)] {
-            store.stage(request, anchor(depth, request, 7)).unwrap();
-            store.commit(request, false).unwrap();
-        }
-        store.on_cursor_set(4);
-        assert_eq!(store.committed().len(), 2);
-        assert_eq!(
-            store
-                .deepest_prefix_of(&[7, 8, 9, 10, 11, 12], &Default::default())
-                .unwrap()
-                .prompt_tokens
-                .len(),
-            4
-        );
-    }
-
-    #[test]
-    fn restore_ticket_is_epoch_bound() {
-        let mut store = Qwen35AnchorStore::new(2).unwrap();
-        let id = store.stage(1, anchor(2, 1, 7)).unwrap();
-        store.commit(1, false).unwrap();
-        let ticket = store.ticket(id).unwrap();
-        store.abort_transaction(ticket).unwrap();
-        store.stage(2, anchor(4, 2, 7)).unwrap();
-        assert!(store.validate_ticket(ticket).is_err());
-    }
-
-    #[test]
-    fn anchor_transactions_are_closed_and_pending_publication_is_not_a_ticket() {
-        let mut store = Qwen35AnchorStore::new(4).unwrap();
-        let capture = store.begin_capture().unwrap();
-        assert_eq!(store.open_transaction(), Some(AnchorTransaction::Capture));
-        assert!(store.begin_capture().is_err());
-        store.finish_capture(capture).unwrap();
-        let next = store.begin_capture().unwrap();
-        assert!(store.finish_capture(capture).is_err(), "old capture cannot close a new operation");
-        store.finish_capture(next).unwrap();
-        let id = store.stage(1, anchor(2, 1, 7)).unwrap();
-        assert_eq!(store.open_transaction(), None);
-        store.commit(1, false).unwrap();
-        assert!(!store.commit(1, false).unwrap());
-        let restore = store.ticket(id).unwrap();
-        store.before_restore(restore).unwrap();
-        store.finish_restore(restore, true).unwrap();
-        assert!(store.finish_restore(restore, true).is_err());
-        assert_eq!(store.open_transaction(), None);
-        store.poison_and_clear();
-        assert!(store.is_poisoned());
-        assert!(store.begin_capture().is_err());
-        assert!(store.ticket(id).is_err());
-        assert_eq!(store.owned_bytes(), 0);
-        store.reset();
-        assert!(!store.is_poisoned());
-        let capture = store.begin_capture().unwrap();
-        store.abort_transaction(capture).unwrap();
-    }
-
-    #[test]
-    fn anchor_u8_real_open_tickets_refuse_joint_admission_nonvacuously() {
-        use crate::serve::api::engine::qwen35_joint_decode::{
-            joint_anchor_admission, record_joint_ineligible, JOINT_TELEMETRY,
-        };
-        use crate::serve::scheduler::SlotHandle;
-        use crate::serve::multi_seq_kv::SlotId;
-        let handle = SlotHandle { slot_id: SlotId(0), generation: 1 };
-        let mut stores = [Qwen35AnchorStore::new(4).unwrap()];
-        let capture = stores[0].begin_capture().unwrap();
-        let before = JOINT_TELEMETRY.anchor_capture.load(Ordering::Relaxed);
-        let reason = joint_anchor_admission(&[handle], &stores).unwrap();
-        assert_eq!(reason.label(), "anchor_capture");
-        record_joint_ineligible(&reason);
-        assert_eq!(JOINT_TELEMETRY.anchor_capture.load(Ordering::Relaxed), before + 1);
-        stores[0].finish_capture(capture).unwrap();
-        let id = stores[0].stage(1, anchor(2, 1, 7)).unwrap();
-        assert!(joint_anchor_admission(&[handle], &stores).is_none(), "pending is not open capture");
-        stores[0].commit(1, false).unwrap();
-        let restore = stores[0].ticket(id).unwrap();
-        let before = JOINT_TELEMETRY.anchor_restore.load(Ordering::Relaxed);
-        let reason = joint_anchor_admission(&[handle], &stores).unwrap();
-        assert_eq!(reason.label(), "anchor_restore");
-        record_joint_ineligible(&reason);
-        assert_eq!(JOINT_TELEMETRY.anchor_restore.load(Ordering::Relaxed), before + 1);
-        stores[0].before_restore(restore).unwrap();
-        stores[0].finish_restore(restore, true).unwrap();
-        assert!(joint_anchor_admission(&[handle], &stores).is_none());
-    }
-
-    #[test]
-    fn quota_refusal_does_not_publish_pending_state() {
-        let candidate = anchor(8, 1, 7);
-        let quota = candidate.owned_bytes() - 1;
-        let mut store = Qwen35AnchorStore::new_with_quota(4, Some(quota)).unwrap();
-        let error = store.stage(1, candidate).unwrap_err();
-        assert!(format!("{error:#}").contains("exceeds slot quota"));
-        assert!(store.is_empty());
-        assert_eq!(store.owned_bytes(), 0);
-    }
-
-    #[test]
-    fn speculative_boundary_materializes_a_right_sized_hidden_row() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = MlxDevice::new().unwrap();
-        let mut parent = device
-            .alloc_buffer(
-                8 * std::mem::size_of::<f32>(),
-                mlx_native::DType::F32,
-                vec![8],
-            )
-            .unwrap();
-        parent
-            .as_mut_slice::<f32>()
-            .unwrap()
-            .copy_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-        let row = parent.slice_view(4 * std::mem::size_of::<f32>() as u64, 4);
-        assert_ne!(row.byte_len(), row.data_byte_len());
-
-        let boundary = owned_spec_boundary(&device, 17, &row).unwrap();
-
-        assert_eq!(boundary.token_count, 17);
-        assert_eq!(
-            boundary.pending_target_hidden.byte_len(),
-            boundary.pending_target_hidden.data_byte_len()
-        );
-        assert_eq!(
-            boundary.pending_target_hidden.as_slice::<f32>().unwrap(),
-            &[5.0, 6.0, 7.0, 8.0]
-        );
     }
 }

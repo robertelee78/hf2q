@@ -24,11 +24,6 @@ use mlx_native::ops::deepseek41_indexer::{
 };
 use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static OPEN_GATHERS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(Some(0)) };
-}
-
 impl Encode<'_, '_> {
     pub(super) fn candidate_gather(&self, width: usize) -> bool {
         let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
@@ -96,18 +91,11 @@ impl Encode<'_, '_> {
                 &self.rotary.compressed,
                 false,
             )?;
-            #[cfg(test)]
-            if trace::capturing() {
-                let raw = self.f32(&q.with_shape(vec![self.rows, HEADS, DIM])?)?;
-                trace::hold(&format!("blk.{layer}.query_raw"), &raw)?;
-            }
             let q = q.with_shape(vec![self.rows * HEADS, DIM])?;
             self.quant_bf16_in_place(
                 &q,
                 DeepSeek41ActivationFormat::Mxfp4E2m1E8m0Block32,
             )?;
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.query"), &q)?;
             let weights =
                 self.linear(x, &format!("blk.{layer}.indexer.proj.weight"), false, true)?;
             // Served keys and queries are BF16, but their head weighting
@@ -183,10 +171,6 @@ impl Encode<'_, '_> {
                     self.session
                         .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
                     let gather = if deferred {
-                        #[cfg(test)]
-                        if self.rows > 1 {
-                            OPEN_GATHERS.set(OPEN_GATHERS.get().map(|n| n + 1));
-                        }
                         mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_served_index_gather_open
                     } else {
                         dispatch_deepseek41_served_index_gather
@@ -254,11 +238,6 @@ impl Encode<'_, '_> {
                     &mask,
                     &p,
                 )?;
-                #[cfg(test)]
-                {
-                    trace::snapshot(self, "candidate_scores", &scores)?;
-                    trace::snapshot(self, "candidate_blocks", &mask)?;
-                }
                 return Ok(());
             }
         }
@@ -325,11 +304,6 @@ impl Encode<'_, '_> {
                         &mask,
                         &params,
                     )?;
-                    #[cfg(test)]
-                    {
-                        trace::snapshot(self, "candidate_scores", &scores)?;
-                        trace::snapshot(self, "candidate_blocks", &mask)?;
-                    }
                     return Ok(());
                 }
             }
@@ -400,11 +374,6 @@ impl Encode<'_, '_> {
                         &mask,
                         layout,
                     )?;
-                    #[cfg(test)]
-                    {
-                        trace::snapshot(self, "candidate_scores", &scores)?;
-                        trace::snapshot(self, "candidate_blocks", &mask)?;
-                    }
                 }
                 Candidates::Reuse(mask) => {
                     let mask = tile(mask, first, layout.candidates_shape())?;

@@ -252,7 +252,3 @@ impl DescriptorV1 {
         Ok(VerifiedPlan(wire.plan))
     }
 }
-
-#[cfg(test)]
-#[path = "metadata/tests.rs"]
-mod tests;

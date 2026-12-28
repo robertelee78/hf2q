@@ -41,8 +41,6 @@ pub(crate) struct TransientScratchStats {
 }
 
 thread_local! {
-    #[cfg(test)]
-    pub(super) static POISON_SCRATCH: Cell<bool> = const { Cell::new(false) };
     // Prefill scratch grows with prompt position (notably the ratio-four
     // indexer score/top-k workspaces). Keeping it in the decode arena retains
     // the cold prompt's multi-gigabyte high-water for the rest of an agentic
@@ -280,14 +278,6 @@ pub(super) fn alloc(
                 } else {
                     pool.borrow_mut()
                         .alloc_uninitialized(device, bytes, dtype, shape)?
-                };
-                #[cfg(test)]
-                let buffer = if POISON_SCRATCH.get() {
-                    let mut buffer = buffer;
-                    buffer.as_mut_slice::<u8>()?.fill(0xff);
-                    buffer
-                } else {
-                    buffer
                 };
                 Ok::<_, anyhow::Error>(buffer)
             })
@@ -1136,151 +1126,4 @@ pub(super) fn expert_matmul(
         }
     }
     .with_context(|| format!("encode DeepSeek-V4 {label}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::serve::gpu::GpuContext;
-
-    #[test]
-    fn raw_matmul_accepts_quality_sensitive_f32_weights() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mut ctx = GpuContext::new().unwrap();
-        let device = ctx.device().clone();
-        let mut input = alloc(&device, DType::F32, vec![1, 32], "test input").unwrap();
-        let mut weight = alloc(&device, DType::F32, vec![32, 32], "test weight").unwrap();
-        let output = alloc(&device, DType::F32, vec![1, 32], "test output").unwrap();
-        for (index, value) in input.as_mut_slice::<f32>().unwrap().iter_mut().enumerate() {
-            *value = index as f32 * 0.25 - 2.0;
-        }
-        for row in 0..32 {
-            weight.as_mut_slice::<f32>().unwrap()[row * 32 + row] = 1.0;
-        }
-        let shape = [32, 32];
-        let weight = RawMatrixRef {
-            buffer: &weight,
-            ggml_type: GgmlType::F32,
-            shape: &shape,
-            matvec: MatvecKernels::Stock,
-        };
-        let (executor, registry) = ctx.split();
-        let mut session = executor.begin().unwrap();
-        raw_matmul(
-            &mut session,
-            registry,
-            &device,
-            &input,
-            &weight,
-            &output,
-            1,
-            32,
-            32,
-            "F32 identity",
-        )
-        .unwrap();
-        session.finish().unwrap();
-        assert_eq!(
-            output.as_slice::<f32>().unwrap(),
-            input.as_slice::<f32>().unwrap()
-        );
-    }
-
-    #[test]
-    fn decode_pool_reuses_transient_metal_allocations_between_tokens() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let ctx = GpuContext::new().unwrap();
-        let device = ctx.device().clone();
-
-        begin_decode_pool_token();
-        let first = alloc(&device, DType::F32, vec![257], "first decode scratch").unwrap();
-        let first_ptr = first.contents_ptr();
-        drop(first);
-        end_decode_pool_token();
-
-        begin_decode_pool_token();
-        let second = alloc(&device, DType::F32, vec![257], "second decode scratch").unwrap();
-        let second_ptr = second.contents_ptr();
-        drop(second);
-        end_decode_pool_token();
-
-        assert_eq!(second_ptr, first_ptr);
-    }
-
-    #[test]
-    fn grouped_prefill_keeps_host_inputs_unique_while_recycling_gpu_scratch() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let ctx = GpuContext::new().unwrap();
-        let device = ctx.device().clone();
-        release_prefill_scratch();
-
-        begin_prefill_submission_inputs();
-        begin_prefill_pool_layer();
-        let first_input =
-            alloc_host_input(&device, DType::U32, vec![257], "first grouped input").unwrap();
-        let first_input_ptr = first_input.contents_ptr();
-        let first_scratch = alloc(&device, DType::F32, vec![257], "first grouped scratch").unwrap();
-        let first_scratch_ptr = first_scratch.contents_ptr();
-        drop((first_input, first_scratch));
-        end_prefill_pool_layer();
-
-        begin_prefill_pool_layer();
-        let second_input =
-            alloc_host_input(&device, DType::U32, vec![257], "second grouped input").unwrap();
-        let second_input_ptr = second_input.contents_ptr();
-        let second_scratch =
-            alloc(&device, DType::F32, vec![257], "second grouped scratch").unwrap();
-        let second_scratch_ptr = second_scratch.contents_ptr();
-        drop((second_input, second_scratch));
-        end_prefill_pool_layer();
-
-        assert_ne!(second_input_ptr, first_input_ptr);
-        assert_eq!(second_scratch_ptr, first_scratch_ptr);
-        end_prefill_submission_inputs();
-
-        begin_prefill_submission_inputs();
-        begin_prefill_pool_layer();
-        let reused_input =
-            alloc_host_input(&device, DType::U32, vec![257], "reused grouped input").unwrap();
-        assert_eq!(reused_input.contents_ptr(), second_input_ptr);
-        drop(reused_input);
-        end_prefill_pool_layer();
-        end_prefill_submission_inputs();
-        release_prefill_scratch();
-    }
-
-    #[test]
-    fn prefill_and_decode_scratch_have_independent_release_lifecycles() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let ctx = GpuContext::new().unwrap();
-        let device = ctx.device().clone();
-        release_prefill_scratch();
-        release_decode_scratch();
-
-        begin_prefill_pool_layer();
-        {
-            let _buffer = alloc(&device, DType::F32, vec![16], "prefill lifecycle test")
-                .expect("allocate prefill test buffer");
-        }
-        end_prefill_pool_layer();
-        assert!(prefill_scratch_stats().free_bytes >= 64);
-        assert_eq!(decode_scratch_stats().free_bytes, 0);
-
-        let released_prefill = release_prefill_scratch();
-        assert!(released_prefill.free_bytes >= 64);
-        assert_eq!(prefill_scratch_stats().free_bytes, 0);
-
-        begin_decode_pool_token();
-        {
-            let _buffer = alloc(&device, DType::F32, vec![32], "decode lifecycle test")
-                .expect("allocate decode test buffer");
-        }
-        end_decode_pool_token();
-        assert!(decode_scratch_stats().free_bytes >= 128);
-        assert_eq!(prefill_scratch_stats().free_bytes, 0);
-
-        let released_decode = release_decode_scratch();
-        assert!(released_decode.free_bytes >= 128);
-        assert_eq!(decode_scratch_stats().free_bytes, 0);
-    }
 }

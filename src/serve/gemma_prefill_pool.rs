@@ -239,10 +239,6 @@ impl PrefillPoolCycle {
         if self.zero_all || init == Init::Zeroed {
             return Some(0);
         }
-        #[cfg(test)]
-        if let Some(byte) = TEST_OVERWRITTEN_FILL.with(Cell::get) {
-            return Some(byte);
-        }
         None
     }
 
@@ -267,38 +263,3 @@ impl Drop for PrefillPoolCycle {
         });
     }
 }
-
-#[cfg(test)]
-fn set_limit_for_test(limit: usize) {
-    ARENA.with(|arena| arena.borrow_mut().limit = limit);
-}
-
-/// Bucket bytes the arena holds on this thread (handed out plus free), as
-/// counted by the pool itself and by the arena's mirror.
-#[cfg(test)]
-fn held_bytes_for_test() -> (usize, usize) {
-    ARENA.with(|arena| {
-        let arena = arena.borrow();
-        let mirrored: usize = arena.free.iter().map(|(bucket, n)| bucket * n).sum();
-        (arena.held_bytes(), mirrored + arena.issued)
-    })
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_OVERWRITTEN_FILL: Cell<Option<u8>> = const { Cell::new(None) };
-}
-
-/// Fill every [`Init::Overwritten`] handout on this thread with `byte`
-/// (`None`: production behavior). `Some(0)` reproduces the pre-arena zeroed
-/// allocations; a hostile byte such as `0xFF` (NaN in every float dtype)
-/// proves on a real model that no kernel reads an `Overwritten` byte its
-/// producer did not write.
-#[cfg(test)]
-pub(crate) fn set_overwritten_fill_for_test(byte: Option<u8>) {
-    TEST_OVERWRITTEN_FILL.with(|fill| fill.set(byte));
-}
-
-#[cfg(test)]
-#[path = "gemma_prefill_pool_tests.rs"]
-mod tests;

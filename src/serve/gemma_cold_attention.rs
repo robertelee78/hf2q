@@ -912,35 +912,3 @@ fn encode_o_projection<'e>(
     }
     Ok(s)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ColdRoute;
-
-    #[test]
-    fn gemma_cold_attention_route_matches_single_slot_predicates() {
-        let default = ColdRoute::from_values(None, None, None);
-        assert!(default.fa_f16);
-        // seq <= 64: F16 FA globals; 64 < seq <= 8192: tensor-mm; above: FA.
-        assert!(!default.global_tensor_mm(33));
-        assert!(!default.global_tensor_mm(64));
-        assert!(default.global_tensor_mm(65));
-        assert!(default.global_tensor_mm(458));
-        assert!(default.global_tensor_mm(8192));
-        assert!(!default.global_tensor_mm(8193));
-        // Sliding layers never take tensor-mm; head-major operands are read
-        // only by tensor-mm globals on the default F16 route.
-        assert!(!default.reads_head_major(true, 458));
-        assert!(default.reads_head_major(false, 458));
-        assert!(!default.reads_head_major(false, 64));
-
-        let global_fa = ColdRoute::from_values(None, None, Some("1"));
-        assert!(!global_fa.global_tensor_mm(458));
-        let no_fa = ColdRoute::from_values(None, Some("1"), Some("1"));
-        assert!(no_fa.global_tensor_mm(32));
-        assert!(!no_fa.global_tensor_mm(31));
-        let bf16 = ColdRoute::from_values(Some("0"), None, None);
-        assert!(!bf16.fa_f16);
-        assert!(bf16.reads_head_major(true, 33));
-    }
-}

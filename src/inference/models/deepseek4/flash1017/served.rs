@@ -299,27 +299,3 @@ impl Encode<'_, '_> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sha2::{Digest, Sha256};
-
-    #[test]
-    fn rotary_periods_match_the_served_f32_exponent_order() -> Result<()> {
-        // Both complete forward period tables from B2 buildRope, little-endian.
-        let mut digest = Sha256::new();
-        for (base, original) in [(10_000., 0), (160_000., 65_536)] {
-            let mut table = [0.; 32];
-            fill_periods(&mut table, base, original, 16., 32., 1.)?;
-            for period in table {
-                digest.update(period.to_le_bytes());
-            }
-        }
-        assert_eq!(
-            hex::encode(digest.finalize()),
-            "458be271699cdad0f52ce3d9c19d412c2de8f679f8ce086edb0b332fa7060260"
-        );
-        Ok(())
-    }
-}

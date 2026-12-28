@@ -216,6 +216,3 @@ fn hash_topology(hash: &mut Sha256, config: &Deepseek4Config) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

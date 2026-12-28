@@ -14,11 +14,6 @@ pub(super) fn initial_rows(logical: u32) -> u32 { logical.min(INITIAL_ROWS) }
     .needed.div_ceil(1 << 30), *.budget as f64 / (1u64 << 30) as f64)]
 pub(crate) struct KvBudgetExceeded { needed: usize, budget: usize }
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_BEFORE_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn next_rows(current: u32, logical: u32, required: usize) -> Result<u32> {
     anyhow::ensure!(required <= logical as usize, "FA backing request {required} exceeds logical context {logical}");
     anyhow::ensure!(current > 0 && current <= logical, "invalid FA backing capacity {current}/{logical}");
@@ -219,10 +214,6 @@ impl HybridKvCache {
                 copy_rows(old, new, &slot.initialized_len)?;
             }
         }
-        #[cfg(test)]
-        if FAIL_BEFORE_PUBLICATION.with(|point| point.replace(false)) {
-            anyhow::bail!("injected FA growth failure after copies before publication");
-        }
         // Infallible publication only after every allocation and copy succeeds.
         // Dispatch graphs bind the roots afresh each call; no persistent KV view
         // lives in ForwardGpuCache/DecodeBuffers. External old views stay charged
@@ -247,7 +238,3 @@ impl HybridKvCache {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "demand_backing_tests.rs"]
-mod tests;

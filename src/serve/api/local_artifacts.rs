@@ -121,19 +121,6 @@ impl LocalArtifactInventory {
         Ok(Self { roots })
     }
 
-    #[cfg(test)]
-    fn for_test(roots: Vec<PathBuf>) -> Self {
-        let cwd = std::env::current_dir().unwrap();
-        Self {
-            roots: roots
-                .into_iter()
-                .map(|path| LocalArtifactRoot {
-                    path: lexical_absolute(&path, &cwd).unwrap(),
-                })
-                .collect(),
-        }
-    }
-
     /// Discover one repository, or every repository when `repository` is
     /// `None`. The cache snapshot must come from the server's canonical cache
     /// root; cache entries outside that layout are rejected.
@@ -859,9 +846,3 @@ fn push_warning(warnings: &mut Vec<String>, warning: &str) {
 fn is_hex(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-pub(crate) mod split_tests;

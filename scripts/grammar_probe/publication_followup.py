@@ -128,7 +128,7 @@ def extract(source_root):
     assert len({r['cell'] for r in attempts[-1]}) == len(attempts[-1])
     read('scripts/grammar_probe/battery_gcd.py')
     for path in ['judge.py', 'rejudge.py', 'report.py', 'spike_run.py', 'baseline_run.py',
-                 'truncation_report.py', 'test_harness_repair.py', 'METHODS.md']:
+                 'truncation_report.py', 'METHODS.md']:
         read('scripts/grammar_probe/' + path)
     for path in ['src/cli.rs', 'src/serve/api/handlers.rs', 'src/serve/api/grammar/request.rs',
                  'src/serve/api/engine_qwen35.rs', 'src/serve/api/engine_deepseek4.rs',

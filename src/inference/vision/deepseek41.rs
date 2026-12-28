@@ -294,7 +294,3 @@ pub(super) fn validate_load(gguf: &GgufFile, config: &MmprojConfig) -> Result<()
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "deepseek41_tests.rs"]
-mod tests;

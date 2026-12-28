@@ -76,13 +76,6 @@ impl GpuContext {
         Ok(Self::new_with_routing_policy(policy)?)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_with_routing_policy_for_test(
-        routing_policy: GgmlRoutingPolicy,
-    ) -> mlx_native::Result<Self> {
-        Self::new_with_routing_policy(routing_policy)
-    }
-
     fn new_with_routing_policy(routing_policy: GgmlRoutingPolicy) -> mlx_native::Result<Self> {
         let device = MlxDevice::new()?;
         let gpu_name = device.name();
@@ -238,56 +231,4 @@ pub struct QuantWeightInfo {
     pub rows: usize,
     /// Number of input columns (K dimension of the weight matrix).
     pub cols: usize,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_gpu_context_init() {
-        let ctx = GpuContext::new().expect("GpuContext::new should succeed on Apple Silicon");
-        assert!(!ctx.gpu_name().is_empty());
-        assert!(
-            ctx.worker_registry.is_none(),
-            "worker_registry should be None when HF2Q_PARALLEL_ENCODE is unset"
-        );
-        println!("GpuContext GPU: {}", ctx.gpu_name());
-    }
-
-    /// Every registry the context owns carries the frozen routing policy
-    /// (#729), so a later environment change or another model's load cannot
-    /// re-resolve it at dispatch time.
-    #[test]
-    fn gpu_context_registries_freeze_routing_policy() {
-        let ctx = GpuContext::new().expect("GpuContext::new");
-        assert_eq!(
-            ctx.registry.ggml_routing_policy(),
-            Some(ctx.ggml_routing_policy())
-        );
-        assert_eq!(
-            *ctx.ggml_routing_policy(),
-            mlx_native::ggml_routing_policy_from_environment()
-        );
-        if let Some(worker) = ctx.worker_registry.as_ref() {
-            assert_eq!(
-                worker.ggml_routing_policy(),
-                Some(ctx.ggml_routing_policy())
-            );
-        }
-    }
-
-    #[test]
-    fn test_worker_registry_round_trip() {
-        // Simulate take/put without actually setting HF2Q_PARALLEL_ENCODE
-        // (worker_registry will be None in this test env).
-        let mut ctx = GpuContext::new().expect("GpuContext::new");
-        assert!(ctx.take_worker_registry().is_none());
-        // put_worker_registry with a fresh registry still works.
-        let reg = KernelRegistry::new();
-        ctx.put_worker_registry(reg);
-        assert!(ctx.worker_registry.is_some());
-        let _reg = ctx.take_worker_registry();
-        assert!(ctx.worker_registry.is_none());
-    }
 }

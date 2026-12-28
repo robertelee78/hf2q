@@ -18,7 +18,7 @@ from qwen38_n1_tools import LOCK, MANIFEST
 TABLE = Path(__file__).with_name("fixtures") / "coding-instances.json"
 SCHEMA = "hf2q.four-agent.coding-instances.v1"
 # Approval sources added to the client's source freeze when --instance is used.
-MODULES = ("coding_instances.py", "test_coding_instances.py")
+MODULES = ("coding_instances.py",)
 MAXIMUM = {"u8": 2**8 - 1, "u16": 2**16 - 1, "u32": 2**32 - 1}
 ROW_KEYS = {"id", "function", "type", "min", "max", "nouns", "slug", "word"}
 

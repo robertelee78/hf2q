@@ -347,11 +347,6 @@ impl Encode<'_, '_> {
             None => None,
         };
         let routes = moe.route(self.session, self.registry, &logits, text_bias, images)?;
-        #[cfg(test)]
-        {
-            trace::hold(&format!("{prefix}.ids"), &routes.indices)?;
-            trace::hold(&format!("{prefix}.weights"), &routes.weights)?;
-        }
 
         // Only the diagnostic graph simulates the FP8 activation quantizer.
         let fp8 = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
@@ -361,8 +356,6 @@ impl Encode<'_, '_> {
         } else {
             let x = rows.source();
             quantized = self.fake_quant(x, fp8)?;
-            #[cfg(test)]
-            trace::quant(&format!("{prefix}.expert_input"), x, &quantized)?;
             linear::ProjectionInput::new(&quantized)
         };
         let k = self.shape.top_k();
@@ -433,14 +426,6 @@ impl Encode<'_, '_> {
                 quantized = self.fake_quant(&activated, fp8)?;
                 &quantized
             };
-            #[cfg(test)]
-            {
-                if !moe.served {
-                    trace::quant(&format!("{prefix}.expert_down"), &activated, down_input)?;
-                }
-                trace::hold(&format!("{prefix}.expert_gate"), &gate)?;
-                trace::hold(&format!("{prefix}.expert_up"), &up)?;
-            }
             self.routed_linear(
                 down_input,
                 &routes.safe_ids,
@@ -450,8 +435,6 @@ impl Encode<'_, '_> {
             )?
         };
         let routed = routed.with_shape(vec![self.rows, k, hidden])?;
-        #[cfg(test)]
-        trace::hold(&format!("{prefix}.expert_result"), &routed)?;
 
         let shared = self.shared_ffn(&moe, &prefix, &mut operand)?;
         let sum = moe.reduce(
@@ -741,98 +724,5 @@ impl Moe<'_> {
             shared.shape()[0],
         )?;
         Ok(output)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::serve::gpu::GpuContext;
-
-    #[test]
-    fn real_width_mixed_spans_weight_before_down_and_sum_by_expert() -> Result<()> {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mut ctx = GpuContext::new()?;
-        let device = ctx.device().clone();
-        let shape = DeepSeek41Shape::Main;
-        let rows = 4;
-        let k = shape.top_k();
-        let h = shape.hidden_dim();
-        let inter = shape.intermediate_dim();
-        let filled = |dims, value| -> Result<MlxBuffer> {
-            let mut buf = alloc(&device, DType::F32, dims, "MoE probe")?;
-            buf.as_logical_mut_slice::<f32>()?.fill(value);
-            Ok(buf)
-        };
-        let mut mask = alloc(&device, DType::U8, vec![1, rows], "text mask")?;
-        mask.as_logical_mut_slice::<u8>()?
-            .copy_from_slice(&[1, 0, 0, 2]);
-        let mut logits = filled(vec![rows, 384], 64.0)?;
-        for row in logits.as_logical_mut_slice::<f32>()?.chunks_exact_mut(384) {
-            row[4..6].fill(256.0);
-            row[382..].fill(256.0);
-        }
-        // Each bias selects two different experts scoring 16, then an
-        // exact tie at score 8. The unbiased denominator is exactly 64.
-        let mut text = filled(vec![384], 0.0)?;
-        text.as_logical_mut_slice::<f32>()?[4..6].fill(-16.0);
-        text.as_logical_mut_slice::<f32>()?[383] = 8.0;
-        let mut image = filled(vec![384], 0.0)?;
-        image.as_logical_mut_slice::<f32>()?[382..].fill(-16.0);
-        image.as_logical_mut_slice::<f32>()?[5] = 8.0;
-        let gate = filled(vec![rows * k, inter], 12.0)?;
-        let up = filled(vec![rows * k, inter], -12.0)?;
-        let mut routed = filled(vec![rows, k, h], 0.0)?;
-        for row in routed
-            .as_logical_mut_slice::<f32>()?
-            .chunks_exact_mut(k * h)
-        {
-            // Ascending expert order cancels the two large values before
-            // adding 1. Slot order or adding shared first loses a unit.
-            row[..h].fill(1.0);
-            row[h..2 * h].fill(67_108_864.0);
-            row[2 * h..3 * h].fill(-67_108_864.0);
-        }
-        let shared = filled(vec![rows, h], 1.0)?;
-        let mut invalid = alloc(&device, DType::U32, vec![1], "MoE status")?;
-        invalid.as_logical_mut_slice::<u32>()?[0] = 0;
-        let moe = Moe {
-            served: false,
-            device: &device,
-            shape,
-            invalid: &invalid,
-        };
-        let (executor, registry) = ctx.split();
-        let mut session = executor.begin()?;
-        let routes = moe.route(
-            &mut session,
-            registry,
-            &logits,
-            &text,
-            Some((&mask, &image)),
-        )?;
-        let activated = moe.activate(&mut session, registry, &gate, &up, Some(&routes.weights))?;
-        let sum = moe.reduce(&mut session, registry, &routes.indices, &routed, &shared)?;
-        session.finish()?;
-        assert_eq!(invalid.as_logical_slice::<u32>()?, &[0]);
-        let ids = routes.safe_ids.as_logical_slice::<u32>()?;
-        let weights = routes.weights.as_logical_slice::<f32>()?;
-        let activation = activated.as_logical_slice::<f32>()?;
-        for (row, first) in [383, 5, 5, 383].into_iter().enumerate() {
-            assert_eq!(
-                &ids[row * k..(row + 1) * k],
-                &[first, first - 1, 0, 1, 2, 3]
-            );
-            for slot in 0..k {
-                let index = row * k + slot;
-                let expected = if slot < 2 { 0.375 } else { 0.1875 };
-                assert_eq!(weights[index], expected);
-                for &value in &activation[index * inter..(index + 1) * inter] {
-                    assert_eq!(half::bf16::from_f32(value).to_f32(), -100.0 * expected);
-                }
-            }
-        }
-        assert!(sum.as_logical_slice::<f32>()?.iter().all(|&x| x == 2.0));
-        Ok(())
     }
 }

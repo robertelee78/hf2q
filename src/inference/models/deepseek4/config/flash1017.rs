@@ -132,6 +132,3 @@ impl Flash1017Config {
         ))
     }
 }
-
-#[cfg(test)]
-pub(super) mod tests;

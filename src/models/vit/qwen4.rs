@@ -72,11 +72,7 @@ impl Projector {
             "not a Qwen4 projector"
         );
         let field = |key: &str| file.integer(&format!("clip.vision.{key}"));
-        let profile = if cfg!(test) && field("embedding_length") == Some(16) {
-            Profile::B2
-        } else {
-            Profile::Official
-        };
+        let profile = Profile::Official;
         let d = profile.dimensions();
         for (key, value) in [
             ("spatial_merge_size", 2),

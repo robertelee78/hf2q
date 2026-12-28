@@ -315,37 +315,9 @@ fn existing_hub_cache_symlink_matches(
         && source.retained.is_stable()?)
 }
 
-/// Materialize bytes whose complete SHA-256 was verified by the immediately
-/// preceding selection/download step. On Apple filesystems a clone avoids a
-/// second model-sized allocation; cross-filesystem fallback copies and hashes.
-#[cfg(test)]
-pub(super) fn materialize_preverified_exact(
-    source: &Path,
-    destination: &Path,
-    repository: &str,
-    bytes: u64,
-    sha256: &str,
-) -> Result<()> {
-    let canonical = source
-        .canonicalize()
-        .with_context(|| format!("resolve materialization source {}", source.display()))?;
-    let retained = crate::core::bounded_file::StableRegularFile::open_exact(&canonical, bytes)?
-        .context("materialization source is not the expected regular file")?;
-    materialize_retained_exact_with_proof(
-        retained,
-        destination,
-        repository,
-        bytes,
-        sha256,
-        RetainedProof::VerifyStagedClone,
-    )
-}
-
 #[derive(Clone, Copy)]
 enum RetainedProof {
     AlreadyVerified,
-    #[cfg(test)]
-    VerifyStagedClone,
 }
 
 /// Adopt a source that was hashed and admitted through a retained descriptor.
@@ -480,19 +452,7 @@ fn materialize_retained_exact_at_with_proof(
         bytes,
     )?
     .context("retained adoption did not produce the expected regular file")?;
-    #[cfg(test)]
-    let mut staged = staged;
-    #[cfg(not(test))]
     let staged = staged;
-    #[cfg(test)]
-    if _cloned && matches!(_proof, RetainedProof::VerifyStagedClone) {
-        if !staged
-            .sha256()?
-            .is_some_and(|digest| digest.eq_ignore_ascii_case(sha256))
-        {
-            bail!("staged clone failed exact SHA-256 verification");
-        }
-    }
     if !source.is_stable()? || !staged.descriptor_is_stable()? {
         bail!("materialization source or staged clone changed before publication");
     }

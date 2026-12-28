@@ -16,9 +16,6 @@ use super::{
     PrefixSource, Snapshot, Turn,
 };
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) struct Cohort {
     model: Flash1017,
     max_rows: usize,

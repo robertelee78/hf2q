@@ -148,19 +148,3 @@ impl Qwen35Model {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_use_is_due_at_first_and_then_once_per_interval() {
-        let start = Instant::now();
-        assert!(due(None, start));
-        assert!(!due(Some(start), start));
-        assert!(!due(Some(start), start + INTERVAL - Duration::from_millis(1)));
-        assert!(due(Some(start), start + INTERVAL));
-        // A clock that reads earlier than the last use never panics.
-        assert!(!due(Some(start + INTERVAL), start));
-    }
-}

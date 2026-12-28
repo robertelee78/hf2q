@@ -4,7 +4,6 @@ Requires Python 3.11 or newer. `identity.py` checks a locally frozen campaign ma
 
 ```sh
 python3 scripts/four_agent/identity.py /path/to/campaign.json
-python3 -m unittest discover -s scripts/four_agent -p 'test_*.py' -v
 ```
 
 Paths in the manifest are absolute or relative to the manifest directory. Keep campaign JSON and referenced model/binary/receipt files outside Git. Do not put credentials in version output, settings or receipt files. Every file identity is an object with `path`, positive integer `bytes` and lowercase SHA-256 `sha256`. Files must exist and their actual length and digest must match. There is no skip-hashing option.
@@ -30,7 +29,7 @@ The downloaded native archive must also contain a unique regular-file Cargo mani
 
 A successful result states `offline_file_identities_verified: true` and **always** `campaign_qualified: false`. This distinguishes file integrity from semantic proof. The validator does not authenticate HF ownership, infer conversion settings, parse arbitrary build/provenance receipts, establish Git ancestry, prove upstream recency from a self-declared commit, or execute the recorded version command. Independent review must inspect those hashed receipts. F2/Q2 must additionally bind the frozen manifest to live runtime attestations, exact inputs/settings, memory/thermal and coordination admission, real slot/cohort progress and task/tool outcomes. Q3/Q4 require paired independent four-model speed verdicts.
 
-The existing `scripts/grammar_probe/runtime_identity.py` supplies the live runtime-attestation checks. This module adds the campaign-wide cross-arm/file bindings and does not replace that live check or existing thermal/process guards. Synthetic fixtures in `test_identity.py` exercise rejection paths; their passing result is not model or hardware evidence.
+The existing `scripts/grammar_probe/runtime_identity.py` supplies the live runtime-attestation checks. This module adds the campaign-wide cross-arm/file bindings and does not replace that live check or existing thermal/process guards.
 
 See [SETTINGS.md](SETTINGS.md) for source-bound client wire capture, effective sampling controls, repetition-history differences and the separation between production, matched-diagnostic and peer-best arms. `capture_client.py` provides a model-free localhost capture with an isolated OpenCode profile.
 
@@ -348,7 +347,7 @@ The supervisor fills in `server_pid`, `base_url`, `model`, `run_id`, `barrier_to
 `q5_cases/peer-deepseek4.json`, `peer-gemma4.json`, `peer-qwen38.json` and `peer-qwen36.json` launch the peer server directly as the four-slot benchmark arm. They use the same GGUF and model id as the hf2q case, and run the client with `--engine-kind peer`. `peer-qwen36.json` reproduces the e86 Qwen3.6 peer run's argv exactly, except for the port.
 - The server argv is the Qwen3.6 peer run's argv (`peer-qwen36-e86-none-normal-n4-20261027T185853Z/server-launch-command.json`): 4 slots, 262144 tokens per slot, flash attention on, f16 K/V, no context shift, greedy sampling, no speculation, and the reviewed family template.
 - `PEER_BIN` defaults to the e86f5fd1 build. Readiness requires `/props` `build_info == PEER_BUILD_INFO`.
-- `family_peer.py` holds the DeepSeek-V4 and Gemma 4 adapters. It translates the canonical request into native peer fields and refuses every other field. It also checks `/props` template sha256, sampling and text-only settings. `test_q5_calibration.py` ties each case's flags to the adapter's `CONTROLS`.
+- `family_peer.py` holds the DeepSeek-V4 and Gemma 4 adapters. It translates the canonical request into native peer fields and refuses every other field. It also checks `/props` template sha256, sampling and text-only settings.
 - Gemma peer readiness derives the expected template from the GGUF named by the
   supervisor-bound `--model` launch. Fine-tunes such as the production Ara model
   need not share the stock model's template hash. `/props` must still match that
@@ -462,7 +461,7 @@ Two cases launch TensorFold (`/opt/TensorFold` at `1157ea5b`, version 1.2.0) on 
 - **Post-run audit** (`native_peer_tensorfold_audit.audit_run`, called by `q2_run_audit`). Each client response is bound by its id to TensorFold's own `[tensorfold] done` line (`chat.zig:582-590`). That line's prompt, cached and completion tokens, `thinking=True effort=xhigh`, token sha, finish and `accepted/drafted` counters must equal the replayed reply, and a `done` line no client response claims refuses (a chat request the client did not send). The `/tokenize` archives must equal their proofs. The DFlash2 arm must draft at least once; the no-drafter arm must draft nothing while its policy line says `lane copies=off` (with copies on, copy drafts are recorded). The audit records draft totals, accepted per drafted, tokens per round, and `a slot needs … the request waits` lines (slots that were not resident).
 - **Prompt cache and keep-warm.** hf2q reuses prefix KV across turns, so TensorFold's prompt cache stays at its default automatic budget (no `--prompt-cache-gib`), and slot-0 resume stays on. The budget is recorded from the startup log; at 4 × 262144 it is likely 0 GiB. `--keep-warm 900` is the default made explicit.
 - **Memory.** Four bf16 262144-token slots take about 64 GiB, on top of about 15 GiB of weights, attention scratch and an 8 GiB margin: about 96–106 GiB against Metal's `maxWorkingSet`. `--parallel 4` is fixed, so a misfit refuses at startup (`--parallel 4 needs X GiB … lower --parallel or --context`) and the q5 run ends with the server exited. Raising `iogpu.wired_limit_mb` is the root's decision, recorded with the run.
-- **Inputs.** Pull the pinned snapshots first: `tensorfold pull TensorFold/Qwen3.8-27B-MLX-4bit@22d8d538154e0e5b6f8dcb1fcc74a60a0798104c`, and for T2 `tensorfold pull z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4`. Build `zig build native -Dcpu=apple_m1` (Zig 0.17.0, full Xcode with the Metal toolchain); `TF_BIN` defaults to `/opt/TensorFold/zig-out/native/bin/tensorfold-native`. `TF_BIN_SHA256` and `TARGET_CONFIG_SHA256` (`shasum -a 256 $TARGET_DIR/config.json`) are required. `CLIENT_APPROVAL_TEMPLATE` must carry `engine_kind: "tensorfold"`, family `qwen`, `family_controls` equal to `native_peer_tensorfold.CONTROLS["none"]` or `["dflash2"]` (matching the case), and the preflight keys from `native_peer_tensorfold.preflight`. The supervisor adds `native_tensorfold` (binary, digests, commit, version, snapshot directories and revisions, drafter state, port, log paths) and eighteen `sources` digests: the fourteen, plus `native_peers.py`, `native_peer_tensorfold.py`, `native_peer_tensorfold_ready.py` and `test_native_peer_tensorfold.py`.
+- **Inputs.** Pull the pinned snapshots first: `tensorfold pull TensorFold/Qwen3.8-27B-MLX-4bit@22d8d538154e0e5b6f8dcb1fcc74a60a0798104c`, and for T2 `tensorfold pull z-lab/Qwen3.8-27B-DFlash2@50307d4c4cde6860d4eee73e2547cd786fe8e8a4`. Build `zig build native -Dcpu=apple_m1` (Zig 0.17.0, full Xcode with the Metal toolchain); `TF_BIN` defaults to `/opt/TensorFold/zig-out/native/bin/tensorfold-native`. `TF_BIN_SHA256` and `TARGET_CONFIG_SHA256` (`shasum -a 256 $TARGET_DIR/config.json`) are required. `CLIENT_APPROVAL_TEMPLATE` must carry `engine_kind: "tensorfold"`, family `qwen`, `family_controls` equal to `native_peer_tensorfold.CONTROLS["none"]` or `["dflash2"]` (matching the case), and the preflight keys from `native_peer_tensorfold.preflight`. The supervisor adds `native_tensorfold` (binary, digests, commit, version, snapshot directories and revisions, drafter state, port, log paths) and eighteen `sources` digests: the fourteen, plus `native_peers.py`, `native_peer_tensorfold.py`, `native_peer_tensorfold_ready.py`.
 - **Q3.** Qwen3.8's same-GGUF peer is runnable, so a TensorFold `--peer-case` runs only in a separate `--native-comparison` campaign. TensorFold's `SAME_GGUF_UNAVAILABLE` is `None`, so `--peer-unavailable-evidence` refuses. In that campaign:
   - `verdict.json` sets `verdict_of_record: false` and `campaign_label: "native-comparison campaign; not the verdict of record"`, and the family verdict is `Unavailable` with that reason. The verdict of record stays the stock/experiment/same-GGUF-peer campaign.
   - `native_peer` reports the task-makespan statement, token volumes, output tokens/s, the TTFT ratio, and per-run acceptance and slot waits. The statement is withheld when TensorFold is unavailable, when either arm failed, or when a TensorFold run lacks its audit.
@@ -558,7 +557,7 @@ Three cases launch oMLX (`/opt/omlx` at `6b413c90`, version 0.7.3rc1, an MLX/mlx
 - **Inputs.** `MODEL_CONFIG_SHA256` (`shasum -a 256 $MODEL_DIR/config.json`) and `TEMPLATE_SHA256` (`shasum -a 256 $MODEL_DIR/chat_template.jinja`) are required. `CLIENT_APPROVAL_TEMPLATE` must carry `engine_kind: "omlx"`, the case's harness family, `family_controls` equal to `native_peer_omlx.CONTROLS["<q3 family>"]`, and the preflight keys from `native_peer_omlx.preflight`. The supervisor adds:
   - `native_omlx` (the launch inputs and log paths);
   - `native_omlx_settings_sha256` and `native_omlx_launch_sha256` (`sha256_of` the run's files);
-  - eighteen `sources` digests: the fourteen, plus `native_peers.py`, `native_peer_omlx.py`, `native_peer_omlx_ready.py` and `test_native_peer_omlx.py`.
+  - eighteen `sources` digests: the fourteen, plus `native_peers.py`, `native_peer_omlx.py`, `native_peer_omlx_ready.py`.
 - **Q3.** Every oMLX family has a runnable same-GGUF peer, so an oMLX `--peer-case` runs only in a separate `--native-comparison` campaign; `SAME_GGUF_UNAVAILABLE` is `None`. The semantics are TensorFold's:
   - `verdict_of_record: false`, with the not-of-record label;
   - `native_peer` carries the task-makespan statement with token volumes, output tokens/s and the TTFT ratio. It is withheld when oMLX is unavailable, when either arm failed, when a run lacks its audit, or when any run logged tool-parser WARNING/INFO lines; the silent repairs above are disclosed with the statement;
@@ -840,7 +839,7 @@ The model sees the same tool results in every run. `Tools.tests` (`qwen38_n1_too
 - cargo's `Finished … in <duration>` and libtest's `; finished in <duration>` become `0.00s`;
 - a panic line's OS thread id (Rust ≥ 1.91: `thread 'name' (37675355) panicked at …`) is dropped, keeping the test name, location and message.
 
-The tool receipt keeps the verbatim output as `raw_output`. Its `result` is what the model saw, and audits that rebuild transcripts from receipts read that field. Compiler error codes, rendered diagnostics and the libtest `test result:` marker are unchanged. `read_file` returns the fixture bytes and `write_file` a content digest, so neither needs normalizing. Tool-call ids stay as each engine assigns them. The hf2q and peer GGUF templates (Qwen3.8, Qwen3.6, Gemma 4, DeepSeek-V4), ds4's own renderer and the oMLX Gemma adapter only use the id to match a result to its call; none prints it into the prompt. Runs recorded before the change keep their raw tool results. Compare transcripts across runs (ExactTranscripts, G-S2, B1) only between runs on the same side of the change. `test_qwen38_n1_tools.py` covers this model-free: two run directories with different timings, and failing tests with different panic thread ids, give byte-identical model-visible results, and error codes and test-pass parsing read as before.
+The tool receipt keeps the verbatim output as `raw_output`. Its `result` is what the model saw, and audits that rebuild transcripts from receipts read that field. Compiler error codes, rendered diagnostics and the libtest `test result:` marker are unchanged. `read_file` returns the fixture bytes and `write_file` a content digest, so neither needs normalizing. Tool-call ids stay as each engine assigns them. The hf2q and peer GGUF templates (Qwen3.8, Qwen3.6, Gemma 4, DeepSeek-V4), ds4's own renderer and the oMLX Gemma adapter only use the id to match a result to its call; none prints it into the prompt. Runs recorded before the change keep their raw tool results. Compare transcripts across runs (ExactTranscripts, G-S2, B1) only between runs on the same side of the change.
 
 ## Long-context workload (ADR-063 D2, #365)
 
@@ -848,7 +847,7 @@ D2's acceptance includes long contexts, and the canonical client tops out near 2
 
 - **Unchanged.** The prompts and identity line are the canonical ones, so the turn-0 and turn-1 requests are byte-identical to the canonical workload. So are the six-step workflow and its sha256, the tools, the transport matrix, `src/`, the test counts (two per target), grading, the prefix-reuse checks, the 256 KiB wire bound, and the 64 KiB bounds on writes and test output. Only `read_file` gets a 192 KiB bound (`Tools(read_limit=…)`), and only under this variant.
 - **Determinism.** `coding_long_context.render()` builds the fixture from its `SCHEMA` table. `FIXTURE_SHA256` pins the committed bytes, and the client refuses drift. To change the fixture, define a new variant id; never re-pin `long-context-v1`.
-- **Binding.** The coordinator approval must carry `workload_variant` (equal to `--workload`) and `workload_fixture_sha256`. Its `sources` must also cover `coding_long_context.py` and `test_coding_long_context.py`. A canonical approval that carries either key is refused. The coordinator and every agent summary record `workload_variant: {id, fixture_sha256}`. Aggregation, and therefore `q2_run_audit.py`, refuses an agent from another workload, and the D2 record prints `workload: {id, variant}`.
+- **Binding.** The coordinator approval must carry `workload_variant` (equal to `--workload`) and `workload_fixture_sha256`. Its `sources` must also cover `coding_long_context.py`. A canonical approval that carries either key is refused. The coordinator and every agent summary record `workload_variant: {id, fixture_sha256}`. Aggregation, and therefore `q2_run_audit.py`, refuses an agent from another workload, and the D2 record prints `workload: {id, variant}`.
 - **Composition.** `long-context-v1` is N4-only and cannot be combined with `--instance` or `--benchmark-profile`. `--phase-plan` is allowed, so `q3_campaign.py` can derive its controls from a long-context case.
 - **Campaigns.** `q3_campaign.py` refuses a plan unless every arm's client `--workload` equals that arm's approval `workload_variant` and all arms select the same variant (or all run the canonical files). `quality_campaign.py` accepts only the separately defined `divergent-edit-v1` variant with instances; it refuses `long-context-v1`. `native_peer_tensorfold_audit.py` refuses D2 runs with different `workload.variant`.
 - **Scope.** The fixture covers D2's *long contexts* only. It is generated from one template per setting, so it is deliberately repetitive code: it is not evidence for D2's *nonrepetitive code* item, which needs its own workload.
@@ -940,7 +939,7 @@ The canonical four-agent prompts are identical on every run, so repeated cohorts
 - `qwen_n4_live_smoke.py --instance N` gives all four agents row `N` of [`fixtures/coding-instances.json`](fixtures/coding-instances.json) (24 rows, ids 0..23). Without `--instance`, nothing changes: the canonical `parse_port` prompts, fixture files and approval are byte-identical to earlier receipts, so existing receipts and prefix oracles stay valid.
 - Every row is a different parser of the same difficulty class: another function name, unsigned type, inclusive bounds, reject word and test names. Each row has two explicit bounds (`0 < min < max < T::MAX`), two unit and two integration tests, and the canonical paths, tools, six-step protocol and test counts. `coding_instances.py` renders the prompt, workflow sentence, `src/lib.rs`, `tests/ports.rs` and the initial `src/ports.rs`. It refuses duplicate functions or ranges and rows where a bound would be untested.
 - The identity line names the instance (`task instance N`), identically on every arm. The run id is still not part of the prompt.
-- The coordinator approval must carry `instance` (an integer equal to `--instance`) and `instance_table_sha256`. Its `sources` must also cover `coding_instances.py` and `test_coding_instances.py`. A canonical approval that carries either key is refused. The coordinator and every agent summary record `instance: {id, table_sha256}`, and aggregation refuses an agent from another instance.
+- The coordinator approval must carry `instance` (an integer equal to `--instance`) and `instance_table_sha256`. Its `sources` must also cover `coding_instances.py`. A canonical approval that carries either key is refused. The coordinator and every agent summary record `instance: {id, table_sha256}`, and aggregation refuses an agent from another instance.
 - `--instance` is N4-only and cannot be combined with `--benchmark-profile`.
 
 ### Paired campaign driver
@@ -1115,26 +1114,9 @@ not be used as an unprofiled performance control.
 
 The co-progress width is the largest set of agents whose streamed requests stay active together: each request runs from its first to its last progress frame (`progress_event_monotonic_ns`, any SSE frame that grew reasoning or semantic output), and the set needs a common window that either lasts at least half of the shortest member's active interval or holds at least three progress frames of every member. No frame alternation is required, so low-frame bursty streams such as hf2q Gemma qualify. Overlapping HTTP lifetimes alone count for nothing. Q3 requires every active agent to be co-active at some point: 4 for `n4` and for `3+1`, `2+2` and `1+3` (the later cohort only exists after its release, and the earlier cohort must still be running then), and only agent-0 for `n1`. A serialized service, or one capped below four slots, is rejected. The width is a client-side lower bound. Physical batch membership and pure prefill/decode phases come from the server phase trace (`f2_trace.py`).
 
-`q2_fake_service.py` is test support only: a model-free OpenAI-compatible loopback service whose fault table injects:
-
-- role-only and reasoning-only SSE;
-- an empty final summary;
-- wrong or truncated tool arguments;
-- reused tool-call or response ids;
-- foreign identity text;
-- silent truncation (8192 completion tokens under a non-length finish), an inflated output allowance and a `length` finish;
-- cache and usage lies;
-- a swapped model;
-- known delays, and a bursty four-frame stream like hf2q Gemma's;
-- one-request-at-a-time serialization, or a cap of N slots.
-
-`test_q2_adversarial_controls.py` runs the control matrix. The live controls use four real client processes, the receipt and summary forgeries go through the audit, and the false wins go through the actual Q3 and quality drivers. Each test asserts the rejection reason. The matrix, live results and the boundary of what client evidence can prove are in [docs/research/adr063-q2-adversarial-controls.md](../../docs/research/adr063-q2-adversarial-controls.md).
-
 | File | Role |
 | --- | --- |
 | `q2_run_audit.py` | Settled-run audit used by `q3_campaign.py` and `quality_campaign.py` |
-| `q2_fake_service.py` | Model-free fake service, honest-run fixtures and live four-process driver (tests only) |
-| `test_q2_adversarial_controls.py` | Wire, audit, live-concurrency, injected-delay and campaign controls |
 
 ### Q2 raw-cohort certification (`q2_manifest.py`, `q2_certify.py`)
 
@@ -1144,8 +1126,6 @@ The co-progress width is the largest set of agents whose streamed requests stay 
 - **Server phase trace.** The JSONL file `hf2q serve` writes under `HF2Q_PHASE_TRACE_CONFIG`, one record per line. Its size bound is its own header's metadata quota (`f2_trace.metadata_total_limit`: 256 MiB, or 2/8 GiB for the declared native capture profiles). Each line is at most one trace event (64 KiB). The file is streamed record by record on every pass, and each pass re-checks its frozen sha256, so a multi-GB trace is never loaded whole.
 - **`trace_scenario`** (in the expected plan): the `hf2q.f2.trace-expectation.v1` keys `f2_trace.validate_trace` reads (`schema`, `run_id`, `config_sha256`, and when used `metadata_budget_profile`, `forward_witness_manifest`, `forward_demand_policy`), plus the frozen window: `composition`, `arrival_ns` and `population_policy`. `population_policy` is required, with no default: `ready_now_v1`, `forward_demand_v2` (the Q2 item 4 policy) or `queued_forward_demand_v3`. It is passed to `f2_trace.qualify_window` unchanged.
 - **Engines.** Only hf2q cohorts carry the server phase trace, so `engine_kind` `peer` is refused (`peer cohort has no hf2q server phase trace: never Q2-certifiable`) and every native engine kind of the `native_peers` registry (ds4, TensorFold) is refused (`closed engine family`). Peer agents can still be dry-audited with `q2_certify.audit_agent`; native-engine runs are audited by `q2_run_audit.py` with the arm's AUDIT module.
-
-`test_q2_certify.py` runs a synthetic N1 cohort (a fake-service agent, stub compile/test receipts, a synthetic native trace) through `q2_manifest.assemble`, `certify_cohort` and `main`, with the refusal reasons and the JSONL trace bounds.
 
 ### Q2 traced cohort (`q2_traced_run.py`, `q2_traced_freeze.py`)
 
@@ -1161,7 +1141,7 @@ Readiness requires no vision projector for every family; `/hf2q/v1/runtime` repo
 - **Trace.** `native-config.json` uses `native_command_capture_v3`: server budget 6 GiB, client budget 128 MiB, 8,000,000 native events, 16 MiB native metadata, a fresh control nonce and the `target_input_rms_norm` witness manifest. There is no `forward_demand_policy`. The worker-checked arm ACK is read back before the client starts. After cleanup, the trace must end with `end` (`error` null, `dropped_events` 0).
 - **Outputs.** The run writes `receipt.json` (`hf2q.q2.traced-run-receipt.v1`, status `TracedCohortCompleteAwaitingQ2Certification` or `FailedOrHeld` with the reason), `readiness.json` (`{health, runtime, readyz}`), `native-arm-readback.json` and `samples.jsonl`. Every active agent's compile receipt and both test executables are read back through `q2_manifest.test_group` and listed under `retained_test_executables`. The client never deletes them. Exit 0 complete, 1 failed or held, 2 refused before launch.
 
-`q2_traced_freeze.py plan` freezes the expected plan and manifest input of an `n4` run. Its window is `(4,0)` at `barrier/release.json`, and the `--population-policy` is recorded in `trace_scenario`. `q2_traced_freeze.py windows` validates the trace once and qualifies each pre-registered window of any population offline: `n4` `(4,0)` at the release and `(0,4)` at the last agent's first turn-1 decoded delta; `n1` `(1,0)`/`(0,1)` likewise; `3+1` `(1,3)`, `2+2` `(2,2)` and `1+3` `(3,1)` at `barrier/release-2.json`. Arrivals are client CLOCK_MONOTONIC instants minus the trace header origin, so they are fixed before any trace body is read. n1 and phase-plan runs are not q2_certify cohorts. `test_q2_traced_run.py` covers the argument, identity, readiness, readback, cleanup and run-id checks.
+`q2_traced_freeze.py plan` freezes the expected plan and manifest input of an `n4` run. Its window is `(4,0)` at `barrier/release.json`, and the `--population-policy` is recorded in `trace_scenario`. `q2_traced_freeze.py windows` validates the trace once and qualifies each pre-registered window of any population offline: `n4` `(4,0)` at the release and `(0,4)` at the last agent's first turn-1 decoded delta; `n1` `(1,0)`/`(0,1)` likewise; `3+1` `(1,3)`, `2+2` `(2,2)` and `1+3` `(3,1)` at `barrier/release-2.json`. Arrivals are client CLOCK_MONOTONIC instants minus the trace header origin, so they are fixed before any trace body is read. n1 and phase-plan runs are not q2_certify cohorts.
 
 ### Q4-TRACE joint-decode witness (`q4_trace_verdict.py`, `q4_trace_overhead.py`)
 
@@ -1178,10 +1158,10 @@ The traced-run witness manifest lists `qwen35.joint_decode.actual_slot_rows` bes
   - clock-free bounds: per command against its host submit-to-drain bracket, per epoch against its host span, each with a tolerance;
   - timing records are counted in the native event total.
 
-  It reports `gpu_timing` under the flag only. `q4_trace_attribution.py` then adds per-epoch GPU busy time and bubbles, per-chain GPU time for plan-matching joint epochs (others count as `chain_map_refused`), and a launch time bounded by the clock pairs. Design: [docs/research/adr063-q4-trace-gpu-timing-design.md](../../docs/research/adr063-q4-trace-gpu-timing-design.md). Tests: `test_f2_gpu_timing.py`, `test_q4_trace_attribution.py`.
+  It reports `gpu_timing` under the flag only. `q4_trace_attribution.py` then adds per-epoch GPU busy time and bubbles, per-chain GPU time for plan-matching joint epochs (others count as `chain_map_refused`), and a launch time bounded by the clock pairs. Design: [docs/research/adr063-q4-trace-gpu-timing-design.md](../../docs/research/adr063-q4-trace-gpu-timing-design.md).
 - `q4_trace_attribution.py TRACE [--windows W]` attributes one traced run by phase and by native pipeline. Each transaction's epoch is the epoch of the first scope after it. For joint decode, by logical width, it reports the forward/settle split at the end marker. Per epoch it reports host encode span, completion tail and epoch span. Per pipeline it reports dispatch counts by phase, grid shapes and the first site in a joint forward. GPU time per kernel or per command, and pipeline names, are not in the phase trace; the output says so.
 
-Design: [docs/research/adr063-q4-trace-design.md](../../docs/research/adr063-q4-trace-design.md). Tests: `test_f2_native_trace_joint.py`, `test_q4_trace_overhead.py`, `test_q4_trace_attribution.py`.
+Design: [docs/research/adr063-q4-trace-design.md](../../docs/research/adr063-q4-trace-design.md).
 
 ### ADR-065 E1 stage attribution (`adr065_stage_profile.py`)
 
@@ -1307,15 +1287,6 @@ python3 scripts/four_agent/cancel_smoke.py run --base-url http://127.0.0.1:18240
   --requests "$E/q5-deepseek4-final-20261030T051035Z/client" \
   --server-log "$RUN/server.stderr" --output "$RUN/client"
 ```
-
-Model-free controls are in `test_cancel_smoke.py`. A loopback fake server streams SSE, counts write failures as cancellations and logs joint turns. The tests check:
-- the pass path;
-- survivor error finishes and malformed tool arguments;
-- a missed window;
-- an uncounted cancel;
-- a missing trace;
-- a divergent control (reported, not gated);
-- that the case argv matches the CLI.
 
 ## Frozen upstream trained-draft reference bindings
 

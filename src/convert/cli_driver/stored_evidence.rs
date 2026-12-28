@@ -167,22 +167,6 @@ pub(crate) fn run_convert_with_stored_evidence(
     })
 }
 
-/// Independently reconstruct a persisted source-to-stored receipt from the
-/// authenticated source bytes, the production Qwen mapping/bake path, and the
-/// exact promoted GGUF inode. A self-consistent JSON sidecar is never enough
-/// to recover the opaque authority used by Dynamic admission.
-#[allow(dead_code)] // consumed by the next Dynamic materializer/admission slice
-#[cfg(test)]
-pub(crate) fn verify_persisted_stored_evidence(
-    model_dir: &Path,
-    output: &Path,
-    verified_source: &VerifiedSourceManifest,
-    context: &VerifiedConversionEvidenceContext,
-) -> Result<VerifiedSourceToStoredConversion, ConvertError> {
-    verify_persisted_stored_artifact(model_dir, output, verified_source, context)
-        .map(|artifact| artifact.conversion)
-}
-
 /// Replay D2b and retain the exact authenticated GGUF inode for D2c loading.
 #[allow(dead_code)] // consumed by the loaded/executed Qwen producer slice
 pub(crate) fn verify_persisted_stored_artifact(

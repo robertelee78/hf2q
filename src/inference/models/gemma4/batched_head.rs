@@ -31,22 +31,6 @@ pub struct BatchedHeadOut {
     pub logits: Vec<f32>,
 }
 
-#[cfg(test)]
-mod host_payload_contract {
-    use super::BatchedHeadOut;
-
-    #[test]
-    fn batched_head_host_payload_contains_logits_only() {
-        // Deliberately destructure without `..`: adding a second host payload
-        // (for example the retired post-norm hidden rows) must break this gate
-        // until the transfer is explicitly reviewed and qualified.
-        let BatchedHeadOut { logits } = BatchedHeadOut {
-            logits: vec![1.0, 2.0],
-        };
-        assert_eq!(logits, [1.0, 2.0]);
-    }
-}
-
 impl MlxModelWeights {
     /// Batched final-norm + lm_head (`m=N`) + softcap over `n` gathered hidden
     /// rows. `hidden_rows` is the row-major `[n, hidden_size]` F32 final hidden

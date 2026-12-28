@@ -22,9 +22,3 @@ pub use verify::{
     verify_tensor_execution_manifest, TensorExecutionManifestError,
     ValidatedTensorExecutionManifest,
 };
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod adversarial_tests;

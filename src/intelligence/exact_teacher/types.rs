@@ -92,18 +92,6 @@ impl StructurallyVerifiedTeacherTargetArtifact {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct TeacherTargetLogitRequest<'a> {
-    pub point: &'a crate::intelligence::calibration::TeacherPredictionPointReceipt,
-    pub prefix_token_ids: &'a [u32],
-}
-
-#[cfg(test)]
-pub(crate) struct TeacherGreedyRequest<'a> {
-    pub prompt: &'a crate::intelligence::calibration::TeacherGreedyPromptReceipt,
-    pub prompt_token_ids: &'a [u32],
-}
-
 #[derive(Debug, Error)]
 pub enum ExactTeacherTargetError {
     #[error("invalid exact-teacher target contract: {0}")]

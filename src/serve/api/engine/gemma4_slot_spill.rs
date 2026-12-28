@@ -102,11 +102,6 @@ impl Gemma4SlotSpills {
         self.store.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn resident_bytes(&self) -> u64 {
-        self.store.resident_bytes()
-    }
-
     /// The longest-prefix spilled conversation for a request, newest first
     /// on ties, skipping store indices `excluded` marks. `None` while the
     /// store is empty, without a lookup. The returned preference's `slot`
@@ -481,7 +476,3 @@ pub(super) fn reclaim_gemma4_slot(
     }
     Ok(Some(Gemma4SlotPreference { slot, ..preference }))
 }
-
-#[cfg(test)]
-#[path = "gemma4_slot_spill_tests.rs"]
-mod tests;

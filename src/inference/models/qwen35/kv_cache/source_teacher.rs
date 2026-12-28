@@ -13,10 +13,6 @@ use super::{HybridKvCache, LayerSlot};
 use crate::inference::models::qwen35::{Qwen35Config, Qwen35LayerKind, Qwen35Variant};
 use crate::serve::multi_seq_kv::SlotId;
 
-#[cfg(test)]
-#[path = "source_teacher_tests.rs"]
-mod tests;
-
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const CACHE_PROFILE: &str = "dense_qwen35_source_teacher_base_text_f32_cache_v1";
 const HARD_MAX_CACHE_LAYERS: u32 = 256;

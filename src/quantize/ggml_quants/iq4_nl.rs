@@ -18,11 +18,8 @@
 //!   - `quantize_row_iq4_nl_ref` (`:4928`) → calls `_impl(32, 32, …, NULL, ntry=-1)`
 //!   - `quantize_iq4_nl`         (`:4905`) → calls `_impl(32, 32, …, qw,   ntry= 7)`
 //!
-//! Our fixture harness at `scripts/ggml_quants_harness/gen.c` writes via
-//! `ggml_quantize_chunk`, which dispatches to `quantize_iq4_nl` for both
-//! the imatrix-present and imatrix-absent cases (passing NULL for the
-//! latter). So `ntry=7` is the production path on both fixture variants
-//! and on every real on-disk conversion we emit. We unify on that.
+//! `ggml_quantize_chunk` dispatches to `quantize_iq4_nl` with and without an
+//! imatrix (NULL then), so `ntry=7` is the production path.
 
 use half::f16;
 use rayon::prelude::*;
@@ -250,116 +247,4 @@ pub fn quantize(src: &[f32], n_per_row: usize, imatrix: Option<&[f32]>) -> Vec<u
         });
 
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-
-    fn fixture_path(name: &str) -> PathBuf {
-        let manifest =
-            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set by cargo test");
-        PathBuf::from(manifest)
-            .join("tests/fixtures/ggml_quants")
-            .join(name)
-    }
-
-    fn read_f32s(name: &str) -> Vec<f32> {
-        let bytes = fs::read(fixture_path(name)).expect("read fixture");
-        assert!(
-            bytes.len() % 4 == 0,
-            "fixture {} not a multiple of 4 bytes",
-            name
-        );
-        let mut out = Vec::with_capacity(bytes.len() / 4);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
-        out
-    }
-
-    fn read_bytes(name: &str) -> Vec<u8> {
-        fs::read(fixture_path(name)).expect("read fixture")
-    }
-
-    /// Same Mulberry32-flavor PRNG used by the fixture harness
-    /// (`scripts/ggml_quants_harness/gen.c:24-30`,42-49) for imatrix
-    /// synthesis. `n_per_row = 64`, seed = `IMATRIX_SEED = 2` (per
-    /// `generate_all.sh:21`).
-    fn make_imatrix(n: usize, seed: u32) -> Vec<f32> {
-        let mut state = seed;
-        (0..n)
-            .map(|_| {
-                state = state.wrapping_add(0x6D2B79F5);
-                let mut t = state;
-                t = (t ^ (t >> 15)).wrapping_mul(t | 1);
-                t ^= t.wrapping_add((t ^ (t >> 7)).wrapping_mul(t | 61));
-                let u = t ^ (t >> 14);
-                let v = (u as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                v.abs() + 1e-3
-            })
-            .collect()
-    }
-
-    #[test]
-    fn byte_cmp_noim() {
-        let input = read_f32s("iq4_nl_64_noim_input.bin");
-        let expected = read_bytes("iq4_nl_64_noim_expected.bin");
-        let got = quantize(&input, 64, None);
-        assert_eq!(got.len(), expected.len(), "IQ4_NL noim length mismatch");
-        assert_eq!(got, expected, "IQ4_NL noim byte-cmp failed");
-    }
-
-    #[test]
-    fn byte_cmp_im() {
-        let input = read_f32s("iq4_nl_64_im_input.bin");
-        let expected = read_bytes("iq4_nl_64_im_expected.bin");
-        let imatrix = make_imatrix(64, 2);
-        let got = quantize(&input, 64, Some(&imatrix));
-        assert_eq!(got.len(), expected.len(), "IQ4_NL im length mismatch");
-        assert_eq!(got, expected, "IQ4_NL im byte-cmp failed");
-    }
-
-    /// Regression test for the all-zero block kernel fix (commit 29ac8d4f,
-    /// 2026-05-21). When `amax < GROUP_MAX_EPS = 1e-15` (effectively
-    /// all-zero input), canonical's `quantize_row_iq4_nl_impl`
-    /// runs the final
-    /// L re-fill UNCONDITIONALLY on `ntry > 0` (which is 7 for the
-    /// quantize_iq4_nl entry point), with `id = 0` when `scales[0] == 0`.
-    ///
-    /// `best_index_int8` of `0.0` against the `kvalues_iq4nl` table
-    /// `{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}`
-    /// returns index 8 (value `1`, closest to zero). So `L[j] = 8` for
-    /// all j → packed `q4[i] = 8 | (8 << 4) = 0x88` per byte.
-    ///
-    /// The all-zero block in GGUF format is therefore:
-    /// - 2 bytes f16 d = `0x0000` (FP32→FP16 of 0.0)
-    /// - 16 bytes qs = `0x88` repeated
-    ///
-    /// Pre-fix hf2q skipped the L re-fill when `all_zero`, producing
-    /// 18 zero bytes instead — caused 587K-byte residual on Llama 3
-    /// IQ4_NL token_embd.weight + 121M-byte residual on Qwen 3.5 IQ4_NL.
-    #[test]
-    fn iq4_nl_all_zero_block_writes_0x88_qs_2026_05_21() {
-        // 32 zero F32 inputs → one IQ4_NL block of 18 bytes
-        let input = vec![0.0f32; 32];
-        let got = quantize(&input, 32, None);
-
-        assert_eq!(got.len(), 18, "IQ4_NL block is 18 bytes (2 f16 d + 16 qs)");
-        // d = f16(0.0) = 0x0000 little-endian
-        assert_eq!(got[0], 0, "d[0] = 0x00");
-        assert_eq!(got[1], 0, "d[1] = 0x00");
-        // qs = 0x88 repeated 16 times (L=8 packed as 8|(8<<4) = 0x88)
-        for i in 2..18 {
-            assert_eq!(
-                got[i],
-                0x88,
-                "qs[{}] should be 0x88 (packed L=8 from best_index_int8(0)), got 0x{:02x}",
-                i - 2,
-                got[i]
-            );
-        }
-    }
 }

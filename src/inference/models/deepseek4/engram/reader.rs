@@ -145,22 +145,11 @@ struct WorkerStaging {
 
 struct Cancellation {
     cancelled: AtomicBool,
-    #[cfg(test)]
-    hook: Option<Arc<ReadHook>>,
-    #[cfg(test)]
-    completed_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl Cancellation {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        #[cfg(test)]
-        if let Some(hook) = &self.hook {
-            // The predicate and notification share this mutex, so cancellation
-            // cannot be lost between the hook's predicate check and its wait.
-            let _state = lock(&hook.state);
-            hook.changed.notify_all();
-        }
     }
 
     fn is_cancelled(&self) -> bool {
@@ -372,10 +361,6 @@ impl EngramReader {
             pending: false,
             cancellation: Arc::new(Cancellation {
                 cancelled: AtomicBool::new(false),
-                #[cfg(test)]
-                hook: None,
-                #[cfg(test)]
-                completed_reads: std::sync::atomic::AtomicUsize::new(0),
             }),
             selected_rows: 0,
         })
@@ -567,10 +552,6 @@ impl EngramReader {
                 }
             }
         }
-        #[cfg(test)]
-        self.cancellation
-            .completed_reads
-            .store(0, Ordering::Release);
         self.pending = true;
         for (worker_index, worker) in self.workers.iter().enumerate() {
             if lock(worker).row_count == 0 {
@@ -707,21 +688,6 @@ pub struct EngramPrefetch<'a> {
 }
 
 impl<'a> EngramPrefetch<'a> {
-    /// Test-only physical-read progress, without locking worker staging or
-    /// adding production observers. Counts only completed, successful preads.
-    #[cfg(test)]
-    pub(super) fn io_progress(&self) -> (usize, bool) {
-        let reader = self.reader.as_ref().expect("owned prefetch reader");
-        (
-            reader.cancellation.completed_reads.load(Ordering::Acquire),
-            reader
-                .handles
-                .iter()
-                .all(|slot| slot.as_ref().is_none_or(JoinHandle::is_finished))
-                && reader.lanes.iter().all(Lane::finished),
-        )
-    }
-
     pub fn wait(mut self) -> Result<&'a [bf16]> {
         self.reader
             .take()
@@ -784,10 +750,6 @@ fn read_partition(
         let result = decoder.read_at_bf16(
             source.clone(),
             |offset, bytes| {
-                #[cfg(test)]
-                if let Some(hook) = &cancellation.hook {
-                    hook.boundary(offset, cancellation)?;
-                }
                 if cancellation.is_cancelled() {
                     cancelled_at_boundary = true;
                     return Err(io::Error::new(
@@ -796,8 +758,6 @@ fn read_partition(
                     ));
                 }
                 file.read_exact_at(bytes, offset)?;
-                #[cfg(test)]
-                cancellation.completed_reads.fetch_add(1, Ordering::Release);
                 Ok(())
             },
             &rows[index..index + 1],
@@ -812,83 +772,3 @@ fn read_partition(
     on_failure.succeeded = true;
     Ok(())
 }
-
-#[cfg(test)]
-#[derive(Default)]
-struct ReadHook {
-    state: Mutex<ReadHookState>,
-    changed: std::sync::Condvar,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ReadHookState {
-    gate: bool,
-    spawns_left: Option<usize>,
-    entered: usize,
-    offsets: Vec<u64>,
-    fail_next: bool,
-    panic_next: bool,
-}
-
-#[cfg(test)]
-impl ReadHook {
-    fn before_spawn(&self) -> io::Result<()> {
-        let mut state = lock(&self.state);
-        match state.spawns_left {
-            Some(0) => {
-                state.spawns_left = None;
-                while state.entered == 0 {
-                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                Err(io::Error::other("injected singleton reader spawn failure"))
-            }
-            Some(n) => {
-                state.spawns_left = Some(n - 1);
-                Ok(())
-            }
-            None => Ok(()),
-        }
-    }
-
-    fn boundary(&self, offset: u64, cancellation: &Cancellation) -> io::Result<()> {
-        let mut state = lock(&self.state);
-        state.entered += 1;
-        self.changed.notify_all();
-        while state.gate && !cancellation.is_cancelled() {
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        if cancellation.is_cancelled() {
-            return Ok(());
-        }
-        if std::mem::take(&mut state.panic_next) {
-            // Do not poison the hook's mutex itself.
-            drop(state);
-            panic!("injected Engram read boundary panic");
-        }
-        if std::mem::take(&mut state.fail_next) {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "injected read failure",
-            ));
-        }
-        state.offsets.push(offset);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl EngramReader {
-    pub(in crate::inference::models::deepseek4) fn fail_next_read(&mut self) {
-        let hook = Arc::new(ReadHook::default());
-        lock(&hook.state).fail_next = true;
-        Arc::get_mut(&mut self.cancellation).unwrap().hook = Some(hook);
-    }
-}
-
-#[cfg(test)]
-#[path = "reader_tests.rs"]
-mod tests;

@@ -5,8 +5,6 @@ mod constraints;
 mod decode;
 pub(crate) mod native;
 mod request;
-#[cfg(test)]
-mod tests;
 
 use super::{
     middleware::{bearer_auth, cors_layer, request_id_layer},

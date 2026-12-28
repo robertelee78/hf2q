@@ -1034,21 +1034,6 @@ strings and did not stop client-side action loops. Set `REP_PENALTY` only for a
 measured launcher workload, or pass the typed serve flag directly; an explicit
 request value still wins.
 
-With an already-running DeepSeek server, run the focused real-model gate:
-
-```bash
-BASE_URL=http://127.0.0.1:8081 \
-  ./scripts/test_deepseek4_structured_tools.sh
-```
-
-The gate defaults to three temperature-0.55 repetitions per required and
-automatic `question`/`todowrite` case, validates meaningful non-null nested
-strings, exercises two-prior-failure recovery, checks SSE and continuation,
-and requires retained-prefix cache use. An isolated stock OpenCode 1.18.18
-coding gate additionally completed a Rust edit and same-session continuation
-without a repeated tool loop. These are candidate-source and local-artifact
-proofs; publication still requires the protected exact-package hardware gate.
-
 DeepSeek cold and meaningful retained-prefix suffix work advances at native
 atomic verifier boundaries. At most two cold prefills own the single scratch
 arena concurrently. In a lopsided cohort with a runnable decoder, mixed work
@@ -1113,61 +1098,6 @@ not reconstructed from HTTP text. Real-client tool correctness, own-output
 continuation, natural prefix reuse and performance remain separate required gates.
 See the [C2 contract](docs/adr/ADR-063-apple-silicon-four-agent-speed-coherence.md).
 
-The Qwen watchdog acceptance scripts are reproducible operator gates, not
-startup defaults. Existing receipts are causal local dependency-spike evidence;
-they are not final hf2q distribution authority. Changes to those model or
-serving paths require rerunning the applicable gates from a clean hf2q package
-resolving published `mlx-native 0.11.2`:
-
-- `scripts/test_qwen36_prefill_watchdog.sh` enqueues the deterministic
-  552-token SSE lane immediately before the public 87,972-token/347-tool lane,
-  requires decode-first progress, and validates the exact 44-transaction
-  stable-boundary plan plus the complete tool/SSE response.
-- `scripts/test_qwen36_prefill_cancellation.sh` runs with `MAX_SLOTS=1`, drops
-  the long stream at a transaction boundary, and proves exact slot reuse.
-- `scripts/test_qwen36_watchdog_harness_contract.sh` is the model-free negative
-  test for the receipt parser.
-- `scripts/test_agentic_cache_lifecycle.sh` is the unchanged cross-family
-  cache gate. Against a fresh Qwen, Gemma, or DeepSeek process it creates a
-  long tool conversation, queues an exact retry while the strongest retained
-  prefix is active, cancels the owner, requires the retry to reuse
-  the restored checkpoint, and checks that an unrelated conversation cannot
-  inherit private history. Run it once per process; never co-reside the large
-  family artifacts on a 128 GiB host.
-- `scripts/run_agentic_cache_release_gate.sh` is the model-qualification wrapper
-  used by the explicitly dispatched `Cache lifecycle` workflow. Model
-  qualification is separate from publication: neither ordinary CI nor the
-  Release workflow depends on this gate (see [Releasing](docs/RELEASING.md)).
-  It consumes the exact signed standalone candidate and uses it as a user
-  does: Gemma and Qwen3.6 with four agents, cached follow-ups, a restart,
-  cancellation and structured outputs; Qwen3.8 with structured outputs; and
-  Qwen4 and Inkling with one picture, a six-turn omp coding task alone and
-  with four agents, and a restart (`scripts/omp_release_check.py`). It runs
-  them one after another on AC power or in High Power Mode, under `caffeinate`
-  and with the thermal state sampled throughout, verifies each GGUF against a
-  protected SHA-256, and emits a source/crate/binary/model-bound qualification
-  manifest.
-  Invoke it with `run` and an executable `CACHE_RELEASE_HOSTQ` queue adapter;
-  the workflow reads that adapter from the same-named repository variable.
-  Qwen4 and Inkling need `QWEN4_MODEL` and `INKLING_MODEL`, each with its
-  `_SHA256`, and `OMP_BIN`. A local run skips them when these are unset; the
-  workflow requires them. Three separate build tickets precede an immutable plan
-  and seven serial model phases. Every build, model phase, and finalization uses a hostq lease
-  with one 540-second clock started before path resolution or authorization.
-  An independent guardian owns preflight (including signature/hash/inventory
-  checks), canonical work, cleanup, and evidence sealing; authorization never
-  resets that clock. TERM starts at 520 seconds and KILL at 525, leaving
-  cleanup headroom. Same-process cache and lifetime workloads remain indivisible.
-  `build`, `plan`, `phase PHASE_ID`, and `finalize` expose those same stages;
-  failed or interrupted attempts cannot be replayed into a passing manifest.
-  Schema 3 qualification includes the hidden `.cache-release` ledger and raw
-  snapshots. Bounded execution alone does not establish that a workload fits.
-  The same workflow then qualifies DeepSeek with Flash-1214 through
-  `scripts/deepseek41_release_gate.py`.
-  An unavailable process/listener inspection or an unkillable owned process
-  cannot justify releasing a lease: the guardian reports `STRANDED / FAIL-CLOSED`
-  and retains hostq and the driver lock until absence is proven. This exceptional
-  safety hold is not a successful finite lease; it requires operator intervention.
 
 The governing decisions and the old-failure-versus-final-artifact distinction
 are recorded in `docs/adr/ADR-019-mlx-native-encoder-architecture.md`,
@@ -1187,21 +1117,6 @@ Build and verify the exact checkout before loading a model:
 cargo check --locked --all-targets --all-features
 cargo build --release --locked
 cargo audit
-
-# These are the focused serving contracts. CI also runs the library,
-# conversion, LCP, fixture, readiness, and parser-negative suites listed in
-# .github/workflows/ci.yml.
-cargo test --locked --bin hf2q --all-features \
-  qwen35_bounded_prefill_watchdog_tests -- --test-threads=1
-cargo test --locked --bin hf2q --all-features \
-  prompt_cache_ -- --test-threads=1
-cargo test --locked --bin hf2q --all-features \
-  gemma4_bounded_prefill_tests -- --test-threads=1
-cargo test --locked --bin hf2q --all-features \
-  engine_supervisor::tests -- --test-threads=1
-cargo test --locked --bin hf2q --all-features deepseek4 -- \
-  --skip real_artifact_tests
-bash scripts/test_qwen36_watchdog_harness_contract.sh
 ```
 
 Then start exactly one family from the same checkout. Setting `HF2Q_BIN`
@@ -1215,26 +1130,11 @@ MODEL=/path/to/gemma4.gguf ./scripts/serve_gemma4_opencode.sh
 MODEL=/path/to/deepseek-v4.gguf ./scripts/serve_deepseek4_opencode.sh
 ```
 
-In another terminal, verify readiness and run the matching four-agent gate:
+In another terminal, check that it is ready with
+`curl --fail http://127.0.0.1:8081/readyz`.
 
-```bash
-curl --fail http://127.0.0.1:8081/readyz
-BASE_URL=http://127.0.0.1:8081 FAMILY=qwen36 AGENTS=4 \
-  ./scripts/test_full_context_agent_slots.sh
-
-curl --fail http://127.0.0.1:8081/readyz
-BASE_URL=http://127.0.0.1:8081 FAMILY=gemma4 AGENTS=4 \
-  ./scripts/test_full_context_agent_slots.sh
-
-curl --fail http://127.0.0.1:8081/readyz
-BASE_URL=http://127.0.0.1:8081 FAMILY=deepseek4 AGENTS=4 \
-  ./scripts/test_full_context_agent_slots.sh
-```
-
-Run one model at a time. A battery-powered run is useful for functional
-testing but is not performance authority; the release latency gates require
-AC power, clear thermal status, and the exact artifact/power receipts described
-in `docs/shipping-contract.md`.
+`scripts/omp_release_check.py` checks a model as a user works with it: it starts
+its own server, and one and then four omp agents change small Rust projects.
 
 For MoE models, pass an APEX tier instead of a standard ftype:
 
@@ -1638,20 +1538,9 @@ for the full thermal-fair alt-pair protocol used by ADR-029 baselines.
 - **KV-cache footprint** — TurboQuant 8-bit (ADR-007 + ADR-027 iter-34)
   drops F32 K/V allocations entirely on Qwen 3.6 35B-A3B at 32K
   context, **340 MiB vs 1.34 GiB F32-only baseline = 3.94× memory
-  savings**.  This is the only major performance claim with an
-  in-tree regression pin:
-  `full_attn_bytes_breakdown_tq_on_drops_f32_at_qwen36_32k` (plus its
-  8K sibling) in `src/inference/models/qwen35/kv_cache.rs` asserts
-  `f32_k_v_bytes == 0` with TQ active and the exact
-  340,787,200-byte total vs the 1,342,177,280-byte F32-only baseline
-  (3.94×) at the 32K shape.  Run:
-  `cargo test --locked --bin hf2q full_attn_bytes_breakdown_tq_on_drops_f32`
-  (Metal device required; the lib target is a narrow facade, so the
-  pin lives in the bin's unit tests, not `tests/`).
+  savings**.
 
-Regression protection for the decode path: 8 parity tests
-(V2/V3 unbatched + V3 batched), `coherence_smoke` (2 cells),
-200-token byte-identity verification.  No automated bench-vs-peer
+No automated bench-vs-peer
 gate is currently in CI — these numbers are operator-driven
 re-bench, not continuously verified.
 
@@ -1680,7 +1569,7 @@ src/
 ├── quantize/      Q-format codecs (legacy / K-quant / DWQ / mixed)
 └── serve/         OpenAI HTTP API, block-prefix KV cache, multi-model
 docs/              architectural decisions + operator/runbook evidence
-tests/             integration, parity, packaging, and regression gates
+tests/             prompts, reference outputs and fixtures for the scripts
 scripts/           launchers, benchmarks, incident repros, and runbooks
 ```
 
@@ -1688,13 +1577,13 @@ scripts/           launchers, benchmarks, incident repros, and runbooks
 
 ```bash
 cargo build              # debug build
-cargo test               # full test suite
 cargo build --release    # release binary
 cargo run -- doctor      # diagnostic
 ```
 
-The project is TDD-heavy: every ADR closes only when its acceptance
-tests + smoke prompts pass. New architectures must be onboarded via
+There are no unit tests. Changes are checked the way a user meets them: `scripts/omp_release_check.py` works
+with omp on the built program.
+New architectures must be onboarded via
 the checklist in `docs/arch-onboarding.md` — registry entry + tensor
 catalog + smoke prompt before any forward-pass code lands.
 

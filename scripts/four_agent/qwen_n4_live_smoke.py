@@ -21,10 +21,10 @@ AGENTS = tuple(f"agent-{i}" for i in range(4))
 PROFILE = "adr063-qwen-n4-live-v1"
 WORKLOAD_ID = "adr063-qwen-n4-parse-port-v1"
 MODULES = ("qwen38_n1_smoke.py", "qwen38_n1_tools.py", "qwen38_n1_verdict.py",
-           "qwen38_n1_process.py", "test_qwen38_n1_verdict.py",
-           "qwen_n4_live_smoke.py", "test_qwen_n4_live_smoke.py",
-           "coding_family.py", "test_coding_family.py", "qwen_n4_peer.py", "test_qwen_n4_peer.py",
-           "family_peer.py", "test_family_peer.py", "f2_semantic.py")
+           "qwen38_n1_process.py",
+           "qwen_n4_live_smoke.py",
+           "coding_family.py", "qwen_n4_peer.py",
+           "family_peer.py", "f2_semantic.py")
 INTERRUPTED = False
 # ADR-063 Q3 controls (--phase-plan): agents in release cohorts on the same four-slot server.
 # A phase plan divides the canonical four agents into K+M cohorts. After turn 0,

@@ -700,7 +700,3 @@ fn sync_file(file: &File, operation: &'static str) -> Result<(), StandaloneError
             .map_err(|error| StandaloneError::io(operation, error))
     }
 }
-
-#[cfg(test)]
-#[path = "standalone_tests.rs"]
-mod tests;

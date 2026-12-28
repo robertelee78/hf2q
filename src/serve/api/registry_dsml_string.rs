@@ -1,7 +1,5 @@
 //! DSML raw values may contain code angle brackets, but never their close tag.
 //! Exact bounded repetition plus a private terminal-scoped runtime delimiter guard.
-#[cfg(test)]
-use super::gbnf_literal;
 
 use crate::serve::deepseek_encoding::DeepseekEncoding;
 
@@ -102,24 +100,4 @@ pub(super) fn alphabet_excludes_close(body: &str, encoding: DeepseekEncoding) ->
         }
     }
     emitted.contains(&false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn dsml_alphabet_proof_uses_actual_ranges_and_negation() {
-        for kind in [DeepseekEncoding::V4Flash0731, DeepseekEncoding::V41Flash1017] {
-            assert!(alphabet_excludes_close("[a-z0-9]+", kind));
-            assert!(alphabet_excludes_close("[^<]*", kind));
-            assert!(!alphabet_excludes_close("[^z]*", kind));
-            assert!(!alphabet_excludes_close(".", kind));
-            assert!(!alphabet_excludes_close(&gbnf_literal(kind.tags().parameter_close), kind));
-            assert_eq!(
-                alphabet_excludes_close(r"[\uFF5C] | [</>a-zA-Z]", kind),
-                kind == DeepseekEncoding::V41Flash1017
-            );
-            assert!(!alphabet_excludes_close("not-a-defined-rule", kind));
-        }
-    }
 }

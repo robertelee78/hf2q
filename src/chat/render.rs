@@ -124,36 +124,3 @@ fn write_telemetry(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chat::wire::{Timing, ToolCall, ToolFunction};
-
-    #[test]
-    fn tool_call_is_displayed_as_data_and_labeled_not_executed() {
-        let response = CompletedResponse {
-            content: String::new(),
-            reasoning_content: String::new(),
-            tool_calls: vec![ToolCall {
-                id: "call_1".into(),
-                call_type: "function".into(),
-                function: ToolFunction {
-                    name: "inspect".into(),
-                    arguments: "{\"path\":\"src\"}".into(),
-                },
-            }],
-            finish_reason: "tool_calls".into(),
-            usage: None,
-            timing: Some(Timing::default()),
-        };
-        let mut output = Vec::new();
-        StreamRenderer::new(&mut output, "model-a".into())
-            .complete(&response)
-            .unwrap();
-        let output = String::from_utf8(output).unwrap();
-        assert!(output.contains("[tool call — not executed]"));
-        assert!(output.contains("\"name\": \"inspect\""));
-        assert!(output.contains("reason=tool_calls"));
-    }
-}

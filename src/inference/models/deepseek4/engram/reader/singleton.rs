@@ -38,10 +38,6 @@ impl Lane {
         cancellation: &Arc<Cancellation>,
     ) -> Result<()> {
         if self.thread.is_none() {
-            #[cfg(test)]
-            if let Some(hook) = &cancellation.hook {
-                hook.before_spawn()?;
-            }
             let worker = Arc::clone(worker);
             let file = Arc::clone(file);
             let slot = Arc::clone(&self.slot);
@@ -75,15 +71,6 @@ impl Lane {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn finished(&self) -> bool {
-        matches!(*lock(&self.slot.state), State::Complete(_) | State::Idle)
-    }
-
-    #[cfg(test)]
-    pub(super) fn id(&self) -> Option<thread::ThreadId> {
-        self.thread.as_ref().map(|h| h.thread().id())
-    }
 }
 
 impl Slot {

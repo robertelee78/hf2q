@@ -59,28 +59,16 @@ pub(crate) struct FullAttnPlanes {
 }
 
 fn enabled() -> bool {
-    #[cfg(test)]
-    if let Some(switches) = super::prepared_switch_override::current() {
-        return switches.projections;
-    }
     const SWITCH: route_profile::Switch = route_profile::switch("HF2Q_REPACKED_GGUF_M32_PROJ");
     route_profile::is_one(SWITCH)
 }
 
 fn head_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(switches) = super::prepared_switch_override::current() {
-        return switches.head;
-    }
     const SWITCH: route_profile::Switch = route_profile::switch("HF2Q_REPACKED_GGUF_M32_HEAD");
     route_profile::is_one(SWITCH)
 }
 
 fn shared_head_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(switches) = super::prepared_switch_override::current() {
-        return switches.shared_head;
-    }
     const SWITCH: route_profile::Switch =
         route_profile::switch("HF2Q_REPACKED_GGUF_SHARED_HEAD");
     route_profile::is_one(SWITCH)

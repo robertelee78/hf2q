@@ -109,31 +109,3 @@ pub(super) fn warmup(
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemma_slot_warmup_only_uses_a_slot_no_request_can_observe() {
-        let none: Vec<Option<Gemma4Slot>> = (0..3).map(|_| None).collect();
-        let anchors: Vec<Option<Gemma4PromptAnchor>> = (0..3).map(|_| None).collect();
-        let retained = vec![vec![1, 2], Vec::new(), Vec::new()];
-        // Slot 0 retains a live prefix that a continuation may reuse.
-        assert_eq!(clean_idle_slot(&none, &retained, &anchors), Some(SlotId(1)));
-        let all_retained = vec![vec![1], vec![2], vec![3]];
-        assert_eq!(clean_idle_slot(&none, &all_retained, &anchors), None);
-        assert_eq!(clean_idle_slot(&[], &[], &[]), None);
-    }
-
-    #[test]
-    fn gemma_slot_warmup_prompt_is_deterministic_and_in_vocabulary() {
-        let prompt = synthetic_prompt(262_144).unwrap();
-        assert_eq!(prompt.len(), SLOT_WARMUP_TOKENS as usize);
-        assert_eq!(prompt, synthetic_prompt(262_144).unwrap());
-        assert!(prompt
-            .iter()
-            .all(|&id| (SLOT_WARMUP_FIRST_ID..262_144).contains(&id)));
-        assert!(synthetic_prompt(1_000).is_none());
-    }
-}

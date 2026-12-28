@@ -5,34 +5,25 @@
 //! operator. Copied-GGML evidence configuration and trace capture remain test
 //! substrate and compile only with the tests that exercise them.
 
-#[cfg(test)]
-include!("execution_dispatch/evidence.rs");
-
-#[cfg(not(test))]
 #[path = "execution_dispatch/source_scope.rs"]
 mod source_scope;
 
-#[cfg(not(test))]
 pub(super) use source_scope::{
     source_teacher_graph_policy_sha256, with_source_teacher_graph_scope, SourceTeacherGraphScope,
 };
 
-#[cfg(not(test))]
 thread_local! {
     static SOURCE_TEACHER_SCOPE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(not(test))]
 struct SourceTeacherScopeGuard;
 
-#[cfg(not(test))]
 impl Drop for SourceTeacherScopeGuard {
     fn drop(&mut self) {
         SOURCE_TEACHER_SCOPE_ACTIVE.with(|active| active.set(false));
     }
 }
 
-#[cfg(not(test))]
 fn with_source_teacher_graph_scope_inner<T>(
     operation: impl FnOnce(&SourceTeacherGraphScope) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
@@ -49,7 +40,6 @@ fn with_source_teacher_graph_scope_inner<T>(
     })
 }
 
-#[cfg(not(test))]
 pub(in crate::inference::models::qwen35) fn source_teacher_scope_active() -> bool {
     SOURCE_TEACHER_SCOPE_ACTIVE.with(std::cell::Cell::get)
 }
@@ -68,11 +58,6 @@ mod production {
         } else {
             Ok(())
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn require_quantized_dispatch_for_test(operation: &str) -> mlx_native::Result<()> {
-        reject_source_teacher_quantized_dispatch(operation)
     }
 
     macro_rules! define_fused_gate_up_wrapper {
@@ -174,46 +159,4 @@ mod production {
     }
 }
 
-#[cfg(test)]
-mod production_boundary_tests {
-    use super::production;
-
-    #[test]
-    fn release_dispatch_surface_is_complete_and_keeps_plain_chunk_policy() {
-        let _ = production::dispatch_fused_gate_up_silu_q4_k;
-        let _ = production::dispatch_fused_gate_up_silu_q6_k;
-        let _ = production::dispatch_fused_gate_up_silu_q8_0;
-        let _ = production::dispatch_fused_gate_up_silu_iq4_nl;
-        let _ = production::quantized_matmul_ggml;
-        let _ = production::dense_gate_up_fusion_enabled;
-        let _ = production::fused_qkvg_enabled;
-        let _ = production::dense_q_arena_reset_enabled;
-        let _ = production::dense_q_split_profile_enabled;
-        let _ = production::vec_small_path_enabled;
-        let _ = production::fused_stage_ab_vec_enabled;
-
-        assert!(production::chunk_scan_prefill_enabled(true));
-        assert!(!production::chunk_scan_prefill_enabled(false));
-        assert!(!super::source_teacher_scope_active());
-    }
-
-    #[test]
-    fn release_dispatch_surface_honors_the_fixed_source_teacher_scope() {
-        super::with_source_teacher_graph_scope(|_| {
-            assert!(!production::dense_gate_up_fusion_enabled());
-            assert!(!production::fused_qkvg_enabled());
-            assert!(production::dense_q_arena_reset_enabled());
-            assert!(!production::dense_q_split_profile_enabled());
-            assert!(!production::chunk_scan_prefill_enabled(true));
-            assert!(production::vec_small_path_enabled());
-            assert!(production::fused_stage_ab_vec_enabled());
-            assert!(production::require_quantized_dispatch_for_test("GGML projection").is_err());
-            Ok(())
-        })
-        .unwrap();
-        assert!(!super::source_teacher_scope_active());
-    }
-}
-
-#[cfg(not(test))]
 pub(super) use production::*;

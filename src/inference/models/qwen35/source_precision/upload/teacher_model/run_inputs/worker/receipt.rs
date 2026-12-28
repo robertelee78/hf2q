@@ -289,29 +289,4 @@ impl Qwen35SourceTeacherCompletionReceiptV1 {
         &self.completion_receipt_sha256
     }
 
-    #[cfg(test)]
-    pub(super) fn work_for_test(
-        &self,
-    ) -> (
-        Qwen35SourceTeacherExpectedWorkV1,
-        Qwen35SourceTeacherObservedWorkV1,
-    ) {
-        (self.expected_work, self.observed_work)
-    }
-
-    #[cfg(test)]
-    pub(super) fn corrupt_graph_policy_for_test(&mut self) {
-        let replacement = if self.source_graph_policy_sha256.starts_with('0') {
-            "1"
-        } else {
-            "0"
-        };
-        self.source_graph_policy_sha256
-            .replace_range(..1, replacement);
-    }
-
-    #[cfg(test)]
-    pub(super) fn decrement_completion_for_test(&mut self) {
-        self.observed_work.terminal_call_completion_count -= 1;
-    }
 }

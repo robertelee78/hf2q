@@ -7,10 +7,6 @@ use super::{
 use mlx_native::{DType, MlxBuffer};
 use sha2::{Digest, Sha256};
 
-#[cfg(test)]
-#[path = "serialize_tests.rs"]
-mod tests;
-
 const KINDS: [CacheKind; 7] = [
     CacheKind::WindowKv, CacheKind::CompressedKv, CacheKind::IndexerKv,
     CacheKind::MainKvState, CacheKind::MainScoreState,

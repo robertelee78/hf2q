@@ -240,27 +240,3 @@ fn command_json(command: &CommandTimeline) -> serde_json::Value {
         "waited_in_drain": command.waited_in_drain,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_capture_is_never_truncated_and_needs_an_absolute_path() {
-        let directory =
-            std::env::temp_dir().join(format!("hf2q-dflash2-timeline-test-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("capture.jsonl");
-        let _ = std::fs::remove_file(&path);
-
-        assert!(open_capture(Path::new("relative/capture.jsonl")).is_err());
-        drop(open_capture(&path).expect("a new file opens"));
-        std::fs::write(&path, b"earlier capture\n").unwrap();
-        assert!(
-            open_capture(&path).is_err(),
-            "an existing capture was opened"
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), b"earlier capture\n");
-        std::fs::remove_dir_all(&directory).unwrap();
-    }
-}

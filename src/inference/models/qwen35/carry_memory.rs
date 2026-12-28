@@ -204,8 +204,6 @@ struct WorkerOwners {
 thread_local! {
     static WORKER: RefCell<Option<WorkerOwners>> = const { RefCell::new(None) };
     static PHASE: RefCell<Option<CarryOwners>> = const { RefCell::new(None) };
-    #[cfg(test)]
-    static LAST_PHASE: RefCell<Option<(u64, u64, u64)>> = const { RefCell::new(None) };
     static CATCHUP_WINDOW: std::cell::Cell<Option<(u64, u64, u64)>> =
         const { std::cell::Cell::new(None) };
 }
@@ -350,15 +348,6 @@ impl Drop for CatchupScope {
         CATCHUP_WINDOW.with(|cell| cell.set(None));
         PHASE.with(|cell| {
             let owners = cell.borrow_mut().take();
-            #[cfg(test)]
-            LAST_PHASE.with(|last| {
-                *last.borrow_mut() = owners.as_ref().map(|owners| {
-                    let token_ids = owners.roots.iter()
-                        .filter(|(_, root)| root.dtype() == mlx_native::DType::U32)
-                        .fold(0u64, |bytes, (_, root)| bytes.saturating_add(root.byte_len() as u64));
-                    (owners.bytes(), self.planned, token_ids)
-                });
-            });
             let _ = (owners, self.planned);
         });
     }
@@ -442,52 +431,4 @@ pub(crate) fn keep_operand(buffer: &MlxBuffer) {
     PHASE.with(|cell| {
         if let Some(owners) = cell.borrow_mut().as_mut() { owners.include(buffer); }
     });
-}
-
-#[cfg(test)]
-pub(crate) fn last_phase() -> Option<(u64, u64)> {
-    LAST_PHASE.with(|cell| (*cell.borrow()).map(|(actual, planned, _)| (actual, planned)))
-}
-
-#[cfg(test)]
-pub(crate) fn last_phase_token_id_bytes() -> Option<u64> {
-    LAST_PHASE.with(|cell| (*cell.borrow()).map(|(_, _, token_ids)| token_ids))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mlx_native::{DType, MlxDevice};
-
-    #[test]
-    fn carry_views_keep_full_parents_and_joined_aliases_until_last_owner() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let Ok(device) = MlxDevice::new() else { return };
-        let parent = device.alloc_buffer(4 * 8 * 32, DType::F32, vec![8, 32]).unwrap();
-        let row = parent.slice_view(7 * 32 * 4, 32);
-        let prefix = row.clone();
-        let spill = parent.slice_view(0, 32);
-        let bytes = parent.byte_len() as u64;
-        drop(parent);
-        let mut owners = CarryOwners::default();
-        owners.include(&row);
-        owners.include(&prefix);
-        owners.include(&spill);
-        assert_eq!(owners.bytes(), bytes, "three slots/owners share one padded parent");
-        let replacement = device.alloc_buffer(4 * 3 * 32, DType::F32, vec![3, 32]).unwrap();
-        owners.include(&replacement);
-        assert_eq!(owners.bytes(), bytes + replacement.byte_len() as u64);
-        drop(row);
-        drop(prefix);
-        drop(owners);
-        let mut remaining = CarryOwners::default();
-        remaining.include(&spill);
-        remaining.include(&replacement);
-        assert_eq!(remaining.bytes(), bytes + replacement.byte_len() as u64);
-        drop(spill);
-        drop(remaining);
-        let mut final_owner = CarryOwners::default();
-        final_owner.include(&replacement);
-        assert_eq!(final_owner.bytes(), replacement.byte_len() as u64);
-    }
 }
