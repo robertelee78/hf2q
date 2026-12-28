@@ -129,7 +129,7 @@ class Agent:
 
     def __init__(self, name, work, omp, out):
         self.name, self.root, self.omp, self.out, self.process = name, work / name, omp, out, None
-        self.turns, self.before, self.latest, self.tests = [], 0, 0, 1
+        self.turns, self.before, self.latest, self.tests = [], 0, 0, (1, 1)  # test functions, assertions
         self.folder, self.env = self.root / 'workspace' / name, isolated_env(self.root)
         (self.folder / 'src').mkdir(parents=True)
         (self.root / 'sessions').mkdir()
@@ -181,8 +181,8 @@ class Agent:
 
     def say(self, step, text, picture=None, cancel=False, tests=None, unsaved=False):
         """Type one message and judge the answer. cancel: press Esc once the model writes. tests: run the
-        project's tests afterwards; there must be 'more' or at least 'some'. unsaved: the server is known not to
-        keep this conversation over a restart, so its first request may read all of it again."""
+        project's tests afterwards; there must be 'more' tests or assertions, or at least 'some' test. unsaved: the
+        server is known not to keep this conversation over a restart, so its first request may read all of it again."""
         def fault(message):
             note(faults, self.name, step, message)
         began = time.monotonic()
@@ -227,18 +227,29 @@ class Agent:
         self.turns.append({'step': step, 'first_words_s': first, 'seconds': round(time.monotonic() - began, 1),
                            'read_and_reused': reads, 'tools': [b['name'] for b in blocks if b['type'] == 'toolCall']})
         if tests:
-            done = subprocess.run([*self.box, 'cargo', 'test', '--offline'], cwd=self.folder, env=self.env,
-                                  capture_output=True, text=True, timeout=STUCK)
-            before, self.tests = self.tests, sum(map(int, re.findall(r'(\d+) passed', done.stdout)))
-            if done.returncode or not self.tests:
-                note(wrong, self.name, step, 'the tests do not pass: ' + (done.stdout + done.stderr)[-600:])
-            elif tests == 'more' and self.tests <= before:
-                note(wrong, self.name, step, f'no new test: {self.tests} now, {before} before')
+            self.test(step, tests)
         return words
+
+    def test(self, step, tests):
+        done = subprocess.run([*self.box, 'cargo', 'test', '--offline'], cwd=self.folder, env=self.env,
+                              capture_output=True, text=True, timeout=STUCK)
+        code = [re.sub(r'(?m)^\s*//.*', '', path.read_text()) for path in self.folder.rglob('*.rs')]
+        asserts = sum(len(re.findall(r'\bassert\w*!', text.partition('#[cfg(test)]')[2] or text))
+                      for text in code if '#[test]' in text)
+        before, self.tests = self.tests, (sum(map(int, re.findall(r'(\d+) passed', done.stdout))), asserts)
+        if done.returncode or not self.tests[0]:
+            note(wrong, self.name, step, 'the tests do not pass: ' + (done.stdout + done.stderr)[-600:])
+        elif tests == 'more' and self.tests[0] <= before[0] and self.tests[1] <= before[1]:
+            note(wrong, self.name, step, 'no new test: {} tests with {} assertions now, {} with {} before'.format(
+                *self.tests, *before))
 
     def work(self, server, picture=None):
         """The whole session. picture: whether to send one; None for an agent beside others."""
         _, test, change, also = PROJECTS[self.name]
+        # Only the first start in a new home tells the model about dozens of cloud models; start it once before.
+        self.open(server)
+        time.sleep(3)
+        self.close()
         self.open(server)
         self.say('change', f'{change}, and add tests for it.', tests='more')
         self.say('run tests', 'Run the tests.')
