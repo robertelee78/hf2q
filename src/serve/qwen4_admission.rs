@@ -399,7 +399,12 @@ fn admit(
                     slots,
                     kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
                     media: media(slots as usize),
-                    stash,
+                    // The second workspace takes its place, so that a little
+                    // less free memory does not change how prompts are read.
+                    stash: match parts && window == forward::WINDOW && stash >= 1 << 30 {
+                        true => stash - plan::BESIDE,
+                        false => stash,
+                    },
                     matrix_units,
                     window,
                     parts,
@@ -412,6 +417,13 @@ fn admit(
                     decision.reduced = wanted
                         .filter(|(shape, _)| *shape != (context, slots))
                         .map(|(_, reason)| reason);
+                    // The start message is from an earlier look at the memory.
+                    if pool.is_some() && several && !parts {
+                        tracing::warn!(
+                            "Little memory is free: while other agents write, long prompts are read {} tokens at a time",
+                            forward::PIECE
+                        );
+                    }
                     return Ok((decision, reservation));
                 }
                 Err(error) => {

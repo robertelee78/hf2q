@@ -187,6 +187,9 @@ pub(super) struct Terms {
     pub largest_buffer: u64,
 }
 
+/// The workspace for short windows between the parts of a long one.
+pub(super) const BESIDE: u64 = 1 << 29;
+
 pub(super) struct Profile<'a> {
     pub weights: Weights,
     pub table: &'a ple::Descriptor,
@@ -258,7 +261,7 @@ impl Profile<'_> {
                 // The parts need a second, small workspace. What is counted for
                 // the widest window has room for it.
                 + if self.parts && self.window <= crate::inference::models::qwen4exp::forward::WINDOW {
-                    1 << 29
+                    BESIDE
                 } else {
                     0
                 }

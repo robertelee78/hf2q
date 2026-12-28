@@ -84,9 +84,13 @@ impl Pace {
         left.div_ceil((all / PAUSE).ceil().max(1.0) as usize)
     }
 
-    /// So many layers of a window took so long.
+    /// So many layers of a window took so long. Small windows cost less than
+    /// `FIXED` says, so they must not make the next large one look faster.
     pub fn ran(&mut self, rows: usize, layers: usize, seconds: f64) {
-        self.rows.add(seconds / ((rows + FIXED) * layers) as f64);
+        let row = seconds / ((rows + FIXED) * layers) as f64;
+        if 2 * rows >= super::WINDOW || row > self.rows.most().unwrap_or(ROW) {
+            self.rows.add(row);
+        }
     }
 
     /// Part of a prompt was read, while others were being answered or not.
