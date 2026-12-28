@@ -409,6 +409,14 @@ pub(crate) fn prepare(gguf: GgufFile) -> mlx_native::Result<GgufFile> {
 /// input to match. The tensors look ordinary, so without this check the model
 /// would load and compute something else.
 pub(crate) fn plain_weights(gguf: &GgufFile) -> mlx_native::Result<()> {
+    // Tarkh's name for it. Bits say which expert matrices are rotated.
+    let arch = gguf.metadata_string("general.architecture").unwrap_or_default();
+    let mark = format!("{arch}.hadamard.moe_mask");
+    if gguf.metadata(&mark).and_then(|value| value.as_u32()).is_some_and(|mask| mask != 0) {
+        return Err(mlx_native::MlxError::InvalidArgument(format!(
+            "the weights are stored rotated for the publisher's own app ({mark}), and hf2q cannot undo that yet; use another file of this model"
+        )));
+    }
     if gguf.metadata("prism.hadamard.version").is_none() {
         return Ok(());
     }
