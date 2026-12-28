@@ -15,18 +15,30 @@ const KEYS: usize = 32;
 
 const SHADER: &str = include_str!("wide.metal");
 
-/// Local, global from token 0 on, and global after a history. First those for
-/// F32 projections, then those for BF16.
-const ATTENTION: [[&str; 3]; 2] = [
+/// Rows from which on the SIMD groups of global attention may wait for each
+/// other. The bits are the same.
+const WAITING: usize = 1024;
+
+/// Under load a 49K prompt takes 35 % less time in global attention with these
+/// waits on an M5 Max (40 GPU cores), but 6 % more on an M5 Ultra (80).
+fn few_cores() -> bool {
+    crate::core::gpu_cores::count().is_some_and(|cores| cores < 60)
+}
+
+/// Local, global from token 0 on, global after a history, and the same with
+/// waits. First those for F32 projections, then those for BF16.
+const ATTENTION: [[&str; 4]; 2] = [
     [
         "inkling_tile_local",
         "inkling_tile_global_first",
         "inkling_tile_global",
+        "inkling_tile_global_wait",
     ],
     [
         "inkling_tile_local_b",
         "inkling_tile_global_first_b",
         "inkling_tile_global_b",
+        "inkling_tile_global_wait_b",
     ],
 ];
 const APPEND: &str = "inkling_tile_append";
@@ -258,7 +270,7 @@ pub(super) fn attention(
             let groups = [end.next_multiple_of(KEYS) - start, 1];
             encode(e, r, d, APPEND, &history, &planes, groups, 256)?;
             e.memory_barrier();
-            name = names[2];
+            name = names[if rows >= WAITING && few_cores() { 3 } else { 2 }];
         }
     }
     encode(e, r, d, name, &history, &buffers, groups, 128)?;
