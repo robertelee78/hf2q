@@ -1,6 +1,6 @@
 use super::super::{
     files::{Descriptor, Files, Gguf, Stored},
-    layout::{self, ExpertBank, Matrix, EXPERTS, VOCAB},
+    layout::{self, ExpertBank, Matrix, VOCAB},
 };
 use super::*;
 use crate::quantize::ggml_quants::q3_k;
@@ -63,6 +63,7 @@ pub(super) struct Bank {
     pub stride: usize,
     pub rows: usize,
     pub width: usize,
+    pub count: usize,
 }
 
 pub(super) struct Block {
@@ -100,6 +101,8 @@ fn run_type(m: &Matrix) -> GgmlType {
         first.ty,
         BF16 | Q4_0 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | IQ4_NL | IQ4_XS
     );
+    // A single row's kernel reads two blocks of Q5_0 at a time.
+    let native = native && (first.ty != Q5_0 || m.width % 64 == 0);
     if native && m.parts.iter().all(|(_, s, _)| s.ty == first.ty && s.plain()) {
         first.ty
     } else {
@@ -209,10 +212,11 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
             stride: b.stride * row,
             rows: b.rows,
             width,
+            count: b.count,
         });
     }
     let each = b.rows * width;
-    let mut data = device.alloc_buffer(EXPERTS * each * 2, DType::BF16, vec![EXPERTS * each])?;
+    let mut data = device.alloc_buffer(b.count * each * 2, DType::BF16, vec![b.count * each])?;
     for (i, out) in data
         .as_logical_mut_slice::<bf16>()?
         .chunks_mut(each)
@@ -226,6 +230,7 @@ fn bank(file: &Gguf, device: &MlxDevice, b: &ExpertBank) -> Result<Bank> {
         stride: each * 2,
         rows: b.rows,
         width,
+        count: b.count,
     })
 }
 
@@ -284,9 +289,9 @@ fn measure(files: &Files) -> Result<(usize, usize)> {
                 continue;
             }
             sizes.push(if runs(b) {
-                EXPERTS * b.stride * b.stored.row_bytes
+                b.count * b.stride * b.stored.row_bytes
             } else {
-                EXPERTS * b.rows * b.stored.width * 2
+                b.count * b.rows * b.stored.width * 2
             });
         }
     }

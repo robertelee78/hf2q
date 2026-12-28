@@ -613,10 +613,12 @@ pub(crate) fn describe(files: &Files) -> String {
         .iter()
         .map(|(ty, bytes)| format!("{ty} {}", gib(*bytes)))
         .collect();
+    let down = files.text().tensor_info("blk.0.ffn_down_exps.weight");
+    let experts = down.map_or(0, |info| info.shape.iter().product::<usize>() / (2048 * 512));
     let from = crate::inference::gguf_storage::joined_table(files.text())
         .map_or(String::new(), |path| format!(", in {}", path.display()));
     format!(
-        "Architecture: {QWEN4} (Qwen4-35B-A3B: 40 layers, 256 experts)\n\
+        "Architecture: {QWEN4} (Qwen4-35B-A3B: 40 layers, {experts} experts)\n\
          Files: {} text GGUF, {} tensors\n\
          Weights: {}\n\
          N-gram table: {table}{from}, read from SSD as needed",
