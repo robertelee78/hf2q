@@ -35,16 +35,31 @@ pub(super) enum Storage {
 /// Windows with fewer rows find their pages quickly enough themselves.
 const LARGE: usize = 1024;
 
-/// Brings the whole table into the file cache. Reading it from front to back
-/// takes less time than the scattered pages of one large window. The system
-/// takes the pages back when it needs the memory.
+/// Brings the whole table into the file cache while the GPU works, and pauses
+/// while a window waits for its own rows: a slow disk has no time for both.
+/// The system takes the pages back when it needs the memory.
 #[derive(Default)]
 pub(super) struct Ahead {
     running: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    waits: Arc<AtomicBool>,
+}
+
+/// A window waits for its rows until this is dropped.
+struct Waits(Arc<AtomicBool>);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Ahead {
+    fn pause(&self) -> Waits {
+        self.waits.store(true, Ordering::Release);
+        Waits(self.waits.clone())
+    }
+
     fn start(&mut self, source: &Descriptor, map: &[u8]) {
         if self.running.as_ref().is_some_and(|t| !t.is_finished()) || cached(map) {
             return;
@@ -54,12 +69,16 @@ impl Ahead {
         if room < map.len() as u64 {
             return;
         }
-        let (table, rows, stop) = (source.table.clone(), source.rows, self.stop.clone());
+        let (table, rows) = (source.table.clone(), source.rows);
+        let (stop, waits) = (self.stop.clone(), self.waits.clone());
         let read = move || {
             let step = BLOCK / table.row_bytes;
             let mut raw = vec![0; step * table.row_bytes];
             for row in (0..rows).step_by(step) {
                 let n = step.min(rows - row) * table.row_bytes;
+                while waits.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
                 // A window that needs these rows reports the error.
                 if stop.load(Ordering::Acquire) || table.read(row, &mut raw[..n]).is_err() {
                     break;
@@ -300,6 +319,7 @@ impl Storage {
             Self::SsdPrefetch(pool, map, ahead) => {
                 let table = &source.table;
                 let map = &map[..];
+                let _waits = ahead.pause();
                 // The first windows of a start are large enough, too.
                 if rows.len() >= LARGE {
                     ahead.start(source, map);
