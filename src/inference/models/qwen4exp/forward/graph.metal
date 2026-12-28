@@ -269,6 +269,7 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
 // 2+3, then pairs of pairs; the same tree is kept here, its first half inside
 // the lane. The eight SIMD groups share what STEPS steps need and read it for
 // the next ones while the present ones run, so that no step waits for memory.
+// "qkv" comes from q4_conv_wide: queries and keys are normalized already.
 #define LOOP _Pragma("clang loop unroll(full)")
 kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *qkv [[buffer(1)]],
                          device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
@@ -287,11 +288,8 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *q
             const uint r = sg + o * GROUPS;
             if (t0 + r >= p.rows) continue;
             const uint at = (t0 + r) * 8192 + (head % 16) * 128 + lane * 4;
-            float4 q = float4(qkv[at], qkv[at + 1], qkv[at + 2], qkv[at + 3]);
-            float4 k = float4(qkv[at + 2048], qkv[at + 2049], qkv[at + 2050], qkv[at + 2051]);
-            float2 m = rsqrt(simd_sum(float2(dot(q, q), dot(k, k))) + 1e-6f);
-            nq[o] = q * (m.x * 0.08838834764831845f);
-            nk[o] = k * m.y;
+            nq[o] = float4(qkv[at], qkv[at + 1], qkv[at + 2], qkv[at + 3]);
+            nk[o] = float4(qkv[at + 2048], qkv[at + 2049], qkv[at + 2050], qkv[at + 2051]);
             nv[o] = qkv[(t0 + r) * 8192 + 4096 + head * 128 + g.x * 32 + lane];
             nd[o] = decay[(t0 + r) * 32 + head];
             nb[o] = beta[(t0 + r) * 32 + head];
@@ -355,6 +353,38 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *q
     }
     for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j)
         state[(head * 128 + (seg * 4 + j) * 4 + i) * 128 + col] = s[i][j];
+}
+
+// q4_conv for a span that q4_scan_wide reads. Queries and keys are normalized here,
+// once, and not by each of the eight threadgroups that read them. One threadgroup
+// has a row, and a SIMD group 128 columns at a time: one head. The bits are those
+// of q4_scan.
+kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
+                    device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
+                    device float *tails [[buffer(4)]], device float *out [[buffer(5)]],
+                    uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    const int t = int(row);
+    const bool last = row + 1 == p.rows;
+    for (uint part = sg; part < 64; part += 8) {
+        float4 y;
+        LOOP for (uint j = 0; j < 4; ++j) {
+            const uint c = part * 128 + lane * 4 + j;
+            float sum = 0, v[4];
+            LOOP for (int k = 0; k < 4; ++k) {
+                const int r = t - 3 + k;
+                v[k] = r >= 0 ? x[r * 12288 + c] : p.b ? history[c * 4 + 4 + r] : 0.0f;
+                sum += v[k] * w[c * 4 + k];
+            }
+            y[j] = silu(sum);
+            if (last) for (uint k = 0; k < 4; ++k) tails[c * 4 + k] = v[k];
+        }
+        if (part < 32) {
+            const float m = rsqrt(simd_sum(dot(y, y)) + 1e-6f);
+            y *= part < 16 ? m * 0.08838834764831845f : m;
+        }
+        *reinterpret_cast<device float4 *>(out + row * 8192 + part * 128 + lane * 4) = y;
+    }
 }
 
 // Below every score. The compiler may assume that nothing is infinite, and
@@ -638,31 +668,66 @@ kernel void q4_attend(constant Params &p [[buffer(0)]], device const float *q [[
 
 // The blocks that four rows attend to, ascending, after their number. Bit
 // 28 + r: row r of the four sees the block. a: committed rows. b: use the
-// selection.
+// selection. One SIMD group has a tile: each lane merges the four lists from one
+// place in the list of the first row to the place where the next lane starts.
 kernel void q4_tiles(constant Params &p [[buffer(0)]], device const uint *picks [[buffer(1)]],
-                     device uint *list [[buffer(2)]], uint g [[thread_position_in_grid]]) {
-    uint n[4], size[4], open[4];
-    for (uint r = 0; r < 4; ++r) {
-        uint count = g * 4 + r < p.rows ? p.a + g * 4 + r + 1 : 0;
-        n[r] = 0;
-        size[r] = p.b ? min(count / 4, 512u) : count / 4;
-        open[r] = count % 4 ? count / 4 : 0xffffffffu;
-    }
+                     device uint *list [[buffer(2)]], uint g [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint NONE = 0xffffffffu;
     device uint *out = list + g * 2056;
-    uint total = 0;
-    while (true) {
-        uint head[4], next = 0xffffffffu;
-        for (uint r = 0; r < 4; ++r) {
-            head[r] = n[r] < size[r] ? (p.b ? picks[(g * 4 + r) * 512 + n[r]] : n[r])
-                                     : n[r] == size[r] ? open[r] : 0xffffffffu;
-            next = min(next, head[r]);
-        }
-        if (next == 0xffffffffu) break;
-        uint who = 0;
-        for (uint r = 0; r < 4; ++r) if (head[r] == next) { who |= 1u << r; ++n[r]; }
-        out[++total] = next | who << 28;
+    auto block = [&](uint r, uint i) { return p.b ? picks[(g * 4 + r) * 512 + i] : i; };
+    uint size[4], open[4], first[4], end[4];
+    for (uint r = 0; r < 4; ++r) {
+        const uint count = g * 4 + r < p.rows ? p.a + g * 4 + r + 1 : 0;
+        size[r] = p.b ? min(count / 4, 512u) : count / 4;
+        open[r] = count % 4 ? count / 4 : NONE;
     }
-    out[0] = total;
+    // Without a list in the first row the first lane does everything.
+    const uint from = lane == 0 || size[0] == 0 ? 0 : block(0, lane * size[0] / 32);
+    const uint next = simd_shuffle_down(from, 1);
+    const uint to = size[0] == 0 ? (lane == 0 ? NONE : 0) : lane == 31 ? NONE : next;
+    auto place = [&](uint r, uint value) {
+        uint a = 0, b = size[r];
+        while (a < b) {
+            const uint m = (a + b) / 2;
+            if (block(r, m) < value) a = m + 1; else b = m;
+        }
+        return a;
+    };
+    for (uint r = 0; r < 4; ++r) {
+        first[r] = place(r, from);
+        end[r] = to == NONE ? size[r] : place(r, to);
+        // The open block comes after all others.
+        if (to != NONE) open[r] = NONE;
+    }
+    // Count, then write.
+    uint at = 1;
+    for (uint pass = 0; pass < 2; ++pass) {
+        uint i[4], head[4], found = 0;
+        for (uint r = 0; r < 4; ++r) {
+            i[r] = first[r];
+            head[r] = i[r] < end[r] ? block(r, i[r]) : open[r];
+        }
+        while (from < to) {
+            const uint least = min(min(head[0], head[1]), min(head[2], head[3]));
+            if (least == NONE) break;
+            uint who = 0;
+            for (uint r = 0; r < 4; ++r) if (head[r] == least) {
+                who |= 1u << r;
+                if (i[r] < end[r]) {
+                    ++i[r];
+                    head[r] = i[r] < end[r] ? block(r, i[r]) : open[r];
+                } else head[r] = NONE;
+            }
+            if (pass) out[at + found] = least | who << 28;
+            ++found;
+        }
+        if (pass == 0) {
+            at += simd_prefix_exclusive_sum(found);
+            const uint all = simd_sum(found);
+            if (lane == 0) out[0] = all;
+        }
+    }
 }
 
 // The same for long windows: one threadgroup answers the eight query heads

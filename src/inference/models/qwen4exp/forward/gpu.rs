@@ -22,6 +22,7 @@ use mlx_native::{
 const SOURCE: &str = include_str!("graph.metal");
 const TENSOR: &str = include_str!("tensor.metal");
 const STEPS: &str = include_str!("step.metal");
+pub(super) const EXPERTS: &str = include_str!("experts.metal");
 /// Up to this many rows a product treats each row by itself, so a verified
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
@@ -35,8 +36,9 @@ pub(super) enum Size {
 
 pub(super) struct Gpu<'d> {
     pub device: &'d MlxDevice,
-    registry: KernelRegistry,
+    pub(super) registry: KernelRegistry,
     blocks: Option<IdMmScratch>,
+    pub(super) lists: Option<super::experts::Lists>,
     dense: Option<DenseMatmulIdScratch>,
     /// The GPU has matrix units.
     pub tensor: bool,
@@ -98,6 +100,7 @@ impl<'d> Gpu<'d> {
             device,
             registry,
             blocks: None,
+            lists: None,
             dense: None,
             tensor,
             joined,
@@ -141,8 +144,8 @@ fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
 /// Command buffers in submission order. All of them end before the pass
 /// does, also after an error: their scratch belongs to the graph.
 pub(super) struct Pass<'g, 'd> {
-    gpu: &'g mut Gpu<'d>,
-    encoder: CommandEncoder,
+    pub(super) gpu: &'g mut Gpu<'d>,
+    pub(super) encoder: CommandEncoder,
     sent: Vec<CommandEncoder>,
     /// Whether products may read F16 rows, see "halves".
     pub f16: bool,

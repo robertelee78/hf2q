@@ -179,7 +179,7 @@ kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *qc [[
                             device half *q2 [[buffer(3)]], device half *k [[buffer(4)]], device half *kc [[buffer(5)]],
                             device half *kr [[buffer(6)]], device float *scores [[buffer(7)]],
                             uint2 g [[threadgroup_position_in_grid]]) {
-    constexpr int M = 64, N = 64;
+    constexpr int M = 64, N = 32;
     const uint block = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - block), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;

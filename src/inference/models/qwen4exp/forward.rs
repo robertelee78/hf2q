@@ -4,6 +4,7 @@
 //! other, and only the rows up to the first difference are kept.
 mod block;
 mod budget;
+mod experts;
 mod gpu;
 mod load;
 mod steer;

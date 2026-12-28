@@ -582,8 +582,9 @@ impl Run<'_, '_, '_> {
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
             let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
+            let wide = self.wide(span.rows);
             self.pass.run(
-                "q4_conv",
+                if wide { "q4_conv_wide" } else { "q4_conv" },
                 [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
                 &[
                     (1, &s.b["wide"], span.start * 12288),
@@ -592,7 +593,7 @@ impl Run<'_, '_, '_> {
                     (4, tails, at),
                     (5, qkv, span.start * 8192),
                 ],
-                Size::Threads(8192, span.rows, 256),
+                if wide { Size::Groups(span.rows, 1, 256) } else { Size::Threads(8192, span.rows, 256) },
             )?;
         }
         self.pass.run(
@@ -637,6 +638,12 @@ impl Run<'_, '_, '_> {
         }
     }
 
+    /// Whether "q4_conv_wide" and "q4_scan_wide" read so many rows of a span.
+    /// Written for the GPUs that have matrix units; no other was measured.
+    fn wide(&self, rows: usize) -> bool {
+        self.pass.tensor() && rows > SMALL
+    }
+
     fn scan(
         &mut self,
         layer: usize,
@@ -647,8 +654,7 @@ impl Run<'_, '_, '_> {
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
-        // Written for the GPUs that have matrix units; no other was measured.
-        let wide = self.pass.tensor() && rows > SMALL;
+        let wide = self.wide(rows);
         self.pass.run(
             if wide { "q4_scan_wide" } else { "q4_scan" },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
@@ -777,7 +783,7 @@ impl Run<'_, '_, '_> {
                                 (6, parts, 2 * n),
                                 (7, sheet, 0),
                             ],
-                            Size::Groups(width.div_ceil(64), rows.div_ceil(64), 128),
+                            Size::Groups(width.div_ceil(64), rows.div_ceil(32), 128),
                         )?;
                     } else {
                         self.pass.run(
@@ -813,7 +819,7 @@ impl Run<'_, '_, '_> {
                     "q4_tiles",
                     [span.rows, span.prefix, selected, 0],
                     &[(1, &s.b["picks"], span.start * 512), (2, &s.b["tiles"], (span.start / 4 + span.lane) * TILE)],
-                    Size::Threads(tiles, 1, 1),
+                    Size::Groups(tiles, 1, 32),
                 )?;
                 self.pass.barrier();
                 self.pass.run(
@@ -937,7 +943,11 @@ impl Run<'_, '_, '_> {
             GgmlType::Q6_K => Some("q4_down_sum_q6k"),
             _ => None,
         };
-        if let Some(name) = joined {
+        let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
+        if tiles {
+            let bufs = [b("halves"), b("ids"), halves, b("broken")];
+            self.pass.gate_up_tiles([gate, up], bufs, rows)?;
+        } else if let Some(name) = joined {
             self.pass.run(
                 name,
                 [rows, gate.stride, 0, 0],
@@ -988,7 +998,9 @@ impl Run<'_, '_, '_> {
                 Size::Groups(1024, rows, 64),
             );
         }
-        if half {
+        if tiles {
+            self.pass.down_tiles(down, halves, b("routed"), rows)?;
+        } else if half {
             self.pass.experts_half(&[(down, b("routed"))], halves, b("ids"), rows, [true; 2])?;
         } else {
             self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
