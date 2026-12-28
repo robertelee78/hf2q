@@ -403,7 +403,8 @@ passages of 2,048 tokens of code and documentation:
 `q4_k_m` is the smallest. For less loss in this test take `nvfp4`: `q8_0` is
 10 GB larger and nearly identical in it, because most experts have only 4 bits in
 the source. The sizes are for the files; serving also needs memory for the
-conversations.
+conversations. `hf2q convert` makes these three types of Inkling for now; files
+that others publish in other types load as well.
 
 `hf2q convert` says which tensors it kept. The vision projector goes to
 `NAME-mmproj.gguf` beside the model, with every source value kept, and is found
