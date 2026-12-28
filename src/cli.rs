@@ -513,8 +513,9 @@ pub struct ConvertCliArgs {
     #[arg(conflicts_with = "repo")]
     pub hf_dir: Option<PathBuf>,
 
-    /// Check a local HF directory against an exact experimental catalog.
-    /// Requires HF2Q_UNSAFE_EXPERIMENTS=1. Headers only; writes no files.
+    /// Check a local HF directory against the exact catalog of a model family:
+    /// qwen4exp or, with HF2Q_UNSAFE_EXPERIMENTS=1, inkling2_loop. Headers
+    /// only; writes no files.
     #[arg(
         long,
         value_name = "GGUF_ARCH",
@@ -982,8 +983,9 @@ pub struct InfoArgs {
     pub model: PathBuf,
 
     /// Validate a local HF directory, GGUF or .hf2q.json bundle against an
-    /// exact experimental catalog instead of previewing serving. Bundle
-    /// verification reads payloads. Requires HF2Q_UNSAFE_EXPERIMENTS=1.
+    /// exact catalog instead of previewing serving: qwen4exp or, with
+    /// HF2Q_UNSAFE_EXPERIMENTS=1, inkling2_loop. Bundle verification reads
+    /// payloads.
     #[arg(
         long,
         value_name = "GGUF_ARCH",

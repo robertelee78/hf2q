@@ -1,4 +1,4 @@
-//! Qwen4 experimental family.
+//! Qwen4 family.
 
 pub mod cache;
 pub(crate) mod files;
