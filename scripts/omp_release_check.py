@@ -2,7 +2,7 @@
 """Work with omp on a local model as a user does, and list what went wrong for the user.
 
 omp_release_check.py MODEL OUT_DIR [--short] [--port N] [--mlx-serve] [SERVE OPTIONS, such as --glp]
-Set OMP_BIN and HF2Q_BIN. omp has its own tools and the settings of https://hf2q.us/omp.sh. One agent
+Set OMP_BIN and HF2Q_BIN. omp has its own tools and the provider of docs/getting-started.md. One agent
 changes a small Rust project: tests, follow-ups, a picture if the server takes pictures, Esc in the middle
 of an answer, a new wish. Then four agents do so at once, each in its own project; then the server and omp
 restart and the first conversation goes on. --short is the first agent only.
@@ -87,23 +87,11 @@ class Server:
             raise SystemExit(f'stuck while {doing}: nothing happened for {STUCK} seconds')
 
 
-def omp_settings(server):
-    """The two files that https://hf2q.us/omp.sh writes for the loaded model."""
-    row, window = server.model, server.model.get('context_length') or 131072
-    name, roles = 'hf2q/' + row['id'], 'default smol slow plan task advisor commit vision memory tiny widget judge'
-    compat = {'supportsDeveloperRole': False, 'supportsStore': False, 'supportsReasoningEffort': True,
-              'maxTokensField': 'max_tokens', 'thinkingFormat': 'openai', 'reasoningDisableMode': 'none-effort',
-              'extraBody': {'response_format': {'type': 'text'}}}
-    model = {'id': row['id'], 'name': 'Local hf2q', 'supportsTools': True, 'reasoning': True, 'compat': compat,
-             'input': [kind for kind in row.get('input_modalities') or ['text'] if kind in ('text', 'image')],
-             'thinking': {'mode': 'effort', 'efforts': ['low', 'medium', 'high', 'xhigh']},
-             'contextWindow': window, 'maxTokens': min(32768, window // 2),
-             'cost': dict.fromkeys(('input', 'output', 'cacheRead', 'cacheWrite'), 0)}
-    provider = {'baseUrl': f'http://127.0.0.1:{server.port}/v1', 'auth': 'none', 'api': 'openai-completions', 'models': [model]}
-    return {'models.yml': {'providers': {'hf2q': provider}}, 'config.yml': {
-        'modelRoles': dict.fromkeys(roles.split(), name), 'enabledModels': [name], 'defaultThinkingLevel': 'medium',
-        'providers': {'maxInFlightRequests': {'hf2q': 4}}, 'task': {'maxConcurrency': 4, 'maxRecursionDepth': 1},
-        'retry': {'modelFallback': False}, 'startup': {'quiet': True}}}
+def omp_settings(port):
+    """The provider that docs/getting-started.md tells the user to add to models.yml."""
+    return {'providers': {'hf2q': {
+        'baseUrl': f'http://127.0.0.1:{port}/v1', 'api': 'openai-completions', 'auth': 'none',
+        'discovery': {'type': 'openai-models-list'}, 'compat': {'extraBody': {'response_format': {'type': 'text'}}}}}}
 
 
 class Agent:
@@ -124,12 +112,12 @@ class Agent:
 
     def open(self, server, *options):
         self.server, self.lines = server, queue.Queue()
-        for name, value in omp_settings(server).items():
-            (self.root / 'agent' / name).write_text(json.dumps(value))
+        (self.root / 'agent/models.yml').write_text(json.dumps(omp_settings(server.port)))
         self.box = ['/usr/bin/sandbox-exec', '-p', sandbox_policy(self.root, self.omp, self.env, server.port)]
         self.process = subprocess.Popen(
-            [*self.box, str(self.omp), '--mode', 'rpc', '--no-ui', '--auto-approve', '--session-dir', str(self.root / 'sessions'),
-             *options], cwd=self.folder, env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            [*self.box, str(self.omp), '--mode', 'rpc', '--no-ui', '--auto-approve', '--model', 'hf2q/' + server.model['id'],
+             '--session-dir', str(self.root / 'sessions'), *options],
+            cwd=self.folder, env=self.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=(self.out / f'{self.name}.stderr').open('a'), start_new_session=True)
         threading.Thread(target=self.listen, args=(self.process.stdout, self.lines), daemon=True).start()
         self.until('start', ('ready',))
