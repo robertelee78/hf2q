@@ -160,7 +160,9 @@ impl ArtifactCatalogCoordinator {
         }
         let mut candidates = Vec::with_capacity(catalog.artifacts.len());
         for artifact in catalog.artifacts {
-            if crate::input::hf_download::gguf_set::split_name(&artifact.filename).is_some() {
+            if !artifact.selectable
+                && crate::input::hf_download::gguf_set::split_name(&artifact.filename).is_some()
+            {
                 continue;
             }
             let candidate_id = if artifact.selectable {
