@@ -58,8 +58,10 @@ impl Recent {
 pub struct Pace {
     pieces: Recent,
     answers: Recent,
-    /// Seconds for one row in one layer, for windows that are read in parts.
-    rows: Recent,
+    /// Seconds for one row in one layer, for windows that are read in parts:
+    /// small and large ones. Small ones cost less than `FIXED` says, so they
+    /// must not make the next large one look faster.
+    rows: [Recent; 2],
     /// Seconds for the answers after the last piece, and their windows so far.
     owed: f64,
     answered: usize,
@@ -80,17 +82,17 @@ impl Pace {
     /// How many of the `left` layers of a window to run at once, so that the
     /// answers wait equally long, and not too long, for each part.
     pub fn layers(&self, rows: usize, left: usize) -> usize {
-        let all = self.rows.most().unwrap_or(ROW) * ((rows + FIXED) * left) as f64;
+        let known = |large: bool| self.rows[usize::from(large)].most();
+        let large = 2 * rows >= super::WINDOW;
+        let row = known(large).unwrap_or_else(|| known(!large).unwrap_or(ROW).max(ROW));
+        let all = row * ((rows + FIXED) * left) as f64;
         left.div_ceil((all / PAUSE).ceil().max(1.0) as usize)
     }
 
-    /// So many layers of a window took so long. Small windows cost less than
-    /// `FIXED` says, so they must not make the next large one look faster.
+    /// So many layers of a window took so long.
     pub fn ran(&mut self, rows: usize, layers: usize, seconds: f64) {
-        let row = seconds / ((rows + FIXED) * layers) as f64;
-        if 2 * rows >= super::WINDOW || row > self.rows.most().unwrap_or(ROW) {
-            self.rows.add(row);
-        }
+        let large = usize::from(2 * rows >= super::WINDOW);
+        self.rows[large].add(seconds / ((rows + FIXED) * layers) as f64);
     }
 
     /// Part of a prompt was read, while others were being answered or not.
