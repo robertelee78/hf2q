@@ -27,7 +27,7 @@ use crate::core::{
 };
 use crate::inference::{
     models::deepseek4::{
-        cache::flash1017::{prefix::Execution, storage::Plan},
+        cache::flash1017::{prefix::Execution, storage::{points, Plan}},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
         residency::{added_bytes, replaced},
@@ -38,6 +38,7 @@ use crate::inference::{
 };
 
 const PROFILE: &str = Deepseek41Profile::Lossless.name();
+const ALL_POINTS: u64 = points::BUDGET as u64;
 const PROFILE_KEY: &str = "hf2q.quantization.profile";
 
 pub(super) struct Companion {
@@ -54,8 +55,8 @@ pub(crate) struct Prepared {
     pub(super) vision: Option<Projector>,
     /// Why a model that takes images runs without them.
     pub(crate) images_off: Option<String>,
-    /// Memory allows restore points beside this shape.
-    pub(super) points: bool,
+    /// Bytes for restore points beside this shape.
+    pub(super) points: u64,
     pub cfg: Deepseek4Config,
     pub context: u32,
     pub cache_bytes: u64,
@@ -97,7 +98,7 @@ struct Shape {
     draft: bool,
     stored_dense: bool,
     /// Restore points for changed prompts. Given up before anything else.
-    points: bool,
+    points: u64,
     /// Read long prompts in pieces of up to 8192 tokens.
     wide: bool,
 }
@@ -176,7 +177,7 @@ impl Prepared {
                         !wide || self.wide(context) && (slots == 4 || context == asked)
                     };
                     for &context in contexts().filter(fits) {
-                        for points in [true, false] {
+                        for points in [ALL_POINTS, 0] {
                             shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
                         }
                     }
@@ -187,6 +188,7 @@ impl Prepared {
         for context in short {
             for &(draft, stored_dense) in &modes {
                 for (points, wide) in self.extras(context) {
+                    let points = if points { ALL_POINTS } else { 0 };
                     shapes.push(Shape { context, slots, draft, stored_dense, points, wide });
                 }
             }
@@ -273,9 +275,10 @@ impl Prepared {
             let mut seeing = None;
             // Images come before restore points and wide reading when not all fit.
             for (points, wide) in self.extras(shape.context) {
-                if (points && !shape.points) || (wide && !shape.wide) {
+                if (points && shape.points == 0) || (wide && !shape.wide) {
                     continue;
                 }
+                let points = if points { ALL_POINTS } else { 0 };
                 let plan = self.plan(gguf, Shape { points, wide, ..shape }, glp)?;
                 let weights = plan.weight_commitment_bytes()?;
                 if want.pool_budget.is_none_or(|budget| weights <= budget) && admit(&plan).is_ok() {
@@ -291,6 +294,15 @@ impl Prepared {
                     "the projector does not fit in memory beside this model; images need up to {:.1} GiB more free memory",
                     bytes as f64 / (1u64 << 30) as f64
                 ));
+            }
+        }
+        let served = self.routes.execution.value == Execution::Served;
+        if served && shape.points == 0 && refused.is_none() {
+            // Enough for the start that conversations have in common.
+            let few = Shape { points: points::FEW as u64, ..shape };
+            let smaller = self.plan(gguf, few, glp)?;
+            if admit(&smaller).is_ok() {
+                (shape, plan) = (few, smaller);
             }
         }
         self.context = shape.context;
@@ -309,6 +321,9 @@ impl Prepared {
         }
         if self.wide(shape.context) && !shape.wide {
             lowered.push("slower reading of long prompts".to_owned());
+        }
+        if served && shape.points == 0 {
+            lowered.push("no shared start between conversations".to_owned());
         }
         let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
             let limit = limit.0;
@@ -406,12 +421,9 @@ impl Prepared {
             );
             plan.include_dspark(self.cache_bytes_at(shape)?, draft.bytes, self.cfg.hidden_size)?;
         }
-        if shape.points {
-            // Restore points and saved openings live outside every slot.
-            use crate::inference::models::deepseek4::cache::flash1017::storage::points::BUDGET;
-            plan.runtime_reserve_bytes = plan.runtime_reserve_bytes.checked_add(BUDGET as u64)
-                .context("restore point reserve overflow")?;
-        }
+        // Restore points and saved openings live outside every slot.
+        plan.runtime_reserve_bytes = plan.runtime_reserve_bytes.checked_add(shape.points)
+            .context("restore point reserve overflow")?;
         if let Some(policy) = glp {
             let rows = plan.envelope.prefill_rows.min(u64::from(shape.context));
             crate::inference::glp::flash1017::plan(policy, &mut plan, rows, shape.slots)?;
@@ -527,7 +539,7 @@ pub(super) fn inspect(
         gpu,
         vision,
         images_off,
-        points: false,
+        points: 0,
         draft,
     })
 }
