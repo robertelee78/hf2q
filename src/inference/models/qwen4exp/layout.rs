@@ -10,7 +10,7 @@
 //! converter keeps the parts when a source cannot be joined.
 use super::files::{Files, Gguf, Stored};
 use crate::input::config_parser::qwen4::{self, Layer, LAYERS, PLE_LAYER};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 pub(super) const OUTER_NORM: &str = "hc_attn_norm.weight";
 pub(super) const VOCAB: usize = crate::core::qwen4_encoding::VOCAB as usize;
