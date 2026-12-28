@@ -14,6 +14,7 @@ struct InkTile {
     uint start, rows, capacity, skip;
 };
 constant int ITA_Q = 16, ITA_C = 32, ITA_D = 128, ITA_W = 1024;
+constant int ITA_APART = 32 * ITA_C; // keys between two waits
 constant float ITA_NEVER = -FLT_MAX; // below every BF16 score, so its weight is zero
 #define ITA_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
@@ -141,14 +142,24 @@ inline ita_span ita_ring_span(const int start, const int low) {
     return {blocks - gap, wrapped > 0 ? 0 : at, wrapped > 0 ? wrapped : gap};
 }
 
+// Which blocks of the tile's own keys the rows from `first` to `last` see.
+inline ita_span ita_own_span(const int first, const int last) {
+    const int before = max(first - ITA_W + 1, 0) / ITA_C;
+    return {last / ITA_C + 1 - before, 0, before};
+}
+
 // All buffers of rows but sink and gate are allocated in whole blocks: a last
 // partial block reads finite padding, which the position mask gives weight zero. A rollback
 // zeroes what it leaves behind the end of the history for that reason.
-template <bool GLOBAL, bool FIRST, typename T>
+// WAIT: the four SIMD groups of a threadgroup, whose rows start at `group`, wait for each
+// other now and then, so that they read a block of keys while it is still in the cache.
+// They do so only for blocks that all of them read in the same loop, and not at all if
+// one of them has no rows.
+template <bool GLOBAL, bool FIRST, bool WAIT, typename T>
 METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const bfloat *rel,
         device const bfloat *table, device const T *sink, device const T *gate,
         device bfloat *prior_k, device bfloat *prior_v, device bfloat *k, device bfloat *v,
-        device T *out, const int head, const int first, const ushort lane) {
+        device T *out, const int head, const int first, const int group, const ushort lane) {
     const int count = p.rows, start = p.start;
     if (first >= count) return;
     ita_dots dots;
@@ -175,6 +186,7 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
     }
 
     const int kv = (head / 3) * ITA_D;
+    const bool four = WAIT && group + 3 * ITA_Q < count;
     const int low = start + first, high = start + min(first + ITA_Q, count) - 1;
     if (GLOBAL) {
         // The tile's own keys lie behind the history (inkling_tile_append), so one
@@ -182,11 +194,16 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
         // no bias. The first tile of a text has few of them, and its kernel is
         // faster without a loop for them.
         const int far = FIRST ? 0 : max(low - ITA_W + 1, 0) / ITA_C * ITA_C;
+        const int all_far = start + group - ITA_W + 1 - ITA_C, last = start + group + ITA_Q - 1;
         int at = 0;
-        if (!FIRST) for (; at < far; at += ITA_C)
+        if (!FIRST) for (; at < far; at += ITA_C) {
+            if (four && at <= all_far && at % ITA_APART == 0) threadgroup_barrier(mem_flags::mem_none);
             ita_step<true, GLOBAL>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv,
                 table, {at, at, 0, false, true}, start, lane);
+        }
         for (; at <= high; at += ITA_C) {
+            // After a history, waits for the few near keys cost more than they give.
+            if (FIRST && four && at <= last && at % ITA_APART == 0) threadgroup_barrier(mem_flags::mem_none);
             const int base = min(at, int(p.capacity) - ITA_C);
             ita_step<false, GLOBAL>(dots, blend, query, acc, rows, prior_k + kv, prior_v + kv,
                 table, {base, at, 0, false, true}, start, lane);
@@ -197,10 +214,14 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
         // then left the tile's own keys out of 16 rows of a head.
         for (int part = 0; part < 2; ++part) {
             // The ring's slots stay in slot order; age comes from the slot.
-            const int before = max(first - ITA_W + 1, 0) / ITA_C;
-            const ita_span span = part ? ita_span{(high - start) / ITA_C + 1 - before, 0, before}
-                : ita_ring_span(start, low);
+            const ita_span span = part ? ita_own_span(first, high - start) : ita_ring_span(start, low);
+            int shared = four ? span.count : 0;
+            if (four) ITA_UNROLL (int i = 0; i < 4; ++i) {
+                const int f = group + i * ITA_Q;
+                shared = min(shared, (part ? ita_own_span(f, f + ITA_Q - 1) : ita_ring_span(start, start + f)).count);
+            }
             for (int j = 0; j < span.count; ++j) {
+                if (j < shared && j % (ITA_APART / ITA_C) == 0) threadgroup_barrier(mem_flags::mem_none);
                 const int at = (j + (j >= span.at ? span.gap : 0)) * ITA_C;
                 // Never read past the end of a history that is not whole blocks.
                 const int base = part || at + ITA_C <= int(p.capacity) ? at : int(p.capacity) - ITA_C;
@@ -226,7 +247,7 @@ METAL_FUNC void ita_attend(constant InkTile &p, device bfloat *q, device const b
 }
 
 // Four SIMD groups take 64 rows of one head.
-#define ITA_KERNEL(NAME, GLOBAL, FIRST, T)                                                         \
+#define ITA_KERNEL(NAME, GLOBAL, FIRST, WAIT, T)                                                   \
 kernel void NAME(                                                                                  \
         constant InkTile &p [[buffer(0)]],                                                         \
         device bfloat *q [[buffer(1)]], device const bfloat *rel [[buffer(2)]],                    \
@@ -237,16 +258,23 @@ kernel void NAME(                                                               
         device T *out [[buffer(10)]],                                                              \
         uint2 g [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],       \
         ushort sg [[simdgroup_index_in_threadgroup]]) {                                            \
-    ita_attend<GLOBAL, FIRST, T>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,        \
-        g.x, int(p.skip + g.y * 64) + sg * ITA_Q, lane);                                           \
+    const int first = p.skip + g.y * 64;                                                           \
+    ita_attend<GLOBAL, FIRST, WAIT, T>(p, q, rel, table, sink, gate, prior_k, prior_v, k, v, out,  \
+        g.x, first + sg * ITA_Q, first, lane);                                                     \
 }
 // Sink, gate and output are F32, or BF16 (_b) where the projections store it.
-ITA_KERNEL(inkling_tile_global, true, false, float)
-ITA_KERNEL(inkling_tile_global_first, true, true, float)
-ITA_KERNEL(inkling_tile_local, false, false, float)
-ITA_KERNEL(inkling_tile_global_b, true, false, bfloat)
-ITA_KERNEL(inkling_tile_global_first_b, true, true, bfloat)
-ITA_KERNEL(inkling_tile_local_b, false, false, bfloat)
+ITA_KERNEL(inkling_tile_global, true, false, false, float)
+ITA_KERNEL(inkling_tile_global_wait, true, false, true, float)
+ITA_KERNEL(inkling_tile_global_first, true, true, false, float)
+ITA_KERNEL(inkling_tile_global_first_wait, true, true, true, float)
+ITA_KERNEL(inkling_tile_local, false, false, false, float)
+ITA_KERNEL(inkling_tile_local_wait, false, false, true, float)
+ITA_KERNEL(inkling_tile_global_b, true, false, false, bfloat)
+ITA_KERNEL(inkling_tile_global_wait_b, true, false, true, bfloat)
+ITA_KERNEL(inkling_tile_global_first_b, true, true, false, bfloat)
+ITA_KERNEL(inkling_tile_global_first_wait_b, true, true, true, bfloat)
+ITA_KERNEL(inkling_tile_local_b, false, false, false, bfloat)
+ITA_KERNEL(inkling_tile_local_wait_b, false, false, true, bfloat)
 
 // Puts a tile's keys and values behind the history of a global visit, and zeros
 // after them to the end of the block: a zero weight does not hide a NaN.
