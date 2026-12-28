@@ -118,6 +118,7 @@ pub(super) struct Drafter {
     correction: MlxBuffer,
     best: MlxBuffer,
     tokens: Vec<MlxBuffer>,
+    chances: Vec<MlxBuffer>,
 }
 
 /// Rows of the last window that a conversation kept.
@@ -392,15 +393,17 @@ impl Drafter {
                 [VOCAB.div_ceil(1024), 1, 1],
             );
             e.memory_barrier();
-            this.run(e, Kernel::Pick, &params, &[&this.best, tokens], [1, 1, 1]);
+            let buffers = [&this.best, tokens, &this.chances[lane]];
+            this.run(e, Kernel::Pick, &params, &buffers, [1, 1, 1]);
             e.memory_barrier();
         }
         Ok(())
     }
 
-    fn take(&self, lane: usize, count: usize, tokens: &mut Vec<u32>) -> Result<()> {
-        tokens.clear();
-        tokens.extend_from_slice(&self.tokens[lane].as_slice::<u32>()?[..count]);
+    fn take(&self, lane: usize, request: &mut Request<'_, '_>) -> Result<()> {
+        let count = request.count;
+        request.tokens.extend_from_slice(&self.tokens[lane].as_slice::<u32>()?[..count]);
+        request.chances.extend_from_slice(&self.chances[lane].as_slice::<f32>()?[..count]);
         Ok(())
     }
 }
@@ -417,12 +420,15 @@ pub(crate) struct Request<'t, 'a> {
     pub(crate) anchor: u32,
     pub(crate) count: usize,
     pub(crate) tokens: &'t mut Vec<u32>,
+    /// The drafter's chance for each token, if those before it are right.
+    pub(crate) chances: Vec<f32>,
 }
 
 /// Fill each conversation's reusable proposal buffer after the commands settle.
 pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
     for request in requests.iter_mut() {
         request.tokens.clear();
+        request.chances.clear();
         if !request.target.memory.as_ref().is_some_and(|memory| memory.active) {
             request.count = 0;
         }
@@ -481,7 +487,7 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
     })?;
     for (lane, request) in requests.iter_mut().enumerate() {
         if request.count > 0 {
-            drafter.take(lane, request.count, request.tokens)?;
+            drafter.take(lane, request)?;
         }
     }
     Ok(())
@@ -498,7 +504,7 @@ pub(super) fn remember(target: &mut Target<'_>) {
     }
     let blended = bank.graph.borrow_mut().blend_unread(target.ops.device, &bank.shared);
     let tokens = &mut Vec::new();
-    let request = Request { target, anchor: 0, count: 0, tokens };
+    let request = Request { target, anchor: 0, count: 0, tokens, chances: Vec::new() };
     let requests = &mut [request];
     if let Err(error) = blended.and_then(|()| propose(requests)) {
         requests[0].target.disable_drafts(&error);

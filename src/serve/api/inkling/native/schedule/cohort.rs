@@ -2,7 +2,7 @@
 //! keeps its own sampler, pending token, delivery and rollback.
 use super::*;
 
-/// Guessed tokens that a conversation checks beside its next one.
+/// Guesses that a conversation asks for. `Pace` says how many it checks.
 fn width(writing: usize) -> usize {
     if writing == 1 {
         3
@@ -47,19 +47,24 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         }
         let lanes = jobs.len();
         let proposals = width(writing);
+        let mut checked = 0;
         for (a, execution, _) in &mut jobs {
             let count = a.draft.len().min(proposals);
             execution.target().propose(&a.draft[..count])?;
             a.draft_offered += count;
+            checked += count;
             a.draft.clear();
         }
         let (mut targets, deliveries): (Vec<_>, Vec<_>) = jobs
             .iter_mut()
             .map(|(a, execution, _)| (execution.target(), &a.job.delivery))
             .unzip();
+        let step = Instant::now();
         let outcomes = graph::step(&mut targets, &mut |i| {
             deliveries[i].cancelled() || self.stopping.load(Relaxed)
         })?;
+        let step = step.elapsed().as_secs_f64() * 1e3;
+        let mut right = 0;
         for ((mut a, execution, before), outcome) in jobs.into_iter().zip(outcomes) {
             let mut service = Service::decode(start, before, lanes);
             let row = match outcome {
@@ -74,7 +79,10 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             self.complete(a, execution, row, service)?;
         }
         for handle in group {
-            self.follow(handle)?;
+            right += self.follow(handle)?;
+        }
+        if writing == 1 {
+            self.pace.record(checked, step, 1 + right);
         }
         self.draft(group, writing)
     }
@@ -88,6 +96,8 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             lane.active.as_ref().is_some_and(|(a, _)| a.decode.is_none())
         });
         let each = if reading { 0 } else { width(writing) };
+        self.pace.drafting = None;
+        let start = Instant::now();
         let mut requests = Vec::with_capacity(group.len());
         let mut none = vec![Vec::new(); group.len()];
         let mut none = none.iter_mut();
@@ -96,7 +106,8 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             if let Some((target, _)) = &mut lane.idle {
                 if group.iter().any(|handle| handle.slot_id.0 as usize == i) {
                     let tokens = none.next().context("more lanes than writers")?;
-                    requests.push(draft::Request { target, anchor: 0, count: 0, tokens });
+                    let chances = Vec::new();
+                    requests.push(draft::Request { target, anchor: 0, count: 0, tokens, chances });
                 }
                 continue;
             }
@@ -110,6 +121,7 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 anchor,
                 count,
                 tokens: &mut a.draft,
+                chances: Vec::with_capacity(count),
             });
         }
         if let Err(error) = draft::propose(&mut requests) {
@@ -121,25 +133,31 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 request.target.disable_drafts(&error);
             }
         }
+        if let Some(request) = requests.iter_mut().find(|request| request.count > 0) {
+            self.pace.drafting = Some(start.elapsed().as_secs_f64() * 1e3);
+            request.tokens.truncate(self.pace.choose(&request.chances));
+        }
         Ok(())
     }
 
     /// Goes on with the rows that this window computed for proposed tokens,
-    /// as long as the conversation writes just these tokens.
-    fn follow(&mut self, handle: &SlotHandle) -> Result<()> {
+    /// as long as the conversation writes just these tokens. Returns their number.
+    fn follow(&mut self, handle: &SlotHandle) -> Result<usize> {
+        let mut right = 0;
         loop {
             let start = Instant::now();
             let active = &mut self.lanes[handle.slot_id.0 as usize].active;
             let Some((mut a, mut execution)) = active.take_if(|(a, _)| a.handle == *handle) else {
-                return Ok(());
+                return Ok(right);
             };
             let before = execution.target().position();
             let token = a.next.context("missing feedback token")?;
             let Some(row) = execution.target().follow(token)? else {
                 *active = Some((a, execution));
-                return Ok(());
+                return Ok(right);
             };
             a.draft_accepted += 1;
+            right += 1;
             a.next = None;
             let service = Service::decode(start, before, 0);
             self.complete(a, execution, Poll::Ready(Some(row)), service)?;

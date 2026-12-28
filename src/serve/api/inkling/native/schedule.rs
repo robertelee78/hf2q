@@ -14,6 +14,7 @@ use pictures::{Pictures, Step};
 use std::{io::Write, task::Poll};
 
 mod cohort;
+mod pace;
 mod pictures;
 
 // Of a prompt piece, attention, FFN and head count as separate stages even when
@@ -223,6 +224,7 @@ struct Owner<'a, 'd, 'v, 'f> {
     /// What the last prompt piece of the oldest reader took.
     piece: Duration,
     finished: u64,
+    pace: pace::Pace,
 }
 
 struct Service {
@@ -299,6 +301,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             round: 0,
             piece: QUANTUM,
             finished: 0,
+            pace: pace::Pace::default(),
         })
     }
 

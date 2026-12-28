@@ -494,13 +494,13 @@ impl Plan {
         ])?)?;
         let prompt_rows = self.widest_rows as u64;
         let context_rows = prompt_rows.max(graph::ROWS as u64);
-        // Memory::feature, input block, output token IDs, five independent
+        // Memory::feature, input block, output token IDs and their chances, five independent
         // prompt captures (three taps, terminal mix, normalized terminal),
         // the BF16 normalization producer, controller stats and U32 status. These survive
         // suspended prompt tiles.
         // Writing-window captures already live in Graph::sizes(graph::ROWS).
         let lane = sum(&[
-            p(4 * W)?, p(4 * 8 * W)?, p(4 * 7)?,
+            p(4 * W)?, p(4 * 8 * W)?, times(2, p(4 * 7)?)?,
             times(5, p(4 * prompt_rows * W)?)?,
             p(2 * prompt_rows * W)?, p(4 * prompt_rows * 10)?, p(4)?,
         ])?;
@@ -514,7 +514,7 @@ impl Plan {
             2 * 8 * 3072, 2 * 8 * K, 2 * 8 * K,
             4 * 8 * 3072, 4 * 8 * 4 * W, 4 * 8 * 4 * W,
             4 * 7 * self.head_columns as u64, 4 * 2 * (256 + W), 4 * 3 * 256,
-            4 * 256, 4 * 256, 4 * vocab, 4 * vocab.div_ceil(1024) * 2,
+            4 * 256, 4 * 256, 4 * vocab, 4 * vocab.div_ceil(1024) * 4,
         ] {
             scratch = sum(&[scratch, p(bytes)?])?;
             largest = largest.max(bytes);

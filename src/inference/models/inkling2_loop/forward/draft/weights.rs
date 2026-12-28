@@ -245,10 +245,11 @@ impl Drafter {
             state: f(&[RANK])?,
             latent: f(&[1, RANK])?,
             correction: f(&[1, VOCAB])?,
-            best: f(&[VOCAB.div_ceil(1024), 2])?,
+            best: f(&[VOCAB.div_ceil(1024), 4])?,
             tokens: (0..lanes)
                 .map(|_| alloc(d, DType::U32, &[PROPOSALS]))
                 .collect::<Result<_>>()?,
+            chances: (0..lanes).map(|_| f(&[PROPOSALS])).collect::<Result<_>>()?,
         })
     }
 }
