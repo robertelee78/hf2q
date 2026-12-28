@@ -30,34 +30,37 @@ fn matrix_shape(shape: &[usize], name: &str) -> Result<(usize, usize)> {
     Ok((rows, width))
 }
 
-/// The source and its optional BF16 packing share one activation lifetime.
-/// Only kernels that already requested a BF16 operand use the packed view.
+/// Rows that are rounded to BF16, stored as F32 or as BF16. The other form is
+/// made when a kernel first asks for it. Both hold the same values.
 pub(super) struct ProjectionInput<'a> {
     source: &'a MlxBuffer,
-    packed: Option<MlxBuffer>,
+    other: Option<MlxBuffer>,
 }
 
 impl<'a> ProjectionInput<'a> {
     pub(super) fn new(source: &'a MlxBuffer) -> Self {
         Self {
             source,
-            packed: None,
+            other: None,
         }
     }
-pub(super) fn with_packed(source: &'a MlxBuffer, packed: MlxBuffer) -> Self {
-    Self {
-        source,
-        packed: Some(packed),
+
+    pub(super) fn with_other(source: &'a MlxBuffer, other: Option<MlxBuffer>) -> Self {
+        Self { source, other }
     }
-}
+
+    pub(super) fn source(&self) -> &'a MlxBuffer {
+        self.source
+    }
 
     pub(super) fn view(&mut self, graph: &mut Encode<'_, '_>, compact: bool) -> Result<&MlxBuffer> {
-        if !compact {
+        if compact == (self.source.dtype() == DType::BF16) {
             return Ok(self.source);
         }
-        Ok(match &mut self.packed {
+        Ok(match &mut self.other {
             Some(buf) => buf,
-            slot => slot.insert(graph.bf16(self.source)?),
+            slot if compact => slot.insert(graph.bf16(self.source)?),
+            slot => slot.insert(graph.f32(self.source)?),
         })
     }
 }
@@ -294,7 +297,8 @@ impl Encode<'_, '_> {
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;
         ensure!(
-            x.dtype() == DType::F32 && k == width,
+            (x.dtype() == DType::F32 || (x.dtype() == DType::BF16 && self.served.is_some()))
+                && k == width,
             "DeepSeek-V4.1 {name}: expected F32 [rows,{width}], got {} {:?}",
             x.dtype(),
             x.shape()
@@ -395,6 +399,27 @@ impl Encode<'_, '_> {
             }
             _ => None,
         };
+        // Pack once rather than once per output tile. Include the trained
+        // Q-A/KV and shared gate/up slices even when stored separately.
+        let suffix = target
+            && (32..2048).contains(&rows)
+            && matches!(
+                (k, n),
+                (5120, 512 | 1280 | 2304) | (1280, 32768) | (8192 | 2304, 5120)
+            )
+            && self.device.name() == "Apple M5 Ultra";
+        let prefill = rows >= 2048
+            && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
+            && n % 64 == 0;
+        let compact = (short || vector || wide)
+            && !split_tail
+            && (suffix || prefill)
+            && weight.buffer.dtype() == DType::BF16;
+        let input = if compact || x.dtype() == DType::BF16 {
+            operand.view(self, compact)?
+        } else {
+            input
+        };
         if let Some(codes) = draft_qmv {
             self.session.barrier_between(&[input], &[&out]);
             codes.dispatch(
@@ -481,23 +506,6 @@ impl Encode<'_, '_> {
             }
             .with_context(|| format!("served MXFP8 projection {name}"))?;
         } else if short || vector || wide {
-            // Pack once rather than once per output tile. Include the trained
-            // Q-A/KV and shared gate/up slices even when stored separately.
-            let suffix = target
-                && (32..2048).contains(&rows)
-                && matches!(
-                    (k, n),
-                    (5120, 512 | 1280 | 2304) | (1280, 32768) | (8192 | 2304, 5120)
-                )
-                && self.device.name() == "Apple M5 Ultra";
-            let prefill = rows >= 2048
-                && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
-                && n % 64 == 0;
-            let input = if (suffix || prefill) && weight.buffer.dtype() == DType::BF16 {
-                operand.view(self, true)?
-            } else {
-                input
-            };
             let project = if short {
                 dispatch_deepseek41_served_linear
             } else if vector {

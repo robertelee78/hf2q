@@ -13,7 +13,9 @@ use mlx_native::ops::deepseek41_served_hc::{
     dispatch_served_hc_post, dispatch_served_hc_pre, dispatch_served_hc_split_sinkhorn,
     dispatch_served_hc_split_tracked,
 };
-use mlx_native::ops::deepseek41_served_norm::dispatch_deepseek41_served_collapse_norm;
+use mlx_native::ops::deepseek41_served_norm::{
+    dispatch_deepseek41_served_collapse_norm_into, CollapseNormOutput,
+};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT as LANES;
 
 const MIX_WIDTH: usize = (2 + LANES) * LANES;
@@ -69,7 +71,10 @@ impl Encode<'_, '_> {
         previous: &MlxBuffer,
         next: &MlxBuffer,
     ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
-        self.hc_pre_with(layer, sub, residual, previous, next, Self::decode_input)
+        let wide = (true, false);
+        let (x, _, post, comb) =
+            self.hc_pre_with(layer, sub, residual, previous, next, wide, Self::decode_input)?;
+        Ok((x, post, comb))
     }
 
     pub(super) fn decode_input(&mut self, input: &DecodeInput<'_>) -> Result<()> {
@@ -93,6 +98,10 @@ impl Encode<'_, '_> {
         Ok(())
     }
 
+    /// `forms` names the storage that the caller's kernels read: F32, BF16 or
+    /// both. The first buffer is F32 if that was asked for; the second is the
+    /// BF16 form beside it. Only the compact prompt path can leave out F32.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn hc_pre_with(
         &mut self,
         layer: usize,
@@ -100,8 +109,9 @@ impl Encode<'_, '_> {
         residual: &MlxBuffer,
         previous: &MlxBuffer,
         next: &MlxBuffer,
+        (wide, packed): (bool, bool),
         prepare: impl FnOnce(&mut Self, &DecodeInput<'_>) -> Result<()>,
-    ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
+    ) -> Result<(MlxBuffer, Option<MlxBuffer>, MlxBuffer, MlxBuffer)> {
         let hidden = self.shape.hidden_dim();
         ensure!(
             residual.shape() == [self.rows, LANES, hidden]
@@ -235,6 +245,7 @@ impl Encode<'_, '_> {
                 trace::snapshot(self, &format!("{prefix}.previous"), previous)?;
             }
         }
+        let mut beside = None;
         let normalized = match decoded {
             Some(output) => output,
             // Only the compact prompt path carries a BF16 residual. Preserve
@@ -244,17 +255,28 @@ impl Encode<'_, '_> {
                 && (self.rows == 512 || self.rows >= 2048) =>
             {
                 let weight = self.weights.f32_state(&norm_name)?;
-                let out = alloc(self.device, DType::F32, vec![self.rows, hidden], &norm_name)?;
-                self.session
-                    .barrier_between(&[residual, previous, weight], &[&out]);
-                dispatch_deepseek41_served_collapse_norm(
+                let make = |kind| alloc(self.device, kind, vec![self.rows, hidden], &norm_name);
+                let out = make(if wide || !packed { DType::F32 } else { DType::BF16 })?;
+                if wide && packed {
+                    beside = Some(make(DType::BF16)?);
+                }
+                self.session.barrier_between(
+                    &[residual, previous, weight],
+                    &[&out, beside.as_ref().unwrap_or(&out)],
+                );
+                let output = match &beside {
+                    Some(narrow) => CollapseNormOutput::Both(&out, narrow),
+                    None if out.dtype() == DType::BF16 => CollapseNormOutput::Bf16(&out),
+                    None => CollapseNormOutput::F32(&out),
+                };
+                dispatch_deepseek41_served_collapse_norm_into(
                     self.session.encoder_mut(),
                     self.registry,
                     self.device,
                     residual,
                     previous,
                     weight,
-                    &out,
+                    output,
                     self.cfg.rms_norm_eps,
                 )?;
                 out
@@ -264,7 +286,7 @@ impl Encode<'_, '_> {
                 self.norm(&input, &norm_name)?
             }
         };
-        Ok((normalized, post, comb))
+        Ok((normalized, beside, post, comb))
     }
 
     pub(super) fn hc_output(&self, residual: &MlxBuffer) -> Result<MlxBuffer> {

@@ -17,8 +17,9 @@ use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
     dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_joint_publish,
     dispatch_deepseek41_long_publish, dispatch_deepseek41_served_index_gather,
-    dispatch_deepseek41_served_index_radix, supports_deepseek41_joint_publish,
-    supports_deepseek41_long_publish, DeepSeek41IndexerParams, DEEPSEEK41_INDEXER_HEADS as HEADS,
+    dispatch_deepseek41_served_index_radix, dispatch_deepseek41_served_index_scores,
+    supports_deepseek41_joint_publish, supports_deepseek41_long_publish, DeepSeek41IndexerParams,
+    DEEPSEEK41_INDEXER_HEADS as HEADS,
     DEEPSEEK41_INDEXER_HEAD_DIM as DIM, DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
 use mlx_native::ops::{elementwise::scalar_mul_f32_with_precision, ActivationPrecision};
@@ -332,27 +333,46 @@ impl Encode<'_, '_> {
                     return Ok(());
                 }
             }
-            self.session
-                .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
-            let score = if self.served.is_some() {
-                dispatch_deepseek41_indexer_into_served
+            if self.served.is_some()
+                && rows <= 6
+                && matches!(step.candidates, Some(Candidates::Reuse(_)))
+            {
+                // The masked selection below ranks these scores itself.
+                self.session
+                    .barrier_between(&[&q, keys, &weights], &[&scores]);
+                dispatch_deepseek41_served_index_scores(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &q,
+                    keys,
+                    &weights,
+                    &scores,
+                    &params,
+                )?;
             } else {
-                dispatch_deepseek41_indexer_into_bf16
-            };
-            score(
-                self.session.encoder_mut(),
-                self.registry,
-                self.device,
-                &q,
-                keys,
-                &weights,
-                &scores,
-                &banks,
-                &ids,
-                TOP_K,
-                0,
-                &params,
-            )?;
+                self.session
+                    .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
+                let score = if self.served.is_some() {
+                    dispatch_deepseek41_indexer_into_served
+                } else {
+                    dispatch_deepseek41_indexer_into_bf16
+                };
+                score(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    &q,
+                    keys,
+                    &weights,
+                    &scores,
+                    &banks,
+                    &ids,
+                    TOP_K,
+                    0,
+                    &params,
+                )?;
+            }
 
             let Some(candidates) = &step.candidates else {
                 continue;
@@ -388,8 +408,8 @@ impl Encode<'_, '_> {
                 }
                 Candidates::Reuse(mask) => {
                     let mask = tile(mask, first, layout.candidates_shape())?;
-                    // Replace the unmasked result with this layer's masked
-                    // selection. Reachable -inf entries can still win ties.
+                    // Select among this layer's candidates, in place of any
+                    // unmasked result. Reachable -inf entries can still win ties.
                     self.session.barrier_between(&[&scores, &mask], &[&ids]);
                     dispatch_deepseek41_masked_topk_into(
                         self.session.encoder_mut(),

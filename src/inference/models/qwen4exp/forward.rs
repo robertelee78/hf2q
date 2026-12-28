@@ -19,7 +19,7 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand, GROUP};
+pub use budget::{allot, Demand, Pace, GROUP};
 pub use gpu::matrix_units;
 use gpu::{Gpu, Size, SMALL};
 use half::bf16;
@@ -349,11 +349,7 @@ impl Graph<'_> {
                 let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
                 self.scratch.open(lane.slot, LAYERS, t)?;
                 if span.prefix != 0 {
-                    let last: Vec<f32> =
-                        bytemuck::cast_slice::<u8, bf16>(lane.slot.read(Component::PreMixer)?)
-                            .iter()
-                            .map(|v| v.to_f32())
-                            .collect();
+                    let last = bytemuck::pod_collect_to_vec::<u8, f32>(lane.slot.read(Component::PreMixer)?);
                     self.scratch.write("first", span.lane * 8192, &last)?;
                 }
                 let before = match span.prefix {
@@ -516,7 +512,7 @@ impl Graph<'_> {
                 stage.trail.extend_from_slice(&lane.tokens[..n - 1]);
                 let row = (span.start + n - 1) * 8192;
                 let row = self.scratch.b[hidden].as_logical_slice::<f32>()?[row..row + 8192].to_vec();
-                stage.last = row.iter().map(|&v| bf16::from_f32(v)).collect();
+                stage.last.clone_from(&row);
                 stage.hidden = row;
             }
             stages.push(stage);
@@ -691,7 +687,7 @@ impl Graph<'_> {
 struct Stage {
     tails: Vec<Vec<u8>>,
     trail: Vec<Token>,
-    last: Vec<bf16>,
+    last: Vec<f32>,
     hidden: Vec<f32>,
 }
 
