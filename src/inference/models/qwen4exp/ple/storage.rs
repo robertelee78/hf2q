@@ -1,10 +1,14 @@
 use super::admission::{BLOCK, STACK};
-use super::{check, filled, Descriptor, Envelope, Placement, HEADS};
+use super::{check, filled, Capacity, Descriptor, Envelope, Placement, HEADS};
 use anyhow::{ensure, Context, Result};
 use mlx_native::ops::embedding_dense::{embedding_gather_dense, EmbeddingDenseParams};
 use mlx_native::{DType, KernelRegistry, MlxBuffer, MlxDevice};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// Wall intervals on the submitting host. Overlap is the intersection of the
@@ -25,7 +29,73 @@ pub(super) enum Storage {
     Gpu(Box<Gpu>),
     /// Rows stay in the file. Many small reads of one file wait for each
     /// other in the kernel, so it is mapped.
-    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap),
+    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap, Ahead),
+}
+
+/// Windows with fewer rows find their pages quickly enough themselves.
+const LARGE: usize = 1024;
+
+/// Brings the whole table into the file cache. Reading it from front to back
+/// takes less time than the scattered pages of one large window. The system
+/// takes the pages back when it needs the memory.
+#[derive(Default)]
+pub(super) struct Ahead {
+    running: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Ahead {
+    fn start(&mut self, source: &Descriptor, map: &[u8]) {
+        if self.running.as_ref().is_some_and(|t| !t.is_finished()) || cached(map) {
+            return;
+        }
+        // Without this much memory the pages would push out others.
+        let room = Capacity::read(None).map_or(0, |c| c.available_bytes);
+        if room < map.len() as u64 {
+            return;
+        }
+        let (table, rows, stop) = (source.table.clone(), source.rows, self.stop.clone());
+        let read = move || {
+            let step = BLOCK / table.row_bytes;
+            let mut raw = vec![0; step * table.row_bytes];
+            for row in (0..rows).step_by(step) {
+                let n = step.min(rows - row) * table.row_bytes;
+                // A window that needs these rows reports the error.
+                if stop.load(Ordering::Acquire) || table.read(row, &mut raw[..n]).is_err() {
+                    break;
+                }
+            }
+        };
+        let thread = std::thread::Builder::new().name("qwen4-ple-ahead".into());
+        self.running = thread.stack_size(STACK).spawn(read).ok();
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.running.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Whether nine of ten pages, judged by 256 of them, are in memory.
+fn cached(map: &[u8]) -> bool {
+    const LOOKS: usize = 256;
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let first = map.as_ptr() as usize / page * page;
+    let pages = (map.as_ptr() as usize + map.len() - first).div_ceil(page);
+    let found = (0..LOOKS)
+        .filter(|i| {
+            let mut state = 0;
+            let at = first + i * pages / LOOKS * page;
+            // SAFETY: the page is part of the mapping, and one byte is written.
+            let done = unsafe { libc::mincore(at as *const _, page, &mut state) };
+            done == 0 && state & 1 != 0
+        })
+        .count();
+    found * 10 >= LOOKS * 9
 }
 
 fn raw_rows(
@@ -199,10 +269,7 @@ impl Storage {
                     .build()?;
                 let map = source.table.map(source.rows)?;
                 map.advise(memmap2::Advice::Random)?;
-                // The system reads the table while the first prompts arrive,
-                // and takes the pages back when it needs the memory.
-                map.advise(memmap2::Advice::WillNeed)?;
-                Ok(Self::SsdPrefetch(pool, map))
+                Ok(Self::SsdPrefetch(pool, map, Ahead::default()))
             }
         }
     }
@@ -230,9 +297,13 @@ impl Storage {
         };
         let width = source.width;
         let (read, native, pread_payload_bytes) = match self {
-            Self::SsdPrefetch(pool, map) => {
+            Self::SsdPrefetch(pool, map, ahead) => {
                 let table = &source.table;
                 let map = &map[..];
+                // The first windows of a start are large enough, too.
+                if rows.len() >= LARGE {
+                    ahead.start(source, map);
+                }
                 let stop = AtomicBool::new(false);
                 let failed = std::sync::OnceLock::new();
                 let mut clocks = [None; HEADS];
