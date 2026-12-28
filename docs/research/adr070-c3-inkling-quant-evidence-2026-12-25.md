@@ -4,7 +4,7 @@ Measured 2026-12-25 and 2026-12-26 on an M5 Ultra. Refs #1065.
 
 ## Result
 
-All three files pass the four limits.
+All three files pass the four limits. The tasks the owner asked for besides (below) have not been run yet.
 
 | | Limit | `q4_k_m` | `nvfp4` | `q8_0` |
 |---|---:|---:|---:|---:|
@@ -71,6 +71,27 @@ hf2q 17cb65454, drafting on, one run each.
 | omp release check: picture, six coding turns alone, the same by four agents, restart, one more turn | pass | pass | pass |
 | Three more pictures: shapes and colours, a number, left or right | 3 of 3 right | 3 of 3 right | 3 of 3 right |
 | Code hidden in 100,000 characters (32,171 tokens) | found | found | found |
+
+## Tasks
+
+Each file, and the source weights without rounding as the control, runs the same 768 items
+once: temperature 0, reasoning off, drafting on, one file loaded at a time.
+
+| Items | Number | An item passes when |
+|---|---:|---|
+| Rust coding tasks through omp, one agent | 24 | each of six steps starts with the requested call, no call fails, only the requested file changes and all tests pass |
+| The same, four agents at once | 24 | the same |
+| Pictures: six digits, the digits as JSON, which colour is on the left | 288 | the answer is exactly right |
+| A code hidden at 5, 50 and 95 % of 2,048, 8,192 and 131,072 tokens, and a changed copy | 432 | the answer is exactly the code |
+
+A file passes when, compared item by item with the control, no group shows a loss in a
+one-sided sign test at 5 %, and the file has at most 3 more failures than the control in
+each coding group and at most 4 more in each group of pictures or codes and in their sums.
+At least 18 of 24 coding tasks must pass. Five failures on one side are the first number
+the sign test can tell from chance, so 4 is the largest difference that may still be chance.
+The [rule](https://github.com/robertelee78/hf2q/issues/1065#issuecomment-8105764693) is fixed before the first run (SHA-256 `1af58c68…`).
+
+**Not run yet.** The results of all three files and of the control go here.
 
 ## Speed
 
@@ -141,6 +162,19 @@ The rest, and the growth during use, was not traced. The footprint
 leaves out the weights, as the equal numbers for files of 15.7 and 27.8 GB show; they
 need memory of their own.
 
+## Conversion from the published source
+
+`hf2q convert thinkingmachines/Inkling-2-Mini` on an M5 Max, main 8587deae8, into an
+empty cache, so hf2q downloaded the source itself (revision `5703cc20…`; the weights are
+the same as in `fcd43a42…`, only the README differs). Projector and drafter are written
+with each file.
+
+| File | Same bytes as the files measured here |
+|---|---|
+| `q4_k_m`, projector, drafter | yes, all three SHA-256 values are equal ([record](https://github.com/robertelee78/hf2q/issues/1065#issuecomment-8132692491)) |
+| `nvfp4` | **running** |
+| `q8_0` | **running** |
+
 ## Files
 
 | File | Bytes | SHA-256 |
@@ -159,15 +193,20 @@ need memory of their own.
 - The perplexity ratio is taken against stored, rounded scores. The reference
   against itself already reads 1.0014, so the ratio is slightly strict.
 - The loss is measured on one text and in llama.cpp, not in hf2q.
-- `hf2q convert` does not make Q5_K_M and Q6_K for Inkling. Whether they are offered is
-  not decided. Earlier test versions of both, made another way, are recorded on #1065.
+- `hf2q convert` does not make Q5_K_M and Q6_K for Inkling in v0.1.40; they are work for
+  v0.1.41 ([owner decision](https://github.com/robertelee78/hf2q/issues/1065#issuecomment-8134064927)).
+  Earlier test versions of both, made another way, are recorded on #1065.
 - An older coding task with `q4_k_m` (build 5f8c5b424) failed once: in the picture turn
   the model did not trust a coarse drawing of a number and ran into the 90 s limit. For
   the second run the picture was replaced by an ordinary screenshot and the limit raised
   to 150 s; it passed. One start of that run was cut off by our job queue and repeated.
   In the check above `q4_k_m` read the coarse number correctly.
-- ADR-070 B3 froze much stricter numbers for changed arithmetic, among them a mean KL of
-  0.00025. These files do not meet that number, and neither did the earlier test versions
-  of Q8_0, Q6_K, Q5_K_M and Q4_K_M. The reference read in other batch sizes differs from
-  itself by 0.0010 to 0.0015 here. The rest of B3's quality tasks and its paired speed
-  test were not run on these files.
+- ADR-070 B3 froze a much stricter number for changed arithmetic: a mean KL of at most
+  0.00025. These files miss it, and so did the earlier test versions of Q8_0, Q6_K, Q5_K_M
+  and Q4_K_M. The reference read in other batch sizes differs from itself by 0.0010 to
+  0.0015 here. On 2026-12-26 the owner decided that for these three files the four limits
+  and the tasks count instead. The tasks have not been run yet.
+- B3's speed test with repeated pairs and 95 % intervals was not run on these files. The
+  speed above comes from three rounds, with a build from before the later Inkling speed work.
+- No quantizer was changed for these files, but no other model was converted again to show
+  that it still comes out the same.
