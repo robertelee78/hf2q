@@ -627,8 +627,13 @@ impl Target<'_> {
         Ok(())
     }
 
-    /// Retain optional buffers until normal retirement, but never reuse their
-    /// history after an encoding, fence or readback failure.
+    /// A new request drafts again, whatever ended drafting before.
+    pub(super) fn enable_drafts(&mut self) -> Result<()> {
+        self.memory.as_mut().map_or(Ok(()), Memory::enable)
+    }
+
+    /// Keep the buffers for the next request, but never reuse their history
+    /// after an encoding, fence or readback failure.
     pub(crate) fn disable_drafts(&mut self, error: &anyhow::Error) {
         self.kept = None;
         if let Some(memory) = &mut self.memory {
