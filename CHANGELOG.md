@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Qwen4-35B-A3B works without a special setting: `hf2q serve`, `generate`, `convert` and `calibrate`, for GGUF files from any publisher, with pictures, video, tool calls, drafting and `--glp`.
+- Qwen4-35B-A3B works without a special setting. `hf2q serve` runs GGUF files from any publisher, with pictures, video, tool calls, drafting and `--glp`; `hf2q generate` answers a text prompt from the same files; `hf2q convert` makes a GGUF from the original weights or a fine-tune.
 
 ### Changed
 
