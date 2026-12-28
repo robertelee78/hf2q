@@ -83,6 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Connecting omp to hf2q works with every chat model. The getting-started guide now has a prompt that you paste into omp; it adds hf2q as a provider, and omp finds the loaded model by itself. The setup script before it accepted only Qwen 3.5 to 3.8.
 - Qwen4 and Inkling 2 Mini: `GET /hf2q/v1/runtime` now says whether `--glp` is on, in the same place as for another model that is loaded alone: `measurement_snapshot.active_controls.glp`. For Qwen4 the server did not report it at all.
 - `hf2q setup` no longer asks whether to optimize for long prompts. Answering no recorded the `fifo_serial` scheduler, and then Qwen 3.x and Gemma 4 refused prompts over 2,048 and 4,096 tokens. If your `config.toml` still has it, `hf2q serve` says so at the start, and the next `hf2q setup` changes it. To keep it, use `--serve-scheduler fifo-serial`.
 - Qwen 3.5 to 3.8, Gemma 4 and DeepSeek V4 Flash (0731): when a message, a file, a tool result, a tool call or a tool description spells one of the model's control tokens, such as `<|im_end|>` in source code, the model now reads it as those characters. Before, it was taken as the control token itself and could end a message or open a tool call in the middle of a text. The same holds for the prompt of `hf2q generate`, unless you pass your own chat template. Prompts without such text are read as before.
