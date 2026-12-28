@@ -43,7 +43,7 @@ impl<'a> GraphWeights<'a> {
         };
         let matrix = match name {
             "token_embd.weight" => weights.target_embedding(),
-            "output.weight" => weights.target_head(),
+            "output.weight" => weights.target_head().context("the source head was released")?,
             _ => weights.tensor(name)?,
         };
         Ok(RawMatrixRef {
@@ -242,7 +242,7 @@ impl Draft {
         ensure!(
             weights.storage() == DsparkStorage::Bf16
                 && weights.target_embedding().buffer.dtype() == DType::BF16
-                && weights.target_head().buffer.dtype() == DType::BF16,
+                && weights.target_head().map_or(model.served.is_some(), |w| w.buffer.dtype() == DType::BF16),
             "DSpark exact forward requires lossless companion and target"
         );
         ensure!(

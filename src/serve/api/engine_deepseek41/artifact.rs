@@ -30,7 +30,7 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::{points, Plan}},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
-        residency::{added_bytes, replaced},
+        residency::{added_bytes, replaced, RESTORED_WORKSPACE},
         resource_admission::{is_v41_elementwise, ScratchEnvelope},
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
@@ -46,6 +46,8 @@ pub(super) struct Companion {
     pub digest: String,
     path: PathBuf,
     bytes: u64,
+    /// The same with only the experts it picks most, where those are known.
+    busiest: Option<u64>,
 }
 
 pub(crate) struct Prepared {
@@ -91,11 +93,18 @@ impl Request {
     }
 }
 
+/// How much of the drafter is loaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Experts {
+    All,
+    Busiest,
+}
+
 #[derive(Clone, Copy)]
 struct Shape {
     context: u32,
     slots: u32,
-    draft: bool,
+    draft: Option<Experts>,
     stored_dense: bool,
     /// Restore points for changed prompts. Given up before anything else.
     points: u64,
@@ -146,8 +155,8 @@ impl Prepared {
     /// The shapes worth trying, best first. With four conversations a
     /// default context shrinks to 128K before prompts are read in smaller
     /// pieces; with fewer it keeps its length. Then one conversation remains
-    /// before dense matrices stay as stored, and those before drafting is
-    /// given up. Shorter contexts are the last resort.
+    /// before the drafter keeps only its busiest experts, then dense matrices
+    /// stay as stored, and at last drafting is given up. Shorter contexts are the last resort.
     fn shapes(&self, want: &Request) -> Vec<Shape> {
         const LONG: u32 = 131_072;
         let context_set = want.context_set || self.graft.is_some();
@@ -160,14 +169,19 @@ impl Prepared {
             .filter(|&slots| !want.slots_set && slots < want.slots)
             .collect();
         let slots = [vec![want.slots], slots].concat();
-        let drafts: &[bool] = match (self.routes.speculation.value, self.routes.automatic_draft()) {
-            (true, true) => &[true, false],
-            (true, false) => &[true],
-            (false, _) => &[false],
-        };
-        let modes: Vec<_> = drafts.iter()
-            .flat_map(|&draft| [(draft, false), (draft, true)])
-            .collect();
+        let mut modes = Vec::new();
+        if self.routes.speculation.value {
+            let small = self.draft.as_ref().is_some_and(|draft| draft.busiest.is_some());
+            for stored_dense in [false, true] {
+                modes.push((Some(Experts::All), stored_dense));
+                if small {
+                    modes.push((Some(Experts::Busiest), stored_dense));
+                }
+            }
+        }
+        if !self.routes.speculation.value || self.routes.automatic_draft() {
+            modes.extend([(None, false), (None, true)]);
+        }
         let mut shapes = Vec::new();
         for &(draft, stored_dense) in &modes {
             for &slots in &slots {
@@ -256,7 +270,7 @@ impl Prepared {
                     (_, Some(_)) => ("HF2Q_POOL_BUDGET_BYTES", "pool-budget"),
                     _ => ("memory", "memory-capacity"),
                 };
-                if shape.draft {
+                if shape.draft.is_some() {
                     drafting = Some(limit.1);
                 }
             }
@@ -307,8 +321,9 @@ impl Prepared {
         }
         self.context = shape.context;
         self.routes.stored_dense = shape.stored_dense;
+        self.routes.busiest_draft = shape.draft == Some(Experts::Busiest);
         self.points = shape.points;
-        if self.routes.speculation.value && !shape.draft {
+        if self.routes.speculation.value && shape.draft.is_none() {
             self.without_draft(drafting.unwrap_or("memory-capacity"))?;
         }
         self.cache_bytes = self.cache_bytes_at(shape)?;
@@ -342,7 +357,7 @@ impl Prepared {
     }
 
     fn cache_bytes_at(&self, shape: Shape) -> Result<u64> {
-        Ok(u64::try_from(Plan::new(&self.cfg, shape.context as usize, shape.draft)?.bytes())?)
+        Ok(u64::try_from(Plan::new(&self.cfg, shape.context as usize, shape.draft.is_some())?.bytes())?)
     }
 
     fn plan(
@@ -367,6 +382,9 @@ impl Prepared {
         // Tensors the graph cannot read as stored are copied. The stored form
         // is then left out of the mapping, except for a page at either end.
         let (mut kept, mut loading) = (0u64, 0u64);
+        if served && shape.stored_dense {
+            kept = RESTORED_WORKSPACE as u64;
+        }
         for spec in validate_tensor_catalog(gguf, &self.cfg)? {
             // The base plan already charges the expanded norms.
             if spec.name == ENGRAM_TABLE_NAME || is_v41_elementwise(&spec.name) {
@@ -374,8 +392,8 @@ impl Prepared {
             }
             let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
             let (keep, load) = added_bytes(&spec, info, served, shape.stored_dense);
-            // Head8 replaces the source head, which only a drafter reads again.
-            let released = served && !shape.draft && spec.name == "output.weight";
+            // Head8 replaces the source head.
+            let released = served && spec.name == "output.weight";
             let (keep, load) = if released { (0, keep + load) } else { (keep, load) };
             if replaced(&spec, info, shape.stored_dense) {
                 let stored = u64::try_from(info.byte_len.saturating_sub(2 << 14))?;
@@ -414,12 +432,16 @@ impl Prepared {
             .into_iter()
             .try_fold(plan.resident_body_bytes, |total, bytes| total.checked_add(bytes))
             .context("V4.1 served weights overflow")?;
-        if let Some(draft) = self.draft.as_ref().filter(|_| shape.draft) {
+        if let Some((draft, experts)) = self.draft.as_ref().zip(shape.draft) {
             ensure!(
                 shape.slots == 1 || served,
                 "joint DSpark requires HF2Q_DEEPSEEK41_EXECUTION=served"
             );
-            plan.include_dspark(self.cache_bytes_at(shape)?, draft.bytes, self.cfg.hidden_size)?;
+            let bytes = match experts {
+                Experts::All => draft.bytes,
+                Experts::Busiest => draft.busiest.context("this drafter loads only complete")?,
+            };
+            plan.include_dspark(self.cache_bytes_at(shape)?, bytes, self.cfg.hidden_size)?;
         }
         // Restore points and saved openings live outside every slot.
         plan.runtime_reserve_bytes = plan.runtime_reserve_bytes.checked_add(shape.points)
@@ -515,14 +537,14 @@ pub(super) fn inspect(
     let cache_bytes =
         u64::try_from(Plan::new(&cfg, context as usize, routes.speculation.value)?.bytes())?;
     let (vision, images_off) = vision_admission::select(images, gguf, &first_shard)?;
-    // Info cannot probe Metal. Reserve the worst case for served DSpark;
-    // the plain plan and automatic fallback both drop the entire companion.
-    if routes.execution.value == Execution::Served {
+    // Only this GPU gets a second, packed copy of the dense projections.
+    if routes.execution.value == Execution::Served && gpu.wide {
         if let Some(draft) = &mut draft {
-            draft.bytes = draft
-                .bytes
-                .checked_add(dspark::PACKED_DRAFT_BYTES)
-                .context("DSpark packed projections overflow")?;
+            for bytes in std::iter::once(&mut draft.bytes).chain(&mut draft.busiest) {
+                *bytes = bytes
+                    .checked_add(dspark::PACKED_DRAFT_BYTES)
+                    .context("DSpark packed projections overflow")?;
+            }
         }
     }
     let (tokenizer, eos) = crate::inference::models::deepseek4::admission::tokenizer(gguf)?;
@@ -773,7 +795,10 @@ fn open_drafter(text: &GgufFile, path: &Path) -> Result<Companion> {
         "the downloaded file is damaged; delete it and download it again"
     );
     ensure!(file[0].is_stable()?, "the drafter was replaced while it was read");
-    Ok(Companion { header, digest, path: path.to_owned(), bytes: loaded_bytes(bytes, storage)? })
+    let busiest = dspark::busiest_bytes(&header);
+    Ok(Companion {
+        header, digest, path: path.to_owned(), bytes: loaded_bytes(bytes, storage)?, busiest,
+    })
 }
 
 /// Restored projections are held unquantized.

@@ -341,7 +341,7 @@ impl Flash1017 {
         let writing = count > 1
             && order.iter().flatten().all(|r| r.1.len() == 1 && matches!(r.3, Intent::All));
         let mut scratch =
-            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::new() };
+            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::packed() };
         let mut residual = None;
         let mut primed = false;
         let mut seed = None;
@@ -604,7 +604,7 @@ impl Flash1017 {
                 registry,
                 device,
                 cfg,
-                weights: GraphWeights::Target(&self.weights),
+                weights: GraphWeights::Target(crate::inference::models::deepseek4::residency::for_rows(&self.weights, &self.restored, lanes[0].tokens.len())),
                 served: self.served.as_ref(),
                 floor: None,
                 shape: self.shape,

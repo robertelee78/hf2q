@@ -51,8 +51,10 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
     };
     let served = value("deepseek41_execution") == "served";
     if value("deepseek41_speculation") == "dspark" {
-        let fastest = if stored || !served { "" } else { ", the fastest route" };
-        return format!("DSpark drafter{fastest}{dense}");
+        let small = value("deepseek41_draft_experts") == "busiest";
+        let fastest = if stored || small || !served { "" } else { ", the fastest route" };
+        let small = if small { " with only its busiest experts, to save memory" } else { "" };
+        return format!("DSpark drafter{small}{fastest}{dense}");
     }
     let why = match value("deepseek41_speculation_reason") {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",

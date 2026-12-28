@@ -254,6 +254,27 @@ impl Encode<'_, '_> {
         Ok(())
     }
 
+    /// Put a matrix that is held as stored into the workspace, for the products
+    /// encoded next.
+    pub(super) fn restore(&mut self, name: &str) -> Result<()> {
+        let GraphWeights::Target(weights) = self.weights else {
+            return Ok(());
+        };
+        let Some((stored, kind, out)) = weights.stored_form(name) else {
+            return Ok(());
+        };
+        self.session.barrier_between(&[stored], &[out]);
+        mlx_native::ops::deepseek41_restore::dispatch_deepseek41_restore(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            stored,
+            kind,
+            out,
+        )
+        .with_context(|| format!("restore {name}"))
+    }
+
     /// Input quantization is a property of the source linear, not GGUF storage.
     /// An already quantized shared input need not be quantized a second time.
     pub(super) fn linear(
@@ -294,6 +315,7 @@ impl Encode<'_, '_> {
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let x = operand.source;
+        self.restore(name)?;
         let (weight, source_type) = self.weights.projection_ref(name)?;
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;

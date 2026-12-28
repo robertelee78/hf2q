@@ -13,6 +13,8 @@ pub(super) struct Routes {
     reason: &'static str,
     /// Set when only the publisher's own dense matrices fit.
     pub stored_dense: bool,
+    /// Set when only the experts that the drafter picks most fit.
+    pub busiest_draft: bool,
 }
 
 impl Routes {
@@ -83,6 +85,7 @@ impl Routes {
             speculation,
             reason,
             stored_dense: false,
+            busiest_draft: false,
         })
     }
 
@@ -131,6 +134,9 @@ impl Routes {
         ];
         if self.stored_dense {
             routes.push(RouteAudit::new("deepseek41_dense", "stored", "fallback"));
+        }
+        if self.speculation.value && self.busiest_draft {
+            routes.push(RouteAudit::new("deepseek41_draft_experts", "busiest", "fallback"));
         }
         routes
     }

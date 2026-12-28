@@ -5,6 +5,7 @@
 //! not authenticate the weight payload; that belongs to the source/store
 //! verification boundary.
 
+mod busiest;
 mod catalog;
 mod metadata;
 mod target;
@@ -23,6 +24,7 @@ use thiserror::Error;
 pub use metadata::{DsparkConfig, DsparkStorage};
 pub use target::{inspect_target, DsparkTargetWeights};
 
+pub(crate) use busiest::resident_bytes as busiest_bytes;
 pub(crate) use catalog::validate_ranges;
 use catalog::{tensor_specs, validate_catalog};
 use metadata::{validate_drafter, Contract};
@@ -157,21 +159,23 @@ impl DsparkWeights {
         device: MlxDevice,
     ) -> Result<Self, DsparkLoadError> {
         let gguf = open_header(path, ArtifactRole::Drafter)?;
-        Self::load_from_gguf(&gguf, target, device)
+        Self::load_from_gguf(&gguf, target, device, false)
     }
 
     pub fn load_from_gguf(
         gguf: &GgufFile,
         target: Arc<DsparkTargetWeights>,
         device: MlxDevice,
+        busiest: bool,
     ) -> Result<Self, DsparkLoadError> {
-        Self::load_with_contract(gguf, target, device, &Contract::reference())
+        Self::load_with_contract(gguf, target, device, busiest, &Contract::reference())
     }
 
     fn load_with_contract(
         gguf: &GgufFile,
         target: Arc<DsparkTargetWeights>,
         device: MlxDevice,
+        busiest: bool,
         contract: &Contract,
     ) -> Result<Self, DsparkLoadError> {
         let storage = validate_drafter(gguf, contract)?;
@@ -180,8 +184,10 @@ impl DsparkWeights {
         let specs = tensor_specs(&contract.config, storage);
         validate_catalog(gguf, &specs)?;
         validate_ranges(gguf, ArtifactRole::Drafter)?;
-        let mapped = gguf
-            .map_tensor_data(&device)
+        // Metal holds all of a mapped file, also the experts nobody asked for.
+        let mapped = (!busiest)
+            .then(|| gguf.map_tensor_data(&device))
+            .transpose()
             .map_err(|source| DsparkLoadError::Load {
                 role: ArtifactRole::Drafter,
                 name: "complete tensor data".into(),
@@ -196,14 +202,16 @@ impl DsparkWeights {
             // The same source matrices, requantized. Restore them so that every
             // drafter reaches the packed kernels.
             let restore = spec.ggml_type == GgmlType::Q8_0;
+            let mut shape = spec.shape;
             let buffer =
-                (if restore {
-                    super::residency::restore_mxfp8(gguf, &spec.name, &device)
-                } else {
-                    mapped.load_tensor(&spec.name)
+                (match &mapped {
+                    _ if restore => super::residency::restore_mxfp8(gguf, &spec.name, &device),
+                    Some(mapped) => mapped.load_tensor(&spec.name),
+                    None => busiest::load(gguf, &spec.name, &device)
+                        .inspect(|buffer| if shape.len() == 3 { shape[0] = buffer.shape()[0] }),
                 })
                     // A one-row matrix may be stored as a vector.
-                    .and_then(|buffer| buffer.with_shape(spec.shape.clone()))
+                    .and_then(|buffer| buffer.with_shape(shape))
                     .map_err(|source| DsparkLoadError::Load {
                         role: ArtifactRole::Drafter,
                         name: spec.name.clone(),
@@ -229,8 +237,8 @@ impl DsparkWeights {
             tensors,
             target,
             logical_bytes,
-            mapped_bytes: mapped.physical_byte_len(),
-            mapped_segments: mapped.segment_count(),
+            mapped_bytes: mapped.as_ref().map_or(0, |mapped| mapped.physical_byte_len()),
+            mapped_segments: mapped.as_ref().map_or(0, |mapped| mapped.segment_count()),
             _device: device,
         })
     }
@@ -311,7 +319,8 @@ impl DsparkWeights {
     pub fn target_embedding(&self) -> DsparkTensorRef<'_> {
         self.target.embedding()
     }
-    pub fn target_head(&self) -> DsparkTensorRef<'_> {
+    /// `None` once the served head has replaced it.
+    pub fn target_head(&self) -> Option<DsparkTensorRef<'_>> {
         self.target.head()
     }
 }

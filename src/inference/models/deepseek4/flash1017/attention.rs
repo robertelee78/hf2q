@@ -192,6 +192,7 @@ impl<'a> Encode<'a, '_> {
             Some(heads) => heads,
             None => {
                 let (qr, q, window) = self.query_window(layer, &mut input, phases)?;
+                self.reclaim();
                 QueryWindow {
                     qr,
                     q,
@@ -217,6 +218,7 @@ impl<'a> Encode<'a, '_> {
             "V4.1 attention output",
         )?;
         self.attention_heads(layer, x, arena, buffers, flash, heads, &output)?;
+        self.reclaim();
         self.attention_output(layer, &output, phases, expansion)
     }
 
@@ -537,6 +539,7 @@ impl<'a> Encode<'a, '_> {
                 && weight.buffer.dtype() == DType::BF16
                 && weight.shape == [HEADS * DIM, 1280]
             {
+                self.restore(&name)?;
                 let input = self.bf16(&qr)?;
                 let q = alloc(self.device, DType::BF16, vec![self.rows, HEADS * DIM], &name)?;
                 self.session.barrier_between(&[&input, weight.buffer], &[&q]);
@@ -662,6 +665,7 @@ impl<'a> Encode<'a, '_> {
                     a,
                     &mid,
                 )?;
+                self.restore(&name)?;
                 self.project_spans(&mid, b.buffer, &out, 0, false)?;
                 return Ok(out);
             }

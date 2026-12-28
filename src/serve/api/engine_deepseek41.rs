@@ -307,7 +307,8 @@ impl Deepseek41LoadedModel {
                 graft: prepared.graft,
                 stored_dense: prepared.routes.stored_dense,
             },
-            prepared.draft.as_ref().map(|d| (&d.header, d.digest.as_str())),
+            prepared.draft.as_ref()
+                .map(|d| (&d.header, d.digest.as_str(), prepared.routes.busiest_draft)),
         )
         .context("load DeepSeek-V4.1 Flash-1017 verifier")?;
         let found = prepared.vision.as_ref().is_some_and(|projector| projector.found);

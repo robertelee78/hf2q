@@ -21,7 +21,7 @@ pub struct DsparkTargetWeights {
     config: DsparkConfig,
     target_geometry: TargetGeometry,
     embedding: Tensor,
-    head: Tensor,
+    head: Option<Tensor>,
     _device: MlxDevice,
 }
 
@@ -32,6 +32,7 @@ impl DsparkTargetWeights {
         gguf: &GgufFile,
         weights: &super::super::Deepseek4Weights,
         device: MlxDevice,
+        head: bool,
     ) -> anyhow::Result<Self> {
         let contract = Contract::reference();
         validate_target(gguf, &contract)?;
@@ -54,7 +55,7 @@ impl DsparkTargetWeights {
             config: contract.config,
             target_geometry: contract.target,
             embedding: view("token_embd.weight")?,
-            head: view("output.weight")?,
+            head: head.then(|| view("output.weight")).transpose()?,
             _device: device,
         })
     }
@@ -115,7 +116,7 @@ impl DsparkTargetWeights {
             config: contract.config.clone(),
             target_geometry: contract.target,
             embedding,
-            head,
+            head: Some(head),
             _device: device,
         })
     }
@@ -123,11 +124,12 @@ impl DsparkTargetWeights {
     pub fn embedding(&self) -> DsparkTensorRef<'_> {
         self.embedding.view()
     }
-    pub fn head(&self) -> DsparkTensorRef<'_> {
-        self.head.view()
+    pub fn head(&self) -> Option<DsparkTensorRef<'_>> {
+        self.head.as_ref().map(Tensor::view)
     }
     pub fn logical_bytes(&self) -> usize {
-        self.embedding.buffer.data_byte_len() + self.head.buffer.data_byte_len()
+        self.embedding.buffer.data_byte_len()
+            + self.head.as_ref().map_or(0, |head| head.buffer.data_byte_len())
     }
 
     pub(super) fn check_compatible(

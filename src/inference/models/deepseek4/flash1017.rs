@@ -31,7 +31,7 @@ use super::engram::{
     MAX_ENGRAM_CHUNK_TOKENS,
 };
 use super::forward::EmbeddingArena;
-use super::forward_support::{alloc, alloc_overwritten, alloc_persistent, LayerScratch};
+use super::forward_support::{alloc, alloc_overwritten, alloc_persistent, reclaim_scratch, LayerScratch};
 use super::layer_plan::LayerPlan;
 use super::{Deepseek4Config, Deepseek4Model, Deepseek4Variant, Deepseek4Weights};
 use crate::inference::glp::flash1017::{BoundPolicy, BoundStandard, Policy};
@@ -69,8 +69,7 @@ const WRITING_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_S
 const _: () = assert!(WRITING_ROWS == 6);
 
 /// One prompt or serial decode, one working set. A smaller final replay
-/// can reuse exact buckets from the settled text encoder.
-#[derive(Default)]
+/// can reuse the buffers of the settled text encoder.
 pub(crate) struct PromptScratch<'a> {
     calibration: Option<steering::Hook<'a>>,
     pub(crate) scheduled_rows: usize,
@@ -84,6 +83,25 @@ pub(crate) struct PromptScratch<'a> {
     compact_ids: Option<MlxBuffer>,
     compact_state: Option<MlxBuffer>,
     pool: MlxBufferPool,
+}
+
+impl Default for PromptScratch<'_> {
+    fn default() -> Self {
+        Self {
+            calibration: None,
+            scheduled_rows: 0,
+            next: &[],
+            primed: false,
+            primed_seed: false,
+            verification: None,
+            wide_lead: false,
+            rows: 0,
+            embedding: None,
+            compact_ids: None,
+            compact_state: None,
+            pool: MlxBufferPool::packed(),
+        }
+    }
 }
 
 enum HeadOutput {
@@ -112,6 +130,8 @@ pub struct Flash1017 {
     cfg: Arc<Deepseek4Config>,
     shape: DeepSeek41Shape,
     weights: Deepseek4Weights,
+    /// For long prompt blocks on a host that keeps matrices as stored.
+    restored: Option<Deepseek4Weights>,
     served: Option<Served>,
     ctx: GpuContext,
     reader: EngramReader,
@@ -164,6 +184,7 @@ impl Flash1017 {
     pub(crate) fn load_dspark(
         gguf: GgufFile,
         companion: &GgufFile,
+        busiest: bool,
         ctx: GpuContext,
         identity: CacheIdentity,
         context: usize,
@@ -175,8 +196,12 @@ impl Flash1017 {
         let (mut model, gguf) = Self::load_graph(gguf, ctx, identity, context, max_rows, modifiers)?;
         let device = model.ctx.device().clone();
         load_stage(LoadStage::CompanionLoad);
-        let target = DsparkTargetWeights::from_resident(&gguf, &model.weights, device.clone())?;
-        let mut weights = DsparkWeights::load_from_gguf(companion, Arc::new(target), device)?;
+        let target = DsparkTargetWeights::from_resident(
+            &gguf, &model.weights, device.clone(), model.served.is_none(),
+        )?;
+        ensure!(!busiest || model.served.is_some(), "a reduced drafter needs the served graph");
+        let mut weights =
+            DsparkWeights::load_from_gguf(companion, Arc::new(target), device, busiest)?;
         if model.served.is_some()
             && matches!(model.shape, DeepSeek41Shape::Main)
             && model.ctx.device().name() == "Apple M5 Ultra"
@@ -307,20 +332,25 @@ impl Flash1017 {
         let (mut weights, gguf) = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
         load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
-            weights.compact_served(cfg.layer_plans.len())?;
+            weights.compact_served(cfg.layer_plans.len(), stored_dense)?;
         }
         let served = served
             .then(|| Served::load(&cfg, &weights, &mut ctx, graft, context))
             .transpose()?;
-        if served.is_some() && !identity.has_draft() {
+        if served.is_some() {
             weights.release_head();
         }
+        let restored = (stored_dense && served.is_some() && matches!(shape, DeepSeek41Shape::Main))
+            .then(|| weights.restored(&gguf, cfg.layer_plans.len()))
+            .transpose()?
+            .flatten();
         let model = Self {
             cfg,
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
             shape,
             weights,
+            restored,
             ctx,
             reader,
             hashes: vec![0; max_selected_rows],
@@ -607,7 +637,7 @@ impl Flash1017 {
             registry,
             device,
             cfg,
-            weights: GraphWeights::Target(&self.weights),
+            weights: GraphWeights::Target(super::residency::for_rows(&self.weights, &self.restored, rows)),
             served: self.served.as_ref(),
             floor: None,
             shape: self.shape,
@@ -1055,6 +1085,15 @@ impl<'a> Encode<'a, '_> {
         self.logits(&state, pass, step).map(Some)
     }
 
+    /// The next steps of a wide pass may reuse what the last ones dropped. A
+    /// narrow pass is not worth the barrier.
+    fn reclaim(&mut self) {
+        if self.rows >= joint::MIN_SLICE {
+            self.session.barrier();
+            reclaim_scratch();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attention_residual(
         &mut self,
@@ -1076,6 +1115,9 @@ impl<'a> Encode<'a, '_> {
         // would not leave.
         let fuse = fuse && !glp.is_some_and(|hook| hook.steers_attention(layer));
         let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
+        if injected.is_some() {
+            self.reclaim();
+        }
         let state = injected.as_ref().unwrap_or(input);
         if let Some(taps) = taps {
             taps.record(self, layer, state)?;
@@ -1156,6 +1198,7 @@ impl<'a> Encode<'a, '_> {
             layer, storage, pass, &input, selected, width, flash, glp,
             glp_coefficients.as_ref(), taps, text_mask, fuse, None,
         )?;
+        self.reclaim();
         // The residual is steered after expansion, the FFN output before it.
         let fuse = fuse && !glp.is_some_and(|hook| hook.steers_ffn(layer));
         let mut queued = None;
