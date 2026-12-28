@@ -238,11 +238,13 @@ pub(super) struct Parts<'a> {
 
 fn layer(file: &Gguf, index: usize) -> Result<Parts<'_>> {
     let prefix = format!("blk.{index}.");
+    let table = index != PLE_LAYER || file.has_table();
     let (count, shared) = sizes(file, &prefix)?;
     Ok(Parts {
         file,
         matrices: block(index, count, shared)
             .into_iter()
+            .filter(|r| table || !r.key.starts_with("ple_"))
             .map(|r| Matrix::bind(file, &prefix, r))
             .collect::<Result<_>>()?,
         experts: Some(experts(file, &prefix, count)?),

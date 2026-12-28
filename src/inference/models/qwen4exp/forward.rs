@@ -412,6 +412,8 @@ impl Graph<'_> {
             .collect();
         let mut pass = self.gpu.pass()?;
         let blocks = &self.blocks;
+        // A model pruned of its n-gram table has no matrices for it either.
+        let ngrams = blocks[PLE_LAYER].has("ple_key_value");
         let Window { trail, held, mut x, layer: first, .. } = if let Some(open) = open {
             open
         } else {
@@ -425,12 +427,14 @@ impl Graph<'_> {
                     pass.send()
                 })?
             };
-            let mut ngrams = Vec::with_capacity(rows * 2048);
-            for batch in &batches {
-                ngrams.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
+            if ngrams {
+                let mut values = Vec::with_capacity(rows * 2048);
+                for batch in &batches {
+                    values.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
+                }
+                self.scratch.write("ngram", 0, &values)?;
             }
             let held = batches.into_iter().map(ple::Batch::hold).collect();
-            self.scratch.write("ngram", 0, &ngrams)?;
             // The first layer, which runs meanwhile, reads none of this.
             self.scratch
                 .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
@@ -463,7 +467,7 @@ impl Graph<'_> {
         let s = &self.scratch;
         let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().take(until).skip(first) {
-            if layer == PLE_LAYER {
+            if layer == PLE_LAYER && ngrams {
                 run.ngrams(block, &mut x)?;
             }
             run.layer(block, layer, &mut x)?;

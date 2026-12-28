@@ -42,6 +42,9 @@ fn controls<const N: usize>(gguf: &GgufFile, key: &str) -> Result<[u64; N]> {
 }
 
 impl Hash {
+    /// Without a table every token reads row 0 of nothing.
+    const NONE: Self = Self { multipliers: [0; 3], sizes: [1; HEADS], offsets: [0; HEADS] };
+
     fn read(gguf: &GgufFile) -> Result<Self> {
         Ok(Self {
             multipliers: controls(gguf, CONTROLS[0])?,
@@ -99,7 +102,8 @@ impl Hash {
 /// The rows of the n-gram table in whatever type the file stores them.
 /// No pathname, full-model mapping or new tokenizer is needed for subsequent I/O.
 pub struct Descriptor {
-    table: Stored,
+    /// None: the model was made without one.
+    table: Option<Stored>,
     rows: usize,
     width: usize,
     hash: Hash,
@@ -114,6 +118,11 @@ pub(crate) fn rows_needed(gguf: &GgufFile) -> Result<usize> {
 impl Descriptor {
     pub(crate) fn from_set(set: &Files) -> Result<Self> {
         let gguf = set.text();
+        let width = 128;
+        if !gguf.has_table() {
+            let identity = set.identity();
+            return Ok(Self { table: None, rows: 0, width, hash: Hash::NONE, identity });
+        }
         let hash = Hash::read(gguf)?;
         let active = hash.extent()?;
         let rows = gguf
@@ -124,9 +133,8 @@ impl Descriptor {
             rows >= active,
             "{TABLE} has {rows} rows, but its vocabulary needs {active}"
         );
-        let width = 128;
         Ok(Self {
-            table: gguf.stored(TABLE, rows, width)?,
+            table: Some(gguf.stored(TABLE, rows, width)?),
             rows,
             width,
             hash,

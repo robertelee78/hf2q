@@ -589,11 +589,11 @@ fn gib(bytes: u64) -> String {
 fn storage(files: &Files) -> (Vec<(String, u64)>, String) {
     let text = files.text();
     let mut types = std::collections::BTreeMap::<String, u64>::new();
-    let mut table = String::new();
+    let mut table = "none in this model".to_string();
     for name in text.tensor_names() {
         let Some(info) = text.tensor_info(name) else { continue };
         if name == ple::TABLE {
-            table = format!("{:?}, {}", info.ggml_type, gib(info.byte_len as u64));
+            table = format!("{:?}, {}, read from SSD as needed", info.ggml_type, gib(info.byte_len as u64));
         } else {
             *types.entry(format!("{:?}", info.ggml_type)).or_default() += info.byte_len as u64;
         }
@@ -621,7 +621,7 @@ pub(crate) fn describe(files: &Files) -> String {
         "Architecture: {QWEN4} (Qwen4-35B-A3B: 40 layers, {experts} experts)\n\
          Files: {} text GGUF, {} tensors\n\
          Weights: {}\n\
-         N-gram table: {table}{from}, read from SSD as needed",
+         N-gram table: {table}{from}",
         files.text().shard_count(),
         files.text().tensor_count(),
         types.join(", "),
