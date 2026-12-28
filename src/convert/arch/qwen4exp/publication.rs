@@ -99,19 +99,15 @@ pub(crate) fn convert(
     text_only: bool,
     dry_run: bool,
 ) -> Result<u64> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Qwen4 conversion is experimental; set HF2Q_UNSAFE_EXPERIMENTS=1"
-    );
     let profile = match family {
         "qwen4exp" => Profile::B1,
         "qwen4exp-b2" => Profile::B2,
-        _ => anyhow::bail!("unknown experimental family {family}"),
+        _ => anyhow::bail!("unknown family {family}"),
     };
     let quant = Quant::parse(quant)?;
     ensure!(
         root.is_dir(),
-        "experimental Qwen4 requires a local HF checkpoint"
+        "Qwen4 conversion requires a local HF checkpoint"
     );
     ensure!(
         is_split_document_path(output)

@@ -4241,16 +4241,16 @@ fn load_and_spawn_on_route(
             }
         }
     }
-    // #727: the operator's reclaimed-slot spill budget reaches the Qwen and
-    // Gemma SlotAware workers through the loaded model (the worker owns the
+    // #727: the operator's reclaimed-slot spill budget reaches the Qwen,
+    // Gemma and Flash-1214 SlotAware workers through the loaded model (the worker owns the
     // store).
     if let Some(bytes) = config.slot_spill_budget_bytes {
         match &mut loaded {
             api::engine::LoadedModel::Qwen35(q) => q.slot_spill_budget_bytes = bytes,
             api::engine::LoadedModel::Gemma(g) => g.slot_spill_budget_bytes = bytes,
+            api::engine::LoadedModel::Deepseek41(d) => d.session.spill_budget(bytes),
             api::engine::LoadedModel::Qwen3VlText(_)
-            | api::engine::LoadedModel::Deepseek4(_)
-            | api::engine::LoadedModel::Deepseek41(_) => {}
+            | api::engine::LoadedModel::Deepseek4(_) => {}
         }
     }
     // ADR-040 Phase C iter-4 (C4) — route through `spawn_with_mode` so

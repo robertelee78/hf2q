@@ -6,7 +6,7 @@ mod plan;
 
 pub(crate) use companions::open;
 pub(super) use launch::{generate, serve};
-pub(crate) use launch::{calibrate, check_gate};
+pub(crate) use launch::calibrate;
 pub(super) use plan::MARKS;
 
 use super::api::engine::EngineMode;
@@ -640,7 +640,7 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         Ok(())
     })();
     match &result {
-        Ok(()) => println!("Serve support: ready (experimental; set HF2Q_UNSAFE_EXPERIMENTS=1)"),
+        Ok(()) => println!("Serve support: ready"),
         Err(error) => println!("Serve support: rejected — {error:#}"),
     }
     result

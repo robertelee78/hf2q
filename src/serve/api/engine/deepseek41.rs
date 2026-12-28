@@ -181,13 +181,9 @@ impl Worker {
         let idx = handle.slot_id.0 as usize;
         activity.assign_slot(handle.slot_id.0);
         decode.ui = activity.clone();
-        let persistent = self.cohort.persistent() && params.pictures.is_empty();
-        let mut begin = || self.cohort.begin(idx, &prompt, options, &params.pictures);
-        let resumed = if persistent {
-            self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, begin)
-        } else {
-            begin()
-        };
+        let resumed = self.supervisor.run("deepseek41_prompt_restore", PROMPT_IO_TIMEOUT, || {
+            self.cohort.begin(idx, &prompt, options, &params.pictures)
+        });
         let pending = match resumed {
             Ok(pending) => pending,
             Err(error) => return Err(SlotAwareGpuFatal::invariant_slot(handle, reply, error)),
