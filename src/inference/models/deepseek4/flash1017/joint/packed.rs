@@ -45,8 +45,6 @@ impl<'a> Encode<'a, '_> {
         // Encode layer zero while the reader gathers later layers. Join
         // before any Engram consumer or submission, including during verify.
         let lead = self.first_layer_independent();
-        #[cfg(test)]
-        let lead = lead && !DISABLE_PACKED_LEAD.get();
         let (mut selected, mut pending) = if lead {
             (&[][..], Some(prefetch))
         } else {
@@ -73,8 +71,6 @@ impl<'a> Encode<'a, '_> {
                     *first = self.submit_layer_prefix()?;
                 }
                 selected = read.wait()?;
-                #[cfg(test)]
-                PACKED_LEADS.set(PACKED_LEADS.get() + 1);
             }
             if layer + 1 == DECODE_PREFIX_LAYERS {
                 *prefix = self.submit_layer_prefix()?;

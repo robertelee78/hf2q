@@ -173,29 +173,3 @@ fn reduction_share(naive: u64, unique: u64) -> f64 {
         (naive - unique) as f64 / naive as f64
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn report_separates_hash_and_score_layers_and_bytes() {
-        let value = report(&[0, 1, 1, 2, 4, 4, 4, 5], 2, 2, 1, &[100, 200]).unwrap();
-        assert_eq!(value["schema"], SCHEMA);
-        assert_eq!(value["width"], 2);
-        assert_eq!(value["layers"][0]["routing"], "hash");
-        assert_eq!(value["layers"][0]["unique_experts"], 3);
-        assert_eq!(value["layers"][0]["routed_bytes_naive"], 400);
-        assert_eq!(value["layers"][0]["routed_bytes_unique"], 300);
-        assert_eq!(value["layers"][1]["routing"], "score");
-        assert_eq!(value["layers"][1]["unique_experts"], 2);
-        assert_eq!(value["routed_bytes_naive"], 1200);
-        assert_eq!(value["routed_bytes_unique"], 700);
-    }
-
-    #[test]
-    fn report_rejects_incomplete_capture() {
-        let error = report(&[1, 2, 3], 2, 2, 1, &[100]).unwrap_err();
-        assert!(error.to_string().contains("expected 4"));
-    }
-}

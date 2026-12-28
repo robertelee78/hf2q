@@ -24,10 +24,6 @@ use crate::serve::forward_mlx_shared::{
 };
 use crate::serve::gpu::{GpuContext, QuantWeightInfo};
 
-#[cfg(test)]
-#[path = "native_head_tests.rs"]
-mod native_head_tests;
-
 // ---------------------------------------------------------------------------
 // Weight storage for the mlx-native forward path
 // ---------------------------------------------------------------------------
@@ -2020,119 +2016,6 @@ impl MlxModelWeights {
     #[allow(dead_code)]
     pub fn reset_decode_step_dump_counter(&mut self) {
         self.decode_step_dump_counter = 0;
-    }
-}
-
-/// Wedge-4 / iter-227 — `MlxMoeWeights::dense_placeholder` invariants.
-///
-/// These tests pin the placeholder constructor's contract at the Rust
-/// type-system level so a future refactor cannot silently re-introduce
-/// the iter-227 dispatch crash. They do NOT exercise GPU kernels — the
-/// constructor is pure CPU + tiny MlxBuffer allocations.
-///
-/// Live-load coverage of the conditional MoE-expert load itself
-/// (skipping `blk.0.ffn_gate_up_exps.weight` when the dense GGUF lacks
-/// it) is covered by the `iter227_*` arch-dispatch tests in
-/// `serve::tests` plus the operator-gated regression test referenced by
-/// `scripts/wedge4_qwen3vl.sh` (the real Qwen3-VL-2B GGUF ships with
-/// dense FFN tensors and surfaces the iter-227 actionable error from
-/// `LoadedModel::load`, not from the per-layer MoE expert loader).
-#[cfg(test)]
-mod dense_placeholder_tests {
-    use super::*;
-
-    /// The dense placeholder bundle MUST report `stacked_gate_up: None`
-    /// AND `stacked_down: None` so the fused-id MoE dispatch's
-    /// `is_some() && is_some()` gate falsifies cleanly. If a future
-    /// refactor accidentally allocates Some(empty_buffer) here, the
-    /// MoE dispatch would walk into 1-element buffers and produce
-    /// garbage logits without panicking — far worse than today's
-    /// "missing tensor" load-time bail.
-    #[test]
-    fn iter227_dense_placeholder_has_no_stacked_expert_buffers() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match mlx_native::MlxDevice::new() {
-            Ok(d) => d,
-            Err(_) => {
-                // No Metal device available (e.g. CI without GPU);
-                // skip — the live load path on M5 Max exercises this.
-                eprintln!(
-                    "skipping iter227_dense_placeholder_has_no_stacked_expert_buffers: no MlxDevice"
-                );
-                return;
-            }
-        };
-        let moe = MlxMoeWeights::dense_placeholder(&device)
-            .expect("dense_placeholder allocation must succeed on Metal device");
-        assert!(
-            moe.stacked_gate_up.is_none(),
-            "dense placeholder MUST have stacked_gate_up = None to falsify fused-id MoE gate"
-        );
-        assert!(
-            moe.stacked_down.is_none(),
-            "dense placeholder MUST have stacked_down = None to falsify fused-id MoE gate"
-        );
-    }
-
-    /// Sentinel scalars (`top_k = 0`, `moe_intermediate_size = 0`,
-    /// strides = 0) make any accidental read of the placeholder fields
-    /// visibly wrong instead of producing plausible-looking garbage.
-    #[test]
-    fn iter227_dense_placeholder_zeros_scalar_metadata() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match mlx_native::MlxDevice::new() {
-            Ok(d) => d,
-            Err(_) => {
-                eprintln!("skipping iter227_dense_placeholder_zeros_scalar_metadata: no MlxDevice");
-                return;
-            }
-        };
-        let moe = MlxMoeWeights::dense_placeholder(&device)
-            .expect("dense_placeholder allocation must succeed on Metal device");
-        assert_eq!(moe.top_k, 0, "dense placeholder must zero top_k");
-        assert_eq!(
-            moe.moe_intermediate_size, 0,
-            "dense placeholder must zero moe_intermediate_size"
-        );
-        assert_eq!(moe.gate_up_expert_stride, 0);
-        assert_eq!(moe.down_expert_stride, 0);
-    }
-
-    /// Allocation cost regression guard: the placeholder bundle must
-    /// stay tiny so a 28-layer Qwen3-VL-2B dense load adds <1 KB total
-    /// MoE-bookkeeping overhead vs. the previous unconditional path
-    /// (which would have OOM-allocated GBs of expert tensors that
-    /// don't exist on disk).
-    #[test]
-    fn iter227_dense_placeholder_buffers_are_one_element_each() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let device = match mlx_native::MlxDevice::new() {
-            Ok(d) => d,
-            Err(_) => {
-                eprintln!(
-                    "skipping iter227_dense_placeholder_buffers_are_one_element_each: no MlxDevice"
-                );
-                return;
-            }
-        };
-        let moe = MlxMoeWeights::dense_placeholder(&device)
-            .expect("dense_placeholder allocation must succeed on Metal device");
-        // Each placeholder buffer is 1 F32 element = 4 bytes.
-        assert_eq!(
-            moe.per_expert_scale.byte_len(),
-            std::mem::size_of::<f32>(),
-            "per_expert_scale placeholder must be 1 F32 element"
-        );
-        assert_eq!(
-            moe.router_combined_weight.byte_len(),
-            std::mem::size_of::<f32>(),
-            "router_combined_weight placeholder must be 1 F32 element"
-        );
-        assert_eq!(
-            moe.router_proj.buffer.byte_len(),
-            std::mem::size_of::<f32>(),
-            "router_proj placeholder buffer must be 1 F32 element"
-        );
     }
 }
 

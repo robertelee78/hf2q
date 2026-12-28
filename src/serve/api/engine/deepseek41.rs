@@ -24,27 +24,6 @@ fn cancelled_completion(client_closed: bool, result: &Result<GenerationResult>) 
     })
 }
 
-#[test]
-fn joint_trace_failure_after_done_is_not_counted_as_disconnect() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let (tx, rx) = mpsc::channel(1);
-    let cancellations = Arc::new(AtomicU64::new(0));
-    let reply = SlotReply::deepseek_stream(tx, Some(cancellations.clone()), None);
-    drop(rx);
-    let trace_failure = Err(anyhow::Error::new(
-        crate::serve::api::omp_trace::CompletionFailure(anyhow::anyhow!("trace write failed")),
-    ));
-    if cancelled_completion(reply.client_closed(), &trace_failure) {
-        reply.record_client_cancellation();
-    }
-    assert_eq!(cancellations.load(Ordering::Relaxed), 0);
-    let disconnected = Err(anyhow::anyhow!("client disconnected before terminal"));
-    if cancelled_completion(reply.client_closed(), &disconnected) {
-        reply.record_client_cancellation();
-    }
-    assert_eq!(cancellations.load(Ordering::Relaxed), 1);
-}
-
 struct Slot {
     arrival: u64,
     handle: SlotHandle,

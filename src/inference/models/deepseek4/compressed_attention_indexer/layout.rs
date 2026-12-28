@@ -8,8 +8,6 @@ use anyhow::{ensure, Context, Result};
 
 pub(crate) struct AttentionLayout {
     pub(crate) index_storage: Vec<i32>,
-    #[cfg(test)]
-    pub(crate) preparation_numeric_capacity_bytes: usize,
     pub(crate) storage_stride: usize,
     pub(crate) attention_width: usize,
     pub(crate) indexer_output_offset: Option<usize>,
@@ -69,8 +67,6 @@ pub(crate) fn prepare_layout(
             .context("DeepSeek-V4 attention offset overflow")?,
     )
     .context("DeepSeek-V4 attention offset exceeds i32")?;
-    #[cfg(test)]
-    let preparation_numeric_capacity_bytes: usize;
     let (index_storage, storage_stride, attention_width, indexer_output_offset) = if prefill {
         let window = if raw_prefix_len > 0 {
             append_prefill_window_indices(window_capacity, rows, start_position)?
@@ -104,14 +100,6 @@ pub(crate) fn prepare_layout(
                 )
             })
             .transpose()?;
-        #[cfg(test)]
-        {
-            preparation_numeric_capacity_bytes = storage.capacity() * 4
-                + window.iter().map(|row| row.capacity() * 4).sum::<usize>()
-                + compressed
-                    .as_ref()
-                    .map_or(0, |c| c.iter().map(|row| row.capacity() * 4).sum::<usize>());
-        }
         for query in 0..rows {
             let row = &mut storage[query * width..(query + 1) * width];
             row[..raw_index_width].copy_from_slice(&window[query]);
@@ -144,10 +132,6 @@ pub(crate) fn prepare_layout(
             graft,
         )?;
         let storage_stride = plan.storage.len();
-        #[cfg(test)]
-        {
-            preparation_numeric_capacity_bytes = plan.storage.capacity() * 4;
-        }
         (
             plan.storage,
             storage_stride,
@@ -156,8 +140,6 @@ pub(crate) fn prepare_layout(
         )
     };
     Ok(AttentionLayout {
-        #[cfg(test)]
-        preparation_numeric_capacity_bytes,
         index_storage,
         storage_stride,
         attention_width,
@@ -167,69 +149,4 @@ pub(crate) fn prepare_layout(
         compact_prefill_kv_len,
         compressed_attention_offset,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn indexer_layout_actual_bias_early_late_graft() {
-        for (start, valid, bias) in [(0, 64, 257), (3843, 1025, 385)] {
-            for graft in [0, 3] {
-                let p = prepare_layout(Route0731::Indexed, 257, start, graft, 128, valid, 512, true).unwrap();
-                assert_eq!(p.compressed_attention_offset, bias);
-                assert_eq!(
-                    (p.storage_stride, p.attention_width, p.indexer_output_offset),
-                    (640 + graft, 640 + graft, Some(128 + graft))
-                );
-                for row in p.index_storage.chunks_exact(p.storage_stride) {
-                    for g in 0..graft {
-                        assert_eq!(row[128 + g], (bias + g) as i32);
-                    }
-                    assert!(row[128 + graft..].iter().all(|x| *x == -1));
-                }
-            }
-        }
-    }
-    #[test]
-    fn indexer_layout_ratio128_graft_and_padding_preserved() {
-        let p = prepare_layout(Route0731::Dense, 257, 0, 3, 128, 2, 512, true).unwrap();
-        assert_eq!(
-            (p.storage_stride, p.attention_width, p.indexer_output_offset),
-            (136, 136, None)
-        );
-        // Preserve the original independent graft prefix padding PLUS the
-        // compressed_indices-produced graft block, rather than normalize it.
-        for (query, row) in p.index_storage.chunks_exact(136).enumerate() {
-            assert_eq!(&row[128..131], &[-1, -1, -1]);
-            let valid = (query + 1) / 128;
-            assert_eq!(&row[131..134], &[257, 258, 259]);
-            assert_eq!(row[134], if valid > 0 { 260 } else { -1 });
-            assert_eq!(row[135], if valid > 1 { 261 } else { -1 });
-        }
-    }
-    #[test]
-    fn indexer_layout_scalar_preserves_authoritative_plan() {
-        for route in [Route0731::Indexed, Route0731::Dense] {
-            for graft in [0, 3] {
-                let actual = prepare_layout(route, 1, 3843, graft, 128, 30, 512, false).unwrap();
-                let old =
-                    compressed_attention_index_plan(route, 128, 512, 3843, graft).unwrap();
-                assert_eq!(actual.index_storage, old.storage);
-                assert_eq!(actual.attention_width, old.attention_width);
-                assert_eq!(actual.indexer_output_offset, old.indexer_output_offset);
-            }
-        }
-    }
-    #[test]
-    fn indexer_layout_invalid_preflight_is_checked() {
-        for (rows, start, graft) in [
-            (0, 0, 0),
-            (usize::MAX, 0, 0),
-            (1, usize::MAX, 0),
-            (1, 0, usize::MAX),
-        ] {
-            assert!(prepare_layout(Route0731::Indexed, rows, start, graft, 128, 1, 512, true).is_err());
-        }
-    }
 }

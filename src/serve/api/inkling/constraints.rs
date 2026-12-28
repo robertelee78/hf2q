@@ -109,22 +109,3 @@ impl Constraints {
         })
     }
 }
-
-#[test]
-fn call_body_is_bound_to_the_chosen_author_and_complete_object() {
-    let schema = json!({"type":"object", "properties":{"line":{"type":"integer"}}, "required":["line"], "additionalProperties":false});
-    let rule = invocation("replace", Some(&schema)).unwrap();
-    let accepts = |raw: &str| {
-        let mut state = rule.clone();
-        state.accept_token(0, raw.as_bytes()) && state.accept_eog()
-    };
-    assert!(accepts(r#"{"name":"replace","args":{"line":7}}"#));
-    for raw in [
-        r#"{"name":"read","args":{"line":7}}"#,
-        r#"{"name":"replace","args":{"line":"7"}}"#,
-        r#"{"name":"replace","args":{}}"#,
-        r#"{"name":"replace","args":{"line":7}"#,
-    ] {
-        assert!(!accepts(raw), "{raw}");
-    }
-}

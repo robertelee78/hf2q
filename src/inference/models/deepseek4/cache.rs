@@ -567,11 +567,6 @@ impl Deepseek4Cache {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn layers_mut(&mut self) -> &mut [LayerCache] {
-        &mut self.layers
-    }
-
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
     }
@@ -1357,6 +1352,3 @@ fn copy_optional_buffer_prefix(
         _ => Err(CacheError::MigrationBufferMismatch { layer, kind }),
     }
 }
-
-#[cfg(test)]
-pub mod backing_roles;

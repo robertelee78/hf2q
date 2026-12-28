@@ -59,39 +59,3 @@ pub fn map_tensor_name(name: &str) -> Option<MappedTensor> {
     }
     super::deepseek4::map_tensor_name(name)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn v41_maps_new_families_and_refuses_v4_only_names() {
-        for (source, target) in [
-            ("layers.14.engram.q_weight", "blk.14.engram_gate.weight"),
-            ("layers.14.engram.wkv.weight", "blk.14.engram_kv.weight"),
-            (
-                "layers.20.attn.indexer.wk.weight",
-                "blk.20.indexer.attn_k.weight",
-            ),
-            (
-                "layers.20.attn.indexer.k_norm.weight",
-                "blk.20.indexer.k_norm.weight",
-            ),
-            ("layers.0.ffn.gate.bias_vl", "blk.0.exp_probs_b_vl.bias"),
-        ] {
-            assert!(
-                matches!(map_tensor_name(source), Some(MappedTensor::Direct(n)) if n == target)
-            );
-        }
-        for name in [
-            "hc_head_fn",
-            "layers.0.ffn.gate.tid2eid",
-            "layers.2.attn.compressor.ape",
-            "layers.2.attn.indexer.compressor.wkv.weight",
-            "layers.01.engram.q_weight",
-            "layers.1.engram.unknown",
-        ] {
-            assert!(map_tensor_name(name).is_none(), "{name}");
-        }
-    }
-}

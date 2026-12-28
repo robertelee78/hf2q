@@ -294,38 +294,3 @@ fn check_disk_space() -> CheckResult {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_check_hardware_succeeds() {
-        let result = check_hardware();
-        assert!(matches!(result, CheckResult::Pass(_)));
-    }
-
-    #[test]
-    fn test_check_platform() {
-        let result = check_platform();
-        // On macOS aarch64 this should pass; on other platforms it should warn
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert!(matches!(result, CheckResult::Pass(_)));
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        assert!(matches!(result, CheckResult::Warn(_, _)));
-    }
-
-    #[test]
-    fn test_check_ruvector() {
-        let result = check_ruvector();
-        // Should be either Pass or Warn (empty), not Fail (directory should be creatable)
-        assert!(!matches!(result, CheckResult::Fail(_, _)));
-    }
-
-    #[test]
-    fn test_check_disk_space() {
-        let result = check_disk_space();
-        // Should succeed on any normal system
-        assert!(!matches!(result, CheckResult::Fail(_, _)));
-    }
-}

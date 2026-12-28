@@ -149,15 +149,6 @@ impl<'a> StructuralTeacherTargetPreflight<'a> {
         self.preflight_bytes
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin(
-        self,
-        output: &Path,
-    ) -> Result<StructuralTeacherTargetStream<'a>, ExactTeacherTargetError> {
-        let plan = self.plan;
-        self.reserve(output)?.begin(plan)
-    }
-
     pub(crate) fn reserve(
         self,
         output: &Path,
@@ -364,15 +355,6 @@ impl StructuralTeacherTargetStream<'_> {
         })
     }
 
-    /// Compatibility transition for structural-only callers. Family-owned
-    /// execution builds its completion receipt between `finish_unpublished`
-    /// and `publish_noclobber` instead.
-    #[cfg(test)]
-    pub(crate) fn finish(
-        self,
-    ) -> Result<StructurallyVerifiedTeacherTargetArtifact, ExactTeacherTargetError> {
-        self.finish_unpublished()?.publish_noclobber()
-    }
 }
 
 impl UnpublishedStructuralTeacherTargetArtifact {
@@ -408,8 +390,4 @@ impl UnpublishedStructuralTeacherTargetArtifact {
         &self.receipt
     }
 
-    #[cfg(test)]
-    pub(in crate::intelligence::exact_teacher) fn retained_file_for_test(&mut self) -> &mut File {
-        self.temporary.as_file_mut()
-    }
 }

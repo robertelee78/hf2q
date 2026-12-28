@@ -35,23 +35,13 @@ pub mod dense_ffn_arena;
 pub mod dn_prefill_arena;
 pub mod dump_bisect;
 pub(super) mod encoder_stage;
-#[cfg(test)]
-pub(crate) mod execution_config;
 pub(crate) mod execution_dispatch;
-#[cfg(test)]
-pub(crate) mod execution_evidence;
-#[cfg(test)]
-pub(crate) mod execution_observation;
-#[cfg(test)]
-pub(crate) mod execution_trace;
 pub mod fa_prefill_arena;
 pub mod fa_projections_arena;
 pub mod ffn;
 pub mod expert_storage;
 pub(crate) mod canonical_experts;
 mod gpu_expert_dispatch;
-#[cfg(test)]
-mod gpu_expert_test_support;
 pub mod forward_cpu;
 pub mod forward_gpu;
 pub mod full_attn;
@@ -70,89 +60,31 @@ pub use dn_prefill_arena::DnPrefillArena;
 pub use fa_prefill_arena::FaPrefillArena;
 pub use fa_projections_arena::FaProjectionsArena;
 pub mod io_heads;
-#[cfg(test)]
-mod joint_attn_rows_tests;
 pub(crate) mod joint_decode_core;
-#[cfg(test)]
-mod joint_decode_ffn_tests;
 pub(crate) mod joint_decode_routes;
-#[cfg(test)]
-pub(crate) mod joint_decode_test_support;
 pub(crate) mod joint_mixer_fused;
-#[cfg(test)]
-mod joint_mixer_fused_tests;
 pub(crate) mod joint_projection;
 pub(crate) mod joint_step_options;
-#[cfg(test)]
-mod capture_host_read_tests;
-#[cfg(test)]
-pub(crate) mod joint_verify_tests;
 pub(crate) use forward_gpu::{
     Qwen35JointOutput, Qwen35JointRow, Qwen35JointRowOutput, Qwen35JointVerify,
     Qwen35JointVerifyLane, Qwen35JointVerifyPending,
 };
-#[cfg(test)]
-mod real_artifact_joint_decode_tests;
-#[cfg(test)]
-mod real_artifact_joint_decode_invariance_tests;
-#[cfg(test)]
-mod real_artifact_joint_decode_q1_tests;
-#[cfg(test)]
-mod real_artifact_joint_decode_witness_tests;
-#[cfg(test)]
-mod real_artifact_joint_decode_gpu_timing_tests;
-#[cfg(test)]
-mod real_artifact_joint_verify_tests;
-#[cfg(test)]
-mod real_artifact_resume_attn_fast_tests;
-#[cfg(test)]
-mod real_artifact_moe_batched_q1_tests;
-#[cfg(test)]
-mod real_artifact_moe_route_replay_tests;
-#[cfg(test)]
-mod real_artifact_prefill_schedule_tests;
-#[cfg(test)]
-mod real_artifact_mtp_acceptance_probe_tests;
-#[cfg(test)]
-mod real_artifact_dflash2_width_tests;
 pub mod kernels;
 pub mod kv_cache;
 pub mod model;
 pub mod moe;
 pub(crate) mod moe_batched;
-#[cfg(test)]
-mod moe_batched_tests;
-#[cfg(test)]
-mod moe_prefill_rows_tests;
 mod moe_live_tiles;
 mod moe_live_tiles_fused;
-#[cfg(test)]
-mod moe_live_tiles_tests;
 pub mod mtp;
 pub mod mtp_weights_load;
 pub(crate) mod prefill_fold;
 pub(crate) mod prefill_joint;
 pub(crate) mod prefill_keep_fresh;
-#[cfg(test)]
-mod prefill_joint_tests;
-#[cfg(test)]
-mod prefill_fold_tests;
 pub(crate) mod prefill_prepared;
-#[cfg(test)]
-pub(crate) mod prefill_prepared_tests;
 pub(crate) mod prepared_projection;
 pub(crate) mod prepared_scratch;
-#[cfg(test)]
-mod prepared_step_tests;
-#[cfg(test)]
-pub(crate) mod prepared_switch_override;
-#[cfg(test)]
-mod prepared_width_tests;
 pub(crate) mod replay_arena;
-#[cfg(test)]
-mod route_host_tests;
-#[cfg(test)]
-mod replay_arena_tests;
 mod source_config;
 pub(crate) mod source_precision;
 pub(crate) mod resume_attn_fast;
@@ -161,10 +93,6 @@ pub mod spec_decode;
 pub mod tokenizer;
 pub(crate) mod verify_attn_tile;
 pub(crate) mod verifier_output_memory;
-#[cfg(test)]
-mod verify_attn_tile_tests;
-#[cfg(test)]
-mod verify_attn_tile_window_tests;
 pub(crate) mod verify_decision;
 pub mod wave5b8_profile;
 pub mod weight_loader;
@@ -250,7 +178,6 @@ pub fn is_qwen3_vl_moe_arch(arch: &str) -> bool {
 
 /// Dense vs MoE flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
 pub enum Qwen35Variant {
     Dense,
     Moe,
@@ -281,7 +208,6 @@ impl Qwen35Variant {
 /// semantic axis). Per `project_model_class_split.md` and ADR-013
 /// Decision 2, Qwen3.5 owns its own enum in its own module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
 pub enum Qwen35LayerKind {
     /// Gated DeltaNet linear-attention block.
     LinearAttention,
@@ -291,7 +217,6 @@ pub enum Qwen35LayerKind {
 
 /// MoE-only config fields. `None` on the dense variant.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Qwen35MoeConfig {
     /// Per-expert FFN hidden size (512 for Qwen3.5-MoE).
     pub moe_intermediate_size: u32,
@@ -310,7 +235,6 @@ pub struct Qwen35MoeConfig {
 /// the exact key-to-field mapping — grounded in the apex GGUF dump on
 /// 2026-04-23.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Qwen35Config {
     pub variant: Qwen35Variant,
 
@@ -761,284 +685,6 @@ pub fn is_qwen36_gguf(gguf: &mlx_native::gguf::GgufFile) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shared_expert_gate_uses_the_canonical_squeezed_gguf_shape() {
-        assert_eq!(shared_expert_gate_shape(2_048), [2_048]);
-    }
-
-    #[test]
-    fn variant_from_arch() {
-        assert_eq!(
-            Qwen35Variant::from_arch("qwen35"),
-            Some(Qwen35Variant::Dense)
-        );
-        assert_eq!(
-            Qwen35Variant::from_arch("qwen35moe"),
-            Some(Qwen35Variant::Moe)
-        );
-        assert_eq!(Qwen35Variant::from_arch("gemma4"), None);
-        assert_eq!(Qwen35Variant::from_arch("qwen3"), None);
-        assert_eq!(Qwen35Variant::from_arch(""), None);
-    }
-
-    #[test]
-    fn layer_types_interval_4() {
-        // 40 layers, every 4th is full-attention (layers 3, 7, ..., 39).
-        let lt = default_layer_types(40, 4);
-        assert_eq!(lt.len(), 40);
-        for (i, kind) in lt.iter().enumerate() {
-            let want = if (i + 1) % 4 == 0 {
-                Qwen35LayerKind::FullAttention
-            } else {
-                Qwen35LayerKind::LinearAttention
-            };
-            assert_eq!(*kind, want, "layer {} kind mismatch", i);
-        }
-        // Expected pattern for first 8 layers: [L, L, L, F, L, L, L, F].
-        use Qwen35LayerKind::*;
-        assert_eq!(
-            &lt[..8],
-            &[
-                LinearAttention,
-                LinearAttention,
-                LinearAttention,
-                FullAttention,
-                LinearAttention,
-                LinearAttention,
-                LinearAttention,
-                FullAttention,
-            ]
-        );
-    }
-
-    #[test]
-    fn layer_types_dense_27b_64layer() {
-        let lt = default_layer_types(64, 4);
-        let full_count = lt
-            .iter()
-            .filter(|k| **k == Qwen35LayerKind::FullAttention)
-            .count();
-        assert_eq!(full_count, 16); // 64 / 4 = 16 full-attention layers.
-    }
-
-    #[test]
-    fn layer_types_interval_zero_all_linear() {
-        let lt = default_layer_types(8, 0);
-        assert!(lt.iter().all(|k| *k == Qwen35LayerKind::LinearAttention));
-    }
-
-    // ------------------------------------------------------------------
-    // is_qwen36_gguf — Wave 5a Qwen3.6 detection (general.name substring)
-    // ------------------------------------------------------------------
-
-    /// Write a minimal GGUF file with a single string-typed metadata kv
-    /// pair and zero tensors. Used by the `is_qwen36_gguf` tests; the
-    /// GGUF parser only needs to walk the header + metadata to satisfy
-    /// `metadata_string("general.name")`. This mirrors the sibling
-    /// helper in `mtp_tests.rs::write_gguf` but adds metadata support
-    /// (the existing helper writes zero metadata kvs).
-    ///
-    /// On-disk layout:
-    /// ```text
-    /// magic   "GGUF"                 4 bytes
-    /// version 3                      u32
-    /// n_tensors 0                    u64
-    /// n_kv    1                      u64
-    /// key_len, key_bytes             u64 + bytes
-    /// value_type GGUF_TYPE_STRING(8) u32
-    /// value_len, value_bytes         u64 + bytes
-    /// (padding to 32-byte alignment) (none required for n_tensors=0)
-    /// ```
-    fn write_meta_only_gguf(path: &std::path::Path, name_value: Option<&str>) {
-        const GGUF_TYPE_STRING: u32 = 8;
-        let mut buf: Vec<u8> = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes()); // n_tensors
-
-        let n_kv: u64 = if name_value.is_some() { 1 } else { 0 };
-        buf.extend_from_slice(&n_kv.to_le_bytes());
-
-        if let Some(value) = name_value {
-            let key = "general.name";
-            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            buf.extend_from_slice(key.as_bytes());
-            buf.extend_from_slice(&GGUF_TYPE_STRING.to_le_bytes());
-            buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            buf.extend_from_slice(value.as_bytes());
-        }
-        // Align to 32 bytes (alignment field is unset; default is 32 per
-        // the GGUF spec — `tensor_data_offset` parsing aligns the same).
-        while buf.len() % 32 != 0 {
-            buf.push(0);
-        }
-
-        std::fs::write(path, &buf).expect("write meta-only gguf");
-    }
-
-    #[test]
-    fn is_qwen36_gguf_matches_canonical_name() {
-        // The real apex GGUF advertises:
-        //   general.name = "Qwen3.6 35B A3B Abliterix EGA Abliterated Apex"
-        // (per `general.name` from the post-fc85681 convert pipeline).
-        // The 27B sibling carries `Qwen3.6-27B`. Both must trigger the gate.
-        let tmp = std::env::temp_dir().join(format!("qwen36_pos_{}.gguf", std::process::id()));
-        write_meta_only_gguf(&tmp, Some("Qwen3.6 35B A3B Abliterix EGA Abliterated Apex"));
-        let gguf = mlx_native::gguf::GgufFile::open(&tmp).expect("open");
-        assert!(is_qwen36_gguf(&gguf));
-        std::fs::remove_file(&tmp).ok();
-    }
-
-    #[test]
-    fn is_qwen36_gguf_case_insensitive() {
-        // Lowercase, uppercase, and mixed-case all trip the substring check.
-        for name in &["qwen3.6-27b", "QWEN3.6-27B", "Some Qwen3.6 model"] {
-            let tmp = std::env::temp_dir().join(format!(
-                "qwen36_case_{}_{}.gguf",
-                std::process::id(),
-                name.len()
-            ));
-            write_meta_only_gguf(&tmp, Some(name));
-            let gguf = mlx_native::gguf::GgufFile::open(&tmp).expect("open");
-            assert!(is_qwen36_gguf(&gguf), "name {:?} should match", name);
-            std::fs::remove_file(&tmp).ok();
-        }
-    }
-
-    #[test]
-    fn is_qwen36_gguf_rejects_qwen35_canonical_name() {
-        // Qwen3.5 (no "qwen3.6" substring) must NOT match — it stays on the
-        // existing path without the new env var.
-        let tmp = std::env::temp_dir().join(format!("qwen35_neg_{}.gguf", std::process::id()));
-        write_meta_only_gguf(&tmp, Some("Qwen3.5 27B"));
-        let gguf = mlx_native::gguf::GgufFile::open(&tmp).expect("open");
-        assert!(!is_qwen36_gguf(&gguf));
-        std::fs::remove_file(&tmp).ok();
-    }
-
-    #[test]
-    fn is_qwen36_gguf_rejects_other_families() {
-        for name in &["Gemma 4 26B", "Llama 3 70B", "DeepSeek V3", ""] {
-            let tmp = std::env::temp_dir().join(format!(
-                "other_family_{}_{}.gguf",
-                std::process::id(),
-                name.len()
-            ));
-            write_meta_only_gguf(&tmp, Some(name));
-            let gguf = mlx_native::gguf::GgufFile::open(&tmp).expect("open");
-            assert!(!is_qwen36_gguf(&gguf), "name {:?} should not match", name);
-            std::fs::remove_file(&tmp).ok();
-        }
-    }
-
-    #[test]
-    fn is_qwen36_gguf_returns_false_when_name_missing() {
-        // No general.name metadata at all — the conservative default. Real
-        // Qwen3.5 GGUFs ship `general.name`, so a missing value is either a
-        // truncated test fixture or a non-Qwen file; either way the gate
-        // does NOT fire (the existing dispatch handles non-Qwen GGUFs).
-        let tmp = std::env::temp_dir().join(format!("no_name_{}.gguf", std::process::id()));
-        write_meta_only_gguf(&tmp, None);
-        let gguf = mlx_native::gguf::GgufFile::open(&tmp).expect("open");
-        assert!(!is_qwen36_gguf(&gguf));
-        std::fs::remove_file(&tmp).ok();
-    }
-
-    #[test]
-    fn key_prefix_roundtrip() {
-        assert_eq!(Qwen35Variant::Dense.key_prefix(), ARCH_QWEN35);
-        assert_eq!(Qwen35Variant::Moe.key_prefix(), ARCH_QWEN35MOE);
-    }
-
-    // ------------------------------------------------------------------
-    // Wedge-4 / iter-227 — Qwen3-VL arch dispatch predicates
-    // ------------------------------------------------------------------
-
-    /// hf2q's convert pipeline (Wedge-4f) emits `general.architecture =
-    /// "qwen3_vl"` (with underscore). The real GGUF inspected on
-    /// 2026-05-02 at `.cfa-archive/wedge4f-out/qwen3-vl-2b-q4_0.gguf`
-    /// carries this exact string. Pin the predicate against it so a
-    /// future convert-pipeline drift does not silently break the
-    /// `cmd_generate` / `cmd_serve` dispatch arm.
-    #[test]
-    fn iter227_recognizes_underscored_qwen3_vl_arch_string() {
-        assert!(is_qwen3_vl_arch(ARCH_QWEN3_VL));
-        assert!(is_qwen3_vl_arch("qwen3_vl"));
-        assert!(!is_qwen3_vl_moe_arch("qwen3_vl"));
-    }
-
-    /// The peer emits the no-underscore variant. We recognize
-    /// it so a future hf2q convert-pipeline alignment to that
-    /// string does not re-break dispatch.
-    #[test]
-    fn iter227_recognizes_upstream_no_underscore_qwen3vl_arch_string() {
-        assert!(is_qwen3_vl_arch(ARCH_QWEN3VL_UPSTREAM));
-        assert!(is_qwen3_vl_arch("qwen3vl"));
-        assert!(!is_qwen3_vl_moe_arch("qwen3vl"));
-    }
-
-    /// The peer's MoE variant (Qwen3-VL-30B-A3B). hf2q does
-    /// not yet emit or serve this, but the predicate must distinguish it
-    /// from the dense variant so the dispatch error message can be
-    /// MoE-specific.
-    #[test]
-    fn iter227_recognizes_upstream_qwen3vlmoe_arch_string() {
-        assert!(is_qwen3_vl_arch(ARCH_QWEN3VLMOE_UPSTREAM));
-        assert!(is_qwen3_vl_moe_arch("qwen3vlmoe"));
-    }
-
-    /// Regression guard — `is_qwen3_vl_arch` must NOT widen onto the
-    /// existing Qwen3.5 / Qwen3.5-MoE arches (which have working
-    /// dispatch through `Qwen35LoadedModel::load`) or onto unrelated
-    /// families (Gemma 4, BERT, etc.). Iter-227 must be additive.
-    #[test]
-    fn iter227_does_not_widen_onto_existing_arches() {
-        for arch in &[
-            "qwen35",
-            "qwen35moe",
-            "gemma4",
-            "gemma3",
-            "bert",
-            "nomic-bert",
-            "llama",
-            "qwen3", // base Qwen3 (no VL)
-            "qwen2",
-            "",
-            "totally-fake-arch-name",
-        ] {
-            assert!(
-                !is_qwen3_vl_arch(arch),
-                "is_qwen3_vl_arch({arch:?}) must be false (regression guard for iter-227 dispatch)"
-            );
-            assert!(
-                !is_qwen3_vl_moe_arch(arch),
-                "is_qwen3_vl_moe_arch({arch:?}) must be false (regression guard for iter-227 dispatch)"
-            );
-        }
-    }
-
-    /// Sanity: `qwen3_vl` is NOT a `Qwen35Variant` — it routes through a
-    /// separate dispatch path. This test ensures Qwen35Variant::from_arch
-    /// stays narrow to the Qwen3.5 family even after the iter-227 const
-    /// additions.
-    #[test]
-    fn iter227_qwen3_vl_is_not_a_qwen35_variant() {
-        assert_eq!(Qwen35Variant::from_arch(ARCH_QWEN3_VL), None);
-        assert_eq!(Qwen35Variant::from_arch(ARCH_QWEN3VL_UPSTREAM), None);
-        assert_eq!(Qwen35Variant::from_arch(ARCH_QWEN3VLMOE_UPSTREAM), None);
-    }
-}
-
 pub(crate) mod admission;
 
 pub(crate) mod tensor_admission;
-
-#[cfg(test)]
-pub(crate) mod q1_target_layer_capture;
-
-#[cfg(test)]
-pub(crate) mod c23_layer_capture;

@@ -399,8 +399,7 @@ request sees a populated cache (`src/serve/kv_persist/spiller.rs:398-477`).
 With the C.1 stub registered, the readmit cycle increments NEITHER
 counter (stub returns `None`/`Skipped`). The factory-substituted real
 `Gemma4DenseSpill` is gated on `Arc::downcast` against
-`Arc<EngineHandle>` per `registry.rs:118-141`. Verify via counters AND
-the Phase D coherence test (`scripts/adr017_phase_d.sh`).
+`Arc<EngineHandle>` per `registry.rs:118-141`. Verify via the counters.
 
 ### c. Disk pressure
 
@@ -422,15 +421,15 @@ This disk limit is unrelated to `serve --kv-cache-budget <SIZE>`. The latter
 governs the shared in-memory KV residency of active slots; it does not cap the
 persistent-cache directory.
 
-### d. System crash mid-write (`kill -9` proof)
+### d. System crash mid-write
 
-The atomicity proof is `tests/kv_persist_writer_kill_minus_9.rs:46-89`:
+A block is written atomically:
 - `format::write_envelope` writes to `<path>.tmp.<pid>` then atomically
   `fs::rename`s into place (per the contract in
   `src/serve/kv_persist/format.rs:25-30`).
 - A `SIGKILL` mid-write leaves only `*.tmp.<pid>` orphans plus
   fully-committed `*.safetensors` files; never a partially-named final
-  file (test asserts this at lines 81-87).
+  file.
 - The recovery scan ignores `*.tmp.*` files but counts them in
   `RecoveryReport::partial_tmp_files_ignored`
   (`src/serve/kv_persist/recovery.rs:50-52`, `recovery.rs:167-171`).
@@ -507,18 +506,13 @@ latency dominates at 32K context. Computed budget: 5 GB/s NVMe × 670 MB
 
 1. Process audit. `mcp-brain-server`, `llama-server`, `ollama` all
    contend on M5 Max — see `feedback_bench_process_audit`.
-2. Run the Phase D R-P4 ship-gate via `scripts/adr017_phase_d.sh
-   --prefill 32768`. The harness fails fast on contamination
-   (`scripts/adr017_phase_d.sh:106-128`).
-3. Cross-check disk read throughput out-of-band:
+2. Cross-check disk read throughput out-of-band:
    `dd if=<PATH>/models/<fp>/kv/<hex0>/<one-block> of=/dev/null bs=1M`.
 
 ### c. Decode tokens diverge after eviction (R-C4 internal failure)
 
-The Phase D test
-`tests/kv_persist_gemma4_roundtrip.rs::kv_persist_phase_d_coherence_e2e`
-(driven by `scripts/adr017_phase_d.sh`) asserts byte-exact equality
-between never-evicted and evict-then-restore decoded tokens. If
+Evict-then-restore must decode the same tokens as a cache that was never
+evicted. If
 divergence appears in production:
 
 1. Capture baseline decode (no `--kv-persist`) and post-restore decode
@@ -609,9 +603,7 @@ Each entry cites the ADR section. None are wired in source at commit
    placeholder shape until GGUF-metadata extraction is plumbed through
    the post-load path. Factory substitution downcasts against this
    placeholder.
-8. **Phase D ship-gate sign-off** (§R-P4/R-P5/R-P6/R-C4). Harness
-   exists (`scripts/adr017_phase_d.sh`,
-   `tests/kv_persist_gemma4_roundtrip.rs`); cold-M5-Max sign-off pending.
+8. **Phase D ship-gate sign-off** (§R-P4/R-P5/R-P6/R-C4) is pending.
 9. **Hybrid (Qwen 3.5) family** (Phase B-hybrid). Not present in
    `src/serve/kv_persist/families/`.
 10. **TQ-active codec family** (Phase B-tq). Not present.

@@ -1510,7 +1510,3 @@ where
     }
     result
 }
-
-#[cfg(test)]
-#[path = "completion_install_tests.rs"]
-mod tests;

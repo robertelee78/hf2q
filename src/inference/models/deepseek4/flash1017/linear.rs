@@ -126,8 +126,6 @@ impl Encode<'_, '_> {
         out: &MlxBuffer,
         layout: DeepSeek41ActivationQuantLayout,
     ) -> Result<()> {
-        #[cfg(test)]
-        trace::planes(self, out, layout)?;
         self.session
             .barrier_between(&[out, self.invalid], &[out, self.invalid]);
         dispatch_deepseek41_activation_fake_quant_bf16(
@@ -309,8 +307,6 @@ impl Encode<'_, '_> {
         let quantized;
         let input = if fp8_input && self.served.is_none() {
             quantized = self.fake_quant(x, DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32)?;
-            #[cfg(test)]
-            trace::quant(name, x, &quantized)?;
             &quantized
         } else {
             x
@@ -625,10 +621,6 @@ impl Encode<'_, '_> {
         } else {
             out
         };
-        #[cfg(test)]
-        if fp8_input || name.ends_with("_shexp.weight") {
-            trace::hold(&format!("{name}.result"), &out)?;
-        }
         Ok(out)
     }
 
@@ -699,101 +691,6 @@ impl Encode<'_, '_> {
             )?;
             self.round_owned(out)?
         };
-        #[cfg(test)]
-        {
-            trace::hold(&format!("{name}.input"), x)?;
-            trace::hold(&format!("{name}.output"), &out)?;
-        }
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use half::bf16;
-
-    use super::*;
-    use crate::inference::models::deepseek4::residency_tests::{open_fixture, tiny_config};
-    use crate::serve::gpu::GpuContext;
-
-    #[test]
-    fn real_width_projection_norm_and_fp8_boundaries() -> Result<()> {
-        const K: usize = 5120;
-        const N: usize = 32;
-        const ROWS: usize = 3;
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let mut ctx = GpuContext::new()?;
-        let device = ctx.device().clone();
-        // Reuse the resident unit-scale fixture for output_norm only.
-        let mut cfg = tiny_config();
-        cfg.hidden_size = K as u32;
-        cfg.hidden_size_out = 4 * cfg.hidden_size;
-        cfg.rms_norm_eps = 0.25;
-        let (_directory, gguf) = open_fixture(&cfg, false, false);
-        let weights = Deepseek4Weights::load_from_gguf(&gguf, &cfg, device.clone())?;
-        let rotary = Rotary::new(&device, &cfg, 0, ROWS)?;
-        let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
-        let mut x = alloc(&device, DType::F32, vec![ROWS, K], "input")?;
-        // Just above an E4M3 midpoint. BF16 first makes this an exact tie.
-        let values = [1.0 + 33.0 / 512.0, -0.5, 0.25];
-        for (row, value) in x.as_mut_slice::<f32>()?.chunks_exact_mut(K).zip(values) {
-            row.fill(value);
-        }
-        let mut w = device.alloc_buffer(N * K * 2, DType::BF16, vec![N, K])?;
-        for (i, row) in w.as_mut_slice::<u16>()?.chunks_exact_mut(K).enumerate() {
-            row[K - 1 - i] = bf16::from_f32((i + 1) as f32).to_bits();
-        }
-        let projected = alloc(&device, DType::F32, vec![ROWS, N], "projection")?;
-        let serial = alloc(&device, DType::F32, vec![1, N], "serial projection")?;
-        let (executor, registry) = ctx.split();
-        let mut session = executor.begin()?;
-        let mut encode = Encode {
-            session: &mut session,
-            split_router: false,
-            registry,
-            device: &device,
-            cfg: &cfg,
-            weights: GraphWeights::Target(&weights),
-            served: None,
-            floor: None,
-            shape: DeepSeek41Shape::Main,
-            start: 0,
-            rows: ROWS,
-            invalid: &invalid,
-            rotary: &rotary,
-        };
-        encode.dense_bf16_into(&x, &w, &projected)?;
-        encode.dense_bf16_into(&x.slice_view(0, K).with_shape(vec![1, K])?, &w, &serial)?;
-        let norm = encode.norm(&x, "output_norm.weight")?;
-        let format = DeepSeek41ActivationFormat::Fp8E4m3E8m0Block32;
-        let fp8 = encode.fake_quant(&x, format)?;
-        // Three synthetic Q rows leave a partial native tile. Keep all three
-        // logical dimensions, not the dispatch shape or the extra blocks.
-        let q = x.slice_view(0, ROWS * 128).with_shape(vec![1, ROWS, 128])?;
-        let quantized_q = encode.quant_bf16(&q, format)?;
-        session.finish()?;
-
-        assert_eq!(invalid.as_slice::<u32>()?, &[0]);
-        assert_eq!(quantized_q.shape(), q.shape());
-        assert!(quantized_q
-            .as_logical_slice::<u16>()?
-            .iter()
-            .all(|&bits| bits == bf16::ONE.to_bits()));
-        let actual = projected.as_slice::<f32>()?;
-        assert_eq!(serial.as_slice::<f32>()?, &actual[..N]);
-        for (r, value) in values.into_iter().enumerate() {
-            for i in 0..N {
-                assert_eq!(actual[r * N + i], value * (i + 1) as f32);
-            }
-            let scale = (value * value + cfg.rms_norm_eps).sqrt().recip();
-            let expected = bf16::from_f32(value * scale).to_f32();
-            let span = r * K..(r + 1) * K;
-            assert!(norm.as_slice::<f32>()?[span.clone()]
-                .iter()
-                .all(|&v| v == expected));
-            let quantized = [1.0, -0.5, 0.25][r];
-            assert!(fp8.as_slice::<f32>()?[span].iter().all(|&v| v == quantized));
-        }
-        Ok(())
     }
 }

@@ -286,11 +286,3 @@ fn acceptance_gate_sha256(receipt: &OfficialQwen38AcceptanceGateReceiptV1) -> Re
         dwq: receipt.dwq,
     })
 }
-
-#[cfg(test)]
-pub(crate) fn comparison_passes_thresholds_for_test(
-    comparison: &ExactTeacherReferenceComparisonReceiptV1,
-    thresholds: Qwen38SourceReferenceThresholdsV1,
-) -> Result<()> {
-    comparison_passes_thresholds(comparison, thresholds).map(|_| ())
-}

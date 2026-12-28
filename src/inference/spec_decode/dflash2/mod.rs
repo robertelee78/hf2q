@@ -8,8 +8,6 @@ pub mod adapters;
 pub mod config;
 pub mod forward;
 pub mod metadata;
-#[cfg(test)]
-mod probe;
 pub(crate) mod route_profile;
 pub mod proposal_repetition;
 pub mod runtime;

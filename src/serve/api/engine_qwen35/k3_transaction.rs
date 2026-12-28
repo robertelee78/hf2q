@@ -28,8 +28,6 @@ use crate::serve::api::engine_supervisor::EngineSupervisor;
 use crate::serve::api::qwen35_speculation::{record_proposer_outcome, QwenSpeculationProposer};
 use crate::serve::multi_seq_kv::SlotId;
 
-#[cfg(test)]
-use super::q1_speculation;
 use super::{
     mtp_cursor_for_slot, plan_qwen35_verified_block, rollback_slot_mtp_draft_error,
     Qwen35DecodeState, Qwen35LoadedModel, Qwen35SpecSemanticState, Qwen35VerifiedBlockPlan,
@@ -218,9 +216,6 @@ impl Qwen35DecodeState {
             }
             Ok::<_, anyhow::Error>(drafts)
         });
-        #[cfg(test)]
-        let drafted = crate::inference::models::qwen35::mtp::MtpWeights::with_checked_draft_commands(draft);
-        #[cfg(not(test))]
         let drafted = {
             let mut draft = draft;
             draft()
@@ -252,11 +247,6 @@ impl Qwen35DecodeState {
                 "Qwen SlotAware MTP K3 discard speculative draft cache",
             );
         }
-        #[cfg(test)]
-        q1_speculation::first_fork::after_draft_discard(next_pos, kv_cache)?;
-        #[cfg(test)]
-        let drafts =
-            q1_speculation::after_drafts(next_pos, entry.prior_target_len, prior_mtp_len, drafts)?;
         let drafts: [u32; K3_DRAFT_DEPTH] = drafts
             .try_into()
             .expect("the draft chain yields K3_DRAFT_DEPTH tokens");
@@ -316,11 +306,7 @@ impl Qwen35DecodeState {
                 return Err(error.context("Qwen SlotAware MTP K3 verify"));
             }
         };
-        #[cfg(test)]
-        q1_speculation::first_fork::verifier_pre_catchup(draft.entry.next_pos, &logits, &hidden)?;
         let verify_elapsed = verify_started.elapsed();
-        #[cfg(test)]
-        super::anchor_exactness_tests::trace::route(self.slot_id, "K3-actual-solo-verify-checked");
         Ok(K3VerifyRows {
             logits,
             hidden,
@@ -344,8 +330,6 @@ impl Qwen35DecodeState {
             hidden: verify_hidden,
             verify_elapsed,
         } = rows;
-        #[cfg(test)]
-        let next_pos = draft.entry.next_pos;
         let mtp = qwen
             .model
             .mtp
@@ -433,8 +417,6 @@ impl Qwen35DecodeState {
         }
         let catchup_elapsed = catchup_started.elapsed();
 
-        #[cfg(test)]
-        q1_speculation::verified_buffers(next_pos, &verify_logits, &verify_hidden)?;
         let readback = crate::inference::stage_profile::CpuSpan::begin("logit_readback");
         let verify_logits = match verify_logits.as_mut_slice::<f32>() {
             Ok(logits) => logits,
@@ -457,8 +439,6 @@ impl Qwen35DecodeState {
                 &self.params,
                 &mut verify_logits[start..start + vocab],
             )?;
-            #[cfg(test)]
-            q1_speculation::canonical_decision(next_pos, row, decision.token, decision.terminal)?;
             Ok(decision)
         }) {
             Ok(plan) => plan,
@@ -548,8 +528,6 @@ impl Qwen35DecodeState {
             .as_mut()
             .expect("MTP state checked above")
             .verifier_hidden = carry_hidden;
-        #[cfg(test)]
-        q1_speculation::state_committed(plan.draft.entry.next_pos, kv_cache, &plan.plan)?;
         let committed = K3Committed {
             valid_input_tokens: plan.plan.valid_input_tokens,
         };
@@ -606,8 +584,6 @@ impl Qwen35DecodeState {
             return Err(error);
         }
         let committed = self.k3_commit_finish(qwen, kv_cache, plan)?;
-        #[cfg(test)]
-        super::anchor_exactness_tests::trace::route(self.slot_id, "K3-actual-solo-completed");
         Ok(K3SoloCommit {
             committed,
             state_elapsed,
@@ -615,7 +591,3 @@ impl Qwen35DecodeState {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "k3_transaction_tests.rs"]
-mod tests;

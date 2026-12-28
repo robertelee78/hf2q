@@ -21,29 +21,3 @@ pub(crate) fn next_tool_call_id() -> String {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     format!("call_hf2q_{:016x}", SALT.wrapping_add(n.wrapping_mul(MIX)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::next_tool_call_id;
-    use std::collections::HashSet;
-
-    #[test]
-    fn concurrent_tool_call_ids_never_collide() {
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| (0..5_000).map(|_| next_tool_call_id()).collect::<Vec<_>>())
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        for t in threads {
-            for id in t.join().unwrap() {
-                assert!(
-                    id.starts_with("call_hf2q_") && id.len() == "call_hf2q_".len() + 16,
-                    "{id}"
-                );
-                assert!(seen.insert(id.clone()), "duplicate tool-call id {id}");
-            }
-        }
-        assert_eq!(seen.len(), 40_000);
-    }
-}

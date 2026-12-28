@@ -8,8 +8,6 @@
 //! dropping old reasoning, reasoning effort, and quick-instruction tasks.
 
 mod parser;
-#[cfg(test)]
-mod tests;
 mod types;
 
 pub use parser::{

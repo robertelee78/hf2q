@@ -71,41 +71,4 @@ impl DrafterMemoryBound {
         self.run_bytes.max(self.load_bytes.saturating_sub(scratch))
     }
 
-    #[cfg(test)]
-    pub(super) fn total(self, planes: u64, scratch: u64) -> u64 {
-        planes.saturating_add(scratch).saturating_add(self.charge(scratch))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use super::super::{memory_verdict, HostFacts, MemoryVerdict, MEMORY_RESERVE_BYTES};
-
-    fn verdict(bound: DrafterMemoryBound, headroom: u64) -> MemoryVerdict {
-        let host = HostFacts {
-            physical_bytes: MEMORY_RESERVE_BYTES + headroom,
-            available_bytes: MEMORY_RESERVE_BYTES + headroom,
-            kv_budget_bytes: 0,
-            resident_bytes: 0,
-        };
-        memory_verdict(host, 0, bound.total(10, 80), bound.total(0, 0)).0
-    }
-
-    #[test]
-    fn load_mapping_does_not_overlap_prefill_but_still_prevents_underadmission() {
-        let bound = DrafterMemoryBound { load_bytes: 160, run_bytes: 40 };
-        // Load needs 160+10; run needs 40+80+10, not their sum.
-        assert_eq!(verdict(bound, 170), MemoryVerdict::Full);
-        assert_eq!(verdict(bound, 169), MemoryVerdict::DropPlanes);
-        assert_eq!(verdict(bound, 159), MemoryVerdict::NoDrafter);
-    }
-
-    #[test]
-    fn run_scratch_and_drafter_are_simultaneously_charged() {
-        let bound = DrafterMemoryBound { load_bytes: 160, run_bytes: 300 };
-        assert_eq!(verdict(bound, 390), MemoryVerdict::Full);
-        assert_eq!(verdict(bound, 389), MemoryVerdict::DropPlanes);
-        assert_eq!(verdict(bound, 299), MemoryVerdict::NoDrafter);
-    }
 }

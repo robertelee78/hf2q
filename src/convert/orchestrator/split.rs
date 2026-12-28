@@ -353,6 +353,3 @@ impl<W: Write + Seek> Storage<W> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

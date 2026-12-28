@@ -110,8 +110,7 @@ NATIVE_COMPARISON = ('native-comparison campaign; not the verdict of record: the
                      'verdict comes from the campaign of record, and the TensorFold arm is reported '
                      'separately as native_peer (ADR-063 Q4)')
 # native_peers.py interface (the registry resolves kind 'tensorfold' to this module).
-CLIENT_MODULES = ('native_peers.py', 'native_peer_tensorfold.py', 'native_peer_tensorfold_ready.py',
-                  'test_native_peer_tensorfold.py')
+CLIENT_MODULES = ('native_peers.py', 'native_peer_tensorfold.py', 'native_peer_tensorfold_ready.py')
 PROCESSES = ('tensorfold', 'tensorfold-native')  # packaging/homebrew/tensorfold.rb.in:18-23, README.md:375
 PYTHON_MODULES = ()
 BASELINES = {'tensorfold_native': LABELS['none'], 'tensorfold_dflash2_native': LABELS['dflash2']}

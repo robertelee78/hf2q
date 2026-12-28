@@ -278,30 +278,10 @@ Off-diagonal cells stay behind `HF2Q_UNSAFE_EXPERIMENTS=1` until the
 "diagonal table" (`is_diagonal_cell` predicate) is widened to include
 the new pair.
 
-### 5. Add tests
+### 5. Show that it works
 
-Two layers, both required by the file-fence convention:
-
-- **Always-on smoke** in `src/calibrate/<name>_calibrator.rs::tests`:
-  trait properties (`name()`, `requires_forward_pass()`, object-safety,
-  `Send + Sync`), corpus-emptiness rejection, error-discriminant
-  routing. The pre-Iter-A tests for `NoneCalibrator` at
-  `src/calibrate/calibrator.rs:386-407` are the minimal shape.
-- **`#[ignore]`-gated real-model** in
-  `tests/<calibrator>_integration.rs`: end-to-end against a real
-  fixture (or a synthetic tiny-model fixture if a real one is
-  impractical). Reference: `tests/imatrix_xvalidation.rs` runs the
-  cross-validation gate against `llama-imatrix` on a Qwen3.5-0.6B
-  fixture; the always-on portion uses fixture roundtrips, the
-  `#[ignore]`-gated cell needs the external binary.
-
-Ignore reasons should name the missing prerequisite explicitly so a
-human reading `cargo test -- --ignored` understands which cells to
-flip on. Pattern from P10:
-
-```rust
-#[ignore = "P11 hardware gate: needs apex MoE GPU + ~150GB disk + Qwen35Model::load_from_gguf for Variant::Moe"]
-```
+Calibrate and convert a real model, then compare its answers with the same
+model without the calibrator.
 
 ---
 

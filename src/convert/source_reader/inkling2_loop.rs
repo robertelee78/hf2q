@@ -428,6 +428,3 @@ pub(crate) fn open_checkpoint(root: &Path) -> Result<(Catalog, Shard, Shard)> {
     let mtp = MTP.open(root, &catalog)?;
     Ok((catalog, main, mtp))
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

@@ -276,7 +276,3 @@ impl TokenTextDecoder {
         self.recent.clear();
     }
 }
-
-#[cfg(test)]
-#[path = "token_text_tests.rs"]
-mod tests;

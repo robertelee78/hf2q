@@ -33,20 +33,6 @@ pub(super) enum SetupBarrier {
 }
 
 impl SetupBarrier {
-    #[cfg(test)]
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::RootOpened => "root-opened",
-            Self::LockAcquired => "lock-acquired",
-            Self::PartialPrefixVerified => "partial-prefix-verified",
-            Self::PartialSynced => "partial-synced",
-            Self::BeforeRename => "before-rename",
-            Self::ConfigRenamed => "config-renamed",
-            Self::RootSynced => "root-synced",
-            Self::ConfigFullSynced => "config-full-synced",
-            Self::EndpointFullSynced => "endpoint-full-synced",
-        }
-    }
 }
 
 pub(super) struct ExistingConfig {
@@ -163,14 +149,6 @@ fn observe_existing_config_with_hook(
     })
 }
 
-#[cfg(test)]
-pub(super) fn read_existing_config_with_test_hook(
-    root_path: &Path,
-    hook: impl FnOnce(),
-) -> Result<Option<OperatorConfigV2>, SetupError> {
-    Ok(observe_existing_config_with_hook(root_path, hook)?.config)
-}
-
 pub(super) fn persist(
     root_path: &Path,
     config: &OperatorConfigV2,
@@ -285,34 +263,6 @@ fn persist_with_hook(
     Ok(true)
 }
 
-#[cfg(test)]
-pub(super) fn persist_with_test_hook(
-    root_path: &Path,
-    config: &OperatorConfigV2,
-    expected: &[u8],
-    hook: impl FnMut(SetupBarrier) -> Result<(), SetupError>,
-) -> Result<bool, SetupError> {
-    let observed = observe_existing_config(root_path)?;
-    persist_with_hook(root_path, config, expected, &observed, hook)
-}
-
-#[cfg(test)]
-pub(super) fn persist_observed_with_test_hook(
-    root_path: &Path,
-    config: &OperatorConfigV2,
-    expected: &[u8],
-    observed: &ExistingConfig,
-    hook: impl FnMut(SetupBarrier) -> Result<(), SetupError>,
-) -> Result<bool, SetupError> {
-    persist_with_hook(root_path, config, expected, observed, hook)
-}
-
-#[cfg(test)]
-fn abort_at_test_barrier(barrier: SetupBarrier) {
-    super::tests::abort_at_setup_barrier(barrier);
-}
-
-#[cfg(not(test))]
 fn abort_at_test_barrier(_barrier: SetupBarrier) {}
 
 fn verify_committed_config(
@@ -460,12 +410,6 @@ fn observe_existing_config_from_root(root: &Directory) -> Result<ExistingConfig,
         bytes,
         identity,
     })
-}
-
-#[cfg(test)]
-pub(super) fn hold_setup_lock(root_path: &Path) -> Result<unix::SetupLock, SetupError> {
-    let (root, _) = open_or_create_root(root_path)?;
-    acquire_lock(&root, LOCK_NAME)
 }
 
 fn remove_partial_if_private(root: &Directory) -> Result<(), SetupError> {

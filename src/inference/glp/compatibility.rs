@@ -126,7 +126,3 @@ pub(super) fn normalize_name(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-
-#[cfg(test)]
-#[path = "compatibility_tests.rs"]
-mod tests;

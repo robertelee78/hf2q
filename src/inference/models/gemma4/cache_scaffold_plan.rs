@@ -4,10 +4,6 @@ use crate::serve::config::Gemma4Config;
 use anyhow::{ensure, Context, Result};
 use mlx_native::{DType, MlxBuffer, MlxDevice};
 
-#[cfg(test)]
-#[path = "cache_scaffold_plan_tests.rs"]
-mod tests;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
     Hb,

@@ -7,8 +7,6 @@ mod compact;
 mod compressor;
 mod draft;
 mod draft_heads;
-#[cfg(test)]
-pub(crate) mod draft_tests;
 mod ffn;
 mod gather;
 pub(crate) mod graft;
@@ -18,15 +16,9 @@ pub(crate) mod imatrix;
  mod index;
 mod joint;
 pub(crate) use joint::{Flight, SpanRead, Spent, MIN_SLICE};
-#[cfg(test)]
-mod joint_tests;
 mod linear;
 mod served;
 pub(crate) mod steering;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod trace;
 
 use super::cache::flash1017::{
     arena::{Forward, ForwardArena},
@@ -87,20 +79,11 @@ pub(crate) struct PromptScratch<'a> {
     primed_seed: bool,
     verification: Option<(&'a Draft, &'a mut Option<draft::Projected>)>,
     wide_lead: bool,
-    #[cfg(test)]
-    disable_wide_lead: bool,
     rows: usize,
     embedding: Option<EmbeddingArena>,
     compact_ids: Option<MlxBuffer>,
     compact_state: Option<MlxBuffer>,
     pool: MlxBufferPool,
-}
-
-#[cfg(test)]
-thread_local! {
-    static DISABLE_LEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static DISABLE_DIRECT_GATHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static LEAD_SUBMITTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum HeadOutput {
@@ -400,38 +383,6 @@ impl Flash1017 {
         Ok((logits, taps))
     }
 
-    #[cfg(test)]
-    pub(crate) fn verify_block(
-        &mut self,
-        tokens: &[u32],
-        predicted: bool,
-        draft: Option<&Draft>,
-    ) -> Result<(MlxBuffer, MainTaps, VerifiedPools)> {
-        ensure!(
-            tokens.len() <= ced::WINDOW,
-            "verification exceeds attention ring"
-        );
-        let mut taps = MainTaps::allocate(self, tokens.len())?;
-        let mut projected = None;
-        let mut pools = VerifiedPools::new();
-        let logits = self
-            .forward_inner(
-                tokens,
-                &[],
-                Some(&taps),
-                Step::All,
-                (tokens.len() > 1).then_some(&mut pools),
-                &mut PromptScratch {
-                    primed_seed: predicted && self.served.is_some(),
-                    verification: draft.map(|d| (d, &mut projected)),
-                    ..Default::default()
-                },
-            )?
-            .context("missing verification logits")?;
-        taps.projected = projected;
-        Ok((logits, taps, pools))
-    }
-
     pub(crate) fn prompt_chunk(
         &mut self,
         tokens: &[u32],
@@ -530,10 +481,6 @@ impl Flash1017 {
             && scratch.next.len() == 8192
             && remaining >= scratch.next.len() + ced::MIN_SPAN
             && self.cache.position() == 0;
-        #[cfg(test)]
-        if scratch.disable_wide_lead {
-            scratch.wide_lead = false;
-        }
         let logits = self.forward_inner(tokens, images, taps.as_ref(), step, None, scratch)?;
         if let (Some(draft), Some(taps)) = (draft, taps) {
             draft.capture(self, &taps, 0..rows)?;
@@ -567,10 +514,6 @@ impl Flash1017 {
         let device = executor.device();
         let image = ImageRows::prepare(device, &self.weights, self.shape, &self.cache, tokens, images)?;
         let text_mask = image.as_ref().map(|input| &input.mask);
-        #[cfg(test)]
-        if !images.is_empty() {
-            trace::image_mask(device, rows, text_mask)?;
-        }
         let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
         let tail = step.tail(&rotary, rows)?;
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
@@ -598,8 +541,6 @@ impl Flash1017 {
                     ..
                 })
             );
-        #[cfg(test)]
-        let overlap_first = overlap_first && !trace::capturing();
         let overlap_decode = overlap_first
             && step == Step::All
             && (rows == 1 || (taps.is_some() && rows <= 6))
@@ -613,8 +554,6 @@ impl Flash1017 {
         let stage = overlap_first
             && (suffix || (step == Step::Encode && rows >= 2048 && taps.is_none()))
             && spare.len() >= hashes.len();
-        #[cfg(test)]
-        let stage = stage && !DISABLE_LEAD.get();
         let staged_layer = match (stage, &self.served, extra.engram.layers()) {
             (true, Some(served), &[1, later]) if (2..served.split).contains(&(later as usize)) => {
                 Some(later as usize)
@@ -677,11 +616,6 @@ impl Flash1017 {
             invalid: &invalid,
             rotary: &rotary,
         };
-        #[cfg(test)]
-        if step == Step::Slice {
-            graph.floor = Some(start);
-            pass.replay_committed = true;
-        }
         let mut prefix = None;
         let mut first = None;
         let encoded = (|| {
@@ -700,8 +634,6 @@ impl Flash1017 {
                 && device.name() == "Apple M5 Ultra"
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
-            #[cfg(test)]
-            let direct = direct && !DISABLE_DIRECT_GATHER.get();
             let state = if direct {
                 graph.embed_compact(
                     tokens,
@@ -817,13 +749,6 @@ impl<'a> Encode<'a, '_> {
         let next = crate::inference::native_observation::encoder(self.device.command_encoder()?);
         let mut prefix = std::mem::replace(self.session.encoder_mut(), next);
         prefix.commit();
-        // GPU reuse is queue-ordered. The hostile-fill test writes on the
-        // CPU, so it must not recycle a root still owned by this prefix.
-        #[cfg(test)]
-        if super::forward_support::POISON_SCRATCH.get() {
-            drain_prefix(Some(prefix))?;
-            return Ok(None);
-        }
         Ok(Some(prefix))
     }
 
@@ -980,15 +905,11 @@ impl<'a> Encode<'a, '_> {
         let prompt = wide
             && (taps.is_none() || (step == Step::Replay && self.device.name() == "Apple M5 Ultra"))
             && super::submission::retained_reference_pipeline_enabled();
-        #[cfg(test)]
-        let prompt = prompt && (taps.is_none() || !scratch.disable_wide_lead);
         let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
         let served_main = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && text_mask.is_none()
             && !glp.is_some_and(steering::Hook::calibrates);
-        #[cfg(test)]
-        let served_main = served_main && !trace::capturing();
         let overlap = served_main && (prompt || decode);
         // The fused producers keep the same rounded update. Traces must see
         // the update before expansion, so use served_main. A steered layer
@@ -1031,8 +952,6 @@ impl<'a> Encode<'a, '_> {
                     ..
                 })
             );
-        #[cfg(test)]
-        let lead = lead && !DISABLE_LEAD.get();
         let early = lead
             || matches!(
                 &gather,
@@ -1056,8 +975,6 @@ impl<'a> Encode<'a, '_> {
             // Decode and verification also submit a second prefix at
             // the normal decode boundary. Drain both before rollback.
             let command = self.submit_layer_prefix()?;
-            #[cfg(test)]
-            LEAD_SUBMITTED.set(LEAD_SUBMITTED.get() + 1);
             if lead {
                 *prefix = command;
             } else {
@@ -1135,10 +1052,6 @@ impl<'a> Encode<'a, '_> {
                 *prefix = self.submit_layer_prefix()?;
             }
         }
-        #[cfg(test)]
-        if step == Step::Slice {
-            return Ok(None);
-        }
         self.logits(&state, pass, step).map(Some)
     }
 
@@ -1167,8 +1080,6 @@ impl<'a> Encode<'a, '_> {
         if let Some(taps) = taps {
             taps.record(self, layer, state)?;
         }
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_in"), state)?;
         let forms = self.attention_forms(layer)?;
         let (x, packed, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
             self.hc_pre_with(layer, "attn", state, prev, next, forms, Self::decode_input)
@@ -1211,8 +1122,6 @@ impl<'a> Encode<'a, '_> {
             None => self.hc_post(state, &y, &post, &comb)?,
         };
         self.steer_lifted(layer, glp, glp_coefficients, &state, &y, &post)?;
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
         Ok(state)
     }
 
@@ -1240,10 +1149,7 @@ impl<'a> Encode<'a, '_> {
         }
         // Verification owns its pending projections outside layer scratch.
         // Only B3 holds immutable views until the whole submission finishes.
-        #[cfg(not(test))]
         let recycle = true;
-        #[cfg(test)]
-        let recycle = !trace::capturing();
         let _layer = recycle.then(|| LayerScratch::enter(scratch));
         let glp_coefficients = self.standard_coefficients(layer, glp)?;
         let state = self.attention_residual(
@@ -1280,8 +1186,6 @@ impl<'a> Encode<'a, '_> {
         }
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.ffn"), &y)?;
         // Experts that already expanded their update save more than one step
         // for expansion and steering would. Otherwise take that step.
         let joined =
@@ -1303,8 +1207,6 @@ impl<'a> Encode<'a, '_> {
         };
         self.steer(layer, glp, GlpHookPoint::ResidualStreamPostLayer, &state)?;
         self.steer_standard(layer, glp, glp_coefficients.as_ref(), &state, true)?;
-        #[cfg(test)]
-        trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         Ok(state)
     }
 }

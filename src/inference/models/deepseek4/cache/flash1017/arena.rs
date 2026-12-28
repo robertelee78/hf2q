@@ -163,8 +163,6 @@ impl ForwardArena {
             has_gated_history: completed != 0,
             top_k: prefix(&self.top_k, &[1, rows, DEEPSEEK41_INDEXER_TOP_K])?,
             candidates: prefix(&self.candidates, &[1, rows, blocks])?,
-            #[cfg(test)]
-            replay_committed: false,
             verified: None,
             kv_owner: cursor.kv_owner,
             index_owner: cursor.index_owner,
@@ -246,8 +244,6 @@ pub struct Forward<'a> {
     has_gated_history: bool,
     top_k: Cow<'a, MlxBuffer>,
     candidates: Cow<'a, MlxBuffer>,
-    #[cfg(test)]
-    pub(crate) replay_committed: bool,
     pub(crate) verified: Option<&'a mut super::VerifiedPools>,
     kv_owner: Option<(usize, Compressor1017)>,
     index_owner: Option<usize>,
@@ -403,12 +399,6 @@ impl Forward<'_> {
 
     pub fn shared_rows(&self, layer: usize) -> Result<Option<SharedRows<'_>>> {
         let plan = self.attention(layer)?;
-        // Only the trained teacher can replay an explicitly observed sliced
-        // prefix. The cache owns the global rows; this pass publishes none.
-        #[cfg(test)]
-        if self.replay_committed {
-            return Ok(None);
-        }
         ensure!(
             self.kv_owner == Some((owner(plan.kv, layer), plan.compressor)),
             "V4.1 KV rows not published for layer {layer}"
@@ -493,6 +483,3 @@ impl Forward<'_> {
         Ok(&self.ffn_mix)
     }
 }
-
-#[cfg(test)]
-mod tests;

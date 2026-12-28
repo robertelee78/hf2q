@@ -118,7 +118,7 @@ def history(client, previous, body, reply, turn, phase, receipt, seen):
 
 def cold_cached_bounds(reply, cold, count):
     # test_deepseek4_agentic.sh measures the repeated unary call separately
-    # from cached SSE. The four-agent wave uses run_agentic_cache_release_gate.sh.
+    # from cached SSE.
     cold_limit, cached_limit = (60000, 15000) if count == 4 else (30000, 10000)
     limit = cold_limit if cold else cached_limit
     require(0 <= reply['semantic_ttft_ms'] <= limit, '0731 semantic TTFT exceeded')

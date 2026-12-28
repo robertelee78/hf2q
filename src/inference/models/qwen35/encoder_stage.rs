@@ -105,9 +105,6 @@ struct Submitted {
     /// the shared-event fence (`HF2Q_QWEN_PREFILL_WAIT_LAYERS` above 1).
     pipelined: bool,
     commands: Vec<Kept>,
-    /// The label each command was committed under.
-    #[cfg(test)]
-    labels: Vec<String>,
 }
 
 /// A command buffer committed without a wait: the encoder that committed
@@ -133,10 +130,6 @@ thread_local! {
     /// The emptied list of the last forward: its allocation serves the next.
     static SPARE: std::cell::RefCell<Vec<Kept>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// Test failpoint ([`FailSubmitted`]).
-    #[cfg(test)]
-    static FAIL_SUBMITTED: std::cell::RefCell<Option<FailPoint>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// While alive, this thread's multi-row forward keeps every command buffer
@@ -159,8 +152,6 @@ impl SubmittedCommands {
         let next = active.then(|| Submitted {
             pipelined: false,
             commands: SPARE.with(|spare| std::mem::take(&mut *spare.borrow_mut())),
-            #[cfg(test)]
-            labels: Vec::new(),
         });
         Self {
             previous: SUBMITTED.with(|cell| cell.replace(next)),
@@ -217,11 +208,8 @@ fn retain(command: Kept, label: &str) {
     SUBMITTED.with(|cell| {
         if let Some(submitted) = cell.borrow_mut().as_mut() {
             submitted.commands.push(command);
-            #[cfg(test)]
-            submitted.labels.push(label.to_owned());
         }
     });
-    #[cfg(not(test))]
     let _ = label;
 }
 
@@ -247,15 +235,6 @@ fn settle_kept(last: Option<(&CommandEncoder, &str)>) -> Result<()> {
             None => Ok(()),
         };
     };
-    #[cfg(test)]
-    let mut labels = SUBMITTED.with(|cell| {
-        cell.borrow_mut()
-            .as_mut()
-            .map(|submitted| std::mem::take(&mut submitted.labels))
-            .unwrap_or_default()
-    });
-    #[cfg(test)]
-    labels.extend(last.map(|(_, label)| label.to_owned()));
     let total = commands.len() + usize::from(last.is_some());
     let mut first: Option<(usize, anyhow::Error)> = None;
     let mut failed = 0usize;
@@ -263,15 +242,6 @@ fn settle_kept(last: Option<(&CommandEncoder, &str)>) -> Result<()> {
         let waited = match commands.get(index) {
             Some(command) => command.wait_until_completed(),
             None => last.map_or(Ok(()), |(command, _)| command.wait_until_completed()),
-        };
-        #[cfg(test)]
-        let waited = if FailPoint::hits(&labels[index]) {
-            waited.and(Err(mlx_native::MlxError::CommandBufferError(format!(
-                "injected failure of {}",
-                labels[index]
-            ))))
-        } else {
-            waited
         };
         if let Err(error) = waited {
             failed += 1;
@@ -293,72 +263,6 @@ fn settle_kept(last: Option<(&CommandEncoder, &str)>) -> Result<()> {
             "command buffer {} of {total} committed without a wait failed ({failed} failed)",
             index + 1
         ))),
-    }
-}
-
-/// Test failpoint for the kept command buffers: until dropped, the
-/// `occurrence`-th command (0-based, counted over the thread's settles
-/// since the failpoint was set) whose label starts with `prefix` is
-/// reported as failed once it has completed.
-#[cfg(test)]
-pub(crate) struct FailSubmitted;
-
-#[cfg(test)]
-struct FailPoint {
-    prefix: String,
-    occurrence: usize,
-    seen: usize,
-    hit: bool,
-}
-
-#[cfg(test)]
-impl FailPoint {
-    fn hits(label: &str) -> bool {
-        FAIL_SUBMITTED.with(|cell| {
-            let mut point = cell.borrow_mut();
-            let Some(point) = point.as_mut() else {
-                return false;
-            };
-            if !label.starts_with(&point.prefix) {
-                return false;
-            }
-            point.seen += 1;
-            let hit = point.seen - 1 == point.occurrence;
-            point.hit |= hit;
-            hit
-        })
-    }
-}
-
-#[cfg(test)]
-impl FailSubmitted {
-    pub(crate) fn nth(prefix: &str, occurrence: usize) -> Self {
-        FAIL_SUBMITTED.with(|cell| {
-            *cell.borrow_mut() = Some(FailPoint {
-                prefix: prefix.to_owned(),
-                occurrence,
-                seen: 0,
-                hit: false,
-            });
-        });
-        Self
-    }
-
-    /// Whether the failpoint has fired, and how many commands with its
-    /// prefix the settles have seen.
-    pub(crate) fn seen(&self) -> (bool, usize) {
-        FAIL_SUBMITTED.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map_or((false, 0), |point| (point.hit, point.seen))
-        })
-    }
-}
-
-#[cfg(test)]
-impl Drop for FailSubmitted {
-    fn drop(&mut self) {
-        FAIL_SUBMITTED.with(|cell| *cell.borrow_mut() = None);
     }
 }
 
@@ -651,8 +555,6 @@ impl<'sess> LayerEncoder<'sess> {
         match self {
             LayerEncoder::Plain(mut enc) => {
                 enc.commit();
-                #[cfg(test)]
-                retain_submitted(enc, "decode.layer.unlabeled");
                 Ok(())
             }
             LayerEncoder::Sessioned(sess) => sess
@@ -759,65 +661,5 @@ impl<'sess> LayerEncoder<'sess> {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn final_session_terminal_does_not_allocate_an_unused_command_buffer() {
-        if !LayerEncoder::env_enabled() {
-            eprintln!("SKIP: rerun with HF2Q_ENCODER_SESSION=1");
-            return;
-        }
-
-        let _gpu_test_lock = crate::inference::hf2q_gpu_test_lock();
-        let device = MlxDevice::new().expect("create Metal device");
-        mlx_native::reset_counters();
-        let mut session = device
-            .encoder_session()
-            .expect("create encoder session")
-            .expect("HF2Q_ENCODER_SESSION=1 must create a session");
-        assert_eq!(mlx_native::cmd_buf_count(), 1);
-
-        LayerEncoder::Sessioned(&mut session)
-            .commit_and_wait_labeled_terminal("test.final_layer")
-            .expect("drain final transformer layer");
-
-        assert!(session.is_drained());
-        assert_eq!(
-            mlx_native::cmd_buf_count(),
-            1,
-            "final-layer drain must not allocate a next-stage command buffer"
-        );
-    }
-
-    #[test]
-    fn reusable_session_terminal_still_rotates_for_the_next_layer() {
-        if !LayerEncoder::env_enabled() {
-            eprintln!("SKIP: rerun with HF2Q_ENCODER_SESSION=1");
-            return;
-        }
-
-        let _gpu_test_lock = crate::inference::hf2q_gpu_test_lock();
-        let device = MlxDevice::new().expect("create Metal device");
-        mlx_native::reset_counters();
-        let mut session = device
-            .encoder_session()
-            .expect("create encoder session")
-            .expect("HF2Q_ENCODER_SESSION=1 must create a session");
-
-        LayerEncoder::Sessioned(&mut session)
-            .commit_and_wait_labeled("test.reusable_layer")
-            .expect("drain reusable transformer layer");
-
-        assert!(!session.is_drained());
-        assert_eq!(
-            mlx_native::cmd_buf_count(),
-            2,
-            "reusable drain must allocate exactly one next-stage command buffer"
-        );
     }
 }

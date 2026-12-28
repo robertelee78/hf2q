@@ -559,8 +559,8 @@ convert-only.
 | Tensor naming | Every tensor name matches the ADR-012 Decision 8 naming spec |
 | Peer load | `llama-cli --model out.gguf -p "Hello" -n 8` exits 0 |
 | Sidecar set | `tokenizer.json`, `tokenizer_config.json`, `config.json`, `generation_config.json`, `special_tokens_map.json` (and `chat_template.jinja` when present) are byte-identical copies alongside the GGUF |
-| MTP tensors (when `mtp_num_hidden_layers > 0`) | Round-trip integrity gate at `tests/convert_qwen35_mtp_roundtrip.rs` (Decision 19); 4 tensors land at `blk.{num_hidden_layers}.nextn.{enorm,hnorm,embed_tokens,eh_proj}.weight` |
-| mmproj (when `--emit-vision-tower` and `vision_config` present) | Pure-Rust emitter at `src/models/vit/`; produces `mmproj-<slug>-F16.gguf` per Decision 18 with three layers of structural / round-trip / spec-driven test coverage |
+| MTP tensors (when `mtp_num_hidden_layers > 0`) | 4 tensors land at `blk.{num_hidden_layers}.nextn.{enorm,hnorm,embed_tokens,eh_proj}.weight` |
+| mmproj (when `--emit-vision-tower` and `vision_config` present) | Pure-Rust emitter at `src/models/vit/`; produces `mmproj-<slug>-F16.gguf` per Decision 18 |
 | Smoke harness | `hf2q smoke --arch <qwen35\|qwen35moe> --quant q4_0` exits 0 with byte-identical transcripts across two fresh runs (Decision 16) |
 
 ### DWQ activation-based quantization for qwen35/qwen35moe
@@ -596,13 +596,6 @@ Real-model artifact production for the four end-deliverable GGUFs
   draft/accept loops are owned by ADR-013.
 - ViT compute path for the converted mmproj — ADR-005 phase 2c. ADR-012 P10
   ships the GGUF emitter; forward-pass execution is ADR-005's deliverable.
-
-### CI integration tests
-
-`tests/convert_qwen35_integration.rs` and
-`tests/convert_qwen35moe_integration.rs` run the full convert pipeline on
-synthetic tiny models (4 layers, hidden=64, 4 experts) to validate structural
-correctness and sidecar behavior without downloading real model weights.
 
 ---
 
@@ -640,13 +633,6 @@ Justification (P7 iter-3x/3y dequant round-trip RMSE bounds): Q4_K
 Q6_K-level regression even if the imatrix port introduced noise at the
 Q4_K-precision level. Callers wanting tighter or looser tolerances
 pass them explicitly.
-
-The `#[ignore]`-gated cell `xvalidation_vs_llama_imatrix_qwen35_smoke`
-(at `tests/imatrix_xvalidation.rs`) wires this comparator against the
-external `llama-imatrix` binary on a Qwen3.5-0.6B fixture; that cell
-is the pre-P11 close gate proving hf2q's pure-Rust port produces
-per-tensor `in_sum2` + `counts` numerically equivalent to the peer's
-C++ implementation.
 
 ---
 

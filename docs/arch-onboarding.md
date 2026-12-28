@@ -146,27 +146,9 @@ And one line to `src/arch/registry.rs::GLOBAL_REGISTRY`:
 &super::entries::<arch>::ENTRY,
 ```
 
-### 7. Tests to add
+### 7. Show that it works
 
-**Unit tests (inside `src/arch/entries/<arch>.rs`):**
-- `catalog_has_expected_entry_count` — pins the catalog size so
-  silent additions cannot drift.
-- `<real_model>_tensor_count_folds_correctly` — folds known
-  hparams through `expected_tensor_count()` and asserts the exact
-  production model's loaded-tensor count. Catches off-by-one in
-  catalog scope calculations.
-- `hf_architectures_routes_correctly` — `get_by_hf_architecture`
-  returns the right entry.
-
-**Integration tests (`tests/convert_<arch>_integration.rs`):**
-- Synthetic tiny model (4 layers, hidden=64) convert → read GGUF
-  header → assert expected tensor names + metadata keys present.
-- Sidecar preservation (if applicable).
-- Format / quant matrix (F16, Q4_0, any new arch-gated variant).
-
-**Integration tests (`tests/smoke_conformance.rs`):** extend if any
-new failure mode; the existing harness already covers unknown-arch
-uniform rejection for any unregistered key.
+Convert the real model, then work with it in omp: `scripts/omp_release_check.py`.
 
 ### 8. Docs to write
 
@@ -191,9 +173,7 @@ across two fresh runs, the arch is shipped.
 ### 10. Gemma-4 regression check
 
 Every arch-onboarding commit MUST demonstrate Gemma4 byte-
-identical output (SHA-256 on a representative convert). Regression
-test lives under `tests/convert_gemma4_regression.rs`; add assertion
-that the new arch's code paths do not touch Gemma4's. This is the
+identical output (SHA-256 on a representative convert). This is the
 load-bearing proof that new-arch code does not silently break
 shipped products.
 

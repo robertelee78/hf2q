@@ -25,8 +25,6 @@ use super::source_manifest::MANIFEST_SHA256;
 
 mod gate;
 
-#[cfg(test)]
-pub(super) use gate::comparison_passes_thresholds_for_test;
 use gate::trajectory_matching_prefix;
 pub(super) use gate::OfficialQwen38AcceptanceGateReceiptV1;
 
@@ -310,43 +308,4 @@ fn sha256_json(value: &impl Serialize) -> Result<String> {
     serde_json::to_vec(value)
         .map(|bytes| sha256(&bytes))
         .context("serialize acceptance evidence hash view")
-}
-
-#[cfg(test)]
-pub(super) fn threshold_evidence_for_test() -> (&'static [u8], &'static [u8], &'static [u8]) {
-    (
-        THRESHOLD_PROFILE_BYTES,
-        CALIBRATION_COMPARISON_BYTES,
-        POLICY_VALIDATION_COMPARISON_BYTES,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn verify_threshold_bundle_for_test(
-    profile_bytes: &[u8],
-    calibration_bytes: &[u8],
-    policy_validation_bytes: &[u8],
-    evidence_profile: &OfficialEvidenceProfileV1,
-) -> Result<VerifiedQwen38AcceptanceThresholdsV1> {
-    verify_threshold_bundle(
-        profile_bytes,
-        calibration_bytes,
-        policy_validation_bytes,
-        THRESHOLD_PROFILE_ARTIFACT_SHA256,
-        evidence_profile,
-    )
-}
-
-#[cfg(test)]
-pub(super) fn closed_acceptance_evidence_for_test() -> (&'static [u8], &'static [u8]) {
-    (ACCEPTANCE_COMPARISON_BYTES, ACCEPTANCE_GATE_BYTES)
-}
-
-#[cfg(test)]
-pub(super) fn verify_closed_acceptance_receipts_for_test(
-    authority: &VerifiedQwen38AcceptanceThresholdsV1,
-    comparison_bytes: &[u8],
-    gate_bytes: &[u8],
-) -> Result<()> {
-    verify_closed_acceptance_receipts(authority, comparison_bytes, gate_bytes).map(|_| ())
 }

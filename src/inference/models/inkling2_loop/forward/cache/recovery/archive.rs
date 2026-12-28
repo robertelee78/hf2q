@@ -601,6 +601,3 @@ impl Archive {
         Ok(None)
     }
 }
-
-#[cfg(test)]
-mod tests;

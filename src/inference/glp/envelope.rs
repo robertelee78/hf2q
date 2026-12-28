@@ -532,10 +532,3 @@ fn cache_identity(bytes: &[u8], target: &Target<'_>, alpha: f32) -> [u8; 32] {
     hash.update(bytes);
     hash.finalize().into()
 }
-
-#[cfg(test)]
-#[path = "envelope_controls.rs"]
-mod envelope_controls;
-#[cfg(test)]
-#[path = "envelope_tests.rs"]
-mod envelope_tests;

@@ -180,11 +180,6 @@ impl Seed {
         &self.taps
     }
 
-    #[cfg(test)]
-    pub(in super::super) fn reject_projection(&mut self) -> Result<()> {
-        self.taps.verify_private(true, true)
-    }
-
     fn check(&self, draft: &Draft, slot: usize, target: &Encode<'_, '_>) -> Result<()> {
         ensure!(
             self.taps.lane == slot

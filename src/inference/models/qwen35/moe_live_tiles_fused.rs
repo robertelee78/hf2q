@@ -372,16 +372,6 @@ pub(super) fn build_moe_ffn_layer_live_tiles_into(
     )
     .map_err(|e| anyhow!("{} weighted reduce: {e}", context()))?;
 
-    #[cfg(test)]
-    super::moe_batched::retain_routing_for_tests(
-        &logits,
-        &ids,
-        &routing_weights,
-        r,
-        ne as usize,
-        top_k,
-    )?;
-
     Ok(MoeBatchedRouting {
         ids,
         weights: routing_weights,

@@ -25,10 +25,6 @@ use super::types::{SourcePrecisionDType, SourcePrecisionDisposition, SourcePreci
 const TOPOLOGY_SCHEMA_VERSION: u32 = 1;
 const TOPOLOGY_PROFILE: &str = "dense_qwen35_source_bf16_topology_v1";
 
-#[cfg(test)]
-mod test_support;
-#[cfg(test)]
-pub(super) use test_support::expected_profile_for_config_for_test;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -161,11 +157,6 @@ impl VerifiedQwen35Bf16TopologyV1 {
         &self.topology_sha256
     }
 
-    #[cfg(test)]
-    pub(crate) fn source_count(&self) -> usize {
-        self.records.len()
-    }
-
     pub(crate) fn future_tensor_count(&self) -> usize {
         self.future_bf16_tensors + self.future_f32_tensors
     }
@@ -217,10 +208,6 @@ impl VerifiedQwen35Bf16TopologyV1 {
         )
     }
 
-    #[cfg(test)]
-    pub(super) fn records_for_test(&self) -> &[Qwen35SourceTopologyRecord] {
-        &self.records
-    }
 }
 
 #[derive(Debug)]

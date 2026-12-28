@@ -14,7 +14,7 @@ from qwen38_n1_verdict import require
 
 NAME = "qwen36-vendor-coding-v1"
 SETUPS = (NAME,)
-EXTRA_MODULES = ("request_setup.py", "test_request_setup.py")
+EXTRA_MODULES = ("request_setup.py",)
 # Qwen/Qwen3.6-35B-A3B@995ad96eacd98c81ed38be0c5b274b04031597b0 README.md "Best Practices",
 # "Thinking mode for precise coding tasks (e.g., WebDev)": temperature=0.6, top_p=0.95, top_k=20,
 # min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0. hf2q accepts presence_penalty and min_p

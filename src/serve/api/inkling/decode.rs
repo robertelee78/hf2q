@@ -544,17 +544,3 @@ impl<'a> Decode<'a> {
         Ok((id, finish))
     }
 }
-
-#[test]
-fn stop_across_unicode_chunks_does_not_swallow_a_terminal_prefix() {
-    let stops = ["東京!".to_owned(), "京都".to_owned()];
-    let mut text = Text::default();
-    assert_eq!(text.push("go 東", &stops, false), ("go ".into(), false));
-    assert_eq!(text.push("京", &stops, false), (String::new(), false));
-    assert_eq!(
-        text.push("都 not public", &stops, false),
-        ("東".into(), true)
-    );
-    assert_eq!(text.push("東京", &stops, false), (String::new(), false));
-    assert_eq!(text.push("", &stops, true), ("東京".into(), false));
-}

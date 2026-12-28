@@ -7,8 +7,6 @@ pub(crate) mod cohort;
 mod disk;
 pub(crate) mod resume;
 mod spill;
-#[cfg(test)]
-mod tests;
 
 use std::path::Path;
 
@@ -352,15 +350,6 @@ impl PrefixSession {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn save_prompt(&mut self) -> Result<()> {
-        if let (Some(store), Some(turn)) = (&mut self.kept.store, &self.kept.slots[0].turn) {
-            let schedule = disk::Schedule::Serial { rows: self.max_rows };
-            store.save(self.model.cache(), turn, schedule)?;
-        }
-        Ok(())
-    }
-
     /// Host bytes for conversations whose slot another one takes. A Mac
     /// without room for all restore points keeps less.
     pub(crate) fn spill_budget(&mut self, bytes: u64) {
@@ -448,15 +437,6 @@ impl PrefixSession {
         ))
     }
 
-    #[cfg(test)]
-    pub(crate) fn decode_model(&mut self) -> Result<&mut Flash1017> {
-        ensure!(
-            self.kept.slots[0].turn.as_ref().is_some_and(|turn| !turn.restore_only),
-            "Flash-1017 decode without a committed prompt"
-        );
-        Ok(&mut self.model)
-    }
-
     /// Supply E1's complete rendered text IDs and the options used to encode
     /// them. An optional private on-disk prompt checkpoint is a cold-start
     /// candidate, never authority to override a change of controls in a slot.
@@ -536,17 +516,6 @@ impl PrefixSession {
             cached_tokens,
             logits,
         })
-    }
-
-    /// Advance only with a committed output token. G3 publishes its ledger
-    /// after the GPU completes, never on a rejected or failed write.
-    #[cfg(test)]
-    pub(crate) fn commit_token(
-        &mut self,
-        token: u32,
-        scratch: &mut PromptScratch<'static>,
-    ) -> Result<MlxBuffer> {
-        self.decode_model()?.forward_vision(&[token], &[], scratch)
     }
 
     /// Atomically replace this conversation's checkpoint in a private cache

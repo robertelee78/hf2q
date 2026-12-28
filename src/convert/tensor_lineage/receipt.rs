@@ -108,15 +108,6 @@ impl VerifiedSourceToStoredConversion {
         &self.receipt
     }
 
-    #[cfg(test)]
-    pub(crate) fn artifact_bytes(&self) -> u64 {
-        self.receipt.gguf_container.byte_len
-    }
-
-    #[cfg(test)]
-    pub(crate) fn artifact_sha256(&self) -> &str {
-        &self.receipt.gguf_container.sha256
-    }
 }
 
 fn is_lower_sha256(value: &str) -> bool {

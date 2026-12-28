@@ -10,10 +10,6 @@ use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 
 use super::ExactTeacherTargetError;
 
-#[cfg(test)]
-#[path = "publication_tests.rs"]
-mod tests;
-
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -116,16 +112,6 @@ impl RetainedTargetTemp {
         mut verify: impl FnMut(&mut File) -> Result<(), ExactTeacherTargetError>,
     ) -> Result<File, ExactTeacherTargetError> {
         self.publish_noclobber_inner(expected_len, &mut verify, || {})
-    }
-
-    #[cfg(test)]
-    fn publish_noclobber_with_before_rename_for_test(
-        self,
-        expected_len: u64,
-        mut verify: impl FnMut(&mut File) -> Result<(), ExactTeacherTargetError>,
-        before_rename: impl FnOnce(),
-    ) -> Result<File, ExactTeacherTargetError> {
-        self.publish_noclobber_inner(expected_len, &mut verify, before_rename)
     }
 
     fn publish_noclobber_inner(

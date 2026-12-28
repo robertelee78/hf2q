@@ -1,8 +1,5 @@
 //! Bounded, owned structured-corpus artifact verification.
 
-#[cfg(test)]
-use std::io::Read;
-
 use sha2::{Digest, Sha256};
 
 use super::types::*;
@@ -49,51 +46,6 @@ fn validate_expected_identity(
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn verify_calibration_corpus_artifact(
-    request: &VerifyCalibrationCorpusRequest,
-) -> Result<VerifiedCalibrationCorpus, CalibrationInputError> {
-    validate_limits(request.limits)?;
-    validate_expected_identity(request)?;
-    let file =
-        std::fs::File::open(&request.path).map_err(|source| CalibrationInputError::Read {
-            path: request.path.clone(),
-            source,
-        })?;
-    let observed_len = file
-        .metadata()
-        .map_err(|source| CalibrationInputError::Read {
-            path: request.path.clone(),
-            source,
-        })?
-        .len();
-    if observed_len == 0 || observed_len > request.limits.max_artifact_bytes {
-        return Err(CalibrationInputError::InvalidDataset(
-            "calibration corpus artifact is empty or exceeds its byte bound".into(),
-        ));
-    }
-    let capacity = usize::try_from(observed_len).map_err(|_| {
-        CalibrationInputError::InvalidDataset(
-            "calibration corpus artifact length is not addressable".into(),
-        )
-    })?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(request.limits.max_artifact_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| CalibrationInputError::Read {
-            path: request.path.clone(),
-            source,
-        })?;
-    if bytes.is_empty()
-        || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > request.limits.max_artifact_bytes
-    {
-        return Err(CalibrationInputError::InvalidDataset(
-            "calibration corpus artifact changed size or exceeded its byte bound".into(),
-        ));
-    }
-    verify_calibration_corpus_bytes(&bytes, request)
 }
 
 /// Verify compile-time embedded corpus bytes under the same exact contract as

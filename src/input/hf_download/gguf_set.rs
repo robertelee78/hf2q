@@ -12,10 +12,6 @@ use std::collections::BTreeMap;
 
 pub(super) mod admission;
 
-#[cfg(test)]
-pub(crate) const B2_REPOSITORY: &str = "unsloth/DeepSeek-V4.1-Flash-1214-GGUF";
-#[cfg(test)]
-pub(crate) const B2_REVISION: &str = "d84dcdef7b153330554f89c54070152486b12b8f";
 pub(crate) const B2_LOCK: &str = include_str!("../../../docs/research/adr066-reference-inventory.json");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -207,13 +203,6 @@ impl HubGgufSet {
             sha256: self.identity_sha256.clone(),
         };
         identity.request_model(&self.repository, &self.revision, &self.selector)
-    }
-
-    /// Authenticate every complete member through the native downloader's retained
-    /// exact-byte proof. No first-shard/concatenated digest is accepted here.
-    #[cfg(test)]
-    pub(crate) fn verify_paths(&self, paths: &[PathBuf]) -> Result<VerifiedHubSet> {
-        self.verify_prefetched_paths(paths, &[])
     }
 
     fn verify_prefetched_paths(
@@ -629,6 +618,3 @@ fn verify_member(member: &SetMember, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

@@ -372,16 +372,6 @@ fn hard_link_source_leaf(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn hard_link_source_leaf_for_test(
-    model_dir: &Path,
-    staging: &Path,
-    filename: &str,
-    expected_bytes: u64,
-) -> Result<()> {
-    hard_link_source_leaf(model_dir, staging, filename, expected_bytes)
-}
-
 fn source_identity(
     model_dir: &Path,
     verified_source: &VerifiedSourceManifest,

@@ -16,7 +16,7 @@ import native_owned
 
 HERE = Path(__file__).resolve().parent
 NATIVE9_SOURCE = HERE / "native_owned.py"
-KERNEL_IDENTITY_SOURCE = HERE.parent / "cache_release_orchestrator.py"
+KERNEL_IDENTITY_SOURCE = HERE / "kernel_process.py"
 
 import re
 import signal

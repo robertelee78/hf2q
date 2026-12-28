@@ -11,8 +11,6 @@ use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
 use std::ops::Range;
 
 mod pipeline;
-#[cfg(test)]
-pub(super) use pipeline::FAIL_AFTER_SUBMIT;
 mod seed;
 pub(super) use seed::{PackedTaps, Seed};
 
@@ -104,29 +102,6 @@ fn allocate_rows(
 }
 
 impl MainTaps {
-    #[cfg(test)]
-    pub(crate) fn verify_private(&mut self, eligible: bool, reject: bool) -> Result<()> {
-        if !eligible {
-            ensure!(self.projected.is_none(), "unexpected private projection");
-            return Ok(());
-        }
-        let projected = self
-            .projected
-            .as_mut()
-            .context("missing private projection")?;
-        let flag = &mut projected.invalid.as_mut_slice::<u32>()?[0];
-        ensure!(*flag == 0, "unexpected private projection fault");
-        if reject {
-            *flag = 1;
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn captured_values(&self) -> Result<&[f32]> {
-        Ok(self.values.as_logical_slice::<f32>()?)
-    }
-
     pub(super) fn allocate(model: &Flash1017, rows: usize) -> Result<Self> {
         Self::for_suffix(model, rows, rows)
     }
@@ -469,21 +444,6 @@ impl Draft {
         self.proposal(model, slot, first, HeadOutput::Owned, None, false, |block| block)
     }
 
-    /// The serving policy reads IDs and confidence only. Discard the full
-    /// Markov logits after validation, before recycling the proposal arena.
-    /// On a served slot this also stages the anchor for the ensuing verify.
-    #[cfg(test)]
-    pub(crate) fn predict(
-        &self,
-        model: &mut Flash1017,
-        first: u32,
-        dice: Option<crate::core::token_noise::Dice>,
-    ) -> Result<Forecast> {
-        self.proposal(model, 0, first, HeadOutput::ProposalScratch { leads: true }, dice, true, |block| {
-            block.forecast()
-        })?
-    }
-
     /// A joint verify gathers all seeds together, after all proposals finish.
     pub(crate) fn predict_at(
         &self,
@@ -540,8 +500,6 @@ impl Draft {
         // stay unique until submit drains, even on a partial encode failure.
         let mut pool = model.proposal_pool.take();
         let scratch = pool.as_mut();
-        #[cfg(test)]
-        let scratch = scratch.filter(|_| !trace::capturing());
         let cycle = scratch.map(LayerScratch::enter);
         let result = submit(
             model,
@@ -623,7 +581,7 @@ impl Draft {
                 let main = graph.draft_main(&features)?;
                 // The standalone B3 seed trace includes initial residuals and HC
                 // mixes, even though it does not produce predictions.
-                if block.is_none() && !cfg!(test) {
+                if block.is_none() {
                     graph.capture_windows(&main, &standalone.rings)?;
                     return Ok(None);
                 }
@@ -743,9 +701,6 @@ impl Encode<'_, '_> {
 
     fn capture_window(&mut self, layer: usize, main: &MlxBuffer, ring: &MlxBuffer) -> Result<()> {
         let mut input = linear::ProjectionInput::new(main);
-        #[cfg(test)]
-        let kv = trace::main_kv(layer, || self.window(layer, &mut input, &self.rotary.base))?;
-        #[cfg(not(test))]
         let kv = self.window(layer, &mut input, &self.rotary.base)?;
         self.write_window(&kv, ring)
     }
@@ -806,8 +761,6 @@ impl Encode<'_, '_> {
             "DSpark next mix",
         )?;
         for (layer, ring) in rings.iter().enumerate() {
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.residual_in"), &state)?;
             if let Some(main) = main {
                 self.rows = main_rows;
                 self.capture_window(layer, main, ring)?;
@@ -820,20 +773,12 @@ impl Encode<'_, '_> {
                 if let Some(command) = lead.take() {
                     // Start the first attention while encoding the rest of this proposal.
                     *command = self.submit_layer_prefix()?;
-                    #[cfg(test)]
-                    ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
                 }
                 let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
                 let y = self.ffn(layer, linear::ProjectionInput::new(&x), None, &mut None, None)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
             } else {
-                #[cfg(test)]
-                for key in ["hc_attn.previous", "hc_ffn.next"] {
-                    trace::hold(&format!("blk.{layer}.{key}"), &previous)?;
-                }
             }
-            #[cfg(test)]
-            trace::hold(&format!("blk.{layer}.residual_out"), &state)?;
         }
         block
             .map(|_| self.draft_heads(&state, &previous, first, weights, output, dice))
@@ -891,15 +836,6 @@ impl Encode<'_, '_> {
                 &output,
                 committed.min(WINDOW) as u32,
             )?;
-        }
-        #[cfg(test)]
-        for (name, view) in [
-            ("q", &q),
-            ("output", &output),
-            ("sinks", sinks),
-            ("ring", ring),
-        ] {
-            trace::hold(&format!("blk.{layer}.{name}"), view)?;
         }
         self.attention_output(layer, &output, phases, &mut None)
     }

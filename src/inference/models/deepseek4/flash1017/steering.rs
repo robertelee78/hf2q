@@ -139,10 +139,6 @@ impl Encode<'_, '_> {
         glp: Option<Hook<'_>>,
         state: &MlxBuffer,
     ) -> bool {
-        #[cfg(test)]
-        if trace::capturing() {
-            return false;
-        }
         matches!(glp, Some(Hook::Standard(bound))
             if bound.rank(layer as u32) == Some(1) && !bound.is_identity(layer as u32) && !bound.joined())
             && self.served.is_some()
@@ -224,22 +220,7 @@ impl Encode<'_, '_> {
         if bound.rank(layer).is_none() || (!fold && bound.joined()) {
             return Ok(());
         }
-        #[cfg(test)]
-        let label = format!(
-            "blk.{layer}.glp_standard.{}",
-            if fold { "fold" } else { "writer" }
-        );
-        #[cfg(test)]
-        if trace::capturing() {
-            self.session.barrier();
-            trace::snapshot(self, &format!("{label}.before"), activation)?;
-        }
         if bound.is_identity(layer) {
-            #[cfg(test)]
-            if trace::capturing() {
-                self.session.barrier();
-                trace::snapshot(self, &format!("{label}.after"), activation)?;
-            }
             return Ok(());
         }
         let coefficients = coefficients.context("missing layer-owned GLP coefficients")?;
@@ -267,10 +248,6 @@ impl Encode<'_, '_> {
             )?;
         }
         self.session.barrier();
-        #[cfg(test)]
-        if trace::capturing() {
-            trace::snapshot(self, &format!("{label}.after"), activation)?;
-        }
         Ok(())
     }
 
@@ -347,11 +324,6 @@ impl Encode<'_, '_> {
         let Some(direction) = bound.direction_for(layer as u32) else {
             return Ok(());
         };
-        #[cfg(test)]
-        if trace::capturing() {
-            self.session.barrier();
-            trace::snapshot(self, &format!("blk.{layer}.glp_input"), activation)?;
-        }
         if bound.alpha == 0.0 {
             return Ok(());
         }

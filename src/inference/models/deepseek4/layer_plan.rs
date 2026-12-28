@@ -202,11 +202,3 @@ pub(super) fn resolve1017(
         })
         .collect()
 }
-
-#[cfg(test)]
-pub(crate) fn plans0731(ratios: impl IntoIterator<Item = u32>) -> Vec<LayerPlan> {
-    ratios
-        .into_iter()
-        .map(|ratio| LayerPlan::Flash0731(Route0731::from_ratio(ratio).unwrap()))
-        .collect()
-}

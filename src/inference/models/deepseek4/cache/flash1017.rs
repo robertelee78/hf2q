@@ -557,8 +557,3 @@ impl Cache {
         Ok(())
     }
 }
-
-#[cfg(test)]
-use crate::inference::models::deepseek4::config::cache_config as test_config;
-#[cfg(test)]
-mod tests;

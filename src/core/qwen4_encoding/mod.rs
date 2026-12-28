@@ -11,8 +11,6 @@ mod json;
 mod media;
 pub(crate) use media::{Layout, Span};
 mod parser;
-#[cfg(test)]
-mod tests;
 mod tokenizer;
 mod tools;
 

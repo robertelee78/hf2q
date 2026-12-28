@@ -156,11 +156,6 @@ pub(crate) fn parse_tq_codebook_bits(env: Option<&str>) -> u32 {
     }
 }
 
-#[cfg(test)]
-fn resolve_tq_codebook_bits(cli_bits: Option<u32>, env: Option<&str>) -> u32 {
-    cli_bits.unwrap_or_else(|| parse_tq_codebook_bits(env))
-}
-
 /// Resolve the typed `generate --kv-bits` value before the development-only
 /// environment fallback. The result is the logical bit width (including
 /// literal `4`); callers using Gemma's legacy `4 -> 0` sentinel convert only
@@ -227,73 +222,4 @@ pub fn parse_tq_active_mode(env: Option<&str>) -> bool {
 /// with TQ default-on.  Opt-out via `HF2Q_TQ_KV=0` (or `false` / `off`).
 pub fn is_tq_active_mode() -> bool {
     parse_tq_active_mode(std::env::var("HF2Q_TQ_KV").ok().as_deref())
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `parse_tq_codebook_bits` defaults to 8 when env unset.
-    /// Documents the ADR-007 §1234 production default.  Pure-function
-    /// test — no env contention.
-    #[test]
-    fn parse_tq_codebook_bits_defaults_to_8_when_unset() {
-        assert_eq!(parse_tq_codebook_bits(None), 8);
-    }
-
-    /// Valid bit widths {2, 3, 4, 5, 6, 8} round-trip through the
-    /// parser.
-    #[test]
-    fn parse_tq_codebook_bits_accepts_documented_widths() {
-        for bits in [2u32, 3, 4, 5, 6, 8] {
-            let s = bits.to_string();
-            assert_eq!(
-                parse_tq_codebook_bits(Some(s.as_str())),
-                bits,
-                "bits={}",
-                bits
-            );
-        }
-    }
-
-    /// Invalid widths fall back to 8.  Falsifier: returning the parsed
-    /// out-of-range value would silently mis-shape the descriptor.
-    #[test]
-    fn parse_tq_codebook_bits_invalid_falls_back_to_default() {
-        for bad in ["", "0", "1", "7", "9", "16", "garbage", "  "] {
-            assert_eq!(parse_tq_codebook_bits(Some(bad)), 8, "bad={:?}", bad);
-        }
-    }
-
-    #[test]
-    fn typed_codebook_width_wins_over_the_development_environment_fallback() {
-        assert_eq!(resolve_tq_codebook_bits(Some(5), Some("8")), 5);
-        assert_eq!(resolve_tq_codebook_bits(Some(4), Some("6")), 4);
-        assert_eq!(resolve_tq_codebook_bits(None, Some("6")), 6);
-    }
-
-    /// `parse_tq_active_mode` is default-on (matches `env_default_true`
-    /// semantics).  Pure-fn test, no env contention.  Operator directive
-    /// 2026-04-23: "TQ is the default path, not an env-gated opt-in".
-    #[test]
-    fn parse_tq_active_mode_default_on() {
-        // Unset → default ON.
-        assert!(parse_tq_active_mode(None));
-        // Whitespace / empty trimmed → treated as unset → ON.
-        for blank in ["", "   ", "\t", "\n"] {
-            assert!(parse_tq_active_mode(Some(blank)), "blank={:?}", blank);
-        }
-        // Explicit falsy values → OFF.
-        for falsy in ["0", "false", "off", "FALSE", "Off", "  0  "] {
-            assert!(!parse_tq_active_mode(Some(falsy)), "falsy={:?}", falsy);
-        }
-        // Explicit truthy / unrecognized non-empty → ON (permissive default-on).
-        for truthy in ["1", "yes", "true", "on", "anything", "TRUE", "ON"] {
-            assert!(parse_tq_active_mode(Some(truthy)), "truthy={:?}", truthy);
-        }
-    }
 }

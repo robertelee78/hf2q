@@ -32,7 +32,7 @@ FIXTURE = Path(__file__).with_name("fixtures") / f"{ID}.rs"
 FIXTURE_REPO_PATH = f"{{REPO}}/scripts/four_agent/fixtures/{ID}.rs"
 FIXTURE_SHA256 = "cfa2a052035de194fd16965a6493601b2383c9ede219235c061d98fbe10ad96b"
 # Approval sources added to the client's source freeze when --workload is used.
-MODULES = ("coding_long_context.py", "test_coding_long_context.py")
+MODULES = ("coding_long_context.py",)
 # Per-read bound for this workload's tests/ports.rs. Every other tool result keeps the
 # canonical 64 KiB bound, and every request keeps the canonical 256 KiB wire bound.
 READ_LIMIT = 192 * 1024

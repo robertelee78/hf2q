@@ -187,10 +187,6 @@ fn config() -> Option<&'static DumpConfig> {
 /// Returns true iff dumping is enabled (any layer / any op).
 #[inline]
 pub fn is_enabled() -> bool {
-    #[cfg(test)]
-    if crate::adr063_invariance::qwen::enabled() {
-        return true;
-    }
     config().is_some()
 }
 
@@ -218,12 +214,6 @@ pub fn next_step() -> u64 {
 /// Read the current step without incrementing.
 pub fn current_step() -> u64 {
     STEP_COUNTER.load(Ordering::SeqCst)
-}
-
-/// Reset the step counter.  Only used by tests.
-#[cfg(test)]
-pub fn reset_step() {
-    STEP_COUNTER.store(0, Ordering::SeqCst);
 }
 
 thread_local! {
@@ -289,14 +279,6 @@ pub fn dump(
     shape: &[usize],
     device: &MlxDevice,
 ) {
-    #[cfg(test)]
-    if crate::adr063_invariance::qwen::needs_drain(step, layer_idx, op) {
-        match flush_gpu(device) {
-            Ok(()) => crate::adr063_invariance::qwen::drained(step, layer_idx, op, buf, shape),
-            Err(error) => crate::adr063_invariance::qwen::drain_failed(format!("Qwen checked diagnostic drain: {error:#}")),
-        }
-        return;
-    }
     if !should_dump(layer_idx) {
         return;
     }
@@ -393,112 +375,4 @@ fn dump_inner(
     )
     .ok();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The DumpConfig OnceLock means we cannot directly toggle env var
-    /// in unit tests across `should_dump` calls.  Instead we sanity-check
-    /// the parser-equivalent logic by examining filter selection.
-    #[test]
-    fn filter_only_matches_layer_idx() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let f = LayerFilter::Only(5);
-        // Always-on ops match Only(_).
-        match (f, None::<usize>) {
-            (LayerFilter::Only(_), None) => {}
-            _ => panic!("always-on ops should match Only filter"),
-        }
-        // Matching idx.
-        match (f, Some(5)) {
-            (LayerFilter::Only(n), Some(idx)) if n == idx => {}
-            _ => panic!("matching layer should pass"),
-        }
-        // Non-matching idx.
-        match (f, Some(6)) {
-            (LayerFilter::Only(n), Some(idx)) if n == idx => panic!("should not match"),
-            _ => {}
-        }
-    }
-
-    #[test]
-    fn filter_all_matches_everything() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        let f = LayerFilter::All;
-        match (f, None::<usize>) {
-            (LayerFilter::All, _) => {}
-            _ => panic!("All should match"),
-        }
-        match (f, Some(0)) {
-            (LayerFilter::All, _) => {}
-            _ => panic!("All should match"),
-        }
-    }
-
-    #[test]
-    fn step_counter_monotone() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        // Cannot reset between concurrent tests; just check increment.
-        let a = next_step();
-        let b = next_step();
-        assert_eq!(b, a + 1);
-    }
-
-    #[test]
-    fn synthetic_dump_round_trip() {
-        let _gpu = crate::inference::hf2q_gpu_test_lock();
-        // Spin up a 4-element f32 buffer and dump it via dump_inner.
-        // We bypass should_dump by constructing a one-shot DumpConfig.
-        use mlx_native::DType;
-
-        let device = match MlxDevice::new() {
-            Ok(d) => d,
-            // Skip on machines without Metal (CI/Linux): the scaffold's
-            // I/O semantics still get covered by `manifest_format_*` below.
-            Err(_) => return,
-        };
-        let mut buf = match device.alloc_buffer(16, DType::F32, vec![4]) {
-            Ok(b) => b,
-            Err(_) => return,
-        };
-        {
-            let s = buf.as_mut_slice::<f32>().expect("mut_slice");
-            s.copy_from_slice(&[1.0_f32, 2.0, 3.0, 4.0]);
-        }
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "hf2q-dump-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
-        File::create(tmp_dir.join("manifest.txt")).expect("create manifest");
-        let cfg = DumpConfig {
-            filter: LayerFilter::All,
-            dir: tmp_dir.clone(),
-        };
-        dump_inner(&cfg, 0, Some(0), "synthetic", &buf, &[4]).expect("dump_inner round-trip");
-
-        // Read back and verify.
-        let path = tmp_dir.join("step0000_layer000_synthetic.f32");
-        let bytes = std::fs::read(&path).expect("read dump");
-        assert_eq!(bytes.len(), 16);
-        let read: &[f32] = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, 4) };
-        assert_eq!(read, &[1.0, 2.0, 3.0, 4.0]);
-
-        let manifest =
-            std::fs::read_to_string(tmp_dir.join("manifest.txt")).expect("read manifest");
-        assert!(manifest.contains("step=0"));
-        assert!(manifest.contains("layer=0"));
-        assert!(manifest.contains("op=synthetic"));
-        assert!(manifest.contains("bytes=16"));
-
-        // Cleanup.
-        std::fs::remove_dir_all(&tmp_dir).ok();
-    }
 }

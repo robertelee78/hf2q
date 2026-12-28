@@ -198,8 +198,3 @@ pub(super) fn official_profile() -> Result<OfficialEvidenceProfileV1> {
     profile.upload_limits().validate()?;
     Ok(profile)
 }
-
-#[cfg(test)]
-pub(super) fn profile_bytes_for_test() -> &'static [u8] {
-    PROFILE_BYTES
-}

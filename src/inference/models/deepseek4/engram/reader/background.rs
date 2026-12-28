@@ -24,10 +24,6 @@ impl EngramReader {
         };
         let cancellation = Arc::new(Cancellation {
             cancelled: AtomicBool::new(false),
-            #[cfg(test)]
-            hook: None,
-            #[cfg(test)]
-            completed_reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let file = Arc::clone(&self.file);
         let (decoder, source) = (self.decoder, self.source_range.clone());

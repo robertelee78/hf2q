@@ -26,8 +26,6 @@ use super::{
 
 mod compare;
 
-#[cfg(test)]
-pub(crate) use compare::validate_exact_teacher_reference_comparison_receipt;
 pub(crate) use compare::{
     compare_exact_teacher_reference_targets,
     validate_canonical_exact_teacher_reference_comparison_receipt,

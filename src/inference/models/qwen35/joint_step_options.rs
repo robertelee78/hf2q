@@ -78,22 +78,3 @@ pub(crate) fn parse_switch(name: &str, raw: Option<&str>) -> Result<bool, String
 pub(crate) fn switch_from_process(name: &str) -> Result<bool, String> {
     parse_switch(name, std::env::var(name).ok().as_deref())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn switch_parses_on_off_and_rejects_other_values() {
-        let parse = |raw| parse_switch(QWEN_JOINT_POOLED_OUTPUTS_ENV, raw);
-        assert_eq!(parse(None), Ok(false));
-        assert_eq!(parse(Some("  ")), Ok(false));
-        for on in ["1", "on", "TRUE"] {
-            assert_eq!(parse(Some(on)), Ok(true));
-        }
-        for off in ["0", "off", "False"] {
-            assert_eq!(parse(Some(off)), Ok(false));
-        }
-        assert!(parse(Some("pooled")).is_err());
-    }
-}

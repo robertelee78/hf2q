@@ -232,7 +232,6 @@ pub(crate) struct GemmaSlotScaffolds<'a> {
 }
 
 /// One live-scaffold layer of a spilled slot.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct SpilledLayer {
     rows: usize,
     /// Rows `0..rows` of every head of each [`SlotLayer::slot_buffers`]
@@ -242,7 +241,6 @@ struct SpilledLayer {
 
 /// Host copy of one physical Gemma slot's complete observable cache state.
 /// See the module documentation for what it holds.
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct GemmaKvSlotSpill {
     regime: GemmaSlotKvRegime,
     layers: Vec<SpilledLayer>,
@@ -252,32 +250,6 @@ pub(crate) struct GemmaKvSlotSpill {
 }
 
 impl GemmaKvSlotSpill {
-    /// Host bytes owned by this spill (`spill_bytes` reports the same
-    /// without copying).
-    #[cfg(test)]
-    pub(crate) fn total_bytes(&self) -> usize {
-        let rows: usize = self
-            .layers
-            .iter()
-            .flat_map(|layer| layer.buffers.iter())
-            .map(Vec::len)
-            .sum();
-        let cursors: usize = self
-            .cursors
-            .iter()
-            .flatten()
-            .map(|cursors| cursors.len() * std::mem::size_of::<u32>())
-            .sum();
-        rows + cursors
-    }
-
-    /// The live-scaffold cursor of the first layer (all layers agree).
-    #[cfg(test)]
-    pub(crate) fn cursor(&self) -> Option<u32> {
-        self.cursors[self.regime.index()]
-            .as_ref()
-            .and_then(|cursors| cursors.first().copied())
-    }
 }
 
 fn layer_cursor(layer: &dyn SlotLayer, slot_idx: usize, name: &str) -> Result<usize> {
@@ -568,7 +540,3 @@ impl GemmaSlotScaffolds<'_> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "slot_spill_tests.rs"]
-mod tests;

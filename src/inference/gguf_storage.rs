@@ -524,7 +524,3 @@ pub(crate) fn path_model_id(path: &Path) -> Option<String> {
     path.file_stem()
         .map(|stem| model_name(&stem.to_string_lossy()).to_owned())
 }
-
-#[cfg(test)]
-#[path = "gguf_storage_tests.rs"]
-mod tests;

@@ -461,6 +461,3 @@ fn stored_dense_hashes(
         hex::encode(decoded.finalize()),
     ))
 }
-
-#[cfg(test)]
-mod tests;

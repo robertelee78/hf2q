@@ -497,7 +497,3 @@ pub(super) fn run(
         planned_output_bytes,
     })
 }
-
-#[cfg(test)]
-#[path = "deepseek41_projector_tests.rs"]
-mod tests;

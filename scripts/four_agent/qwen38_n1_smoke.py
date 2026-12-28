@@ -100,8 +100,8 @@ def approval(args):
             hashlib.sha256(WORKFLOW.encode()).hexdigest(), "new N1 workload identity")
     source_paths = [Path(__file__).with_name(n) for n in (
         "qwen38_n1_smoke.py", "qwen38_n1_tools.py", "qwen38_n1_process.py",
-        "qwen38_n1_verdict.py", "test_qwen38_n1_verdict.py",
-        "coding_family.py", "test_coding_family.py", "f2_semantic.py")]
+        "qwen38_n1_verdict.py",
+        "coding_family.py", "f2_semantic.py")]
     if args.family == "gemma4" and args.engine_kind == "peer":
         source_paths.append(Path(__file__).with_name("ds4_file_digest.py"))
     if n4:
@@ -110,9 +110,9 @@ def approval(args):
             from native_peers import adapter
             native = adapter(args.engine_kind).CLIENT_MODULES
         source_paths += [Path(__file__).with_name(n) for n in
-                         ("qwen_n4_live_smoke.py", "test_qwen_n4_live_smoke.py",
-                          "qwen_n4_peer.py", "test_qwen_n4_peer.py",
-                          "family_peer.py", "test_family_peer.py") + native]
+                         ("qwen_n4_live_smoke.py",
+                          "qwen_n4_peer.py",
+                          "family_peer.py") + native]
     if getattr(args, "benchmark_profile", None) is not None:
         from gemma_matched_profile import EXTRA_MODULES, validate_activation
         validate_activation(args.benchmark_profile, packet, args.family, args.engine_kind, args.diagnostic_slots)

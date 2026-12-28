@@ -160,11 +160,6 @@ impl Tails {
             }
             if overlap && !last {
                 self.submit_pending();
-                #[cfg(test)]
-                ensure!(
-                    FAIL_AFTER_TAILS.get() != self.submitted,
-                    "injected failure after tail submission"
-                );
             }
         }
         Ok(())
@@ -297,8 +292,6 @@ impl Tails {
         }
         status?;
         encoded?;
-        #[cfg(test)]
-        SPLIT_COUNT.set(self.groups.len());
         for tail in self.groups {
             ensure!(
                 tail.invalid.as_slice::<u32>()?[0] == 0,

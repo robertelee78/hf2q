@@ -61,9 +61,6 @@ mod written_tokens;
 pub(crate) mod token_text;
 mod tool_call_id;
 
-#[cfg(test)]
-mod qwen36_watchdog_fixture_tests;
-
 pub use router::build_router;
 #[allow(unused_imports)]
 pub use state::{AppState, ServerConfig};

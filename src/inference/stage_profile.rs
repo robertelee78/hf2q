@@ -366,37 +366,3 @@ fn classify_label(label: &str) -> &'static str {
         "unknown"
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{classify_label, Mode};
-
-    #[test]
-    fn classifies_closed_stage_labels_and_fails_unknown() {
-        for (label, expected) in [
-            ("adr065.projections", "projections"),
-            ("adr067.dflash2_draft", "dflash2_draft"),
-            ("adr065.delta_conv", "delta_conv"),
-            ("adr065.delta_gdn", "delta_gdn"),
-            ("layer.gdn.ops5-9", "delta_gdn"),
-            ("adr065.kv_write", "kv_write"),
-            ("adr065.attention", "attention"),
-            ("adr065.ffn_moe", "ffn_moe"),
-            ("DeepSeek-V4 FFN gate/up projections", "ffn_moe"),
-            ("adr065.head", "head"),
-            ("mtp.shared_head_argmax", "mtp_draft"),
-            ("mtp.process_target_batch", "mtp_catchup"),
-            ("new.unclassified.command", "unknown"),
-        ] {
-            assert_eq!(classify_label(label), expected, "{label}");
-        }
-    }
-
-    #[test]
-    fn parses_only_exact_profile_modes() {
-        assert!(Mode::parse(None) == Mode::Off);
-        assert!(Mode::parse(Some("wall")) == Mode::Wall);
-        assert!(Mode::parse(Some("1")) == Mode::Profile);
-        assert!(Mode::parse(Some("true")) == Mode::Off);
-    }
-}

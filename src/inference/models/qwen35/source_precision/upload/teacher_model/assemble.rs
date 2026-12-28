@@ -335,14 +335,3 @@ pub(super) fn assemble(
         receipt,
     })
 }
-
-#[cfg(test)]
-pub(super) fn assemble_with_removed_buffer_for_test(
-    mut upload: VerifiedQwen35Bf16MetalUploadV1,
-    config: Qwen35Config,
-    runtime: Qwen35SourceTeacherRuntimeEnvelopeV1,
-    node_id: &str,
-) -> Result<PreparedQwen35SourceTeacherV1> {
-    upload._buffers.remove(node_id);
-    assemble(upload, config, runtime)
-}

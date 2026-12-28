@@ -68,7 +68,7 @@ def reaction_checked(receipt, prepared, series):
             and control["observer"] == cfg["observers"], "actual nonmodel Native9 measured stop control absent")
     check_sources(manifest["files"])
     native_hashes = [sha for path, sha in prepared["file_sha256"].items() if Path(path).name == "native_owned.py"]
-    identity_hashes = [sha for path, sha in prepared["file_sha256"].items() if Path(path).name == "cache_release_orchestrator.py"]
+    identity_hashes = [sha for path, sha in prepared["file_sha256"].items() if Path(path).name == "kernel_process.py"]
     require(control["native_source_sha256"] in native_hashes
             and control["identity_source_sha256"] in identity_hashes,
             "actual measured stop control used another native ownership/identity source")

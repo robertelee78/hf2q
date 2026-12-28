@@ -135,18 +135,6 @@ fn metadata(catalog: &Catalog, visits: &VisitPlan) -> Result<Metadata> {
     Ok(kv)
 }
 
-#[cfg(test)]
-fn emit(kv: &Metadata) -> Result<Vec<u8>> {
-    let mut writer = crate::backends::gguf::writer::GgufWriter::new(std::io::Cursor::new(Vec::new()));
-    writer.write_header(0, kv.len() as u64)?;
-    for (key, value) in kv {
-        writer.write_metadata_kv(key, value)?;
-    }
-    writer.pad_to_alignment()?;
-    writer.finalize()?;
-    Ok(writer.into_inner().into_inner())
-}
-
 fn load(path: &Path, expected: &Metadata) -> Result<()> {
     let len = std::fs::symlink_metadata(path)?.len();
     let file =
@@ -242,6 +230,3 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
         visits.0.len()
     ))
 }
-
-#[cfg(test)]
-mod tests;

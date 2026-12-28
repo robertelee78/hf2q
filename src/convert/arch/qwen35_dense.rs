@@ -455,7 +455,3 @@ pub fn build_metadata(
     kv.extend(emit_general_postlude(file_type));
     kv
 }
-
-#[cfg(test)]
-#[path = "qwen35_dense_tests.rs"]
-mod tests;

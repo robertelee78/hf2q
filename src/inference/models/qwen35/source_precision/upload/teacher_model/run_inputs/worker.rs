@@ -83,8 +83,6 @@ struct CompletedExecutionV1 {
 #[derive(Clone, Default)]
 struct WorkerBehavior {
     panic_after_completed_call: Option<u64>,
-    #[cfg(test)]
-    error_drain_directory: Option<std::path::PathBuf>,
 }
 
 impl WorkerBehavior {
@@ -95,14 +93,6 @@ impl WorkerBehavior {
     }
 
     fn after_error_drain(&self) -> Result<()> {
-        #[cfg(test)]
-        if let Some(directory) = &self.error_drain_directory {
-            let entries = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
-            ensure!(
-                entries.len() == 1,
-                "private target was not retained through the terminal drain"
-            );
-        }
         Ok(())
     }
 }
@@ -141,15 +131,6 @@ where
         target,
         receipt: ready.receipt,
     })
-}
-
-#[cfg(test)]
-fn run_qwen35_source_teacher_with_behavior_for_test(
-    inputs: PreparedQwen35SourceTeacherRunInputsV1,
-    behavior: WorkerBehavior,
-    before_publish: impl FnOnce() -> Result<()>,
-) -> Result<VerifiedQwen35SourceTeacherTargetV1> {
-    run_qwen35_source_teacher_with(inputs, behavior, before_publish)
 }
 
 fn worker_main(
@@ -493,6 +474,3 @@ fn panic_text(panic: Box<dyn Any + Send>) -> String {
         .or_else(|| panic.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "non-string panic payload".into())
 }
-
-#[cfg(test)]
-mod tests;

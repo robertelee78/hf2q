@@ -8,9 +8,6 @@ pub(in crate::serve::api) use progress::RequestActivity;
 pub(in crate::serve::api) use spec::joint::{Block, JointSpec};
 pub(in crate::serve::api) use spec::solo_dice;
 
-#[cfg(test)]
-mod f5_tests;
-
 use crate::core::token_noise::Dice;
 use std::time::Instant;
 

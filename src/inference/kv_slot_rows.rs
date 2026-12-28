@@ -59,11 +59,6 @@ impl SlotRows {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     /// Bytes of rows `0..rows` over every head of one slot.
     pub(crate) fn spilled_len(&self, rows: usize, name: &str) -> Result<usize> {
         anyhow::ensure!(

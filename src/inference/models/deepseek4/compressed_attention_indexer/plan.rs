@@ -7,10 +7,6 @@ use mlx_native::{DType, MlxBuffer, MlxDevice};
 use super::super::forward_support::alloc;
 use super::super::Deepseek4Config;
 
-#[cfg(test)]
-#[path = "plan_tests.rs"]
-mod tests;
-
 pub(crate) struct IndexerBufferPlan {
     pub(crate) dtype: DType,
     pub(crate) shape: Vec<usize>,

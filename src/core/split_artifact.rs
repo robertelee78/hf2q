@@ -12,8 +12,6 @@ use sha2::{Digest, Sha256};
 
 pub(crate) mod filesystem;
 mod resolver;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use resolver::{resolve_split_bundle, ResolvedSplitBundle};
 

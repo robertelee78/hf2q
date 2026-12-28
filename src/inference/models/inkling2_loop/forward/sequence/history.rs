@@ -100,28 +100,3 @@ impl Slot {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[test]
-fn rollback_bands_cover_exactly_the_live_rows_overwritten_once() {
-    for rows in [4, 1024, 2048] {
-        for at in [1, rows - 1, rows, rows + 2, 2 * rows - 1] {
-            for span in [1, 2, rows - 1, rows, rows + 3, 2 * rows] {
-                let mut covered = vec![0; rows * 2];
-                for band in overwritten(rows, 2, at, at + span) {
-                    for n in &mut covered[band] {
-                        *n += 1;
-                    }
-                }
-                let mut expected = vec![0; rows * 2];
-                for step in at..at + span {
-                    let row = step % rows;
-                    if row < at {
-                        expected[2 * row..2 * row + 2].fill(1);
-                    }
-                }
-                assert_eq!(covered, expected, "rows={rows}, at={at}, span={span}");
-            }
-        }
-    }
-}

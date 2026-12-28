@@ -27,31 +27,8 @@ exclude = [
     "artifacts/**",
     "**/*.gguf",
     "**/*.hf2q.json",
-    # Test harnesses are excluded except the small source/fixture files that
-    # crate-local unit tests read with include_str!. Keeping those makes the
-    # exact registry archive testable after download.
+    # Prompts, reference outputs and fixtures for the scripts.
     "tests/**",
-    "!tests/completions.rs",
-    "!tests/continuous_batching_throughput.rs",
-    "!tests/convert_integration.rs",
-    "!tests/distribution_cli.rs",
-    "!tests/frictionless_cli.rs",
-    "!tests/info_integration.rs",
-    "!tests/hub_fetch.rs",
-    "!tests/common/gguf_split.rs",
-    "!tests/common/split_publication.rs",
-    "!tests/lcp_partial_prefill_byte_identity.rs",
-    "!tests/lcp_registry_unit.rs",
-    "!tests/fixtures/deepseek_v4_encoding/**",
-    "!tests/fixtures/deepseek_v41_encoding/**",
-    "!tests/fixtures/qwen4_encoding/**",
-    # Only the small native-consumer inputs are included, not full tokenizers.
-    "!tests/fixtures/deepseek41/config.json",
-    "!tests/fixtures/deepseek41/engram-shard1.gguf-prefix",
-    "!tests/fixtures/ggml_quants/**",
-    "!tests/fixtures/glp-standard/corpus.json",
-    "!tests/fixtures/hf2q-0.1.24-normalized-cargo.toml",
-    "!tests/fixtures/qwen38/**",
     "!tests/fixtures/structured_output/r2c/**",
     # Reference paper PDF (TurboQuant arxiv 2504.19874).
     "docs/2306.14048.pdf",
@@ -99,16 +76,11 @@ exclude = [
     # in the repository. Runtime grammar and calibration inputs are shipped
     # separately under src/serve/api/grammar/ and src/calibrate/.
     "scripts/grammar_probe/",
-    # Python regression modules remain repository CI inputs, not Rust CLI
-    # runtime assets. Exclude them to retain registry upload-size headroom.
-    "scripts/**/test_*.py",
     # The real-model drift oracle is repository-only developer evidence.
     "scripts/fixtures/deepseek4-golden-v1/golden.json",
     # CI/CD workflow definitions are not consumer-facing source.
     ".github/",
     "scripts/ci_*",
-    "scripts/test_ci_*",
-    "scripts/test_hosted_safe.sh",
     # macOS Finder metadata never belongs in a published tarball.
     "**/.DS_Store",
 ]
@@ -329,47 +301,6 @@ async-dnssd = "=0.5.1"
 # Setup host inventory reads fixed sysctl keys in-process; never trust caller
 # facts or a PATH-resolved `sysctl` subprocess.
 sysctl = { version = "=0.6.0", default-features = false }
-
-[dev-dependencies]
-assert_cmd = "2"
-predicates = "3"
-criterion = "0.5"
-regex = "1"
-tower = { version = "0.4", features = ["util"] }
-flate2 = "1"
-
-# 2026-05-02 — H1 structural-audit integration test, item (b) of the
-# decode-test-gap dossier (docs/research/decode-test-gap-2026-05-02.md).
-# Parses src/serve/**/*.rs and fails on any new fn-body-local
-# `const X: &[&str]` declaration — those are unreachable from `mod tests`
-# (Rust fn-body const is fn-local-scope) and were the load-bearing variable
-# in the same-day SPECIAL_TOKEN_STOPS 3-commit thrash. Features: `full`
-# enables Item::Const + Stmt::Item parsing; `visit` enables the AST walker
-# trait (gated separately in syn 2.x); `extra-traits` is for Debug/Eq
-# derivations on AST nodes used in error messages.
-syn = { version = "2", features = ["full", "extra-traits", "visit"] }
-
-# ADR-005 Phase 2a iter-133 (Iter A): Open WebUI multi-turn streaming chat E2E test.
-# The test spawns `hf2q serve` as a subprocess and drives `/v1/chat/completions`
-# with `stream: true`, so it needs a real HTTP client capable of consuming a
-# chunked SSE response stream. `reqwest` with the `stream` feature exposes
-# `Response::bytes_stream()`, which lets us reassemble SSE chunks across TCP
-# packet boundaries cleanly (raw `TcpStream` would force us to re-implement
-# `Transfer-Encoding: chunked` and SSE framing). `rustls-tls` keeps the test
-# build off any system OpenSSL link; the server is plain HTTP so we never
-# negotiate TLS, but reqwest's default features include OpenSSL-linked TLS
-# which would add a system dep for nothing.
-# Note: reqwest is also a runtime dep (see [dependencies] above); Cargo
-# unifies features. `json` + `stream` here add test-only capabilities on top
-# of the runtime `blocking` + `rustls-tls` base.
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-# Stream consumption helpers (`StreamExt`, `try_next`) for the SSE bytes_stream.
-# `futures` is a runtime dep but only re-exports a subset; `futures-util` is
-# the canonical home for `StreamExt::next`.
-futures-util = "0.3"
-# `tests/build_script_contract.rs` imports the build script as a normal test
-# module, so its exact-logo compiler dependency must also be visible there.
-resvg = { version = "=0.47.0", default-features = false }
 
 [build-dependencies]
 cc = "1.2.61"

@@ -4,12 +4,6 @@
 use std::collections::HashSet;
 
 use super::{Reader, GGUF_MAGIC, GGUF_VERSION, MAX_METADATA};
-#[cfg(test)]
-use super::{align_up, tensor_bytes};
-#[cfg(test)]
-use crate::inference::models::deepseek4::engram::reader::ENGRAM_TABLE_NAME;
-#[cfg(test)]
-use crate::quantize::ggml_quants::GgmlType;
 
 // B2's full verifier includes the VL biases, not the separate draft/projector.
 pub(in crate::input::hf_download) const B2_TENSORS: u64 = 1_043;
@@ -140,63 +134,4 @@ pub(in crate::input::hf_download) fn header_len(bytes: &[u8]) -> Result<usize, S
         reader.u64()?;
     }
     Ok(reader.position())
-}
-
-/// Number of tensors and authenticated bytes needed for native header parsing.
-#[cfg(test)]
-pub(in crate::input::hf_download) fn b2_header(
-    bytes: &[u8],
-    logical: u64,
-    index: usize,
-    count: usize,
-) -> Result<(u64, usize), String> {
-    let mut reader = Reader::new(bytes);
-    let (_, tensors) = metadata(&mut reader, Some((index, count)))?;
-    if index == 0 {
-        if reader.position() as u64 != logical {
-            return Err("unexpected payload on B2 metadata member".into());
-        }
-        return Ok((0, reader.position()));
-    }
-    if !(1..=B2_TENSORS).contains(&tensors) {
-        return Err(format!("invalid B2 body tensor count {tensors}"));
-    }
-    let mut end = 0;
-    for _ in 0..tensors {
-        let name = reader.string()?;
-        let rank = reader.u32()? as usize;
-        if !(1..=128).contains(&name.len()) || !name.is_ascii() || !(1..=3).contains(&rank) {
-            return Err("invalid B2 tensor name or rank".into());
-        }
-        let mut shape = [0; 3];
-        for dimension in &mut shape[..rank] {
-            *dimension = reader.u64()?;
-            if *dimension == 0 || *dimension > u32::MAX as u64 {
-                return Err("invalid B2 tensor dimension".into());
-            }
-        }
-        let wire = reader.u32()?;
-        // Type 43 is ambiguous outside this locked profile. Only B2's
-        // dedicated Engram shard may use the fork's MXFP8 geometry. Native
-        // admission checks the encoding and exact extent against the lock.
-        let length = if wire == u32::from(GgmlType::MXFP8)
-            && tensors == 1
-            && name == ENGRAM_TABLE_NAME.as_bytes()
-        {
-            super::storage_bytes(&shape[..rank], GgmlType::MXFP8)?
-        } else {
-            tensor_bytes(&shape[..rank], wire)?
-        };
-        let offset = reader.u64()?;
-        end = end.max(
-            offset
-                .checked_add(length)
-                .ok_or("B2 tensor extent overflow")?,
-        );
-    }
-    let data = align_up(reader.position() as u64, 32)?;
-    if data > bytes.len() as u64 || data.checked_add(end).is_none_or(|end| end > logical) {
-        return Err("B2 directory or tensor exceeds authenticated extent".into());
-    }
-    Ok((tensors, data as usize))
 }

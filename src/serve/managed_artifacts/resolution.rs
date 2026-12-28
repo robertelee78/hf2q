@@ -326,24 +326,6 @@ pub(super) fn resolve_repository_operand_with_sources(
     )
 }
 
-#[cfg(test)]
-pub(super) fn resolve_repository_with_progress_and_catalog(
-    spec: &RepositoryModelSpec,
-    explicit_output: Option<&Path>,
-    model_dirs: &[PathBuf],
-    cache: &mut ModelCache,
-    hardware: &HardwareProfile,
-    prepare_projector: bool,
-    configured_quant: Option<&str>,
-    progress: &mut StartupProgress<'_>,
-    resolve_catalog: impl FnMut(HfModelReference) -> Result<HubGgufCatalog, DownloadError>,
-) -> Result<ResolvedRepositoryArtifact> {
-    resolve_repository_core_with_sources(
-        spec, explicit_output, model_dirs, cache, hardware, prepare_projector,
-        configured_quant, progress, resolve_catalog, sets::catalog::prepare,
-    )
-}
-
 fn resolve_repository_core_with_sources(
     spec: &RepositoryModelSpec,
     explicit_output: Option<&Path>,
@@ -1447,33 +1429,6 @@ pub(super) fn select_native_quant_from_exact_plans(
     )
 }
 
-#[cfg(test)]
-pub(super) fn admit_automatic_projector_preflight(
-    projector_plan: Result<Option<(HubGgufArtifact, PathBuf)>>,
-    pair_preflight: impl FnOnce(Option<&(HubGgufArtifact, PathBuf)>) -> Result<()>,
-    text_preflight: impl FnOnce() -> Result<()>,
-    warnings: &mut Vec<String>,
-) -> Result<bool> {
-    let projector_plan = match projector_plan {
-        Ok(plan) => plan,
-        Err(error) => {
-            warnings.push(format!(
-                "automatic mmproj planning failed; serving text-only: {error}"
-            ));
-            text_preflight()?;
-            return Ok(true);
-        }
-    };
-    if let Err(error) = pair_preflight(projector_plan.as_ref()) {
-        warnings.push(format!(
-            "automatic text/mmproj pair preflight failed; serving text-only: {error}"
-        ));
-        text_preflight()?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 fn planned_hosted_projector(
     text: &HubGgufArtifact,
     text_destination: &Path,
@@ -1896,35 +1851,6 @@ pub(super) fn repository_recommended_quant(
     }
 }
 
-#[cfg(test)]
-pub(super) fn select_native_fallback_quant(
-    exact: Option<QuantType>,
-    recommended: QuantType,
-    output_upper_bound_bytes: Option<u64>,
-    available_memory_bytes: u64,
-    pool_budget_bytes: u64,
-) -> Result<QuantType> {
-    if let Some(exact) = exact {
-        return Ok(exact);
-    }
-    let Some(output_upper_bound_bytes) = output_upper_bound_bytes else {
-        bail!(
-            "cannot establish a bounded native output plan for automatic conversion; request an exact repo:QUANT to override automatic admission"
-        );
-    };
-    if automatic_artifact_admissible(
-        output_upper_bound_bytes,
-        available_memory_bytes,
-        pool_budget_bytes,
-    ) {
-        Ok(recommended)
-    } else {
-        bail!(
-            "the conservative native output bound has insufficient runtime headroom; request an exact repo:QUANT only after confirming it fits"
-        );
-    }
-}
-
 /// Bound every artifact produced by one native conversion before transferring
 /// source weights. A paired multimodal conversion writes a quantized text
 /// model plus an F16 projector; the exact source-byte total is a conservative
@@ -2215,16 +2141,6 @@ fn prepare_selected_local_decision(
         warnings,
         |_, _, _, _, _, _| Ok(()),
     )
-}
-
-#[cfg(test)]
-pub(super) fn prepare_selected_local(
-    candidate: Candidate,
-    explicit_output: Option<&Path>,
-    warnings: &mut Vec<String>,
-) -> Result<Candidate> {
-    prepare_selected_local_decision(candidate, explicit_output, warnings)
-        .map(|(candidate, _)| candidate)
 }
 
 pub(super) fn prepare_selected_local_decision_with_preflight(

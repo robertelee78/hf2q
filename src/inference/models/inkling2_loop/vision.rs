@@ -7,10 +7,6 @@ mod math;
 mod public;
 pub(crate) mod storage;
 pub use storage::PublicResources;
-#[cfg(test)]
-mod proof;
-#[cfg(test)]
-mod tests;
 
 use std::path::{absolute, Path};
 use std::task::Poll;

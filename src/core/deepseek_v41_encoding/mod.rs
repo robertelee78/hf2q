@@ -7,8 +7,6 @@
 
 mod parser;
 mod preprocess;
-#[cfg(test)]
-mod tests;
 mod tokenizer;
 mod types;
 

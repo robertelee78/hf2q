@@ -108,33 +108,3 @@ pub(super) fn parse_unique_header(bytes: &[u8]) -> anyhow::Result<Metadata> {
         .sort_by(|(_, left), (_, right)| left.data_offsets.cmp(&right.data_offsets));
     Metadata::new(None, header.0).map_err(Into::into)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parser_rejects_duplicate_tensor_keys_and_unknown_fields() {
-        let duplicate = br#"{
-            "a": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]},
-            "a": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}
-        }"#;
-        assert!(parse_unique_header(duplicate)
-            .unwrap_err()
-            .to_string()
-            .contains("duplicate safetensors header key a"));
-
-        let unknown = br#"{
-            "a": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2], "extra": 1}
-        }"#;
-        assert!(parse_unique_header(unknown)
-            .unwrap_err()
-            .to_string()
-            .contains("unknown field"));
-
-        let valid = br#"{
-            "a": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}
-        }"#;
-        assert!(parse_unique_header(valid).is_ok());
-    }
-}

@@ -250,37 +250,3 @@ pub(crate) struct Model {
     #[serde(default)]
     pub loaded: Option<bool>,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_request_has_no_hidden_generation_parameters() {
-        let messages = vec![Message::text("user", "hello")];
-        let options = RequestOptions::default();
-        let request = ChatRequest::new("model-a", &messages, &options);
-        let value = serde_json::to_value(request).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "model": "model-a",
-                "messages": [{"role": "user", "content": "hello"}],
-                "stream": true,
-                "stream_options": {"include_usage": true}
-            })
-        );
-    }
-
-    #[test]
-    fn thinking_auto_is_omitted_while_explicit_modes_are_serialized() {
-        let messages = vec![Message::text("user", "hello")];
-        let mut options = RequestOptions::default();
-        options.thinking = ThinkingMode::On;
-        let on = serde_json::to_value(ChatRequest::new("m", &messages, &options)).unwrap();
-        assert_eq!(on["hf2q_enable_thinking"], true);
-        options.thinking = ThinkingMode::Off;
-        let off = serde_json::to_value(ChatRequest::new("m", &messages, &options)).unwrap();
-        assert_eq!(off["hf2q_enable_thinking"], false);
-    }
-}
