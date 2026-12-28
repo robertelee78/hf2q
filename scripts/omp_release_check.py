@@ -266,6 +266,8 @@ def main():
     begin()
     with tempfile.TemporaryDirectory(prefix='hf2q-omp-', ignore_cleanup_errors=True) as folder:
         work, omp = Path(folder).resolve(), Path(os.environ['OMP_BIN']).resolve()
+        version = subprocess.check_output([omp, '--version'], text=True, env={'HOME': folder}).strip()
+        print(version, *args.model.split('/')[-1:], *options, flush=True)
         argv = [os.environ['HF2Q_BIN'], 'serve', '--model', args.model, '--state-root', str(work),
                 '--kv-persist', str(work / 'conversations'), *options]
         if args.mlx_serve:
@@ -301,7 +303,7 @@ def main():
         end()
     status = 'fault' if faults else 'wrong solution' if wrong else 'pass'
     (out / 'summary.json').write_text(json.dumps({
-        'status': status, 'server': argv, 'faults': faults, 'wrong_solutions': wrong,
+        'status': status, 'omp': version, 'server': argv, 'faults': faults, 'wrong_solutions': wrong,
         'steps': steps, 'turns': {agent.name: agent.turns for agent in agents}}, indent=2) + '\n')
     print(f'{status}; see {out / "summary.json"}')
     sys.exit(1 if faults else 3 if wrong else 0)
