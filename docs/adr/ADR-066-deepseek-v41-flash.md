@@ -1177,10 +1177,33 @@ because mlx-native 0.29.50 accepts those kernels only there.
 - The former 24 GiB load allowance was the packed second copies of tensors.
   They are charged as resident weights, from the tensors of the file. The stored
   form of a replaced matrix is not mapped, so it is not charged.
-- OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
-  20%). **Open:** section M asks for 30 minutes of real work without swap growth
-  or memory-pressure warning before a smaller reserve is accepted. That run on
-  the M5 Max has not been done.
+- OS reserve for both graphs: one sixteenth of memory, at least 22 GiB. Before
+  2026-12-27 the served graph kept a sixteenth, at least 20 GiB, and the plain graph 20%.
+  With 20%, a 128 GiB Mac refused ISTA-DASLab IQ1_S on the plain graph even at
+  one slot and 512 tokens: 110.7 GB needed, 110.0 GB allowed.
+  20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): on the
+  served graph at 512K and one slot, 115.1 GB, 56 pages (0.9 MB) went to swap in
+  the second in which hf2q took 4.6 GB for the first prompt. The same size had
+  passed a check of one minute before that.
+  22 GiB met the rule on the same Mac and day, commit 17fda24ec, at the sizes
+  hf2q chooses there. Each graph worked for 30 minutes, one conversation at a
+  time; swap did not grow and memory pressure was normal in every sample, one a
+  second. All hidden codes were found and all coding tasks passed their tests.
+
+  | | served graph | plain graph |
+  |---|---|---|
+  | chosen size | 256K, one slot | 128K, four slots |
+  | planned need, limit 113.8 GB | 113.5 GB | 113.0 GB |
+  | most wired memory above the start | 112.7 GB | 111.1 GB |
+  | left below the limit | 1.16 GB | 2.68 GB |
+  | longest prompt | 246,839 tokens | 60,684 tokens |
+  | coding tasks | 34 | 4 |
+  | least free memory | 0.14 GB | 0.12 GB |
+  | least free memory and file cache | 7.9 GB | 8.3 GB |
+
+  The margin is thin: free memory and file cache were no larger than in the run
+  that missed (0.85 and 9.1 GB). Not proven: four full conversations on the
+  plain graph. This file has no restore points and no drafter on that Mac.
 - UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
   Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
   tokens: all wired memory on the host, other programs included, peaked at
@@ -1192,7 +1215,7 @@ because mlx-native 0.29.50 accepts those kernels only there.
   to the graph's minimum. Values the user set are never changed, and an explicit
   `dspark` is refused only after the stored matrices were tried too. Every
   reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
-  512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
+  256K for 113.5 GB, below the 113.8 GB budget and the 115.4 GB Metal limit.
 - Why stored and not packed on that Mac, measured on the M5 Ultra without a
   drafter: packed decodes 43-45 tok/s and wires 129.6 GB in all, stored 39-43
   tok/s and 116.4-116.8 GB. The packed form takes 3 bytes per weight, not one,
@@ -2639,7 +2662,7 @@ Delivery boundary: Merged to main.
 
 ## M. M5 Max support for the GSQ-RCO IQ1_S build
 
-**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that.
+**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that. (These are the estimates of 2026-12-22. The budget is now 113.8 GB, and one agent at 256K was planned at 113.5 GB and measured; see "OS reserve" above.)
 
 Two acceptance paths are fixed now, before any measurement. M1 decides which applies. The rows of the applicable path supersede any conflicting bullet in M1-M6.
 
