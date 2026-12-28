@@ -287,7 +287,7 @@ impl Deepseek41LoadedModel {
             tracing::warn!("Images: off; {reason}");
         }
         if prepared.routes.execution.value == Execution::Served
-            && !matches!(device.name(), "Apple M5 Ultra" | "Apple M5 Max")
+            && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")
         {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
