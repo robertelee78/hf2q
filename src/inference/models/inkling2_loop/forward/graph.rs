@@ -300,7 +300,7 @@ impl Graph {
         sizes.extend([32 * 4, 32 * 4, KV * 4, KV * 4, 24 * 16 * 2].map(|n| n * rows));
         sizes.push((rows + BLOCK) * 3072 * 2);
         // The drafter borrows this one buffer for its eight-row attention.
-        sizes.push(8 * 24 * PARTS * 130 * 4);
+        sizes.push(rows.max(BLOCK) * 24 * PARTS * 130 * 4);
         sizes.extend([3072 * 4, WIDTH * 4, columns * 4].map(|n| n * rows));
         sizes.push(4);
         sizes.push(3 * rows * (2 * WIDTH + 72) * 4);
@@ -349,7 +349,7 @@ impl Graph {
             query: b(&[rows + BLOCK, 3072])?,
             relative: b(&[rows, 24 * 16])?,
             // Shared with the drafter's eight-row attention block.
-            scratch: f(&[8, 24, PARTS, 130])?,
+            scratch: f(&[rows.max(BLOCK), 24, PARTS, 130])?,
             gated: f(&[rows, 3072])?,
             output: f(&[rows, WIDTH])?,
             scores: f(&[rows, shared.head_columns()?])?,
