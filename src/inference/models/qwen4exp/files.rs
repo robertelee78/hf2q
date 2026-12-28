@@ -255,7 +255,8 @@ fn check_geometry(file: &Gguf) -> Result<()> {
     );
     // A key the writer left out is settled by the tensor shapes below; a
     // key that is present must describe the graph hf2q implements. The number
-    // of experts and the width of the shared one come from the tensors alone.
+    // of experts and the width of the shared one come from the tensors alone,
+    // and `layout::used` reads how many of them a token uses.
     for (key, want) in [
         ("embedding_length", 2048),
         ("attention.head_count", 16),
@@ -268,7 +269,6 @@ fn check_geometry(file: &Gguf) -> Result<()> {
         ("full_attention_interval", 4),
         ("hyper_connection.count", 4),
         ("hyper_connection.low_rank", 256),
-        ("expert_used_count", 8),
         ("expert_feed_forward_length", 512),
         ("ssm.conv_kernel", 4),
         ("ssm.state_size", 128),
@@ -319,6 +319,8 @@ pub struct Descriptor {
     pub token_map: [u8; 32],
     /// The weights of the draft (MTP) block, when there is one.
     pub draft: Option<[u8; 32]>,
+    /// Experts per token, which the weights do not tell.
+    pub used: usize,
     pub hidden: usize,
     pub block: usize,
 }
@@ -349,6 +351,7 @@ impl Files {
             model_set,
             draft: has_draft(&text).then_some(model_set),
             token_map: token_map(&text)?,
+            used: super::layout::used(&text)?,
             hidden: 2048,
             block: LAYERS,
         };
