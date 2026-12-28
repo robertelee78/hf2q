@@ -679,6 +679,9 @@ pub struct ModelObject {
     /// language models, so they are linked here instead of listed separately.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision_projector: Option<String>,
+    /// The thinking levels of a loaded chat model.
+    #[serde(flatten)]
+    pub thinking: Option<super::reasoning_controls::ThinkingLevels>,
 }
 
 /// Response for `GET /v1/models`.
@@ -1966,6 +1969,7 @@ mod tests {
                 input_modalities: None,
                 output_modalities: None,
                 vision_projector: None,
+                thinking: None,
             }],
         };
         let json = serde_json::to_value(&resp).unwrap();
@@ -2040,6 +2044,7 @@ mod tests {
             input_modalities: Some(vec!["text"]),
             output_modalities: Some(vec!["text"]),
             vision_projector: None,
+            thinking: None,
         };
         let json = serde_json::to_value(&obj).unwrap();
         assert_eq!(json["arch"], "qwen35moe");
