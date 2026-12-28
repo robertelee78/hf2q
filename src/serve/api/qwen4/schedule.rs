@@ -7,6 +7,7 @@ use super::{
     GenerationEvent, Job,
 };
 use crate::inference::models::qwen4exp::forward::{self, allot, Demand, Pace, PROPOSALS};
+use crate::input::config_parser::qwen4::LAYERS;
 use anyhow::{Context, Result};
 use std::{
     sync::atomic::{AtomicBool, Ordering::Acquire},
@@ -38,6 +39,8 @@ struct Schedule<'a, 'd> {
     pace: Pace,
     /// The last piece passed the prompt that has waited longest.
     passed: bool,
+    /// The slots and rows of the window that has stopped between two layers.
+    held: Vec<(usize, usize)>,
 }
 
 impl Schedule<'_, '_> {
@@ -80,6 +83,11 @@ impl Schedule<'_, '_> {
 
     fn finish(&mut self, i: usize, done: Option<GenerationEvent>) {
         let Active { turn, place } = self.active.remove(i);
+        if self.held.iter().any(|h| h.0 == place.slot) {
+            // The others in its window read these rows again.
+            self.held.clear();
+            self.lane.graph.abandon();
+        }
         let slot = self.lane.conversations.slot(place.slot);
         slot.finish();
         turn.end(done);
@@ -88,14 +96,19 @@ impl Schedule<'_, '_> {
 
     /// Free the slots of clients that have gone.
     fn reap(&mut self) {
+        let held = |a: &Active| self.held.iter().any(|h| h.0 == a.place.slot);
+        // While others are in its window it ends with that.
+        let shared = self.active.iter().any(|a| held(a) && !a.turn.cancelled());
+        let gone: Vec<_> = self.active.iter().map(|a| a.turn.cancelled() && !(shared && held(a))).collect();
         for i in (0..self.active.len()).rev() {
-            if self.active[i].turn.cancelled() {
+            if gone[i] {
                 self.finish(i, None);
             }
         }
     }
 
-    /// One window with rows of every request that can go on. An error here
+    /// One window with rows of every request that can go on, or a part of a
+    /// long one: it stops between two layers for the answers. An error here
     /// ends the worker.
     fn step(&mut self, shutdown: &AtomicBool) -> Result<()> {
         let start = Instant::now();
@@ -104,11 +117,15 @@ impl Schedule<'_, '_> {
         // must get on too: every second piece is its own.
         let oldest = self.active.iter().position(|a| a.left() > 0);
         let first = oldest.filter(|_| self.passed);
+        let resumed = !self.held.is_empty() && !(writing && self.pace.owes());
+        let held = |a: &Active| self.held.iter().find(|h| h.0 == a.place.slot).map_or(0, |h| h.1);
         let lane = &mut *self.lane;
+        let parts = lane.graph.parts();
         let demand: Vec<_> = self
             .active
             .iter()
             .map(|a| match a.left() {
+                _ if !resumed && held(a) > 0 => Demand::Held,
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
                     a.place.cursor - a.place.cached,
@@ -119,18 +136,23 @@ impl Schedule<'_, '_> {
             .collect();
         let most = lane.table.charge().envelope.tokens;
         let most = if self.waiting.is_empty() { most } else { most.min(forward::WINDOW) };
-        let mut grants = allot(&demand, first, self.pace.owes(), most)?;
+        let mut grants = match resumed {
+            true => self.active.iter().map(held).collect(),
+            false => allot(&demand, first, self.pace.owes(), parts, most)?,
+        };
         let answers = demand.iter().zip(&grants);
         let answer = answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0);
         if !answer {
             // Also when a picture has to be encoded first: the answers go on.
-            self.passed = oldest.is_some_and(|i| grants[i] == 0);
+            if !resumed {
+                self.passed = oldest.is_some_and(|i| grants[i] == 0);
+            }
             self.pace.read(0.0, false);
         }
 
         for i in 0..self.active.len() {
             let Active { turn, place } = &mut self.active[i];
-            if grants[i] == 0 {
+            if grants[i] == 0 || resumed {
                 continue;
             }
             let req = &turn.decoder.req;
@@ -198,12 +220,12 @@ impl Schedule<'_, '_> {
                 tokens: &place.tokens,
                 media: match demand[i] {
                     Demand::Prefill(..) => place.features.window(),
-                    Demand::Decode(_) => forward::Media::default(),
+                    _ => forward::Media::default(),
                 },
                 pending_limit: lane.pending,
                 proposed: match demand[i] {
                     Demand::Decode(_) => Some(grants[i] - 1),
-                    Demand::Prefill(..) => {
+                    _ => {
                         (place.cursor + grants[i] == turn.decoder.req.prompt.len()).then_some(0)
                     }
                 },
@@ -218,7 +240,7 @@ impl Schedule<'_, '_> {
             order.push(i);
             turn.window(place.copied, match demand[i] {
                 Demand::Decode(_) => &place.proposals[..grants[i] - 1],
-                Demand::Prefill(..) => &[],
+                _ => &[],
             });
             turns.push((turn, None));
         }
@@ -228,25 +250,47 @@ impl Schedule<'_, '_> {
             self.finish(i, None);
             return Ok(());
         }
-        let stepped = lane
-            .graph
-            .step(&mut lanes, &mut lane.table, shutdown, &mut |n, row| {
-                let (turn, end) = &mut turns[n];
-                Ok(match turn.consume(row) {
-                    Ok((id, None)) => Some((id, if copies { turn.follow() } else { Vec::new() })),
-                    Ok((_, done)) => {
-                        *end = Some(done);
-                        None
+        let mut sample = |n: usize, row: &mut [f32]| {
+            let (turn, end): &mut (&mut Turn, _) = &mut turns[n];
+            Ok(match turn.consume(row) {
+                Ok((id, None)) => Some((id, if copies { turn.follow() } else { Vec::new() })),
+                Ok((_, done)) => {
+                    *end = Some(done);
+                    None
+                }
+                Err(error) => {
+                    if !turn.cancelled() {
+                        tracing::warn!("Qwen4 request failed: {error:#}");
                     }
-                    Err(error) => {
-                        if !turn.cancelled() {
-                            tracing::warn!("Qwen4 request failed: {error:#}");
-                        }
-                        *end = Some(None);
-                        None
-                    }
-                })
-            });
+                    *end = Some(None);
+                    None
+                }
+            })
+        };
+        let rows = grants.iter().sum();
+        let stepped = if answer || !parts {
+            lane.graph.step(&mut lanes, &mut lane.table, shutdown, &mut sample)
+        } else {
+            let from = lane.graph.reached();
+            let left = LAYERS - from;
+            let layers = if writing { self.pace.layers(rows, left) } else { left };
+            let begun = Instant::now();
+            let kept = lane.graph.part(&mut lanes, &mut lane.table, shutdown, &mut sample, from + layers);
+            if writing && kept.is_ok() {
+                self.pace.ran(rows, layers, begun.elapsed().as_secs_f64());
+            }
+            self.held.clear();
+            match kept {
+                Ok(Some(kept)) => Ok(kept),
+                Ok(None) => {
+                    drop((lanes, turns, caches));
+                    self.held = self.active.iter().zip(&grants).filter(|(_, &n)| n > 0).map(|(a, &n)| (a.place.slot, n)).collect();
+                    self.pace.read(start.elapsed().as_secs_f64(), writing);
+                    return Ok(());
+                }
+                Err(error) => Err(error),
+            }
+        };
         drop(lanes);
         let kept = match stepped {
             Ok(kept) => kept,
@@ -334,6 +378,7 @@ pub(super) fn run(
         active: Vec::new(),
         pace: Pace::default(),
         passed: false,
+        held: Vec::new(),
     };
     let result = schedule.drive(slots, &mut jobs, shutdown);
     jobs.close();

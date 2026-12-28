@@ -376,9 +376,16 @@ fn admit(
         // A shorter context costs more than a slower draft, and that more than
         // smaller windows.
         let long = matrix_units && context > forward::WINDOW;
-        let windows = [forward::LONG, forward::WINDOW];
-        let windows = &windows[usize::from(!long)..];
-        for (&weights, &window) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
+        let several = long && slots > 1;
+        let mut windows = vec![(forward::WINDOW, false)];
+        if several {
+            windows.insert(0, (forward::WINDOW, true));
+        }
+        if long {
+            windows.insert(0, (forward::LONG, several));
+        }
+        let windows = &windows;
+        for (&weights, &(window, parts)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -391,9 +398,15 @@ fn admit(
                     slots,
                     kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
                     media: media(slots as usize),
-                    stash,
+                    // The second workspace takes its place, so that a little
+                    // less free memory does not change how prompts are read.
+                    stash: match parts && window == forward::WINDOW && stash >= 1 << 30 {
+                        true => stash - plan::BESIDE,
+                        false => stash,
+                    },
                     matrix_units,
                     window,
+                    parts,
                 },
             };
             match candidate.reserve(resident_memory::process(), path, pool, || {
@@ -403,6 +416,13 @@ fn admit(
                     decision.reduced = wanted
                         .filter(|(shape, _)| *shape != (context, slots))
                         .map(|(_, reason)| reason);
+                    // The start message is from an earlier look at the memory.
+                    if pool.is_some() && several && !parts {
+                        tracing::warn!(
+                            "Little memory is free: while other agents write, long prompts are read {} tokens at a time",
+                            forward::PIECE
+                        );
+                    }
                     return Ok((decision, reservation));
                 }
                 Err(error) => {
@@ -650,8 +670,15 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 impl Decision {
     fn summary(&self) -> String {
         let reduced = self.reduced.as_ref().map_or(String::new(), |line| format!("\n{line}"));
+        let beside = match self.slots {
+            1 => String::new(),
+            _ => format!(
+                "\nWhile other agents write, long prompts are read {} tokens at a time",
+                if self.bytes.parts { forward::WINDOW } else { forward::PIECE }
+            ),
+        };
         format!(
-            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available{reduced}",
+            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available{beside}{reduced}",
             self.context_per_slot,
             self.slots,
             gib(self.bytes.peak),
@@ -680,6 +707,7 @@ pub(super) struct Runtime {
     pub context: usize,
     pub slots: usize,
     pub ple: ple::Charge,
+    pub parts: bool,
     pub weights: usize,
     pub committed: usize,
     pub pending: usize,
@@ -739,6 +767,7 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
         context: decision.context_per_slot,
         slots: decision.slots as usize,
         ple: terms.ple,
+        parts: terms.parts,
         weights: terms.weights.body as usize,
         committed: slot.committed as usize,
         pending: (slot.pending_except_ple + slot.pending_ple) as usize,

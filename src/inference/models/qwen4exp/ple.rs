@@ -196,9 +196,18 @@ pub struct Batch<'a> {
     tokens: &'a [Token],
     hashes: &'a [[u64; HEADS]],
     values: &'a [u16],
+    width: usize,
     tails: &'a mut [u8],
     ticket: Ticket,
     cancel: &'a AtomicBool,
+    timing: Timing,
+}
+
+/// A batch whose values the graph has taken. The reader is free for other
+/// lanes until `Reader::resume`.
+pub(super) struct Held {
+    hashes: Vec<[u64; HEADS]>,
+    ticket: Ticket,
     timing: Timing,
 }
 
@@ -274,6 +283,7 @@ impl Reader<'_> {
                 tokens,
                 hashes: &hashes[offset..end],
                 values: &values[offset * width..end * width],
+                width,
                 tails,
                 ticket: cache.ticket(),
                 cancel: stop,
@@ -283,6 +293,30 @@ impl Reader<'_> {
             offset = end;
         }
         Ok(batches)
+    }
+
+    /// The batches of a window again, for the same tokens, without values.
+    pub(super) fn resume<'a>(
+        &'a mut self,
+        held: &'a [Held],
+        tokens: impl Iterator<Item = &'a [Token]>,
+        stop: &'a AtomicBool,
+    ) -> Vec<Batch<'a>> {
+        let width = self.source.embedding_width();
+        held.iter()
+            .zip(tokens)
+            .zip(self.tails.chunks_exact_mut(self.charge.history_bytes))
+            .map(|((held, tokens), tails)| Batch {
+                tokens,
+                hashes: &held.hashes,
+                values: &[],
+                width,
+                tails,
+                ticket: held.ticket,
+                cancel: stop,
+                timing: held.timing,
+            })
+            .collect()
     }
 
     /// Run independent, settled layer work while an SSD gather is in flight.
@@ -307,6 +341,7 @@ impl Reader<'_> {
             tokens,
             hashes,
             values,
+            width: self.source.embedding_width(),
             tails: &mut self.tails,
             ticket: cache.ticket(),
             cancel,
@@ -316,6 +351,10 @@ impl Reader<'_> {
 }
 
 impl Batch<'_> {
+    pub(super) fn hold(self) -> Held {
+        Held { hashes: self.hashes.to_vec(), ticket: self.ticket, timing: self.timing }
+    }
+
     pub fn hashes(&self) -> &[[u64; HEADS]] {
         self.hashes
     }

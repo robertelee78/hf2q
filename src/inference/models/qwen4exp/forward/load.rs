@@ -396,6 +396,9 @@ impl Source {
         Ok(Graph {
             gpu: Gpu::new(device),
             scratch: Scratch::default(),
+            beside: Scratch::default(),
+            open: None,
+            parts: false,
             descriptor: self.descriptor.clone(),
             blocks,
             head,
