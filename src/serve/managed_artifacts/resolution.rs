@@ -562,11 +562,11 @@ fn resolve_repository_core_with_sources(
             let probes = batch.iter().map(|artifact| {
                 scope.spawn(|| match (&artifact.quant_hint, set_named(&artifact.filename)) {
                     (Some(_), _) => None,
-                    (None, Some(set)) => Some(match probed.get(&artifact.filename) {
-                        Some(known) => Ok(known.clone()),
-                        None => set.probe(),
+                    (None, set) => Some(match (probed.get(&artifact.filename), set) {
+                        (Some(known), _) => Ok(known.clone()),
+                        (None, Some(set)) => set.probe(),
+                        (None, None) => validate_hub_gguf_header_compatibility(artifact),
                     }),
-                    (None, None) => Some(validate_hub_gguf_header_compatibility(artifact)),
                 })
             }).collect::<Vec<_>>();
             headers.extend(probes.into_iter().map(|probe| probe.join().expect("header probe")));

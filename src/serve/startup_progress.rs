@@ -658,8 +658,10 @@ impl StartupInbox {
             snapshot.observed_ms = None;
         }
         // Preserve the final count at real stage boundaries, not every
-        // intermediate tensor count. The current state is never evicted.
-        if stage_changed {
+        // intermediate tensor count. The current state is never evicted. What
+        // is about to be downloaded is kept too: progress follows at once.
+        let announced = matches!(state.latest, Some(StartupSnapshot { event: StartupEvent::HostedDownload { .. }, .. }));
+        if stage_changed || announced {
             if let Some(previous) = state.latest.take() {
                 if state.milestones.len() == 31 {
                     state.milestones.pop_front();
