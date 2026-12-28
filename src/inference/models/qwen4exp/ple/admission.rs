@@ -123,10 +123,15 @@ pub struct Charge {
 }
 
 impl Descriptor {
+    /// Of a stored row; 0 without a table.
+    fn row_bytes(&self) -> usize {
+        self.table.as_ref().map_or(0, |table| table.row_bytes)
+    }
+
     pub(super) fn read_lanes(&self, page: usize) -> usize {
         // A row spans 16 independent heads. Don't schedule extra readers for
         // a table with fewer physical pages than that.
-        (self.rows * self.table.row_bytes).div_ceil(page).min(HEADS)
+        (self.rows * self.row_bytes()).div_ceil(page).min(HEADS)
     }
 
     /// Payload ledger for a single reader; no model mapping, body scratch, or
@@ -145,7 +150,7 @@ impl Descriptor {
         let pages = |n: usize| n.next_multiple_of(budget.page);
         // Widened rows on the graph side, stored rows on the file side.
         let row = self.width * 2;
-        let stored = self.table.row_bytes;
+        let stored = self.row_bytes();
         let history_bytes = 4 * self.embedding_width() * TAIL * size_of::<f32>();
         let pending_history_bytes = history_bytes * boundaries;
         let hashes = tokens * HEADS * 8;
@@ -162,6 +167,7 @@ impl Descriptor {
         // Charge one unaligned I/O window per concurrent read, beyond its destination.
         let mut lanes = 1;
         let window = match placement {
+            _ if self.table.is_none() => 0,
             Placement::Cpu => {
                 resident_payload_bytes = self.hash.extent()? * stored;
                 resident_pages_bytes = pages(resident_payload_bytes);
@@ -197,7 +203,7 @@ impl Descriptor {
                 worker_stack_and_guard_bytes = (lanes + 2) * (pages(STACK) + budget.page);
                 // Rows come from the mapped file, whose pages the system can
                 // take back. Budget every page that one window can touch.
-                let offset = self.table.offset(0) as usize % budget.page;
+                let offset = self.table.as_ref().map_or(0, |t| t.offset(0)) as usize % budget.page;
                 let per_row = if offset % stored == 0 && budget.page % stored == 0 {
                     budget.page
                 } else {

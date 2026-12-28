@@ -127,6 +127,18 @@ impl Gguf {
         })
     }
 
+    /// Some published models were pruned of the n-gram table and the matrices
+    /// that read it. A file that has only some of it, or that names a layer for
+    /// it, is incomplete without the rest.
+    pub fn has_table(&self) -> bool {
+        self.metadata("qwen4exp.ple.layers").is_some()
+            || self.tensor_info(super::ple::TABLE).is_some()
+            || self
+                .tensor_names()
+                .iter()
+                .any(|name| name.starts_with(&format!("blk.{PLE_LAYER}.ple_")))
+    }
+
     pub fn integer(&self, key: &str) -> Option<u64> {
         self.metadata(key).and_then(integer)
     }
@@ -340,7 +352,8 @@ impl Files {
             descriptor,
         };
         ensure!(
-            integers(&files.text, "qwen4exp.ple.layers")? == [PLE_LAYER as u64],
+            !files.text.has_table()
+                || integers(&files.text, "qwen4exp.ple.layers")? == [PLE_LAYER as u64],
             "hf2q implements Qwen4 with its n-gram table at layer {PLE_LAYER}"
         );
         super::layout::check(&files).context("this Qwen4 file cannot be used")?;
