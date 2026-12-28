@@ -1157,7 +1157,8 @@ impl<'a> Encode<'a, '_> {
         fuse: bool,
         reuse: Option<MlxBuffer>,
     ) -> Result<MlxBuffer> {
-        // Standard projection steers completed output-B before HC expansion.
+        // Standard projection needs completed output-B, which a fused kernel
+        // would not leave.
         let fuse = fuse && !glp.is_some_and(|hook| hook.steers_attention(layer));
         let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
         let state = injected.as_ref().unwrap_or(input);
@@ -1189,6 +1190,14 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .attention(layer, x, pass, &buffers, flash, &mut expansion)
             .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+        if self.joins_steering(layer, glp, state) {
+            let out = match mid {
+                Some(stream) => stream,
+                None => self.steered_mid(state)?,
+            };
+            self.hc_post_steered(layer, glp, state, &y, &post, &comb, &out, false)?;
+            return Ok(out);
+        }
         self.steer_standard(layer, glp, glp_coefficients, &y, false)?;
         // Only a packed producer takes the offer. Dense projections still
         // run the standalone HC kernel, even on the same device.
@@ -1199,6 +1208,7 @@ impl<'a> Encode<'a, '_> {
             Some(stream) => stream,
             None => self.hc_post(state, &y, &post, &comb)?,
         };
+        self.steer_lifted(layer, glp, glp_coefficients, &state, &y, &post)?;
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_mid"), &state)?;
         Ok(state)
@@ -1233,7 +1243,8 @@ impl<'a> Encode<'a, '_> {
             glp_coefficients.as_ref(), taps, text_mask, fuse, None,
         )?;
         // The residual is steered after expansion, the FFN output before it.
-        let fuse = fuse && !glp.is_some_and(|hook| hook.steers_ffn(layer));
+        let joined = self.joins_steering(layer, glp, &input);
+        let fuse = fuse && !joined && !glp.is_some_and(|hook| hook.steers_ffn(layer));
         let mut queued = None;
         let forms = self.ffn_forms(layer)?;
         let (x, packed, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
@@ -1266,7 +1277,11 @@ impl<'a> Encode<'a, '_> {
         trace::hold(&format!("blk.{layer}.ffn"), &y)?;
         // Attention has consumed the old residual. Only this lane's own
         // embedding (or CED tail view) carries state across layer boundaries.
-        let state = if recycle {
+        let state = if joined {
+            self.hc_post_steered(layer, glp, &state, &y, &post, &comb, &input, true)?;
+            self.session.barrier();
+            return Ok(input);
+        } else if recycle {
             if !fuse || expansion.is_some() {
                 self.hc_post_into(&state, &y, &post, &comb, &input)?;
             }

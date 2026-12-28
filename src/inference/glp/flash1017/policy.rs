@@ -49,6 +49,7 @@ impl AdmittedStandard {
             );
             strengths.insert(layer, values);
         }
+        let joined = standard.stream_convention == Some(Stream::Concat);
         let mut hash = Sha256::new();
         hash.update(b"hf2q.flash1214.standard.fold-paired-writer.v2\0");
         hash.update(standard.file_sha256.as_bytes());
@@ -56,7 +57,8 @@ impl AdmittedStandard {
         for identity in [
             model.architecture.as_str(),
             standard.hook.as_str(),
-            "mean",
+            // Unchanged for `mean`: saved conversations keep their key.
+            if joined { "concat" } else { "mean" },
         ] {
             hash.update((identity.len() as u64).to_le_bytes());
             hash.update(identity.as_bytes());
@@ -132,7 +134,8 @@ impl AdmittedStandard {
         let mut report = self.standard.report();
         report["effective_alpha"] = serde_json::json!(self.alpha);
         report["dose_domain"] = serde_json::json!("finite_signed");
-        report["resolved_stream_convention"] = serde_json::json!(Stream::Mean);
+        report["resolved_stream_convention"] =
+            serde_json::json!(self.standard.stream_convention.unwrap_or(Stream::Mean));
         report["effective_policy_sha256"] = serde_json::json!(hex::encode(self.cache_identity));
         report["paired_attention_writer"] = serde_json::json!(true);
         report["target_architecture"] = serde_json::json!(ARCH_DEEPSEEK41);
