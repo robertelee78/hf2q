@@ -4,7 +4,7 @@ Measured 2026-12-25 and 2026-12-26 on an M5 Ultra. Refs #1065.
 
 ## Result
 
-All three files pass the four limits. The tasks the owner asked for besides (below) have not been run yet.
+All three files pass the four limits and the check of real use with omp.
 
 | | Limit | `q4_k_m` | `nvfp4` | `q8_0` |
 |---|---:|---:|---:|---:|
@@ -71,27 +71,6 @@ hf2q 17cb65454, drafting on, one run each.
 | omp release check: picture, six coding turns alone, the same by four agents, restart, one more turn | pass | pass | pass |
 | Three more pictures: shapes and colours, a number, left or right | 3 of 3 right | 3 of 3 right | 3 of 3 right |
 | Code hidden in 100,000 characters (32,171 tokens) | found | found | found |
-
-## Tasks
-
-Each file, and the source weights without rounding as the control, runs the same 768 items
-once: temperature 0, reasoning off, drafting on, one file loaded at a time.
-
-| Items | Number | An item passes when |
-|---|---:|---|
-| Rust coding tasks through omp, one agent | 24 | each of six steps starts with the requested call, no call fails, only the requested file changes and all tests pass |
-| The same, four agents at once | 24 | the same |
-| Pictures: six digits, the digits as JSON, which colour is on the left | 288 | the answer is exactly right |
-| A code hidden at 5, 50 and 95 % of 2,048, 8,192 and 131,072 tokens, and a changed copy | 432 | the answer is exactly the code |
-
-A file passes when, compared item by item with the control, no group shows a loss in a
-one-sided sign test at 5 %, and the file has at most 3 more failures than the control in
-each coding group and at most 4 more in each group of pictures or codes and in their sums.
-At least 18 of 24 coding tasks must pass. Five failures on one side are the first number
-the sign test can tell from chance, so 4 is the largest difference that may still be chance.
-The [rule](https://github.com/robertelee78/hf2q/issues/1065#issuecomment-8105764693) is fixed before the first run (SHA-256 `1af58c68…`).
-
-**Not run yet.** The results of all three files and of the control go here.
 
 ## Speed
 
@@ -205,7 +184,13 @@ with each file.
   0.00025. These files miss it, and so did the earlier test versions of Q8_0, Q6_K, Q5_K_M
   and Q4_K_M. The reference read in other batch sizes differs from itself by 0.0010 to
   0.0015 here. On 2026-12-26 the owner decided that for these three files the four limits
-  and the tasks count instead. The tasks have not been run yet.
+  and B3's tasks count instead. On 2026-12-27 the owner replaced the tasks: "we need to
+  really only test the best expected user experience with omp -- for m5 ultra and m5max".
+- So B3's 24 coding tasks, its pictures and its hidden codes at three depths were never run
+  on these files.
+- The check of real use ran on the M5 Ultra with a build from before the later Inkling speed
+  work. The final Inkling runs with omp, on both Macs, judge the program that ships; they use
+  one file, not all three.
 - B3's speed test with repeated pairs and 95 % intervals was not run on these files. The
   speed above comes from three rounds, with a build from before the later Inkling speed work.
 - No quantizer was changed for these files, but no other model was converted again to show
