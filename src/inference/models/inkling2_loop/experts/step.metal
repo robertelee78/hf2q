@@ -6,15 +6,24 @@ struct InklingStep { uint rows; };
 
 // Four scale groups of 16 codes in 36 bytes, as in the GGUF file.
 struct ip_block { uchar d[4]; uchar qs[32]; };
-inline float4 ip_codes(ushort4 q) {
-    return float4(as_type<half4>(((q & 7) << 9) | ((q & 8) << 12)));
+// Two codes at a time: four bytes hold the codes 16 bits apart, so one shift and
+// one mask place two of them as halves.
+inline float4 ip_low(uint w) {
+    const half2 a = as_type<half2>(((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12));
+    const half2 b = as_type<half2>(((w & 0x07000700u) << 1) | ((w & 0x08000800u) << 4));
+    return float4(a.x, b.x, a.y, b.y);
+}
+inline float4 ip_high(uint w) {
+    const half2 a = as_type<half2>(((w & 0x00700070u) << 5) | ((w & 0x00800080u) << 8));
+    const half2 b = as_type<half2>(((w & 0x70007000u) >> 3) | (w & 0x80008000u));
+    return float4(a.x, b.x, a.y, b.y);
 }
 inline float ip_dot(device const ip_block *b, uint part, thread const float4 *y) {
     device const packed_uchar4 *qs = (device const packed_uchar4 *)(b->qs + part * 8);
-    const ushort4 q0 = ushort4(uchar4(qs[0])), q1 = ushort4(uchar4(qs[1]));
+    const uint q0 = as_type<uint>(uchar4(qs[0])), q1 = as_type<uint>(uchar4(qs[1]));
     const float d = float(as_type<half>(ushort(ushort(b->d[part]) << 7)));
-    return d * (dot(y[0], ip_codes(q0)) + dot(y[1], ip_codes(q1))
-              + dot(y[2], ip_codes(q0 >> 4)) + dot(y[3], ip_codes(q1 >> 4)));
+    return d * (dot(y[0], ip_low(q0)) + dot(y[1], ip_low(q1))
+              + dot(y[2], ip_high(q0)) + dot(y[3], ip_high(q1)));
 }
 inline void ip_read(device const float *x, uint group, thread float4 *y) {
     device const packed_float4 *at = (device const packed_float4 *)(x + group * 16);
@@ -52,7 +61,7 @@ IP_ROUTER(float) IP_ROUTER(half) IP_ROUTER(bfloat)
 // Gate, up and activation. A SIMD group has IP_UPS hidden units of one pick
 // and reads the input once for both halves. Every one ranks the experts for
 // itself, which costs less than waiting for a launch that does it once.
-constant uint IP_UPS = 1;
+constant uint IP_UPS = 2;
 kernel void inkling_step_ups(constant InklingStep &p [[buffer(0)]],
         device const float *input [[buffer(1)]], device uint *ids [[buffer(2)]],
         device const ip_block *gate [[buffer(3)]], device const ip_block *up [[buffer(4)]],
@@ -85,18 +94,21 @@ kernel void inkling_step_ups(constant InklingStep &p [[buffer(0)]],
             sums[2 * r + 1] += ip_dot(b + r * blocks + group / 4, group & 3, y);
         }
     }
+    // Every lane finishes one unit, all at the same time.
     const float ga = gate_scale[expert] * 0x1p22f, ub = up_scale[expert] * 0x1p22f;
+    float gs = 0, us = 0;
     for (uint r = 0; r < IP_UPS; ++r) {
-        const float gs = simd_sum(sums[2 * r]) * ga, us = simd_sum(sums[2 * r + 1]) * ub;
-        if (lane != r) continue;
-        float value = 0;
-        if (!isfinite(gs) || !isfinite(us)) ip_error(status);
-        else {
-            value = ip_mul(ip_mul(ip_cap(gs, 4), ip_sigmoid(gs)), ip_cap(us, 25));
-            if (!isfinite(value)) ip_error(status);
-        }
-        mid[g.y * IP_H + first + r] = value;
+        const float x = simd_sum(sums[2 * r]) * ga, y = simd_sum(sums[2 * r + 1]) * ub;
+        if (lane == r) { gs = x; us = y; }
     }
+    if (lane >= IP_UPS) return;
+    float value = 0;
+    if (!isfinite(gs) || !isfinite(us)) ip_error(status);
+    else {
+        value = ip_mul(ip_mul(ip_cap(gs, 4), ip_sigmoid(gs)), ip_cap(us, 25));
+        if (!isfinite(value)) ip_error(status);
+    }
+    mid[g.y * IP_H + first + lane] = value;
 }
 
 // Down and the weighted sum. A group has IP_DOWNS outputs of one row, each of

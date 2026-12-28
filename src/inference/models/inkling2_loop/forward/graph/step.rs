@@ -121,7 +121,6 @@ fn settle(
     let graph = bank.graph.borrow();
     // Read all scores first: nothing below can fail for one lane after
     // another lane has advanced, except the restore of a cancelled one.
-    let fresh = lanes.iter().any(|lane| lane.proposes());
     let mut rows = Vec::with_capacity(lanes.len());
     let mut at = 0;
     for lane in lanes.iter() {
@@ -138,9 +137,6 @@ fn settle(
             continue;
         }
         let pending = lane.pending.take().context("no pending Inkling row")?;
-        if fresh {
-            graph.copy_row(&mut lane.slots, lane.cursor, at)?;
-        }
         let kept = draft::Kept { first: at, rows: 1 };
         lane.kept = Some((graph.window, kept));
         lane.ahead = Ahead {

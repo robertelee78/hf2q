@@ -601,6 +601,7 @@ impl Recovery {
         t.borders.clear();
         t.passed.clear();
         t.finish = None;
+        t.enable_drafts()?;
         let mut turn = Turn {
             owner: self,
             target: t,
@@ -705,8 +706,8 @@ impl<'a, 'd> Turn<'a, 'd> {
     /// that this message can be changed. The end of the prompt and its journals
     /// must still fit beside it. An earlier turn has left such a position
     /// already, unless much of the conversation is read new. A long read keeps
-    /// more borders on its way. `alone`: nobody waits for the next tile, so it
-    /// may be a wide one. `rows` of text follow from here.
+    /// more borders on its way. `alone`: nobody writes and no shorter
+    /// prompt may go first, so the next tile may be a wide one. `rows` of text follow from here.
     pub(crate) fn before_text(&mut self, alone: bool, rows: usize) -> Result<()> {
         let at = self.target.cursor;
         self.collect();

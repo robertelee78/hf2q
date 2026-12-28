@@ -77,28 +77,43 @@ No separate Node.js, Bun, Agentic Kit, or research services to install.
 
 ## 5. Connect omp to hf2q
 
-```bash
-curl -fsSL https://hf2q.us/omp.sh | sh
+Keep the server running, start `omp`, and paste this prompt:
+
+```text
+Add my local hf2q server to omp. Find my omp folder with `omp config path`.
+In its models.yml, add this provider and keep everything else as it is:
+
+providers:
+  hf2q:
+    baseUrl: http://127.0.0.1:8081/v1
+    api: openai-completions
+    auth: none
+    discovery: { type: openai-models-list }
+    compat: { extraBody: { response_format: { type: text } } }
+
+Then run `omp models refresh` and `omp models hf2q`, and show me the models it
+found. If it found none, check that http://127.0.0.1:8081/v1/models answers.
 ```
 
-This creates a separate `hf2q` profile and the `omp-hf2q` launcher. It
-detects the loaded Qwen model and its context window, routes coding roles
-to it, runs task batches with up to four workers, and caps hf2q requests
-at four. Workers cannot spawn nested workers.
-Your default omp profile stays unchanged; changed hf2q-profile files are
-backed up.
+omp asks hf2q which model is loaded, so there is no model name to type. It
+takes the name, the context size, and whether the model reads pictures from
+the server. This works with every chat model that hf2q serves.
 
-omp requests normal text so the default GCD prose grammar cannot block
-tools. Native tool-call grammar stays active; omp's free-form prose is
-not grammar-constrained.
+If omp has no model yet that could run the prompt, put the provider into
+`models.yml` yourself and run `omp models refresh`.
+
+The last line of the provider asks for normal text, so that the default GCD
+prose grammar cannot block tools. Tool calls keep their own grammar.
 
 ## 6. Start coding
 
 From your project directory:
 
 ```bash
-omp-hf2q
+omp
 ```
+
+Type `/model` and pick the one listed under `hf2q`.
 
 Try:
 
@@ -107,11 +122,11 @@ Try:
 > then combine their findings. Do not change files.
 
 Look for four workers and actual tool results, not just a claim that work
-was delegated. Four is the request ceiling, not a promise that every task
-keeps every slot busy. omp includes web search and URL reading; no separate
+was delegated. hf2q answers four requests at the same time here; more wait
+their turn. omp includes web search and URL reading; no separate
 search-stack setup is needed.
 
-Next time, run the serve command in step 2, then `omp-hf2q` in another terminal.
+Next time, run the serve command in step 2, then `omp` in another terminal.
 Stop the server with **Ctrl-C** in terminal 1.
 
 ## If something stops you
@@ -120,8 +135,8 @@ Stop the server with **Ctrl-C** in terminal 1.
   throughout; don't start a second model server.
 - **Command not found:** run `export PATH="$HOME/.local/bin:$PATH"` in that
   terminal.
-- **Changed the served Qwen model or context limit:** rerun step 5 to refresh the
-  omp profile.
+- **Serving another model or context limit now:** run `omp models refresh`, then
+  pick the model with `/model`.
 - **Memory pressure:** shorten conversations or choose a smaller model.
   Four full-context conversations are not a hardware-independent guarantee.
 
