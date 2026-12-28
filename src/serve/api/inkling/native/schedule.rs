@@ -25,6 +25,11 @@ const QUANTUM: Duration = Duration::from_millis(20);
 // passes a long one gets as many times that one's last piece.
 const READING: u32 = 3;
 
+/// Whether a prompt with `left` tokens to go is read before the oldest one.
+fn passes(left: usize, oldest: usize) -> bool {
+    2 * left <= oldest
+}
+
 type Idle<'a, 'd> = (&'a mut Target<'d>, &'a mut Recovery);
 
 struct Lane<'a, 'd, 'v> {
@@ -46,7 +51,7 @@ struct Active<'v> {
     cached: usize,
     publish: bool,
     pending: bool,
-    /// Another conversation was at work at some time since this one came.
+    /// Another conversation wrote since this one came.
     shared: bool,
     next: Option<u32>,
     /// Guessed tokens after `next`.
@@ -385,15 +390,26 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             },
             execution,
         ));
-        // A wide tile that has begun is finished when somebody comes. The rest
-        // of the prompt is read in shorter ones, so arrivals one after the
-        // other wait for a wide tile once.
-        if self.lanes.iter().filter(|l| l.active.is_some()).count() > 1 {
-            for (a, _) in self.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
-                a.shared = true;
-            }
-        }
         Ok(())
+    }
+
+    /// Whether the next tile of the prompt `a`, with `left` tokens to go, may
+    /// be a wide one: only for the oldest prompt, and only while nobody writes
+    /// and no prompt waits that would pass it now. That one then waits for the
+    /// wide tile that has begun and no other. Work space for one wide tile is
+    /// planned. Narrow tiles may use it too, so nobody else may hold it.
+    fn wide(&mut self, a: &Active<'_>, left: usize) -> bool {
+        let oldest = self.scheduler.prefill_handles_fifo().first() == Some(&a.handle);
+        let others = self.lanes.iter_mut().filter_map(|l| l.active.as_mut());
+        let mut others = others.map(|(b, execution)| (b, execution.target()));
+        oldest
+            && !a.shared
+            && !others.any(|(b, target)| {
+                b.decode.is_some()
+                    || target.holds_wide()
+                    || !b.job.delivery.cancelled()
+                        && passes(b.job.req.prompt.len() - target.position(), left)
+            })
     }
 
     /// The waiting prompts, the one to read now first. They are read one after
@@ -419,7 +435,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
         let mut passing = None;
         if self.round % 2 == 0 {
             let shortest = (0..order.len()).min_by_key(|&i| order[i].1);
-            if let Some(i) = shortest.filter(|&i| 2 * order[i].1 <= order[0].1) {
+            if let Some(i) = shortest.filter(|&i| passes(order[i].1, order[0].1)) {
                 order[..=i].rotate_right(1);
                 passing = (i > 0).then_some(order[0].0);
             }
@@ -484,9 +500,11 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
                 } else {
                     // Tile text up to the next soft span; the renderer's END
                     // and subsequent text, never a patch, own the final head.
+                    let left = a.job.req.prompt.len() - before;
+                    let wide = self.wide(&a, left);
                     let prompt = &a.job.req.prompt;
                     let end = span.map_or(prompt.len(), |s| s.start);
-                    execution.before_text(!a.shared, end - before)?;
+                    execution.before_text(wide, end - before)?;
                     execution
                         .target()
                         .begin_prefill(&prompt[before..end], end == prompt.len())?;
@@ -723,6 +741,11 @@ fn drive(mut owner: Owner<'_, '_, '_, '_>, jobs: &mut mpsc::Receiver<Job>) -> Re
             SchedulerStep::Mixed { decode_handles, .. } => (decode_handles, true),
         };
         owner.round += 1;
+        if !decoders.is_empty() {
+            for (a, _) in owner.lanes.iter_mut().filter_map(|l| l.active.as_mut()) {
+                a.shared = true;
+            }
+        }
         let start = Instant::now();
         owner.decode(&decoders)?;
         if reading {
