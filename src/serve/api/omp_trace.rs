@@ -138,7 +138,8 @@ pub(super) fn action(
         | PrefixSource::Prompt
         | PrefixSource::Kept
         | PrefixSource::Shared
-        | PrefixSource::Disk => "recovery-anchor",
+        | PrefixSource::Disk
+        | PrefixSource::Spilled => "recovery-anchor",
     }
 }
 
