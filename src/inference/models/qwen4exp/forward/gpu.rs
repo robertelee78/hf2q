@@ -175,7 +175,7 @@ fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
         top_k: 8,
         n: w.rows as u32,
         k: w.width as u32,
-        n_experts: 256,
+        n_experts: w.count as u32,
         expert_stride: w.stride as u64,
         ggml_type: w.ty,
     }
@@ -562,7 +562,7 @@ impl Pass<'_, '_> {
                     n: w.rows as u32,
                     k: w.width as u32,
                     top_k: 8,
-                    n_experts: 256,
+                    n_experts: w.count as u32,
                     expert_stride_bytes: w.stride as u64,
                     input_layout: if slotted {
                         DenseMatmulIdInputLayout::Slotted

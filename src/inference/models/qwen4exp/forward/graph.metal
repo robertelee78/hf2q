@@ -469,11 +469,51 @@ kernel void q4_route(device const float *logits [[buffer(1)]], device uint *ids 
     }
 }
 
-// a: 1024 when gate and up are halves of one row, else 512. b: cut.
+// The same for fewer experts, a of them. The logit of the shared expert goes
+// to its place among 257 in "all", where the kernels after this one read it.
+kernel void q4_route_few(constant Params &p [[buffer(0)]], device const float *logits [[buffer(1)]],
+                         device uint *ids [[buffer(2)]], device float *weights [[buffer(3)]],
+                         device float *all [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    const uint row = i / 32, lane = i % 32;
+    logits += row * (p.a + 1);
+    float v[8];
+    float best = LOWEST;
+    for (uint j = 0; j < 8; ++j) {
+        const uint id = j * 32 + lane;
+        v[j] = id < p.a ? logits[id] : LOWEST;
+        best = max(best, v[j]);
+    }
+    best = simd_max(best);
+    for (uint j = 0; j < 8; ++j) v[j] = j * 32 + lane < p.a ? exp(v[j] - best) : -1.0f;
+    float top[8];
+    float sum = 0;
+    bool broken = false;
+    for (uint r = 0; r < 8; ++r) {
+        float m = -1;
+        uint at = 0;
+        for (uint j = 0; j < 8; ++j) if (v[j] > m) { m = v[j]; at = j; }
+        float peak = simd_max(m);
+        uint id = simd_min(m == peak ? at * 32 + lane : 0xffffu);
+        if (id == at * 32 + lane) v[at] = -1;
+        broken |= peak < 0 || id >= p.a;
+        top[r] = peak;
+        sum += peak;
+        if (lane == 0) ids[row * 8 + r] = id;
+    }
+    if (lane != 0) return;
+    for (uint r = 0; r < 8; ++r) {
+        if (broken) ids[row * 8 + r] = r;
+        weights[row * 8 + r] = broken ? as_type<float>(0x7fc00000u) : top[r] / sum;
+    }
+    all[row * 257 + 256] = logits[p.a];
+}
+
+// a: from one row to the next of gate and up, which can be halves of one. b: cut.
+// c: numbers in a row.
 kernel void q4_swiglu(constant Params &p [[buffer(0)]], device const float *gate [[buffer(1)]],
                       device const float *up [[buffer(2)]], device float *out [[buffer(3)]],
                       device atomic_uint *broken [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
-    put(out, i.y * 512 + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b, broken, i.y);
+    put(out, i.y * p.c + i.x, silu(gate[i.y * p.a + i.x]) * up[i.y * p.a + i.x], p.b, broken, i.y);
 }
 
 // The same for the experts, eight rows per token, where the down product reads

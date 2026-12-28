@@ -237,7 +237,8 @@ fn check_geometry(file: &Gguf) -> Result<()> {
         LAYERS
     );
     // A key the writer left out is settled by the tensor shapes below; a
-    // key that is present must describe the graph hf2q implements.
+    // key that is present must describe the graph hf2q implements. The number
+    // of experts and the width of the shared one come from the tensors alone.
     for (key, want) in [
         ("embedding_length", 2048),
         ("attention.head_count", 16),
@@ -250,10 +251,8 @@ fn check_geometry(file: &Gguf) -> Result<()> {
         ("full_attention_interval", 4),
         ("hyper_connection.count", 4),
         ("hyper_connection.low_rank", 256),
-        ("expert_count", 256),
         ("expert_used_count", 8),
         ("expert_feed_forward_length", 512),
-        ("expert_shared_feed_forward_length", 512),
         ("ssm.conv_kernel", 4),
         ("ssm.state_size", 128),
         ("ssm.group_count", 16),

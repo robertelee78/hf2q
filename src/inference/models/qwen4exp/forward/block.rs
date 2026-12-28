@@ -913,23 +913,39 @@ impl Run<'_, '_, '_> {
         let [gate, up, down] = w.experts.as_ref().context("missing Qwen4 experts")?;
         // Nothing else needs this plane until the next layer.
         let halves = b("wide");
-        self.from_mixed(w.get("router")?, b("router"))?;
-        self.from_mixed(w.get("ffn_gate_up_shexp.weight")?, b("shared"))?;
+        let router = w.get("router")?;
+        let whole = router.rows == super::super::layout::EXPERTS + 1;
+        let logits = b(if whole { "router" } else { "wide" });
+        let down_shared = w.get("ffn_down_shexp.weight")?;
+        // A wider one takes planes of the mixer, which is done.
+        let width = down_shared.width;
+        let [shared, active] = if width <= 512 { ["shared", "active"] } else { ["gated", "core"] }.map(b);
+        self.from_mixed(router, logits)?;
+        self.from_mixed(w.get("ffn_gate_up_shexp.weight")?, shared)?;
         self.pass.barrier();
-        self.pass.run(
-            "q4_route",
-            [rows, 0, 0, 0],
-            &[(1, b("router"), 0), (2, b("ids"), 0), (3, b("weights"), 0)],
-            Size::Threads(rows * 32, 1, 32),
-        )?;
+        if whole {
+            self.pass.run(
+                "q4_route",
+                [rows, 0, 0, 0],
+                &[(1, logits, 0), (2, b("ids"), 0), (3, b("weights"), 0)],
+                Size::Threads(rows * 32, 1, 32),
+            )?;
+        } else {
+            self.pass.run(
+                "q4_route_few",
+                [rows, router.rows - 1, 0, 0],
+                &[(1, logits, 0), (2, b("ids"), 0), (3, b("weights"), 0), (4, b("router"), 0)],
+                Size::Threads(rows * 32, 1, 32),
+            )?;
+        }
         self.pass.run(
             "q4_swiglu",
-            [rows, 1024, self.pass.cut(&[w.get("ffn_down_shexp.weight")?], rows), 0],
-            &[(1, b("shared"), 0), (2, b("shared"), 512), (3, b("active"), 0), (4, b("broken"), 0)],
-            Size::Threads(512, rows, 256),
+            [rows, 2 * width, self.pass.cut(&[down_shared], rows), width],
+            &[(1, shared, 0), (2, shared, width), (3, active, 0), (4, b("broken"), 0)],
+            Size::Threads(width, rows, 256),
         )?;
         self.pass.barrier();
-        self.product(w.get("ffn_down_shexp.weight")?, b("active"), b("active"), b("base"))?;
+        self.product(down_shared, active, active, b("base"))?;
         // Kernels that join steps for few rows, by the types of the tensors.
         let few = rows <= SMALL && self.pass.joined();
         let joined = match (gate.ty, up.ty) {
@@ -978,7 +994,7 @@ impl Run<'_, '_, '_> {
             self.pass.barrier();
             self.pass.run(
                 act,
-                [rows, 512, 0, 0],
+                [rows, 512, 0, 512],
                 &[(1, b("gate"), 0), (2, b("lift"), 0), (3, to, 0), (4, b("broken"), 0)],
                 Size::Threads(512, rows * 8, 256),
             )?;
