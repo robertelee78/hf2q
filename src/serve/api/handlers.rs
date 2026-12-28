@@ -43,8 +43,8 @@ use super::qwen_thinking_policy::{
 #[cfg(test)]
 use super::reasoning_controls::enabled_default_thinking_budget;
 use super::reasoning_controls::{
-    reasoning_channel_for, reasoning_controls_from_request, resolve_thinking_budget_policy,
-    EffortLevel, ReasoningChannel,
+    can_switch_thinking, reasoning_channel_for, reasoning_controls_from_request,
+    resolve_thinking_budget_policy, EffortLevel, ReasoningChannel, ThinkingLevels,
 };
 use super::registry;
 use super::schema::{
@@ -2153,8 +2153,7 @@ where
         // think but has no levels and no budget: there an effort level means
         // thinking on. An explicit budget, or thinking on a model without
         // it, can never be satisfied and stays a 400 (ADR-062 D5).
-        let can_think = engine.registration().is_some_and(|reg| reg.reasoning_open.is_some())
-            && crate::serve::template_switches_thinking(engine.chat_template());
+        let can_think = can_switch_thinking(engine.registration(), engine.chat_template());
         let switch_only = can_think && reasoning_controls.budget.is_none();
         if !switch_only && !reasoning_controls.requested_thinking_off() {
             let (param, need) = if can_think {
@@ -9602,6 +9601,7 @@ pub async fn list_models(State(state): State<AppState>) -> Response {
                 &mut models[0]
             }
         };
+        model.thinking = Some(thinking_levels(&state, &le.engine));
         if let Some(projector) = bound_projector {
             advertise_bound_vision(model, &projector.model_id);
         } else if info.arch_family == crate::serve::load_info::ArchFamily::Deepseek41
@@ -9646,6 +9646,7 @@ pub async fn list_models(State(state): State<AppState>) -> Response {
                     input_modalities: None,
                     output_modalities: None,
                     vision_projector: None,
+                    thinking: None,
                 },
             );
         }
@@ -9655,6 +9656,14 @@ pub async fn list_models(State(state): State<AppState>) -> Response {
         data: models,
     };
     (StatusCode::OK, Json(resp)).into_response()
+}
+
+fn thinking_levels(state: &AppState, engine: &Engine) -> ThinkingLevels {
+    let family = engine.registration().map(|registration| registration.family);
+    let budget = state.config.default_thinking_token_budget.or_else(|| {
+        crate::serve::operator_settings::family_serve_profile(family).thinking_token_budget
+    });
+    ThinkingLevels::of_engine(engine, budget)
 }
 
 /// Retrieve a single model by id. Id matching is case-sensitive on the
@@ -9693,6 +9702,7 @@ pub async fn get_model(
             entry.engine.info(),
             entry.engine.context_length(),
         );
+        model.thinking = Some(thinking_levels(&state, &entry.engine));
         if let Some(projector) = bound_projector_for_engine(&state, &entry.engine) {
             advertise_bound_vision(&mut model, &projector.model_id);
         } else if entry.engine.info().arch_family == crate::serve::load_info::ArchFamily::Deepseek41
@@ -9840,6 +9850,7 @@ fn inspect_gguf(path: &Path) -> Option<ModelObject> {
         input_modalities: None,
         output_modalities: None,
         vision_projector: None,
+        thinking: None,
     })
 }
 
@@ -9894,6 +9905,7 @@ fn model_object_from_load_info(
         input_modalities: Some(vec!["text"]),
         output_modalities: Some(vec!["text"]),
         vision_projector: None,
+        thinking: None,
     }
 }
 
@@ -10321,6 +10333,7 @@ mod tests {
             input_modalities: None,
             output_modalities: None,
             vision_projector: None,
+            thinking: None,
         };
         let info = populated_qwen35_load_info();
         enrich_model_object_from_load_info(&mut m, &info, None);
@@ -10368,6 +10381,7 @@ mod tests {
             input_modalities: None,
             output_modalities: None,
             vision_projector: None,
+            thinking: None,
         };
         let info = populated_qwen35_load_info();
         enrich_model_object_from_load_info(&mut m, &info, None);

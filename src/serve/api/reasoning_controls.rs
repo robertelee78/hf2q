@@ -18,6 +18,8 @@
 
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use super::qwen_thinking_policy::{
     effective_qwen_thinking_budget, resolve_qwen_thinking_policy, QwenThinkingDefaults,
     QwenToolChainState, RequestedThinkingBudget, ThinkingPolicyError,
@@ -85,6 +87,11 @@ impl EffortLevel {
             Self::Medium | Self::High => Some("high"),
             Self::Max => Some("max"),
         }
+    }
+
+    /// The effort V4.1's template writes for a request that names none.
+    fn v41_default() -> Self {
+        Self::Numeric(crate::core::deepseek_v41_encoding::ReasoningEffort::default().budget())
     }
 
     pub(super) const fn v41_effort(self) -> Option<u8> {
@@ -412,6 +419,90 @@ pub(super) fn reasoning_channel_for(
     }
 }
 
+/// Whether an effort level can turn thinking on in a family that has no
+/// levels of its own (Gemma 4).
+pub(super) fn can_switch_thinking(
+    registration: Option<&registry::ModelRegistration>,
+    template: &str,
+) -> bool {
+    registration.is_some_and(|reg| reg.reasoning_open.is_some())
+        && crate::serve::template_switches_thinking(template)
+}
+
+/// The thinking levels in a `/v1/models` row. A client that finds none there
+/// has to try them out: omp sends six requests before the first answer.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ThinkingLevels {
+    /// `false`: the model does not think, so there is nothing to try out.
+    reasoning: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    supported_reasoning_levels: Vec<&'static str>,
+    /// What a request without a level gets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_reasoning_level: Option<&'static str>,
+}
+
+impl ThinkingLevels {
+    /// `setting` is what the model does for a `reasoning_effort`, or without
+    /// one. A level that does the same as `high` is left out.
+    pub(super) fn new<T: PartialEq>(setting: impl Fn(Option<&'static str>) -> T) -> Self {
+        let mut levels = vec!["none", "low", "medium", "high", "max"];
+        levels.retain(|&level| level == "high" || setting(Some(level)) != setting(Some("high")));
+        Self {
+            reasoning: true,
+            default_reasoning_level: levels
+                .iter()
+                .copied()
+                .find(|&level| setting(Some(level)) == setting(None)),
+            supported_reasoning_levels: levels,
+        }
+    }
+
+    /// Write the fields into a row that is plain JSON.
+    pub(super) fn add_to(&self, row: &mut serde_json::Value) {
+        if let (Some(row), Ok(serde_json::Value::Object(fields))) =
+            (row.as_object_mut(), serde_json::to_value(self))
+        {
+            row.extend(fields);
+        }
+    }
+
+    /// `budget` is the server's default thinking budget.
+    pub(super) fn of_engine(engine: &super::engine::Engine, budget: Option<u32>) -> Self {
+        let (registration, template) = (engine.registration(), engine.chat_template());
+        let thinks = crate::serve::template_supports_enable_thinking(template);
+        let level = |name: Option<&str>| name.and_then(EffortLevel::parse);
+        match reasoning_channel_for(registration, thinks) {
+            ReasoningChannel::QwenBudget => {
+                // The lowest level that leaves room for the server's budget.
+                let silent = [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High]
+                    .into_iter()
+                    .find(|level| {
+                        let budget = budget.filter(|&budget| budget > 0);
+                        budget.is_some_and(|budget| level.budget() >= Some(budget as usize))
+                    });
+                Self::new(|name| level(name).unwrap_or(silent.unwrap_or(EffortLevel::Max)))
+            }
+            ReasoningChannel::DeepSeekTier
+                if registration.is_some_and(|reg| reg.family == "deepseek41") =>
+            {
+                Self::new(|name| {
+                    let level = level(name).unwrap_or_else(EffortLevel::v41_default);
+                    (level.v41_effort(), level.budget())
+                })
+            }
+            ReasoningChannel::DeepSeekTier => Self::new(|name| match level(name) {
+                Some(level) => level.deepseek_tier(),
+                None => Some(super::engine::DEEPSEEK4_DEFAULT_TIER),
+            }),
+            ReasoningChannel::None if can_switch_thinking(registration, template) => {
+                Self::new(|name| level(name).is_some_and(|level| level != EffortLevel::Off))
+            }
+            ReasoningChannel::None => Self::default(),
+        }
+    }
+}
+
 /// The enforced thinking budget and its layout tokens, resolved through one
 /// shared policy on every family (ADR-062 D5 bullet 2).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -546,7 +637,12 @@ where
                     strict: false,
                 })
         });
-    let defaults = QwenThinkingDefaults::from_config(server_base_budget, server_tool_budget);
+    // `max` has no ceiling, so the server's own is not put in its place.
+    let defaults = if controls.effort == Some(EffortLevel::Max) {
+        QwenThinkingDefaults::from_config(None, Some(0))
+    } else {
+        QwenThinkingDefaults::from_config(server_base_budget, server_tool_budget)
+    };
     let resolved = resolve_qwen_thinking_policy(
         registration,
         reasoning_forced_open,
@@ -616,12 +712,11 @@ where
         None
     };
     let ceiling = if v41 && reasoning_forced_open {
-        use crate::core::deepseek_v41_encoding::ReasoningEffort;
         // The native template renders the default effort even when omitted.
         // Resolve it before looking up the ceiling: explicit max has none.
         controls
             .effort
-            .unwrap_or_else(|| EffortLevel::Numeric(ReasoningEffort::default().budget()))
+            .unwrap_or_else(EffortLevel::v41_default)
             .budget()
     } else {
         None
