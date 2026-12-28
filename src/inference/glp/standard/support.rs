@@ -280,8 +280,15 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>
             "hc_fold_pre_engram" => flash && stream == Some("concat"),
             _ => false,
         };
+    // A V4 Flash file older than version 4 that declares nothing acts on each
+    // stream by itself. The format's default is mean, but the publisher of such
+    // files describes each stream. Mean itself has no kernel here.
+    let each_stream = model.architecture == "deepseek4"
+        && !wire.metadata.contains_key("glp.stream_convention")
+        && width == hidden
+        && uint(&wire, "glp.spec_version").is_some_and(|version| (1..4).contains(&version));
     let runs = match stream {
-        _ if joined => true,
+        _ if joined || each_stream => true,
         // The expert output has no streams to reduce.
         _ if qwen4 && hook == "ffn_out_pre_residual" => true,
         None | Some("mean") if qwen4 => true,
