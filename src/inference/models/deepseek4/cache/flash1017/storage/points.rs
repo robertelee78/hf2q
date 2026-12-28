@@ -13,6 +13,8 @@ pub(crate) const SPACING: usize = 2048;
 const _: () = assert!(SPACING % WINDOW == 0 && SPACING % 2 == 0);
 /// All slots' points and the saved openings. Charged by model admission.
 pub(crate) const BUDGET: usize = 1 << 30;
+/// The same where [`BUDGET`] does not fit: about 20 points and no openings.
+pub(crate) const FEW: usize = 56 << 20;
 /// Clients start every conversation with the same system prompt and tools.
 /// Points up to here are never dropped for newer ones. Four slots leave less
 /// room for the points of each.
@@ -214,6 +216,9 @@ impl Cache {
         self.poisoned = true;
         self.anchors.clear();
         self.points.clear();
+        // A cancelled prompt may have left its own.
+        self.storage.cut = None;
+        self.storage.captures.clear();
         self.storage.sections_mut(tokens.len(), true, |kind, dst| {
             if kind.append_only() {
                 return rows(kind, dst);

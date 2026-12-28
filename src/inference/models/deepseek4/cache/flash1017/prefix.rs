@@ -6,6 +6,7 @@
 pub(crate) mod cohort;
 mod disk;
 pub(crate) mod resume;
+mod spill;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +20,7 @@ use super::{Cache, Progress, Snapshot};
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::flash1017::{Draft, Flash1017, Modifiers, PromptScratch};
 use crate::inference::vision::PromptPictures;
-use super::storage::points::{opening, OPENING_TOKEN_BYTES};
+use super::storage::points::{opening, OPENING_TOKEN_BYTES, SPACING};
 use resume::Conversations;
 use crate::serve::{api::engine_deepseek4::RECOVERY_TAIL_TOKENS, gpu::GpuContext};
 
@@ -80,6 +81,8 @@ pub enum PrefixSource {
     /// A restore point inside an earlier prompt of this slot.
     Point,
     Disk,
+    /// Kept in memory when another conversation took its slot.
+    Spilled,
     /// Copied from another conversation with the same opening.
     Shared,
 }
@@ -152,7 +155,7 @@ impl Turn {
             }
             // Restoring the shorter checkpoint invalidated the old prompt.
             PrefixSource::Recovery | PrefixSource::EncoderCut => turn.recovery?,
-            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => return None,
+            PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Spilled | PrefixSource::Shared => return None,
         };
         Some(Self {
             key: turn.key,
@@ -301,7 +304,8 @@ impl Turn {
                 }
                 cache.restore(anchor)?;
             }
-            PrefixSource::Point | PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Shared => unreachable!(),
+            PrefixSource::Point | PrefixSource::Cold | PrefixSource::Disk | PrefixSource::Spilled
+            | PrefixSource::Shared => unreachable!(),
         }
         // Anything past the restored cursor is about to be overwritten.
         self.kept.retain(|k| k.position <= position);
@@ -357,8 +361,27 @@ impl PrefixSession {
         Ok(())
     }
 
+    /// Host bytes for conversations whose slot another one takes. A Mac
+    /// without room for all restore points keeps less.
+    pub(crate) fn spill_budget(&mut self, bytes: u64) {
+        self.kept.spill.limit = if self.kept.roomy { bytes } else { bytes.min(spill::TIGHT) };
+    }
+
+    /// Without room for all points: the first and the last ones of a prompt.
+    /// Spilled conversations keep the openings.
+    pub(crate) fn keep_few_points(&mut self, bytes: usize) -> Result<()> {
+        let each = bytes / self.slot_count();
+        for slot in 0..self.slot_count() {
+            let cache = self.model.cache_at(slot)?;
+            let points = each / cache.plan().point_bytes().max(1);
+            cache.keep_points(each, points * 3 / 5 * SPACING);
+        }
+        Ok(())
+    }
+
     /// Allow `bytes` for restore points and openings.
     pub(crate) fn keep_points(&mut self, bytes: usize) -> Result<()> {
+        self.kept.roomy = true;
         let count = self.slot_count();
         // A new opening is copied before the one it replaces is dropped.
         let openings = (resume::OPENINGS + 1) * opening(count) * OPENING_TOKEN_BYTES;
