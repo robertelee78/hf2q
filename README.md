@@ -71,7 +71,7 @@ hf2q doctor
 
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
-`qwen35` graph**, and **DeepSeek-V4-Flash-0731**. The audited
+`qwen35` graph**, **Qwen4-35B-A3B**, and **DeepSeek-V4-Flash-0731**. The audited
 **DeepSeek-V4.1-Flash-1214 lossless** profile supports native chat serving,
 including checkpoint-bound GLP; standalone generation remains unsupported.
 **BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
@@ -286,11 +286,11 @@ rejection reason. It names the projector next to the model that
 does not load the model's tensor payloads, initialize Metal, or claim a successful runtime warmup; scratch and
 allocator overhead remain outside the static estimate.
 
-**Qwen4-35B-A3B** is experimental. Use any GGUF of the model, from any
-publisher, single or split, and set one variable:
+For **Qwen4-35B-A3B**, use any GGUF of the model, from any publisher, single or
+split:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 ```
 
 `info`, `serve` and `generate` recognize the model from the file. hf2q picks
@@ -305,7 +305,8 @@ images, says how much memory they need, and refuses requests that hold one; with
 it; without one, or when a separate one would leave less than 64K tokens of
 context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
 both stay down to 8K. Qwen4 runs alone:
-other models, `hf2q chat`, GLP and grafts do not work with it yet.
+the same server cannot hold a second model or an embedding model yet, and
+`--kv-graft` does not work with it. `--glp` and `hf2q chat` do.
 
 In our tests a Qwen4 answer did not depend on what other agents did at the same
 time. It can differ with what hf2q remembers of the prompt: after a restart
@@ -340,7 +341,7 @@ To convert Qwen4 weights yourself, give `hf2q convert` a repository name or a
 local directory, and a new output name:
 
 ```sh
-HF2Q_UNSAFE_EXPERIMENTS=1 hf2q convert Qwen/Qwen4-35B-A3B --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
+hf2q convert Qwen/Qwen4-35B-A3B --quant q4_k_m --output Qwen4-35B-A3B-Q4_K_M.hf2q.json
 ```
 
 Fine-tunes and re-uploads convert too, whatever their name and however their
@@ -362,14 +363,14 @@ projections and the table's filter stay BF16, and norms and expert routers stay
 F32. The size includes a 0.9 GB projector; `--text-only` leaves it out. No
 calibration file is used.
 
-For a header check of a Qwen4 source without converting it, set
-`HF2Q_UNSAFE_EXPERIMENTS=1` and use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
+For a header check of a Qwen4 source without converting it,
+use `hf2q convert "$SOURCE" --experimental-catalog qwen4exp`
 on the local HF directory, or `hf2q info --model "$PATH" --experimental-catalog qwen4exp`
 on that directory. For a GGUF, use plain `hf2q info`.
 These commands check structure only: no download,
 weight conversion, output artifact, payload verification or serving admission.
-For Inkling 2 Mini, use `--experimental-catalog inkling2_loop`
-with the local HF directory. `info` also accepts its metadata-only catalog GGUF.
+For Inkling 2 Mini, set `HF2Q_UNSAFE_EXPERIMENTS=1` and use
+`--experimental-catalog inkling2_loop` with the local HF directory. `info` also accepts its metadata-only catalog GGUF.
 
 Inkling 2 Mini converts the same way, to one ordinary GGUF:
 
@@ -1538,8 +1539,7 @@ one 5,120-component projection, or `residual` for four independently
 normalized streams. The exported layer is zero-based (1 through 39).
 
 ```bash
-HF2Q_UNSAFE_EXPERIMENTS=1 \
-  hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
+hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
   --hook-point writer --capture-site writer
 ```
 

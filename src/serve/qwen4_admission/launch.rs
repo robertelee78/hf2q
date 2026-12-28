@@ -10,17 +10,8 @@ use crate::{
 };
 use std::net::TcpListener;
 
-/// Also asked before a download.
-pub(crate) fn check_gate() -> Result<()> {
-    ensure!(
-        std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Qwen4 is experimental in this release; set HF2Q_UNSAFE_EXPERIMENTS=1 to use it"
-    );
-    Ok(())
-}
-
-fn acknowledge() -> Result<()> {
-    check_gate()?;
+/// Settings of the older Qwen drafters, which Qwen4 does not have.
+fn refuse_old_drafter_settings() -> Result<()> {
     for name in [
         "HF2Q_QWEN_SPECULATION_ROUTE",
         "HF2Q_QWEN_JOINT_MTP",
@@ -58,7 +49,7 @@ pub(in crate::serve) fn serve(
     progress: Option<ChatStartupProgress>,
     images_asked_for: bool,
 ) -> Result<()> {
-    acknowledge()?;
+    refuse_old_drafter_settings()?;
     ensure!(
         args.embedding_model.is_none(),
         "Qwen4 cannot share a server with an --embedding-model yet"
@@ -140,7 +131,7 @@ pub(in crate::serve) fn serve(
 }
 
 pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
-    acknowledge()?;
+    refuse_old_drafter_settings()?;
     ensure!(
         args.tokenizer.is_none() && args.config.is_none()
             && args.chat_template.is_none() && args.chat_template_file.is_none(),
@@ -205,7 +196,7 @@ pub(in crate::serve) fn generate(args: cli::GenerateArgs) -> Result<()> {
 
 /// `hf2q calibrate`: one direction per layer at the residual hook.
 pub(crate) fn calibrate(cfg: &CalibrateConfig) -> Result<()> {
-    acknowledge()?;
+    refuse_old_drafter_settings()?;
     let hook = GlpHookPoint::ResidualStreamPostLayer;
     ensure!(
         cfg.hook_point.is_none_or(|h| h == hook)
