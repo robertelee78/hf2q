@@ -1723,7 +1723,7 @@ fn validate_runtime_hosted_prefix(
     prefix: &[u8],
     logical_bytes: u64,
 ) -> Result<(), DownloadError> {
-    validate_runtime_hosted_file(prefix, logical_bytes, None)
+    validate_runtime_hosted_file(prefix, logical_bytes, None).map(|_| ())
 }
 
 /// The repository of `source` may publish a separate table.
