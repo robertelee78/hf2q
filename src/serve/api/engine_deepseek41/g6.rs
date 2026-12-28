@@ -117,8 +117,8 @@ pub(super) fn plan(
 }
 
 /// Both graphs count every term, so the system keeps a sixteenth, as Metal's
-/// own limit does on large hosts, and never less than 22 GiB. With 20 GiB a
-/// 128 GiB Mac had almost no free memory left and swap grew.
+/// own limit does on large hosts, and never less than 22 GiB. With 20 GiB
+/// swap grew on a 128 GiB Mac; with 22 it did not in 30 minutes of work.
 pub(super) fn os_reserve(physical: u64) -> u64 {
     (physical / 16).max(22 << 30)
 }

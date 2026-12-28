@@ -1181,15 +1181,29 @@ because mlx-native 0.29.50 accepts those kernels only there.
   2026-12-27 it was 20 GiB for the served graph and 20% for the plain graph.
   With 20%, a 128 GiB Mac refused ISTA-DASLab IQ1_S on the plain graph even at
   one slot and 512 tokens: 110.7 GB needed, 110.0 GB allowed.
-  20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): the
-  served graph at 512K and one slot, 115.1 GB, had 0.85 GB free when its own
-  memory grew by 4.6 GB for the first prompt, and 56 pages (0.9 MB) went to swap at
-  normal memory pressure. The same size had passed a check of one minute
-  before that. With 22 GiB that Mac gets one slot at 256K on the served graph
-  (113.5 GB) and four at 128K on the plain graph (113.0 GB), both without
-  restore points.
-  **Open:** 30 minutes of real work at these sizes, without swap growth or
-  memory-pressure warning. Not run yet for either graph.
+  20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): on the
+  served graph at 512K and one slot, 115.1 GB, 56 pages (0.9 MB) went to swap in
+  the second in which hf2q took 4.6 GB for the first prompt. The same size had
+  passed a check of one minute before that.
+  22 GiB met the rule on the same Mac and day, commit 17fda24ec, at the sizes
+  hf2q chooses there. Each graph worked for 30 minutes, one conversation at a
+  time; swap did not grow and memory pressure was normal in every sample, one a
+  second. All hidden codes were found and all coding tasks passed their tests.
+
+  | | served graph | plain graph |
+  |---|---|---|
+  | chosen size | 256K, one slot | 128K, four slots |
+  | planned need, limit 113.8 GB | 113.5 GB | 113.0 GB |
+  | most wired memory above the start | 112.7 GB | 111.1 GB |
+  | left below the limit | 1.16 GB | 2.68 GB |
+  | longest prompt | 246,839 tokens | 60,684 tokens |
+  | coding tasks | 34 | 4 |
+  | least free memory | 0.14 GB | 0.12 GB |
+  | least free memory and file cache | 7.9 GB | 8.3 GB |
+
+  The margin is thin: free memory and file cache were no larger than in the run
+  that missed (0.85 and 9.1 GB). Not proven: four full conversations on the
+  plain graph. This file has no restore points and no drafter on that Mac.
 - UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
   Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
   tokens: all wired memory on the host, other programs included, peaked at
