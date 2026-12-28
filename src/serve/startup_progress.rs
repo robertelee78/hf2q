@@ -658,8 +658,10 @@ impl StartupInbox {
             snapshot.observed_ms = None;
         }
         // Preserve the final count at real stage boundaries, not every
-        // intermediate tensor count. The current state is never evicted.
-        if stage_changed {
+        // intermediate tensor count. The current state is never evicted. What
+        // is about to be downloaded is kept too: progress follows at once.
+        let announced = matches!(state.latest, Some(StartupSnapshot { event: StartupEvent::HostedDownload { .. }, .. }));
+        if stage_changed || announced {
             if let Some(previous) = state.latest.take() {
                 if state.milestones.len() == 31 {
                     state.milestones.pop_front();
@@ -752,6 +754,17 @@ pub(crate) fn load_tensors(stage: LoadStage, completed_tensors: u64, total_tenso
                 total_tensors,
             });
         }
+    });
+}
+
+/// The n-gram (Engram) table that a repository keeps in a file of its own is
+/// about to be downloaded with the model.
+pub(crate) fn separate_table(filename: &str, bytes: u64) {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    let event = StartupEvent::HostedDownload { filename: format!("n-gram table {name}"), bytes };
+    LOAD_OBSERVER.with(|observer| match observer.borrow().as_ref() {
+        Some(observer) => observer(event),
+        None => eprintln!("{}", event.render()),
     });
 }
 

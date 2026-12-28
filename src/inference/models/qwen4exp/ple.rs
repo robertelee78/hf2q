@@ -106,6 +106,11 @@ pub struct Descriptor {
     identity: [u8; 32],
 }
 
+/// Rows the token hashes of this model can reach.
+pub(crate) fn rows_needed(gguf: &GgufFile) -> Result<usize> {
+    Hash::read(gguf)?.extent()
+}
+
 impl Descriptor {
     pub(crate) fn from_set(set: &Files) -> Result<Self> {
         let gguf = set.text();
