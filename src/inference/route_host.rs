@@ -6,8 +6,7 @@
 //! attention). A few kernel families exist only on the Metal tensor API and
 //! have no portable twin: the prepared GGUF matmul, the staged draft tiles,
 //! the prepared expert planes and the MoE live tiles. The tensor API is
-//! absent in two cases: the runtime compiler has no `<metal_tensor>` header
-//! (macOS before 26), or the GPU is outside the Metal 4 family (virtual
+//! absent in two cases: macOS is older than 26.2, or the GPU is outside the Metal 4 family (virtual
 //! machines; pipeline creation fails there). On such a host a switch that
 //! selects one of those families cannot run.
 //!

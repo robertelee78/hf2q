@@ -451,8 +451,7 @@ that field, beside the policy, descriptor and qualification checks).
 ### Host capability of the fast routes
 
 Some fast-route kernels exist only on the Metal tensor API and have no
-portable twin. That API is absent when the runtime Metal compiler has no
-`<metal_tensor>` header (macOS before 26) or when the GPU is outside the
+portable twin. That API is absent on macOS before 26.2 and when the GPU is outside the
 Metal 4 family (virtual machines, including GitHub's hosted macOS runners).
 `src/inference/route_host.rs` asks mlx-native once per process which kernel
 families the GPU runs and holds the table of what each switch needs:
@@ -478,7 +477,7 @@ and `HF2Q_QWEN_MOE_LIVE_TILES`; a value the reader treats as off is not
 refused.
 
 ```text
-HF2Q_REPACKED_GGUF_M32 is on, but the prepared GGUF matmul (repacked_gguf_mm) cannot run on this host: the Metal tensor API is unavailable (a runtime compiler without <metal_tensor>, or a GPU outside the Metal 4 family) (Apple Paravirtual device). Unset HF2Q_REPACKED_GGUF_M32: the stock route serves this host.
+HF2Q_REPACKED_GGUF_M32 is on, but the prepared GGUF matmul (repacked_gguf_mm) cannot run on this host: the Metal tensor API is unavailable (it needs macOS 26.2 or newer and a GPU of the Metal 4 family) (Apple Paravirtual device). Unset HF2Q_REPACKED_GGUF_M32: the stock route serves this host.
 ```
 
 A load that selects none of those switches never fails on this check. If the
