@@ -91,11 +91,12 @@ impl<'d> Gpu<'d> {
         }
         let joined = tensor && missing.is_none();
         // Any number from 256 picks the same blocks; 512 was the fastest.
-        let wide = joined && {
-            registry.register_source("q4_select", SOURCE);
-            let kernel = registry.get_pipeline("q4_select", device.metal_device());
-            kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 512)
-        };
+        let wide = joined
+            && ["q4_select", "q4_pick"].into_iter().all(|name| {
+                registry.register_source(name, SOURCE);
+                let kernel = registry.get_pipeline(name, device.metal_device());
+                kernel.is_ok_and(|p| p.max_total_threads_per_threadgroup() >= 512)
+            });
         Self {
             device,
             registry,
