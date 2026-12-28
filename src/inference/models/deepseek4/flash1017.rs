@@ -1251,8 +1251,7 @@ impl<'a> Encode<'a, '_> {
             glp_coefficients.as_ref(), taps, text_mask, fuse, None,
         )?;
         // The residual is steered after expansion, the FFN output before it.
-        let joined = self.joins_steering(layer, glp, &input);
-        let fuse = fuse && !joined && !glp.is_some_and(|hook| hook.steers_ffn(layer));
+        let fuse = fuse && !glp.is_some_and(|hook| hook.steers_ffn(layer));
         let mut queued = None;
         let forms = self.ffn_forms(layer)?;
         let (x, packed, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
@@ -1283,6 +1282,10 @@ impl<'a> Encode<'a, '_> {
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.ffn"), &y)?;
+        // Experts that already expanded their update save more than one step
+        // for expansion and steering would. Otherwise take that step.
+        let joined =
+            (!fuse || expansion.is_some()) && self.joins_steering(layer, glp, &input);
         // Attention has consumed the old residual. Only this lane's own
         // embedding (or CED tail view) carries state across layer boundaries.
         let state = if joined {
