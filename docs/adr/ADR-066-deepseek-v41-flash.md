@@ -1164,8 +1164,8 @@ and the loader share one calculation, for any file with the Flash-1214 shape.
 The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
 `Apple M5` family) and an available Metal tensor API (macOS 26.2 or later);
 otherwise the plain graph runs with portable kernels. Memory size and the exact
-chip do not select a route. A chip other than the M5 Ultra is announced as
-untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
+chip do not select a route. A chip other than the M5 Ultra and M5 Max is
+announced as untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
 because mlx-native 0.29.50 accepts those kernels only there.
 
 - Pass scratch: 1,310,720 B per row, plus an index tile of 3 KiB per context
