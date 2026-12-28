@@ -483,6 +483,7 @@ pub async fn chat_completions(
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let Json(req) = match request {
         Ok(mut request) => {
+            forget_unreadable_pictures(&mut request.messages);
             // Resolve the caller's controls before injecting trusted defaults.
             // This shared policy also rejects tool and lazy-grammar overrides
             // before preparation, model loading, or opening an SSE response.
@@ -4265,6 +4266,24 @@ async fn prepare_vision_context(
         prepared.per_row_floats,
         prepared.qwen3vl_image_grids,
     ))
+}
+
+/// Put a line of text in place of each unreadable picture that came before the
+/// user's last message.
+fn forget_unreadable_pictures(messages: &mut [super::schema::ChatMessage]) {
+    use super::schema::{ContentPart, MessageContent};
+    use crate::inference::vision::{unreadable, UNREADABLE_PICTURE};
+    let last = messages.iter().rposition(|message| message.role == "user");
+    for message in &mut messages[..last.unwrap_or(0)] {
+        let Some(MessageContent::Parts(parts)) = &mut message.content else {
+            continue;
+        };
+        for part in parts {
+            if matches!(part, ContentPart::ImageUrl { image_url } if unreadable(&image_url.url)) {
+                *part = ContentPart::Text { text: UNREADABLE_PICTURE.into() };
+            }
+        }
+    }
 }
 
 fn process_multimodal_content(
@@ -10732,10 +10751,9 @@ mod multimodal_tests {
 
     #[test]
     fn unsupported_mime_type_returns_400() {
-        // GIF is deliberately rejected by parse_image_url.
         let msgs = vec![user_with_image("x", "data:image/gif;base64,R0lGODlh")];
         let mmproj = synthetic_mmproj();
-        let resp = process_multimodal_content(&msgs, Some(&mmproj)).expect_err("gif should 400");
+        let resp = process_multimodal_content(&msgs, Some(&mmproj)).expect_err("a cut GIF should 400");
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
