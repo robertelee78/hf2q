@@ -5,7 +5,8 @@ omp_release_check.py MODEL OUT_DIR [--short] [--port N] [--mlx-serve] [SERVE OPT
 Set OMP_BIN and HF2Q_BIN. omp has its own tools and the provider of docs/getting-started.md. One agent
 changes a small Rust project: tests, follow-ups, Esc in the middle of an answer, a new wish, and a picture
 if the server takes pictures. Then four agents do so at once, each in its own project; then the server and omp
-restart and the first conversation goes on. Each step prints one line. --short is the first agent only.
+restart, and the first conversation and one of the four go on. Each step prints one line. --short is the first
+agent only.
 With --glp the server must also say that it steers.
 A fault (exit 1) is what a user would call broken: an error, a hang, an answer cut short or empty, a tool
 call omp could not read, control signs, another agent's project, or old text that was read again.
@@ -38,7 +39,7 @@ PROJECTS = {
     'cobalt': ("pub fn hours(clock: &str) -> u32 { clock.split_once(':').unwrap().0.parse().unwrap() }", 'hours("12:05"), 12',
                'hours panics on something like "abc". Make it return an error instead', '24 or more')}
 STEPS = ('The server starts', 'One agent changes a project', 'Follow-ups, Esc and a new wish', 'A picture',
-         'Four agents at once', 'Restart, then the old conversation goes on')
+         'Four agents at once', 'Restart, then two old conversations go on')
 faults, wrong, steps = [], [], []
 
 
@@ -60,6 +61,7 @@ def end(result='ok'):
     step['result'] = min((kind for kind, _ in step['found']), default=result)
     more = f' (and {len(step["found"]) - 1} more)' if step['found'][1:] else ''
     seen = ': ' + ' '.join(step['found'][0][1].split())[:300] + more if step['found'] else ''
+    seen += '; '.join(['', *step.get('known', [])])
     print(f'{step["result"]:<7} {len(steps)}. {step["step"]}, {step["seconds"]} s{seen}', flush=True)
 
 
@@ -177,9 +179,10 @@ class Agent:
         self.process.stdin.write(json.dumps(command) + '\n')
         self.process.stdin.flush()
 
-    def say(self, step, text, picture=None, cancel=False, tests=None):
+    def say(self, step, text, picture=None, cancel=False, tests=None, unsaved=False):
         """Type one message and judge the answer. cancel: press Esc once the model writes. tests: run the
-        project's tests afterwards; there must be 'more' or at least 'some'."""
+        project's tests afterwards; there must be 'more' or at least 'some'. unsaved: the server is known not to
+        keep this conversation over a restart, so its first request may read all of it again."""
         def fault(message):
             note(faults, self.name, step, message)
         began = time.monotonic()
@@ -215,7 +218,9 @@ class Agent:
         reads = [(u['input'], u['cacheRead']) for u in (r['usage'] for r in replies) if u['input'] + u['cacheRead']]
         for n, (new, reused) in enumerate(reads):
             old = self.latest if n else self.before
-            if reused + REREAD < old:
+            if reused + REREAD < old and unsaved and not n:
+                steps[-1].setdefault('known', []).append(f'{self.name}: read again, known limit ({new} tokens)')
+            elif reused + REREAD < old:
                 fault(f'the server read {new} tokens; only {reused} of {old} old ones came from memory')
             self.latest = new + reused
         self.before = sum(reads[0]) if reads else self.before
@@ -296,9 +301,13 @@ def main():
             if not args.short:
                 begin()
                 with Server(argv, args.port, out / 'server-restarted.log') as server:
-                    agents[0].open(server, '--continue')
-                    agents[0].say('after the restart', 'Add one more test, for an input that is refused.', tests='more')
-                    agents[0].close()
+                    # DeepSeek V4.1 Flash does not save conversations with pictures
+                    unsaved = pictures and server.model.get('arch') == 'deepseek41'
+                    for agent in agents[:2]:
+                        agent.open(server, '--continue')
+                        agent.say('after the restart', 'Add one more test, for an input that is refused.', tests='more',
+                                  unsaved=unsaved and agent is agents[0])
+                        agent.close()
         except (SystemExit, subprocess.TimeoutExpired) as error:
             note(faults, 'the session', 'ended early', error)
         finally:
