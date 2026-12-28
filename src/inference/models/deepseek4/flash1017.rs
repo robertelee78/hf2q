@@ -481,7 +481,7 @@ impl Flash1017 {
                 && tokens.len() < scratch.rows
                 && self.served.is_some()
                 && images.is_empty()
-                && (draft.is_none() || self.ctx.device().name() == "Apple M5 Ultra")
+                && (draft.is_none() || mlx_native::tuned_m5(&self.ctx.device().name(), b'P'))
                 && self.glp.is_none()
                 && scratch.calibration.is_none()
                 && matches!(self.shape, DeepSeek41Shape::Main);
@@ -580,7 +580,7 @@ impl Flash1017 {
         let suffix = start > 0
             && matches!(step, Step::Last | Step::Replay)
             && (32..2048).contains(&rows)
-            && device.name() == "Apple M5 Ultra";
+            && mlx_native::tuned_m5(&device.name(), b'P');
         let stage = overlap_first
             && (suffix || (step == Step::Encode && rows >= 2048 && taps.is_none()))
             && spare.len() >= hashes.len();
@@ -661,7 +661,7 @@ impl Flash1017 {
                 && compact::compacts(&self.glp)
                 && matches!(step, Step::Encode | Step::Replay)
                 && rows >= 2048
-                && device.name() == "Apple M5 Ultra"
+                && mlx_native::tuned_m5(&device.name(), b'P')
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
             let state = if direct {
@@ -685,7 +685,7 @@ impl Flash1017 {
             let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
             scratch.wide_lead = scratch.wide_lead
                 && matches!(&prefetch, Gather::Staged(..))
-                && device.name() == "Apple M5 Ultra";
+                && mlx_native::tuned_m5(&device.name(), b'P');
             let _lead = scratch
                 .wide_lead
                 .then(|| super::forward_support::WideLead::enter(4096, 8192));
@@ -906,7 +906,7 @@ impl<'a> Encode<'a, '_> {
     }
 
     fn fuse_singleton_hc(&self) -> bool {
-        self.rows == 1 && self.floor.is_none() && self.device.name() == "Apple M5 Ultra"
+        self.rows == 1 && self.floor.is_none() && mlx_native::tuned_m5(&self.device.name(), b'D')
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -933,7 +933,7 @@ impl<'a> Encode<'a, '_> {
         // Replay records the draft window in the last three layers. Layer zero
         // can start while the host encodes the remaining layers and the taps.
         let prompt = wide
-            && (taps.is_none() || (step == Step::Replay && self.device.name() == "Apple M5 Ultra"))
+            && (taps.is_none() || (step == Step::Replay && mlx_native::tuned_m5(&self.device.name(), b'P')))
             && super::submission::retained_reference_pipeline_enabled();
         let decode = step == Step::All && (self.rows == 1 || (taps.is_some() && self.rows <= 6));
         let served_main = self.served.is_some()

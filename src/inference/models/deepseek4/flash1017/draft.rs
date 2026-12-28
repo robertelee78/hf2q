@@ -302,7 +302,7 @@ impl Draft {
         taps: &MainTaps,
     ) -> Result<Option<Projected>> {
         if !matches!(self.shape, DeepSeek41Shape::Dspark)
-            || target.device.name() != "Apple M5 Ultra"
+            || !mlx_native::tuned_m5(&target.device.name(), b'D')
             || target.start + target.rows > self.weights.config().context_length
         {
             return Ok(None);

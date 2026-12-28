@@ -71,7 +71,7 @@ struct Lane<'a> {
 impl<'a> Encode<'a, '_> {
     fn first_layer_independent(&self) -> bool {
         matches!(self.shape, DeepSeek41Shape::Main)
-            && self.device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&self.device.name(), b'D')
             && matches!(
                 self.cfg.layer_plans.first(),
                 Some(LayerPlan::Flash1017 {
@@ -128,7 +128,7 @@ impl Flash1017 {
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.ctx.device().name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&self.ctx.device().name(), b'P')
     }
 
     pub(in super::super) fn release_encode_scratch(&mut self) {
@@ -396,12 +396,12 @@ impl Flash1017 {
             && self.flash
             && self.max_rows == 2048
             && self.cache.plan().context() <= 1_048_576
-            && device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&device.name(), b'D')
             && matches!(self.shape, DeepSeek41Shape::Main);
         let group = project
             && count > 1
             && total == count
-            && device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&device.name(), b'D')
             && matches!(self.shape, DeepSeek41Shape::Main)
             && order
                 .iter()
@@ -541,7 +541,7 @@ impl Flash1017 {
                     && (32..=2048).contains(&total)
                     && (2..served.split).contains(&(later as usize))
                     && matches!(self.shape, DeepSeek41Shape::Main)
-                    && device.name() == "Apple M5 Ultra"
+                    && mlx_native::tuned_m5(&device.name(), b'P')
                     && super::super::submission::retained_reference_pipeline_enabled() =>
             {
                 Some((later as usize, Vec::new()))
@@ -634,7 +634,7 @@ impl Flash1017 {
                 && graph.served.is_some()
                 && self.flash
                 && matches!(graph.shape, DeepSeek41Shape::Main)
-                && device.name() == "Apple M5 Ultra"
+                && mlx_native::tuned_m5(&device.name(), b'P')
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
                 })

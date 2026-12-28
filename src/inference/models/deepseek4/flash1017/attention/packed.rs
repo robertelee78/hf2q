@@ -11,7 +11,7 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<Option<QueryWindow<'a>>> {
         use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
         use mlx_native::ops::deepseek41_served_linear::query;
-        let verify = (2..=6).contains(&self.rows) && self.device.name() == "Apple M5 Ultra";
+        let verify = (2..=6).contains(&self.rows) && mlx_native::tuned_m5(&self.device.name(), b'D');
         if (self.rows != 1 && !verify)
             || self.served.is_none()
             || self.floor.is_some()
@@ -65,7 +65,7 @@ impl<'a> Encode<'a, '_> {
             } if plan.index == Source::Produce => match self.rows {
                 1 => {
                     (40_961..=73_728).contains(&(self.start + 1))
-                        && self.device.name() == "Apple M5 Ultra"
+                        && mlx_native::tuned_m5(&self.device.name(), b'D')
                 }
                 2..=4 if matches!(plan.candidates, Some(Source::Reuse(_))) => {
                     self.candidate_gather((self.start + self.rows) / route.ratio() as usize)

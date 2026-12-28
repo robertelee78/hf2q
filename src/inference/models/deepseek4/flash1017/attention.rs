@@ -105,7 +105,7 @@ impl<'a> Encode<'a, '_> {
             && self.served.is_some()
             && matches!(self.weights, GraphWeights::Target(_))
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra")
+            && (self.rows >= 2048 || mlx_native::tuned_m5(&self.device.name(), b'P'))
     }
 
     /// The forms of the normalized rows that attention reads. Index and
@@ -400,7 +400,7 @@ impl<'a> Encode<'a, '_> {
                 && ratio != 0
                 && self.floor.is_none()
                 && matches!(self.shape, DeepSeek41Shape::Main)
-                && self.device.name() == "Apple M5 Ultra";
+                && mlx_native::tuned_m5(&self.device.name(), b'P');
             let mut offset = 0;
             while offset < self.rows {
                 let left = self.rows - offset;
@@ -683,7 +683,7 @@ impl<'a> Encode<'a, '_> {
             && expansion.is_none()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
-            && self.device.name() == "Apple M5 Ultra";
+            && mlx_native::tuned_m5(&self.device.name(), b'D');
         if let (true, GraphWeights::Target(target)) = (verify, &self.weights) {
             let a_name = format!("blk.{layer}.attn_output_a.weight");
             if let (Some(a), Some(b)) =

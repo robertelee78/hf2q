@@ -195,7 +195,7 @@ impl Worker {
             if let Some(draft) = &self.draft {
                 let lookup = self.adaptive
                     && slot.params.pictures.is_empty()
-                    && self.device.name() == "Apple M5 Ultra";
+                    && mlx_native::tuned_m5(&self.device.name(), b'D');
                 blocks[idx] = slot.spec.prepare(
                     &mut self.cohort,
                     draft,
