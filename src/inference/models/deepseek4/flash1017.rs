@@ -67,6 +67,14 @@ const SPAN: usize = 256;
 // Three layers cover the host time to encode the rest of a decode tick.
 const DECODE_PREFIX_LAYERS: usize = 3;
 
+// The most rows one writing graph holds: a lane checks at most its pending
+// token and five guesses, and lanes share a graph only up to this many rows.
+// Larger cohorts split into several graphs. What a row computes must not
+// depend on the others in its graph, or drafting changes the text.
+const WRITING_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_WRITING_ROWS;
+// The remaining short kernels state this width as a number.
+const _: () = assert!(WRITING_ROWS == 6);
+
 /// One prompt or serial decode, one working set. A smaller final replay
 /// can reuse exact buckets from the settled text encoder.
 #[derive(Default)]
@@ -932,6 +940,13 @@ impl<'a> Encode<'a, '_> {
             4,
         )?;
         Ok(arena)
+    }
+
+    /// Whether every kernel must give a row the bits it gets alone.
+    fn writing(&self) -> bool {
+        self.rows <= WRITING_ROWS
+            && self.floor.is_none()
+            && matches!(self.weights, GraphWeights::Target(_))
     }
 
     fn fuse_singleton_hc(&self) -> bool {

@@ -148,6 +148,9 @@ pub fn ensure_steerable(architecture: &str, model_path: &Path) -> std::result::R
 pub fn admit(reference: &Path, model: &GgufFile) -> std::result::Result<Glp, GlpLoadError> {
     let (glp, finding, warning) = check_for(reference, model).map_err(GlpLoadError::Unusable)?;
     announce(&glp, &finding, warning);
+    if let Some(steers) = super::envelope::published_use(model, &glp.bytes) {
+        eprintln!("GLP: the file does not say how it applies to this model; hf2q uses {steers}");
+    }
     Ok(glp)
 }
 
