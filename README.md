@@ -305,7 +305,8 @@ images, says how much memory they need, and refuses requests that hold one; with
 it; without one, or when a separate one would leave less than 64K tokens of
 context, hf2q says so at startup and runs plainly. With `--kv-cache-budget`,
 both stay down to 8K. Qwen4 runs alone:
-other models and grafts do not work with it yet.
+the same server cannot hold a second model or an embedding model yet, and
+`--kv-graft` does not work with it. `--glp` and `hf2q chat` do.
 
 In our tests a Qwen4 answer did not depend on what other agents did at the same
 time. It can differ with what hf2q remembers of the prompt: after a restart
