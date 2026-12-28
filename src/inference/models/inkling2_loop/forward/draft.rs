@@ -23,6 +23,9 @@ const SHADER: &str = include_str!("draft/block.metal");
 /// The anchor and the masks after it.
 const BLOCK: usize = 8;
 pub(crate) const PROPOSALS: usize = BLOCK - 1;
+/// Guesses made first. Each costs time, also when it is not checked, so the
+/// others follow only if these are together more likely right than not.
+const FIRST: usize = 3;
 const LAYERS: usize = 3;
 const RANK: usize = 256;
 const DIM: usize = 128;
@@ -132,6 +135,8 @@ struct Member<'m> {
     anchor: u32,
     embedding: Vec<f32>,
     count: usize,
+    /// Its place in the buffers that outlive the first guesses.
+    lane: usize,
 }
 
 /// Rows of the last window that a conversation kept.
@@ -153,6 +158,7 @@ struct Keys {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Step {
     step: u32,
+    from: u32,
     anchor: u32,
     stride: u32,
     valid: u32,
@@ -321,23 +327,16 @@ impl Drafter {
         Ok(())
     }
 
-    /// Encodes `count` proposals after the anchor of each member, the token
-    /// that follows its remembered rows. The weights are read once for all.
-    /// `take` reads the proposals after the commands have ended.
-    fn propose(
+    /// Encodes the layers for the block of each member: its anchor, the token
+    /// that follows its remembered rows, and the places after it.
+    fn block(
         &mut self,
         gpu: &mut Gpu<'_, '_>,
-        shared: &Weights,
         scratch: &MlxBuffer,
         members: &[&Member<'_>],
-        count: usize,
     ) -> Result<()> {
         let lanes = members.len();
-        ensure!((1..=PROPOSALS).contains(&count), "invalid draft length");
-        ensure!(
-            lanes * count <= self.base.shape()[0] && lanes <= self.tokens.len(),
-            "too many proposals"
-        );
+        ensure!(lanes <= self.tokens.len(), "too many proposals");
         let blocks = self.blocks.as_mut_slice::<f32>()?;
         for (block, m) in blocks.chunks_mut(BLOCK * WIDTH).zip(members) {
             block[..WIDTH].copy_from_slice(&m.embedding);
@@ -420,9 +419,28 @@ impl Drafter {
             e.memory_barrier();
             x = second;
         }
-        for lane in 0..lanes {
-            let row = part(h, lane * count, count)?;
-            this.norm(e, x, lane * BLOCK + 1, count, &this.output_norm, &row);
+        Ok(())
+    }
+
+    /// Encodes the proposals `steps` of each member, after `block` and the
+    /// steps before. The weights are read once for all.
+    /// `take` reads the proposals after the commands have ended.
+    fn propose(
+        &self,
+        gpu: &mut Gpu<'_, '_>,
+        shared: &Weights,
+        members: &[&Member<'_>],
+        steps: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let (this, lanes, count) = (self, members.len(), steps.len());
+        ensure!(count > 0 && steps.end <= PROPOSALS, "invalid draft length");
+        ensure!(lanes * count <= this.base.shape()[0], "too many proposals");
+        let Gpu { e, r, d } = gpu;
+        let [_, h, x] = &this.planes;
+        for (at, m) in members.iter().enumerate() {
+            let row = part(h, at * count, count)?;
+            let first = m.lane * BLOCK + 1 + steps.start;
+            this.norm(e, x, first, count, &this.output_norm, &row);
         }
         e.memory_barrier();
         let stride = this.base.shape()[1];
@@ -433,44 +451,46 @@ impl Drafter {
         let raw = part(&this.raw, 0, lanes)?;
         let latents = part(&this.latent, 0, lanes)?;
         let corrections = part(&this.correction, 0, lanes)?;
-        for step in 0..count {
+        for step in steps.clone() {
             let params = |m: &Member<'_>| Step {
                 step: step as u32,
+                from: steps.start as u32,
                 anchor: m.anchor,
                 stride: stride as u32,
                 valid: VOCAB as u32,
             };
-            for (lane, m) in members.iter().enumerate() {
-                let state = part(&this.state, lane, 1)?;
-                let h = part(h, lane * count, count)?;
-                let (feature, to) = (&m.memory.feature, part(&joined, lane, 1)?);
-                let buffers = [&this.tokens[lane], &state, &this.lookup, &h, feature, &to];
+            for (at, m) in members.iter().enumerate() {
+                let state = part(&this.state, m.lane, 1)?;
+                let h = part(h, at * count, count)?;
+                let (feature, to) = (&m.memory.feature, part(&joined, at, 1)?);
+                let buffers = [&this.tokens[m.lane], &state, &this.lookup, &h, feature, &to];
                 let groups = [2 * (RANK + WIDTH) / 256, 1, 1];
                 this.run(e, Kernel::Join, &params(m), &buffers, groups);
             }
             e.memory_barrier();
             this.joint.encode(e, r, d, &joined, &raw, &joined)?;
             e.memory_barrier();
-            for (lane, m) in members.iter().enumerate() {
-                let (raw, state) = (part(&raw, lane, 1)?, part(&this.state, lane, 1)?);
-                let latent = part(&latents, lane, 1)?;
+            for (at, m) in members.iter().enumerate() {
+                let (raw, state) = (part(&raw, at, 1)?, part(&this.state, m.lane, 1)?);
+                let latent = part(&latents, at, 1)?;
                 let buffers = [&raw, &this.joint_bias, &state, &latent];
                 this.run(e, Kernel::Recur, &params(m), &buffers, [1, 1, 1]);
             }
             e.memory_barrier();
             this.delta.encode(e, r, d, &latents, &corrections, &latents)?;
             e.memory_barrier();
-            for (lane, m) in members.iter().enumerate() {
-                let base = part(&base, lane * count, count)?;
-                let correction = part(&corrections, lane, 1)?;
-                let best = part(&this.best, lane, 1)?;
+            for (at, m) in members.iter().enumerate() {
+                let base = part(&base, at * count, count)?;
+                let correction = part(&corrections, at, 1)?;
+                let best = part(&this.best, m.lane, 1)?;
                 let buffers = [&base, &correction, &this.delta_bias, &best];
                 let groups = [VOCAB.div_ceil(1024), 1, 1];
                 this.run(e, Kernel::Best, &params(m), &buffers, groups);
             }
             e.memory_barrier();
-            for (lane, m) in members.iter().enumerate() {
-                let buffers = [&part(&this.best, lane, 1)?, &this.tokens[lane], &this.chances[lane]];
+            for m in members {
+                let best = part(&this.best, m.lane, 1)?;
+                let buffers = [&best, &this.tokens[m.lane], &this.chances[m.lane]];
                 this.run(e, Kernel::Pick, &params(m), &buffers, [1, 1, 1]);
             }
             e.memory_barrier();
@@ -529,11 +549,12 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
         return Ok(());
     };
     let graph = bank.graph.borrow();
-    mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<()> {
+    let made = mlx_native::metal::objc::rc::autoreleasepool(|| -> Result<Vec<usize>> {
+        let registry = &mut *registry.borrow_mut();
         let mut encoder = d.command_encoder()?;
         let mut gpu = Gpu {
             e: &mut encoder,
-            r: &mut registry.borrow_mut(),
+            r: &mut *registry,
             d,
         };
         let mut members = Vec::with_capacity(requests.len());
@@ -553,8 +574,17 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
                 request.count = 0;
             }
             let embedding = match request.count {
-                0 => Vec::new(),
-                _ => t.embedding(request.anchor as usize)?,
+                0 => Ok(Vec::new()),
+                _ => t.embedding(request.anchor as usize),
+            };
+            // A damaged embedding ends drafting for its conversation only.
+            let embedding = match embedding {
+                Ok(embedding) => embedding,
+                Err(error) => {
+                    request.count = 0;
+                    t.disable_drafts(&error);
+                    continue;
+                }
             };
             members.push(Member {
                 memory: &mut t.memory.as_mut().context("missing draft memory")?.history,
@@ -563,21 +593,49 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
                 anchor: request.anchor,
                 embedding,
                 count: request.count,
+                lane: 0,
             });
         }
         if members.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         drafter.remember(&mut gpu, &mut members, graph.taps())?;
-        let members: Vec<_> = members.iter().filter(|m| m.count > 0).collect();
-        if let Some(count) = members.iter().map(|m| m.count).max() {
-            drafter.propose(&mut gpu, &bank.shared, &graph.scratch, &members, count)?;
+        members.retain(|m| m.count > 0);
+        for (lane, m) in members.iter_mut().enumerate() {
+            m.lane = lane;
+        }
+        let mut wanted: Vec<_> = members.iter().collect();
+        let most = |wanted: &[&Member<'_>]| wanted.iter().map(|m| m.count).max();
+        if let Some(count) = most(&wanted) {
+            drafter.block(&mut gpu, &graph.scratch, &wanted)?;
+            drafter.propose(&mut gpu, &bank.shared, &wanted, 0..count.min(FIRST))?;
         }
         encoder.commit_and_wait()?;
-        Ok(())
+        wanted.retain(|m| m.count > FIRST);
+        let mut made = vec![FIRST; members.len()];
+        let mut on = Vec::with_capacity(wanted.len());
+        for m in wanted {
+            let chances = &drafter.chances[m.lane].as_slice::<f32>()?[..FIRST];
+            if chances.iter().product::<f32>() > 0.5 {
+                made[m.lane] = m.count;
+                on.push(m);
+            }
+        }
+        if let Some(count) = most(&on) {
+            let mut encoder = d.command_encoder()?;
+            let mut gpu = Gpu {
+                e: &mut encoder,
+                r: registry,
+                d,
+            };
+            drafter.propose(&mut gpu, &bank.shared, &on, FIRST..count)?;
+            encoder.commit_and_wait()?;
+        }
+        Ok(made)
     })?;
     let wanted = requests.iter_mut().filter(|request| request.count > 0);
-    for (lane, request) in wanted.enumerate() {
+    for (lane, (request, made)) in wanted.zip(made).enumerate() {
+        request.count = request.count.min(made);
         drafter.take(lane, request)?;
     }
     Ok(())
