@@ -6,7 +6,7 @@ use super::{constraints::Constraints, Vocabulary};
 use crate::core::inkling_encoding::{parse_effort, Chat, Fields, TOKENS};
 use crate::serve::{
     api::{
-        reasoning_controls::EffortLevel,
+        reasoning_controls::{EffortLevel, ThinkingLevels},
         schema::{ApiError, ChatCompletionRequest, OverflowPolicy},
     },
     sampler_pure::SamplingParams,
@@ -81,6 +81,16 @@ fn merge<T: PartialEq>(slot: &mut Option<T>, value: T, param: &str) -> Result<()
     }
     *slot = Some(value);
     Ok(())
+}
+
+/// `none` is the lowest effort: the model still writes a short thought.
+pub(super) fn thinking_levels() -> ThinkingLevels {
+    ThinkingLevels::new(|name| match name {
+        Some(name) => RawValue::from_string(format!("\"{name}\""))
+            .ok()
+            .and_then(|raw| parse_effort(Some(&raw)).ok()),
+        None => Some(Controls::default().level()),
+    })
 }
 
 /// With thinking off, a request for fewer tokens gets them all as its answer.
