@@ -105,6 +105,19 @@ If omp has no model yet that could run the prompt, put the provider into
 The last line of the provider asks for normal text, so that the default GCD
 prose grammar cannot block tools. Tool calls keep their own grammar.
 
+Optional: omp replaces some older tool results in a conversation, for example
+when it reads a file again. hf2q must then read everything after that place
+again, often thousands of tokens. To stop this, add to omp's `config.yml`:
+
+```yaml
+compaction:
+  supersedeReads: false
+  dropUseless: false
+```
+
+The cost: old results stay in the conversation, so it fills the context
+sooner. The settings apply to every model you use in omp.
+
 ## 6. Start coding
 
 From your project directory:
