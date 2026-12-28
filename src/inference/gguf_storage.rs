@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use mlx_native::GgmlType;
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits, GgufMappedTensorPlan};
 
 use super::models::deepseek4::ARCH_DEEPSEEK41;
@@ -121,7 +122,7 @@ fn explain(error: mlx_native::MlxError, path: &Path) -> anyhow::Error {
         }
     } else if text.contains("NVFP4 requires") {
         "NVFP4".to_owned()
-    } else if let Some([_, width]) = lone_table(path) {
+    } else if let Some((_, width, _)) = lone_table(path) {
         return anyhow::anyhow!(only_a_table(width));
     } else if let Some(part) = text.contains("requires a validated").then(|| unnamed_part(path)).flatten() {
         return anyhow::anyhow!(part);
@@ -163,8 +164,8 @@ fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
 /// Some publishers ship one Engram table for several quantizations, as a file
 /// of its own. Nothing in a table names its checkpoint, so only its place can.
 /// A Hub revision and a folder for tables belong to one publisher, who may
-/// offer several precisions: the largest is used. Elsewhere two tables may
-/// belong to different models.
+/// offer several precisions, and `table_order` chooses. Elsewhere two tables
+/// may belong to different models.
 fn detached_engram(gguf: &GgufFile, model: &Path) -> Result<Option<PathBuf>> {
     let fits = |path: &PathBuf| fits(gguf, path);
     let model = std::path::absolute(model)?;
@@ -175,12 +176,12 @@ fn detached_engram(gguf: &GgufFile, model: &Path) -> Result<Option<PathBuf>> {
             return Ok(revision_table(root, &link, fits));
         }
         for folder in link.ancestors().skip(1).take(2) {
-            let tables = distinct(files(folder).into_iter().filter(fits));
+            let tables = distinct(files(folder).into_iter().filter(|path| fits(path).is_some()));
             if let Some(table) = only(tables, "lie beside this model; keep only its own")? {
                 return Ok(Some(table));
             }
             let own = ["ngram", "engram", "ple"].iter().flat_map(|name| files(&folder.join(name)));
-            if let Some(table) = own.filter(fits).max_by_key(size) {
+            if let Some((_, table)) = own.filter_map(|path| Some(((fits(&path)?, std::cmp::Reverse(size(&path))), path))).min() {
                 return Ok(Some(table));
             }
         }
@@ -210,9 +211,9 @@ fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Which table of one repository revision a model uses, best first: one in its
-/// own folder, then in the folder above, then elsewhere, and the largest of
-/// those. Both names are relative to the revision.
-pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
+/// own folder, then in the folder above, then elsewhere, and of those by
+/// `fits`, then the largest. Both names are relative to the revision.
+pub(crate) fn table_order(model: &str, table: &str, fits: u8, bytes: u64) -> (u8, u8, std::cmp::Reverse<u64>, String) {
     let folder = |name: &str| name.rsplit_once('/').map(|(folder, _)| folder.to_owned());
     let (own, place) = (folder(model), folder(table));
     let distance = if place == own {
@@ -222,15 +223,14 @@ pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
     } else {
         2
     };
-    (distance, std::cmp::Reverse(bytes), table.to_owned())
+    (distance, fits, std::cmp::Reverse(bytes), table.to_owned())
 }
 
-fn revision_table(root: &Path, model: &Path, fits: impl Fn(&PathBuf) -> bool) -> Option<PathBuf> {
+fn revision_table(root: &Path, model: &Path, fits: impl Fn(&PathBuf) -> Option<u8>) -> Option<PathBuf> {
     let name = |path: &Path| Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned());
     let model = name(model)?;
     files_below(root).into_iter()
-        .filter(fits)
-        .filter_map(|path| Some((table_order(&model, &name(&path)?, size(&path)), path)))
+        .filter_map(|path| Some((table_order(&model, &name(&path)?, fits(&path)?, size(&path)), path)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, path)| path)
 }
@@ -328,18 +328,23 @@ pub(crate) fn least_table_bytes(model: &GgufFile) -> u64 {
 const DEEPSEEK41_WIDTH: usize = 256;
 const QWEN4_WIDTH: usize = 128;
 
-/// Whether this file holds a table that the model can read. Which checkpoint
-/// a table was made for is written nowhere.
-pub(crate) fn fits(model: &GgufFile, path: &Path) -> bool {
-    let Some([rows, width]) = lone_table(path) else { return false };
-    match model.metadata_string("general.architecture") {
-        Some(QWEN4) => width == QWEN4_WIDTH
+/// Whether this file holds a table that the model can read, and 0 if it is
+/// the kind to use when there are several, else 1: Qwen4's usual files carry
+/// theirs as IQ4_NL, so Q8_0 is fine enough, at half the size of BF16. Which
+/// checkpoint a table was made for is written nowhere.
+pub(crate) fn fits(model: &GgufFile, path: &Path) -> Option<u8> {
+    let (rows, width, kind) = lone_table(path)?;
+    let (fits, second) = match model.metadata_string("general.architecture") {
+        Some(QWEN4) => (width == QWEN4_WIDTH
             && super::models::qwen4exp::ple::rows_needed(model).is_ok_and(|needed| rows >= needed),
+            kind != GgmlType::Q8_0),
         // A header that cannot say how many rows it needs is refused later.
-        _ => width == DEEPSEEK41_WIDTH
+        _ => (width == DEEPSEEK41_WIDTH
             && super::models::deepseek4::engram::hash::EngramHashConfig::from_gguf(model)
                 .map_or(true, |hash| hash.total_table_rows() == rows as u64),
-    }
+            false),
+    };
+    fits.then_some(second.into())
 }
 
 pub(crate) fn only_a_table(width: usize) -> &'static str {
@@ -359,11 +364,11 @@ pub(crate) fn published_shards(gguf: &GgufFile) -> usize {
     count - usize::from(joined)
 }
 
-/// Rows and width of a file that holds only a table.
+/// Rows, width and type of a file that holds only a table.
 ///
 /// The tensor count and first name sit in front of any payload, so this costs
 /// one small read for every other kind of file.
-pub(crate) fn lone_table(path: &Path) -> Option<[usize; 2]> {
+pub(crate) fn lone_table(path: &Path) -> Option<(usize, usize, GgmlType)> {
     let file = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 16];
     use std::os::unix::fs::FileExt;
@@ -383,9 +388,9 @@ pub(crate) fn lone_table(path: &Path) -> Option<[usize; 2]> {
         max_nesting_depth: 4,
     };
     let gguf = GgufFile::from_file_with_limits(file, limits).ok()?;
-    let shape = &gguf.tensor_info(ENGRAM_TENSOR)?.shape;
-    let width = *shape.last()?;
-    Some([shape.iter().product::<usize>().checked_div(width)?, width])
+    let table = gguf.tensor_info(ENGRAM_TENSOR)?;
+    let width = *table.shape.last()?;
+    Some((table.shape.iter().product::<usize>().checked_div(width)?, width, table.ggml_type))
 }
 
 /// One view of every publisher's layout: V4.1 shapes as the runtime names them

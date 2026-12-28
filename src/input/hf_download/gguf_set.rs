@@ -543,6 +543,9 @@ pub(crate) fn download_set(
     })?;
     let missing = missing_files(&set.repository, &set.revision, files.iter().map(|member| member.parts()));
     check_artifact_disk_preflight(&set.repository, &cache_dir, missing)?;
+    if let Some(table) = &table {
+        name_table(&set.repository, &set.revision, table);
+    }
     // One model, one bar: count finished members and time the whole transfer.
     let started = std::time::Instant::now();
     let mut estimator = crate::input::transfer_estimate::TransferEstimator::new();
@@ -579,6 +582,17 @@ pub(crate) fn download_set(
         verify_member(table, &path)?;
     }
     set.verify_prefetched_paths(&paths, &prefixes)
+}
+
+/// Say before the transfer which table comes with the model.
+pub(super) fn name_table(repository: &str, revision: &str, table: &SetMember) {
+    if cached_pinned_file(repository, revision, &table.filename).is_none() {
+        tracing::info!(
+            target: "hf2q::audit",
+            "This model needs the n-gram (Engram) table that the repository keeps in a file of its own; downloading {} too ({:.1} GB)",
+            table.filename, table.bytes as f64 / 1e9
+        );
+    }
 }
 
 /// Fetch and authenticate a table that one hosted file needs beside it.

@@ -1834,6 +1834,9 @@ pub(crate) fn download_hub_gguf_with_progress(
         });
     }
     let table = hosted_table(artifact)?;
+    if let Some(table) = &table {
+        gguf_set::name_table(&artifact.repository, &artifact.revision, table);
+    }
     let model = download_hub_artifact(artifact, "text_model", progress)?;
     if let Some(table) = &table {
         gguf_set::download_table(&artifact.repository, &artifact.revision, table, progress)
@@ -3044,8 +3047,8 @@ fn hosted_gguf_records(
         .collect()
 }
 
-/// Files of a repository large enough to be an Engram table, in the order
-/// that the loader prefers them for `model`.
+/// Files of a repository large enough to be an Engram table, those nearest to
+/// `model` first, then the largest.
 fn large_files(repository: &str, revision: &str, model: &str, least: u64) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
@@ -3057,7 +3060,7 @@ fn large_files(repository: &str, revision: &str, model: &str, least: u64) -> any
         }
     }
     files.sort_by_cached_key(|file| {
-        crate::inference::gguf_storage::table_order(model, &file.filename, file.bytes)
+        crate::inference::gguf_storage::table_order(model, &file.filename, 0, file.bytes)
     });
     Ok(files)
 }

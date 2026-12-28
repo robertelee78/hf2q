@@ -162,7 +162,7 @@ pub(in crate::input::hf_download) fn not_a_model(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("part.gguf");
     sparse(&path, file.bytes, &header(file)?)?;
-    if let Some([_, width]) = gguf_storage::lone_table(&path) {
+    if let Some((_, width, _)) = gguf_storage::lone_table(&path) {
         return Ok(Some(gguf_storage::only_a_table(width)));
     }
     // One shard of a set, under whatever name, does not open alone. It says
@@ -244,10 +244,10 @@ pub(super) fn preflight(set: &HubGgufSet) -> Result<Admitted> {
 
 /// Give a hosted model that lacks its Engram table the one its repository
 /// publishes as a file of its own, chosen as the loader chooses; among those
-/// equally near, the largest that the disk has room for beside the `missing`
-/// bytes of the model. Contents decide what is a table; the size only skips
-/// files that cannot hold its rows. The table's header lies in `directory`,
-/// which must outlive every check of the model.
+/// equally near, one that the disk has room for beside the `missing` bytes of
+/// the model. Contents decide what is a table; the size only skips files that
+/// cannot hold its rows. The table's header lies in `directory`, which must
+/// outlive every check of the model.
 pub(in crate::input::hf_download) fn join_hosted_engram(
     gguf: GgufFile, repository: &str, revision: &str, model: &str, missing: u64,
     directory: &std::path::Path,
@@ -257,9 +257,13 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
     }
     let cache = resolve_hf_cache_dir();
     let mut damaged = None;
-    let mut best = None;
+    let mut best: Option<((u8, bool, u8), std::path::PathBuf, SetMember)> = None;
     let least = gguf_storage::least_table_bytes(&gguf);
     for (index, candidate) in super::super::large_files(repository, revision, model, least)?.into_iter().enumerate() {
+        let distance = gguf_storage::table_order(model, &candidate.filename, 0, candidate.bytes).0;
+        if best.as_ref().is_some_and(|(best, ..)| best.0 < distance || (best.1, best.2) == (false, 0)) {
+            break;
+        }
         let file = AuthenticatedHubFile {
             repository,
             revision,
@@ -283,18 +287,17 @@ pub(in crate::input::hf_download) fn join_hosted_engram(
         };
         let path = directory.join(format!("table-{index}.gguf"));
         sparse(&path, candidate.bytes, &bytes)?;
-        if !gguf_storage::fits(&gguf, &path) {
-            continue;
-        }
+        let Some(fits) = gguf_storage::fits(&gguf, &path) else { continue };
         let table = missing_files(repository, revision, [candidate.parts()]);
-        let room = table == 0 || check_artifact_disk_preflight(repository, &cache, missing + table).is_ok();
-        // Without room for any, the transfer says what the last one needs.
-        best = Some((path, candidate));
-        if room {
-            break;
+        // Without room for any, the transfer says what the first one needs.
+        let full = table > 0 && check_artifact_disk_preflight(repository, &cache, missing + table).is_err();
+        // Files come largest first, so an equal one does not replace it.
+        let order = (distance, full, fits);
+        if best.as_ref().is_none_or(|(least, ..)| order < *least) {
+            best = Some((order, path, candidate));
         }
     }
-    if let Some((path, table)) = best {
+    if let Some((_, path, table)) = best {
         let gguf = gguf.with_detached_tensor(&path, gguf_storage::ENGRAM_TENSOR)?;
         return Ok((gguf_storage::prepare(gguf)?, Some(table)));
     }
