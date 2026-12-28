@@ -62,7 +62,7 @@ pub(super) fn select(
         Request::Beside => crate::inference::vision::beside::choose(first_shard, text),
     };
     let found = path.and_then(|path| {
-        let path = path.context("no projector (mmproj) file next to the model")?;
+        let path = path.context("for images, put the mmproj file of this model next to it")?;
         let mut projector = open_file(text, &path)?;
         projector.found = true;
         Ok(projector)

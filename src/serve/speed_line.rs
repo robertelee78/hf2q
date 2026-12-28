@@ -44,17 +44,15 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         routes.iter().find(|route| route.name == name).map_or("", |route| route.value.as_str())
     };
     let stored = value("deepseek41_dense") == "stored";
-    let dense = if stored {
-        "; to save memory, its dense matrices run as stored, which is slower"
-    } else {
-        ""
-    };
     let served = value("deepseek41_execution") == "served";
     if value("deepseek41_speculation") == "dspark" {
         let small = value("deepseek41_draft_experts") == "busiest";
-        let fastest = if stored || small || !served { "" } else { ", the fastest route" };
-        let small = if small { " with only its busiest experts, to save memory" } else { "" };
-        return format!("DSpark drafter{small}{fastest}{dense}");
+        return match (stored || small, served) {
+            (true, _) => "drafting on (DSpark), sized for this Mac's memory",
+            (false, true) => "drafting on (DSpark), the fastest route",
+            (false, false) => "drafting on (DSpark)",
+        }
+        .to_owned();
     }
     let why = match value("deepseek41_speculation_reason") {
         "explicit-off" => "HF2Q_DEEPSEEK41_SPECULATION is off",
@@ -75,9 +73,9 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         other => other,
     };
     if !served {
-        return format!("slow: prompts take long and replies come one token at a time ({why}){dense}");
+        return format!("slow: prompts take long and replies come one token at a time ({why})");
     }
-    format!("no drafter; replies come one token at a time ({why}){dense}")
+    format!("no drafter; replies come one token at a time ({why})")
 }
 
 /// Families without a drafter differ only in the kernels they can use.
@@ -99,4 +97,37 @@ fn kernels(routes: &[RouteAudit]) -> String {
     } else {
         format!("some kernels are not the fastest ({})", notes.join("; "))
     }
+}
+
+/// What a user gets, for the ready screen.
+pub(super) fn offer(drafting: bool, context: Option<usize>, slots: u32) -> String {
+    let mut parts = Vec::new();
+    if drafting {
+        parts.push("drafting on".to_owned());
+    }
+    if let Some(context) = context {
+        parts.push(format!("{} tokens of context", grouped(context)));
+    }
+    parts.push(conversations(slots));
+    parts.join("  ·  ")
+}
+
+pub(super) fn conversations(slots: u32) -> String {
+    match slots {
+        1 => "1 conversation at a time".to_owned(),
+        n => format!("{n} conversations at once"),
+    }
+}
+
+/// 131072 as 131,072.
+pub(super) fn grouped(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }

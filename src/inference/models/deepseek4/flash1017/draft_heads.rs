@@ -79,7 +79,7 @@ impl Encode<'_, '_> {
         let distributed = matches!(output, HeadOutput::ProposalScratch { .. })
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Dspark)
-            && mlx_native::tuned_m5(&self.device.name(), b'D');
+            && mlx_native::tuned_m5(&self.device.name());
         let dice = dice.filter(|_| matches!(output, HeadOutput::ProposalScratch { .. }));
         let leads = matches!(output, HeadOutput::ProposalScratch { leads: true });
         let logits = self.vocabulary(&normalized, output)?;

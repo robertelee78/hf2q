@@ -327,31 +327,25 @@ impl Prepared {
             self.without_draft(drafting.unwrap_or("memory-capacity"))?;
         }
         self.cache_bytes = self.cache_bytes_at(shape)?;
-        let mut lowered = Vec::new();
-        if shape.context < asked {
-            lowered.push(format!("context {} instead of {asked} tokens", shape.context));
-        }
-        if shape.slots < want.slots {
-            lowered.push(format!("{} instead of {} conversations at once", shape.slots, want.slots));
-        }
-        if self.wide(shape.context) && !shape.wide {
-            lowered.push("slower reading of long prompts".to_owned());
-        }
-        if served && shape.points == 0 {
-            lowered.push("no shared start between conversations".to_owned());
-        }
-        let lowered = (refused.is_none() && !lowered.is_empty()).then(|| {
-            let limit = limit.0;
-            let more = match limit {
-                "memory" if shape.slots > 1 => "fewer --max-slots or a smaller quantization".to_owned(),
-                "memory" => "a smaller quantization".to_owned(),
-                _ => format!("a larger {limit}"),
-            };
-            format!(
-                "to fit in {limit} this model runs with {}{}; {more} allows more, and --ctx and --max-slots set your own values",
-                lowered.join(" and "),
-                if shape.context < 32_768 { ", too short for most coding agents" } else { "" }
-            )
+        let changed = shape.context < asked || shape.slots < want.slots;
+        let lowered = (refused.is_none() && (changed || served && shape.points == 0)).then(|| {
+            use crate::serve::speed_line::{conversations, grouped};
+            let mut text = format!(
+                "Set up for this {}: {} tokens of context, {}; --ctx and --max-slots change that",
+                if limit.0 == "memory" { "Mac" } else { limit.0 },
+                grouped(shape.context as usize),
+                conversations(shape.slots),
+            );
+            if shape.draft.is_some() && shape.context < asked {
+                text += " (more of either can turn drafting off)";
+            }
+            if served && shape.points == 0 {
+                text += "; each new conversation reads its whole prompt";
+            }
+            if shape.context < 32_768 {
+                text += "; this context is too short for most coding agents, a smaller quantization allows more";
+            }
+            text
         });
         Ok(Fit { plan, refused, lowered })
     }

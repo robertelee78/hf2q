@@ -4023,6 +4023,16 @@ pub fn load_engine(path: &Path, config: &multi_model::EngineConfig) -> Result<ap
     Ok(engine.with_route_decision(selection.published(), selection.commitment))
 }
 
+fn drafts(engine: &api::engine::Engine) -> bool {
+    let selected = engine.route_decision().is_some_and(|route| route["selected"] == true);
+    selected
+        || engine
+            .info()
+            .default_routes
+            .iter()
+            .any(|route| route.name == "deepseek41_speculation" && route.value == "dspark")
+}
+
 /// V4.1, and drafting for Qwen, run at most four conversations at once.
 fn at_most_four_slots(mode: api::engine::EngineMode) -> api::engine::EngineMode {
     use api::engine::EngineMode;
@@ -6294,12 +6304,16 @@ pub fn cmd_serve(
                 (
                     engine.info().model_id.clone(),
                     engine.info().arch_family.as_str().to_owned(),
-                    engine.max_slots(),
+                    speed_line::offer(
+                        drafts(engine),
+                        engine.context_length(),
+                        engine.max_slots(),
+                    ),
                 )
             })
             .or_else(|| {
                 matches!(operator_ui_mode, cli::OperatorUiArg::Dashboard)
-                    .then(|| ("no model preloaded".into(), "none".into(), 0))
+                    .then(|| ("no model preloaded".into(), "none".into(), "models load on their first request".into()))
             });
         // ADR-017 Closure iter-10 (2026-05-05): drop the banner-only
         // Engine clone NOW. Without this, the clone (an `Arc<EngineInner>`
@@ -6314,14 +6328,14 @@ pub fn cmd_serve(
         // which is a `&LoadInfo` borrow — we don't need the engine
         // afterwards.
         drop(startup_engine_for_banner);
-        let _operator_ui = if let Some((model, family, max_slots)) = operator_identity {
+        let _operator_ui = if let Some((model, family, offer)) = operator_identity {
             match operator_ui::start(
                 operator_ui_mode,
                 matches!(log_format, cli::LogFormat::Text),
                 model,
                 family,
                 format!("http://{local_addr}"),
-                max_slots,
+                offer,
             ) {
                 Ok(ui) => ui,
                 Err(error) if matches!(operator_ui_mode, cli::OperatorUiArg::Auto) => {

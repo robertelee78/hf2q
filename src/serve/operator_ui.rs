@@ -318,7 +318,8 @@ struct DashboardState {
     model: String,
     family: String,
     endpoint: String,
-    max_slots: u32,
+    /// Drafting, context and conversations.
+    offer: String,
     started: Instant,
     lifecycle: LifecycleState,
     logs: VecDeque<String>,
@@ -448,7 +449,7 @@ pub(crate) fn start(
     model: String,
     family: String,
     endpoint: String,
-    max_slots: u32,
+    offer: String,
 ) -> Result<Option<OperatorUiGuard>> {
     let active = activation_for_current_process(mode, text_logs)?;
     if !active {
@@ -469,7 +470,7 @@ pub(crate) fn start(
     drop(sink);
     let thread = match std::thread::Builder::new()
         .name("hf2q-operator-ui".into())
-        .spawn(move || render_loop(receiver, publisher, model, family, endpoint, max_slots))
+        .spawn(move || render_loop(receiver, publisher, model, family, endpoint, offer))
     {
         Ok(thread) => thread,
         Err(error) => {
@@ -702,13 +703,13 @@ fn render_loop(
     model: String,
     family: String,
     endpoint: String,
-    max_slots: u32,
+    offer: String,
 ) {
     let mut state = DashboardState {
         model,
         family,
         endpoint,
-        max_slots,
+        offer,
         started: Instant::now(),
         lifecycle: LifecycleState::default(),
         logs: VecDeque::new(),

@@ -365,7 +365,7 @@ impl Encode<'_, '_> {
             && engram
             && self.floor.is_none()
             && rows <= 6
-            && (rows == 1 || mlx_native::tuned_m5(&self.device.name(), b'D'));
+            && (rows == 1 || mlx_native::tuned_m5(&self.device.name()));
         let decode = match self.weights {
             GraphWeights::Target(weights) if short || packed_engram => weights.decode_weights(name),
             _ => None,
@@ -432,7 +432,7 @@ impl Encode<'_, '_> {
                 (k, n),
                 (5120, 512 | 1280 | 2304) | (1280, 32768) | (8192 | 2304, 5120)
             )
-            && mlx_native::tuned_m5(&self.device.name(), b'P');
+            && mlx_native::tuned_m5(&self.device.name());
         let prefill = rows >= 2048
             && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
             && n % 64 == 0;

@@ -5,6 +5,7 @@ mod artifact;
 mod g6;
 mod generate;
 mod policy;
+pub(in crate::serve::api) use policy::RoundCost;
 mod routes;
 pub(super) mod vision;
 mod vision_admission;
@@ -264,10 +265,10 @@ impl Deepseek41LoadedModel {
         let context = prepared.context;
         let slots = plan.envelope.slots;
         if let Some(lowered) = &fit.lowered {
-            tracing::warn!("{lowered}");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{lowered}");
         }
         if let Some(reason) = &prepared.images_off {
-            tracing::warn!("Images: off; {reason}");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Text only: {reason}");
         }
         if prepared.routes.execution.value == Execution::Served
             && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")

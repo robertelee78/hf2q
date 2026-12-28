@@ -20,7 +20,7 @@ impl Draft {
         let pipeline = remaining != 0
             && model.proposal_pool.is_some()
             && matches!(self.shape, DeepSeek41Shape::Dspark)
-            && mlx_native::tuned_m5(&model.ctx.device().name(), b'D')
+            && mlx_native::tuned_m5(&model.ctx.device().name())
             && super::super::super::submission::retained_reference_pipeline_enabled();
         if !pipeline {
             for (slot, first) in seeds.into_iter().enumerate() {
