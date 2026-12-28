@@ -31,6 +31,10 @@ pub(super) struct Conversations {
     /// Openings of replaced conversations, for when no slot holds them now.
     openings: Vec<(Key, Arc<Opening>)>,
     pub(super) store: Option<disk::Store>,
+    /// Conversations whose slot another one took.
+    pub(super) spill: spill::Spill,
+    /// All restore points fit beside the model, and so do openings.
+    pub(super) roomy: bool,
 }
 
 pub(super) fn copy_point(
@@ -49,13 +53,14 @@ pub(super) fn copy_point(
 
 impl Conversations {
     pub(super) fn new() -> Self {
-        Self { slots: vec![Slot::default()], openings: Vec::new(), store: None }
+        Self { slots: vec![Slot::default()], openings: Vec::new(), store: None, spill: Default::default(), roomy: false }
     }
 
     /// Drop everything that is in memory. Saved files stay.
     pub(super) fn forget(&mut self) {
         self.slots.iter_mut().for_each(|slot| (slot.turn, slot.key) = (None, None));
         self.openings.clear();
+        self.spill.clear();
     }
 
     /// Bring `slot` to the deepest state that `input` can continue from, or
@@ -87,9 +92,23 @@ impl Conversations {
         let saved = self.saved(from);
         // A rewind also drops what lies between the shared point and its end.
         let replaced = shared == 0 || from != slot || cache.opening_depth() > shared;
-        if memory.is_none() && replaced {
-            self.save_opening(model, slot)?;
+        let mut spilled = None;
+        if memory.is_none() {
+            // Take it out first: the copy made here must not push it out.
+            spilled = self.spill.take(input, key, schedule, shared);
+            if let Some(turn) = &previous {
+                // A changed prompt continues in place and leaves little behind.
+                let end = turn.prompt.position;
+                let left = if from == slot { shared.min(end) } else { 0 };
+                if end - left > end / 8 {
+                    self.spill.save(cache, turn, schedule, spilled.as_ref());
+                }
+            }
+            if replaced && self.roomy {
+                self.save_opening(model, slot)?;
+            }
         }
+        let depth = spilled.as_ref().map_or(shared, |found| found.depth);
         let cache = model.cache_at(slot)?;
         let disk_allowed = previous.as_ref().is_none_or(|turn| turn.key.same_model(key));
         let source = match (memory, file, &self.store) {
@@ -97,9 +116,22 @@ impl Conversations {
                 disk::resume(cache, path, input, key, schedule, None)?
             }
             (None, None, Some(store)) if disk_allowed => {
-                store.resume(cache, input, key, schedule, shared)?
+                store.resume(cache, input, key, schedule, depth)?
             }
             _ => memory,
+        };
+        let source = match (source, spilled) {
+            (None, Some(found)) => {
+                let hit = found.install(cache, input, key, schedule)?;
+                if hit {
+                    self.spill.put(found);
+                }
+                hit.then_some(PrefixSource::Spilled)
+            }
+            (source, found) => {
+                found.into_iter().for_each(|found| self.spill.put(found));
+                source
+            }
         };
         let source = match source {
             Some(hit) => hit,

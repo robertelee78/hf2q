@@ -343,8 +343,10 @@ impl Deepseek41LoadedModel {
             None => (None, None),
         };
         session.reserve_slots(slots as usize)?;
-        if prepared.points {
-            session.keep_points(points::BUDGET)?;
+        match prepared.points as usize {
+            0 => (),
+            points::BUDGET => session.keep_points(points::BUDGET)?,
+            few => session.keep_few_points(few)?,
         }
         if plan.scratch_basis == (ScratchBasis::Flash1214Served { wide: true }) {
             session.bind_wide_solo()?;

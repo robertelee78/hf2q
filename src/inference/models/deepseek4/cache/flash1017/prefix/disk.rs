@@ -117,7 +117,7 @@ pub(super) enum Schedule {
 impl Schedule {
     // Inside the G3 checksum. Earlier prompt images omitted geometry and
     // are cold misses; the unscoped G3 image format does not change.
-    fn scope(self, key: &Key) -> [u8; 28] {
+    pub(super) fn scope(self, key: &Key) -> [u8; 28] {
         let (mode, rows, slots) = match self {
             Self::Serial { rows } => (0, rows, 1),
             Self::Inflight { rows, slots } => (1, rows, slots),
@@ -133,14 +133,14 @@ impl Schedule {
 }
 
 /// About 2.6 MB each, for the first and the last 16K tokens of a prompt.
-const SAVED_POINTS: usize = 8;
+pub(super) const SAVED_POINTS: usize = 8;
 
-struct Bounded<'a> {
-    file: &'a mut std::fs::File,
+struct Bounded<'a, W> {
+    file: &'a mut W,
     left: u64,
 }
 
-impl Write for Bounded<'_> {
+impl<W: Write> Write for Bounded<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if buf.len() as u64 > self.left {
             return Err(std::io::Error::other("Flash prompt exceeds the disk budget"));
@@ -162,18 +162,30 @@ pub(super) fn persist(
     schedule: Schedule,
     budget: u64,
 ) -> Result<()> {
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
+    let budget = if budget == 0 { u64::MAX } else { budget };
+    write(cache, temp.as_file_mut(), turn, schedule, budget)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+/// Write a committed text prompt and its restore points, at most `budget` bytes.
+pub(super) fn write(
+    cache: &Cache,
+    out: &mut impl Write,
+    turn: &Turn,
+    schedule: Schedule,
+    budget: u64,
+) -> Result<()> {
     ensure!(!turn.restore_only, "cannot persist a suspended prompt");
     ensure!(turn.key.pictures.is_empty(), "image prompts are memory-only");
     ensure!(
         cache.fingerprint == turn.key.fingerprint,
         "foreign Flash-1017 prompt"
     );
-    let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
-    let mut writer = Bounded {
-        file: temp.as_file_mut(),
-        left: if budget == 0 { u64::MAX } else { budget },
-    };
+    let mut writer = Bounded { file: out, left: budget };
     let digest = cache.write_scoped_image(&mut writer, &schedule.scope(&turn.key), Some(&turn.prompt))?;
     // The newest points let a changed prompt continue after a restart, the
     // first ones a new conversation. The image holds the rows they need.
@@ -183,10 +195,7 @@ pub(super) fn persist(
     let first = SAVED_POINTS.min(end).min(room);
     let last = end.saturating_sub(SAVED_POINTS.min(room - first)).max(first);
     let points = &cache.points()[..end];
-    image::write_points(writer, points[..first].iter().chain(&points[last..]), &digest)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    image::write_points(writer, points[..first].iter().chain(&points[last..]), &digest)
 }
 
 fn map(path: &Path) -> Result<Mmap> {
@@ -223,7 +232,20 @@ pub(super) fn resume(
             return Ok(None);
         }
     };
-    let decoded = image::split_points(&mapped).and_then(|(body, points)| {
+    Ok(install(cache, &mapped, input, key, schedule, at)?.then_some(PrefixSource::Disk))
+}
+
+/// Install a written prompt, or its state at the point `at`. False if it does
+/// not belong to this model, these controls or this input.
+pub(super) fn install(
+    cache: &mut Cache,
+    saved: &[u8],
+    input: &[u32],
+    key: &Key,
+    schedule: Schedule,
+    at: Option<usize>,
+) -> Result<bool> {
+    let decoded = image::split_points(saved).and_then(|(body, points)| {
         let image = Decoded::parse(
             body,
             &schedule.scope(key),
@@ -243,7 +265,7 @@ pub(super) fn resume(
         Ok(decoded) => decoded,
         Err(error) => {
             tracing::debug!(%error, "Flash-1017 checkpoint rejected");
-            return Ok(None);
+            return Ok(false);
         }
     };
     // Do not turn an installation failure into a hit or run a partially
@@ -252,7 +274,7 @@ pub(super) fn resume(
         Some(position) => image.install_point(cache, points, position)?,
         None => image.install(cache, points)?,
     }
-    Ok(Some(PrefixSource::Disk))
+    Ok(true)
 }
 
 /// Where `input` could continue from a point saved in this file, or zero.
