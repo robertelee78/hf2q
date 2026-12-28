@@ -423,8 +423,8 @@ ignores a tool request; `"thinking_token_budget": 0` turns that off too. A
 tensor-compatible bundled drafter beside the model is discovered automatically.
 After the first streamed text, it proposes up to seven tokens for one
 conversation that writes, and up to three for each of two to four. While a
-short prompt is being read, target-only steps keep each conversation's draft
-history current. On the M5 Ultra with the public NVFP4 model and four
+short prompt waits or is being read, it makes no new guesses, but keeps each
+conversation's draft history current. On the M5 Ultra with the public NVFP4 model and four
 1,048,576-token slots, drafting added about 17 GB of process memory; keeping
 histories current added about 1.9% to four-writer step time.
 In automatic mode, a missing or unusable drafter leaves text serving available
