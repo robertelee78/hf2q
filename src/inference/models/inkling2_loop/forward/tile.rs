@@ -276,14 +276,15 @@ impl Target<'_> {
         }
         let ids: Vec<u32> = (0..n as u32).collect();
         self.joined = Some(n);
-        self.begin_prefill(&ids, true)?;
-        while self.tile.is_some() {
+        let mut read = self.begin_prefill(&ids, true);
+        while read.is_ok() && self.tile.is_some() {
             let until = Instant::now() + std::time::Duration::from_secs(1);
-            match self.resume_row(usize::MAX, until) {
-                // Values are at fault: that is for the prompt that meets them.
-                Err(error) if self.recovered(&error) => return self.reset(),
-                result => result?,
-            };
+            read = self.resume_row(usize::MAX, until).map(|_| ());
+        }
+        match read {
+            // Values are at fault: that is for the prompt that meets them.
+            Err(error) if !self.recovered(&error) => return Err(error),
+            _ => (),
         }
         self.reset()
     }
