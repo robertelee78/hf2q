@@ -127,6 +127,11 @@ impl BoundStandard {
         self.banks.get(&layer).is_none_or(|bank| bank.identity)
     }
 
+    /// No layer has more than one direction.
+    pub(crate) fn single(&self) -> bool {
+        self.rank == 1
+    }
+
     /// The directions span the four streams of a row instead of their mean.
     pub(crate) fn joined(&self) -> bool {
         self.joined

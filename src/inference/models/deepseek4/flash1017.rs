@@ -3,6 +3,7 @@
 
 mod attention;
 mod ced;
+mod compact;
 mod compressor;
 mod draft;
 mod draft_heads;
@@ -691,9 +692,9 @@ impl Flash1017 {
             let reuse = (step == Step::Encode && images.is_empty())
                 || (overlap_decode && taps.is_none());
             // The wide text encoder consumes four identical BF16 streams.
-            // Keep the F32 path for image fusion, steering, tracing and decode.
+            // Keep the F32 path for image fusion, tracing and decode.
             let direct = overlap_first
-                && self.glp.is_none()
+                && compact::compacts(&self.glp)
                 && matches!(step, Step::Encode | Step::Replay)
                 && rows >= 2048
                 && device.name() == "Apple M5 Ultra"
@@ -999,10 +1000,10 @@ impl<'a> Encode<'a, '_> {
         let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
         // HC expansion already rounds to BF16. Keep that representation
         // between layers only when the initial embedding is exact too.
-        // Steering leaves an unrounded F32 residual.
+        // A steered layer leaves its coefficients beside it.
         let compact = wide
             && served_main
-            && glp.is_none()
+            && compact::keeps(glp)
             && self.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                 == mlx_native::GgmlType::BF16;
         if compact && state.dtype() != DType::BF16 {
@@ -1101,7 +1102,7 @@ impl<'a> Encode<'a, '_> {
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
-                self.compress_split(layer, storage, pass, &state, &mut scratch.pool)?;
+                self.compress_split(layer, storage, pass, &state, &mut scratch.pool, glp)?;
                 if step == Step::Encode {
                     if compact {
                         scratch.compact_state = Some(state);
@@ -1109,8 +1110,9 @@ impl<'a> Encode<'a, '_> {
                     return Ok(None);
                 }
                 cropped = ced::tail_mask(text_mask, self.rows)?;
-                state = self.replay_tail(pass, &state, tail.context("missing CED phases")?)?;
-                if compact {
+                let tail = tail.context("missing CED phases")?;
+                state = self.replay_tail(layer, pass, &state, tail, glp)?;
+                if state.dtype() == DType::BF16 {
                     // Only the replay window enters the F32 decoder and draft taps.
                     state = self.f32(&state)?;
                 }
@@ -1230,6 +1232,12 @@ impl<'a> Encode<'a, '_> {
         text_mask: Option<&MlxBuffer>,
         fuse: bool,
     ) -> Result<MlxBuffer> {
+        if let (Some(steering::Hook::Standard(bound)), DType::BF16) = (glp, input.dtype()) {
+            ensure!(text_mask.is_none(), "compact steering with an image");
+            return self.compact_layer(
+                layer, scratch, storage, pass, input, selected, width, flash, bound,
+            );
+        }
         // Verification owns its pending projections outside layer scratch.
         // Only B3 holds immutable views until the whole submission finishes.
         #[cfg(not(test))]

@@ -28,6 +28,7 @@ pub struct ForwardArena {
     block_size: usize,
     attention_mix: MlxBuffer,
     ffn_mix: MlxBuffer,
+    steering: [MlxBuffer; 2],
     compressed: MlxBuffer,
     keys: MlxBuffer,
     top_k: MlxBuffer,
@@ -89,6 +90,7 @@ impl ForwardArena {
             "V4.1 arena extent exceeds Metal indexing"
         );
         let mix = |name| alloc_persistent(device, DType::F32, vec![rows, DEEPSEEK_HC_MULT], name);
+        let coeff = |name| alloc_persistent(device, DType::F32, vec![rows], name);
         let plane =
             |dtype, width, name| alloc_persistent(device, dtype, vec![1, rows, width], name);
         Ok(Self {
@@ -97,6 +99,7 @@ impl ForwardArena {
             block_size,
             attention_mix: mix("attention pre-mix")?,
             ffn_mix: mix("FFN pre-mix")?,
+            steering: [coeff("steering after a layer")?, coeff("steering within a layer")?],
             compressed: plane(DType::BF16, DEEPSEEK_SPARSE_HEAD_DIM, "compressed rows")?,
             keys: plane(DType::BF16, DEEPSEEK41_INDEXER_HEAD_DIM, "index keys")?,
             top_k: plane(DType::I32, DEEPSEEK41_INDEXER_TOP_K, "top-k IDs")?,
@@ -154,6 +157,7 @@ impl ForwardArena {
             in_attention: false,
             attention_mix: prefix(&self.attention_mix, &[rows, lanes])?,
             ffn_mix: prefix(&self.ffn_mix, &[rows, lanes])?,
+            steering: [prefix(&self.steering[0], &[rows])?, prefix(&self.steering[1], &[rows])?],
             gated: self.row_views(appended)?,
             projection: self.row_views(rows)?,
             has_gated_history: completed != 0,
@@ -236,6 +240,7 @@ pub struct Forward<'a> {
     in_attention: bool,
     attention_mix: Cow<'a, MlxBuffer>,
     ffn_mix: Cow<'a, MlxBuffer>,
+    steering: [Cow<'a, MlxBuffer>; 2],
     gated: RowViews<'a>,
     projection: RowViews<'a>,
     has_gated_history: bool,
@@ -312,6 +317,13 @@ impl Forward<'_> {
         self.in_attention = false;
         self.layer += 1;
         Ok(())
+    }
+
+    /// A steered prompt's coefficient per row, for the stream after the last
+    /// layer and for the one between attention and FFN. As the pre-mix, they
+    /// belong to the stream and outlive its layer.
+    pub(crate) fn steering(&self) -> [MlxBuffer; 2] {
+        self.steering.each_ref().map(|coeff| MlxBuffer::clone(coeff))
     }
 
     /// Begin the layer. Collapse with the first binding and write the next

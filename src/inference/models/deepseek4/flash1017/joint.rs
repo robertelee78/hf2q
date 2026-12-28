@@ -717,11 +717,12 @@ impl Flash1017 {
             let sweep = sweep && !trace::capturing() && !DISABLE_SWEEP.get();
             // Only the wide four-slot profile includes the compact sweep
             // in its measured reservation. Each lane owns its ID upload.
-            // GLP writes unrounded F32 between layers. A compact residual
-            // would round its result, so steering keeps the wide F32 stream.
-            let compact = (whole || full_replay || (sweep && self.solo_rows == 8192))
+            // The sweep steers in F32 streams only.
+            let compact = (whole
+                || full_replay
+                || (sweep && self.solo_rows == 8192 && self.glp.is_none()))
                 && retain
-                && self.glp.is_none()
+                && compact::compacts(&self.glp)
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
             #[cfg(test)]
@@ -859,6 +860,7 @@ impl Flash1017 {
                                 &mut lane.pass,
                                 &input,
                                 &mut scratch,
+                                self.glp.as_ref().map(steering::Hook::from_policy),
                             )?;
                             if lane.step == Step::Encode {
                                 if compact && whole {
@@ -868,9 +870,11 @@ impl Flash1017 {
                             }
                             lane.cropped = ced::tail_mask(lane.image.map(|x| &x.mask), graph.rows)?;
                             *state = Some(graph.replay_tail(
+                                layer,
                                 &mut lane.pass,
                                 &input,
                                 tails[lane.order].as_ref().expect("decoder phases"),
+                                self.glp.as_ref().map(steering::Hook::from_policy),
                             )?);
                             lane.replaying = true;
                         } else if layer > split {
