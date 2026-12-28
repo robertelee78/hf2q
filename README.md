@@ -1538,8 +1538,7 @@ one 5,120-component projection, or `residual` for four independently
 normalized streams. The exported layer is zero-based (1 through 39).
 
 ```bash
-HF2Q_UNSAFE_EXPERIMENTS=1 \
-  hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
+hf2q calibrate "$MODEL" --out writer.gguf --pairs 64 --layer 26 \
   --hook-point writer --capture-site writer
 ```
 
