@@ -353,10 +353,12 @@ fn worker_failed() -> ApiError {
 }
 
 fn model_info(e: &Endpoint, name: &str, loaded: bool) -> Value {
-    json!({"id":name,"object":"model","created":0,"owned_by":e.model.owned_by,
+    let mut row = json!({"id":name,"object":"model","created":0,"owned_by":e.model.owned_by,
            "arch":ENTRY.arch,"loaded":loaded,"context_length":e.context,"candidate_id":e.gate.identity,
            "input_modalities":if e.model.image {json!(["text","image"])} else {json!(["text"])},
-           "output_modalities":["text"],"experimental":true})
+           "output_modalities":["text"],"experimental":true});
+    request::thinking_levels().add_to(&mut row);
+    row
 }
 
 async fn models(State(e): State<Arc<Endpoint>>) -> Json<Value> {
