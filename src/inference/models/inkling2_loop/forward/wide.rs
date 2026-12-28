@@ -15,30 +15,36 @@ const KEYS: usize = 32;
 
 const SHADER: &str = include_str!("wide.metal");
 
-/// Rows from which on the SIMD groups of global attention may wait for each
-/// other. The bits are the same.
-const WAITING: usize = 1024;
-
-/// Under load a 49K prompt takes 35 % less time in global attention with these
-/// waits on an M5 Max (40 GPU cores), but 6 % more on an M5 Ultra (80).
-fn few_cores() -> bool {
-    crate::core::gpu_cores::count().is_some_and(|cores| cores < 60)
+/// Whether the SIMD groups of attention should wait for each other, so that they
+/// read the same keys at the same time. The bits are the same either way. Tiles
+/// narrower than this lose. After a history an M5 Max (40 GPU cores) gains and
+/// an M5 Ultra (80) loses; nothing between the two was measured.
+fn waits(rows: usize, history: bool) -> bool {
+    if history {
+        rows >= 4096 && crate::core::gpu_cores::count().is_some_and(|cores| cores < 60)
+    } else {
+        rows >= 2048
+    }
 }
 
-/// Local, global from token 0 on, global after a history, and the same with
-/// waits. First those for F32 projections, then those for BF16.
-const ATTENTION: [[&str; 4]; 2] = [
+/// Local, global from token 0 on, and global after a history, each without and
+/// with waits. First those for F32 projections, then those for BF16.
+const ATTENTION: [[[&str; 2]; 3]; 2] = [
     [
-        "inkling_tile_local",
-        "inkling_tile_global_first",
-        "inkling_tile_global",
-        "inkling_tile_global_wait",
+        ["inkling_tile_local", "inkling_tile_local_wait"],
+        [
+            "inkling_tile_global_first",
+            "inkling_tile_global_first_wait",
+        ],
+        ["inkling_tile_global", "inkling_tile_global_wait"],
     ],
     [
-        "inkling_tile_local_b",
-        "inkling_tile_global_first_b",
-        "inkling_tile_global_b",
-        "inkling_tile_global_wait_b",
+        ["inkling_tile_local_b", "inkling_tile_local_wait_b"],
+        [
+            "inkling_tile_global_first_b",
+            "inkling_tile_global_first_wait_b",
+        ],
+        ["inkling_tile_global_b", "inkling_tile_global_wait_b"],
     ],
 ];
 const APPEND: &str = "inkling_tile_append";
@@ -117,6 +123,7 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
         return Ok(Reading::Narrow);
     }
     let mut kernels = ATTENTION
+        .as_flattened()
         .as_flattened()
         .iter()
         .chain(&GATE)
@@ -253,10 +260,11 @@ pub(super) fn attention(
     );
     let groups = [24, ((history.rows - history.skip) as usize).div_ceil(BLOCK)];
     let names = ATTENTION[usize::from(buffers[4].dtype() == DType::BF16)];
-    let (mut buffers, mut name) = (*buffers, names[0]);
+    let rows = history.rows as usize;
+    let (mut buffers, mut kernel) = (*buffers, 0);
     e.memory_barrier();
     if global {
-        let (start, rows) = (history.start as usize, history.rows as usize);
+        let start = history.start as usize;
         let end = start + rows;
         ensure!(end <= history.capacity as usize, "tile past the context");
         if start == 0 {
@@ -264,15 +272,16 @@ pub(super) fn attention(
             // that of the slot: a last block that does not fit moves back, and
             // must do so here as in a tile that starts later.
             buffers.copy_within(7..9, 5);
-            name = names[1];
+            kernel = 1;
         } else {
             let planes = [buffers[7], buffers[8], buffers[5], buffers[6]];
             let groups = [end.next_multiple_of(KEYS) - start, 1];
             encode(e, r, d, APPEND, &history, &planes, groups, 256)?;
             e.memory_barrier();
-            name = names[if rows >= WAITING && few_cores() { 3 } else { 2 }];
+            kernel = 2;
         }
     }
+    let name = names[kernel][usize::from(waits(rows, kernel == 2))];
     encode(e, r, d, name, &history, &buffers, groups, 128)?;
     e.memory_barrier();
     Ok(())
