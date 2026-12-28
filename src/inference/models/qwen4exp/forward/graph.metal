@@ -86,8 +86,9 @@ static inline float added(float x, float scale, float branch) {
 }
 
 // Normalize one stream of one row: eight values per thread in 256 threads. The
-// order of the sum and the products is fixed. q4_streams leaves it to the
-// compiler, so the two can round a row differently.
+// order of the sum and the products is fixed: left to the compiler, two kernels
+// round a few of a million values differently. q4_streams still leaves it, and
+// got the same bits on an M5.
 static inline void normalize_stream(thread const float *v, device const float *w, device float *norm, uint at, uint cut,
                                     threadgroup float *cells, device atomic_uint *broken, uint row, uint tid) {
     #pragma METAL fp math_mode(safe)
@@ -95,6 +96,35 @@ static inline void normalize_stream(thread const float *v, device const float *w
     for (uint j = 0; j < 8; ++j) sum = fma(v[j], v[j], sum);
     const float inv = metal::fast::rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
     for (uint j = 0; j < 8; ++j) put(norm, at + tid + j * 256, (v[j] * inv) * w[tid + j * 256], cut, broken, row);
+}
+
+// q4_streams for a window of many rows: one threadgroup has a whole row, so that
+// what is added to its four streams is read once.
+kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
+                            device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
+                            device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
+                            device float *out [[buffer(5)]], device float *norm [[buffer(6)]],
+                            device atomic_uint *broken [[buffer(7)]], device const float *held_coeff [[buffer(8)]],
+                            device const float *held [[buffer(9)]], uint row [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cells[8];
+    float before[8], now[8];
+    for (uint j = 0; j < 8; ++j) {
+        if (p.a & 4) before[j] = held[row * 2048 + tid + j * 256];
+        if (p.a & 1) now[j] = branch[row * 2048 + tid + j * 256];
+    }
+    for (uint s = 0; s < 4; ++s) {
+        const uint at = (row * 4 + s) * 2048 + tid;
+        float v[8];
+        for (uint j = 0; j < 8; ++j) {
+            v[j] = x[at + j * 256];
+            if (p.a & 4) v[j] = added(v[j], held_coeff[row * 4 + s], before[j]);
+            if (p.a & 1) v[j] = added(v[j], coeff[row * 4 + s], now[j]);
+            if ((p.a & 9) == 1) out[at + j * 256] = v[j];
+        }
+        if (p.a & 2)
+            normalize_stream(v, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
+    }
 }
 
 // q4_streams with the steering of glp_projection_coeff_f32 and _apply_f32, for
@@ -267,7 +297,7 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[
 // one value column, so that a sum over 128 dimensions takes three exchanges
 // between lanes, not five for each of four columns. simd_sum adds lanes 0+1,
 // 2+3, then pairs of pairs; the same tree is kept here, its first half inside
-// the lane. The eight SIMD groups share what STEPS steps need and read it for
+// the lane. The four SIMD groups share what STEPS steps need and read it for
 // the next ones while the present ones run, so that no step waits for memory.
 // "qkv" comes from q4_conv_wide: queries and keys are normalized already.
 #define LOOP _Pragma("clang loop unroll(full)")
@@ -276,7 +306,7 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *q
                          device const float *initial [[buffer(4)]], device float *state [[buffer(5)]],
                          device float *out [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint GROUPS = 8, STEPS = 16, OWN = STEPS / GROUPS;
+    constexpr uint GROUPS = 4, STEPS = 8, OWN = STEPS / GROUPS;
     threadgroup float ks[STEPS][8][4][4], qs[STEPS][8][4][4], vs[STEPS][32], ds[STEPS], bs[STEPS];
     const uint head = g.y, seg = lane % 8, col = (g.x * GROUPS + sg) * 4 + lane / 8;
     float4 s[4], nq[OWN], nk[OWN];
@@ -290,7 +320,7 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *q
             const uint at = (t0 + r) * 8192 + (head % 16) * 128 + lane * 4;
             nq[o] = float4(qkv[at], qkv[at + 1], qkv[at + 2], qkv[at + 3]);
             nk[o] = float4(qkv[at + 2048], qkv[at + 2049], qkv[at + 2050], qkv[at + 2051]);
-            nv[o] = qkv[(t0 + r) * 8192 + 4096 + head * 128 + g.x * 32 + lane];
+            nv[o] = qkv[(t0 + r) * 8192 + 4096 + head * 128 + col / 32 * 32 + lane];
             nd[o] = decay[(t0 + r) * 32 + head];
             nb[o] = beta[(t0 + r) * 32 + head];
         }

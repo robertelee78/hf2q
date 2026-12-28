@@ -54,12 +54,13 @@ kernel void q4_half_bf16_tensor(constant Params &p [[buffer(0)]], device const b
 }
 
 // The same with a Q8_0 matrix, whose blocks of 32 weights are unpacked here,
-// STEP of a row at a time.
+// STEP of a row at a time. With 256 rows at once the inputs of 8,192 rows are read
+// from memory half as often, which an M5 Max needs.
 struct BlockQ8 { half scale; char weights[32]; };
 kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const BlockQ8 *w [[buffer(1)]],
                               device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    constexpr int M = 32, N = 128, STEP = 256;
+    constexpr int M = 32, N = 256, STEP = 256;
     const uint col = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;

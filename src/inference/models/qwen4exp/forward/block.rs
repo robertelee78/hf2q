@@ -369,9 +369,10 @@ impl Run<'_, '_, '_> {
         }
         let (branch, coeff) = x.branch();
         let (held, held_coeff) = Branch::Experts.planes();
+        let wide = self.rows > SMALL;
         self.pass.barrier();
         self.pass.run(
-            "q4_streams",
+            if wide { "q4_streams_wide" } else { "q4_streams" },
             [self.rows, flags, cut, 0],
             &[
                 (1, &s.b[x.at], 0),
@@ -384,7 +385,7 @@ impl Run<'_, '_, '_> {
                 (8, &s.b[held_coeff], 0),
                 (9, &s.b[held], 0),
             ],
-            Size::Groups(4, self.rows, 256),
+            if wide { Size::Groups(self.rows, 1, 256) } else { Size::Groups(4, self.rows, 256) },
         )?;
         if hold {
             *x = Streams { held: true, ..Streams::new(x.at) };
@@ -671,7 +672,7 @@ impl Run<'_, '_, '_> {
                 (5, state, 0),
                 (6, &self.s.b["core"], span.start * 4096),
             ],
-            if wide { Size::Groups(4, 32, 256) } else { Size::Groups(8, 32, 128) },
+            Size::Groups(8, 32, 128),
         )
     }
 
