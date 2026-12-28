@@ -328,6 +328,8 @@ Acceptance: Conversion honors explicit requested quant/profile, never averages a
 
 Validation: Actual quantizer/converter and owned graph consume the produced artifact; imatrix missing/wrong-shape/source errors fail clearly. Compare quantization loss separately from graph/numeric bugs and exercise directly affected existing quant consumers.
 
+Amendment (2026-12-27): v0.1.40 makes `q4_k_m`, `nvfp4` and `q8_0`, judged by the owner's four accuracy limits and by real use with omp; further types follow in v0.1.41 ([decision and results](https://github.com/robertelee78/hf2q/issues/1065)).
+
 Ownership: hf2q quantization/calibration owner.
 
 Predecessors: A1, C2, G1; cross-ADR predecessor ADR-069 A1. Calibration research may start after the port; final conversions use A1's file layout.
