@@ -1178,7 +1178,7 @@ because mlx-native 0.29.50 accepts those kernels only there.
   They are charged as resident weights, from the tensors of the file. The stored
   form of a replaced matrix is not mapped, so it is not charged.
 - OS reserve for both graphs: one sixteenth of memory, at least 22 GiB. Before
-  2026-12-27 it was 20 GiB for the served graph and 20% for the plain graph.
+  2026-12-27 the served graph kept a sixteenth, at least 20 GiB, and the plain graph 20%.
   With 20%, a 128 GiB Mac refused ISTA-DASLab IQ1_S on the plain graph even at
   one slot and 512 tokens: 110.7 GB needed, 110.0 GB allowed.
   20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): on the
@@ -2662,7 +2662,7 @@ Delivery boundary: Merged to main.
 
 ## M. M5 Max support for the GSQ-RCO IQ1_S build
 
-**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that.
+**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that. (These are the estimates of 2026-12-22. The budget is now 113.8 GB, and one agent at 256K was planned at 113.5 GB and measured; see "OS reserve" above.)
 
 Two acceptance paths are fixed now, before any measurement. M1 decides which applies. The rows of the applicable path supersede any conflicting bullet in M1-M6.
 
