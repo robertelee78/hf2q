@@ -114,7 +114,7 @@ impl PreprocessedImage {
 /// Parsed image source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageInput {
-    /// Base64-encoded image payload (PNG or JPEG). The `mime_type` is the
+    /// Base64-encoded image payload. The `mime_type` is the
     /// string between `data:` and `;base64,` — e.g. `"image/png"`.
     DataUri {
         mime_type: String,
@@ -144,12 +144,6 @@ pub fn parse_image_url(url: &str) -> Result<ImageInput> {
             return Err(anyhow!(
                 "data URI encoding '{}' not supported (only 'base64')",
                 encoding
-            ));
-        }
-        if !(mime_type == "image/png" || mime_type == "image/jpeg" || mime_type == "image/jpg") {
-            return Err(anyhow!(
-                "data URI mime type '{}' not supported (only image/png and image/jpeg)",
-                mime_type
             ));
         }
         return Ok(ImageInput::DataUri {
@@ -185,6 +179,29 @@ pub fn parse_image_url(url: &str) -> Result<ImageInput> {
     Err(anyhow!(
         "unrecognized image URL scheme (expected data:, file://, or absolute path)"
     ))
+}
+
+/// Stands in for a picture of an earlier message that hf2q cannot read. The
+/// request that brings the picture gets the error; without this, every later
+/// one of the conversation would, too.
+pub(crate) const UNREADABLE_PICTURE: &str = "[This picture could not be read.]";
+
+/// Whether the header of a picture sent as a data URL is of no use. Other URLs
+/// are not looked at.
+pub(crate) fn unreadable(url: &str) -> bool {
+    use base64::Engine;
+    let data = url.strip_prefix("data:").and_then(|url| url.split_once(";base64,"));
+    let Some((_, payload)) = data else {
+        return false;
+    };
+    let opens = |part: &[u8]| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(part);
+        bytes.is_ok_and(|bytes| preprocess::open_image(&bytes).is_ok())
+    };
+    // The start nearly always holds the header; a phone photo can need more.
+    let payload = payload.trim().as_bytes();
+    let start = &payload[..payload.len().min(1 << 16)];
+    !opens(start) && (start.len() == payload.len() || !opens(payload))
 }
 
 /// Read an `ImageInput` into a raw bytes buffer.
@@ -354,12 +371,6 @@ mod tests {
     fn parse_image_url_data_jpeg() {
         let got = parse_image_url("data:image/jpeg;base64,/9j/4AA").unwrap();
         assert!(matches!(got, ImageInput::DataUri { .. }));
-    }
-
-    #[test]
-    fn parse_image_url_rejects_unsupported_mime() {
-        let err = parse_image_url("data:image/gif;base64,xyz").unwrap_err();
-        assert!(format!("{err}").contains("not supported"));
     }
 
     #[test]

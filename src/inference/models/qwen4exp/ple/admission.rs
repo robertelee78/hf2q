@@ -190,8 +190,11 @@ impl Descriptor {
             }
             Placement::SsdPrefetch => {
                 lanes = self.read_lanes(budget.page);
-                // Preserve the submitting thread allowance alongside the workers.
-                worker_stack_and_guard_bytes = (lanes + 1) * (pages(STACK) + budget.page);
+                // The submitting thread and the one that reads the table ahead
+                // count alongside the workers.
+                staging_bytes += BLOCK;
+                staging_pages_bytes += pages(BLOCK);
+                worker_stack_and_guard_bytes = (lanes + 2) * (pages(STACK) + budget.page);
                 // Rows come from the mapped file, whose pages the system can
                 // take back. Budget every page that one window can touch.
                 let offset = self.table.offset(0) as usize % budget.page;

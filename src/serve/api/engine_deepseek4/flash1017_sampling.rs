@@ -248,6 +248,16 @@ impl Flash1017State {
         Ok(())
     }
 
+    /// Without a grammar nothing follows the thinking, so look for its end.
+    fn still_thinks(&self, params: &SamplingParams, previous: &[u32]) -> bool {
+        self.thinking.is_some()
+            || self.runtime.is_none()
+                && params
+                    .reasoning_close_tokens
+                    .as_ref()
+                    .is_some_and(|end| !previous.windows(end.len()).any(|w| w == &end[..]))
+    }
+
     /// `previous` is the generated suffix only, excluding prompt and cache
     /// hits. Forced reasoning-close tokens consume no random draw.
     pub(in crate::serve::api) fn sample(
@@ -265,8 +275,9 @@ impl Flash1017State {
                 && eog.iter().all(|&id| (id as usize) < logits.len()),
             "V4.1 vocabulary does not match logits"
         );
-        if let (Some(_), Some(limit)) = (self.thinking, params.thinking_token_budget) {
-            if let Some(offset) = previous.len().checked_sub(limit) {
+        if let Some(limit) = params.thinking_token_budget {
+            let past = previous.len().checked_sub(limit);
+            if let Some(offset) = past.filter(|_| self.still_thinks(params, previous)) {
                 let &id = params
                     .reasoning_end_tokens
                     .as_ref()

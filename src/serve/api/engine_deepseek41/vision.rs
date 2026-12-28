@@ -81,12 +81,7 @@ impl PromptImages {
                 let rgb = decode_rgb(&bytes)?;
                 Ok((bytes, rgb))
             })()
-            .with_context(|| {
-                format!(
-                    "cannot load or decode image {} as bounded PNG or JPEG",
-                    index + 1
-                )
-            })?;
+            .map_err(|error| anyhow::anyhow!("cannot read image {}: {error:#}", index + 1))?;
             let image = prepare(&rgb)?;
             let position = tokens[from..]
                 .iter()
