@@ -6,7 +6,7 @@ use super::*;
 use crate::quantize::ggml_quants::q3_k;
 use mlx_native::{gguf::decode_ggml_to_f32, GgmlType};
 use rayon::prelude::*;
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Refusal {
@@ -38,6 +38,13 @@ impl Lin {
         let n = bytes(self.ty, 1, self.width);
         decode_ggml_to_f32(&self.data.as_slice()?[row * n..][..n], self.ty, out)?;
         Ok(())
+    }
+
+    /// Some of the rows, as a matrix of their own.
+    pub fn part(&self, rows: Range<usize>) -> Self {
+        let size = |n| bytes(self.ty, n, self.width);
+        let n = size(rows.len()) / self.data.dtype().size_of();
+        Self { data: self.data.slice_view(size(rows.start) as u64, n), rows: rows.len(), ..*self }
     }
 
     /// The columns of one residual stream; see `by_stream`.
