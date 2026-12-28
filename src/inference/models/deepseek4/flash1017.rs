@@ -1151,9 +1151,11 @@ impl<'a> Encode<'a, '_> {
         }
         #[cfg(test)]
         trace::hold(&format!("blk.{layer}.residual_in"), state)?;
-        let (x, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
-            self.hc_pre(layer, "attn", state, prev, next)
+        let forms = self.attention_forms(layer)?;
+        let (x, packed, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+            self.hc_pre_with(layer, "attn", state, prev, next, forms, Self::decode_input)
         })?;
+        let x = linear::ProjectionInput::with_other(&x, packed);
         let buffers = storage.layer(layer, self.start + self.rows)?;
         // Joint Encode supplies a persistent residual because its attention
         // scratch is recycled before the grouped FFN. Do not offer that
@@ -1170,7 +1172,7 @@ impl<'a> Encode<'a, '_> {
             stream,
         });
         let y = self
-            .attention(layer, &x, pass, &buffers, flash, &mut expansion)
+            .attention(layer, x, pass, &buffers, flash, &mut expansion)
             .with_context(|| format!("V4.1 attention at layer {layer}"))?;
         self.steer_standard(layer, glp, glp_coefficients, &y, false)?;
         // Only a packed producer takes the offer. Dense projections still
@@ -1218,8 +1220,9 @@ impl<'a> Encode<'a, '_> {
         // The residual is steered after expansion, the FFN output before it.
         let fuse = fuse && !glp.is_some_and(|hook| hook.steers_ffn(layer));
         let mut queued = None;
-        let (x, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
-            self.hc_pre_with(layer, "ffn", &state, prev, next, |graph, input| {
+        let forms = self.ffn_forms(layer)?;
+        let (x, packed, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {
+            self.hc_pre_with(layer, "ffn", &state, prev, next, forms, |graph, input| {
                 if fuse && text_mask.is_none() {
                     queued = graph.queue_shared_first(layer, input)?;
                     if queued.is_some() {
@@ -1237,7 +1240,10 @@ impl<'a> Encode<'a, '_> {
         });
         let y = match queued {
             Some(ready) => self.finish_shared_first(&x, ready, &mut expansion),
-            None => self.ffn(layer, &x, text_mask, &mut expansion, glp),
+            None => {
+                let x = linear::ProjectionInput::with_other(&x, packed);
+                self.ffn(layer, x, text_mask, &mut expansion, glp)
+            }
         }
             .with_context(|| format!("V4.1 FFN at layer {layer}"))?;
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;

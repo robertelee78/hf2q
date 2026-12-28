@@ -344,7 +344,9 @@ impl Plan {
             }
         }
         if mtp {
-            add(PreMixer, Target, Fixed, Some(p), g.streams_width);
+            // Inside a window the draft block reads these streams in F32. Rounded
+            // here, its history would depend on where the windows ended.
+            add(PreMixer, Target, Fixed, Some(Precision::F32), g.streams_width);
         }
         for ext in &identity.extensions {
             ensure!(ext.bytes > 0, "empty Qwen4 extension");

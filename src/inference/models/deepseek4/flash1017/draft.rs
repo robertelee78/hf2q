@@ -824,7 +824,7 @@ impl Encode<'_, '_> {
                     ensure!(!FAIL_AFTER_SUBMIT.get(), "injected proposal failure");
                 }
                 let (x, post, comb) = self.hc_pre(layer, "ffn", &state, &next, &previous)?;
-                let y = self.ffn(layer, &x, None, &mut None, None)?;
+                let y = self.ffn(layer, linear::ProjectionInput::new(&x), None, &mut None, None)?;
                 state = self.hc_post(&state, &y, &post, &comb)?;
             } else {
                 #[cfg(test)]
@@ -848,7 +848,7 @@ impl Encode<'_, '_> {
         phases: &MlxBuffer,
         committed: usize,
     ) -> Result<MlxBuffer> {
-        let (_, q, block) = self.query_window(layer, x, phases)?;
+        let (_, q, block) = self.query_window(layer, &mut linear::ProjectionInput::new(x), phases)?;
         let sinks = self
             .weights
             .f32_state(&format!("blk.{layer}.attn_sinks.weight"))?;

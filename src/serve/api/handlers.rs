@@ -55,6 +55,7 @@ use super::schema::{
     TopLogprobEntry, UsageStats,
 };
 use super::state::AppState;
+use super::token_text::without_written;
 use crate::serve::auto_pipeline;
 use crate::serve::multi_model::{
     AdmissionOutcome, AdmissionPlan, HotSwapError, LoadedEngine, NonEvictingLoad, PoolError,
@@ -867,7 +868,7 @@ async fn chat_completions_with_prepared(
     } else if extracted.tool_calls.is_empty() {
         // No tool calls: preserve original text and finish_reason.
         (
-            Some(MessageContent::Text(result.text)),
+            Some(MessageContent::Text(without_written(result.text))),
             None,
             result.finish_reason.to_string(),
         )
@@ -911,7 +912,7 @@ async fn chat_completions_with_prepared(
             message: ChatMessage {
                 role: "assistant".into(),
                 content: message_content,
-                reasoning_content: result.reasoning_text,
+                reasoning_content: result.reasoning_text.map(without_written),
                 tool_calls: message_tool_calls,
                 tool_call_id: None,
                 name: None,
@@ -1104,8 +1105,8 @@ fn extract_tool_calls_from_text_with_wire_kinds(
                                     id,
                                     call_type: "function".to_string(),
                                     function: super::schema::ToolCallFunction {
-                                        name: parsed.name,
-                                        arguments: parsed.arguments_json,
+                                        name: without_written(parsed.name),
+                                        arguments: without_written(parsed.arguments_json),
                                     },
                                 });
                                 tc_index += 1;
@@ -1197,7 +1198,7 @@ fn extract_tool_calls_from_text_with_wire_kinds(
     }
 
     ExtractedToolCalls {
-        content,
+        content: without_written(content),
         tool_calls,
         constrained_parse_failure: parse_failure,
     }
@@ -1976,6 +1977,16 @@ where
     // after the standard render/tokenize/overflow pipeline so its
     // inputs are exactly the prompt tokens the engine sees.
     let span = frontend_timing.start();
+    // Before hf2q writes its own control tokens for the pictures.
+    let mut marked_messages = req.messages.clone();
+    let mut marked_tools = req.tools.clone();
+    if let Some(marker) = super::written_tokens::marker(engine.chat_encoding(), engine.tokenizer())
+        .map_err(tokenize_error)?
+    {
+        super::written_tokens::mark_request(
+            &marker, engine.chat_encoding(), &mut marked_messages, marked_tools.as_mut(),
+        );
+    }
     let (
         mut messages_for_render,
         vision_embeddings,
@@ -1985,7 +1996,7 @@ where
         vision_family,
         per_row_floats,
         qwen3vl_image_grids,
-    ) = prepare_vision_context(&req.messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
+    ) = prepare_vision_context(marked_messages, state.mmproj.as_ref(), engine, cancellation.clone()).await?;
     frontend_timing.record(FrontendSpan::Vision, span);
 
     // ADR-053: `--gcd` injects the GCD grammar into requests that do not
@@ -2053,7 +2064,7 @@ where
     // grammar enforcement (Decision #6) is now wired (T1.8 Option B).
     let req_tools: Option<&[super::schema::Tool]> = match &tool_choice {
         super::schema::ToolChoiceValue::None => None,
-        _ => req.tools.as_deref(),
+        _ => marked_tools.as_deref(),
     };
     // T1.8 Option B (ADR-005 Phase 2a, Wave 2 W-4): compile the per-model
     // tool-call wrapper grammar when tool_choice=required or
@@ -2261,16 +2272,10 @@ where
         )?;
         frontend_timing.record(FrontendSpan::StableRender, span);
         let span = frontend_timing.start();
-        let stable_encoding = match engine.tokenizer().encode(stable.as_str(), false) {
-            Ok(encoding) => encoding,
-            Err(error) => {
-                tracing::warn!(%error, "stable prompt boundary tokenization failed");
-                return Err(ApiError::internal_error().into_response());
-            }
-        };
+        let stable_tokens = tokenize_http_prompt(engine.tokenizer(), &stable)?;
+        let stable_tokens = stable_tokens.as_slice();
         frontend_timing.record(FrontendSpan::StableTokenize, span);
         let span = frontend_timing.start();
-        let stable_tokens = stable_encoding.get_ids();
         gemma_full_input_checkpoint = super::engine::gemma_full_input::request_tag(
             super::engine::gemma_full_input::enabled_for_engine(
                 matches!(
@@ -2504,7 +2509,7 @@ where
         )
         .into_response());
     }
-    let tool_argument_wire_kinds = match (engine.registration(), req_tools) {
+    let tool_argument_wire_kinds = match (engine.registration(), req_tools.and(req.tools.as_deref())) {
         (Some(registration), Some(tools)) if registration.family == "qwen35" => {
             match registry::qwen35_tool_argument_wire_kinds(tools) {
                 Ok(kinds) => Some(std::sync::Arc::new(kinds)),
@@ -3485,6 +3490,7 @@ fn render_http_tokens(
     )?;
     timing.record(FrontendSpan::Render, span);
     timing.set_rendered_bytes(rendered.len());
+    super::written_tokens::check_rendered(messages, tools, &rendered);
     let span = timing.start();
     let tokens = tokenize_http_prompt(engine.tokenizer(), &rendered)?;
     timing.record(FrontendSpan::Tokenize, span);
@@ -3496,13 +3502,12 @@ fn tokenize_http_prompt(
     tokenizer: &tokenizers::Tokenizer,
     rendered: &str,
 ) -> Result<Vec<u32>, Response> {
-    tokenizer
-        .encode(rendered, false)
-        .map(|encoding| encoding.get_ids().to_vec())
-        .map_err(|error| {
-            tracing::warn!(error = %error, "tokenization failed");
-            ApiError::internal_error().into_response()
-        })
+    crate::core::written_tokens::encode(tokenizer, rendered).map_err(tokenize_error)
+}
+
+fn tokenize_error(error: anyhow::Error) -> Response {
+    tracing::warn!(%error, "tokenization failed");
+    ApiError::internal_error().into_response()
 }
 
 /// Render the chat template or map the failure to the 400 an external
@@ -3706,7 +3711,7 @@ async fn apply_summarize(
     };
     let summary_text = match engine.generate(summary_prompt_tokens, params).await {
         Ok(result) => {
-            let text = result.text.trim().to_string();
+            let text = without_written(result.text).trim().to_string();
             if text.is_empty() {
                 tracing::warn!("summarize produced empty text; falling back to truncate_left");
                 let (initial_tokens, initial_n) = render_and_tokenize_for_overflow(
@@ -3747,6 +3752,12 @@ async fn apply_summarize(
 
     // Build the rewritten message list with the synthetic summary
     // inserted after the system prefix.
+    let mut summary_text = summary_text;
+    if let Some(marker) = super::written_tokens::marker(engine.chat_encoding(), engine.tokenizer())
+        .map_err(tokenize_error)?
+    {
+        marker.mark(&mut summary_text, &|_| false);
+    }
     let synthetic = build_synthetic_summary_message(&summary_text);
     let mut new_messages = split.system_prefix.clone();
     new_messages.push(synthetic);
@@ -4157,16 +4168,16 @@ type PreparedVisionContext = (
 );
 
 async fn prepare_vision_context(
-    messages: &[super::schema::ChatMessage],
+    messages: Vec<super::schema::ChatMessage>,
     mmproj: Option<&super::state::LoadedMmproj>,
     engine: &Engine,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::result::Result<PreparedVisionContext, Response> {
     if engine.info().arch_family == crate::serve::load_info::ArchFamily::Deepseek41
-        || !chat_messages_have_images(messages)
+        || !chat_messages_have_images(&messages)
     {
         return Ok((
-            messages.to_vec(),
+            messages,
             Vec::new(),
             Vec::new(),
             None,
@@ -4203,7 +4214,6 @@ async fn prepare_vision_context(
         .into_response());
     }
 
-    let messages = messages.to_vec();
     let worker_messages = messages.clone();
     let hidden_size = engine.hidden_size();
     let worker_cancellation = cancellation.clone();

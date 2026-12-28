@@ -152,15 +152,15 @@
 #      snapshots when they fit the configured byte budget.
 #
 # Usage:
-#   scripts/serve_gemma4_opencode.sh            # foreground (default)
-#   PORT=8086 scripts/serve_gemma4_opencode.sh  # override port
+#   MODEL=file.gguf scripts/serve_gemma4_opencode.sh            # foreground (default)
+#   MODEL=file.gguf PORT=8086 scripts/serve_gemma4_opencode.sh  # override port
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/hf2q_process_guard.sh"
 
-MODEL="${MODEL:-/opt/hf2q/models/gemma4/gemma4-ara-2pass-APEX-Q5_K_M.gguf}"
-MMPROJ="${MMPROJ:-/opt/hf2q/models/gemma4/mmproj-gemma4-f16.gguf}"
+[[ -n "${MODEL:-}" ]] || { echo "MODEL is not set: MODEL=/path/to/file.gguf scripts/serve_gemma4_opencode.sh" >&2; exit 3; }
+MMPROJ="${MMPROJ:-}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8081}"
 if [[ -n "${LCP_CAPACITY+set}" ]]; then
@@ -337,6 +337,10 @@ set -- \
     --kv-cache-budget "$KV_CACHE_BUDGET_BYTES"
 if [[ -f "$MMPROJ" ]]; then
     set -- "$@" --mmproj "$MMPROJ"
+elif [[ -n "$MMPROJ" ]]; then
+    echo "vision projector not found: $MMPROJ; starting without pictures" >&2
+else
+    echo "MMPROJ is not set; starting without pictures" >&2
 fi
 if [[ "$LCP_RESUME_BUDGET_SUPPORTED" == 1 ]]; then
     set -- "$@" --lcp-resume-budget "$LCP_RESUME_BUDGET"

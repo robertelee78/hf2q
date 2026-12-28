@@ -6,6 +6,8 @@ use super::sampler::GrammarCandidate;
 use super::sampler::Pos;
 use crate::serve::deepseek_encoding::DeepseekEncoding;
 
+/// Follows `</` in the closing tag of an argument.
+pub(super) const MARK: &str = "｜DSML｜";
 const RAW_41_NAME: &str = "hf2q_dsml_41_data_raw";
 const JSON_41_NAME: &str = "hf2q_dsml_41_json_raw";
 pub(crate) const RAW_NAME: &str = "hf2q_dsml_data_raw";
@@ -32,6 +34,8 @@ pub(super) struct Scan {
     encoding: Option<DeepseekEncoding>,
     prefix: u8,
     escaped: bool,
+    /// The vocabulary has [`MARK`] as one token.
+    pub(super) mark_is_token: bool,
 }
 impl Scan {
     pub(super) fn advance(self, ch: u32) -> Self {
@@ -39,7 +43,18 @@ impl Scan {
             encoding: self.encoding,
             prefix: self.next_prefix(ch).0,
             escaped: ch == u32::from('\\') && !self.escaped,
+            mark_is_token: self.mark_is_token,
         }
+    }
+    /// The next character of the closing tag, if a token has ended inside its
+    /// mark. A mark spelled by several tokens is text in the argument.
+    pub(super) fn written(self) -> Option<u32> {
+        let inside = 2 < self.prefix && usize::from(self.prefix) < 2 + MARK.len();
+        let close = self.encoding.filter(|_| self.mark_is_token && inside)?.tags().parameter_close;
+        close[self.prefix as usize..].chars().next().map(u32::from)
+    }
+    pub(super) fn as_text(self) -> Self {
+        Self { prefix: 0, ..self }
     }
     pub(super) fn through(self, chars: &[u32]) -> Self {
         chars.iter().fold(self, |s, &ch| s.advance(ch))
@@ -159,6 +174,9 @@ impl Guard {
             return false;
         }
         true
+    }
+    pub(super) fn is_data(&self, pos: Pos) -> bool {
+        self.rules.get(pos.rule_id as usize).is_some_and(|&kind| kind != 0)
     }
     /// The epsilon predicate belongs only to its generic RAW value branch.
     /// Literal enum/const branches never traverse it, even in mixed grammars.

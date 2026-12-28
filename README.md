@@ -597,8 +597,10 @@ metadata, hosted download selection, native conversion fallback, text
 load/warmup, projector load/warmup, and finally an authenticated ready
 endpoint. A compatible local structural hit explicitly says
 `no model download or full-file hash needed`.
-Spinners are used for work without real byte counters. Native-Xet payloads show
-completed/total bytes, percentage, measured transfer rate, and ETA. Non-TTY
+Spinners are used for work without real byte counters. Payloads show
+completed/total bytes, percentage, measured transfer rate, and ETA. GGUF files
+arrive over plain HTTPS ranges, and an interrupted download continues from the
+bytes on disk. Source weights for a conversion use Xet. Non-TTY
 output carries the same facts as bounded stable lines, without ANSI or a live
 dashboard. On Apple Silicon systems with at least 64 GiB unified memory, hf2q
 uses Xet's upstream high-performance preset unless the operator explicitly sets
@@ -756,29 +758,29 @@ never divides the advertised context by the slot count.
 Start the launcher for the model family you want to serve:
 
 ```bash
-# Gemma 4 (default port 8081)
-./scripts/serve_gemma4_opencode.sh
+# Gemma 4 (default port 8081; MMPROJ=<projector> adds pictures)
+MODEL=/path/to/gemma4.gguf ./scripts/serve_gemma4_opencode.sh
 
-# Qwen 3.6 (default port 8081)
-./scripts/serve_qwen36_opencode.sh
+# Qwen 3.6 (default port 8081; MMPROJ=<projector> adds pictures)
+MODEL=/path/to/qwen3.6.gguf ./scripts/serve_qwen36_opencode.sh
 
-# Qwen 3.8-27B multimodal (default port 8081)
-./scripts/serve_qwen38_opencode.sh
+# Qwen 3.8-27B multimodal (default port 8081). It also needs the projector:
+# <model>-mmproj.gguf beside the model, or MMPROJ=<projector>.
+MODEL=/path/to/qwen3.8.gguf ./scripts/serve_qwen38_opencode.sh
 
 # Opt into exact, cost-gated MTP/history speculation (off by default at
 # MAX_SLOTS>=4 since ADR-063 D1)
-QWEN38_SPECULATION=auto ./scripts/serve_qwen38_opencode.sh
+MODEL=/path/to/qwen3.8.gguf QWEN38_SPECULATION=auto \
+  ./scripts/serve_qwen38_opencode.sh
 
-# DeepSeek-V4 (default port 8081; run one large family at a time)
-./scripts/serve_deepseek4_opencode.sh
-
-# A different explicitly supported GGUF can be served without hf2q provenance:
+# DeepSeek-V4 (default port 8081; run one large family at a time). Any
+# supported GGUF works, whoever made it.
 MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
   ./scripts/serve_deepseek4_opencode.sh
 
 # DeepSeek-V4.1-Flash-1214: audited lossless split set.
 # Add CHECK_ONLY=1 to see the selected routes and budgets without loading.
-# On an Apple M5 with macOS 26, the launcher uses served execution and DSpark.
+# On an Apple M5 with macOS 26.2 or later, the launcher uses served execution and DSpark.
 # HF2Q_DEEPSEEK41_SPECULATION=off disables drafting only. An explicit
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
@@ -794,7 +796,7 @@ curl http://127.0.0.1:8081/v1/models
 ```
 
 Flash-1214 uses its fast graph, and drafts when a matching drafter is present,
-on any Apple M5 with macOS 26 or later. Startup says so on a chip hf2q has not
+on any Apple M5 with macOS 26.2 or later. Startup says so on a chip hf2q has not
 been tested on. Other Macs run the plain graph, which is slow: prompts take
 long and replies come one token at a time, and startup says so. It has not been
 tested on a real M1 to M4. Vision, GLP and `--kv-persist` keep drafting on;
@@ -1198,10 +1200,10 @@ prevents a launcher from accidentally selecting an older repository build:
 
 ```bash
 # Choose one launcher and leave it in the foreground.
-HF2Q_BIN="$PWD/target/release/hf2q" ./scripts/serve_qwen36_opencode.sh
-HF2Q_BIN="$PWD/target/release/hf2q" MMPROJ=/nonexistent \
-  ./scripts/serve_gemma4_opencode.sh
-HF2Q_BIN="$PWD/target/release/hf2q" ./scripts/serve_deepseek4_opencode.sh
+export HF2Q_BIN="$PWD/target/release/hf2q"
+MODEL=/path/to/qwen3.6.gguf ./scripts/serve_qwen36_opencode.sh
+MODEL=/path/to/gemma4.gguf ./scripts/serve_gemma4_opencode.sh
+MODEL=/path/to/deepseek-v4.gguf ./scripts/serve_deepseek4_opencode.sh
 ```
 
 In another terminal, verify readiness and run the matching four-agent gate:
@@ -1414,6 +1416,24 @@ instructions in our coding task with omp, on the NVFP4 file: the task asks for a
 fixed line at the end of every turn, and 29 of 30 agents never gave it; without
 `--glp` all 30 always did. With `--glp-alpha 0.125` 4 of 16 agents did everything as asked,
 with 0.06 it was 11 of 16. Bare `--glp` uses another, tested file.
+
+What GLP costs in speed on Inkling 2 Mini, NVFP4 file on an M5 Ultra: with the
+tested default, each writing step takes 2 to 3% longer, with and without the
+drafter and for four agents.
+
+| Milliseconds | without `--glp` | with the default |
+|---|---:|---:|
+| One agent, drafter on, per writing step, prompts up to 6,400 tokens | 19.0 | 19.4 |
+| The same, 77,000 to 79,000 tokens | 22.3 | 22.9 |
+| One agent, drafter off, per token, prompts up to 6,400 tokens | 10.4 | 10.6 |
+| The same, 77,000 to 79,000 tokens | 13.4 | 13.7 |
+| Four agents, between two pieces of text of one agent | 17.6 | 18.0 |
+
+A step with the drafter writes about three tokens; how many depends on the text.
+In this test one agent got 154 tokens per second with and without `--glp` on the
+short prompts, and 118 instead of 120 on the long ones. With Matt Suiche's file
+at 0.25 a step took about 27 ms in its longer answers at 78,000 to 79,000 tokens,
+instead of 22.4 to 22.8; we did not measure why.
 
 To see what is published for your model:
 

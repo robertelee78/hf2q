@@ -117,6 +117,27 @@ impl<'a> Encode<'a, '_> {
             && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra")
     }
 
+    /// The forms of the normalized rows that attention reads. Index and
+    /// compressor projections take F32, the packed Q-A and KV take BF16.
+    pub(super) fn attention_forms(&self, layer: usize) -> Result<(bool, bool)> {
+        use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
+        if !self.compact_attention() {
+            return Ok((true, false));
+        }
+        let mut packed = true;
+        for op in ["q_a", "kv"] {
+            let (weight, source) = self
+                .weights
+                .projection_ref(&format!("blk.{layer}.attn_{op}.weight"))?;
+            packed &= source == mlx_native::GgmlType::F32 && weight.buffer.dtype() == DType::BF16;
+        }
+        let produces = matches!(
+            self.cfg.layer_plans[layer],
+            LayerPlan::Flash1017 { attention: Some(plan), .. } if plan.index == Source::Produce
+        );
+        Ok((produces || !packed, packed))
+    }
+
     pub(super) fn attention_phases(&self, layer: usize) -> &'a MlxBuffer {
         if self.cfg.layer_plans[layer].ratio() != 0 {
             &self.rotary.compressed
@@ -168,17 +189,18 @@ impl<'a> Encode<'a, '_> {
     pub(super) fn attention(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        mut input: linear::ProjectionInput<'_>,
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
         flash: bool,
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
+        let x = input.source();
         let phases = self.attention_phases(layer);
         let heads = match self.packed_heads(layer, x, phases)? {
             Some(heads) => heads,
             None => {
-                let (qr, q, window) = self.query_window(layer, x, phases)?;
+                let (qr, q, window) = self.query_window(layer, &mut input, phases)?;
                 QueryWindow {
                     qr,
                     q,
@@ -519,13 +541,12 @@ impl<'a> Encode<'a, '_> {
     pub(super) fn query_window(
         &mut self,
         layer: usize,
-        x: &MlxBuffer,
+        input: &mut linear::ProjectionInput<'_>,
         phases: &MlxBuffer,
     ) -> Result<(MlxBuffer, MlxBuffer, MlxBuffer)> {
-        let mut input = linear::ProjectionInput::new(x);
-        let (qr, q) = self.project_query(layer, &mut input)?;
+        let (qr, q) = self.project_query(layer, input)?;
         let q = self.rotate_query(&q, phases)?;
-        let window = self.window(layer, &mut input, phases)?;
+        let window = self.window(layer, input, phases)?;
         Ok((qr, q, window))
     }
 

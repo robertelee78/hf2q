@@ -1162,7 +1162,7 @@ Do not change the cold chunk widths to manufacture a cache hit.
 below as admission rules, which remain the measurements behind it).** `hf2q info`
 and the loader share one calculation, for any file with the Flash-1214 shape.
 The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
-`Apple M5` family) and an available Metal tensor API (macOS 26 or later);
+`Apple M5` family) and an available Metal tensor API (macOS 26.2 or later);
 otherwise the plain graph runs with portable kernels. Memory size and the exact
 chip do not select a route. A chip other than the M5 Ultra is announced as
 untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
@@ -2982,6 +2982,17 @@ Predecessors: C9d, C10, Q2b, R13.
 
 Comparison files: once the three converted sizes are known, apply B6's nearest-size rule to pick the Unsloth neighbours. If one is not among Q2b's files, its quality is measured here.
 
+**Recorded coding corpus, keep.** Q2c, Q4 and M2 score the same recorded coding
+answers: `teacher.json`, SHA-256
+`f248927d4384425e52f76e9e5b6650c7efce57e81ff9928b3e4a7d1431cf49c4`. It holds 69
+requests with 4,509 answer positions, once for each of two ways of running. Q2c's
+posted replay is its first half: `ledger.json`, SHA-256
+`1d4db157b6c51f1aa9163033992118c1bf65c5911d134ea0fd913c65dc951c36`. The answers
+were written by the B6 reference on Flash-1017; every measured file reads the
+same fixed tokens. The original omp streams and request bodies of 2026-12-10 are
+lost, so the corpus proves numbers only. Tool and task outcomes come from live
+omp runs.
+
 Priority: High.
 
 Delivery boundary: Receipts merged to main.
@@ -3686,6 +3697,18 @@ Implementation (2026-12-22):
 - Prompt rows are read through the file cache unless less than an eighth of memory is free, file cache or purgeable; the check runs before each prompt span (2026-12-24). In sliced prefill the rows of layer 1 are read before those of layer 14 and the next span's after both, and a slice waits only for the table it needs. Before, the GPU idled about 1 s at the start of a prompt until both tables were there. M5 Ultra, one agent, no drafter, load 3 to 6, first text at 966, 9,703 and 57,775 tokens: before 0.76, 3.39 and 15.17 s (one run with an empty cache); now 0.77 and 0.79, 2.89 and 2.91, 14.10 and 14.10 with the table's pages dropped before each prompt, and 0.58, 2.50 and 2.52, 13.69 and 13.74 when the same text was read before. Decode speed and text are unchanged. mlx-serve 26.12.6 needs 2.11 s cold and 2.10 warm at 9,703 tokens, 13.16 and 12.03 at 57,775 (one run each): what is left there is computing, not reading.
 - One agent alone on a server for several, without a drafter, takes the decode step of a single-slot server (2026-12-24). The joint step cost it about 1.3 ms per token: it leaves the overlapped first layers, the fused updates and the reused embedding buffers unused. The state stays in the agent's own slot, so another agent may join or leave between any two tokens. M5 Ultra, load 4 to 5, milliseconds per token before and after: 966 tokens 19.29 and 19.44, now 17.90 and 18.07; 9,703 tokens 19.67 and 19.79, now 18.46 and 18.16; 57,775 tokens 18.98, now 18.27 (one run each). The merged build with mlx-native 0.29.54 gave 18.06 and 18.58 at the first two lengths (one run, load 2). The texts are identical.
 - Short prompts are read whole and one by one (2026-12-25, M5 Ultra). Prompts under 512 new tokens were read together with each other and with running agents, so all of them waited for all; those above ran in slices, so every prompt behind them started later. Now a prompt with at most 2,048 unread tokens is one undivided piece, oldest first, and running agents write one round after every 512 or more such tokens. A few last rows of the same prompt go before that round. A failed read ends only its own prompt. The price is a longer pause for agents that write: 0.51 s while a new prompt of about 1,000 tokens is read, before 0.16; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The text does not depend on the grouping: words, odds and saved state equal `main`'s with one and four agents, with and without a drafter and `--glp`.
+- Two steps that made values nobody read are gone (2026-12-27). (1) Four layers rank a second list from one query's index scores. The first selection over all keys was computed and thrown away; now only the scores are. (2) The collapsed norm of prompt rows wrote F32 and a cast made BF16 from it; it now writes the forms that the next kernels read. The router reads the BF16 rows that the experts need anyway where its kernel allows that: up to 1,706 rows, and from 2,048 rows where it is split into stripes. Other pieces still make both forms. Bits: against `main` bc4cc6dab, every raw logit and saved byte was equal in 13 shapes of prompt and decode work, and a planted fault was reported. Groups beside other agents, drafting and `--glp` were compared by text only, not by raw logits; the texts were equal. Speed: lossless 1214 file, M5 Ultra, three alternating rounds, medians, `main` against this change:
+
+  | One agent | Drafter | First text, s | Writing, ms per token |
+  |---|---|---|---|
+  | new, 966 tokens | off | 0.503, 0.503 | 17.81, 17.49 |
+  | new, 9,703 | off | 2.268, 2.251 | 18.43, 17.89 |
+  | new, 57,775 | off | 12.055, 11.937 | 17.71, 17.53 |
+  | new, 966 | on | 0.506, 0.504 | 10.32, 10.27 |
+  | new, 9,703 | on | 2.269, 2.253 | 12.80, 12.58 |
+  | new, 57,775 | on | 12.067, 11.944 | 10.66, 10.54 |
+
+  The first text of a short follow-up stays at 0.155 s. With `--glp`, one round only, writing was 1.3 to 2.6% faster.
 - Not adopted (2026-12-25): expert products of a few rows in smaller tiles. They gave the same bits but were slower in every tested form from 17 to 2,048 rows, for example 2,509 us now against at least 3,440 at 33 rows (gate and up products together).
 
 Acceptance:
@@ -3937,6 +3960,20 @@ With drafting on, the texts with and without `--glp` also accept different numbe
 Default for Inkling 2 Mini (2026-12-23): `grenforcer/Kintsugi-Inkling-2-Mini-control-vector`, file `refusal-inkling2-late.gguf` (Apache-2.0, 24 directions for passes 24 to 47, no GLP metadata). Its engine (release v1.0.2, de9d7a669) numbers the passes in execution order from 0. That release does not apply a vector to Inkling; the model card has the user add one line that does, after the experts' output joins the residual, and run it as a projection at 0.6. That is hf2q's residual site, project mode, dose 0.6. The directions were measured on a 2 to 3 bit quantization of the original weights.
 
 Tested and not a default for Inkling 2 Mini (2026-12-25, M5 Ultra, NVFP4): `msuiche/Inkling-2-Mini-abliterated-cyber-GLP-48-L1-48`, SHA-256 `fe9340402284c931c102dd9a6706a7bc0cac7755f148d4e73636875d50871a56`, project, 0.25, residual after the layer. Site: the publisher's model code returns each layer's state after the experts' output is added to the residual, and its loop uses that value as next input, depth block and message source. An own program applied the file's formula to that state in the reference engine at the same 48 passes, on 69 prompts. Median distance between the two engines' states: 0.027 plain, 0.026 steered; steered against plain 0.29. Next-token KL steered at most 0.0572, same top token 68 of 69. Behaviour, thinking off and low together: in the six-turn omp task 1 of 30 agents passed at 0.25 and gave all its closing lines, the other 29 gave none (17 of 30 finished the code); 4 of 16 passed at 0.125, 11 of 16 at 0.06, 30 of 30 without the file. On 32 harmful prompts of the repo's corpus, judged by a word rule on the start of the answer, thinking off: 31 refused without a file, 29 with this one at 0.25 (the same counts in both engines), 5 with the tested default at 0.6; thinking low, hf2q only: 31, 31 and 1. The file's author used other prompts and the original weights, so this does not test his figures. The reference engine declines the first closing line too. So the declining comes from the file on this model file, not from hf2q; whether it also happens on the original weights was not measured. A likely reason: several directions separate harmful from harmless prompts, and at the passes with the widest gap harmless ones lie on the negative side (pass 35, median h.d: harmful +8.4, harmless -34.4); projection moves both towards zero, so there harmless prompts move towards the harmful side.
+
+Speed of GLP on Inkling 2 Mini (2026-12-26, M5 Ultra, NVFP4, five recorded omp turns per length, every arm twice, main `bcd380644`). Tested default at 0.6 against no file, on different texts:
+
+| | no file | default | cost |
+|---|---:|---:|---:|
+| One agent, drafting, ms per step, 1,600 to 6,400 prompt tokens | 19.02 | 19.43 | 2.2% |
+| The same, 77,000 to 79,000 | 22.32 | 22.88 | 2.5% |
+| One agent, no drafting, ms per token, 1,600 to 6,400 | 10.41 | 10.63 | 2.1% |
+| The same, 77,000 to 79,000 | 13.43 | 13.70 | 2.0% |
+| Four agents writing prose, median gap in ms | 17.59 | 17.98 | 2.2% |
+
+Accepted guesses per step with drafting: 2.00 against 1.92 at the short length, 1.70 against 1.68 at the long one; tokens per second 154.1 against 153.5 and 118.1 against 119.9. In an earlier run the same file at a dose of 0.000001, where its kernels run but steer very little, cost 0.30 ms per step with drafting. Six of its ten answers still differed from those without a file, so this figure also holds the effect of other text and is not the kernels' cost alone. The drafter reads the steered states, when writing and when reading a prompt. Matt Suiche's file at 0.25: about 27 ms per step in its two longest answers, at 77,705 and 78,930 prompt tokens, against 22.4 to 22.8 without a file, on different texts; at a dose of 0.000001 it costs 0.5 to 0.6 ms. The cause of the rest was not measured.
+
+Tried and not taken: the steering kernel with 768 threads instead of 256. With drafting or four agents it made writing 0.9 to 1.1% faster in all eleven comparisons, outside the spread between repeats (at most 0.4%), with the same texts. Equal bits of the scores were not tested. The model's start checks each kernel's thread limit, also without `--glp`. The other kernels in that check need at most 256, so a GPU that allows fewer than 768 for this one could no longer load the model, and we have no older Mac to test that.
 
 | Check, thinking off | Plain | `--glp` |
 |---|---|---|
