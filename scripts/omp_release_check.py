@@ -111,6 +111,10 @@ class Server:
             raise SystemExit(f'stuck while {doing}: nothing happened for {STUCK} seconds')
 
 
+# What docs/getting-started.md sets in config.yml: omp then leaves older tool results as they are.
+OMP_CONFIG = {'compaction': {'supersedeReads': False, 'dropUseless': False}}
+
+
 def omp_settings(port):
     """The provider that docs/getting-started.md tells the user to add to models.yml."""
     return {'providers': {'hf2q': {
@@ -137,6 +141,7 @@ class Agent:
     def open(self, server, *options):
         self.server, self.lines = server, queue.Queue()
         (self.root / 'agent/models.yml').write_text(json.dumps(omp_settings(server.port)))
+        (self.root / 'agent/config.yml').write_text(json.dumps(OMP_CONFIG))
         self.box = ['/usr/bin/sandbox-exec', '-p', sandbox_policy(self.root, self.omp, self.env, server.port)]
         self.process = subprocess.Popen(
             [*self.box, str(self.omp), '--mode', 'rpc', '--no-ui', '--auto-approve', '--model', 'hf2q/' + server.model['id'],
