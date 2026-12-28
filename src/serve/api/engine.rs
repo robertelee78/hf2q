@@ -939,7 +939,8 @@ pub enum EngineMode {
 }
 
 impl Default for EngineMode {
-    /// ADR-040 §3.6 — `SerialFifo` is the production default. This preserves
+    /// ADR-040 §3.6 — the default of this type, not of `hf2q serve`, which
+    /// selects `SlotAware` with four slots unless told otherwise. This preserves
     /// the ADR-005 Phase 2 contract byte-for-byte until Phase E1's measured
     /// cutover gate fires.
     fn default() -> Self {
@@ -12326,7 +12327,9 @@ pub(crate) fn serial_prompt_limit_message(prompt_tokens: usize, limit: usize) ->
         "The prompt has {prompt_tokens} tokens, but this server runs the fifo-serial \
          scheduler, which prefills at most {limit} tokens per request. Restart \
          `hf2q serve` with `--scheduler inflight-batched` (the default) to serve \
-         longer prompts."
+         longer prompts. If its config.toml records fifo_serial, the server \
+         printed at its start which file that is and which `hf2q setup` \
+         command changes it."
     )
 }
 

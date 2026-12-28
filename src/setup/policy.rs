@@ -33,7 +33,28 @@ pub(super) fn resolve_preferences<R: BufRead, W: Write>(
     let mut selected = current
         .cloned()
         .unwrap_or(OperatorConfigV2::guide_defaults()?);
+    let serial = selected.serve.scheduler == ConfiguredScheduler::FifoSerial;
     apply_explicit(args, &mut selected);
+
+    // Setup used to ask whether to serve long prompts, and recorded
+    // `fifo_serial` for "no". The file does not tell that answer from a choice
+    // by name, so this says what it changes.
+    if serial && args.serve_scheduler.is_none() {
+        writeln!(
+            output,
+            "Your config.toml records the fifo_serial scheduler. It serves one request at a time,\n\
+             and Qwen 3.x and Gemma 4 refuse long prompts with it. Setup changes it to\n\
+             inflight_batched. To keep it, run setup with --serve-scheduler fifo-serial."
+        )?;
+        selected.serve.scheduler = ConfiguredScheduler::InflightBatched;
+    }
+    // The one slot belonged to the serial scheduler.
+    if serial
+        && args.serve_max_slots.is_none()
+        && selected.serve.scheduler == ConfiguredScheduler::InflightBatched
+    {
+        selected.serve.max_slots = super::GUIDE_MAX_SLOTS;
+    }
 
     if !interactive || args.accept_defaults {
         return Ok(PreferenceResolution::Selected(OperatorConfigV2::new(
@@ -54,32 +75,6 @@ pub(super) fn resolve_preferences<R: BufRead, W: Write>(
         };
         if !answer.is_empty() {
             selected.convert.quant = answer;
-        }
-    }
-
-    if args.serve_scheduler.is_none() {
-        write!(
-            output,
-            "Optimize serving for long agent and tool-use prompts? {} ",
-            if selected.serve.scheduler == ConfiguredScheduler::InflightBatched {
-                "[Y/n]"
-            } else {
-                "[y/N]"
-            }
-        )?;
-        output.flush()?;
-        let Some(answer) = read_prompt_line(input)? else {
-            return Ok(PreferenceResolution::Cancelled);
-        };
-        selected.serve.scheduler = match yes_no(
-            &answer,
-            selected.serve.scheduler == ConfiguredScheduler::InflightBatched,
-        )? {
-            true => ConfiguredScheduler::InflightBatched,
-            false => ConfiguredScheduler::FifoSerial,
-        };
-        if selected.serve.scheduler == ConfiguredScheduler::FifoSerial {
-            selected.serve.max_slots = 1;
         }
     }
 
