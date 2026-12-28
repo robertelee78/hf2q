@@ -70,6 +70,8 @@ pub(super) struct Block {
     matrices: HashMap<&'static str, Lin>,
     /// Gate, up and down; none in the output head.
     pub experts: Option<[Bank; 3]>,
+    /// How many of them each token uses.
+    pub used: usize,
 }
 
 impl Block {
@@ -389,9 +391,11 @@ impl Source {
                             ])
                         })
                         .transpose()?,
+                    used: part.used,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let used = blocks.iter().map(|b| b.used).max().context("no Qwen4 blocks")?;
         let draft = self.files.draft().is_some().then(|| blocks.pop()).flatten();
         let head = blocks.pop().context("missing Qwen4 output head")?;
         let extra = self.sketch_bytes()?;
@@ -404,8 +408,8 @@ impl Source {
         let embedding = layout::embedding(&self.files)?;
         Ok(Graph {
             gpu: Gpu::new(device),
-            scratch: Scratch::default(),
-            beside: Scratch::default(),
+            scratch: Scratch::new(used),
+            beside: Scratch::new(used),
             open: None,
             parts: false,
             descriptor: self.descriptor.clone(),

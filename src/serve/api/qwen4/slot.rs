@@ -290,7 +290,10 @@ impl Conversations {
                 conversation: [0; 32],
                 generation: 0,
                 model_set: model.model_set,
-                profile: Sha256::digest(b"qwen4exp").into(),
+                profile: match model.used {
+                    8 => Sha256::digest(b"qwen4exp").into(),
+                    n => Sha256::digest(format!("qwen4exp.{n}-experts")).into(),
+                },
                 tokenizer: model.token_map,
                 encoding: Sha256::digest(b"qwen4exp.e1.original-bpe").into(),
                 media: None,

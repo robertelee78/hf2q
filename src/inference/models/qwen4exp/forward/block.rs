@@ -1,5 +1,6 @@
 //! One decoder block over the packed rows of all lanes. Only the branches
 //! with a history look at a lane's own span; everything else is per row.
+use super::super::layout::{EXPERTS, SLOTS};
 use super::gpu::{Pass, Size, SMALL};
 use super::load::Block;
 use super::*;
@@ -58,6 +59,8 @@ pub(super) struct Scratch {
     /// Most rows of one window that memory was reserved for.
     pub most: usize,
     rows: usize,
+    /// Most experts that a token uses in one block.
+    used: usize,
     pub b: HashMap<&'static str, B>,
     /// Per DeltaNet layer: inputs of the recurrence and convolution tails,
     /// for windows of at most SMALL rows.
@@ -100,8 +103,6 @@ const PLANES: &[(&str, DType, usize)] = &[
     // For the target rows and for the draft rows of a window.
     ("phase", BF16, 2 * 128),
     ("router", F32, 257),
-    ("ids", U32, 8),
-    ("weights", F32, 8),
     ("shared", F32, 1024),
     ("active", F32, 512),
     ("base", F32, 2048),
@@ -119,6 +120,10 @@ const PLANES: &[(&str, DType, usize)] = &[
 ];
 
 impl Scratch {
+    pub fn new(used: usize) -> Self {
+        Self { used, ..Self::default() }
+    }
+
     fn plane(device: &MlxDevice, ty: DType, n: usize) -> Result<B> {
         Ok(device.alloc_buffer(n * ty.size_of(), ty, vec![n])?)
     }
@@ -137,6 +142,17 @@ impl Scratch {
         if self.rows < rows {
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
+            }
+            let places = self.used.next_multiple_of(SLOTS);
+            self.b.insert("ids", Self::plane(device, U32, rows * places)?);
+            self.b.insert("weights", Self::plane(device, F32, rows * places)?);
+            // For the flags of experts that only fill a group.
+            self.b.insert("spare", Self::plane(device, U32, rows)?);
+            if places > SLOTS {
+                // In place of "router": the shared expert's gate is open.
+                let mut open = Self::plane(device, F32, rows * 257)?;
+                open.as_logical_mut_slice::<f32>()?.fill(100.0);
+                self.b.insert("open", open);
             }
             self.b.insert("tiles", Self::plane(device, U32, (rows / 4 + 5) * TILE)?);
             self.raw = (0..=QSA)
@@ -914,7 +930,7 @@ impl Run<'_, '_, '_> {
         // Nothing else needs this plane until the next layer.
         let halves = b("wide");
         let router = w.get("router")?;
-        let whole = router.rows == super::super::layout::EXPERTS + 1;
+        let whole = router.rows == EXPERTS + 1;
         let logits = b(if whole { "router" } else { "wide" });
         let down_shared = w.get("ffn_down_shexp.weight")?;
         // A wider one takes planes of the mixer, which is done.
@@ -923,7 +939,14 @@ impl Run<'_, '_, '_> {
         self.from_mixed(router, logits)?;
         self.from_mixed(w.get("ffn_gate_up_shexp.weight")?, shared)?;
         self.pass.barrier();
-        if whole {
+        if w.used != SLOTS {
+            self.pass.run(
+                "q4_route_used",
+                [rows, router.rows - 1, w.used, 0],
+                &[(1, logits, 0), (2, b("ids"), 0), (3, b("weights"), 0), (4, b("router"), 0)],
+                Size::Threads(rows * 32, 1, 32),
+            )?;
+        } else if whole {
             self.pass.run(
                 "q4_route",
                 [rows, 0, 0, 0],
@@ -962,80 +985,99 @@ impl Run<'_, '_, '_> {
             _ => None,
         };
         let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
-        if tiles {
-            let bufs = [b("halves"), b("ids"), halves, b("broken")];
-            self.pass.gate_up_tiles([gate, up], bufs, rows)?;
-        } else if let Some(name) = joined {
-            self.pass.run(
-                name,
-                [rows, gate.stride, 0, 0],
-                &[
-                    (1, &gate.data, 0),
-                    (2, &up.data, 0),
-                    (3, b("mixed"), 0),
-                    (4, b("ids"), 0),
-                    (5, b("gate"), 0),
-                ],
-                Size::Groups(256, rows * 8, 64),
-            )?;
-        } else {
-            let (act, to) = if half {
-                let products = [(gate, b("gate")), (up, b("lift"))];
-                // One call runs them side by side.
-                let calls = if gate.ty == up.ty && gate.stride == up.stride { 2 } else { 1 };
-                for (i, products) in products.chunks(calls).enumerate() {
-                    self.pass.experts_half(products, b("halves"), b("ids"), rows, [false, i != 0])?;
-                }
-                ("q4_swiglu_experts", halves)
+        for group in 0..w.used.div_ceil(SLOTS) {
+            let (at, n) = (group * rows * SLOTS, rows * SLOTS);
+            let [ids, weights] = [b("ids"), b("weights")].map(|p| p.slice_view(4 * at as u64, n));
+            // Later groups add to the sum so far instead of the shared expert.
+            let [shared, open] = if group == 0 { ["base", "router"] } else { ["branch", "open"] }.map(b);
+            let filled = w.used - group * SLOTS;
+            let flags = b(if filled < SLOTS { "spare" } else { "broken" });
+            if group > 0 {
+                self.pass.barrier();
+            }
+            if tiles {
+                let bufs = [b("halves"), &ids, halves, flags];
+                self.pass.gate_up_tiles([gate, up], bufs, rows)?;
+            } else if let Some(name) = joined {
+                self.pass.run(
+                    name,
+                    [rows, gate.stride, 0, 0],
+                    &[
+                        (1, &gate.data, 0),
+                        (2, &up.data, 0),
+                        (3, b("mixed"), 0),
+                        (4, &ids, 0),
+                        (5, b("gate"), 0),
+                    ],
+                    Size::Groups(256, rows * 8, 64),
+                )?;
             } else {
-                self.pass.gate_up([gate, up], b("mixed"), b("ids"), [b("gate"), b("lift")], rows)?;
-                ("q4_swiglu", b("gate"))
-            };
+                let (act, to) = if half {
+                    let products = [(gate, b("gate")), (up, b("lift"))];
+                    // One call runs them side by side.
+                    let calls = if gate.ty == up.ty && gate.stride == up.stride { 2 } else { 1 };
+                    for (i, products) in products.chunks(calls).enumerate() {
+                        self.pass.experts_half(products, b("halves"), &ids, rows, [false, i != 0])?;
+                    }
+                    ("q4_swiglu_experts", halves)
+                } else {
+                    self.pass.gate_up([gate, up], b("mixed"), &ids, [b("gate"), b("lift")], rows)?;
+                    ("q4_swiglu", b("gate"))
+                };
+                self.pass.barrier();
+                self.pass.run(
+                    act,
+                    [rows, 512, 0, 512],
+                    &[(1, b("gate"), 0), (2, b("lift"), 0), (3, to, 0), (4, flags, 0)],
+                    Size::Threads(512, rows * 8, 256),
+                )?;
+            }
+            if filled < SLOTS {
+                self.pass.barrier();
+                let (plane, width) = if half { (halves, 512) } else { (b("gate"), 1024) };
+                let size = Size::Threads(width, rows * SLOTS, 256);
+                self.pass.run("q4_clear", [rows, filled, width, half as usize], &[(1, plane, 0), (2, b("broken"), 0)], size)?;
+            }
+            self.pass.barrier();
+            if let Some(name) = sum {
+                self.pass.run(
+                    name,
+                    [rows, down.stride, 0, 0],
+                    &[
+                        (1, &down.data, 0),
+                        (2, b("gate"), 0),
+                        (3, &ids, 0),
+                        (4, &weights, 0),
+                        (5, shared, 0),
+                        (6, open, 0),
+                        (7, b("branch"), 0),
+                    ],
+                    Size::Groups(1024, rows, 64),
+                )?;
+                continue;
+            }
+            if tiles {
+                self.pass.down_tiles(down, halves, b("routed"), rows)?;
+            } else if half {
+                self.pass.experts_half(&[(down, b("routed"))], halves, &ids, rows, [true; 2])?;
+            } else {
+                self.pass.experts(down, b("gate"), &ids, b("routed"), rows, true, blocks(gate) && blocks(down))?;
+            }
             self.pass.barrier();
             self.pass.run(
-                act,
-                [rows, 512, 0, 512],
-                &[(1, b("gate"), 0), (2, b("lift"), 0), (3, to, 0), (4, b("broken"), 0)],
-                Size::Threads(512, rows * 8, 256),
+                "q4_sum",
+                [rows, 0, 0, 0],
+                &[
+                    (1, b("routed"), 0),
+                    (2, &weights, 0),
+                    (3, shared, 0),
+                    (4, open, 0),
+                    (5, b("branch"), 0),
+                ],
+                Size::Threads(2048, rows, 256),
             )?;
         }
-        self.pass.barrier();
-        if let Some(name) = sum {
-            return self.pass.run(
-                name,
-                [rows, down.stride, 0, 0],
-                &[
-                    (1, &down.data, 0),
-                    (2, b("gate"), 0),
-                    (3, b("ids"), 0),
-                    (4, b("weights"), 0),
-                    (5, b("base"), 0),
-                    (6, b("router"), 0),
-                    (7, b("branch"), 0),
-                ],
-                Size::Groups(1024, rows, 64),
-            );
-        }
-        if tiles {
-            self.pass.down_tiles(down, halves, b("routed"), rows)?;
-        } else if half {
-            self.pass.experts_half(&[(down, b("routed"))], halves, b("ids"), rows, [true; 2])?;
-        } else {
-            self.pass.experts(down, b("gate"), b("ids"), b("routed"), rows, true, blocks(gate) && blocks(down))?;
-        }
-        self.pass.barrier();
-        self.pass.run(
-            "q4_sum",
-            [rows, 0, 0, 0],
-            &[
-                (1, b("routed"), 0),
-                (2, b("weights"), 0),
-                (3, b("base"), 0),
-                (4, b("router"), 0),
-                (5, b("branch"), 0),
-            ],
-            Size::Threads(2048, rows, 256),
-        )
+        Ok(())
     }
 
     /// Add the n-gram rows in "ngram" to the settled streams.

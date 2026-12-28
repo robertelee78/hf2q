@@ -10,7 +10,7 @@
 //! converter keeps the parts when a source cannot be joined.
 use super::files::{Files, Gguf, Stored};
 use crate::input::config_parser::qwen4::{self, Layer, LAYERS, PLE_LAYER};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 
 pub(super) const OUTER_NORM: &str = "hc_attn_norm.weight";
 pub(super) const VOCAB: usize = crate::core::qwen4_encoding::VOCAB as usize;
@@ -181,6 +181,27 @@ pub(super) struct ExpertBank {
 
 /// The most experts of a layer that the kernels take.
 pub(super) const EXPERTS: usize = 256;
+/// How many of them one token can use. With one there is no usable answer to
+/// compare with llama.cpp's. The kernels take groups of `SLOTS`.
+const USED: std::ops::RangeInclusive<u64> = 2..=64;
+pub(super) const SLOTS: usize = 8;
+
+/// How many experts each token uses.
+pub(super) fn used(file: &Gguf) -> Result<usize> {
+    let key = "qwen4exp.expert_used_count";
+    let used = match file.integer(key) {
+        None if file.metadata(key).is_some() => bail!("{key} must be a whole number"),
+        used => used.unwrap_or(SLOTS as u64),
+    };
+    ensure!(
+        USED.contains(&used),
+        "hf2q implements Qwen4 with {} to {} experts per token, but this file has {used}",
+        USED.start(),
+        USED.end()
+    );
+    Ok(used as usize)
+}
+
 /// The widest shared expert that the planes have room for.
 const SHARED: usize = 2048;
 
@@ -234,12 +255,19 @@ pub(super) struct Parts<'a> {
     pub file: &'a Gguf,
     pub matrices: Vec<Matrix>,
     pub experts: Option<[ExpertBank; 3]>,
+    /// How many of them each token uses.
+    pub used: usize,
 }
 
 fn layer(file: &Gguf, index: usize) -> Result<Parts<'_>> {
     let prefix = format!("blk.{index}.");
     let table = index != PLE_LAYER || file.has_table();
     let (count, shared) = sizes(file, &prefix)?;
+    let used = used(file)?;
+    ensure!(
+        used.next_multiple_of(SLOTS) <= count,
+        "{prefix}: hf2q cannot use {used} of {count} experts per token"
+    );
     Ok(Parts {
         file,
         matrices: block(index, count, shared)
@@ -248,6 +276,7 @@ fn layer(file: &Gguf, index: usize) -> Result<Parts<'_>> {
             .map(|r| Matrix::bind(file, &prefix, r))
             .collect::<Result<_>>()?,
         experts: Some(experts(file, &prefix, count)?),
+        used,
     })
 }
 
@@ -266,6 +295,7 @@ fn head(file: &Gguf) -> Result<Parts<'_>> {
         .map(|r| Matrix::bind(file, "", r))
         .collect::<Result<_>>()?,
         experts: None,
+        used: SLOTS,
     })
 }
 
