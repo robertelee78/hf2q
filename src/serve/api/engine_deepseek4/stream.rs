@@ -14,6 +14,7 @@ use crate::serve::api::registry::{
     self, ModelRegistration, ReasoningSplitter, SplitSlot, ToolCallEvent, ToolCallSplitter,
 };
 use crate::serve::api::sse::{DeltaKind, GenerationEvent, StreamStats};
+use crate::serve::api::token_text::without_written;
 
 use super::live_calls::{LiveCalls, Piece};
 use super::progress::RequestProgress;
@@ -159,7 +160,8 @@ fn emit_tool_block(
     first_visible_at: &mut Option<Duration>,
 ) -> Result<bool> {
     let calls = registry::parse_tool_call_bodies(registration, &body.text).with_context(|| {
-        format!("parse DeepSeek-V4 DSML tool call block: body={:?}", body.text)
+        let body = without_written(body.text.clone());
+        format!("parse DeepSeek-V4 DSML tool call block: body={body:?}")
     })?;
     if let Some(live) = body.live.as_ref() {
         anyhow::ensure!(
@@ -546,7 +548,7 @@ pub(in crate::serve::api) fn generate_stream(
         let mut finish_reason = "length";
 
         let tokenizer = loaded.tokenizer.clone();
-        let mut decoder = tokenizer.decode_stream(false);
+        let mut decoder = crate::serve::api::token_text::TokenTextDecoder::default();
         for step in 0..max_tokens {
             if events.is_closed() {
                 anyhow::bail!("DeepSeek-V4 SSE client disconnected");
@@ -570,10 +572,8 @@ pub(in crate::serve::api) fn generate_stream(
             }
             generated.push(token);
             let mut stopped = false;
-            if let Some(fragment) = decoder
-                .step(token)
-                .map_err(|error| anyhow::anyhow!("decode DeepSeek-V4 token {token}: {error}"))?
-            {
+            let fragment = decoder.push(&tokenizer, token);
+            if !fragment.is_empty() {
                 decoded_running.push_str(&fragment);
                 let (visible, hit) = crate::serve::api::token_text::visible_until_stop(
                     &mut decoded_running,

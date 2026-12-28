@@ -518,15 +518,16 @@ pub fn effective_repetition_penalty(params: &SamplingParams) -> f64 {
 /// tool grammars wake on the tool-open marker. Required calls (except Gemma's)
 /// and structured responses whose prompt already opened reasoning wake on the reasoning-close
 /// marker, so hidden reasoning remains unconstrained and only the semantic
-/// answer is matched. The runtime scans token bytes itself, including markers
-/// split across tokens and marker-plus-body tokens.
+/// answer is matched. The runtime scans token bytes itself, including
+/// marker-plus-body tokens, and markers split across tokens if the vocabulary
+/// has no token for them.
 pub(super) fn arm_lazy_tool_grammar(
     runtime: &mut super::grammar::GrammarRuntime,
-    kind: GrammarKind,
+    params: &SamplingParams,
     registration: Option<&super::registry::ModelRegistration>,
-    reasoning_forced_open: bool,
 ) {
-    let marker = match kind {
+    let reasoning_forced_open = params.reasoning_forced_open;
+    let marker = match params.grammar_kind {
         GrammarKind::ResponseFormat if reasoning_forced_open => {
             registration.and_then(|registration| registration.reasoning_close)
         }
@@ -540,10 +541,18 @@ pub(super) fn arm_lazy_tool_grammar(
         {
             registration.and_then(|registration| registration.reasoning_close)
         }
-        GrammarKind::ResponseFormat | GrammarKind::ToolCallBodyRequired => return,
+        GrammarKind::ResponseFormat | GrammarKind::ToolCallBodyRequired => {
+            if let Some(table) = params.token_bytes.as_ref() {
+                runtime.match_marks_to_vocabulary(table);
+            }
+            return;
+        }
     };
     if let Some(marker) = marker {
         runtime.set_lazy_trigger(marker.as_bytes());
+        if let Some(table) = params.token_bytes.as_ref() {
+            runtime.match_marks_to_vocabulary(table);
+        }
     } else {
         // A compiled tool grammar without its registered boundary must not
         // begin accepting unrelated bytes. Keep it suspended so the request
@@ -581,12 +590,7 @@ pub(super) fn grammar_runtime_for_request(
             .configure_public_lazy(lazy)
             .map_err(|error| anyhow::anyhow!("invalid lazy grammar trigger pattern: {error}"))?;
     } else {
-        arm_lazy_tool_grammar(
-            &mut runtime,
-            params.grammar_kind,
-            registration,
-            params.reasoning_forced_open,
-        );
+        arm_lazy_tool_grammar(&mut runtime, params, registration);
     }
     Ok(Some(runtime))
 }
@@ -8286,10 +8290,7 @@ impl Gemma4DecodeState {
             self.finish_reason = "stop";
             fragment.push_str(&self.unsent_text());
             self.generated_tokens.pop();
-            self.decoded_text = loaded
-                .tokenizer
-                .decode(&self.generated_tokens, false)
-                .unwrap_or_default();
+            self.decoded_text = super::token_text::TokenTextDecoder::all(&loaded.tokenizer, &self.generated_tokens);
             self.text_decoder.discard();
             return Ok(TickOutcome {
                 fragment,
@@ -26763,10 +26764,7 @@ fn generate_once_with_soft_tokens(
             if grammar_runtime.as_ref().is_some_and(|rt| rt.is_dead()) {
                 finish_reason = "stop";
                 generated_tokens.pop();
-                decoded_text = loaded
-                    .tokenizer
-                    .decode(&generated_tokens, false)
-                    .unwrap_or_default();
+                decoded_text = super::token_text::TokenTextDecoder::all(&loaded.tokenizer, &generated_tokens);
                 text_decoder.discard();
                 break;
             }
@@ -27361,12 +27359,7 @@ fn generate_gemma4_once_slot_aware(
                     if let Some(table) = params.token_bytes.as_ref() {
                         rt.keep_masks(table);
                     }
-                    arm_lazy_tool_grammar(
-                        &mut rt,
-                        params.grammar_kind,
-                        registration,
-                        params.reasoning_forced_open,
-                    );
+                    arm_lazy_tool_grammar(&mut rt, params, registration);
                     Some(rt)
                 }
                 None => None,
@@ -27601,10 +27594,7 @@ fn generate_gemma4_once_slot_aware(
                 if grammar_runtime.as_ref().is_some_and(|rt| rt.is_dead()) {
                     finish_reason = "stop";
                     generated_tokens.pop();
-                    decoded_text = loaded
-                        .tokenizer
-                        .decode(&generated_tokens, false)
-                        .unwrap_or_default();
+                    decoded_text = super::token_text::TokenTextDecoder::all(&loaded.tokenizer, &generated_tokens);
                     text_decoder.discard();
                     break;
                 }
@@ -28098,12 +28088,7 @@ fn generate_stream_gemma4_once_slot_aware(
                         if let Some(table) = params.token_bytes.as_ref() {
                             rt.keep_masks(table);
                         }
-                        arm_lazy_tool_grammar(
-                            &mut rt,
-                            params.grammar_kind,
-                            registration,
-                            params.reasoning_forced_open,
-                        );
+                        arm_lazy_tool_grammar(&mut rt, params, registration);
                         Some(rt)
                     }
                     None => None,
@@ -29285,12 +29270,7 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
                     if let Some(table) = params.token_bytes.as_ref() {
                         rt.keep_masks(table);
                     }
-                    arm_lazy_tool_grammar(
-                        &mut rt,
-                        params.grammar_kind,
-                        registration,
-                        params.reasoning_forced_open,
-                    );
+                    arm_lazy_tool_grammar(&mut rt, params, registration);
                     Some(rt)
                 }
                 None => None,
@@ -29503,10 +29483,7 @@ fn generate_gemma4_once_with_soft_tokens_slot_aware(
                 if grammar_runtime.as_ref().is_some_and(|rt| rt.is_dead()) {
                     finish_reason = "stop";
                     generated_tokens.pop();
-                    decoded_text = loaded
-                        .tokenizer
-                        .decode(&generated_tokens, false)
-                        .unwrap_or_default();
+                    decoded_text = super::token_text::TokenTextDecoder::all(&loaded.tokenizer, &generated_tokens);
                     text_decoder.discard();
                     break;
                 }

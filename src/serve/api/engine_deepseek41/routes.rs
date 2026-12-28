@@ -23,6 +23,7 @@ impl Routes {
         Self::select(
             layers,
             fast,
+            gpu.needs_macos,
             draft,
             std::env::var_os("HF2Q_DEEPSEEK41_EXECUTION").as_deref(),
             std::env::var_os("HF2Q_DEEPSEEK41_SPECULATION").as_deref(),
@@ -32,6 +33,7 @@ impl Routes {
     fn select(
         layers: u32,
         qualified: bool,
+        needs_macos: bool,
         draft: Option<&str>,
         execution: Option<&OsStr>,
         spec: Option<&OsStr>,
@@ -50,22 +52,31 @@ impl Routes {
             }
             _ => bail!("HF2Q_DEEPSEEK41_EXECUTION must be diagnostic or served"),
         };
-        let (speculation, reason) = match spec {
-            Some(v) if v == "off" => (Resolved::environment(false), "explicit-off"),
-            Some(v) if v == "dspark" => {
+        let missing = match (needs_macos, qualified) {
+            (true, _) => Some("macos-lacks-fast-kernels"),
+            (_, false) => Some("gpu-lacks-fast-kernels"),
+            _ => None,
+        };
+        let (speculation, reason) = match (spec, missing) {
+            // On the plain graph, say why it is slow rather than why it does not draft.
+            (Some(v), Some(missing)) if v == "off" && execution.value != Execution::Served => {
+                (Resolved::environment(false), missing)
+            }
+            (Some(v), _) if v == "off" => (Resolved::environment(false), "explicit-off"),
+            (Some(v), _) if v == "dspark" => {
                 ensure!(
                     draft.is_some(),
                     "HF2Q_DEEPSEEK41_SPECULATION=dspark needs a DSpark drafter that fits this model"
                 );
                 (Resolved::environment(true), "explicit-dspark")
             }
-            Some(_) => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
-            None if !qualified => (Resolved::fallback(false), "gpu-lacks-fast-kernels"),
-            None if execution.value != Execution::Served => {
+            (Some(_), _) => bail!("HF2Q_DEEPSEEK41_SPECULATION must be off or dspark"),
+            (None, Some(missing)) => (Resolved::fallback(false), missing),
+            (None, None) if execution.value != Execution::Served => {
                 (Resolved::fallback(false), "diagnostic-target")
             }
-            None if draft.is_none() => (Resolved::fallback(false), "no-drafter"),
-            None => (Resolved::default_value(true), "dspark"),
+            (None, None) if draft.is_none() => (Resolved::fallback(false), "no-drafter"),
+            (None, None) => (Resolved::default_value(true), "dspark"),
         };
         Ok(Self {
             execution,

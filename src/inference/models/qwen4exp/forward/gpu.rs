@@ -422,6 +422,39 @@ impl Pass<'_, '_> {
         Ok(())
     }
 
+    /// Whether this GPU has kernels that take the rows of all these experts as
+    /// F16. They need enough rows; windows with fewer round them in the kernel.
+    pub fn half_experts(&mut self, banks: &[Bank; 3], rows: usize) -> Result<bool> {
+        let Gpu { device, registry, .. } = &mut *self.gpu;
+        let mut all = self.f16 && rows > SMALL;
+        for w in banks {
+            all = all && super::block::blocks(w) && quantized_matmul_id_ggml_takes_half(registry, device, &params(w, rows))?;
+        }
+        Ok(all)
+    }
+
+    /// `experts` for F16 rows, where `half_experts` says so. The matrices have
+    /// one type and shape.
+    pub fn experts_half(
+        &mut self,
+        products: &[(&Bank, &B)],
+        x: &B,
+        ids: &B,
+        rows: usize,
+        [slotted, reuse]: [bool; 2],
+    ) -> Result<()> {
+        self.schedule(rows)?;
+        let Gpu { device, registry, blocks, .. } = &mut *self.gpu;
+        let scratch = blocks.as_mut().context("Qwen4 expert schedule")?;
+        let x = x.view_dtype(DType::F16)?;
+        let params = params(products[0].0, rows);
+        let products: Vec<_> = products.iter().map(|&(w, y)| (&w.data, y)).collect();
+        quantized_matmul_id_ggml_half(
+            &mut self.encoder, registry, device, &x, ids, &products, scratch, &params, slotted, reuse,
+        )?;
+        Ok(())
+    }
+
     fn schedule(&mut self, rows: usize) -> Result<()> {
         let Gpu { device, blocks, .. } = &mut *self.gpu;
         if blocks.as_ref().is_none_or(|s| (s.capacity_n_tokens() as usize) < rows) {

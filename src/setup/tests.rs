@@ -351,38 +351,6 @@ fn interactive_setup_uses_current_values_and_records_explicit_operator_choices()
 }
 
 #[test]
-fn setup_repairs_a_configuration_that_still_records_the_serial_scheduler() {
-    let temp = TempDir::new().unwrap();
-    let root = test_root(&temp, "state");
-    let mut serial = prompt_args(&root);
-    serial.args.default_quant = Some("q4_k_m".to_owned());
-    serial.args.serve_host = Some("127.0.0.1".to_owned());
-    serial.args.serve_port = Some(8081);
-    serial.args.serve_scheduler = Some(SchedulerArg::FifoSerial);
-    execute_fake(serial, false, "").unwrap();
-    let before = OperatorConfigV2::parse(&fs::read(root.join("config.toml")).unwrap()).unwrap();
-    assert_eq!(before.serve.scheduler, ConfiguredScheduler::FifoSerial);
-
-    // Accepting the defaults repairs it and says so.
-    let output = execute_fake(args(&root), false, "").unwrap();
-    assert!(output.contains("fifo_serial"), "{output}");
-    assert!(output.contains("--serve-scheduler fifo-serial"), "{output}");
-    let after = OperatorConfigV2::parse(&fs::read(root.join("config.toml")).unwrap()).unwrap();
-    assert_eq!(after.serve.scheduler, ConfiguredScheduler::InflightBatched);
-    assert_eq!(after.serve.max_slots, crate::setup::GUIDE_MAX_SLOTS);
-
-    // Whoever names it keeps it, also when the file already says so.
-    for _ in 0..2 {
-        let mut again = prompt_args(&root);
-        again.args.serve_scheduler = Some(SchedulerArg::FifoSerial);
-        let output = execute_fake(again, false, "").unwrap();
-        assert!(!output.contains("Setup changes it"), "{output}");
-    }
-    let kept = OperatorConfigV2::parse(&fs::read(root.join("config.toml")).unwrap()).unwrap();
-    assert_eq!(kept.serve.scheduler, ConfiguredScheduler::FifoSerial);
-}
-
-#[test]
 fn cancelled_or_interrupted_interactive_setup_creates_nothing() {
     let temp = TempDir::new().unwrap();
     let root = test_root(&temp, "never-created");

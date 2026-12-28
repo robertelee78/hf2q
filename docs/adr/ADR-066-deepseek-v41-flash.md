@@ -1162,7 +1162,7 @@ Do not change the cold chunk widths to manufacture a cache hit.
 below as admission rules, which remain the measurements behind it).** `hf2q info`
 and the loader share one calculation, for any file with the Flash-1214 shape.
 The fast graph needs a GPU whose fast kernels mlx-native accepts (today the
-`Apple M5` family) and an available Metal tensor API (macOS 26 or later);
+`Apple M5` family) and an available Metal tensor API (macOS 26.2 or later);
 otherwise the plain graph runs with portable kernels. Memory size and the exact
 chip do not select a route. A chip other than the M5 Ultra is announced as
 untested at startup. Prompt groups above 2,048 rows still need the M5 Ultra,
@@ -1177,10 +1177,33 @@ because mlx-native 0.29.50 accepts those kernels only there.
 - The former 24 GiB load allowance was the packed second copies of tensors.
   They are charged as resident weights, from the tensors of the file. The stored
   form of a replaced matrix is not mapped, so it is not charged.
-- OS reserve for this graph: one sixteenth of memory, at least 20 GiB (it was
-  20%). **Open:** section M asks for 30 minutes of real work without swap growth
-  or memory-pressure warning before a smaller reserve is accepted. That run on
-  the M5 Max has not been done.
+- OS reserve for both graphs: one sixteenth of memory, at least 22 GiB. Before
+  2026-12-27 the served graph kept a sixteenth, at least 20 GiB, and the plain graph 20%.
+  With 20%, a 128 GiB Mac refused ISTA-DASLab IQ1_S on the plain graph even at
+  one slot and 512 tokens: 110.7 GB needed, 110.0 GB allowed.
+  20 GiB missed section M's rule on the M5 Max (macOS 27.3, 2026-12-27): on the
+  served graph at 512K and one slot, 115.1 GB, 56 pages (0.9 MB) went to swap in
+  the second in which hf2q took 4.6 GB for the first prompt. The same size had
+  passed a check of one minute before that.
+  22 GiB met the rule on the same Mac and day, commit 17fda24ec, at the sizes
+  hf2q chooses there. Each graph worked for 30 minutes, one conversation at a
+  time; swap did not grow and memory pressure was normal in every sample, one a
+  second. All hidden codes were found and all coding tasks passed their tests.
+
+  | | served graph | plain graph |
+  |---|---|---|
+  | chosen size | 256K, one slot | 128K, four slots |
+  | planned need, limit 113.8 GB | 113.5 GB | 113.0 GB |
+  | most wired memory above the start | 112.7 GB | 111.1 GB |
+  | left below the limit | 1.16 GB | 2.68 GB |
+  | longest prompt | 246,839 tokens | 60,684 tokens |
+  | coding tasks | 34 | 4 |
+  | least free memory | 0.14 GB | 0.12 GB |
+  | least free memory and file cache | 7.9 GB | 8.3 GB |
+
+  The margin is thin: free memory and file cache were no larger than in the run
+  that missed (0.85 and 9.1 GB). Not proven: four full conversations on the
+  plain graph. This file has no restore points and no drafter on that Mac.
 - UD-Q4_K_XL with its drafter at 1M and four slots needs 361.0 GB of 515.4 GB.
   Measured 2026-12-23 on the M5 Ultra with four concurrent prompts of 239,000
   tokens: all wired memory on the host, other programs included, peaked at
@@ -1192,7 +1215,7 @@ because mlx-native 0.29.50 accepts those kernels only there.
   to the graph's minimum. Values the user set are never changed, and an explicit
   `dspark` is refused only after the stored matrices were tried too. Every
   reduction is printed. ISTA-DASLab IQ1_S on a 128 GiB Mac then gets one slot at
-  512K for 115.1 GB, below the 116.0 GB budget and the 115.4 GB Metal limit.
+  256K for 113.5 GB, below the 113.8 GB budget and the 115.4 GB Metal limit.
 - Why stored and not packed on that Mac, measured on the M5 Ultra without a
   drafter: packed decodes 43-45 tok/s and wires 129.6 GB in all, stored 39-43
   tok/s and 116.4-116.8 GB. The packed form takes 3 bytes per weight, not one,
@@ -2639,7 +2662,7 @@ Delivery boundary: Merged to main.
 
 ## M. M5 Max support for the GSQ-RCO IQ1_S build
 
-**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that.
+**Target changed 2026-12-22.** Read "UD-IQ1_S" in M1-M6 as the ISTA-DASLab GSQ-RCO IQ1_S build at `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF@02631ea947c2548e52b520d72a8fe63d43804bf5`, with its separate IQ4_NL Engram file. The Unsloth body is 122.4 GB, above the machine's 115.4 GB recommended Metal working set, and fails hf2q's reserve. The ISTA-DASLab body is 103.84 GB with all 384 experts. Applying the overheads measured for the Unsloth file gives these *estimates* for one agent: 104.6 GB at 8K and 107.0 GB at 128K, against hf2q's 107.8 GB budget; 109.9 GB at 256K exceeds the budget but not the Metal limit. The published drafter adds 8.51 GB and does not fit the present budget. The Engram table stays on SSD as today; experts MUST NOT be streamed from SSD. The publisher reports 98.9% of the base model's benchmark average; hf2q has not verified that. (These are the estimates of 2026-12-22. The budget is now 113.8 GB, and one agent at 256K was planned at 113.5 GB and measured; see "OS reserve" above.)
 
 Two acceptance paths are fixed now, before any measurement. M1 decides which applies. The rows of the applicable path supersede any conflicting bullet in M1-M6.
 
@@ -3697,6 +3720,18 @@ Implementation (2026-12-22):
 - Prompt rows are read through the file cache unless less than an eighth of memory is free, file cache or purgeable; the check runs before each prompt span (2026-12-24). In sliced prefill the rows of layer 1 are read before those of layer 14 and the next span's after both, and a slice waits only for the table it needs. Before, the GPU idled about 1 s at the start of a prompt until both tables were there. M5 Ultra, one agent, no drafter, load 3 to 6, first text at 966, 9,703 and 57,775 tokens: before 0.76, 3.39 and 15.17 s (one run with an empty cache); now 0.77 and 0.79, 2.89 and 2.91, 14.10 and 14.10 with the table's pages dropped before each prompt, and 0.58, 2.50 and 2.52, 13.69 and 13.74 when the same text was read before. Decode speed and text are unchanged. mlx-serve 26.12.6 needs 2.11 s cold and 2.10 warm at 9,703 tokens, 13.16 and 12.03 at 57,775 (one run each): what is left there is computing, not reading.
 - One agent alone on a server for several, without a drafter, takes the decode step of a single-slot server (2026-12-24). The joint step cost it about 1.3 ms per token: it leaves the overlapped first layers, the fused updates and the reused embedding buffers unused. The state stays in the agent's own slot, so another agent may join or leave between any two tokens. M5 Ultra, load 4 to 5, milliseconds per token before and after: 966 tokens 19.29 and 19.44, now 17.90 and 18.07; 9,703 tokens 19.67 and 19.79, now 18.46 and 18.16; 57,775 tokens 18.98, now 18.27 (one run each). The merged build with mlx-native 0.29.54 gave 18.06 and 18.58 at the first two lengths (one run, load 2). The texts are identical.
 - Short prompts are read whole and one by one (2026-12-25, M5 Ultra). Prompts under 512 new tokens were read together with each other and with running agents, so all of them waited for all; those above ran in slices, so every prompt behind them started later. Now a prompt with at most 2,048 unread tokens is one undivided piece, oldest first, and running agents write one round after every 512 or more such tokens. A few last rows of the same prompt go before that round. A failed read ends only its own prompt. The price is a longer pause for agents that write: 0.51 s while a new prompt of about 1,000 tokens is read, before 0.16; mlx-serve 26.12.6 pauses 0.50 to 0.56 s. The text does not depend on the grouping: words, odds and saved state equal `main`'s with one and four agents, with and without a drafter and `--glp`.
+- Two steps that made values nobody read are gone (2026-12-27). (1) Four layers rank a second list from one query's index scores. The first selection over all keys was computed and thrown away; now only the scores are. (2) The collapsed norm of prompt rows wrote F32 and a cast made BF16 from it; it now writes the forms that the next kernels read. The router reads the BF16 rows that the experts need anyway where its kernel allows that: up to 1,706 rows, and from 2,048 rows where it is split into stripes. Other pieces still make both forms. Bits: against `main` bc4cc6dab, every raw logit and saved byte was equal in 13 shapes of prompt and decode work, and a planted fault was reported. Groups beside other agents, drafting and `--glp` were compared by text only, not by raw logits; the texts were equal. Speed: lossless 1214 file, M5 Ultra, three alternating rounds, medians, `main` against this change:
+
+  | One agent | Drafter | First text, s | Writing, ms per token |
+  |---|---|---|---|
+  | new, 966 tokens | off | 0.503, 0.503 | 17.81, 17.49 |
+  | new, 9,703 | off | 2.268, 2.251 | 18.43, 17.89 |
+  | new, 57,775 | off | 12.055, 11.937 | 17.71, 17.53 |
+  | new, 966 | on | 0.506, 0.504 | 10.32, 10.27 |
+  | new, 9,703 | on | 2.269, 2.253 | 12.80, 12.58 |
+  | new, 57,775 | on | 12.067, 11.944 | 10.66, 10.54 |
+
+  The first text of a short follow-up stays at 0.155 s. With `--glp`, one round only, writing was 1.3 to 2.6% faster.
 - Not adopted (2026-12-25): expert products of a few rows in smaller tiles. They gave the same bits but were slower in every tested form from 17 to 2,048 rows, for example 2,509 us now against at least 3,440 at 33 rows (gate and up products together).
 
 Acceptance:

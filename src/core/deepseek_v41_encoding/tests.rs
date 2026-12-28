@@ -52,11 +52,16 @@ fn v41_renders_images() {
 }
 
 #[test]
-fn v41_rejects_image_placeholder_in_text_both_roles() {
-    for role in ["user", "tool"] {
-        let message = Message::new(role, format!("hi {IMAGE_PLACEHOLDER}"));
+fn v41_image_placeholder_in_text_stays_text_in_every_role() {
+    for role in ["system", "user", "tool", "assistant"] {
+        let mut message = Message::new(role, format!("hi {IMAGE_PLACEHOLDER}"));
+        if role == "assistant" {
+            message.reasoning_content = Some(IMAGE_PLACEHOLDER.into());
+        }
+        let prompt = encode_messages(&[message], options(ThinkingMode::Chat)).unwrap();
+        assert!(prompt.as_str().contains(IMAGE_PLACEHOLDER), "{role}");
         assert!(
-            encode_messages(&[message], options(ThinkingMode::Chat)).is_err(),
+            prompt.special_ranges().iter().all(|r| &prompt.as_str()[r.clone()] != IMAGE_PLACEHOLDER),
             "{role}"
         );
     }
@@ -685,24 +690,12 @@ fn context_and_empty_arguments_roundtrip_without_bos_or_effort_prefix() {
 }
 
 #[test]
-fn native_developer_roles_and_literal_image_tokens_cannot_be_silently_discarded() {
+fn native_developer_roles_cannot_be_silently_discarded() {
     let history = [
         Message::new("developer", "policy"),
         Message::new("user", "question"),
     ];
     assert!(encode_messages(&history, options(ThinkingMode::Thinking)).is_err());
-    let history = [
-        Message::new("user", "one"),
-        Message::new("user", IMAGE_PLACEHOLDER),
-    ];
-    assert!(encode_messages(&history, options(ThinkingMode::Chat)).is_err());
-    let mut assistant = Message::new("assistant", "answer");
-    assistant.reasoning_content = Some(IMAGE_PLACEHOLDER.into());
-    assert!(encode_messages(
-        &[assistant, Message::new("user", "new turn")],
-        options(ThinkingMode::Thinking)
-    )
-    .is_err());
 }
 
 #[test]
@@ -780,7 +773,7 @@ fn nullable_openai_fields_and_reference_context_remain_usable() {
 }
 
 #[test]
-fn nested_tool_result_text_cannot_inject_image_control_tokens() {
+fn image_placeholder_in_a_tool_result_stays_text() {
     let mut message = Message::new("user", "");
     message.content_blocks = Some(vec![OrderedValue::Object(vec![
         ("type".into(), OrderedValue::String("tool_result".into())),
@@ -789,5 +782,6 @@ fn nested_tool_result_text_cannot_inject_image_control_tokens() {
             OrderedValue::String(IMAGE_PLACEHOLDER.into()),
         ),
     ])]);
-    assert!(encode_messages(&[message], options(ThinkingMode::Chat)).is_err());
+    let prompt = encode_messages(&[message], options(ThinkingMode::Chat)).unwrap();
+    assert!(prompt.special_ranges().iter().all(|r| &prompt.as_str()[r.clone()] != IMAGE_PLACEHOLDER));
 }

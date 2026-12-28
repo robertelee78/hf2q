@@ -132,7 +132,7 @@ Both workloads peak at BS=4 (corresponds to drafter proposing K=3 drafts per rou
 | A — Qwen 3.6 27B dense MTP (K=0/K=1) | ✅ SHIPPED 1.20-1.36× | YES (default-on when MTP weights present) |
 | A — Qwen 3.6 27B dense MTP (K=N≥2) | ❌ Incoherent + net-negative at HEAD `061e7ff8` | NO (research-quality; needs unified batched-prefill or tree decoding) |
 | A — Qwen 3.5/3.6 35B-A3B MoE MTP | ⚠️ WIRED + correct but net-negative | NO (default-off; T_v(N)/T_v(1)=2.4× MoE batched-verifier overhead doesn't amortize — needs batched-prefill kernel unification / task #89) |
-| B — Qwen 3.6 27B DFlash | ⚠️ WIRED + 0.77× of MTP greedy (post-task #95), but coherence-degraded at long lengths (128-tok run garbles + EOS-loops; see Cell B row above) | OPT-IN only (HF2Q_SPEC_DFLASH=1; research-quality) |
+| B — Qwen 3.6 27B DFlash | ⚠️ WIRED + 0.77× of MTP greedy (post-task #95), but coherence-degraded at long lengths (128-tok run garbles + EOS-loops; see Cell B row above) | OPT-IN only (HF2Q_SPEC_DFLASH=1 + HF2Q_DFLASH_DRAFTER_PATH, required since v0.1.40; research-quality) |
 | B — Qwen 3.5 35B-A3B DFlash | ⚠️ WIRED with 35B-A3B drafter (HF2Q_DFLASH_DRAFTER_PATH override) + 0.31× of base / 0.43× of MTP K=1, duplication artifacts | OPT-IN only (HF2Q_SPEC_DFLASH=1; research-quality) |
 | C — Gemma 4 26B DFlash (Option A xlen) | ⚠️ WIRED + byte-identical to base for ~135 tokens then diverges via argmax flip + 1.62× over Option C, 0.40× of base generation | OPT-IN only (HF2Q_SPEC_DFLASH=1 + HF2Q_DFLASH_XLEN_SDPA=1 + HF2Q_FULL_F16_KV=1; research-quality) |
 | C — Gemma 4 26B DFlash (Option C re-prefill) | ✅ WIRED + correct but diverges from base, 0.25× of base generation | OPT-IN only (HF2Q_SPEC_DFLASH=1, default — but Option A is preferred when F16 KV acceptable) |

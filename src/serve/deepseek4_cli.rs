@@ -13,8 +13,6 @@ use crate::core::deepseek_v4_encoding::{
 };
 use crate::inference::models::deepseek4::{cache::Deepseek4Cache, tokenizer, Deepseek4Model};
 
-use super::resolve_prompt;
-
 pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: GgufFile) -> Result<()> {
     anyhow::ensure!(
         args.temperature == 0.0,
@@ -35,7 +33,7 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: GgufFile) -> Result<()
         None => tokenizer::build_tokenizer_from_gguf(&gguf)
             .context("build DeepSeek-V4 tokenizer from GGUF metadata")?,
     };
-    let raw_prompt = resolve_prompt(&args)?;
+    let raw_prompt = super::resolve_marked_prompt(&args, &tokenizer)?;
     let rendered = if args.chat_template.is_some() || args.chat_template_file.is_some() {
         super::render_chat_template(&gguf, &args, Some(&tokenizer), &raw_prompt)?
     } else {
@@ -60,7 +58,8 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: GgufFile) -> Result<()
         .dump_rendered_prompt
         .as_deref()
     {
-        std::fs::write(path, rendered.as_bytes())
+        let rendered = crate::core::written_tokens::plain(&tokenizer, &rendered);
+        std::fs::write(path, &rendered)
             .with_context(|| format!("write rendered DeepSeek-V4 prompt to {path}"))?;
         eprintln!(
             "HF2Q_DUMP_RENDERED_PROMPT: wrote {} bytes to {path}",
@@ -68,10 +67,8 @@ pub(super) fn cmd_generate(args: cli::GenerateArgs, gguf: GgufFile) -> Result<()
         );
         return Ok(());
     }
-    let prompt = tokenizer
-        .encode(rendered, false)
-        .map_err(|error| anyhow::anyhow!("tokenize DeepSeek-V4 prompt: {error}"))?;
-    let prompt_tokens = prompt.get_ids();
+    let prompt = crate::core::written_tokens::encode(&tokenizer, &rendered)?;
+    let prompt_tokens = prompt.as_slice();
     anyhow::ensure!(
         !prompt_tokens.is_empty(),
         "DeepSeek-V4 prompt encoded to zero tokens"

@@ -90,6 +90,7 @@ use super::schema::{
     PromptTokensDetails, StreamingTimingInfo, UsageStats,
 };
 use super::state::ServerMetrics;
+use super::token_text::without_written;
 
 /// Which delta slot a token fragment belongs to (per Decision #21).
 ///
@@ -251,6 +252,7 @@ fn generation_events_stream_with_metrics(
         while let Some(event) = rx.recv().await {
             match event {
                 GenerationEvent::Delta { kind, text } => {
+                    let text = without_written(text);
                     let (content, reasoning) = match kind {
                         DeltaKind::Content => (Some(text), None),
                         DeltaKind::Reasoning => (None, Some(text)),
@@ -286,6 +288,8 @@ fn generation_events_stream_with_metrics(
                     arguments,
                 } => {
                     use super::schema::{ToolCallDelta, ToolCallFunctionDelta};
+                    let name = name.map(without_written);
+                    let arguments = arguments.map(without_written);
                     let function = if name.is_some() || arguments.is_some() {
                         Some(ToolCallFunctionDelta { name, arguments })
                     } else {

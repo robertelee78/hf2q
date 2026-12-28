@@ -13,7 +13,9 @@
 //! Cache: Uses the standard hf-hub cache directory. Subsequent runs with
 //! the same exact revision reuse verified blobs. `hf-hub` 1.x transparently
 //! selects native Xet range reconstruction for Xet-backed Hub objects and
-//! concurrent file transfers for bounded snapshots.
+//! concurrent file transfers for bounded snapshots. GGUF files named one by
+//! one use hf2q's own HTTPS ranges instead (`resume`), which continue from the
+//! bytes on disk after an interruption.
 //!
 //! # Disk preflight (Decision 14)
 //!
@@ -543,7 +545,7 @@ fn ensure_sparse_planning_file(
 
     let metadata = path.metadata().map_err(download_failed)?;
     let allocated = metadata.blocks().saturating_mul(512);
-    let allowance = authenticated_prefix_bytes.saturating_add(1024 * 1024);
+    let allowance = authenticated_prefix_bytes.saturating_add(64 * 1024 * 1024);
     if metadata.len() != logical_bytes || allocated > allowance {
         return Err(DownloadError::InvalidRepositoryInventory {
             reason: format!(
@@ -1792,12 +1794,10 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
         kind: "GGUF",
     })?;
     let table = hosted_table(artifact)?;
-    let transfer_progress = ProgressReporter::new();
-    let download = download_hub_artifact(
-        artifact,
-        "text_model",
-        Some(transfer_progress.hub_download("Downloading hosted GGUF")),
-    )?;
+    let bar = ProgressReporter::new().bytes_bar(artifact.bytes, "Downloading hosted GGUF");
+    let download = download_hub_artifact(artifact, "text_model", &mut |update| {
+        bar.set_position(update.completed_bytes);
+    })?;
     prefix.verify(&download.retained).map_err(download_failed)?;
     if let Some(table) = &table {
         gguf_set::download_table(&artifact.repository, &artifact.revision, table, &mut |_| {})
@@ -1834,7 +1834,7 @@ pub(crate) fn download_hub_gguf_with_progress(
         });
     }
     let table = hosted_table(artifact)?;
-    let model = download_hub_artifact_observed(artifact, "text_model", progress)?;
+    let model = download_hub_artifact(artifact, "text_model", progress)?;
     if let Some(table) = &table {
         gguf_set::download_table(&artifact.repository, &artifact.revision, table, progress)
             .map_err(download_failed)?;
@@ -1854,14 +1854,20 @@ fn hosted_table(artifact: &HubGgufArtifact) -> Result<Option<gguf_set::SetMember
     })
     .map_err(download_failed)?;
     if let Some(table) = &table {
-        let needed = [(&artifact.filename, artifact.bytes), (&table.filename, table.bytes)]
-            .into_iter()
-            .filter(|(name, _)| {
-                cached_pinned_file(&artifact.repository, &artifact.revision, name).is_none()
-            })
-            .map(|(_, bytes)| bytes)
-            .sum();
-        check_artifact_disk_preflight(&artifact.repository, &resolve_hf_cache_dir(), needed)?;
+        let cache_dir = resolve_hf_cache_dir();
+        let mut needed = missing_bytes(&cache_dir, artifact);
+        if cached_pinned_file(&artifact.repository, &artifact.revision, &table.filename).is_none() {
+            let table = resume::Partial {
+                cache_dir: &cache_dir,
+                repository: &artifact.repository,
+                revision: &artifact.revision,
+                filename: &table.filename,
+                bytes: table.bytes,
+                sha256: &table.sha256,
+            };
+            needed += table.bytes - table.written();
+        }
+        check_artifact_disk_preflight(&artifact.repository, &cache_dir, needed)?;
     }
     Ok(table)
 }
@@ -1878,7 +1884,7 @@ pub(crate) fn download_hub_companion_with_progress(
             ),
         });
     }
-    download_hub_artifact_observed(artifact, "companion", progress)
+    download_hub_artifact(artifact, "companion", progress)
 }
 
 pub(crate) struct DownloadedHubArtifact {
@@ -1890,7 +1896,7 @@ pub(crate) struct DownloadedHubArtifact {
 fn download_hub_artifact(
     artifact: &HubGgufArtifact,
     expected_role: &str,
-    progress: Option<hf_hub::progress::Progress>,
+    progress: &mut dyn FnMut(HubTransferProgress),
 ) -> Result<DownloadedHubArtifact, DownloadError> {
     validate_repo_filename(&artifact.filename)?;
     if !hosted_gguf_identity_valid_for_role(artifact, expected_role) {
@@ -1913,18 +1919,33 @@ fn download_hub_artifact(
             ),
         });
     }
-    if let Some(path) = cached_hub_artifact_path_in(&cache_dir, artifact) {
-        return authenticate_hub_artifact(&cache_dir, artifact, &path, &record);
-    }
-    check_artifact_disk_preflight(&artifact.repository, &cache_dir, artifact.bytes)?;
-    let path = download_file(
-        &repo,
-        &artifact.repository,
-        &artifact.revision,
-        &artifact.filename,
-        progress,
-    )?;
-    authenticate_hub_artifact(&cache_dir, artifact, &path, &record)
+    let path = match cached_hub_artifact_path_in(&cache_dir, artifact) {
+        Some(path) => path,
+        // Resumes from the bytes on disk, and one dead connection does not hold
+        // up the rest. It also checks the space.
+        None => download_pinned_file_with_progress(
+            &artifact.repository,
+            &artifact.revision,
+            &artifact.filename,
+            Some(artifact.bytes),
+            Some(&artifact.sha256),
+            progress,
+        )?,
+    };
+    authenticate_hub_artifact(&cache_dir, artifact, &path, &record).map_err(|error| match error {
+        // Gone from the cache, or the next try would find it again.
+        DownloadError::Integrity(IntegrityError::ShardMismatch { actual, .. })
+            if discard_corrupt_blob(&path, &actual) =>
+        {
+            DownloadError::DownloadFailed {
+                reason: format!(
+                    "`{}` does not match the Hub's checksum; the damaged copy was removed from the cache, start again to download it",
+                    artifact.filename
+                ),
+            }
+        }
+        error => error,
+    })
 }
 
 fn authenticate_hub_artifact(
@@ -1991,33 +2012,6 @@ fn authenticate_hub_artifact(
         snapshot_path: snapshot_path.to_path_buf(),
         blob_path,
         retained,
-    })
-}
-
-fn download_hub_artifact_observed(
-    artifact: &HubGgufArtifact,
-    expected_role: &str,
-    progress: &mut dyn FnMut(HubTransferProgress),
-) -> Result<DownloadedHubArtifact, DownloadError> {
-    let observer = HubDownloadObserver::new();
-    let handler = observer.progress();
-    let started = Instant::now();
-    std::thread::scope(|scope| {
-        let transfer =
-            scope.spawn(|| download_hub_artifact(artifact, expected_role, Some(handler)));
-        let mut publisher = HubTransferPublisher::new(started);
-        loop {
-            publisher.poll(&observer, progress);
-            if transfer.is_finished() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let result = transfer.join().map_err(|_| DownloadError::DownloadFailed {
-            reason: "native Hugging Face download worker panicked".to_owned(),
-        })?;
-        publisher.poll(&observer, progress);
-        result
     })
 }
 
@@ -2422,10 +2416,27 @@ pub fn check_hub_artifact_plan(
     _destination: &Path,
 ) -> Result<(), DownloadError> {
     let cache_dir = resolve_hf_cache_dir();
-    if cached_hub_artifact_path_in(&cache_dir, artifact).is_none() {
-        check_artifact_disk_preflight(&artifact.repository, &cache_dir, artifact.bytes)?;
+    let missing = missing_bytes(&cache_dir, artifact);
+    if missing > 0 {
+        check_artifact_disk_preflight(&artifact.repository, &cache_dir, missing)?;
     }
     Ok(())
+}
+
+/// What a transfer still has to add to the disk: an interrupted one resumes.
+fn missing_bytes(cache_dir: &Path, artifact: &HubGgufArtifact) -> u64 {
+    if cached_hub_artifact_path_in(cache_dir, artifact).is_some() {
+        return 0;
+    }
+    let partial = resume::Partial {
+        cache_dir,
+        repository: &artifact.repository,
+        revision: &artifact.revision,
+        filename: &artifact.filename,
+        bytes: artifact.bytes,
+        sha256: &artifact.sha256,
+    };
+    artifact.bytes - partial.written()
 }
 
 /// Admit a text GGUF and its selected projector as one disk transaction before
@@ -2458,14 +2469,16 @@ pub fn check_hub_artifact_pair_plan_from_state(
         };
     };
     let cache_dir = resolve_hf_cache_dir();
-    let text_uncached = (!text_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, text).is_none())
-    .then_some(text.bytes)
-    .unwrap_or(0);
-    let projector_uncached = (!projector_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, projector).is_none())
-    .then_some(projector.bytes)
-    .unwrap_or(0);
+    let text_uncached = if text_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, text)
+    };
+    let projector_uncached = if projector_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, projector)
+    };
     let cache_required = text_uncached
         .checked_add(projector_uncached)
         .ok_or_else(|| DownloadError::InvalidRepositoryInventory {
@@ -2701,10 +2714,11 @@ pub fn check_local_text_hosted_projector_plan_with_device(
         && !same_filesystem_authority(text_source, text_source_device, text_destination))
     .then_some(text_bytes)
     .unwrap_or(0);
-    let projector_uncached = (!projector_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, projector).is_none())
-    .then_some(projector.bytes)
-    .unwrap_or(0);
+    let projector_uncached = if projector_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, projector)
+    };
     let cache_and_text_share = same_filesystem(&cache_dir, text_destination);
     let (cache_required, text_required) =
         local_text_hosted_projector_extents(text_copy, projector_uncached, cache_and_text_share)?;
@@ -2750,10 +2764,11 @@ pub fn check_local_text_hosted_projector_plan_with_authorities(
             .is_none_or(|(source, destination)| source != destination))
     .then_some(text_bytes)
     .unwrap_or(0);
-    let projector_uncached = (!projector_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, projector).is_none())
-    .then_some(projector.bytes)
-    .unwrap_or(0);
+    let projector_uncached = if projector_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, projector)
+    };
     let cache_and_text_share = cache_device
         .zip(text_destination_device)
         .is_some_and(|(cache, text)| cache == text);
@@ -2813,10 +2828,11 @@ pub fn check_hosted_text_local_projector_plan_with_device(
     projector_destination_exact: bool,
 ) -> Result<(), DownloadError> {
     let cache_dir = resolve_hf_cache_dir();
-    let cache_extent = (!text_destination_exact
-        && cached_hub_artifact_path_in(&cache_dir, text).is_none())
-    .then_some(text.bytes)
-    .unwrap_or(0);
+    let cache_extent = if text_destination_exact {
+        0
+    } else {
+        missing_bytes(&cache_dir, text)
+    };
     let projector_extent = (!projector_destination_exact
         && !same_filesystem_authority(
             projector_source,
@@ -3633,7 +3649,7 @@ fn fetch_expected_file_metadata(
 }
 
 fn require_native_xet_payload(filename: &str, xet_hash: Option<&str>) -> Result<(), DownloadError> {
-    if !filename.ends_with(".safetensors") && !filename.ends_with(".gguf") {
+    if !filename.ends_with(".safetensors") {
         return Ok(());
     }
     let valid_xet_hash = xet_hash
@@ -4120,12 +4136,18 @@ pub(crate) fn download_pinned_file_with_progress(
     let mut failures = 0;
     let mut reached = 0;
     let path = loop {
-        // Keep what an earlier run, or the last attempt, already wrote.
+        // Keep what an earlier run, or the last attempt, already wrote. The Hub
+        // client then only links the finished file into the snapshot, unless
+        // another hf2q has done that.
         let result = match &partial {
-            Some(partial) => partial.finish(progress).map(|_| ()),
-            None => Ok(()),
-        }
-        .and_then(|()| transfer_pinned_file(&repo, repository, revision, filename, progress));
+            Some(partial) => partial.finish(progress).and_then(|_lock| {
+                match cached_pinned_file(repository, revision, filename) {
+                    Some(path) if path.canonicalize().ok() == partial.blob().canonicalize().ok() => Ok(path),
+                    _ => transfer_pinned_file(&repo, repository, revision, filename, progress),
+                }
+            }),
+            None => transfer_pinned_file(&repo, repository, revision, filename, progress),
+        };
         let error = match result {
             Ok(path) => break path,
             Err(error) => error,
@@ -4214,15 +4236,16 @@ pub(super) fn bind_snapshot_parent(
 /// Resolution order:
 /// 1. HF_TOKEN environment variable
 /// 2. HUGGING_FACE_HUB_TOKEN environment variable (legacy)
-/// 3. Standard hf-hub token path (~/.cache/huggingface/token)
+/// 3. The token file: HF_TOKEN_PATH, HF_HOME/token or ~/.cache/huggingface/token
 /// 4. Legacy token path (~/.huggingface/token)
 pub(crate) fn resolve_auth_token() -> Option<String> {
     let hf_token = std::env::var("HF_TOKEN").ok();
     let legacy_env_token = std::env::var("HUGGING_FACE_HUB_TOKEN").ok();
     let home = home_dir();
-    let cache_token = home
-        .as_ref()
-        .map(|home| home.join(".cache").join("huggingface").join("token"));
+    let folder = |name| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let cache_token = folder("HF_TOKEN_PATH")
+        .or_else(|| folder("HF_HOME").map(|home| home.join("token")))
+        .or_else(|| home.as_ref().map(|home| home.join(".cache").join("huggingface").join("token")));
     let legacy_token = home
         .as_ref()
         .map(|home| home.join(".huggingface").join("token"));
@@ -4406,8 +4429,7 @@ pub(crate) mod tests {
     fn model_payloads_require_native_xet_while_git_metadata_does_not() {
         let xet_hash = "a".repeat(64);
         assert!(require_native_xet_payload("model.safetensors", Some(&xet_hash)).is_ok());
-        assert!(require_native_xet_payload("model.gguf", None).is_err());
-        assert!(require_native_xet_payload("model.gguf", Some("not-a-xet-hash")).is_err());
+        assert!(require_native_xet_payload("model.safetensors", Some("not-a-xet-hash")).is_err());
         assert!(require_native_xet_payload("config.json", None).is_ok());
     }
 

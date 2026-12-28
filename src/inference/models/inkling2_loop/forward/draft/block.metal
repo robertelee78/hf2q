@@ -6,7 +6,7 @@ using namespace metal;
 #pragma METAL fp math_mode(safe)
 
 constant uint ID_W = 2304, ID_KV = 1024, ID_RANK = 256, ID_CHUNK = 1024, ID_PARTS = 128;
-constant uint ID_BLOCK = 8;
+constant uint ID_BLOCK = 8, ID_SHARE = 6; // rows that share a read, as in Rust
 
 inline float id_b(float x) { return float(bfloat(x)); }
 inline float id_group_sum(float x, threadgroup float *t, uint tid) {
@@ -84,8 +84,9 @@ kernel void inkling_draft_store(
 
 struct IdKeys { uint first, count, ring; }; // positions kept before the block
 
-// One head of one row against every parts-th block of 1024 keys, and the
-// eight keys of the block itself after them. No mask inside the block.
+// Several rows of one key head against every parts-th block of 1024 keys, and
+// the eight keys of the block itself after them. The rows share each read of a
+// key or value. No mask inside the block.
 kernel void inkling_draft_attention(
         constant IdKeys &p [[buffer(0)]],
         device const bfloat *q [[buffer(1)]],
@@ -95,13 +96,21 @@ kernel void inkling_draft_attention(
         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint n = p.count + ID_BLOCK, chunks = (n + ID_CHUNK - 1) / ID_CHUNK;
     const uint parts = min(chunks, ID_PARTS);
-    if (g.z >= parts || g.y >= ID_BLOCK) return;
-    const uint head = g.y * 24 + g.x, sg = tid / 32, lane = tid % 32, shared = (g.x / 3) * 128;
+    if (g.z >= parts || g.y >= 3 * ID_BLOCK / ID_SHARE || g.x >= 8) return;
+    const uint sg = tid / 32, lane = tid % 32, shared = g.x * 128;
     threadgroup float t[8];
-    threadgroup float tile[ID_CHUNK];
-    float4 query, acc = 0;
-    for (uint c = 0; c < 4; ++c) query[c] = float(q[head * 128 + lane + c * 32]);
-    float peak = -INFINITY, total = 0;
+    threadgroup float tile[ID_SHARE][ID_CHUNK];
+    float4 query[ID_SHARE], acc[ID_SHARE];
+    float peak[ID_SHARE], total[ID_SHARE];
+    uint head[ID_SHARE];
+    for (uint r = 0; r < ID_SHARE; ++r) {
+        const uint line = g.y * ID_SHARE + r;
+        head[r] = (line / 3) * 24 + g.x * 3 + line % 3;
+        for (uint c = 0; c < 4; ++c) query[r][c] = float(q[head[r] * 128 + lane + c * 32]);
+        acc[r] = 0;
+        peak[r] = -INFINITY;
+        total[r] = 0;
+    }
     for (uint chunk = g.z; chunk < chunks; chunk += parts) {
         const uint first = chunk * ID_CHUNK, m = min(ID_CHUNK, n - first);
         for (uint i = sg; i < m; i += 8) {
@@ -110,46 +119,53 @@ kernel void inkling_draft_attention(
                 ? k + ulong((p.first + at) % p.ring) * ID_KV : bk + (at - p.count) * ID_KV);
             float4 x;
             for (uint c = 0; c < 4; ++c) x[c] = float(key[lane + c * 32]);
-            const float score = simd_sum(dot(query, x)) * 0.08838834764831845f;
-            if (lane == 0) tile[i] = score;
+            for (uint r = 0; r < ID_SHARE; ++r) {
+                const float score = simd_sum(dot(query[r], x)) * 0.08838834764831845f;
+                if (lane == 0) tile[r][i] = score;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float top = peak;
-        for (uint i = tid; i < m; i += 256) top = max(top, tile[i]);
-        top = simd_max(top);
-        if (lane == 0) t[sg] = top;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        top = simd_max(lane < 8 ? t[lane] : -INFINITY);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sum = 0;
-        for (uint i = tid; i < m; i += 256) {
-            tile[i] = precise::exp(tile[i] - top);
-            sum += tile[i];
+        for (uint r = 0; r < ID_SHARE; ++r) {
+            float top = peak[r];
+            for (uint i = tid; i < m; i += 256) top = max(top, tile[r][i]);
+            top = simd_max(top);
+            if (lane == 0) t[sg] = top;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            top = simd_max(lane < 8 ? t[lane] : -INFINITY);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sum = 0;
+            for (uint i = tid; i < m; i += 256) {
+                tile[r][i] = precise::exp(tile[r][i] - top);
+                sum += tile[r][i];
+            }
+            const float shrink = precise::exp(peak[r] - top);
+            total[r] = total[r] * shrink + id_group_sum(sum, t, tid);
+            acc[r] *= shrink;
+            peak[r] = top;
         }
-        const float shrink = precise::exp(peak - top);
-        total = total * shrink + id_group_sum(sum, t, tid);
-        acc *= shrink;
-        peak = top;
         for (uint i = sg; i < m; i += 8) {
             const uint at = first + i;
             device const bfloat *value = shared + (at < p.count
                 ? v + ulong((p.first + at) % p.ring) * ID_KV : bv + (at - p.count) * ID_KV);
             float4 x;
             for (uint c = 0; c < 4; ++c) x[c] = float(value[lane + c * 32]);
-            acc = fma(float4(tile[i]), x, acc);
+            for (uint r = 0; r < ID_SHARE; ++r) acc[r] = fma(float4(tile[r][i]), x, acc[r]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint c = 0; c < 4; ++c) tile[sg * 128 + lane + c * 32] = acc[c];
+    for (uint r = 0; r < ID_SHARE; ++r)
+        for (uint c = 0; c < 4; ++c) tile[r][sg * 128 + lane + c * 32] = acc[r][c];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float *part = scratch + (ulong(head) * ID_PARTS + g.z) * 130;
-    if (tid < 128) {
-        float sum = 0;
-        for (uint i = 0; i < 8; ++i) sum += tile[i * 128 + tid];
-        if (parts == 1) out[head * 128 + tid] = id_b(sum / total);
-        else part[2 + tid] = sum;
+    for (uint r = 0; r < ID_SHARE; ++r) {
+        device float *part = scratch + (ulong(head[r]) * ID_PARTS + g.z) * 130;
+        if (tid < 128) {
+            float sum = 0;
+            for (uint i = 0; i < 8; ++i) sum += tile[r][i * 128 + tid];
+            if (parts == 1) out[head[r] * 128 + tid] = id_b(sum / total[r]);
+            else part[2 + tid] = sum;
+        }
+        if (parts > 1 && tid == 0) { part[0] = peak[r]; part[1] = total[r]; }
     }
-    if (parts > 1 && tid == 0) { part[0] = peak; part[1] = total; }
 }
 
 kernel void inkling_draft_fold(

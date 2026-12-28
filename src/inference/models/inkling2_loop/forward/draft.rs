@@ -33,6 +33,8 @@ const INNER: usize = 4 * WIDTH;
 const NEAR: usize = 1024;
 /// Parts of a long attention, as in the shader.
 const PARTS: usize = 128;
+/// Query heads that share one read of a kept key or value, as in the shader.
+const SHARE: usize = 6;
 
 const KERNELS: [(&str, u64); 11] = [
     ("inkling_draft_mix", 256),
@@ -202,7 +204,7 @@ impl Drafter {
         let Gpu { e, r, d } = gpu;
         let start = end - kept.rows;
         if memory.end != start {
-            (memory.first, memory.written) = (start, start);
+            (memory.first, memory.near) = (start, start);
         }
         let x = self
             .context
@@ -248,7 +250,7 @@ impl Drafter {
         self.run(e, Kernel::Mix, &last, &buffers, [1, 1, 1]);
         e.memory_barrier();
         memory.end = end;
-        memory.written = memory.written.max(end);
+        memory.near = memory.near.max(end.saturating_sub(NEAR));
         Ok(())
     }
 
@@ -302,7 +304,8 @@ impl Drafter {
                 scratch,
                 &this.mixed,
             ];
-            this.run(e, Kernel::Attention, &keys, &buffers, [24, BLOCK, parts]);
+            let groups = [8, 3 * BLOCK / SHARE, parts];
+            this.run(e, Kernel::Attention, &keys, &buffers, groups);
             e.memory_barrier();
             if parts > 1 {
                 this.run(
@@ -482,6 +485,24 @@ pub(crate) fn propose(requests: &mut [Request<'_, '_>]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Adds a prompt row that the writing graph computed. A row that is missing
+/// would cost the drafter all rows before it.
+pub(super) fn remember(target: &mut Target<'_>) {
+    let bank = Rc::clone(&target.bank);
+    let window = bank.graph.borrow().window();
+    let active = target.memory.as_ref().is_some_and(|memory| memory.active);
+    if !active || !target.kept.as_ref().is_some_and(|(of, _)| *of == window) {
+        return;
+    }
+    let blended = bank.graph.borrow_mut().blend_unread(target.ops.device, &bank.shared);
+    let tokens = &mut Vec::new();
+    let request = Request { target, anchor: 0, count: 0, tokens };
+    let requests = &mut [request];
+    if let Err(error) = blended.and_then(|()| propose(requests)) {
+        requests[0].target.disable_drafts(&error);
+    }
 }
 
 impl Target<'_> {

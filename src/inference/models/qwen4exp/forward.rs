@@ -19,13 +19,14 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand, GROUP};
+pub use budget::{allot, Demand, Pace, GROUP};
 pub use gpu::matrix_units;
 use gpu::{Gpu, Size, SMALL};
 use half::bf16;
 use load::{Block, Lin};
 pub use load::{Refusal, Source};
 use mlx_native::{DType, MlxBuffer as B, MlxDevice};
+use rayon::prelude::*;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -145,6 +146,12 @@ fn bytes_of(b: &B, first: usize, n: usize) -> Result<&[u8]> {
     Ok(bytemuck::cast_slice(&b.as_logical_slice::<f32>()?[first..first + n]))
 }
 
+fn embed(decoder: &Stored, table: &[u8], id: u32, out: &mut [f32]) -> Result<()> {
+    let start = id as usize * decoder.row_bytes;
+    let raw = table.get(start..start + decoder.row_bytes).context(Refusal::History)?;
+    decoder.decode(raw, out)
+}
+
 /// Replace the scores in `near` by exact ones.
 fn rescore(full: &Lin, x: &[f32], near: &mut [(usize, f32)]) -> Result<()> {
     let mut row = vec![0.; full.width];
@@ -192,36 +199,49 @@ impl Graph<'_> {
         self.weight_bytes
     }
 
-    fn embed(&self, id: u32, out: &mut [f32]) -> Result<()> {
-        let stride = self.embedding.row_bytes;
-        let start = id as usize * stride;
-        let raw = self.table.get(start..start + stride).context(Refusal::History)?;
-        self.embedding.decode(raw, out)
-    }
-
-    fn embeddings(&self, lanes: &[Lane<'_>], out: &mut Vec<f32>) -> Result<()> {
+    /// The input rows of a window, and the same in each of the four streams.
+    /// The GPU waits for this, so several cores share a long window.
+    fn embeddings(&mut self, lanes: &[Lane<'_>], rows: usize) -> Result<()> {
+        let [Some(out), Some(streams)] = self.scratch.b.get_disjoint_mut(["embeds", "x0"]) else {
+            anyhow::bail!("Qwen4 scratch");
+        };
+        let out = &mut out.as_logical_mut_slice::<f32>()?[..rows * 2048];
+        let streams = &mut streams.as_logical_mut_slice::<f32>()?[..rows * 4 * 2048];
+        let mut sources = Vec::with_capacity(rows);
         for lane in lanes {
             let (mut images, mut videos) = (lane.media.image, lane.media.video);
             for token in lane.tokens {
-                let at = out.len();
-                out.resize(at + 2048, 0.0);
                 let soft = match token.id {
                     IMAGE_ID => &mut images,
                     VIDEO_ID => &mut videos,
                     id => {
-                        self.embed(id, &mut out[at..])?;
+                        sources.push((id, None));
                         continue;
                     }
                 };
                 ensure!(self.paired && soft.len() >= 2048, Refusal::Media);
                 let (row, rest) = soft.split_at(2048);
                 *soft = rest;
-                ensure!(row.iter().all(|v| v.is_finite()), Refusal::Media);
-                out[at..].copy_from_slice(row);
+                sources.push((token.id, Some(row)));
             }
             ensure!(images.is_empty() && videos.is_empty(), Refusal::Media);
         }
-        Ok(())
+        let (decoder, table) = (&self.embedding, &self.table[..]);
+        sources
+            .par_iter()
+            .zip(out.par_chunks_exact_mut(2048))
+            .zip(streams.par_chunks_exact_mut(4 * 2048))
+            .with_min_len(SMALL)
+            .try_for_each(|((&(id, soft), out), streams)| {
+                if let Some(row) = soft {
+                    ensure!(row.iter().all(|v| v.is_finite()), Refusal::Media);
+                    out.copy_from_slice(row);
+                } else {
+                    embed(decoder, table, id, out)?;
+                }
+                streams.chunks_exact_mut(2048).for_each(|s| s.copy_from_slice(out));
+                Ok(())
+            })
     }
 
     /// Whether `step` can run this lane. Nothing has changed if not.
@@ -280,51 +300,13 @@ impl Graph<'_> {
         if let Some(glp) = &self.glp {
             self.scratch.steering(device, rows, glp.rank)?;
         }
-        let mut embeds = Vec::with_capacity(rows * 2048);
-        self.embeddings(lanes, &mut embeds)?;
-        self.scratch.write("embeds", 0, &embeds)?;
         self.scratch.write("broken", 0, &vec![0u32; 2 * rows])?;
-        for (i, row) in embeds.chunks_exact(2048).enumerate() {
-            for j in 0..4 {
-                self.scratch.write("x0", (4 * i + j) * 2048, row)?;
-            }
-        }
+        self.embeddings(lanes, rows)?;
         for (lane, &span) in lanes.iter().zip(&spans) {
             for layer in (0..QSA).map(|i| 4 * i + 3) {
                 self.scratch.open(lane.slot, layer, span)?;
             }
         }
-        self.scratch
-            .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
-
-        // The draft block trails by one row: it reads a row's last streams
-        // together with the token after it.
-        let mut trail = Vec::new();
-        if self.draft.is_some() {
-            let mut start = 0;
-            for (lane, span) in lanes.iter().zip(&spans) {
-                let n = span.rows - usize::from(span.prefix == 0);
-                let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
-                self.scratch.open(lane.slot, LAYERS, t)?;
-                if span.prefix != 0 {
-                    let last: Vec<f32> =
-                        bytemuck::cast_slice::<u8, bf16>(lane.slot.read(Component::PreMixer)?)
-                            .iter()
-                            .map(|v| v.to_f32())
-                            .collect();
-                    self.scratch.write("first", span.lane * 8192, &last)?;
-                }
-                let before = match span.prefix {
-                    0 => None,
-                    _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
-                };
-                let positions = before.into_iter().chain(lane.tokens.iter().copied());
-                self.scratch.phases(rows + start, positions.take(n))?;
-                start += n;
-                trail.push(t);
-            }
-        }
-
         let caches: Vec<&Cache> = lanes.iter().map(|l| &*l.slot).collect();
         let inputs: Vec<_> = lanes.iter().map(|l| (&*l.slot, l.tokens)).collect();
         // Rows that something is sampled from, in lane order.
@@ -337,11 +319,7 @@ impl Graph<'_> {
             })
             .collect();
         let mut pass = self.gpu.pass()?;
-        let mut x = Streams {
-            at: "x0",
-            pending: false,
-            steer: None,
-        };
+        let mut x = Streams::new("x0");
         let blocks = &self.blocks;
         // Only the first layer is independent of the n-gram rows.
         let batches = {
@@ -357,6 +335,33 @@ impl Graph<'_> {
             ngrams.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
         }
         self.scratch.write("ngram", 0, &ngrams)?;
+        // The first layer, which runs meanwhile, reads none of this.
+        self.scratch
+            .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
+
+        // The draft block trails by one row: it reads a row's last streams
+        // together with the token after it.
+        let mut trail = Vec::new();
+        if self.draft.is_some() {
+            let mut start = 0;
+            for (lane, span) in lanes.iter().zip(&spans) {
+                let n = span.rows - usize::from(span.prefix == 0);
+                let t = Span::new(span.lane, start, n, span.prefix.saturating_sub(1));
+                self.scratch.open(lane.slot, LAYERS, t)?;
+                if span.prefix != 0 {
+                    let last = bytemuck::pod_collect_to_vec::<u8, f32>(lane.slot.read(Component::PreMixer)?);
+                    self.scratch.write("first", span.lane * 8192, &last)?;
+                }
+                let before = match span.prefix {
+                    0 => None,
+                    _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
+                };
+                let positions = before.into_iter().chain(lane.tokens.iter().copied());
+                self.scratch.phases(rows + start, positions.take(n))?;
+                start += n;
+                trail.push(t);
+            }
+        }
         let s = &self.scratch;
         let mut run = Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() };
         for (layer, block) in blocks.iter().enumerate().skip(1) {
@@ -394,7 +399,7 @@ impl Graph<'_> {
         } else {
             // Also without a reader: "q4_broken" then finds the same rows
             // whether or not another lane ends its prompt here.
-            run.settle(&mut x, None, 0)?;
+            run.settle(&mut x, None, 0, false)?;
         }
         let hidden = x.at;
         run.pass.barrier();
@@ -421,7 +426,7 @@ impl Graph<'_> {
                     run.fuse(w, (&s.b["embeds"], span.start + 1), from, row, span.rows - 1, cut)?;
                 }
             }
-            let mut x = Streams { at: x.other(), pending: false, steer: None };
+            let mut x = Streams::new(x.other());
             run.pass.barrier();
             run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
             let mut run = Run {
@@ -507,7 +512,7 @@ impl Graph<'_> {
                 stage.trail.extend_from_slice(&lane.tokens[..n - 1]);
                 let row = (span.start + n - 1) * 8192;
                 let row = self.scratch.b[hidden].as_logical_slice::<f32>()?[row..row + 8192].to_vec();
-                stage.last = row.iter().map(|&v| bf16::from_f32(v)).collect();
+                stage.last.clone_from(&row);
                 stage.hidden = row;
             }
             stages.push(stage);
@@ -618,7 +623,7 @@ impl Graph<'_> {
             for (row, l) in lead.iter().enumerate() {
                 spans.push(Span { start: row, ..l.row });
                 let mut embedding = vec![0.0; 2048];
-                self.embed(l.id, &mut embedding)?;
+                embed(&self.embedding, &self.table, l.id, &mut embedding)?;
                 self.scratch.write("embeds", row * 2048, &embedding)?;
                 self.scratch.write("carry", row * 8192, &l.hidden)?;
                 self.scratch.phases(row, std::iter::once(l.token))?;
@@ -631,7 +636,7 @@ impl Graph<'_> {
             for (span, rows) in std::mem::take(&mut undo) {
                 run.rewind(*span, *rows)?;
             }
-            let mut x = Streams { at: "x0", pending: false, steer: None };
+            let mut x = Streams::new("x0");
             if let (Some(w), 1..) = (&self.draft, rows) {
                 run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
                 run.pass.barrier();
@@ -682,7 +687,7 @@ impl Graph<'_> {
 struct Stage {
     tails: Vec<Vec<u8>>,
     trail: Vec<Token>,
-    last: Vec<bf16>,
+    last: Vec<f32>,
     hidden: Vec<f32>,
 }
 

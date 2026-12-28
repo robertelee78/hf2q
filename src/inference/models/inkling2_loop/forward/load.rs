@@ -47,11 +47,16 @@ impl Weights {
         name: &str,
         x: &MlxBuffer,
         y: &MlxBuffer,
+        status: &MlxBuffer,
     ) -> Result<bool> {
         match self.matrices.get(name) {
-            Some(matrix) => matrix.tile(e, r, d, x, y),
+            Some(matrix) => matrix.tile(e, r, d, x, y, status),
             None => Ok(false),
         }
+    }
+    /// Whether `project_tile` has a kernel for this matrix.
+    pub(super) fn has_tile(&self, name: &str) -> bool {
+        self.matrices.get(name).is_some_and(public::Matrix::has_tile)
     }
     pub(super) fn project_output(
         &self,
