@@ -23,7 +23,13 @@ use mlx_native::{
     metal, CommandEncoder, DType, GgmlType, GgufFile, KernelRegistry, MlxBuffer, MlxDevice,
 };
 
-const SHADER: &str = concat!(include_str!("public.metal"), include_str!("step.metal"));
+const SHADER: &str = concat!(
+    include_str!("public.metal"),
+    include_str!("step.metal"),
+    include_str!("shared.metal"),
+);
+/// From so many rows on, enough of them share experts to read each once.
+const SHARED_ROWS: usize = 8;
 /// Rows of a prompt that take the two joined NVFP4 launches. Those of the
 /// writing graph always take them.
 const STEP_ROWS: usize = 8;
@@ -636,6 +642,8 @@ struct Kernels {
     scale: metal::ComputePipelineState,
     /// The two joined launches, on a GPU that takes their groups.
     joined: Option<[metal::ComputePipelineState; 2]>,
+    /// The same for rows that share experts: list, ups, downs and sum.
+    shared: Option<[metal::ComputePipelineState; 4]>,
     /// For prompts that are read with them.
     tile: Option<tile::Kernels>,
 }
@@ -666,6 +674,20 @@ impl Kernels {
                 kernels
                     .iter()
                     .all(|k| k.max_total_threads_per_threadgroup() >= S as u64 * 32)
+            }),
+            shared: Some([
+                pipeline("inkling_shared_plan")?,
+                pipeline("inkling_shared_ups")?,
+                pipeline("inkling_shared_downs")?,
+                pipeline("inkling_shared_sum")?,
+            ])
+            .filter(|kernels| {
+                // The list has a SIMD group for each of up to 32 rows.
+                kernels[0].max_total_threads_per_threadgroup() >= 32 * 32
+                    && kernels.iter().all(|k| {
+                        k.thread_execution_width() == 32
+                            && k.max_total_threads_per_threadgroup() >= 256
+                    })
             }),
             tile: tiles.then(|| tile::Kernels::new(r, d)).transpose()?,
         })
@@ -894,6 +916,11 @@ impl Workspace {
             let buffers = [&self.down, &self.weights, &self.accumulated, status];
             return dispatch(e, &kernels.reduce, &p, &buffers, self.rows * K, 128);
         }
+        let shares = few && (SHARED_ROWS..=32).contains(&self.rows);
+        if let (true, Some(shared), Some(factors)) = (shares, &kernels.shared, layer.packed()) {
+            self.shared(e, shared, layer, factors, input, status);
+            return Ok(());
+        }
         if let (true, Some(joined), Some(factors)) = (few, &kernels.joined, layer.packed()) {
             self.joined(e, joined, layer, factors, input, status);
             return Ok(());
@@ -1022,6 +1049,89 @@ impl Workspace {
             ],
             metal::MTLSize::new(K as u64 / 4, self.rows as u64, 1),
             metal::MTLSize::new(S as u64 * 32, 1, 1),
+        );
+        e.memory_barrier();
+    }
+
+    /// The same experts, each read once for up to four of its rows. Same bits.
+    fn shared(
+        &self,
+        e: &mut CommandEncoder,
+        [plan, ups, downs, sum]: &[metal::ComputePipelineState; 4],
+        layer: &Layer,
+        [gate, up, down]: [&MlxBuffer; 3],
+        input: &MlxBuffer,
+        status: &MlxBuffer,
+    ) {
+        let rows = self.rows as u32;
+        let picks = self.rows as u64 * S as u64;
+        // The list of experts, four words for each, then two group counts.
+        // `order` has at least 128 words for each row.
+        let list = &self.order;
+        let groups = self.order.slice_view(16 * picks, 6);
+        let size = metal::MTLSize::new(4 * 32, 1, 1);
+        e.memory_barrier(); // a quantized router leaves none behind it
+        e.encode_threadgroups_with_args(
+            plan,
+            &[
+                (0, KernelArg::Bytes(as_bytes(&rows))),
+                (1, KernelArg::Buffer(&self.logits)),
+                (2, KernelArg::Buffer(&layer.bias)),
+                (3, KernelArg::Buffer(&self.weights)),
+                (4, KernelArg::Buffer(list)),
+                (5, KernelArg::Buffer(&groups)),
+                (6, KernelArg::Buffer(status)),
+            ],
+            metal::MTLSize::new(1, 1, 1),
+            metal::MTLSize::new((32 * self.rows as u64).max(E as u64), 1, 1),
+        );
+        e.memory_barrier();
+        let stride = [layer.gate.stride, layer.up.stride];
+        e.encode_threadgroups_indirect_with_args(
+            ups,
+            &[
+                (0, KernelArg::Buffer(list)),
+                (1, KernelArg::Buffer(input)),
+                (2, KernelArg::Buffer(&layer.gate.weights)),
+                (3, KernelArg::Buffer(&layer.up.weights)),
+                (4, KernelArg::Buffer(gate)),
+                (5, KernelArg::Buffer(up)),
+                (6, KernelArg::Buffer(&self.mid)),
+                (7, KernelArg::Buffer(status)),
+                (8, KernelArg::Bytes(as_bytes(&stride))),
+            ],
+            &groups,
+            0,
+            metal::MTLSize::new(H as u64 / (4 * 2), picks, 1),
+            size,
+        );
+        e.memory_barrier();
+        e.encode_threadgroups_indirect_with_args(
+            downs,
+            &[
+                (0, KernelArg::Buffer(list)),
+                (1, KernelArg::Buffer(&self.mid)),
+                (2, KernelArg::Buffer(&layer.down.weights)),
+                (3, KernelArg::Buffer(down)),
+                (4, KernelArg::Buffer(&self.down)),
+                (5, KernelArg::Bytes(as_bytes(&layer.down.stride))),
+            ],
+            &groups,
+            12,
+            metal::MTLSize::new(K as u64 / (4 * 4), picks, 1),
+            size,
+        );
+        e.memory_barrier();
+        e.encode_threadgroups_with_args(
+            sum,
+            &[
+                (0, KernelArg::Buffer(&self.down)),
+                (1, KernelArg::Buffer(&self.weights)),
+                (2, KernelArg::Buffer(&self.accumulated)),
+                (3, KernelArg::Buffer(status)),
+            ],
+            metal::MTLSize::new((self.rows * K / 256) as u64, 1, 1),
+            metal::MTLSize::new(256, 1, 1),
         );
         e.memory_barrier();
     }
