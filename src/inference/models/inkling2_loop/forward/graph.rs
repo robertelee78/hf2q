@@ -638,6 +638,7 @@ impl Graph {
         let rows = Rows::new(lanes)?;
         let n = rows.len();
         ensure!(n <= self.rows, "invalid Inkling window");
+        self.fits(n)?;
         self.window += 1;
         self.fresh_rows = rows.fresh as usize;
         // More rows of a conversation are its proposals, never a second lane.
@@ -678,6 +679,44 @@ impl Graph {
         pass.finish()?;
         self.check()?;
         Ok(live)
+    }
+
+    /// A row without a place in one of the buffers would write behind its end.
+    fn fits(&self, n: usize) -> Result<()> {
+        let one = [
+            &self.widening,
+            &self.q,
+            &self.rel,
+            &self.sink,
+            &self.gate,
+            &self.dynamic[0],
+            &self.dynamic[1],
+            &self.key,
+            &self.value,
+            &self.relative,
+            &self.scratch,
+            &self.gated,
+            &self.output,
+            &self.scores,
+        ];
+        let one = one
+            .into_iter()
+            .chain(&self.planes)
+            .chain(&self.fresh)
+            .map(|b| (b, n));
+        let more = [
+            (&self.query, n + BLOCK),
+            (&self.inputs, 3 * n),
+            (&self.stage, 3 * n),
+        ];
+        for (buffer, rows) in one.chain(more) {
+            let room = buffer.shape()[0];
+            ensure!(
+                rows <= room,
+                "an Inkling step needs {rows} rows and a buffer has {room}"
+            );
+        }
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {
@@ -820,15 +859,7 @@ impl Graph {
             .any(|t| t.pending.as_ref().is_some_and(|p| p.emit));
         blocks.push(live);
         if stop.is_none() && emit {
-            self.head(
-                &mut pass.encoder,
-                r,
-                d,
-                bank,
-                n,
-                &blocks,
-                lanes[0].valid,
-            )?;
+            self.head(&mut pass.encoder, r, d, bank, n, &blocks, lanes[0].valid)?;
             blocks.clear();
         }
         Ok((pass, live, taps, blocks))
