@@ -334,14 +334,17 @@ fn interactive_setup_uses_current_values_and_records_explicit_operator_choices()
     let output = execute_fake(
         prompt_args(&root),
         true,
-        " q5_k_m \n n \n y \n 9090 \n 24GiB \n",
+        " q5_k_m \n 2 \n y \n 9090 \n 24GiB \n",
     )
     .unwrap();
-    assert!(output.contains("[Y/n]"));
+    // The LAN question, whose default is localhost-only.
+    assert!(output.contains("[y/N]"));
+    // Setup no longer offers the serial scheduler.
+    assert!(!output.contains("Optimize serving"));
     let config = OperatorConfigV2::parse(&fs::read(root.join("config.toml")).unwrap()).unwrap();
     assert_eq!(config.convert.quant, "q5_k_m");
-    assert_eq!(config.serve.scheduler, ConfiguredScheduler::FifoSerial);
-    assert_eq!(config.serve.max_slots, 1);
+    assert_eq!(config.serve.scheduler, ConfiguredScheduler::InflightBatched);
+    assert_eq!(config.serve.max_slots, 2);
     assert_eq!(config.serve.host, "0.0.0.0");
     assert_eq!(config.serve.port, 9090);
     assert_eq!(config.serve.kv_persist_budget.as_deref(), Some("24GiB"));
