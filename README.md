@@ -391,6 +391,15 @@ and those of layers 20-23 in 8 bits.
 | `nvfp4` | 17.6 GB | kept as they are | Q8_0 | Q8_0 |
 | `q4_k_m` | 15.7 GB | kept as they are | Q4_K, down matrices Q8_0 | Q4_K, output matrix Q8_0 |
 
+These types convert every expert again, in the mix that other converters use:
+
+| `--quant` | Size | | `--quant` | Size |
+|---|---:|---|---|---:|
+| `bf16` | 52.2 GB | | `q4_k_s` | 16.1 GB |
+| `q6_k` | 23.5 GB | | `iq4_nl` | 15.3 GB |
+| `q5_k_m` | 19.9 GB | | `q4_0` | 14.9 GB |
+| `q5_k_s` | 18.6 GB | | `iq4_xs` | 14.8 GB |
+
 What each loses against the source weights, measured with llama.cpp on 16
 passages of 2,048 tokens of code and documentation:
 

@@ -477,18 +477,17 @@ fn run(cli: Cli) -> Result<(), AppError> {
             }
             if let Some(family) = &args.experimental_family {
                 let source = args.hf_dir.as_deref().expect("clap requires hf_dir");
-                let quant = args.quant.as_deref().expect("clap requires quant").to_ascii_uppercase();
+                let quant = args.quant.as_deref().expect("clap requires quant");
                 let output = args.output.as_deref().expect("clap requires output");
                 let bundle = |path| crate::core::split_artifact::is_split_document_path(path);
                 // Reading or writing a .hf2q.json bundle has its own profiles.
                 if family == arch::entries::inkling2_loop::ENTRY.arch
-                    && matches!(quant.as_str(), "Q8_0" | "Q4_K_M" | "NVFP4")
                     && !bundle(source)
                     && !bundle(output)
                 {
                     return convert::arch::inkling2_loop::convert_public(
                         source,
-                        &quant,
+                        quant,
                         output,
                         None,
                         None,
@@ -529,7 +528,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 let (Some(quant), Some(output)) = (args.quant.as_deref(), args.output.as_deref()) else {
                     return Err(AppError::Input(anyhow::anyhow!(match family {
                         OwnConverter::Qwen4 => "Qwen4 needs --quant bf16, q8_0 or q4_k_m, and --output NAME.hf2q.json",
-                        OwnConverter::Inkling => "Inkling needs --quant q8_0, q4_k_m or nvfp4, and --output NAME.gguf",
+                        OwnConverter::Inkling => "Inkling needs --quant, for example q4_k_m, nvfp4 or q8_0, and --output NAME.gguf",
                     })));
                 };
                 family.check_options(&args)?;
