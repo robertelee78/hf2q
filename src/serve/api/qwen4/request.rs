@@ -8,7 +8,7 @@ use crate::core::qwen4_encoding::{Chat, Effort, Json, VOCAB};
 use crate::serve::api::{
     gcd_policy,
     grammar::{request as constraints, GrammarRuntime},
-    reasoning_controls::{reasoning_controls_from_request, EffortLevel},
+    reasoning_controls::{reasoning_controls_from_request, EffortLevel, ThinkingLevels},
     schema::{ApiError, ChatCompletionRequest, OverflowPolicy, ToolChoiceValue},
     state::ServerConfig,
 };
@@ -92,6 +92,13 @@ impl From<EffortLevel> for Effort {
             EffortLevel::Max => Self::Xhigh,
         }
     }
+}
+
+pub(super) fn thinking_levels() -> ThinkingLevels {
+    ThinkingLevels::new(|name| {
+        name.and_then(EffortLevel::parse)
+            .map_or(Effort::default(), Effort::from)
+    })
 }
 
 // The typed OpenAI request validates the public surface. E1 must see original

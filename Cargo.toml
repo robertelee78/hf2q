@@ -78,7 +78,7 @@ exclude = [
     "!docs/research/ADR-066-q1-m5ultra-results.json",
     "!docs/research/ADR-066-c9a-1214-lossless-results.json",
     "!docs/research/adr070-hub-lock.json",
-    "archive/",
+    "/archive/",
     "docs/reference-lock.md",
     # Per-runbook docs that ship at the URL via repository link.
     "docs/operator-peer-refresh-runbook.md",

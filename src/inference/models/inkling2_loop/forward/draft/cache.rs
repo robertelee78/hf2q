@@ -30,10 +30,20 @@ impl Memory {
 
     pub(in super::super) fn disable(&mut self, error: &anyhow::Error) {
         if self.active {
-            tracing::warn!(%error, "Inkling optional drafting disabled; continuing target-only");
+            tracing::warn!(%error, "Inkling writes the rest of this answer without drafting");
             self.active = false;
         }
         self.history.forget();
+    }
+
+    /// An error ends drafting for one request only. The next one starts again;
+    /// its rows then follow an empty history.
+    pub(super) fn enable(&mut self) -> Result<()> {
+        if !self.active {
+            self.prompt.status.as_mut_slice::<u32>()?[0] = 0;
+            self.active = true;
+        }
+        Ok(())
     }
 
     pub(super) fn rewind(&mut self, position: usize) {

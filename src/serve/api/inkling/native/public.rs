@@ -405,6 +405,7 @@ pub(crate) fn serve_public(
             signal(SignalKind::interrupt())?,
         ))
     })?;
+    targets[0].warm()?;
     ready(&listener, &id, slots as u32, context)?;
     let server = rt.spawn(async move {
         let stop_on_signal = stop.clone();

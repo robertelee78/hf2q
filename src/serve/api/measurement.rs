@@ -72,6 +72,18 @@ fn grammar_control(config: &ServerConfig) -> Value {
     })
 }
 
+/// Whether the loaded model is steered, and the dose that replaces the GLP
+/// file's own.
+fn glp_control(active: bool, alpha_override_bits: Option<u32>) -> Value {
+    json!({"active": active, "alpha_override_bits": alpha_override_bits})
+}
+
+/// The same place and names for the servers of Qwen4 and Inkling, which have
+/// their own runtime report. The rest of the snapshot is not theirs.
+pub(super) fn glp_snapshot(active: bool, alpha_override: Option<f32>) -> Value {
+    json!({"active_controls": {"glp": glp_control(active, alpha_override.map(f32::to_bits))}})
+}
+
 pub(super) fn snapshot(state: &AppState, engines: &[Arc<LoadedEngine<Engine>>]) -> Value {
     // A measurement uses one owned runtime/model. Refuse an ambiguous pool
     // instead of selecting the first model or silently binding another one.
@@ -170,8 +182,10 @@ pub(super) fn snapshot(state: &AppState, engines: &[Arc<LoadedEngine<Engine>>]) 
             ),
         },
         "active_controls": {
-            "glp": {"active": loaded.config_identity.glp_active,
-                    "alpha_override_bits": loaded.config_identity.glp_alpha_bits},
+            "glp": glp_control(
+                loaded.config_identity.glp_active,
+                loaded.config_identity.glp_alpha_bits,
+            ),
             "grammar": grammar_control(&state.config),
             "dwq_overlay": loaded.config_identity.dwq_overlay,
             // ADR-067 D6: the DFlash2 policy as resolved for this engine
