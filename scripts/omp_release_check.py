@@ -104,7 +104,8 @@ class Server:
         if cpu >= self.work[0] + 3 or self.log.stat().st_size != self.work[1]:
             self.work, self.moved = (cpu, self.log.stat().st_size), time.monotonic()
         if self.process.poll() is not None and doing != 'the server stops':
-            raise SystemExit(f'the server ended while {doing}; see {self.log.name}')
+            last = (self.log.read_text(errors='replace').strip() or 'no message').splitlines()[-1]
+            raise SystemExit(f'the server ended while {doing}; its last words: {last}')
         if time.monotonic() - self.moved > STUCK:
             self.process.kill()  # no agent needs to wait any longer
             raise SystemExit(f'stuck while {doing}: nothing happened for {STUCK} seconds')
