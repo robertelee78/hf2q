@@ -143,8 +143,8 @@ process environment is no longer written, so other models in the process
 keep the environment default regardless of load order.
 Also since 2026-08-21, `hf2q setup` persists the qualified agentic serving
 profile (repetition penalty 1.05, thinking budget 2048, tool-continuation
-budget 512) into `config.toml` when the operator optimizes for long agent
-and tool-use prompts, and `hf2q serve` applies those values only to
+budget 512) into `config.toml` (until 2026-12-26 only when the operator chose
+to optimize for long agent and tool-use prompts), and `hf2q serve` applies those values only to
 environment variables the operator has not exported. Vision is a
 separately measured candidate surface and does not inherit text-only
 performance authority.

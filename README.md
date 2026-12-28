@@ -141,7 +141,7 @@ hf2q setup --accept-defaults
 The canonical Qwen3.8 guide profile records Q4_K_M conversion, localhost port
 8081, and inflight-batched serving with four active slots, the same scheduler and slot
 count a plain `hf2q serve` uses with no config. Interactive setup can
-change those choices for another workload or model family. Explicit command
+change those choices, except the scheduler, which only `--serve-scheduler` sets. Explicit command
 flags still win. The active-slot count accepts 1-8 on every family (default
 4); a value above 8 is rejected because raising the bound requires a
 hands-on qualification at the new width. Use the global
@@ -807,6 +807,9 @@ For inflight chat, an omitted completion limit fits the remaining context.
 An explicit limit must fit alongside the prompt, even with one drafting slot.
 `hf2q info` previews the host decision; `/hf2q/v1/runtime` reports the
 loaded routes and reason under `measurement_snapshot.active_controls.default_routes`.
+With one model loaded, `measurement_snapshot.active_controls.glp.active` there
+says whether it is steered with `--glp`. With several, each entry of
+`pool.resident` says it as `engine_config.glp_active`.
 Device or memory limits can prevent activation. A four-slot server can
 stream prose one token at a time and speculate inside tool calls; check
 the server's per-request proposal and acceptance counts for actual use.
