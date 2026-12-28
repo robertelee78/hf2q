@@ -231,7 +231,8 @@ kernel void inkling_draft_recur(
     latent[i] = id_b(precise::tanh(id_b(raw[2 * ID_RANK + i] + bias[2 * ID_RANK + i])));
 }
 
-// The first of the largest corrected scores, in two rounds.
+// The first of the largest corrected scores, in two rounds, and its share of
+// the probability: the drafter's own chance that the token is right.
 inline float id_score(constant IdStep &p, device const float *base, device const float *delta,
                       device const float *bias, uint i) {
     const float x = id_b(id_b(base[p.step * p.stride + i]) + id_b(delta[i] + bias[i]));
@@ -240,7 +241,7 @@ inline float id_score(constant IdStep &p, device const float *base, device const
 kernel void inkling_draft_best(
         constant IdStep &p [[buffer(0)]],
         device const float *base [[buffer(1)]], device const float *delta [[buffer(2)]],
-        device const float *bias [[buffer(3)]], device float2 *best [[buffer(4)]],
+        device const float *bias [[buffer(3)]], device float4 *best [[buffer(4)]],
         uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     float top = -INFINITY;
     uint at = UINT_MAX;
@@ -250,11 +251,16 @@ kernel void inkling_draft_best(
     }
     const float peak = simd_max(top);
     at = simd_min(top == peak ? at : UINT_MAX);
-    if (lane == 0) best[g] = float2(peak, as_type<float>(at));
+    float sum = 0;
+    for (uint i = g * 1024 + lane; i < min((g + 1) * 1024, p.valid); i += 32)
+        sum += precise::exp(id_score(p, base, delta, bias, i) - peak);
+    sum = simd_sum(sum);
+    if (lane == 0) best[g] = float4(peak, as_type<float>(at), sum, 0);
 }
 kernel void inkling_draft_pick(
         constant IdStep &p [[buffer(0)]],
-        device const float2 *best [[buffer(1)]], device uint *tokens [[buffer(2)]],
+        device const float4 *best [[buffer(1)]], device uint *tokens [[buffer(2)]],
+        device float *chances [[buffer(3)]],
         uint lane [[thread_index_in_threadgroup]]) {
     float top = -INFINITY;
     uint at = UINT_MAX;
@@ -262,5 +268,12 @@ kernel void inkling_draft_pick(
         if (best[i].x > top) { top = best[i].x; at = as_type<uint>(best[i].y); }
     const float peak = simd_max(top);
     at = simd_min(top == peak ? at : UINT_MAX);
-    if (lane == 0) tokens[p.step] = at < p.valid ? at : 0;
+    float sum = 0;
+    for (uint i = lane; i < (p.valid + 1023) / 1024; i += 32)
+        sum += best[i].z * precise::exp(best[i].x - peak);
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        tokens[p.step] = at < p.valid ? at : 0;
+        chances[p.step] = 1.0f / sum;
+    }
 }

@@ -92,16 +92,17 @@ impl Target<'_> {
     pub(crate) const PREFILL_ROWS: usize = 128;
 
     /// Tiles for the wide kernels, best first; admission takes the first that
-    /// fits. The first is only for a conversation that nobody waits for.
+    /// fits. Those above `SHARED_ROWS` are only for the oldest prompt while
+    /// nobody writes and no shorter prompt may go first.
     pub(super) const WIDE_ROWS: [usize; 7] = [8192, 4096, 2048, 1024, 512, 256, Self::PREFILL_ROWS];
     /// A wider tile than this gives way to a drafter that would not fit.
     pub(super) const PLAIN_ROWS: usize = 2048;
-    /// The most rows of a tile while other conversations are at work: they
-    /// wait for whole visits.
+    /// The most rows of a tile while other conversations write: they wait for
+    /// whole visits.
     pub(super) const SHARED_ROWS: usize = 1024;
     const FEW: usize = 32;
 
-    /// The most prompt tokens of a tile while other conversations are at work.
+    /// The most prompt tokens of a tile while other conversations write.
     pub(crate) fn prefill_rows(&self) -> usize {
         self.prompt_rows
     }
@@ -115,6 +116,14 @@ impl Target<'_> {
     pub(crate) fn few_stages(&self) -> Option<usize> {
         let rows = self.tile.as_ref()?.space.write.live.element_count() / WIDTH;
         (rows > Self::PLAIN_ROWS).then(|| 2 * (Self::WIDE_ROWS[0] / rows).max(1))
+    }
+
+    /// Whether this conversation has the work space for a wider tile than
+    /// those beside others, in a tile or between two.
+    pub(crate) fn holds_wide(&self) -> bool {
+        let tile = self.tile.as_ref().map(|tile| &tile.space);
+        let mut spaces = tile.into_iter().chain(&self.space);
+        spaces.any(|space| space.full > self.prompt_rows)
     }
 
     /// Rows of the tile at `at` when `rows` more rows follow from there. The
