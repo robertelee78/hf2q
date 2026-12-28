@@ -48,12 +48,51 @@ pub(super) struct Gpu<'d> {
     picks: usize,
 }
 
+/// "q4_down_rows" for one to eight rows.
+const DOWN_Q8: [&str; ROWWISE] = [
+    "q4_down_q8_1",
+    "q4_down_q8_2",
+    "q4_down_q8_3",
+    "q4_down_q8_4",
+    "q4_down_q8_5",
+    "q4_down_q8_6",
+    "q4_down_q8_7",
+    "q4_down_q8_8",
+];
+const DOWN_BF16: [&str; ROWWISE] = [
+    "q4_down_bf16_1",
+    "q4_down_bf16_2",
+    "q4_down_bf16_3",
+    "q4_down_bf16_4",
+    "q4_down_bf16_5",
+    "q4_down_bf16_6",
+    "q4_down_bf16_7",
+    "q4_down_bf16_8",
+];
+
 /// The kernels of step.metal, with the threads of a threadgroup. They do several
 /// steps for few rows at once and were measured on GPUs with matrix units only.
 const JOINED: &[(&str, u64)] = &[
     ("q4_delta", 1024),
     ("q4_down_q8", 256),
     ("q4_down_bf16", 256),
+    ("q4_norm", 256),
+    (DOWN_Q8[0], 64),
+    (DOWN_Q8[1], 64),
+    (DOWN_Q8[2], 64),
+    (DOWN_Q8[3], 64),
+    (DOWN_Q8[4], 64),
+    (DOWN_Q8[5], 64),
+    (DOWN_Q8[6], 64),
+    (DOWN_Q8[7], 64),
+    (DOWN_BF16[0], 64),
+    (DOWN_BF16[1], 64),
+    (DOWN_BF16[2], 64),
+    (DOWN_BF16[3], 64),
+    (DOWN_BF16[4], 64),
+    (DOWN_BF16[5], 64),
+    (DOWN_BF16[6], 64),
+    (DOWN_BF16[7], 64),
     ("q4_steer", 256),
     ("q4_up_q8", 256),
     ("q4_up_bf16", 256),
@@ -292,6 +331,21 @@ impl Pass<'_, '_> {
             let x = x.slice_view((at * w.width * 4) as u64, n * w.width);
             let y = y.slice_view((at * w.rows * 4) as u64, n * w.rows);
             self.product(w, &x, &y, n)?;
+        }
+        Ok(())
+    }
+
+    /// The down products of "q4_down" for rows that "q4_norm" has written.
+    pub fn down_rows(&mut self, w: &Lin, norm: &B, down: &B, rows: usize) -> Result<()> {
+        let kernels = if w.ty == GgmlType::Q8_0 { DOWN_Q8 } else { DOWN_BF16 };
+        for at in (0..rows).step_by(ROWWISE) {
+            let n = ROWWISE.min(rows - at);
+            self.run(
+                kernels[n - 1],
+                [n, w.rows, 0, 0],
+                &[(1, &w.data, 0), (7, norm, at * 8192), (8, down, at * 4 * w.rows)],
+                Size::Groups(2 * w.rows, 1, 64),
+            )?;
         }
         Ok(())
     }

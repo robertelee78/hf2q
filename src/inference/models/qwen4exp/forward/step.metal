@@ -94,6 +94,14 @@ struct Q8 {
         float d = float(*reinterpret_cast<device const half *>(p));
         return d * (dot(float4(char4(q[0])), a) + dot(float4(char4(q[1])), b));
     }
+    // The same in two steps, for several rows.
+    struct Eight { float4 a, b; float d; };
+    static Eight open(device const uchar *row, uint k) {
+        device const uchar *p = row + bytes(k);
+        device const packed_char4 *q = reinterpret_cast<device const packed_char4 *>(p + 2 + k % 32);
+        return {float4(char4(q[0])), float4(char4(q[1])), float(*reinterpret_cast<device const half *>(p))};
+    }
+    static float dot8(thread const Eight &w, float4 a, float4 b) { return w.d * (dot(w.a, a) + dot(w.b, b)); }
 };
 struct Bf16 {
     static uint bytes(uint k) { return k * 2; }
@@ -101,6 +109,12 @@ struct Bf16 {
         device const bfloat4 *q = reinterpret_cast<device const bfloat4 *>(row + bytes(k));
         return dot(float4(q[0]), a) + dot(float4(q[1]), b);
     }
+    struct Eight { float4 a, b; };
+    static Eight open(device const uchar *row, uint k) {
+        device const bfloat4 *q = reinterpret_cast<device const bfloat4 *>(row + bytes(k));
+        return {float4(q[0]), float4(q[1])};
+    }
+    static float dot8(thread const Eight &w, float4 a, float4 b) { return dot(w.a, a) + dot(w.b, b); }
 };
 
 static inline float added(float x, float scale, float branch) { return x + scale * branch; }
@@ -219,6 +233,56 @@ kernel void q4_up(constant Params &p [[buffer(0)]], device const uchar *w [[buff
     y += simd_shuffle_xor(y, 8);
     if (lane % 16 == 0) out[g.y * 2048 + col] = y * 0.25f;
 }
+
+// q4_down in two steps with the same bits, for more than one row: the first
+// normalizes every row once, the second reads the weights once for all rows.
+kernel void q4_norm(constant Params &p [[buffer(0)]], device const float *x [[buffer(2)]],
+                    device const float *coeff [[buffer(3)]], device const float *branch [[buffer(4)]],
+                    device const float *wn [[buffer(5)]], device float *out [[buffer(6)]],
+                    device float *norm [[buffer(7)]], device const float *steer [[buffer(9)]],
+                    device const float *direction [[buffer(10)]], uint g [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float cells[8];
+    uint stream = g % 4, at = g * 2048 + tid;
+    float scale = p.b ? coeff[g] : 0.0f, dose = p.c ? steer[g / 4] : 0.0f;
+    float v[8], sum = 0;
+    for (uint j = 0; j < 8; ++j) {
+        v[j] = x[at + j * 256];
+        if (p.b) v[j] += scale * branch[g / 4 * 2048 + tid + j * 256];
+        if (p.c) v[j] = steered(v[j], dose, direction[stream * 2048 + tid + j * 256]);
+        sum += v[j] * v[j];
+    }
+    float inv = rsqrt(group_sum(sum, cells, tid) / 2048.0f + 1e-6f);
+    for (uint j = 0; j < 8; ++j) {
+        norm[at + j * 256] = v[j] * inv * wn[stream * 2048 + tid + j * 256];
+        if (p.b | p.c) out[at + j * 256] = v[j];
+    }
+}
+template <typename W, uint R>
+kernel void q4_down_rows(constant Params &p [[buffer(0)]], device const uchar *w [[buffer(1)]],
+                         device const float4 *norm [[buffer(7)]], device float *down [[buffer(8)]],
+                         uint g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint i = g * 2 + sg, stream = i / p.a;
+    if (stream > 3) return;
+    device const uchar *row = w + i * W::bytes(2048);
+    float y[R] = {};
+    for (uint k = lane * 64; k < lane * 64 + 64; k += 8) {
+        typename W::Eight q = W::open(row, k);
+        for (uint r = 0; r < R; ++r) {
+            device const float4 *x = norm + ((r * 4 + stream) * 2048 + k) / 4;
+            y[r] += W::dot8(q, x[0], x[1]);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        float sum = simd_sum(y[r]);
+        if (lane == 0) down[(r * 4 + stream) * p.a + i % p.a] = sum;
+    }
+}
+typedef decltype(q4_down_rows<Q8, 1>) DownRows;
+#define DOWN(R) template [[host_name("q4_down_q8_" #R)]] kernel DownRows q4_down_rows<Q8, R>; \
+                template [[host_name("q4_down_bf16_" #R)]] kernel DownRows q4_down_rows<Bf16, R>;
+DOWN(1) DOWN(2) DOWN(3) DOWN(4) DOWN(5) DOWN(6) DOWN(7) DOWN(8)
 
 typedef decltype(q4_down<Q8>) DownKernel;
 typedef decltype(q4_up<Q8>) UpKernel;
