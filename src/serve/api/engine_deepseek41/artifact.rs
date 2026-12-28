@@ -338,13 +338,17 @@ impl Prepared {
     ) -> Result<super::ResourcePlan> {
         let execution = self.routes.execution.value;
         let served = execution == Execution::Served;
+        let physical = super::CapacitySnapshot::for_info().physical_memory_bytes()?;
         let mut plan = super::load_resource_admission::plan(
             gguf,
             shape.context,
             super::EngineMode::SlotAware { max_slots: shape.slots },
             super::load_resource_admission::AllocationProfile { plain: !served, ..Default::default() },
-            super::CapacitySnapshot::for_info().physical_memory_bytes()?,
+            physical,
         )?;
+        if self.cfg.num_hidden_layers == 40 {
+            plan.os_reserve_bytes = g6::os_reserve(physical);
+        }
         // Tensors the graph cannot read as stored are copied. The stored form
         // is then left out of the mapping, except for a page at either end.
         let (mut kept, mut loading) = (0u64, 0u64);
