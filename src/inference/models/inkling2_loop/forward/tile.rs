@@ -266,6 +266,29 @@ impl Target<'_> {
         }
     }
 
+    /// Read a prompt that nobody sent and forget it, so that the first long
+    /// one does not wait for the buffers of the widest tile. One row more than
+    /// a tile beside others has is enough for that.
+    pub(crate) fn warm(&mut self) -> Result<()> {
+        let n = (self.prompt_rows + 1).min(self.widest_rows);
+        if self.reading == Reading::Narrow || n > self.capacity {
+            return Ok(());
+        }
+        let ids: Vec<u32> = (0..n as u32).collect();
+        self.joined = Some(n);
+        let mut read = self.begin_prefill(&ids, true);
+        while read.is_ok() && self.tile.is_some() {
+            let until = Instant::now() + std::time::Duration::from_secs(1);
+            read = self.resume_row(usize::MAX, until).map(|_| ());
+        }
+        match read {
+            // Values are at fault: that is for the prompt that meets them.
+            Err(error) if !self.recovered(&error) => return Err(error),
+            _ => (),
+        }
+        self.reset()
+    }
+
     fn space(&mut self, n: usize) -> Result<Box<Space>> {
         let (d, slots) = (self.ops.device, self.slots.len());
         if self.reading == Reading::Narrow {
