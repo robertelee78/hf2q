@@ -119,13 +119,13 @@ impl Schedule<'_, '_> {
             .collect();
         let most = lane.table.charge().envelope.tokens;
         let most = if self.waiting.is_empty() { most } else { most.min(forward::WINDOW) };
-        let mut grants = allot(&demand, first, self.pace.owes(), most)?;
+        let mut grants = allot(&demand, first, self.pace.owes(), self.pace.piece(), most)?;
         let answers = demand.iter().zip(&grants);
         let answer = answers.into_iter().any(|(d, &n)| matches!(d, Demand::Decode(_)) && n > 0);
         if !answer {
             // Also when a picture has to be encoded first: the answers go on.
             self.passed = oldest.is_some_and(|i| grants[i] == 0);
-            self.pace.read(0.0, false);
+            self.pace.read(0, 0.0, false);
         }
 
         for i in 0..self.active.len() {
@@ -265,7 +265,7 @@ impl Schedule<'_, '_> {
         let took = start.elapsed().as_secs_f64();
         match answer {
             true => self.pace.answered(took),
-            false => self.pace.read(took, writing),
+            false => self.pace.read(order.iter().map(|&i| grants[i]).sum(), took, writing),
         }
         let ends: Vec<_> = turns.into_iter().map(|(_, end)| end).collect();
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {

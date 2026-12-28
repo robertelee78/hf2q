@@ -2,10 +2,15 @@
 use super::SMALL;
 use anyhow::{ensure, Result};
 
-/// Prompt rows that are read at once while others are being answered. On an M5
-/// Ultra the answers stop for up to 0.17 seconds, with 512 rows for 0.12, but
-/// a row costs much less in the larger window.
+/// Prompt rows that are read at once while others are being answered. A window
+/// costs a lot before its first row, so a larger one is faster, but the
+/// answers stop meanwhile. The size follows the times on this Mac; see `Pace`.
+const PIECES: [usize; 3] = [PIECE, 1536, 2048];
 const PIECE: usize = 1024;
+
+/// A piece should take less than this many seconds, so that an answer pauses
+/// for less than 0.35 with the window that writes it.
+const PAUSE: f64 = 0.33;
 
 /// So many prompts of up to a piece are read at once while others are being
 /// answered: a window costs a lot before its first row.
@@ -44,6 +49,8 @@ pub struct Pace {
     /// Seconds for the answers after the last piece, and their windows so far.
     owed: f64,
     answered: usize,
+    /// Which of `PIECES` the next piece has.
+    size: usize,
 }
 
 impl Pace {
@@ -58,13 +65,24 @@ impl Pace {
         self.answered += 1;
     }
 
-    /// Part of a prompt was read, while others were being answered or not.
-    pub fn read(&mut self, seconds: f64, beside: bool) {
+    /// Rows of the next piece beside answers.
+    pub fn piece(&self) -> usize {
+        PIECES[self.size]
+    }
+
+    /// So many rows of prompts were read, while others were being answered or not.
+    pub fn read(&mut self, rows: usize, seconds: f64, beside: bool) {
         self.answered = 0;
         self.owed = 0.0;
         if beside {
             self.pieces.add(seconds);
             self.owed = seconds.min(self.pieces.typical()) * SHARE / (1.0 - SHARE);
+            // The next size takes up to 1.4 times as long.
+            if rows <= self.piece() && seconds > PAUSE {
+                self.size = self.size.saturating_sub(1);
+            } else if rows == self.piece() && 1.4 * seconds < PAUSE {
+                self.size = (self.size + 1).min(PIECES.len() - 1);
+            }
         }
     }
 }
@@ -98,11 +116,13 @@ fn part(read: usize, rows: usize, room: usize) -> usize {
 ///
 /// The answers go first if they are `owed` a window. The prompt of lane `first`
 /// comes before the others, and those shortest remainder first, so that one is
-/// finished before the next one starts.
+/// finished before the next one starts. Beside answers a long one gets `piece`
+/// rows.
 pub fn allot(
     demand: &[Demand],
     first: Option<usize>,
     owed: bool,
+    piece: usize,
     capacity: usize,
 ) -> Result<Vec<usize>> {
     let mut rows = vec![0; demand.len()];
@@ -134,7 +154,7 @@ pub fn allot(
             }
         } else {
             prompts.truncate(short.clamp(1, TOGETHER));
-            left = (prompts.len() * PIECE).min(capacity);
+            left = if short == 0 { piece } else { prompts.len() * PIECE }.min(capacity);
         }
         prompts.retain(|p| p.4 > SMALL);
         for (i, (.., lane, read, n)) in prompts.into_iter().enumerate() {
