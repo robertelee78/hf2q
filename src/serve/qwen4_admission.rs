@@ -15,7 +15,7 @@ use super::resident_memory::{self, Commitment, Ledger, Reservation};
 use super::{dflash2_policy, operator_settings};
 use crate::cli;
 use crate::inference::glp::{self, flash1017::AdmittedStandard, standard::support::Geometry};
-use crate::inference::models::qwen4exp::{cache, files::Files, forward::Source, ple};
+use crate::inference::models::qwen4exp::{cache, files::Files, forward::{self, Source}, ple};
 use mlx_native::gguf::GgufFile;
 use crate::setup::ServeDefaultsV2;
 use anyhow::{ensure, Context, Result};
@@ -356,7 +356,7 @@ fn admit(
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
-    let matrix_units = crate::inference::models::qwen4exp::forward::matrix_units(&device);
+    let matrix_units = forward::matrix_units(&device);
     let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
     let stash = config
         .slot_spill_budget_bytes
@@ -374,8 +374,12 @@ fn admit(
         fixed,
         shortest,
     ) {
-        // A shorter context costs more than a slower draft.
-        for &weights in &weights {
+        // A shorter context costs more than a slower draft, and that more than
+        // smaller windows.
+        let long = matrix_units && context > forward::WINDOW;
+        let windows = [forward::LONG, forward::WINDOW];
+        let windows = &windows[usize::from(!long)..];
+        for (&weights, &window) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -390,6 +394,7 @@ fn admit(
                     media: media(slots as usize),
                     stash,
                     matrix_units,
+                    window,
                 },
             };
             match candidate.reserve(resident_memory::process(), path, pool, || {

@@ -22,6 +22,7 @@ use mlx_native::{
 const SOURCE: &str = include_str!("graph.metal");
 const TENSOR: &str = include_str!("tensor.metal");
 const STEPS: &str = include_str!("step.metal");
+pub(super) const EXPERTS: &str = include_str!("experts.metal");
 /// Up to this many rows a product treats each row by itself, so a verified
 /// row equals the row a plain decode would have computed.
 const ROWWISE: usize = 8;
@@ -35,8 +36,9 @@ pub(super) enum Size {
 
 pub(super) struct Gpu<'d> {
     pub device: &'d MlxDevice,
-    registry: KernelRegistry,
+    pub(super) registry: KernelRegistry,
     blocks: Option<IdMmScratch>,
+    pub(super) lists: Option<super::experts::Lists>,
     dense: Option<DenseMatmulIdScratch>,
     /// The GPU has matrix units.
     pub tensor: bool,
@@ -98,6 +100,7 @@ impl<'d> Gpu<'d> {
             device,
             registry,
             blocks: None,
+            lists: None,
             dense: None,
             tensor,
             joined,
@@ -141,8 +144,8 @@ fn params(w: &Bank, rows: usize) -> GgmlQuantizedMatmulIdParams {
 /// Command buffers in submission order. All of them end before the pass
 /// does, also after an error: their scratch belongs to the graph.
 pub(super) struct Pass<'g, 'd> {
-    gpu: &'g mut Gpu<'d>,
-    encoder: CommandEncoder,
+    pub(super) gpu: &'g mut Gpu<'d>,
+    pub(super) encoder: CommandEncoder,
     sent: Vec<CommandEncoder>,
     /// Whether products may read F16 rows, see "halves".
     pub f16: bool,
@@ -168,15 +171,15 @@ impl Pass<'_, '_> {
 
     /// `lin` for rows that were stored as F16.
     pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
-        let (name, columns) = match w.ty {
-            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32),
-            _ => ("q4_half_bf16_tensor", 64),
+        let (name, columns, tile) = match w.ty {
+            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32, 256),
+            _ => ("q4_half_bf16_tensor", 64, 128),
         };
         self.run(
             name,
             [rows, w.width, w.rows, 0],
             &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
-            Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(128), 128),
+            Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(tile), 128),
         )
     }
 

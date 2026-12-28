@@ -4,6 +4,7 @@
 //! other, and only the rows up to the first difference are kept.
 mod block;
 mod budget;
+mod experts;
 mod gpu;
 mod load;
 mod steer;
@@ -36,6 +37,8 @@ use std::{
 
 /// Rows of all lanes in one window.
 pub const WINDOW: usize = 4096;
+/// The same for one prompt that nobody waits beside, where memory allows it.
+pub const LONG: usize = 2 * WINDOW;
 /// Most rows of one window that something is sampled from.
 pub const EMITTED: usize = SMALL;
 /// Rows a lane can propose at once.
@@ -208,6 +211,11 @@ impl Graph<'_> {
             .unwrap_or_default()
     }
 
+    /// Before the first window: the most rows that memory was reserved for.
+    pub fn widen(&mut self, rows: usize) {
+        self.scratch.most = rows;
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
@@ -303,7 +311,7 @@ impl Graph<'_> {
             rows += n;
         }
         ensure!(
-            rows <= WINDOW
+            rows <= LONG
                 && (rows <= SMALL || lanes.iter().all(|l| l.proposed.unwrap_or(0) == 0)),
             Refusal::History
         );
