@@ -818,6 +818,32 @@ Device or memory limits can prevent activation. A four-slot server can
 stream prose one token at a time and speculate inside tool calls; check
 the server's per-request proposal and acceptance counts for actual use.
 
+**Flash-1214 on a Mac with 128 GB** (tested on an M5 Max with macOS 27.3): use
+the smallest build that ISTA-DASLab publishes.
+
+```sh
+hf2q serve ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
+```
+
+- **Disk:** 214 GB: the model (104 GB) and its n-gram table (111 GB), which
+  hf2q finds in the same repository. The table stays on the disk, so keep both
+  on an SSD. No macOS memory setting has to be changed. Close other large
+  programs: the model takes most of the memory.
+- **Agents:** one conversation runs at a time, up to 262,144 tokens long.
+  Several agents work, but they take turns.
+- **Off on this Mac, for lack of memory:** images and drafting. hf2q says so at
+  startup. `--glp` works.
+- **Speed**, hf2q 0.1.40: it writes about 35 tokens per second. The first
+  word of a new 34,000-token prompt comes after about 35 seconds, that of a
+  follow-up in the same conversation after 0.3 seconds.
+- **Accuracy:** hf2q computes this file as exactly as llama.cpp does: the
+  average distance from the exact result over 4,513 answer tokens is 0.00028,
+  llama.cpp's is 0.00033 (KL divergence,
+  [#646](https://github.com/robertelee78/hf2q/issues/646)). The small file
+  itself costs some quality: its publisher measured 92.8 points on average in
+  three benchmarks, against 93.8 for the original model
+  ([model card](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)).
+
 DeepSeek-V4.1-Flash-1214 can return multiple tool calls in one response when
 `tool_choice` is `auto` or omitted. Set `parallel_tool_calls: false` for
 clients that handle only one call per response. Required and named tools
