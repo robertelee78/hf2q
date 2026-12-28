@@ -16,7 +16,6 @@ use super::{dflash2_policy, operator_settings};
 use crate::cli;
 use crate::inference::glp::{self, flash1017::AdmittedStandard, standard::support::Geometry};
 use crate::inference::models::qwen4exp::{cache, files::Files, forward::{self, Source}, ple};
-use mlx_native::gguf::GgufFile;
 use crate::setup::ServeDefaultsV2;
 use anyhow::{ensure, Context, Result};
 use mlx_native::MlxDevice;
@@ -45,7 +44,7 @@ pub(super) fn claims(path: &Path) -> bool {
             .is_ok_and(|b| b.is_some_and(|b| b.manifest().text.architecture == QWEN4));
     }
     path.is_file()
-        && GgufFile::open(path)
+        && crate::inference::gguf_storage::published(path)
             .is_ok_and(|file| file.metadata_string("general.architecture") == Some(QWEN4))
 }
 
@@ -596,11 +595,13 @@ pub(crate) fn describe(files: &Files) -> String {
         .collect();
     let down = files.text().tensor_info("blk.0.ffn_down_exps.weight");
     let experts = down.map_or(0, |info| info.shape.iter().product::<usize>() / (2048 * 512));
+    let from = crate::inference::gguf_storage::joined_table(files.text())
+        .map_or(String::new(), |path| format!(", in {}", path.display()));
     format!(
         "Architecture: {QWEN4} (Qwen4-35B-A3B: 40 layers, {experts} experts)\n\
          Files: {} text GGUF, {} tensors\n\
          Weights: {}\n\
-         N-gram table: {table}, read from SSD as needed",
+         N-gram table: {table}{from}, read from SSD as needed",
         files.text().shard_count(),
         files.text().tensor_count(),
         types.join(", "),

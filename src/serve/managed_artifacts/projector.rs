@@ -466,7 +466,7 @@ pub(super) fn select_projector_companion(
     // The other companions of a model, by what the catalog says they are.
     companions.retain(|artifact| {
         let what = artifact.unavailable_reason.as_deref().unwrap_or_default();
-        !["drafter", "MTP", "Engram"].iter().any(|other| what.contains(other))
+        !["drafter", "MTP", "Engram", "n-gram"].iter().any(|other| what.contains(other))
     });
     match companions.as_slice() {
         [] => return Ok(None),

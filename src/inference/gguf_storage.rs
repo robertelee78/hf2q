@@ -6,22 +6,60 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use mlx_native::GgmlType;
 use mlx_native::gguf::{GgufFile, GgufHeaderLimits, GgufMappedTensorPlan};
 
 use super::models::deepseek4::ARCH_DEEPSEEK41;
 
+const QWEN4: &str = crate::arch::entries::qwen4exp::ENTRY.arch;
+
 pub(crate) const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
 
 pub(crate) fn open(path: &Path) -> Result<GgufFile> {
+    Ok(prepare(published(path)?)?)
+}
+
+/// The model as published, with its own table joined and every name as the
+/// file writes it.
+pub(crate) fn published(path: &Path) -> Result<GgufFile> {
     let snapshot = crate::core::split_artifact::resolve_split_bundle(path)?;
     let native_path = snapshot.as_ref().map(|bundle| bundle.first_shard_path()).unwrap_or(path);
-    let mut gguf = match crate::core::bounded_file::reopen_activation(native_path)? {
-        Some(file) => GgufFile::from_file(file),
-        None => GgufFile::open(native_path),
-    }
-    .map_err(|error| explain(error, native_path))?;
-    gguf = join_local_engram(gguf, native_path)?;
-    Ok(prepare(gguf)?)
+    let gguf = match crate::core::bounded_file::reopen_activation(native_path)? {
+        Some(file) => GgufFile::from_file(file).map_err(|error| explain(error, native_path))?,
+        None => part_or_whole(native_path)?,
+    };
+    let alone = part_of(&gguf) == Some((1, 2)) && gguf.shard_count() == 1;
+    let joined = join_local_engram(gguf, native_path)?;
+    anyhow::ensure!(
+        !alone || !lacks_engram(&joined),
+        "{} is part 1 of 2; the other part is the n-gram table (one file with only {ENGRAM_TENSOR}). Put that file beside this one or in a folder `ngram` there",
+        native_path.display()
+    );
+    Ok(joined)
+}
+
+/// One file or a complete set; also a part 1 whose table is still to be found.
+pub(crate) fn part_or_whole(path: &Path) -> Result<GgufFile> {
+    GgufFile::open(path)
+        .or_else(|error| lone_part(path, &error).ok_or(error))
+        .map_err(|error| explain(error, path))
+}
+
+/// Part 1 of 2 without a part 2 of its name. A publisher who offers several
+/// quantizations uploads the table they share once, under another name.
+fn lone_part(path: &Path, error: &mlx_native::MlxError) -> Option<GgufFile> {
+    use mlx_native::gguf::GgufShardError;
+    let mlx_native::MlxError::GgufShardError(
+        GgufShardError::MissingShard { .. } | GgufShardError::InvalidPath { .. },
+    ) = error
+    else {
+        return None;
+    };
+    let gguf = GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?;
+    // Some publishers count the tensors of the whole set.
+    let one_missing = gguf.metadata("split.tensors.count").and_then(|value| value.as_u32())
+        .is_none_or(|all| all as usize == gguf.tensor_names().len() + 1);
+    (part_of(&gguf) == Some((1, 2)) && one_missing && lacks_engram(&gguf)).then_some(gguf)
 }
 
 /// The model file a user names. The parts of a split model find each other by
@@ -38,7 +76,8 @@ pub(crate) fn operand(path: &Path) -> PathBuf {
     // As many links as the system itself follows.
     for _ in 0..32 {
         if says_part(&at) {
-            return if at == path || part_of(path).is_some() { at } else { break };
+            let part = || part_of(&GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?);
+            return if at == path || part().is_some() { at } else { break };
         }
         let Ok(target) = std::fs::read_link(&at) else { break };
         at = at.parent().unwrap_or(Path::new("")).join(target);
@@ -47,8 +86,7 @@ pub(crate) fn operand(path: &Path) -> PathBuf {
 }
 
 /// Which part of how many a file says it is.
-fn part_of(path: &Path) -> Option<(u32, u32)> {
-    let gguf = GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?;
+fn part_of(gguf: &GgufFile) -> Option<(u32, u32)> {
     let number = |key| gguf.metadata(key).and_then(|value| value.as_u32());
     let (part, count) = (number("split.no")?.checked_add(1)?, number("split.count")?);
     (count > 1 && part <= count).then_some((part, count))
@@ -56,7 +94,7 @@ fn part_of(path: &Path) -> Option<(u32, u32)> {
 
 /// A file that says it is one part of several, under a name that does not.
 fn unnamed_part(path: &Path) -> Option<String> {
-    let (part, count) = part_of(path)?;
+    let (part, count) = part_of(&GgufFile::from_file(std::fs::File::open(path).ok()?).ok()?)?;
     let stem = path.file_stem()?.to_string_lossy();
     let name = |part: u32| format!("{stem}-{part:05}-of-{count:05}.gguf");
     let missing: Vec<_> = (1..=count).filter(|&other| other != part).take(8).map(name).collect();
@@ -84,10 +122,8 @@ fn explain(error: mlx_native::MlxError, path: &Path) -> anyhow::Error {
         }
     } else if text.contains("NVFP4 requires") {
         "NVFP4".to_owned()
-    } else if holds_only_engram(path) {
-        return anyhow::anyhow!(
-            "this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model"
-        );
+    } else if let Some((_, width, _)) = lone_table(path) {
+        return anyhow::anyhow!(only_a_table(width));
     } else if let Some(part) = text.contains("requires a validated").then(|| unnamed_part(path)).flatten() {
         return anyhow::anyhow!(part);
     } else {
@@ -101,7 +137,7 @@ pub(crate) fn join_local_engram(gguf: GgufFile, model: &Path) -> Result<GgufFile
     if !lacks_engram(&gguf) {
         return Ok(gguf);
     }
-    let Some(table) = detached_engram(model)? else { return Ok(gguf) };
+    let Some(table) = detached_engram(&gguf, model)? else { return Ok(gguf) };
     gguf.with_detached_tensor(&table, ENGRAM_TENSOR)
         .with_context(|| format!("Engram table {}", table.display()))
 }
@@ -127,32 +163,42 @@ fn restate_shapes(mut gguf: GgufFile) -> mlx_native::Result<GgufFile> {
 
 /// Some publishers ship one Engram table for several quantizations, as a file
 /// of its own. Nothing in a table names its checkpoint, so only its place can.
-/// One Hub revision may offer several, and `table_order` chooses, as it did
-/// for the download. Elsewhere two tables may belong to different models.
-fn detached_engram(model: &Path) -> Result<Option<PathBuf>> {
+/// A Hub revision and a folder for tables belong to one publisher, who may
+/// offer several precisions, and `table_order` chooses. Elsewhere two tables
+/// may belong to different models.
+fn detached_engram(gguf: &GgufFile, model: &Path) -> Result<Option<PathBuf>> {
+    let fits = |path: &PathBuf| fits(gguf, path);
     let model = std::path::absolute(model)?;
     let real = model.canonicalize().ok();
     for link in [Some(model.clone()), real.clone()].into_iter().flatten() {
         if let Some(root) = revision_root(&link) {
             // Another revision may have changed its table with the same model.
-            return Ok(revision_table(root, &link));
+            return Ok(revision_table(root, &link, fits));
         }
         for folder in link.ancestors().skip(1).take(2) {
-            let tables = distinct(files(folder).into_iter().filter(|path| holds_only_engram(path)));
+            let tables = distinct(files(folder).into_iter().filter(|path| fits(path).is_some()));
             if let Some(table) = only(tables, "lie beside this model; keep only its own")? {
+                return Ok(Some(table));
+            }
+            let own = ["ngram", "engram", "ple"].iter().flat_map(|name| files(&folder.join(name)));
+            if let Some((_, table)) = own.filter_map(|path| Some(((fits(&path)?, std::cmp::Reverse(size(&path))), path))).min() {
                 return Ok(Some(table));
             }
         }
     }
     let tables = distinct(revision_links(&model).into_iter()
-        .filter_map(|link| revision_table(revision_root(&link)?, &link)));
+        .filter_map(|link| revision_table(revision_root(&link)?, &link, fits)));
     only(tables, "come from different revisions that hold this model; open it by its path in one of them")
+}
+
+fn size(path: &PathBuf) -> u64 {
+    path.metadata().map_or(0, |found| found.len())
 }
 
 fn only(mut tables: Vec<PathBuf>, problem: &str) -> Result<Option<PathBuf>> {
     anyhow::ensure!(
         tables.len() < 2,
-        "several Engram tables {problem}: {}",
+        "several n-gram (Engram) tables {problem}: {}",
         tables.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")
     );
     Ok(tables.pop())
@@ -165,9 +211,9 @@ fn distinct(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Which table of one repository revision a model uses, best first: one in its
-/// own folder, then in the folder above, then elsewhere, and the largest of
-/// those. Both names are relative to the revision.
-pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
+/// own folder, then in the folder above, then elsewhere, and of those by
+/// `fits`, then the largest. Both names are relative to the revision.
+pub(crate) fn table_order(model: &str, table: &str, fits: u8, bytes: u64) -> (u8, u8, std::cmp::Reverse<u64>, String) {
     let folder = |name: &str| name.rsplit_once('/').map(|(folder, _)| folder.to_owned());
     let (own, place) = (folder(model), folder(table));
     let distance = if place == own {
@@ -177,15 +223,14 @@ pub(crate) fn table_order(model: &str, table: &str, bytes: u64) -> impl Ord {
     } else {
         2
     };
-    (distance, std::cmp::Reverse(bytes), table.to_owned())
+    (distance, fits, std::cmp::Reverse(bytes), table.to_owned())
 }
 
-fn revision_table(root: &Path, model: &Path) -> Option<PathBuf> {
+fn revision_table(root: &Path, model: &Path, fits: impl Fn(&PathBuf) -> Option<u8>) -> Option<PathBuf> {
     let name = |path: &Path| Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned());
     let model = name(model)?;
     files_below(root).into_iter()
-        .filter(|path| holds_only_engram(path))
-        .filter_map(|path| Some((table_order(&model, &name(&path)?, path.metadata().ok()?.len()), path)))
+        .filter_map(|path| Some((table_order(&model, &name(&path)?, fits(&path)?, size(&path)), path)))
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, path)| path)
 }
@@ -249,9 +294,65 @@ pub(crate) fn companion_folders(model: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The model reads a table that is not in this file. A Qwen4 file with only
+/// draft or projector tensors needs none, and one without the key has none.
 pub(crate) fn lacks_engram(gguf: &GgufFile) -> bool {
-    gguf.metadata_string("general.architecture") == Some(ARCH_DEEPSEEK41)
-        && gguf.tensor_info(ENGRAM_TENSOR).is_none()
+    let uses_one = match gguf.metadata_string("general.architecture") {
+        Some(ARCH_DEEPSEEK41) => true,
+        Some(QWEN4) => gguf.metadata("qwen4exp.ple.layers").is_some()
+            && gguf.tensor_names().iter().any(|name| name.starts_with("blk.0.")),
+        _ => false,
+    };
+    uses_one && gguf.tensor_info(ENGRAM_TENSOR).is_none()
+}
+
+/// The table `open` joined to a model that was published without it.
+pub(crate) fn joined_table(gguf: &GgufFile) -> Option<&Path> {
+    let index = gguf.tensor_info(ENGRAM_TENSOR)?.shard_index;
+    let table = gguf.shard_info(index).filter(|_| index > 0)?.path.as_deref()?;
+    let whole = gguf.shard_info(0)?.path.as_deref().is_some_and(|first| {
+        let name = |path: &Path| path.file_stem().map(|stem| model_name(&stem.to_string_lossy()).to_owned());
+        first.parent() == table.parent() && name(first) == name(table)
+    });
+    (!whole).then_some(table)
+}
+
+/// No table this model can read is smaller: one bit for each value.
+pub(crate) fn least_table_bytes(model: &GgufFile) -> u64 {
+    match model.metadata_string("general.architecture") {
+        Some(QWEN4) => 2_500_000_000,
+        _ => 20_000_000_000,
+    }
+}
+
+const DEEPSEEK41_WIDTH: usize = 256;
+const QWEN4_WIDTH: usize = 128;
+
+/// Whether this file holds a table that the model can read, and 0 if it is
+/// the kind to use when there are several, else 1: Qwen4's usual files carry
+/// theirs as IQ4_NL, so Q8_0 is fine enough, at half the size of BF16. Which
+/// checkpoint a table was made for is written nowhere.
+pub(crate) fn fits(model: &GgufFile, path: &Path) -> Option<u8> {
+    let (rows, width, kind) = lone_table(path)?;
+    let (fits, second) = match model.metadata_string("general.architecture") {
+        Some(QWEN4) => (width == QWEN4_WIDTH
+            && super::models::qwen4exp::ple::rows_needed(model).is_ok_and(|needed| rows >= needed),
+            kind != GgmlType::Q8_0),
+        // A header that cannot say how many rows it needs is refused later.
+        _ => (width == DEEPSEEK41_WIDTH
+            && super::models::deepseek4::engram::hash::EngramHashConfig::from_gguf(model)
+                .map_or(true, |hash| hash.total_table_rows() == rows as u64),
+            false),
+    };
+    fits.then_some(second.into())
+}
+
+pub(crate) fn only_a_table(width: usize) -> &'static str {
+    if width == QWEN4_WIDTH {
+        "this holds only the n-gram table of a Qwen4 model; keep it beside the model and serve the model"
+    } else {
+        "this holds only the Engram table of a DeepSeek V4.1 model; keep it beside the model and serve the model"
+    }
 }
 
 /// Files published as the model itself, without a table that `open` joined.
@@ -263,17 +364,19 @@ pub(crate) fn published_shards(gguf: &GgufFile) -> usize {
     count - usize::from(joined)
 }
 
+/// Rows, width and type of a file that holds only a table.
+///
 /// The tensor count and first name sit in front of any payload, so this costs
 /// one small read for every other kind of file.
-pub(crate) fn holds_only_engram(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else { return false };
+pub(crate) fn lone_table(path: &Path) -> Option<(usize, usize, GgmlType)> {
+    let file = std::fs::File::open(path).ok()?;
     let mut head = [0u8; 16];
     use std::os::unix::fs::FileExt;
     if file.read_exact_at(&mut head, 0).is_err()
         || head[..4] != *b"GGUF"
         || head[8..] != 1u64.to_le_bytes()
     {
-        return false;
+        return None;
     }
     let limits = GgufHeaderLimits {
         max_read_bytes: 64 * 1024 * 1024,
@@ -284,8 +387,10 @@ pub(crate) fn holds_only_engram(path: &Path) -> bool {
         max_total_array_elements: 1_000_000,
         max_nesting_depth: 4,
     };
-    GgufFile::from_file_with_limits(file, limits)
-        .is_ok_and(|gguf| gguf.tensor_info(ENGRAM_TENSOR).is_some())
+    let gguf = GgufFile::from_file_with_limits(file, limits).ok()?;
+    let table = gguf.tensor_info(ENGRAM_TENSOR)?;
+    let width = *table.shape.last()?;
+    Some((table.shape.iter().product::<usize>().checked_div(width)?, width, table.ggml_type))
 }
 
 /// One view of every publisher's layout: V4.1 shapes as the runtime names them
