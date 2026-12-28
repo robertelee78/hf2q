@@ -274,6 +274,9 @@ impl<'a> Decoded<'a> {
         let position = tokens.len();
         cache.poisoned = true;
         cache.anchors.clear();
+        // A cancelled prompt may have left its own.
+        cache.storage.cut = None;
+        cache.storage.captures.clear();
         cache.points = points;
         cache.storage.sections_mut(position, true, |kind, dst| {
             ensure!(
@@ -387,14 +390,12 @@ pub(super) fn read_points(
     Ok(points)
 }
 
-/// The deepest saved point that a changed text prompt shares, or zero.
-pub(super) fn changed_depth(
-    image: &[u8],
-    points: &[u8],
+/// The length of a saved text prompt, and how much of it `input` begins with.
+pub(super) fn shared_prompt(
+    mut image: &[u8],
     scope: &[u8],
     input: &[u32],
-) -> Result<usize> {
-    let mut image = image;
+) -> Result<(usize, usize)> {
     // Scope, contract, model and context come before the position; the two
     // cursors come after it.
     ensure!(take(&mut image, scope.len())? == scope, "foreign V4.1 prompt controls");
@@ -407,6 +408,17 @@ pub(super) fn changed_depth(
         .zip(input)
         .take_while(|(row, token)| row[4] == 0 && row[..4] == token.to_le_bytes())
         .count();
+    Ok((position, shared))
+}
+
+/// The deepest saved point that a changed text prompt shares, or zero.
+pub(super) fn changed_depth(
+    image: &[u8],
+    points: &[u8],
+    scope: &[u8],
+    input: &[u32],
+) -> Result<usize> {
+    let (_, shared) = shared_prompt(image, scope, input)?;
     let mut positions = Vec::new();
     let body = points.get(..points.len().saturating_sub(32)).unwrap_or(&[]);
     each_point(body, |position, _| positions.push(position))?;
