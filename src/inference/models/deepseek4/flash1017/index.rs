@@ -212,7 +212,7 @@ impl Encode<'_, '_> {
         // second score tile only if every original tile used bulk arithmetic.
         // In particular, absorbing a 1..=6 row tail changes head reduction order.
         let grouped = self.served.is_some()
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && step.candidates.is_none()
             && self.rows >= 512
             && !(1..128).contains(&(self.rows % 256))

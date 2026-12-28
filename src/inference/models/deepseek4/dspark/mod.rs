@@ -391,7 +391,7 @@ pub(crate) fn load_converted_b3(
     config.noise_token_id = 0;
     let contract = Contract {
         config,
-        target: metadata::TargetGeometry { layers: 8, experts: 16, experts_per_token: 6 },
+        target: metadata::TargetGeometry { layers: 8, experts_per_token: 6 },
     };
     let target = Arc::new(DsparkTargetWeights::load_synthetic_path(target_path, device.clone(), &contract)?);
     let drafter = open_header(drafter_path, ArtifactRole::Drafter)?;

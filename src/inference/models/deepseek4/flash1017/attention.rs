@@ -113,7 +113,7 @@ impl<'a> Encode<'a, '_> {
         self.rows >= 32
             && self.served.is_some()
             && matches!(self.weights, GraphWeights::Target(_))
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra")
     }
 
@@ -404,7 +404,7 @@ impl<'a> Encode<'a, '_> {
             let merge = self.rows >= 2 * SPAN
                 && ratio != 0
                 && self.floor.is_none()
-                && matches!(self.shape, DeepSeek41Shape::Main)
+                && matches!(self.shape, DeepSeek41Shape::Main(_))
                 && self.device.name() == "Apple M5 Ultra";
             let mut offset = 0;
             while offset < self.rows {
@@ -724,7 +724,7 @@ impl<'a> Encode<'a, '_> {
             && self.served.is_some()
             && self.floor.is_none()
             && expansion.is_none()
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
             && self.device.name() == "Apple M5 Ultra";
         #[cfg(test)]

@@ -4149,6 +4149,8 @@ Loops that skip a step, checked on the M5 Max (2026-12-25): Inkling's kernel for
 
 Of those submitted together, two to three really ran at the same time. By the kernels' own conditions, 11 of the 13 inputs make the loop skip steps; the two others are meant not to. No kernel is changed for v0.1.40. This is no proof that the fault cannot occur: 0 of 10,000 for one input means less than about 0.03%, and one at a time the control itself failed in only 0.06%. Not covered: real model data, other shapes, kernels with KV grafts, other GPU work beside them, other Macs and macOS versions. Why the control fails is not known.
 
+Pruned models: the number of experts comes from the file, from 6 to 384. Published sets with 128, 192 and 326 experts take the same graph as the full model. Two kernels exist only for 384 experts: the joined router for one token and the wide BF16 product of the router. Other counts use the general ones. Where the count is not a multiple of the group size, the router's launch is rounded up and the shader stops at the count. hf2q's own calibration still needs the unpruned model and says so. Files without `yarn_beta_fast` and `yarn_beta_slow` get 32 and 1, the defaults of the method. Files with the older `deepseek41.engram.*` keys are refused with a message that names the older layout.
+
 Predecessors: G7, L4, R5.
 
 Priority: High.

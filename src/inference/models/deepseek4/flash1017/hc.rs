@@ -122,7 +122,7 @@ impl Encode<'_, '_> {
         );
         let prefix = format!("blk.{layer}.hc_{sub}");
         let decode = self.served.is_some()
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && self.rows <= 6
             && self.floor.is_none();
         let norm_name = format!("blk.{layer}.{sub}_norm.weight");
@@ -251,7 +251,7 @@ impl Encode<'_, '_> {
             // Only the compact prompt path carries a BF16 residual. Preserve
             // the collapse rounding boundary without materializing it in F32.
             None if residual.dtype() == DType::BF16
-                && matches!(self.shape, DeepSeek41Shape::Main)
+                && matches!(self.shape, DeepSeek41Shape::Main(_))
                 && (self.rows == 512 || self.rows >= 2048) =>
             {
                 let weight = self.weights.f32_state(&norm_name)?;
@@ -499,7 +499,7 @@ mod tests {
     use crate::serve::gpu::GpuContext;
     use half::bf16;
 
-    const H: usize = DeepSeek41Shape::Main.hidden_dim();
+    const H: usize = DeepSeek41Shape::MAIN.hidden_dim();
 
     #[test]
     fn real_width_hc_scales_all_24_mixes_by_one_full_stream_statistic_per_row() -> Result<()> {

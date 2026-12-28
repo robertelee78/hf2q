@@ -259,7 +259,7 @@ impl Draft {
     pub fn new(model: &Flash1017, weights: Arc<DsparkWeights>) -> Result<Self> {
         let cfg = weights.config();
         let shape = match model.shape {
-            DeepSeek41Shape::Main => DeepSeek41Shape::Dspark,
+            DeepSeek41Shape::Main(_) => DeepSeek41Shape::Dspark,
             DeepSeek41Shape::SyntheticMain => DeepSeek41Shape::SyntheticDspark,
             _ => anyhow::bail!("expected V4.1 target geometry"),
         };

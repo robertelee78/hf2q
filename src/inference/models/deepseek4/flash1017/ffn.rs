@@ -75,7 +75,8 @@ impl Encode<'_, '_> {
         let bias = self
             .weights
             .f32_state(&format!("{prefix}.exp_probs_b.bias"))?;
-        let packed = if gate.buffer.dtype() == DType::BF16 {
+        // The joined decode router and the wide BF16 product exist for 384 experts.
+        let packed = if gate.buffer.dtype() == DType::BF16 && self.shape == DeepSeek41Shape::MAIN {
             let logits = alloc(
                 self.device,
                 DType::F32,
@@ -229,7 +230,7 @@ impl Encode<'_, '_> {
             let w = self.weights.raw_matrix_ref(&name)?;
             let n = self.shape.experts();
             let out = alloc(self.device, DType::F32, vec![self.rows, n], "served router")?;
-            if matches!(self.shape, DeepSeek41Shape::Main) && w.buffer.dtype() == DType::BF16
+            if self.shape == DeepSeek41Shape::MAIN && w.buffer.dtype() == DType::BF16
             {
                 self.session.barrier_between(&[x, w.buffer], &[&out]);
                 let mut route = |input: &MlxBuffer, output: &MlxBuffer| {
@@ -371,7 +372,7 @@ impl Encode<'_, '_> {
         // In the lossless trunk, packed MXFP4 consumes BF16 values directly.
         // Staging these through FP16 loses small, weighted SwiGLU outputs.
         let lossless_target = moe.served
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && matches!(self.weights, GraphWeights::Target(_))
             && self.packed_experts(&prefix);
         // The fused decode kernel also reads the shared expert, unquantized and
@@ -751,7 +752,7 @@ mod tests {
         let _gpu = crate::inference::hf2q_gpu_test_lock();
         let mut ctx = GpuContext::new()?;
         let device = ctx.device().clone();
-        let shape = DeepSeek41Shape::Main;
+        let shape = DeepSeek41Shape::MAIN;
         let rows = 4;
         let k = shape.top_k();
         let h = shape.hidden_dim();

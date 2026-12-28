@@ -82,7 +82,7 @@ pub(crate) fn collect(path: &Path, out: &Path) -> Result<()> {
         "cdv3 corpus digest changed"
     );
     let gguf = crate::inference::gguf_storage::open(path)?;
-    ensure!(content(&gguf)? == AUDITED_TEXT, "C7b requires the audited C9a text shards");
+    ensure!(content(&gguf)? == AUDITED_TEXT, "Flash calibration needs hf2q's own lossless conversion of the unpruned DeepSeek-V4.1-Flash-1214 (384 experts); this is another file");
     let mut model = Deepseek41LoadedModel::for_calibration(path, gguf)?;
     let encoding = model
         .tokenizer

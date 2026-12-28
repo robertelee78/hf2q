@@ -95,7 +95,7 @@ struct Lane<'a> {
 
 impl<'a> Encode<'a, '_> {
     fn first_layer_independent(&self) -> bool {
-        matches!(self.shape, DeepSeek41Shape::Main)
+        matches!(self.shape, DeepSeek41Shape::Main(_))
             && self.device.name() == "Apple M5 Ultra"
             && matches!(
                 self.cfg.layer_plans.first(),
@@ -152,7 +152,7 @@ impl Flash1017 {
         self.max_rows == 2048
             && self.served.is_some()
             && self.flash
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && self.ctx.device().name() == "Apple M5 Ultra"
     }
 
@@ -446,14 +446,14 @@ impl Flash1017 {
             && self.max_rows == 2048
             && self.cache.plan().context() <= 1_048_576
             && device.name() == "Apple M5 Ultra"
-            && matches!(self.shape, DeepSeek41Shape::Main);
+            && matches!(self.shape, DeepSeek41Shape::Main(_));
         #[cfg(test)]
         let independent_tails = independent_tails && !EARLY_JOIN.get() && !DISABLE_TAILS.get();
         let group = project
             && count > 1
             && total == count
             && device.name() == "Apple M5 Ultra"
-            && matches!(self.shape, DeepSeek41Shape::Main)
+            && matches!(self.shape, DeepSeek41Shape::Main(_))
             && order
                 .iter()
                 .flatten()
@@ -604,7 +604,7 @@ impl Flash1017 {
                     && matches!(lanes[0].step, Step::Last | Step::Replay)
                     && (32..=2048).contains(&total)
                     && (2..served.split).contains(&(later as usize))
-                    && matches!(self.shape, DeepSeek41Shape::Main)
+                    && matches!(self.shape, DeepSeek41Shape::Main(_))
                     && device.name() == "Apple M5 Ultra"
                     && super::super::submission::retained_reference_pipeline_enabled() =>
             {
@@ -686,7 +686,7 @@ impl Flash1017 {
                 rotary: phases[lanes[0].order].as_ref().expect("first lane"),
             };
             let decode = graph.served.is_some()
-                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && matches!(graph.shape, DeepSeek41Shape::Main(_))
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 1
                         && lane.image.is_none()
@@ -707,7 +707,7 @@ impl Flash1017 {
                 && lane_budget == 512
                 && graph.served.is_some()
                 && self.flash
-                && matches!(graph.shape, DeepSeek41Shape::Main)
+                && matches!(graph.shape, DeepSeek41Shape::Main(_))
                 && device.name() == "Apple M5 Ultra"
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode

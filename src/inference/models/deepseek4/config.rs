@@ -257,8 +257,9 @@ impl Deepseek4Config {
                 gguf,
                 &format!("{p}.rope.scaling.original_context_length"),
             )?,
-            yarn_beta_fast: required_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_fast"))?,
-            yarn_beta_slow: required_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_slow"))?,
+            // The defaults of the YaRN method itself, for files that leave them out.
+            yarn_beta_fast: optional_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_fast"), 32.0)?,
+            yarn_beta_slow: optional_f32(gguf, &format!("{p}.rope.scaling.yarn_beta_slow"), 1.0)?,
             q_lora_rank: required_u32(gguf, &format!("{p}.attention.q_lora_rank"))?,
             o_lora_rank: required_u32(gguf, &format!("{p}.attention.output_lora_rank"))?,
             output_groups: required_u32(gguf, &format!("{p}.attention.output_group_count"))?,
@@ -367,7 +368,15 @@ impl Deepseek4Config {
             || self.num_shared_experts != 1
             || self.expert_intermediate_size == 0
         {
-            bail!("DeepSeek-V4 config: invalid MoE expert dimensions");
+            bail!(
+                "DeepSeek-V4 config: invalid MoE expert dimensions: {} experts with {} used per \
+                 token, {} shared, width {}; expected at least as many experts as are used per \
+                 token, one shared expert and a width above zero",
+                self.num_experts,
+                self.num_experts_per_tok,
+                self.num_shared_experts,
+                self.expert_intermediate_size
+            );
         }
         if self.swiglu_clamp_experts.len() != self.num_hidden_layers as usize
             || self.swiglu_clamp_shared.len() != self.num_hidden_layers as usize

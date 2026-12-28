@@ -15,7 +15,7 @@ impl<'a> Encode<'a, '_> {
         if (self.rows != 1 && !verify)
             || self.served.is_none()
             || self.floor.is_some()
-            || !matches!(self.shape, DeepSeek41Shape::Main)
+            || !matches!(self.shape, DeepSeek41Shape::Main(_))
         {
             return Ok(None);
         }
