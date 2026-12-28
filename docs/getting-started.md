@@ -91,6 +91,12 @@ providers:
     discovery: { type: openai-models-list }
     compat: { extraBody: { response_format: { type: text } } }
 
+In its config.yml, set these two and keep everything else as it is:
+
+compaction:
+  supersedeReads: false
+  dropUseless: false
+
 Then run `omp models refresh` and `omp models hf2q`, and show me the models it
 found. If it found none, check that http://127.0.0.1:8081/v1/models answers.
 ```
@@ -100,10 +106,16 @@ takes the name, the context size, and whether the model reads pictures from
 the server. This works with every chat model that hf2q serves.
 
 If omp has no model yet that could run the prompt, put the provider into
-`models.yml` yourself and run `omp models refresh`.
+`models.yml` and the two settings into `config.yml` yourself, and run
+`omp models refresh`.
 
 The last line of the provider asks for normal text, so that the default GCD
 prose grammar cannot block tools. Tool calls keep their own grammar.
+
+The two settings stop omp from replacing older tool results in a conversation,
+for example when it reads a file again. Each time, hf2q would have to read
+everything after that place again: often thousands of tokens, and more after
+a long break. They apply to every model you use in omp.
 
 ## 6. Start coding
 
