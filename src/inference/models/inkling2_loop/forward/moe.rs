@@ -11,6 +11,8 @@ pub(super) struct Scratch {
     /// The rows a workspace is made for.
     full: usize,
     tiles: bool,
+    /// Whether these are rows of the writing graph.
+    writing: bool,
     status: MlxBuffer,
 }
 
@@ -25,6 +27,7 @@ impl Scratch {
             rows,
             full: rows,
             tiles,
+            writing: false,
             status: alloc(device, DType::U32, &[1])?,
         })
     }
@@ -74,6 +77,7 @@ impl Scratch {
                     space
                 }
             };
+            space.writing = self.writing;
             space.encode(e, r, d, layer, stride, lanes, input, status)?;
             return Ok(&mut space.accumulated);
         }
@@ -98,7 +102,7 @@ impl Scratch {
     }
 
     /// Rows of the writing graph. Each has its own result, whatever the
-    /// others are; the workspaces only know up to four sequences.
+    /// others are.
     pub(super) fn rows(
         &mut self,
         e: &mut mlx_native::CommandEncoder,
@@ -108,8 +112,9 @@ impl Scratch {
         input: &MlxBuffer,
         status: &MlxBuffer,
     ) -> Result<&MlxBuffer> {
-        let lanes = &[1; graph::LANES][..self.rows];
-        Ok(self.encode(e, r, d, w, 1, lanes, input, status)?)
+        self.writing = true;
+        let n = self.rows as u32;
+        Ok(self.encode(e, r, d, w, n, &[n], input, status)?)
     }
 }
 
