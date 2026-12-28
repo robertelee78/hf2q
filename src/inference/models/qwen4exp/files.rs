@@ -3,6 +3,7 @@
 //! decided from the architecture, the geometry and the tensors; never from
 //! who made it, its name, its quantization label or hf2q's own metadata.
 use crate::arch::entries::qwen4exp::ENTRY;
+use crate::inference::gguf_storage;
 use crate::input::config_parser::qwen4::{LAYERS, PLE_LAYER};
 use crate::models::vit::qwen4::Projector;
 use anyhow::{bail, ensure, Context, Result};
@@ -64,17 +65,21 @@ impl std::ops::Deref for Gguf {
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self> {
         Self::new(
-            GgufFile::open(path)
-                .with_context(|| format!("{} is damaged or incomplete", path.display()))?,
+            gguf_storage::published(path)
+                .with_context(|| format!("{} cannot be opened", path.display()))?,
         )
     }
 
     /// Read an open header a second time.
     fn again(gguf: &GgufFile) -> Result<Self> {
-        Self::new(match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
+        let mut header = match gguf.shard_info(0).and_then(|shard| shard.path.as_deref()) {
             Some(path) => GgufFile::open(path)?,
             None => GgufFile::from_file(gguf.try_clone_shard_file(0)?)?,
-        })
+        };
+        if let Some(table) = gguf_storage::joined_table(gguf) {
+            header = header.with_detached_tensor(table, gguf_storage::ENGRAM_TENSOR)?;
+        }
+        Self::new(header)
     }
 
     fn new(header: GgufFile) -> Result<Self> {
@@ -329,6 +334,9 @@ impl Files {
     }
 
     fn new(text: Gguf) -> Result<Self> {
+        if let Some(kind) = crate::inference::gguf_contract::not_a_model(&text) {
+            bail!("{kind}");
+        }
         check_geometry(&text)?;
         let first = format!("blk.0.{}", super::layout::OUTER_NORM);
         ensure!(

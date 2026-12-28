@@ -12,6 +12,13 @@ pub(crate) struct SetMember {
     pub(crate) sha256: String,
 }
 
+impl SetMember {
+    /// Name, bytes and SHA-256.
+    pub(crate) fn parts(&self) -> (&str, u64, &str) {
+        (&self.filename, self.bytes, &self.sha256)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MemberIdentityError {
     #[error("invalid set member size")]
