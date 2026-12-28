@@ -3,8 +3,13 @@
 use super::*;
 
 /// Guesses that a conversation asks for. `Pace` says how many it checks.
+/// Several writers share the rows of a step, and there a fourth guess for
+/// each did not pay for its row.
 fn width(writing: usize) -> usize {
-    (graph::ROWS / writing.clamp(1, graph::LANES) - 1).min(3)
+    match writing {
+        1 => draft::PROPOSALS,
+        _ => (graph::ROWS / writing.min(graph::LANES) - 1).min(3),
+    }
 }
 
 impl<'a, 'd> Owner<'a, 'd, '_, '_> {
@@ -46,9 +51,15 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         let mut checked = 0;
         for (a, execution, _) in &mut jobs {
             let count = a.draft.len().min(proposals);
-            execution.target().propose(&a.draft[..count])?;
-            a.draft_offered += count;
-            checked += count;
+            // A guess can be a token whose embedding is damaged. The text
+            // does not need it, and the other conversations even less.
+            match execution.target().propose(&a.draft[..count]) {
+                Ok(()) => {
+                    a.draft_offered += count;
+                    checked += count;
+                }
+                Err(error) => execution.target().disable_drafts(&error),
+            }
             a.draft.clear();
         }
         let (mut targets, deliveries): (Vec<_>, Vec<_>) = jobs

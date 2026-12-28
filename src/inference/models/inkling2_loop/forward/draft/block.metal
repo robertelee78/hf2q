@@ -201,7 +201,7 @@ kernel void inkling_draft_gate(
     out[i] = id_b((x / (1.0f + precise::exp(-x))) * id_b(b[i]));
 }
 
-struct IdStep { uint step, anchor, stride, valid; };
+struct IdStep { uint step, from, anchor, stride, valid; }; // from: step of the first row
 
 // Input of a recurrence step: state, last token, its row of the block, and
 // the context row before the anchor.
@@ -214,7 +214,7 @@ kernel void inkling_draft_join(
     const uint last = p.step ? tokens[p.step - 1] : p.anchor;
     if (i < ID_RANK) out[i] = p.step ? state[i] : 0.0f;
     else if (i < 2 * ID_RANK) out[i] = float(lookup[ulong(last) * ID_RANK + i - ID_RANK]);
-    else if (i < 2 * ID_RANK + ID_W) out[i] = hidden[p.step * ID_W + i - 2 * ID_RANK];
+    else if (i < 2 * ID_RANK + ID_W) out[i] = hidden[(p.step - p.from) * ID_W + i - 2 * ID_RANK];
     else if (i < 2 * (ID_RANK + ID_W)) out[i] = feature[i - 2 * ID_RANK - ID_W];
 }
 
@@ -235,7 +235,7 @@ kernel void inkling_draft_recur(
 // the probability: the drafter's own chance that the token is right.
 inline float id_score(constant IdStep &p, device const float *base, device const float *delta,
                       device const float *bias, uint i) {
-    const float x = id_b(id_b(base[p.step * p.stride + i]) + id_b(delta[i] + bias[i]));
+    const float x = id_b(id_b(base[(p.step - p.from) * p.stride + i]) + id_b(delta[i] + bias[i]));
     return id_b(precise::tanh(x / 30.0f) * 30.0f);
 }
 kernel void inkling_draft_best(
