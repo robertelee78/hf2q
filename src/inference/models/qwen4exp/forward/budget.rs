@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 /// the graph cannot stop between two layers. On an M5
 /// Ultra the answers stop for up to 0.17 seconds, with 512 rows for 0.12, but
 /// a row costs much less in the larger window.
-const PIECE: usize = 1024;
+pub const PIECE: usize = 1024;
 
 /// Where the graph can stop between two layers, answers wait about this many
 /// seconds at most, however many rows are read.

@@ -20,7 +20,7 @@ use crate::input::config_parser::qwen4::{IMAGE_ID, LAYERS, PLE_LAYER, VIDEO_ID};
 use crate::serve::sampler_pure::best;
 use anyhow::{ensure, Context, Result};
 use block::{Run, Scratch, Span, Streams};
-pub use budget::{allot, Demand, Pace, GROUP};
+pub use budget::{allot, Demand, Pace, GROUP, PIECE};
 pub use gpu::matrix_units;
 use gpu::{Gpu, Size, SMALL};
 use half::bf16;
@@ -228,12 +228,11 @@ impl Graph<'_> {
     }
 
     /// Before the first window: the most rows that memory was reserved for, and
-    /// whether several requests can run.
-    pub fn widen(&mut self, rows: usize, several: bool) -> Result<()> {
+    /// whether that has room for the short windows between two parts.
+    pub fn widen(&mut self, rows: usize, parts: bool) -> Result<()> {
         self.scratch.most = rows;
-        // What is reserved for windows of `LONG` rows has room for this too.
-        self.parts = several && rows >= LONG;
-        if self.parts {
+        self.parts = parts;
+        if parts {
             self.beside.reserve(self.gpu.device, SMALL, 3, self.gpu.joined)?;
         }
         Ok(())

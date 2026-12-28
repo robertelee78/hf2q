@@ -68,7 +68,7 @@ impl<'d> Lane<'d> {
             graph.weight_bytes() == runtime.weights,
             "Qwen4 root charge changed"
         );
-        graph.widen(charge.envelope.tokens, runtime.slots > 1)?;
+        graph.widen(charge.envelope.tokens, runtime.parts)?;
         graph.steer(runtime.glp.as_ref())?;
         ensure!(!shutdown.load(Acquire), "Qwen4 load cancelled");
         let mut lane = Self {

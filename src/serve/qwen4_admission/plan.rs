@@ -173,6 +173,7 @@ pub(super) struct Provisional {
 
 #[derive(Debug, Serialize)]
 pub(super) struct Terms {
+    pub parts: bool,
     pub weights: Weights,
     pub ple: ple::Charge,
     pub per_slot: Slot,
@@ -200,6 +201,8 @@ pub(super) struct Profile<'a> {
     pub matrix_units: bool,
     /// Most rows of one window.
     pub window: usize,
+    /// Answers go on between the parts of a long window; see `Graph::part`.
+    pub parts: bool,
 }
 
 fn sum(terms: &[u64]) -> Result<u64> {
@@ -252,6 +255,13 @@ impl Profile<'_> {
             // Matrix units read the index blocks in F16, which grow with the
             // context.
             graph_scratch: (3 << 30) * self.window.div_ceil(crate::inference::models::qwen4exp::forward::WINDOW) as u64
+                // The parts need a second, small workspace. What is counted for
+                // the widest window has room for it.
+                + if self.parts && self.window <= crate::inference::models::qwen4exp::forward::WINDOW {
+                    1 << 29
+                } else {
+                    0
+                }
                 + if self.matrix_units {
                     (self.context as u64 / 4).next_power_of_two() * 256
                 } else {
@@ -308,6 +318,7 @@ impl Profile<'_> {
             .max(logits);
         Ok((
             Terms {
+                parts: self.parts,
                 weights,
                 ple,
                 per_slot,
