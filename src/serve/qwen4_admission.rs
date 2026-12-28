@@ -373,19 +373,28 @@ fn admit(
         fixed,
         shortest,
     ) {
-        // A shorter context costs more than a slower draft, and that more than
-        // smaller windows.
+        // A shorter context costs more than a slower draft, that more than
+        // smaller windows, and those more than a smaller stash.
         let long = matrix_units && context > forward::WINDOW;
         let several = long && slots > 1;
-        let mut windows = vec![(forward::WINDOW, false)];
-        if several {
-            windows.insert(0, (forward::WINDOW, true));
-        }
+        let mut windows = Vec::new();
         if long {
-            windows.insert(0, (forward::LONG, several));
+            windows.push((forward::LONG, several, stash));
+            // Without a budget of the user, the stash makes room for the
+            // widest window, which then needs little more than the plain one.
+            if config.slot_spill_budget_bytes.is_none() && stash >= 2 * plan::WIDER {
+                windows.push((forward::LONG, several, stash - plan::WIDER));
+            }
         }
+        if several {
+            // The second workspace takes its place, so that a little less free
+            // memory does not change how prompts are read.
+            let less = if stash >= 1 << 30 { plan::BESIDE } else { 0 };
+            windows.push((forward::WINDOW, true, stash - less));
+        }
+        windows.push((forward::WINDOW, false, stash));
         let windows = &windows;
-        for (&weights, &(window, parts)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
+        for (&weights, &(window, parts, stash)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -398,12 +407,7 @@ fn admit(
                     slots,
                     kv_limit: config.kv_cache_budget_bytes.filter(|n| *n != 0),
                     media: media(slots as usize),
-                    // The second workspace takes its place, so that a little
-                    // less free memory does not change how prompts are read.
-                    stash: match parts && window == forward::WINDOW && stash >= 1 << 30 {
-                        true => stash - plan::BESIDE,
-                        false => stash,
-                    },
+                    stash,
                     matrix_units,
                     window,
                     parts,
