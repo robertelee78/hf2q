@@ -179,13 +179,11 @@ impl Drafter {
             masks.len() == PROPOSALS * WIDTH && masks.iter().all(|x| x.is_finite()),
             "mask_embd.weight: wrong shape or damaged values"
         );
-        let blocks = (0..lanes)
-            .map(|_| {
-                let mut block = alloc(d, DType::F32, &[BLOCK, WIDTH])?;
-                block.as_mut_slice::<f32>()?[WIDTH..].copy_from_slice(&masks);
-                Ok(block)
-            })
-            .collect::<Result<_>>()?;
+        let lanes = lanes.min(graph::LANES);
+        let mut blocks = alloc(d, DType::F32, &[lanes * BLOCK, WIDTH])?;
+        for block in blocks.as_mut_slice::<f32>()?.chunks_mut(BLOCK * WIDTH) {
+            block[WIDTH..].copy_from_slice(&masks);
+        }
         let lookup = file.read_tensor_f32_host("markov_w1.weight")?;
         ensure!(
             lookup.len() == VOCAB * RANK && lookup.iter().all(|x| x.is_finite()),
@@ -210,7 +208,9 @@ impl Drafter {
             .collect::<Result<_>>()?;
         let f = |shape: &[usize]| alloc(d, DType::F32, shape);
         let b = |shape: &[usize]| alloc(d, DType::BF16, shape);
-        let context_rows = prompt_rows.max(graph::ROWS);
+        // The three layers remember a writing window at once.
+        let context_rows = prompt_rows.max(LAYERS * graph::ROWS).max(lanes * BLOCK);
+        let rows = lanes * BLOCK;
         Ok(Self {
             kernels,
             layers,
@@ -226,30 +226,33 @@ impl Drafter {
             blocks,
             context: f(&[context_rows, WIDTH])?,
             planes: [
-                f(&[BLOCK, WIDTH])?,
-                f(&[BLOCK, WIDTH])?,
-                f(&[BLOCK, WIDTH])?,
+                f(&[rows, WIDTH])?,
+                f(&[rows, WIDTH])?,
+                f(&[rows, WIDTH])?,
             ],
-            q: f(&[BLOCK, QUERY])?,
+            q: f(&[rows, QUERY])?,
             k: f(&[context_rows, KV])?,
             v: f(&[context_rows, KV])?,
-            query: b(&[BLOCK, QUERY])?,
-            key: b(&[BLOCK, KV])?,
-            value: b(&[BLOCK, KV])?,
-            mixed: f(&[BLOCK, QUERY])?,
-            gate: f(&[BLOCK, INNER])?,
-            up: f(&[BLOCK, INNER])?,
-            base: f(&[PROPOSALS, columns])?,
-            joined: f(&[1, 2 * (RANK + WIDTH)])?,
-            raw: f(&[1, 3 * RANK])?,
-            state: f(&[RANK])?,
-            latent: f(&[1, RANK])?,
-            correction: f(&[1, VOCAB])?,
-            best: f(&[VOCAB.div_ceil(1024), 4])?,
+            query: b(&[rows, QUERY])?,
+            key: b(&[rows, KV])?,
+            value: b(&[rows, KV])?,
+            mixed: f(&[rows, QUERY])?,
+            gate: f(&[rows, INNER])?,
+            up: f(&[rows, INNER])?,
+            base: f(&[PROPOSALS.max(graph::ROWS), columns])?,
+            joined: f(&[lanes, 2 * (RANK + WIDTH)])?,
+            raw: f(&[lanes, 3 * RANK])?,
+            state: f(&[lanes, RANK])?,
+            latent: f(&[lanes, RANK])?,
+            correction: f(&[lanes, VOCAB])?,
+            best: f(&[lanes, VOCAB.div_ceil(1024), 4])?,
             tokens: (0..lanes)
                 .map(|_| alloc(d, DType::U32, &[PROPOSALS]))
                 .collect::<Result<_>>()?,
             chances: (0..lanes).map(|_| f(&[PROPOSALS])).collect::<Result<_>>()?,
+            scratch: (lanes > 1)
+                .then(|| f(&[(lanes - 1) * BLOCK, 24, PARTS, 130]))
+                .transpose()?,
         })
     }
 }

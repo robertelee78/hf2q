@@ -4,11 +4,7 @@ use super::*;
 
 /// Guesses that a conversation asks for. `Pace` says how many it checks.
 fn width(writing: usize) -> usize {
-    if writing == 1 {
-        3
-    } else {
-        0
-    }
+    (graph::ROWS / writing.clamp(1, graph::LANES) - 1).min(3)
 }
 
 impl<'a, 'd> Owner<'a, 'd, '_, '_> {
@@ -81,8 +77,8 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
         for handle in group {
             right += self.follow(handle)?;
         }
-        if writing == 1 {
-            self.pace.record(checked, step, 1 + right);
+        if lanes == group.len() {
+            self.paces[lanes - 1].record(checked, step, lanes + right);
         }
         self.draft(group, writing)
     }
@@ -96,7 +92,8 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
             lane.active.as_ref().is_some_and(|(a, _)| a.decode.is_none())
         });
         let each = if reading { 0 } else { width(writing) };
-        self.pace.drafting = None;
+        let pace = &mut self.paces[group.len() - 1];
+        pace.drafting = None;
         let start = Instant::now();
         let mut requests = Vec::with_capacity(group.len());
         let mut none = vec![Vec::new(); group.len()];
@@ -133,9 +130,9 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
                 request.target.disable_drafts(&error);
             }
         }
-        if let Some(request) = requests.iter_mut().find(|request| request.count > 0) {
-            self.pace.drafting = Some(start.elapsed().as_secs_f64() * 1e3);
-            request.tokens.truncate(self.pace.choose(&request.chances));
+        if requests.iter().any(|request| request.count > 0) {
+            pace.drafting = Some(start.elapsed().as_secs_f64() * 1e3);
+            pace.choose(&mut requests);
         }
         Ok(())
     }

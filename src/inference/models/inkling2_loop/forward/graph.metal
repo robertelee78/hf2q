@@ -13,12 +13,13 @@ using namespace metal;
 
 constant uint IG_W = 2304, IG_KV = 1024, IG_LOCAL = 1024, IG_CHUNK = 1024, IG_PARTS = 128, IG_SHARES = 16;
 
+constant uint IG_ROWS = 16; // as in Rust
 struct InkRows {
     uint rows, capacity, global_mode, mode;
     uint fresh;    // rows of the fresh buffer; 0 writes into the caches
-    uint start[4]; // position of each row in its conversation
-    uint lane[4];  // whose caches the row uses
-    uint back[4];  // rows of its conversation before it in this window
+    uint start[IG_ROWS]; // position of each row in its conversation
+    uint lane[IG_ROWS];  // whose caches the row uses
+    uint back[IG_ROWS];  // rows of its conversation before it in this window
 };
 // Fresh planes, one after the other: K, V, both inputs, both writers.
 constant uint IG_FRESH[6] = {0, 1024, 2048, 3072, 4096, 6400};

@@ -224,7 +224,8 @@ struct Owner<'a, 'd, 'v, 'f> {
     /// What the last prompt piece of the oldest reader took.
     piece: Duration,
     finished: u64,
-    pace: pace::Pace,
+    /// By the number of conversations in a step.
+    paces: [pace::Pace; graph::LANES],
 }
 
 struct Service {
@@ -301,7 +302,7 @@ impl<'a, 'd, 'v, 'f> Owner<'a, 'd, 'v, 'f> {
             round: 0,
             piece: QUANTUM,
             finished: 0,
-            pace: pace::Pace::default(),
+            paces: Default::default(),
         })
     }
 

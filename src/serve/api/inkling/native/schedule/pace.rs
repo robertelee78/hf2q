@@ -5,6 +5,8 @@
 //! an average round would write in the time that the row adds.
 //! The choice changes the time only: the text is the same with any number.
 
+use super::draft;
+
 /// Weight that an earlier round keeps with each new one.
 const KEEP: f64 = 0.98;
 /// Every so many rounds one guess more or less than the best is checked. If
@@ -29,32 +31,42 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    /// Guesses worth checking, of those with these chances.
-    pub(super) fn choose(&mut self, chances: &[f32]) -> usize {
+    /// Leaves each conversation the guesses that are worth checking.
+    pub(super) fn choose(&mut self, requests: &mut [draft::Request<'_, '_>]) {
         if self.spread <= 0.0 || self.total <= 0.0 {
-            return chances.len();
+            return;
         }
         let row = self.slope / self.spread;
         let least = row * self.tokens / self.total;
-        let mut chance = 1.0;
-        let count = chances
-            .iter()
-            .take_while(|&&next| {
-                chance *= f64::from(next);
-                chance > least
-            })
-            .count();
         self.round = self.round.wrapping_add(1);
-        if self.round % LOOK != 0 {
-            return count;
+        let look = self.round % LOOK == 0;
+        for draft::Request {
+            tokens, chances, ..
+        } in requests
+        {
+            let mut chance = 1.0;
+            let mut count = chances
+                .iter()
+                .take_while(|&&next| {
+                    chance *= f64::from(next);
+                    chance > least
+                })
+                .count();
+            if look {
+                count = count.checked_sub(1).unwrap_or(chances.len().min(1));
+            }
+            tokens.truncate(count);
         }
-        count.checked_sub(1).unwrap_or(chances.len().min(1))
     }
 
-    /// A step of one conversation took `time` and wrote `tokens`.
+    /// A step took `time` and wrote `tokens`.
     pub(super) fn record(&mut self, guesses: usize, time: f64, tokens: usize) {
         // Something else on the Mac may have held up a step.
-        let time = if self.weight > 0.0 { time.min(2.0 * self.time) } else { time };
+        let time = if self.weight > 0.0 {
+            time.min(2.0 * self.time)
+        } else {
+            time
+        };
         self.weight = KEEP * self.weight + 1.0;
         let new = 1.0 / self.weight;
         let off = (guesses as f64 - self.guesses, time - self.time);
