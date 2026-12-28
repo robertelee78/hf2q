@@ -2,10 +2,22 @@
 use super::SMALL;
 use anyhow::{ensure, Result};
 
-/// Prompt rows that are read at once while others are being answered. On an M5
+/// Prompt rows that are read at once while others are being answered, where
+/// the graph cannot stop between two layers. On an M5
 /// Ultra the answers stop for up to 0.17 seconds, with 512 rows for 0.12, but
 /// a row costs much less in the larger window.
 const PIECE: usize = 1024;
+
+/// Where the graph can stop between two layers, answers wait about this many
+/// seconds at most, however many rows are read.
+const PAUSE: f64 = 0.3;
+
+/// A window costs as much as this many rows before its first one.
+const FIXED: usize = 450;
+
+/// Seconds for one row in one layer on the slowest Mac that was measured, an M5
+/// Max. Others are known after their first part.
+const ROW: f64 = 0.0000051;
 
 /// So many prompts of up to a piece are read at once while others are being
 /// answered: a window costs a lot before its first row.
@@ -29,6 +41,10 @@ impl Recent {
         self.0.push_front(seconds);
     }
 
+    fn most(&self) -> Option<f64> {
+        self.0.iter().copied().reduce(f64::max)
+    }
+
     fn typical(&self) -> f64 {
         let mut all: Vec<_> = self.0.iter().copied().collect();
         all.sort_by(f64::total_cmp);
@@ -41,6 +57,8 @@ impl Recent {
 pub struct Pace {
     pieces: Recent,
     answers: Recent,
+    /// Seconds for one row in one layer, for windows that are read in parts.
+    rows: Recent,
     /// Seconds for the answers after the last piece, and their windows so far.
     owed: f64,
     answered: usize,
@@ -56,6 +74,18 @@ impl Pace {
     pub fn answered(&mut self, seconds: f64) {
         self.answers.add(seconds);
         self.answered += 1;
+    }
+
+    /// How many of the `left` layers of a window to run at once, so that the
+    /// answers wait equally long, and not too long, for each part.
+    pub fn layers(&self, rows: usize, left: usize) -> usize {
+        let all = self.rows.most().unwrap_or(ROW) * ((rows + FIXED) * left) as f64;
+        left.div_ceil((all / PAUSE).ceil().max(1.0) as usize)
+    }
+
+    /// So many layers of a window took so long.
+    pub fn ran(&mut self, rows: usize, layers: usize, seconds: f64) {
+        self.rows.add(seconds / ((rows + FIXED) * layers) as f64);
     }
 
     /// Part of a prompt was read, while others were being answered or not.
@@ -76,6 +106,8 @@ pub enum Demand {
     /// How many rows of the prompt this request has read, how many follow up
     /// to its next saved row, and how many up to its end.
     Prefill(usize, usize, usize),
+    /// It is in a window that has stopped between two layers.
+    Held,
 }
 
 /// How many of the next `rows` prompt rows to read at once where `room` fit,
@@ -99,10 +131,14 @@ fn part(read: usize, rows: usize, room: usize) -> usize {
 /// The answers go first if they are `owed` a window. The prompt of lane `first`
 /// comes before the others, and those shortest remainder first, so that one is
 /// finished before the next one starts.
+///
+/// `parts`: a window can stop between two layers for the answers, so a long
+/// prompt is read in large windows also beside them.
 pub fn allot(
     demand: &[Demand],
     first: Option<usize>,
     owed: bool,
+    parts: bool,
     capacity: usize,
 ) -> Result<Vec<usize>> {
     let mut rows = vec![0; demand.len()];
@@ -111,6 +147,7 @@ pub fn allot(
     for (lane, &d) in demand.iter().enumerate() {
         match d {
             Demand::Decode(n) => answers.push((n, lane)),
+            Demand::Held => (),
             Demand::Prefill(read, n, all) => prompts.push((first != Some(lane), all, lane, read, n)),
         }
     }
@@ -134,7 +171,7 @@ pub fn allot(
             }
         } else {
             prompts.truncate(short.clamp(1, TOGETHER));
-            left = (prompts.len() * PIECE).min(capacity);
+            left = if parts { super::WINDOW } else { prompts.len() * PIECE }.min(capacity);
         }
         prompts.retain(|p| p.4 > SMALL);
         for (i, (.., lane, read, n)) in prompts.into_iter().enumerate() {
