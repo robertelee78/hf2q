@@ -274,10 +274,12 @@ pub(crate) fn problems(bytes: &[u8], model: &Geometry, private: &mut Vec<String>
     let width = wire.tensors[0].width as u64;
     let hidden = u64::from(model.hidden);
     // Directions as wide as all streams together act on them as one state.
-    let joined = qwen4
-        && hook == "residual_stream_post_layer"
-        && width == hidden * u64::from(model.streams)
-        && matches!(stream, None | Some("concat"));
+    let joined = width == hidden * u64::from(model.streams)
+        && match hook {
+            "residual_stream_post_layer" => qwen4 && matches!(stream, None | Some("concat")),
+            "hc_fold_pre_engram" => flash && stream == Some("concat"),
+            _ => false,
+        };
     // A V4 Flash file older than version 4 that declares nothing acts on each
     // stream by itself. The format's default is mean, but the publisher of such
     // files describes each stream. Mean itself has no kernel here.

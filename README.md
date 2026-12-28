@@ -223,8 +223,8 @@ stream and clamp policy, probes, biases, payload digests, provenance and warning
 With `--model` pointing to a local GGUF, it also says which checkpoint the
 weights match and whether hf2q can run the file on it, listing every missing
 feature at once. No model is loaded. Flash-1214 runs v3/v4 `project` files at
-`hc_fold_pre_engram` with one direction width per token; the other families run
-one direction per layer.
+`hc_fold_pre_engram`, for the mean of the four streams or all four at once; the
+other families run one direction per layer.
 
 An undeclared project dose stays `alpha_default: null` (`not declared` in
 human output); it is not silently replaced by 1.0. Legacy additive multipliers
@@ -1459,7 +1459,9 @@ its actual coverage is layers **1–30**, width 5,120, rank 1 and default dose 1
 The fold projects the unweighted mean of four carried copies after that layer's
 FFN expansion and subtracts the same update from all copies. Its paired writer
 projects completed attention output-B before attention expansion. Raw directions
-and probes are never normalized. Supported v4 policies retain rank/scales,
+and probes are never normalized. A v4 file with `concat` streams and
+20,480-wide directions acts on the four copies as one row, and on the attention
+output as it reaches each copy. Supported v4 policies retain rank/scales,
 asymmetric probes, affine biases and optional ReLU; other tuples are refused.
 Standard project policies require a declared or explicit finite dose.
 

@@ -2,10 +2,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
+use mlx_native::ops::glp_projection::{dispatch_glp_projection, dispatch_glp_projection_lifted};
 use mlx_native::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice};
 
 use super::AdmittedStandard;
-use crate::inference::glp::standard::{Clamp, Coordinate, Mode, Row};
+use crate::inference::glp::standard::{Clamp, Coordinate, Mode, Row, Stream};
 
 pub(crate) struct LayerBank {
     pub directions: MlxBuffer,
@@ -20,6 +21,7 @@ pub(crate) struct BoundStandard {
     rank: u32,
     width: u32,
     pub relu: bool,
+    joined: bool,
 }
 
 fn upload(device: &MlxDevice, values: &[f32]) -> Result<MlxBuffer> {
@@ -105,6 +107,7 @@ impl BoundStandard {
             rank: standard.rank,
             width: u32::try_from(standard.width)?,
             relu: standard.clamp == Clamp::Relu,
+            joined: standard.stream_convention == Some(Stream::Concat),
         })
     }
 
@@ -124,7 +127,18 @@ impl BoundStandard {
         self.banks.get(&layer).is_none_or(|bank| bank.identity)
     }
 
-    /// All coefficients read the same unmodified arithmetic four-copy mean.
+    /// No layer has more than one direction.
+    pub(crate) fn single(&self) -> bool {
+        self.rank == 1
+    }
+
+    /// The directions span the four streams of a row instead of their mean.
+    pub(crate) fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// All coefficients read the same unmodified arithmetic four-copy mean, or
+    /// the four copies as one row when the directions span them.
     /// Scratch belongs to this encode/group and must survive submission.
     pub(crate) fn apply_fold(
         &self,
@@ -136,6 +150,11 @@ impl BoundStandard {
         rows: u32,
         width: u32,
     ) -> Result<()> {
+        let (width, streams) = if self.joined {
+            (4 * width, 1)
+        } else {
+            (width, 4)
+        };
         self.apply(
             session,
             registry,
@@ -144,8 +163,50 @@ impl BoundStandard {
             layer,
             rows,
             width,
-            4,
+            streams,
         )
+    }
+
+    /// Steer what an attention output added to the four streams of `state`:
+    /// `post[s] * output` in stream `s`. For directions that span the streams.
+    pub(crate) fn apply_lifted_writer(
+        &self,
+        session: &mut GraphSession<'_>,
+        registry: &mut KernelRegistry,
+        state: &MlxBuffer,
+        output: &MlxBuffer,
+        post: &MlxBuffer,
+        coefficients: &MlxBuffer,
+        layer: u32,
+        rows: u32,
+        width: u32,
+    ) -> Result<()> {
+        ensure!(
+            self.joined && layer < 40 && 4 * width == self.width,
+            "Flash-1214 GLP over four streams: layer/width differs from admitted geometry"
+        );
+        let Some(bank) = self.bank(layer) else {
+            return Ok(());
+        };
+        let device = session.device().clone();
+        dispatch_glp_projection_lifted(
+            session,
+            registry,
+            &device,
+            state,
+            output,
+            post,
+            &bank.directions,
+            bank.probes.as_ref().unwrap_or(&bank.directions),
+            &bank.biases,
+            &bank.strengths,
+            coefficients,
+            rows,
+            width,
+            self.rank,
+            self.relu,
+        )
+        .context("Flash-1214 GLP projection of the attention output")
     }
 
     /// Recompute coefficients from the completed attention output-B, before
@@ -194,7 +255,7 @@ impl BoundStandard {
             return Ok(());
         }
         let device = session.device().clone();
-        mlx_native::ops::glp_projection::dispatch_glp_projection(
+        dispatch_glp_projection(
             session,
             registry,
             &device,
