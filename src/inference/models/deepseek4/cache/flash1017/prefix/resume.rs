@@ -74,7 +74,7 @@ impl Conversations {
         schedule: disk::Schedule,
         file: Option<&Path>,
     ) -> Result<PrefixSource> {
-        let (from, shared) = self.deepest_point(model, input, key, Some(slot));
+        let (from, mut shared) = self.deepest_point(model, input, key, Some(slot));
         let mut previous = self.slots[slot].revoke();
         let cache = model.cache_at(slot)?;
         let memory = match &mut previous {
@@ -97,10 +97,11 @@ impl Conversations {
             // Take it out first: the copy made here must not push it out.
             spilled = self.spill.take(input, key, schedule, shared);
             if let Some(turn) = &previous {
-                // A changed prompt continues in place and leaves little behind.
+                // A changed prompt continues in place. Do not copy it all for a
+                // few tokens that are read again in about the same time.
                 let end = turn.prompt.position;
                 let left = if from == slot { shared.min(end) } else { 0 };
-                if end - left > end / 8 {
+                if end - left > end / 64 {
                     self.spill.save(cache, turn, schedule, spilled.as_ref());
                 }
             }
@@ -122,11 +123,19 @@ impl Conversations {
         };
         let source = match (source, spilled) {
             (None, Some(found)) => {
-                let hit = found.install(cache, input, key, schedule)?;
-                if hit {
-                    self.spill.put(found);
+                match found.install(cache, input, key, schedule) {
+                    Ok(true) => {
+                        self.spill.put(found);
+                        Some(PrefixSource::Spilled)
+                    }
+                    Ok(false) => None,
+                    Err(error) => {
+                        tracing::warn!(%error, "kept conversation is damaged and is read again");
+                        cache.reset_text_slot()?;
+                        shared = 0;
+                        None
+                    }
                 }
-                hit.then_some(PrefixSource::Spilled)
             }
             (source, found) => {
                 found.into_iter().for_each(|found| self.spill.put(found));

@@ -274,6 +274,9 @@ impl<'a> Decoded<'a> {
         let position = tokens.len();
         cache.poisoned = true;
         cache.anchors.clear();
+        // A cancelled prompt may have left its own.
+        cache.storage.cut = None;
+        cache.storage.captures.clear();
         cache.points = points;
         cache.storage.sections_mut(position, true, |kind, dst| {
             ensure!(

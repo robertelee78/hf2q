@@ -255,10 +255,17 @@ pub(super) fn install(
             cache.identity,
             &cache.fingerprint,
         )?;
-        let points = match cache.point_limit {
+        let limit = cache.point_limit;
+        let mut points = match limit {
             0 => Vec::new(),
             _ => image::read_points(points, body, cache.plan(), image.position())?,
         };
+        points.retain(|point| at.is_none_or(|at| point.position <= at));
+        if points.len() > limit {
+            // Keep both ends, and with them the point `at`.
+            let last = limit.div_ceil(2);
+            points.drain(limit - last..points.len() - last);
+        }
         Ok((image, points))
     });
     let (image, points) = match decoded {

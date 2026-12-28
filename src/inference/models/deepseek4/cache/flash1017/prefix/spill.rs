@@ -101,12 +101,6 @@ impl Spill {
         let end = turn.prompt.position;
         let tokens = cache.committed_tokens().get(..end).context("prompt was superseded")?;
         let scope = schedule.scope(&turn.key);
-        // This prompt replaces what it continues.
-        self.images.retain(|image| {
-            let shared = super::super::image::split_points(image)
-                .and_then(|(body, _)| super::super::image::shared_prompt(body, &scope, tokens));
-            !shared.is_ok_and(|(end, shared)| end == shared)
-        });
         let points = cache.points().len().min(2 * disk::SAVED_POINTS);
         // Headers and digests stay far below 4 KiB; a token takes five bytes.
         let mut size = 4096 + 5 * end + points * (cache.plan().point_bytes() + 8);
@@ -118,14 +112,23 @@ impl Spill {
         let mut system = sysinfo::System::new();
         system.refresh_memory();
         let free = crate::core::hardware::available_memory_bytes(&system).saturating_sub(LEFT_FREE);
-        let mut held = self.images.iter().map(bytes).sum::<u64>();
+        let held = |images: &[Vec<u8>]| images.iter().map(bytes).sum::<u64>();
+        let before = held(&self.images);
         let out = returning.map_or(0, |found| bytes(&found.image));
         ensure!(out + size <= self.limit, "larger than the spill budget");
         // Room that older copies give back counts as free.
-        let before = held;
         ensure!(size <= free + before, "too little free memory");
-        while out + held + size > self.limit || size > free + before - held {
-            held -= bytes(&self.images.remove(0));
+        // This prompt replaces what it continues.
+        self.images.retain(|image| {
+            let shared = super::super::image::split_points(image)
+                .and_then(|(body, _)| super::super::image::shared_prompt(body, &scope, tokens));
+            !shared.is_ok_and(|(end, shared)| end == shared)
+        });
+        while !self.images.is_empty()
+            && (out + held(&self.images) + size > self.limit
+                || size > free + before - held(&self.images))
+        {
+            self.images.remove(0);
         }
         let mut image = Vec::new();
         image.try_reserve_exact(usize::try_from(size)?)?;

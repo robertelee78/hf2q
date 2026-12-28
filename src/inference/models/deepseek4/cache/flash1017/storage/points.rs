@@ -216,6 +216,9 @@ impl Cache {
         self.poisoned = true;
         self.anchors.clear();
         self.points.clear();
+        // A cancelled prompt may have left its own.
+        self.storage.cut = None;
+        self.storage.captures.clear();
         self.storage.sections_mut(tokens.len(), true, |kind, dst| {
             if kind.append_only() {
                 return rows(kind, dst);
