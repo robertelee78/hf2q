@@ -421,7 +421,7 @@ impl Run<'_, '_, '_> {
             let (branch, branch_coeff) = x.branch();
             self.pass.barrier();
             self.pass.run(
-                first,
+                if rows == 1 { first } else { "q4_norm" },
                 [rows, down.rows, usize::from(x.pending.is_some()), usize::from(x.steer.is_some())],
                 &[
                     (1, &down.data, 0),
@@ -435,8 +435,12 @@ impl Run<'_, '_, '_> {
                     (9, coefficients, 0),
                     (10, direction, 0),
                 ],
-                Size::Groups(down.rows.div_ceil(8), 4 * rows, 256),
+                if rows == 1 { Size::Groups(down.rows.div_ceil(8), 4, 256) } else { Size::Groups(4 * rows, 1, 256) },
             )?;
+            if rows > 1 {
+                self.pass.barrier();
+                self.pass.down_rows(down, &s.b["norm"], &s.b["down"], rows)?;
+            }
             if x.pending.is_some() || x.steer.is_some() {
                 *x = Streams::new(to);
             }
