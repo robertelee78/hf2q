@@ -1,5 +1,6 @@
 //! Take images and videos out of the chat before it is rendered. Leave the original text, arguments, numeric spellings and field order intact.
 use super::{invalid, ApiError};
+use crate::inference::vision::{unreadable, UNREADABLE_PICTURE};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{borrow::Cow, io::Write};
@@ -45,9 +46,11 @@ pub(super) struct Wire<'a> {
 pub(super) fn scan(body: &[u8]) -> Result<Wire<'_>, ApiError> {
     let envelope: Envelope =
         serde_json::from_slice(body).map_err(|_| invalid("messages", "invalid chat messages"))?;
+    let last = envelope.messages.iter().rposition(|message| message.role == "user");
     let mut parts = Vec::new();
     let mut output = Vec::new();
     let mut cursor = 0;
+    let mut forgotten = false;
 
     for (i, message) in envelope.messages.into_iter().enumerate() {
         let Some(content) = message.content.filter(|v| v.get().starts_with('[')) else {
@@ -84,17 +87,23 @@ pub(super) fn scan(body: &[u8]) -> Result<Wire<'_>, ApiError> {
             // &RawValue borrows precisely this span of body, including for escaped keys.
             let start = raw.as_ptr() as usize - body.as_ptr() as usize;
             output.extend_from_slice(&body[cursor..start]);
+            cursor = start + raw.len();
+            if !video && last.is_some_and(|last| i < last) && unreadable(&data) {
+                write!(output, r#"{{"type":"text","text":"{UNREADABLE_PICTURE}"}}"#)
+                    .expect("write to Vec");
+                forgotten = true;
+                continue;
+            }
             write!(
                 output,
                 r#"{{"type":"image_url","image_url":{{"url":"{}"}}}}"#,
                 parts.len()
             )
             .expect("write to Vec");
-            cursor = start + raw.len();
             parts.push(Part { param, data, video });
         }
     }
-    let body = if parts.is_empty() {
+    let body = if parts.is_empty() && !forgotten {
         Cow::Borrowed(body)
     } else {
         output.extend_from_slice(&body[cursor..]);

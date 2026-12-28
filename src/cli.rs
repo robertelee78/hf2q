@@ -1121,7 +1121,7 @@ pub struct GenerateArgs {
     )]
     pub mmproj: Option<PathBuf>,
 
-    /// Path to an input image (PNG / JPEG / WebP). Requires `--mmproj`.
+    /// Path to an input image (PNG, JPEG, WebP or GIF). Requires `--mmproj`.
     /// When supplied, `hf2q generate` runs the ViT GPU forward, splices
     /// the vision embeddings into the prompt at the chat template's
     /// image markers, and decodes against the augmented sequence.

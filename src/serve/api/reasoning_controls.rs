@@ -712,11 +712,10 @@ where
     };
     let ceiling = if v41 && reasoning_forced_open {
         // The native template renders the default effort even when omitted.
-        // Resolve it before looking up the ceiling: explicit max has none.
-        controls
-            .effort
-            .unwrap_or_else(EffortLevel::v41_default)
-            .budget()
+        // Resolve it before looking up the ceiling. Max has none of its own;
+        // its limit is lowered below to what leaves room for the answer.
+        let effort = controls.effort.unwrap_or_else(EffortLevel::v41_default);
+        Some(effort.budget().unwrap_or(max_tokens))
     } else {
         None
     };
