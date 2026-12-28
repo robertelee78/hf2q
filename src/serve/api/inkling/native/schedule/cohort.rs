@@ -97,12 +97,19 @@ impl<'a, 'd> Owner<'a, 'd, '_, '_> {
     /// Remember committed rows even while other writers pause speculation.
     /// A resumed solo writer needs no replay of its target prefix.
     fn draft(&mut self, group: &[SlotHandle], writing: usize) -> Result<()> {
-        // A prompt being read shares the rounds with this step, and guesses
-        // would make it wait longer.
-        let reading = self.lanes.iter().any(|lane| {
-            lane.active.as_ref().is_some_and(|(a, _)| a.decode.is_none())
+        // A prompt being read shares the rounds with this step. Guesses would
+        // make a short one wait longer for its first word; a long one, which
+        // a prompt of one tile would pass, takes many rounds anyway.
+        let short = self.lanes.iter_mut().any(|lane| {
+            lane.active.as_mut().is_some_and(|(a, execution)| {
+                let target = execution.target();
+                a.decode.is_none() && {
+                    let left = a.job.req.prompt.len() - target.position();
+                    !passes(target.prefill_rows(), left)
+                }
+            })
         });
-        let each = if reading { 0 } else { width(writing) };
+        let each = if short { 0 } else { width(writing) };
         let pace = &mut self.paces[group.len() - 1];
         pace.drafting = None;
         let start = Instant::now();
