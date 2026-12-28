@@ -3,9 +3,10 @@
 
 omp_release_check.py MODEL OUT_DIR [--short] [--port N] [--mlx-serve] [SERVE OPTIONS, such as --glp]
 Set OMP_BIN and HF2Q_BIN. omp has its own tools and the provider of docs/getting-started.md. One agent
-changes a small Rust project: tests, follow-ups, a picture if the server takes pictures, Esc in the middle
-of an answer, a new wish. Then four agents do so at once, each in its own project; then the server and omp
-restart and the first conversation goes on. --short is the first agent only.
+changes a small Rust project: tests, follow-ups, Esc in the middle of an answer, a new wish, and a picture
+if the server takes pictures. Then four agents do so at once, each in its own project; then the server and omp
+restart and the first conversation goes on. Each step prints one line. --short is the first agent only.
+With --glp the server must also say that it steers.
 A fault (exit 1) is what a user would call broken: an error, a hang, an answer cut short or empty, a tool
 call omp could not read, control signs, another agent's project, or old text that was read again.
 RULE for a wrong solution (exit 3), set before the first run: the project's tests do not pass or were not
@@ -36,12 +37,30 @@ PROJECTS = {
                'word finds the longest word. Make it return an error for an empty text', 'a text of only spaces'),
     'cobalt': ("pub fn hours(clock: &str) -> u32 { clock.split_once(':').unwrap().0.parse().unwrap() }", 'hours("12:05"), 12',
                'hours panics on something like "abc". Make it return an error instead', '24 or more')}
-faults, wrong = [], []
+STEPS = ('The server starts', 'One agent changes a project', 'Follow-ups, Esc and a new wish', 'A picture',
+         'Four agents at once', 'Restart, then the old conversation goes on')
+faults, wrong, steps = [], [], []
 
 
 def note(found, who, step, message):
     found.append(f'{who}, {step}: {message}')
-    print(('FAULT ' if found is faults else 'WRONG SOLUTION ') + found[-1], flush=True)
+    steps[-1]['found'].append(('FAILED' if found is faults else 'WRONG', found[-1]))
+
+
+def begin():
+    """End the step that runs, with its one line, and begin the next one."""
+    if steps and 'result' not in steps[-1]:
+        end()
+    steps.append({'step': STEPS[len(steps)], 'found': [], 'began': time.monotonic()})
+
+
+def end(result='ok'):
+    step = steps[-1]
+    step['seconds'] = round(time.monotonic() - step.pop('began'), 1)
+    step['result'] = min((kind for kind, _ in step['found']), default=result)
+    more = f' (and {len(step["found"]) - 1} more)' if step['found'][1:] else ''
+    seen = ': ' + ' '.join(step['found'][0][1].split())[:300] + more if step['found'] else ''
+    print(f'{step["result"]:<7} {len(steps)}. {step["step"]}, {step["seconds"]} s{seen}', flush=True)
 
 
 class Server:
@@ -63,6 +82,10 @@ class Server:
                     return self
                 except OSError:
                     pass
+
+    def steers(self):
+        with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/hf2q/v1/runtime', timeout=30) as reply:
+            return json.load(reply)['measurement_snapshot']['active_controls']['glp']['active']
 
     def __exit__(self, failed, *_):
         self.moved = time.monotonic()
@@ -202,20 +225,25 @@ class Agent:
                 note(wrong, self.name, step, f'no new test: {self.tests} now, {before} before')
         return words
 
-    def work(self, server, picture=False):
+    def work(self, server, picture=None):
+        """The whole session. picture: whether to send one; None for an agent beside others."""
         _, test, change, also = PROJECTS[self.name]
         self.open(server)
         self.say('change', f'{change}, and add tests for it.', tests='more')
         self.say('run tests', 'Run the tests.')
+        if picture is not None:
+            begin()
         self.say('follow-up', f'Now also handle {also}: that should be an error too.', tests='some')
+        self.say('summary', 'What did you change?')
+        self.say('Esc', 'Write a long README that explains every function with examples.', cancel=True)
+        self.say('new wish', f'Forget the README. Add a doc comment to {test.partition("(")[0]} instead.', tests='some')
+        if picture is not None:
+            begin()
         if picture:
             seen = self.say('picture', 'Which two colours do you see in this picture?',
                             {'type': 'image', 'mimeType': 'image/png', 'data': IMAGE_DATA_URL.partition(',')[2]})
             if not ('red' in seen.lower() and 'blue' in seen.lower()):
                 note(wrong, self.name, 'picture', f'it is red and blue; the answer: {seen[:300]}')
-        self.say('summary', 'What did you change?')
-        self.say('Esc', 'Write a long README that explains every function with examples.', cancel=True)
-        self.say('new wish', f'Forget the README. Add a doc comment to {test.partition("(")[0]} instead.', tests='some')
         self.close()
 
     def close(self):
@@ -235,6 +263,7 @@ def main():
     out, sysroot = args.out.absolute(), subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     os.environ.setdefault('ADR066_RUST_TOOLCHAIN_BIN', sysroot + '/bin')
     out.mkdir(parents=True)
+    begin()
     with tempfile.TemporaryDirectory(prefix='hf2q-omp-', ignore_cleanup_errors=True) as folder:
         work, omp = Path(folder).resolve(), Path(os.environ['OMP_BIN']).resolve()
         argv = [os.environ['HF2Q_BIN'], 'serve', '--model', args.model, '--state-root', str(work),
@@ -244,11 +273,20 @@ def main():
         agents = [Agent(name, work, omp, out) for name in list(PROJECTS)[:1 if args.short else None]]
         try:
             with Server(argv, args.port, out / 'server.log') as server:
-                agents[0].work(server, 'image' in (server.model.get('input_modalities') or []))
-                with ThreadPoolExecutor(4) as pool:
-                    for job in [pool.submit(agent.work, server) for agent in agents[1:]]:
-                        job.result()
+                if '--glp' in options and not server.steers():
+                    note(faults, 'server', 'start', 'it runs without the steering that --glp asks for')
+                pictures = 'image' in (server.model.get('input_modalities') or [])
+                begin()
+                agents[0].work(server, pictures)
+                if not pictures:
+                    end('none')
+                if not args.short:
+                    begin()
+                    with ThreadPoolExecutor(4) as pool:
+                        for job in [pool.submit(agent.work, server) for agent in agents[1:]]:
+                            job.result()
             if not args.short:
+                begin()
                 with Server(argv, args.port, out / 'server-restarted.log') as server:
                     agents[0].open(server, '--continue')
                     agents[0].say('after the restart', 'Add one more test, for an input that is refused.', tests='more')
@@ -259,10 +297,12 @@ def main():
             for agent in agents:
                 if agent.process and agent.process.poll() is None:
                     os.killpg(agent.process.pid, signal.SIGKILL)
+    if 'result' not in steps[-1]:
+        end()
     status = 'fault' if faults else 'wrong solution' if wrong else 'pass'
     (out / 'summary.json').write_text(json.dumps({
         'status': status, 'server': argv, 'faults': faults, 'wrong_solutions': wrong,
-        'turns': {agent.name: agent.turns for agent in agents}}, indent=2) + '\n')
+        'steps': steps, 'turns': {agent.name: agent.turns for agent in agents}}, indent=2) + '\n')
     print(f'{status}; see {out / "summary.json"}')
     sys.exit(1 if faults else 3 if wrong else 0)
 
