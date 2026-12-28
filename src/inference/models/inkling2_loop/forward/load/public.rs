@@ -310,10 +310,10 @@ impl Matrix {
                 (2, KernelArg::Buffer(output)),
                 (3, KernelArg::Bytes(bytemuck::cast_slice(&shape))),
             ],
-            &[(0, 128)],
+            &[(0, 256)],
             mlx_native::metal::MTLSize::new(
                 self.rows.div_ceil(2) as u64,
-                rows.div_ceil(4) as u64,
+                rows.div_ceil(8) as u64,
                 1,
             ),
             mlx_native::metal::MTLSize::new(128, 1, 1),
