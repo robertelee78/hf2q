@@ -4,7 +4,8 @@
 //
 // In a window with several rows of a conversation, all new rows go to the
 // `fresh` buffer. A row reads the rows before it there and older ones in the
-// caches, which stay as they were until the accepted rows are copied.
+// caches. The first row of a conversation is certain and also goes into its
+// caches; a guessed one is copied there once it turns out right.
 #include <metal_stdlib>
 using namespace metal;
 // The gates and the status flag must see values that are not finite. The
@@ -356,6 +357,8 @@ kernel void inkling_graph_kv(
     const uint pos = p.start[g.y], base = (g.x % 8) * 128 + tid;
     ulong slot = p.global_mode ? pos : pos % IG_LOCAL, last = pos & 3;
     device bfloat *out = ring;
+    device bfloat *kept = cache + slot * IG_KV + base, *kept_input = ring + last * IG_KV + base;
+    const bool both = p.fresh && p.back[g.y] == 0;
     if (p.fresh) {
         cache = ig_fresh(p, fresh, is_key ? 0 : 1);
         out = ig_fresh(p, fresh, is_key ? 2 : 3);
@@ -367,12 +370,17 @@ kernel void inkling_graph_kv(
         const float now = ig_b(raw[c]);
         x[i] = ig_conv(pos, c, IG_KV, now, ring, raw, p.back[g.y], is_key ? kt : vt, coeff);
         out[last * IG_KV + c] = bfloat(now);
+        if (both) kept_input[32 * i] = bfloat(now);
         squares += x[i] * x[i];
     }
     squares = simd_sum(squares);
     const float gain = is_key ? ig_clip(squares, 22.62741699797f) :
         precise::rsqrt(squares / 128.0f + 1e-6f) + ig_fault(squares);
-    for (uint i = 0; i < 4; ++i) cache[slot * IG_KV + base + 32 * i] = bfloat(x[i] * gain);
+    for (uint i = 0; i < 4; ++i) {
+        const bfloat now = bfloat(x[i] * gain);
+        cache[slot * IG_KV + base + 32 * i] = now;
+        if (both) kept[32 * i] = now;
+    }
 }
 
 inline float ig_gate(float pv, float gate) {
@@ -638,7 +646,7 @@ kernel void inkling_graph_writer(
     const float y = ig_conv(pos, g.x, IG_W, now, ring, raw + g.y * IG_W, p.back[g.y], taps, nullptr);
     // Modes 0 and 1 end the attention, 2 ends the experts.
     if (p.fresh) ig_fresh(p, fresh, p.mode == 2 ? 5 : 4)[i] = bfloat(now);
-    else ring[(pos & 3) * IG_W + g.x] = bfloat(now);
+    if (!p.fresh || p.back[g.y] == 0) ring[(pos & 3) * IG_W + g.x] = bfloat(now);
     const float z = p.mode == 1 ? y : p.mode == 2 ? ig_b(live[i] + y) : live[i] + y;
     // Nothing reads the last visit of a row without scores.
     if (ig_bad(z)) ig_flag(status, 1u << 10);
@@ -684,6 +692,7 @@ kernel void inkling_graph_steer(
         const float now = ig_b(raw[row * IG_W + c]);
         y[i] = ig_conv(pos, c, IG_W, now, ring, raw + row * IG_W, p.back[row], taps, nullptr);
         out[c] = bfloat(now);
+        if (p.back[row] == 0) ring[(pos & 3) * IG_W + c] = bfloat(now);
         if (!s.dose.writer) y[i] = ig_b(live[row * IG_W + c] + y[i]);
     }
     ig_steer(s.dose, direction, y, t, tid);
