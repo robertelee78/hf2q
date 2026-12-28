@@ -9,8 +9,9 @@ use anyhow::{ensure, Result};
 pub const PIECE: usize = 1024;
 
 /// Where the graph can stop between two layers, answers wait about this many
-/// seconds at most, however many rows are read.
-const PAUSE: f64 = 0.3;
+/// seconds for each part, however many rows are read. A part can take a fifth
+/// longer than planned, and no pause should be longer than 0.35 seconds.
+const PAUSE: f64 = 0.27;
 
 /// A window costs as much as this many rows before its first one.
 const FIXED: usize = 450;
