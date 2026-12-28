@@ -631,18 +631,17 @@ where
         .or_else(|| {
             controls
                 .effort
-                .and_then(EffortLevel::budget)
+                .and_then(|effort| match effort {
+                    // Lowered to what leaves room for the answer.
+                    EffortLevel::Max => Some(max_tokens),
+                    effort => effort.budget(),
+                })
                 .map(|tokens| RequestedThinkingBudget {
                     tokens,
                     strict: false,
                 })
         });
-    // `max` has no ceiling, so the server's own is not put in its place.
-    let defaults = if controls.effort == Some(EffortLevel::Max) {
-        QwenThinkingDefaults::from_config(None, Some(0))
-    } else {
-        QwenThinkingDefaults::from_config(server_base_budget, server_tool_budget)
-    };
+    let defaults = QwenThinkingDefaults::from_config(server_base_budget, server_tool_budget);
     let resolved = resolve_qwen_thinking_policy(
         registration,
         reasoning_forced_open,
