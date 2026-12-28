@@ -314,7 +314,7 @@ without `--kv-persist`, when a conversation no longer fits in memory, when
 another conversation has read the same beginning, or when the last answer was
 changed or left out. The rounding depends on how the rows are read.
 
-Send images (PNG, JPEG) as `image_url` and videos as `video_url` parts, in user
+Send images (PNG, JPEG, WebP, GIF) as `image_url` and videos as `video_url` parts, in user
 messages or tool results, with a `data:<type>;base64,` URL. hf2q reads every
 video that macOS can play, such as MP4 and QuickTime with H.264 or HEVC, and
 looks at two frames a second.
@@ -787,7 +787,7 @@ MODEL=./out/DeepSeek-V4-Flash-0731.gguf PORT=8090 \
 # dspark request requires a bound drafter and room for all configured slots.
 # DSPARK alone inspects a path. HF2Q_DEEPSEEK41_EXECUTION=diagnostic uses
 # full forward; changing execution can change outputs and invalidates prefixes.
-# Images (OpenAI image_url parts, PNG or JPEG) work when a projector lies next
+# Images (OpenAI image_url parts: PNG, JPEG, WebP, GIF) work when a projector lies next
 # to the model and fits in memory beside it. MMPROJ=<file> names another one.
 # Optional: GLP=auto selects the pinned standard 1214 vector.
 # GLP=./flash-vector.gguf GLP_ALPHA=0.5 overrides the artifact and dose.

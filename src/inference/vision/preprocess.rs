@@ -97,9 +97,17 @@ fn validate_decoded_image_extent(width: u32, height: u32) -> Result<()> {
 pub(crate) fn open_image(
     bytes: &[u8],
 ) -> Result<(impl image::ImageDecoder + '_, Orientation)> {
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes))
+    // The content decides, not the type that the client names. omp sends WebP.
+    let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|error| anyhow!("inspect image header: {error}"))?
+        .map_err(|error| anyhow!("inspect image header: {error}"))?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif)
+    ) {
+        return Err(anyhow!("send a PNG, JPEG, WebP or GIF picture"));
+    }
+    let mut decoder = reader
         .into_decoder()
         .map_err(|error| anyhow!("inspect image dimensions: {error}"))?;
     let (width, height) = decoder.dimensions();
@@ -122,9 +130,9 @@ pub(crate) fn validate_decode_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
     })
 }
 
-/// Decode a PNG or JPEG and turn it upright. Transparency is put on white, as
-/// the Hugging Face processors of these models do; dropping it can hide dark
-/// text.
+/// Decode a picture, of an animation the first frame, and turn it upright.
+/// Transparency is put on white, as the Hugging Face processors of these
+/// models do; dropping it can hide dark text.
 pub(crate) fn decode_rgb(bytes: &[u8]) -> Result<RgbImage> {
     let (decoder, orientation) = open_image(bytes)?;
     let mut image =
@@ -174,7 +182,7 @@ pub const GEMMA4_VISION_CONFIG: PreprocessConfig = PreprocessConfig {
 ///
 /// # Errors
 ///
-/// - Unrecognized image format (not PNG / JPEG).
+/// - Unrecognized image format (not PNG, JPEG, WebP or GIF).
 /// - Decoding fails (truncated / corrupt).
 /// - `target_size == 0` or exceeds `u16::MAX` (defensive).
 pub fn preprocess_rgb_chw(bytes: &[u8], config: &PreprocessConfig) -> Result<Vec<f32>> {
@@ -183,19 +191,6 @@ pub fn preprocess_rgb_chw(bytes: &[u8], config: &PreprocessConfig) -> Result<Vec
             "invalid target_size {}: must be in 1..=65535",
             config.target_size
         ));
-    }
-
-    // Sniff format from the first few bytes. `image::guess_format` handles
-    // PNG (0x89 PNG) and JPEG (0xFF D8 FF) signatures.
-    let fmt = image::guess_format(bytes).map_err(|e| anyhow!("guess_format: {e}"))?;
-    match fmt {
-        ImageFormat::Png | ImageFormat::Jpeg => {}
-        other => {
-            return Err(anyhow!(
-                "image format {:?} is not supported by this build (only PNG + JPEG)",
-                other
-            ));
-        }
     }
 
     let img = image::DynamicImage::ImageRgb8(decode_rgb(bytes)?);
@@ -399,16 +394,6 @@ pub fn preprocess_gemma4v(
         ));
     }
 
-    let fmt = image::guess_format(bytes).map_err(|e| anyhow!("guess_format: {e}"))?;
-    match fmt {
-        ImageFormat::Png | ImageFormat::Jpeg => {}
-        other => {
-            return Err(anyhow!(
-                "image format {:?} is not supported by gemma4v preprocess (only PNG + JPEG)",
-                other
-            ));
-        }
-    }
     let src_rgb = decode_rgb(bytes)?;
     let (orig_w, orig_h) = src_rgb.dimensions();
     if orig_w == 0 || orig_h == 0 {
@@ -978,16 +963,6 @@ pub fn preprocess_qwen3vl(
         ));
     }
 
-    let fmt = image::guess_format(bytes).map_err(|e| anyhow!("guess_format: {e}"))?;
-    match fmt {
-        ImageFormat::Png | ImageFormat::Jpeg => {}
-        other => {
-            return Err(anyhow!(
-                "image format {:?} is not supported by qwen3vl preprocess (only PNG + JPEG)",
-                other
-            ));
-        }
-    }
     let src_rgb = decode_rgb(bytes)?;
     let (orig_w, orig_h) = src_rgb.dimensions();
     if orig_w == 0 || orig_h == 0 {
