@@ -181,8 +181,9 @@ pub(super) struct ExpertBank {
 
 /// The most experts of a layer that the kernels take.
 pub(super) const EXPERTS: usize = 256;
-/// The most of them that one token uses. The kernels take groups of `SLOTS`.
-pub(super) const USED: usize = 64;
+/// How many of them one token can use. With one there is no usable answer to
+/// compare with llama.cpp's. The kernels take groups of `SLOTS`.
+const USED: std::ops::RangeInclusive<u64> = 2..=64;
 pub(super) const SLOTS: usize = 8;
 
 /// How many experts each token uses.
@@ -193,8 +194,10 @@ pub(super) fn used(file: &Gguf) -> Result<usize> {
         used => used.unwrap_or(SLOTS as u64),
     };
     ensure!(
-        (1..=USED as u64).contains(&used),
-        "hf2q implements Qwen4 with 1 to {USED} experts per token, but this file has {used}"
+        USED.contains(&used),
+        "hf2q implements Qwen4 with {} to {} experts per token, but this file has {used}",
+        USED.start(),
+        USED.end()
     );
     Ok(used as usize)
 }
