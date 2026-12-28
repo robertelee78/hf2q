@@ -206,7 +206,12 @@ impl Pass<'_, '_> {
 
     /// Whether this product reads its rows as F16, half the bytes of F32.
     pub fn halves(&self, w: &Lin, rows: usize) -> bool {
-        self.f16 && rows > SMALL && matches!(w.ty, GgmlType::Q8_0 | GgmlType::BF16)
+        // The one for Q8_0 always reads 256 numbers of a row at once.
+        let whole = match w.ty {
+            GgmlType::Q8_0 => w.width % 256 == 0,
+            ty => ty == GgmlType::BF16,
+        };
+        self.f16 && rows > SMALL && whole
     }
 
     /// `lin` for rows that were stored as F16.
