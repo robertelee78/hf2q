@@ -124,6 +124,7 @@ impl<'a> Encode<'a, '_> {
         pass: &mut Forward<'_>,
         state: &MlxBuffer,
         scratch: &mut MlxBufferPool,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<()> {
         // Everything allocated here is an input of the compressed rows, which
         // live in the arena. Lend it the layers' buffers: fresh ones would be
@@ -135,8 +136,14 @@ impl<'a> Encode<'a, '_> {
         let _layer = recycle.then(|| LayerScratch::enter(scratch));
         // Only the lagged mix feeds the compressor. The new HC coefficients
         // belong to the attention residual, so compute them on replayed rows only.
-        let input = pass.attention_pre_mix(layer, |prev, _| self.collapse(state, prev))?;
-        let x = self.norm(&input, &format!("blk.{layer}.attn_norm.weight"))?;
+        let [coeff, _] = pass.steering();
+        let x = pass.attention_pre_mix(layer, |prev, _| {
+            if let Some(x) = self.compressor_input(layer, state, prev, &coeff, glp)? {
+                return Ok(x);
+            }
+            let input = self.collapse(state, prev)?;
+            self.norm(&input, &format!("blk.{layer}.attn_norm.weight"))
+        })?;
         let buffers = storage.layer(layer, self.start + self.rows)?;
         self.publish_compressed_rows(layer, Compressor1017::Projection, &x, pass, &buffers)?;
         // The next layer may write to the same buffers.
@@ -151,11 +158,16 @@ impl<'a> Encode<'a, '_> {
     }
     pub(super) fn replay_tail(
         &mut self,
+        layer: usize,
         pass: &mut Forward<'_>,
         state: &MlxBuffer,
         rotary: &'a Rotary,
+        glp: Option<steering::Hook<'_>>,
     ) -> Result<MlxBuffer> {
+        let [coeff, _] = pass.steering();
+        let coeff = tail(&coeff, self.rows, WINDOW)?;
         let state = tail(state, self.rows, WINDOW)?;
+        let state = self.wide_tail(layer, state, &coeff, glp)?;
         pass.replay_window(WINDOW)?;
         self.enter_tail(rotary);
         Ok(state)

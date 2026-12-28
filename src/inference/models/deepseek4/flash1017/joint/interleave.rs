@@ -266,7 +266,7 @@ impl Flash1017 {
             let room = rows.max(ahead.len());
             let mut wide_state = None;
             if room > rows && read.spare.state.is_none() {
-                let kind = if self.glp.is_some() { DType::F32 } else { DType::BF16 };
+                let kind = if compact::compacts(&self.glp) { DType::BF16 } else { DType::F32 };
                 let shape = vec![room, 4, self.shape.hidden_dim()];
                 let state = alloc_overwritten(device, None, kind, shape, "HC embeddings")?;
                 read.spare.state = Some(state.clone());
@@ -327,8 +327,7 @@ impl Flash1017 {
                 graph.prepare_phases(&head.rotary, start)?;
                 let spare = &mut head.read.spare;
                 let state = spare.state.take();
-                // Steered values are unrounded F32; see the joint compact path.
-                head.state = Some(if self.glp.is_some() {
+                head.state = Some(if !compact::compacts(&self.glp) {
                     let arena = graph.embed_steered(tokens, state, spare.text.take())?;
                     // Only a further span has a use for them.
                     head.text = reading.is_some().then_some([arena.ids, arena.gathered]);
@@ -339,12 +338,13 @@ impl Flash1017 {
             }
             if decoder {
                 let input = head.state.take().unwrap();
-                graph.compress_split(split, append.storage(), &mut pass, &input, &mut head.scratch)?;
+                let glp = self.glp.as_ref().map(steering::Hook::from_policy);
+                graph.compress_split(split, append.storage(), &mut pass, &input, &mut head.scratch, glp)?;
                 if step == Step::Encode {
                     head.state = Some(input);
                     return Ok(());
                 }
-                head.state = Some(graph.replay_tail(&mut pass, &input, tail.as_ref().unwrap())?);
+                head.state = Some(graph.replay_tail(split, &mut pass, &input, tail.as_ref().unwrap(), glp)?);
             }
             for layer in first..stop {
                 let table = TABLES.iter().position(|&l| l == layer);

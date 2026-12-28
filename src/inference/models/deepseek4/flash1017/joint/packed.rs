@@ -148,12 +148,26 @@ impl<'a> Encode<'a, '_> {
         let y = self
             .packed_attention(layer, &x, lanes, phases)
             .with_context(|| format!("V4.1 joint attention at layer {layer}"))?;
-        self.steer_standard(layer, glp, coefficients.as_ref(), &y, false)?;
-        let state = self.hc_post(state, &y, &post, &comb)?;
+        let joined = self.joins_steering(layer, glp, state);
+        let state = if joined {
+            let out = self.hc_output(state)?;
+            self.hc_post_steered(layer, glp, state, &y, &post, &comb, &out, false)?;
+            out
+        } else {
+            self.steer_standard(layer, glp, coefficients.as_ref(), &y, false)?;
+            let state = self.hc_post(state, &y, &post, &comb)?;
+            self.steer_lifted(layer, glp, coefficients.as_ref(), &state, &y, &post)?;
+            state
+        };
         let (x, post, comb) = self.hc_pre(layer, "ffn", &state, attn, ffn)?;
         let y = self
             .ffn(layer, linear::ProjectionInput::new(&x), None, &mut None, glp)
             .with_context(|| format!("V4.1 joint FFN at layer {layer}"))?;
+        if joined {
+            self.hc_post_steered(layer, glp, &state, &y, &post, &comb, input, true)?;
+            self.session.barrier();
+            return Ok(());
+        }
         self.steer(layer, glp, GlpHookPoint::FfnOutPreResidual, &y)?;
         self.hc_post_into(&state, &y, &post, &comb, input)?;
         self.session.barrier();

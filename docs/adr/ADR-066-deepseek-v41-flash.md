@@ -4076,6 +4076,8 @@ Outcome: Flash-1214 GLP files that use `concat` streams and norm restoration run
 
 Requirement: Add a concat projection with norm restoration to mlx-native: read, subtract the bias, clamp, dose, subtract, then restore the original norm over all 20,480 values. A token with no edit stays bit-identical. If either norm is at most 1e-6 or the ratio is not finite, the projected value is kept without restoring the norm. `glp.preserve_norm` and `controlvector.preserve_norm` that disagree are refused, and v5/v6 keys stay refused. The published specification does not say how the 5,120-wide attention write is edited with 20,480-wide vectors, and the other public readers checked on 2026-12-22 refuse this combination or do not implement it. That rule and a numeric example MUST come from the format's author before the file is enabled; hf2q MUST NOT guess. The projection itself is defined and can be built and proven first.
 
+Changed 2026-12-27: the attention rule now comes from the file author's model card (2026-12-26): the output is projected as it reaches the four streams, weighted by `post_mix`. The published file no longer asks for norm restoration, so a file that does is still refused.
+
 Acceptance:
 
 - Output matches the author's numeric example at both edit sites.
