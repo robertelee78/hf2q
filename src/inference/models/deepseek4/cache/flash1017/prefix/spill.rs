@@ -101,7 +101,8 @@ impl Spill {
         let end = turn.prompt.position;
         let tokens = cache.committed_tokens().get(..end).context("prompt was superseded")?;
         let scope = schedule.scope(&turn.key);
-        let points = cache.points().len().min(2 * disk::SAVED_POINTS);
+        let points = cache.points().iter().filter(|p| p.position <= end).count();
+        let points = points.min(2 * disk::SAVED_POINTS);
         // Headers and digests stay far below 4 KiB; a token takes five bytes.
         let mut size = 4096 + 5 * end + points * (cache.plan().point_bytes() + 8);
         cache.plan().sections(end, true, |_, bytes| {
