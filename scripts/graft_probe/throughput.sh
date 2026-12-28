@@ -22,7 +22,7 @@
 #
 # Configuration (production substrate, matched across arms):
 #   HF2Q_TQ_KV=1              — the production KV substrate
-#   --scheduler fifo-serial   — the production default scheduler
+#   --scheduler fifo-serial   — the serial scheduler, not serve's default
 #   HF2Q_QWEN_SPECULATION=off — a bound graft skips MTP; matched
 #   --default-thinking-token-budget 0 — thinking on, unbudgeted
 #

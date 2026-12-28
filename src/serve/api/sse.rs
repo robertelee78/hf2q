@@ -44,7 +44,7 @@
 //! physical slot via the construction-time trace event. Per-frame
 //! attribution is a future iter (not in scope for C3 / iter-A5b).
 //!
-//! Under `SchedulerPolicy::FifoSerial` (today's default, ADR-040 §3.2 +
+//! Under `SchedulerPolicy::FifoSerial` (ADR-040 §3.2 +
 //! §3.6) `max_slots = 1` and there is at most one in-flight streaming
 //! request per engine — keepalive is "per-slot" trivially because per-stream
 //! ≡ per-slot ≡ per-connection at that bound. Each HTTP handler call at
@@ -493,7 +493,7 @@ fn generation_events_stream_with_metrics(
 /// constructing an `Sse<...>` + introspecting axum internals. Changing
 /// this constant changes the wire-level keepalive cadence — see
 /// ADR-040 §1.4 (client-invisibility contract): under
-/// `SchedulerPolicy::FifoSerial` (today's default), the byte output at
+/// `SchedulerPolicy::FifoSerial`, the byte output at
 /// N=1 must remain byte-identical to pre-ADR-040, which includes
 /// keeping this interval at 15s.
 pub const SSE_KEEPALIVE_INTERVAL_SECS: u64 = 15;

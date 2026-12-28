@@ -18,7 +18,6 @@ memory, Metal recommended working-set size, macOS and core facts, configured
 shell, `RLIMIT_NOFILE`, and containing-volume capacity. It then asks for:
 
 - the default `hf2q convert --quant` selector;
-- whether serving should favor long agent/tool prompts or short direct use;
 - the maximum simultaneous active requests for inflight serving (accepted
   range 1-8 on every family);
 - localhost-only or LAN binding; and
@@ -31,7 +30,13 @@ configuration.
 
 The canonical Qwen3.8 guide defaults are Q4_K_M conversion, localhost port
 8081, the inflight-batched scheduler with four active slots, and the qualified
-agentic serving profile (see the config keys below). On a fresh
+agentic serving profile (see the config keys below). Setup always records
+that scheduler unless you pass `--serve-scheduler fifo-serial`. With
+`fifo_serial`, hf2q serves one request at a time, and Qwen 3.x and Gemma 4
+refuse prompts over 2,048 and 4,096 tokens, which a coding agent exceeds with
+its first request. Setup used to record it for one of its answers. If your
+`config.toml` still has it, `hf2q serve` says so at the start and leaves the
+file alone; the next `hf2q setup` changes it and says that too. On a fresh
 config, automation can record those values without prompting; on a rerun the
 same flag accepts the current values. Operators using another family should
 review its scheduler support or run interactive setup:
@@ -54,7 +59,8 @@ hf2q setup \
 
 A fresh non-interactive invocation requires `--accept-defaults` or a complete
 set of explicit choices. A non-interactive rerun may change only selected
-fields; omitted fields retain their current values.
+fields; omitted fields retain their current values, except that a recorded
+`fifo_serial` becomes `inflight_batched` as described above.
 
 ## State root and config
 
