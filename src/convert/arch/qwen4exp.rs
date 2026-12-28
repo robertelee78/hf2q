@@ -1,5 +1,5 @@
 //! ADR-069: Qwen4 checkpoints and source-preserving split output.
-//! Conversion is experimental, never runtime registration.
+//! Conversion only, never runtime registration.
 
 mod catalog;
 mod gguf;
@@ -33,7 +33,7 @@ pub(crate) fn inspect(path: &Path, projector: Option<&Path>) -> Result<String> {
     let vision = count(&catalog.vision);
     let rows = TABLE_PARTS * PART_ROWS;
     Ok(format!(
-        "Qwen4 source, experimental ({} / {} -> {})\n\
+        "Qwen4 source ({} / {} -> {})\n\
          Checked: config, tokenizer and the headers of {} weight file(s), {} tensors\n\
          Draft (MTP): {}; vision: {}\n\
          Decoder: 40 blocks (30 DeltaNet, 10 QSA), 4 x 2048 GR, 256 experts/top-8 + shared; MTP: QSA block 40\n\

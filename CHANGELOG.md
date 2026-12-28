@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Qwen4-35B-A3B works without a special setting: `hf2q serve`, `generate`, `convert` and `calibrate`, for GGUF files from any publisher, with pictures, video, tool calls, drafting and `--glp`.
+
 ### Changed
 
 - On macOS 26, hf2q now uses the GPU programs it brings along. Before, macOS 26 refused them, and your Mac had to build them itself when hf2q started. On an M5 the fast GPU programs need macOS 26.2 or newer. We have not tested an M5 Mac on macOS 26. The hf2q program is also about 14 MB smaller.
