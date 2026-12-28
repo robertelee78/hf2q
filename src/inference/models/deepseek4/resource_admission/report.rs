@@ -31,7 +31,7 @@ impl ResourcePlan {
         ] {
             writeln!(text, "{name} bytes: {bytes}")?;
         }
-        if !matches!(self.scratch_basis, ScratchBasis::Flash1214Served { .. }) {
+        if !matches!(self.scratch_basis, ScratchBasis::Flash1214Served { .. } | ScratchBasis::V41Plain) {
             writeln!(text, "Reserve terms are explicit policy, not measured RSS; standard policy uses the generic 80%-pool complement (20% OS, rounded up) and generic 2 GiB minimum runtime headroom, without body/8 double counting or pool-override substitution")?;
         }
         match self.prefill_scratch_bytes {
