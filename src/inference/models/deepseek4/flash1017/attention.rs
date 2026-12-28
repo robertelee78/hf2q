@@ -269,9 +269,11 @@ impl<'a> Encode<'a, '_> {
             )?;
         }
         for point in buffers.captures {
-            // The encoder keys that a restore at this point needs in its ring.
-            let offset = ((point.position - WINDOW - self.start) * DIM * 2) as u64;
-            let rows = window.slice_view(offset, WINDOW * DIM);
+            // The encoder keys that a restore at this point needs in its ring,
+            // as far as they are in this append.
+            let end = point.position - self.start;
+            let count = end.min(WINDOW);
+            let rows = window.slice_view(((end - count) * DIM * 2) as u64, count * DIM);
             self.session.barrier_between(&[&rows], &[&point.windows]);
             dispatch_kv_cache_copy(
                 self.session.encoder_mut(),
@@ -279,9 +281,9 @@ impl<'a> Encode<'a, '_> {
                 self.device.metal_device(),
                 &rows,
                 &point.windows,
-                (WINDOW * layer) as u32,
+                (WINDOW * (layer + 1) - count) as u32,
                 DIM as u32,
-                WINDOW as u32,
+                count as u32,
                 (point.windows.element_count() / DIM) as u32,
                 false,
             )?;
