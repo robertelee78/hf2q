@@ -316,10 +316,16 @@ pub(super) fn prepare(
             "requires thinking and room for the close token and an answer",
         ));
     }
+    // The last quarter of the output stays free for the answer.
+    let room = max_tokens - max_tokens / 4;
     let budget = controls.budget.or_else(|| {
         default_budget
             .map(|n| n as usize)
-            .filter(|&n| thinking && n != 0 && n + 1 < max_tokens)
+            .filter(|&n| n != 0)
+            .into_iter()
+            .chain([room])
+            .min()
+            .filter(|&n| thinking && n + 1 < max_tokens)
     });
     let sampling = SamplingParams {
         max_tokens,

@@ -10,7 +10,7 @@ impl Encode<'_, '_> {
     pub(super) fn verify_lead(&self, lanes: &[Lane<'_>]) -> bool {
         self.first_layer_independent()
             && lanes.iter().all(|lane| {
-                lane.step == Step::All && lane.image.is_none() && lane.tokens.len() <= 6
+                lane.step == Step::All && lane.image.is_none() && lane.tokens.len() <= WRITING_ROWS
             })
     }
 }
@@ -67,7 +67,7 @@ impl Flash1017 {
         for (index, &(slot, ids, images, remaining)) in lanes.iter().enumerate() {
             if remaining.is_none() {
                 ensure!(
-                    images.is_empty() && (1..=6).contains(&ids.len()),
+                    images.is_empty() && (1..=WRITING_ROWS).contains(&ids.len()),
                     "invalid DSpark verification input"
                 );
                 let cache = self.cache_at(slot)?;

@@ -286,7 +286,9 @@ impl Deepseek41LoadedModel {
         if let Some(reason) = &prepared.images_off {
             tracing::warn!("Images: off; {reason}");
         }
-        if prepared.routes.execution.value == Execution::Served && device.name() != "Apple M5 Ultra" {
+        if prepared.routes.execution.value == Execution::Served
+            && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")
+        {
             tracing::warn!("the fast DeepSeek V4.1 path is untested on {}; its GPU supports it, so it is used", device.name());
         }
         if gguf.metadata_string("tokenizer.chat_template")

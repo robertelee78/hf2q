@@ -503,7 +503,10 @@ impl Encode<'_, '_> {
             return self.rounded(&output);
         }
         // The indexed matvec consumes F32 directly, with the same accumulation
-        // per row for decode, mixed expert slots and matrix prefill.
+        // per row for decode, mixed expert slots and matrix prefill. The
+        // automatic route takes rounded matrix tiles above 32 products, which
+        // the down projection reaches with six tokens. A writing step never
+        // may: its rows must not depend on the guesses or agents beside them.
         expert_matmul(
             self.session,
             self.registry,
@@ -517,7 +520,7 @@ impl Encode<'_, '_> {
             self.shape.experts(),
             width,
             input.shape()[1],
-            if self.served.is_some() {
+            if self.served.is_some() && !self.writing() {
                 ExpertMatmulRoute::Auto
             } else {
                 ExpertMatmulRoute::ForceMv
