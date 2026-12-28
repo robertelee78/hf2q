@@ -296,6 +296,8 @@ hf2q serve --model Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
 `info`, `serve` and `generate` recognize the model from the file. hf2q picks
 the longest context and the most conversations (up to four) that fit in memory
 now; `--ctx` and `--max-slots` fix them. The n-gram table stays on the SSD.
+It can be a file of its own: hf2q looks for it in the same repository, or beside
+a local model and in a folder `ngram`, `ple` or `engram` there.
 A projector (`mmproj`) next to the model, or at the root of its Hugging Face
 snapshot, turns images and video on; `--mmproj` chooses one. When memory is
 short, hf2q first shortens the context to 64K tokens and then starts without

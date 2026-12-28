@@ -788,6 +788,15 @@ fn hub_gguf_catalog(
             }
         });
     }
+    // Part 1 of 2 without its part 2 is a model whose table lies elsewhere in
+    // the repository, once for all quantizations. It is offered like one file.
+    let names: BTreeSet<_> = artifacts.iter().map(|file| file.filename.clone()).collect();
+    for artifact in &mut artifacts {
+        if artifact.role == "text_model" && gguf_set::lacks_second_part(&artifact.filename, &names) {
+            artifact.selectable = true;
+            artifact.unavailable_reason = None;
+        }
+    }
     artifacts.sort_by(|left, right| left.filename.cmp(&right.filename));
     let catalog = HubGgufCatalog {
         schema_version: "hf2q.hub-gguf-catalog.v2".to_owned(),
@@ -1272,17 +1281,14 @@ pub fn validate_hub_gguf_header_compatibility(
         match gguf_probe::parse_bounded_header(&prefix, artifact.bytes) {
             Ok(header) => {
                 validate_probed_gguf_header(&header, artifact)?;
-                validate_runtime_hosted_file(
-                    &prefix, artifact.bytes,
-                    Some((&artifact.repository, &artifact.revision, &artifact.filename)),
-                )?;
+                let resident_bytes = validate_runtime_hosted_file(&prefix, artifact.bytes, Some(artifact))?;
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
                     requires_projector: header.requires_projector,
                     quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
                         .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
                     full_precision: is_full_precision(header.file_type),
-                    resident_bytes: None,
+                    resident_bytes,
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1709,15 +1715,6 @@ fn validate_probed_gguf_header(
             ),
         });
     }
-    if header.token_embedding_type.is_none() || !header.has_output_norm || !header.has_block_tensor
-    {
-        return Err(DownloadError::IncompatibleHostedGguf {
-            reason: format!(
-                "selected GGUF {} is missing a required token embedding, output norm, or block-0 tensor sentinel",
-                artifact.filename
-            ),
-        });
-    }
     Ok(())
 }
 
@@ -1726,16 +1723,15 @@ fn validate_runtime_hosted_prefix(
     prefix: &[u8],
     logical_bytes: u64,
 ) -> Result<(), DownloadError> {
-    validate_runtime_hosted_file(prefix, logical_bytes, None)
+    validate_runtime_hosted_file(prefix, logical_bytes, None).map(|_| ())
 }
 
-/// `source` is the repository, revision and name of the file; the repository
-/// may publish a separate table.
+/// The repository of `source` may publish a separate table.
 fn validate_runtime_hosted_file(
     prefix: &[u8],
     logical_bytes: u64,
-    source: Option<(&str, &str, &str)>,
-) -> Result<(), DownloadError> {
+    source: Option<&HubGgufArtifact>,
+) -> Result<Option<u64>, DownloadError> {
     use std::io::Write;
     let mut file = tempfile::tempfile().map_err(download_failed)?;
     file.write_all(prefix).map_err(download_failed)?;
@@ -1746,16 +1742,21 @@ fn validate_runtime_hosted_file(
     };
     let gguf = mlx_native::gguf::GgufFile::from_file(file)
         .map_err(|error| unreadable(error.to_string()))?;
+    let directory = tempfile::tempdir().map_err(download_failed)?;
     let gguf = match source {
-        Some((repository, revision, model)) => {
-            gguf_set::admission::join_hosted_engram(gguf, repository, revision, model)
+        Some(file) => {
+            let missing = missing_bytes(&resolve_hf_cache_dir(), file);
+            gguf_set::admission::join_hosted_engram(
+                gguf, &file.repository, &file.revision, &file.filename, missing, directory.path(),
+            )
                 .map_err(|error| unreadable(format!("{error:#}")))?.0
         }
         None => crate::inference::gguf_storage::prepare(gguf)
             .map_err(|error| unreadable(error.to_string()))?,
     };
     crate::inference::gguf_contract::validate_hosted(&gguf)
-        .map_err(|error| DownloadError::IncompatibleHostedGguf { reason: format!("{error:#}") })
+        .map_err(|error| DownloadError::IncompatibleHostedGguf { reason: format!("{error:#}") })?;
+    Ok(crate::inference::gguf_storage::body_bytes(&gguf).ok())
 }
 
 #[cfg(test)]
@@ -1794,6 +1795,9 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
         kind: "GGUF",
     })?;
     let table = hosted_table(artifact)?;
+    if let Some(table) = &table {
+        gguf_set::name_table(&artifact.repository, &artifact.revision, table);
+    }
     let bar = ProgressReporter::new().bytes_bar(artifact.bytes, "Downloading hosted GGUF");
     let download = download_hub_artifact(artifact, "text_model", &mut |update| {
         bar.set_position(update.completed_bytes);
@@ -1834,12 +1838,29 @@ pub(crate) fn download_hub_gguf_with_progress(
         });
     }
     let table = hosted_table(artifact)?;
+    if let Some(table) = &table {
+        gguf_set::name_table(&artifact.repository, &artifact.revision, table);
+    }
     let model = download_hub_artifact(artifact, "text_model", progress)?;
     if let Some(table) = &table {
         gguf_set::download_table(&artifact.repository, &artifact.revision, table, progress)
             .map_err(download_failed)?;
     }
     Ok(model)
+}
+
+/// What transfers of these files, given by name, bytes and SHA-256, still have
+/// to add to the disk.
+fn missing_files<'a>(
+    repository: &str, revision: &str, files: impl IntoIterator<Item = (&'a str, u64, &'a str)>,
+) -> u64 {
+    let cache_dir = resolve_hf_cache_dir();
+    files.into_iter()
+        .filter(|(name, ..)| cached_pinned_file(repository, revision, name).is_none())
+        .map(|(filename, bytes, sha256)| {
+            bytes - resume::Partial { cache_dir: &cache_dir, repository, revision, filename, bytes, sha256 }.written()
+        })
+        .sum()
 }
 
 /// The Engram table this file needs from its repository, with room for both.
@@ -1855,18 +1876,8 @@ fn hosted_table(artifact: &HubGgufArtifact) -> Result<Option<gguf_set::SetMember
     .map_err(download_failed)?;
     if let Some(table) = &table {
         let cache_dir = resolve_hf_cache_dir();
-        let mut needed = missing_bytes(&cache_dir, artifact);
-        if cached_pinned_file(&artifact.repository, &artifact.revision, &table.filename).is_none() {
-            let table = resume::Partial {
-                cache_dir: &cache_dir,
-                repository: &artifact.repository,
-                revision: &artifact.revision,
-                filename: &table.filename,
-                bytes: table.bytes,
-                sha256: &table.sha256,
-            };
-            needed += table.bytes - table.written();
-        }
+        let needed = missing_bytes(&cache_dir, artifact)
+            + missing_files(&artifact.repository, &artifact.revision, [table.parts()]);
         check_artifact_disk_preflight(&artifact.repository, &cache_dir, needed)?;
     }
     Ok(table)
@@ -2315,7 +2326,6 @@ fn hosted_gguf_identity_valid_for_role(artifact: &HubGgufArtifact, expected_role
             "text_model" => {
                 artifact.selectable
                     && artifact.unavailable_reason.is_none()
-                    && gguf_set::split_name(&artifact.filename).is_none()
             }
             "companion" => {
                 !artifact.selectable
@@ -3041,20 +3051,20 @@ fn hosted_gguf_records(
         .collect()
 }
 
-/// Files of a repository large enough to be an Engram table, in the order
-/// that the loader prefers them for `model`: 768 million rows of 256 values take over 20 GB at one bit each.
-fn large_files(repository: &str, revision: &str, model: &str) -> anyhow::Result<Vec<gguf_set::SetMember>> {
+/// Files of a repository large enough to be an Engram table, those nearest to
+/// `model` first, then the largest.
+fn large_files(repository: &str, revision: &str, model: &str, least: u64) -> anyhow::Result<Vec<gguf_set::SetMember>> {
     let reference = HfModelReference::parse(repository, Some(revision))?;
     let api = build_hub_api(&resolve_hf_cache_dir(), false)?;
     let (resolved, inventory) = resolve_with_api(&api, reference)?.into_download_parts();
     let mut files = Vec::new();
     for record in hosted_gguf_records(&resolved, &inventory)? {
-        if let (Some(sha256), 20_000_000_000..) = (record.sha256, record.bytes) {
+        if let Some(sha256) = record.sha256.filter(|_| record.bytes >= least) {
             files.push(gguf_set::SetMember { filename: record.filename, bytes: record.bytes, sha256 });
         }
     }
     files.sort_by_cached_key(|file| {
-        crate::inference::gguf_storage::table_order(model, &file.filename, file.bytes)
+        crate::inference::gguf_storage::table_order(model, &file.filename, 0, file.bytes)
     });
     Ok(files)
 }
@@ -5083,30 +5093,12 @@ pub(crate) mod tests {
             selectable: true,
             unavailable_reason: None,
         };
-        let missing = gguf_probe::ProbedGgufHeader {
-            architecture: "qwen35".into(),
-            requires_projector: false,
-            file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
-            tensor_count: 1,
-            tensor_data_offset: 256,
-            token_embedding_type: None,
-            has_output_norm: false,
-            has_block_tensor: false,
-        };
-        assert!(matches!(
-            validate_probed_gguf_header(&missing, &artifact),
-            Err(DownloadError::IncompatibleHostedGguf { .. })
-        ));
-
         let mut deepseek = gguf_probe::ProbedGgufHeader {
             architecture: "deepseek4".into(),
             requires_projector: false,
             file_type: Some(crate::quantize::ggml_quants::GgufFtype::MostlyQ4_K_M as u32),
             tensor_count: 3,
             tensor_data_offset: 256,
-            token_embedding_type: Some(12),
-            has_output_norm: true,
-            has_block_tensor: true,
         };
         // Neither the label nor the publisher decides; the tensors do.
         for (architecture, file_type) in [

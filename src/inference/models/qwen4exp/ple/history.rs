@@ -45,7 +45,7 @@ impl<'a> Batch<'a> {
             return Ok(self.pend(&[], keep));
         };
         let initial = self.history(cache)?;
-        let channels = 4 * self.values.len() / self.tokens.len();
+        let channels = 4 * self.width;
         let normalized: &[f32] = bytemuck::cast_slice(normalized);
         ensure!(
             normalized.len() == self.tokens.len() * channels,

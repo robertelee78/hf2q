@@ -25,9 +25,6 @@ pub(super) struct ProbedGgufHeader {
     pub(super) file_type: Option<u32>,
     pub(super) tensor_count: u64,
     pub(super) tensor_data_offset: u64,
-    pub(super) token_embedding_type: Option<u32>,
-    pub(super) has_output_norm: bool,
-    pub(super) has_block_tensor: bool,
 }
 
 pub(super) fn parse_bounded_header(
@@ -116,9 +113,6 @@ pub(super) fn parse_bounded_header(
     let architecture = architecture.ok_or("GGUF has no general.architecture")?;
 
     let mut maximum_relative_end = 0_u64;
-    let mut token_embedding_type = None;
-    let mut has_output_norm = false;
-    let mut has_block_tensor = false;
     for _ in 0..tensor_count {
         let name = reader.string()?;
         let dimensions = reader.u32()? as usize;
@@ -135,13 +129,6 @@ pub(super) fn parse_bounded_header(
             }
         }
         let ggml_type = reader.u32()?;
-        if name == b"token_embd.weight" {
-            if token_embedding_type.replace(ggml_type).is_some() {
-                return Err("GGUF has duplicate token_embd.weight tensors".into());
-            }
-        }
-        has_output_norm |= name == b"output_norm.weight";
-        has_block_tensor |= name.starts_with(b"blk.0.");
         let relative_offset = reader.u64()?;
         let tensor_bytes = tensor_bytes(&shape[..dimensions], ggml_type)
             .map_err(|error| format!("tensor {}: {error}", String::from_utf8_lossy(name)))?;
@@ -174,9 +161,6 @@ pub(super) fn parse_bounded_header(
         file_type,
         tensor_count,
         tensor_data_offset,
-        token_embedding_type,
-        has_output_norm,
-        has_block_tensor,
     })
 }
 
@@ -409,9 +393,6 @@ mod tests {
         let header = parse_bounded_header(&bytes, logical_bytes).unwrap();
         assert_eq!(header.architecture, "qwen35");
         assert!(!header.requires_projector);
-        assert_eq!(header.token_embedding_type, Some(12));
-        assert!(!header.has_output_norm);
-        assert!(!header.has_block_tensor);
         assert_eq!(header.tensor_data_offset, bytes.len() as u64);
     }
 
