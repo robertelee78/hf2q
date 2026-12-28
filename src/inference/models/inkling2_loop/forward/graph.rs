@@ -26,8 +26,12 @@ pub(crate) use step::{step, Outcome};
 pub(super) const SHADER: &str = include_str!("graph.metal");
 /// Conversations of one window.
 pub(crate) const LANES: usize = 4;
-/// Rows of one window.
-pub(crate) const ROWS: usize = 4;
+/// Rows of one window, as in the shader: the next token of each conversation
+/// and its guesses.
+pub(crate) const ROWS: usize = 16;
+/// Rows of a window in one dense multiplication. With more, the kernels for
+/// prompts would take over, and a row would not get the bits it gets alone.
+const DENSE: usize = 8;
 /// BF16 values of a new row in one visit: K, V, both inputs, both writers.
 const FRESH: usize = 4 * KV + 2 * WIDTH;
 /// Four blocks, the two message planes, a half visit's input and output, and
@@ -98,6 +102,7 @@ impl Rows {
         let mut rows: Self = bytemuck::Zeroable::zeroed();
         for (i, lane) in lanes.iter().enumerate() {
             let pending = lane.pending.as_ref().context("no pending Inkling row")?;
+            ensure!(pending.proposals.len() < BLOCK, "too many proposals");
             for back in 0..=pending.proposals.len() {
                 let at = rows.rows as usize;
                 ensure!(at < ROWS, "too many rows in an Inkling window");
@@ -148,7 +153,6 @@ fn history(d: &MlxDevice, r: &mut KernelRegistry) -> Option<ComputePipelineState
         include_str!("graph.metal"),
         include_str!("history.metal"),
     );
-    const _: () = assert!(ROWS <= BLOCK);
     let build = |r: &mut KernelRegistry| -> Result<Option<ComputePipelineState>> {
         if !wide::tensor_units(r, d) {
             return Ok(None);
@@ -257,10 +261,24 @@ struct Stop {
     writer: bool,
 }
 
-fn view(buffer: &MlxBuffer, shape: &[usize]) -> Result<MlxBuffer> {
-    Ok(buffer
-        .slice_view(0, shape.iter().product())
-        .with_shape(shape.to_vec())?)
+/// Multiplies the first `n` rows, at most `DENSE` at a time.
+fn dense(
+    n: usize,
+    from: &MlxBuffer,
+    to: &MlxBuffer,
+    multiply: &mut dyn FnMut(&MlxBuffer, &MlxBuffer) -> Result<()>,
+) -> Result<()> {
+    for at in (0..n).step_by(DENSE) {
+        let rows = |buffer: &MlxBuffer| -> Result<MlxBuffer> {
+            let (width, n) = (buffer.shape()[1], DENSE.min(n - at));
+            let start = (at * width * buffer.dtype().size_of()) as u64;
+            Ok(buffer
+                .slice_view(start, n * width)
+                .with_shape(vec![n, width])?)
+        };
+        multiply(&rows(from)?, &rows(to)?)?;
+    }
+    Ok(())
 }
 
 impl Graph {
@@ -465,8 +483,9 @@ impl Graph {
         // Local visits without a message have one input for all three paths.
         let path = |i: usize| &inputs[if rows.mode == 1 { 0 } else { i }];
         let mut project = |e: &mut CommandEncoder, name: &str, i: usize, to: &MlxBuffer| {
-            let to = view(to, &[n, to.shape()[1]])?;
-            w.project_row(e, r, d, name, path(i), &to, &self.widening)
+            dense(n, path(i), to, &mut |x, y| {
+                w.project_row(e, r, d, name, x, y, &self.widening)
+            })
         };
         project(e, "attn_q.weight", 0, &self.q)?;
         project(e, "attn_gate.weight", 0, &self.gate)?;
@@ -539,11 +558,9 @@ impl Graph {
             self.run(e, Kernel::Fold, &rows, &buffers, [24, n, 1]);
             e.memory_barrier();
         }
-        let (x, y) = (
-            view(&self.gated, &[n, 3072])?,
-            view(&self.output, &[n, WIDTH])?,
-        );
-        w.project_output(e, r, d, &x, &y)?;
+        dense(n, &self.gated, &self.output, &mut |x, y| {
+            w.project_output(e, r, d, x, y)
+        })?;
         e.memory_barrier();
         Ok(())
     }
@@ -866,11 +883,9 @@ impl Graph {
         let w = &bank.shared;
         self.blend(e, w, n, sources)?;
         let stride = self.scores.shape()[1];
-        let (x, y) = (
-            view(&self.inputs, &[n, WIDTH])?,
-            view(&self.scores, &[n, stride])?,
-        );
-        w.project_head(e, r, d, &x, &y)?;
+        dense(n, &self.inputs, &self.scores, &mut |x, y| {
+            w.project_head(e, r, d, x, y)
+        })?;
         e.memory_barrier();
         let params = Head {
             rows: n as u32,

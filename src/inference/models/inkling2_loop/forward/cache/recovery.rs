@@ -601,6 +601,7 @@ impl Recovery {
         t.borders.clear();
         t.passed.clear();
         t.finish = None;
+        t.enable_drafts()?;
         let mut turn = Turn {
             owner: self,
             target: t,

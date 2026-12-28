@@ -24,7 +24,8 @@ use mlx_native::{
 };
 
 const SHADER: &str = concat!(include_str!("public.metal"), include_str!("step.metal"));
-/// Rows that take the two joined NVFP4 launches; more are a prompt's.
+/// Rows of a prompt that take the two joined NVFP4 launches. Those of the
+/// writing graph always take them.
 const STEP_ROWS: usize = 8;
 /// The most rows of a lane. Admission gives more than 4,096 only to files
 /// whose experts are NVFP4, which `tile` reads.
@@ -690,6 +691,9 @@ pub struct Workspace {
     whole: Whole,
     /// Whether the kernels of `tile` may be used.
     tiles: bool,
+    /// Whether these are rows of the writing graph, which get the same bits
+    /// however many they are.
+    pub(crate) writing: bool,
     kernels: Option<Kernels>,
 }
 
@@ -733,6 +737,7 @@ impl Workspace {
             full: rows,
             whole: Whole::default(),
             tiles,
+            writing: false,
             kernels: None,
         })
     }
@@ -794,9 +799,10 @@ impl Workspace {
             .as_ref()
             .context("missing public MoE pipelines")?;
         let full = valid.iter().all(|&n| n == stride);
+        let few = full && (self.writing || self.rows <= STEP_ROWS);
         let tile = match (&kernels.tile, layer.packed()) {
             (Some(tile), Some([gate, up, down]))
-                if full && self.rows > STEP_ROWS && input.dtype() == DType::BF16 =>
+                if full && !few && input.dtype() == DType::BF16 =>
             {
                 let planes = tile::Planes {
                     logits: &self.logits,
@@ -856,21 +862,31 @@ impl Workspace {
             );
             e.memory_barrier();
         } else {
-            quantized_matmul_ggml_with_policy(
-                e,
-                r,
-                d,
-                input,
-                &layer.router,
-                &self.logits,
-                &GgmlQuantizedMatmulParams {
-                    m: self.rows as u32,
-                    n: E as u32,
-                    k: K as u32,
-                    ggml_type: layer.router_type,
-                },
-                &layer.routing,
-            )?;
+            // More rows at once would go to the kernel for prompts.
+            let most = if self.writing { STEP_ROWS } else { self.rows };
+            for at in (0..self.rows).step_by(most) {
+                let n = most.min(self.rows - at);
+                let part = |plane: &MlxBuffer, width: usize| {
+                    plane
+                        .slice_view((4 * at * width) as u64, n * width)
+                        .with_shape(vec![n, width])
+                };
+                quantized_matmul_ggml_with_policy(
+                    e,
+                    r,
+                    d,
+                    &part(input, K)?,
+                    &layer.router,
+                    &part(&self.logits, E)?,
+                    &GgmlQuantizedMatmulParams {
+                        m: n as u32,
+                        n: E as u32,
+                        k: K as u32,
+                        ggml_type: layer.router_type,
+                    },
+                    &layer.routing,
+                )?;
+            }
         }
         if let Some((tile, input, banks, planes)) = tile {
             e.memory_barrier(); // a quantized router leaves none behind it
@@ -878,13 +894,16 @@ impl Workspace {
             let buffers = [&self.down, &self.weights, &self.accumulated, status];
             return dispatch(e, &kernels.reduce, &p, &buffers, self.rows * K, 128);
         }
-        if let (true, Some(joined), Some(factors)) = (
-            full && self.rows <= STEP_ROWS,
-            &kernels.joined,
-            layer.packed(),
-        ) {
+        if let (true, Some(joined), Some(factors)) = (few, &kernels.joined, layer.packed()) {
             self.joined(e, joined, layer, factors, input, status);
             return Ok(());
+        }
+        let mut routing = layer.routing;
+        if self.writing {
+            // `down` has a line for each pick, and many lines would go to the
+            // kernel for prompts.
+            let lines = (self.rows * S) as u32;
+            routing.expert_mm_threshold = routing.expert_mm_threshold.max(lines);
         }
         dispatch(
             e,
@@ -904,7 +923,7 @@ impl Workspace {
             &mut self.scratch,
             self.rows as u32,
             S as u32,
-            layer.routing,
+            routing,
             &kernels.scale,
         )?;
         layer.up.encode(
@@ -917,7 +936,7 @@ impl Workspace {
             &mut self.scratch,
             self.rows as u32,
             S as u32,
-            layer.routing,
+            routing,
             &kernels.scale,
         )?;
         dispatch(
@@ -938,7 +957,7 @@ impl Workspace {
             &mut self.scratch,
             (self.rows * S) as u32,
             1,
-            layer.routing,
+            routing,
             &kernels.scale,
         )?;
         dispatch(
@@ -983,7 +1002,8 @@ impl Workspace {
                 (11, KernelArg::Buffer(&layer.bias)),
                 (12, KernelArg::Buffer(&self.weights)),
             ],
-            metal::MTLSize::new(H as u64 / 4, (self.rows * S) as u64, 1),
+            // Four SIMD groups with IP_UPS hidden units each.
+            metal::MTLSize::new(H as u64 / (4 * 2), (self.rows * S) as u64, 1),
             metal::MTLSize::new(4 * 32, 1, 1),
         );
         e.memory_barrier();
