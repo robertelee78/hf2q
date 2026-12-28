@@ -52,6 +52,7 @@ pub mod chat_template_resolver;
 pub mod chat_templates;
 pub mod deepseek_v4_encoding;
 pub mod deepseek_v41_encoding;
+pub mod gpu_cores;
 pub mod hardware;
 pub mod inkling_encoding;
 pub mod integrity;
