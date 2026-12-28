@@ -27,11 +27,12 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use tokenizer::*;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     Off,
     Low,
+    #[default]
     High,
     Xhigh,
 }
@@ -54,7 +55,7 @@ impl Chat {
             .unwrap_or(if self.enable_thinking == Some(false) {
                 Effort::Off
             } else {
-                Effort::High
+                Effort::default()
             });
         if let Some(enabled) = self.enable_thinking {
             ensure!(

@@ -32812,6 +32812,9 @@ fn render_deepseek_v4_prompt(
     render_deepseek_v4_prompt_with_serialized_tools(messages, tools_json, enable_thinking, kwargs)
 }
 
+/// The thinking tier of DeepSeek-V4 for a request that names none.
+pub(super) const DEEPSEEK4_DEFAULT_TIER: &str = "low";
+
 /// Exact renderer seam for provenance tests that must replay an historical
 /// JSON-key policy after typed request parsing. Production calls the wrapper
 /// above with serde's client-preserving insertion order.
@@ -32841,7 +32844,7 @@ pub(crate) fn render_deepseek_v4_prompt_with_serialized_tools(
     let reasoning_effort = match kwargs
         .and_then(|v| v.get("reasoning_effort"))
         .and_then(|v| v.as_str())
-        .unwrap_or("low")
+        .unwrap_or(DEEPSEEK4_DEFAULT_TIER)
     {
         "low" => ReasoningEffort::Low,
         // ADR-062 D5: the one effort table's aliases land here too —
