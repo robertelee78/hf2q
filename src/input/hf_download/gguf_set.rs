@@ -408,7 +408,11 @@ pub(crate) fn catalog_choices(catalog: &HubGgufCatalog) -> Result<Vec<HubSetChoi
         for member in &members {
             member.validate()?;
         }
-        let (_, _, count) = split_name(&members[0].filename).expect("discovered split name");
+        let (_, first, count) = split_name(&members[0].filename).expect("discovered split name");
+        // A table published on its own is often named part 2 of 2.
+        if (first, count) == (2, 2) {
+            continue;
+        }
         let identity_sha256 = if members.len() == count && members.len() >= 2 {
             hub_set_digest(&members)?
         } else {
@@ -587,11 +591,7 @@ pub(crate) fn download_set(
 /// Say before the transfer which table comes with the model.
 pub(super) fn name_table(repository: &str, revision: &str, table: &SetMember) {
     if cached_pinned_file(repository, revision, &table.filename).is_none() {
-        tracing::info!(
-            target: "hf2q::audit",
-            "This model needs the n-gram (Engram) table that the repository keeps in a file of its own; downloading {} too ({:.1} GB)",
-            table.filename, table.bytes as f64 / 1e9
-        );
+        crate::serve::startup_progress::separate_table(&table.filename, table.bytes);
     }
 }
 

@@ -1281,14 +1281,14 @@ pub fn validate_hub_gguf_header_compatibility(
         match gguf_probe::parse_bounded_header(&prefix, artifact.bytes) {
             Ok(header) => {
                 validate_probed_gguf_header(&header, artifact)?;
-                validate_runtime_hosted_file(&prefix, artifact.bytes, Some(artifact))?;
+                let resident_bytes = validate_runtime_hosted_file(&prefix, artifact.bytes, Some(artifact))?;
                 return Ok(HubGgufHeaderCompatibility {
                     architecture: header.architecture,
                     requires_projector: header.requires_projector,
                     quant: crate::serve::quant_select::QuantType::from_gguf_file_type(header.file_type.unwrap_or(1024))
                         .unwrap_or(crate::serve::quant_select::QuantType::OTHER),
                     full_precision: is_full_precision(header.file_type),
-                    resident_bytes: None,
+                    resident_bytes,
                 });
             }
             Err(error) => last_parse_error = Some(error),
@@ -1731,7 +1731,7 @@ fn validate_runtime_hosted_file(
     prefix: &[u8],
     logical_bytes: u64,
     source: Option<&HubGgufArtifact>,
-) -> Result<(), DownloadError> {
+) -> Result<Option<u64>, DownloadError> {
     use std::io::Write;
     let mut file = tempfile::tempfile().map_err(download_failed)?;
     file.write_all(prefix).map_err(download_failed)?;
@@ -1755,7 +1755,8 @@ fn validate_runtime_hosted_file(
             .map_err(|error| unreadable(error.to_string()))?,
     };
     crate::inference::gguf_contract::validate_hosted(&gguf)
-        .map_err(|error| DownloadError::IncompatibleHostedGguf { reason: format!("{error:#}") })
+        .map_err(|error| DownloadError::IncompatibleHostedGguf { reason: format!("{error:#}") })?;
+    Ok(crate::inference::gguf_storage::body_bytes(&gguf).ok())
 }
 
 #[cfg(test)]
@@ -1794,6 +1795,9 @@ pub fn download_hub_gguf(artifact: &HubGgufArtifact) -> Result<PathBuf, Download
         kind: "GGUF",
     })?;
     let table = hosted_table(artifact)?;
+    if let Some(table) = &table {
+        gguf_set::name_table(&artifact.repository, &artifact.revision, table);
+    }
     let bar = ProgressReporter::new().bytes_bar(artifact.bytes, "Downloading hosted GGUF");
     let download = download_hub_artifact(artifact, "text_model", &mut |update| {
         bar.set_position(update.completed_bytes);

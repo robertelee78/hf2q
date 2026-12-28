@@ -755,6 +755,17 @@ pub(crate) fn load_tensors(stage: LoadStage, completed_tensors: u64, total_tenso
     });
 }
 
+/// The n-gram (Engram) table that a repository keeps in a file of its own is
+/// about to be downloaded with the model.
+pub(crate) fn separate_table(filename: &str, bytes: u64) {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    let event = StartupEvent::HostedDownload { filename: format!("n-gram table {name}"), bytes };
+    LOAD_OBSERVER.with(|observer| match observer.borrow().as_ref() {
+        Some(observer) => observer(event),
+        None => eprintln!("{}", event.render()),
+    });
+}
+
 fn valid_artifact_label(value: &str) -> bool {
     matches!(value, "text GGUF" | "multimodal projector")
 }

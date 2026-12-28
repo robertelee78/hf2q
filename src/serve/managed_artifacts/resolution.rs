@@ -490,17 +490,26 @@ fn resolve_repository_core_with_sources(
     let set_named = |filename: &str| sets.iter().find(|set| set.members[0].filename == filename);
     let mut too_large = false;
     let choices = sets.iter().map(|set| set.as_choice()).collect::<Result<Vec<_>>>()?;
-    // A set may hold a table that stays on the SSD. Its file size decides if it
-    // fits; if not, its headers say what it keeps in memory.
+    // A model may hold a table that stays on the SSD. Its file size decides if
+    // it fits; if not, its headers say what it keeps in memory.
     let fits_now = |bytes| {
         automatic_artifact_admissible(bytes, hardware.available_memory_bytes, pool_budget_bytes)
     };
     let mut probed = std::collections::BTreeMap::new();
-    let large = choices.iter().filter(|set| !fits_now(set.bytes)).collect::<Vec<_>>();
+    let files = catalog.artifacts.iter().filter(|artifact| {
+        spec.requested_selector().is_none() && artifact.selectable && artifact.role == "text_model"
+    });
+    let large = files.chain(&choices).filter(|model| !fits_now(model.bytes)).collect::<Vec<_>>();
     for batch in large.chunks(16) {
         std::thread::scope(|scope| {
             let probes = batch.iter().map(|artifact| {
-                scope.spawn(|| Some((artifact.filename.clone(), set_named(&artifact.filename)?.probe().ok()?)))
+                scope.spawn(|| {
+                    let header = match set_named(&artifact.filename) {
+                        Some(set) => set.probe(),
+                        None => validate_hub_gguf_header_compatibility(artifact),
+                    };
+                    Some((artifact.filename.clone(), header.ok()?))
+                })
             }).collect::<Vec<_>>();
             probed.extend(probes.into_iter().filter_map(|probe| probe.join().expect("header probe")));
         });
