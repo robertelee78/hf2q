@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known gaps
 
-- Flash-1214 on an M5 Ultra is still slower than mlx-serve 26.12.6 in some rows: one agent takes 3 to 6% more time per token with waiting, and four agents write each token 14 to 17% slower, although their whole session ends 15 to 17% sooner. The two programs read different files of the model. This is the first job of v0.1.42 ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
+- Flash-1214 on an M5 Ultra is not yet faster than mlx-serve 26.12.6 in every row. With one agent, a token takes 3 to 6% more time with waiting, and follow-ups start about 0.05 seconds later. When four agents write at the same moment, each token takes about 3% longer; their whole session still ends 15 to 17% sooner. The two programs read different files of the model. This is the first job of v0.1.42 ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
 
 ## [0.1.40]
 
