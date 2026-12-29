@@ -22,31 +22,60 @@ static inline uchar2 pair(device const uchar *q, short s) {
                  : uchar2((q[s + 4] & 15) | ((q[s - 4] & 0xc0) >> 2), (q[s + 4] >> 4) | ((q[s] & 0xc0) >> 2));
 }
 
+// 16 weights as they are stored, so that memory is read in few large pieces.
+struct Raw { uchar4 q[4], high[4]; half d, dmin; uchar scale, least; };
+
+static inline void bring(device const uchar *from, thread uchar4 *to) {
+    device const packed_uchar4 *q = reinterpret_cast<device const packed_uchar4 *>(from);
+    UNROLL for (short i = 0; i < 4; ++i) to[i] = q[i];
+}
+
 // Weights 16 * il and on of a block.
-static inline void unpack(device const Q4K *b, short il, thread half4x4 &to) {
+template <typename W>
+static inline void fetch(device const W *b, short il, thread Raw &r) {
+    bring(b->qs + il / 4 * 32 + il % 2 * 16, r.q);
+    if (is_same_v<W, Q5K>) bring(reinterpret_cast<device const Q5K *>(b)->qh + il % 2 * 16, r.high);
     const uchar2 sc = pair(b->scales, il / 2);
-    const bool low = (il & 3) < 2;
-    const float dl = (low ? float(b->d) : float(b->d) / 16.0f) * sc[0], ml = float(b->dmin) * sc[1];
-    device const uchar *q = b->qs + il / 4 * 32 + il % 2 * 16;
-    UNROLL for (short i = 0; i < 16; ++i) to[i / 4][i % 4] = dl * ushort(q[i] & (low ? 0x0f : 0xf0)) - ml;
+    r.d = b->d; r.dmin = b->dmin; r.scale = sc[0]; r.least = sc[1];
 }
 
-static inline void unpack(device const Q5K *b, short il, thread half4x4 &to) {
-    const uchar2 sc = pair(b->scales, il / 2);
+static inline void fetch(device const Q6K *b, short il, thread Raw &r) {
+    bring(b->ql + il / 8 * 64 + (il / 2 & 1) * 32 + il % 2 * 16, r.q);
+    bring(b->qh + il / 8 * 32 + il % 2 * 16, r.high);
+    r.d = b->d; r.scale = uchar(b->scales[il]);
+}
+
+static inline void unpack(thread const Raw &r, short il, device const Q4K *, threadgroup half4 *to) {
     const bool low = (il & 3) < 2;
-    const float dl = (low ? float(b->d) : float(b->d) / 16.0f) * sc[0], ml = float(b->dmin) * sc[1];
-    device const uchar *q = b->qs + il / 4 * 32 + il % 2 * 16, *h = b->qh + il % 2 * 16;
+    const float dl = (low ? float(r.d) : float(r.d) / 16.0f) * r.scale, ml = float(r.dmin) * r.least;
+    UNROLL for (short i = 0; i < 4; ++i) {
+        half4 v;
+        UNROLL for (short t = 0; t < 4; ++t) v[t] = dl * ushort(r.q[i][t] & (low ? 0x0f : 0xf0)) - ml;
+        to[i] = v;
+    }
+}
+
+static inline void unpack(thread const Raw &r, short il, device const Q5K *, threadgroup half4 *to) {
+    const bool low = (il & 3) < 2;
+    const float dl = (low ? float(r.d) : float(r.d) / 16.0f) * r.scale, ml = float(r.dmin) * r.least;
     const uchar bit = 1 << (il / 2);
-    UNROLL for (short i = 0; i < 16; ++i)
-        to[i / 4][i % 4] = dl * ((q[i] & (low ? 0x0f : 0xf0)) + (h[i] & bit ? (low ? 16.0f : 256.0f) : 0.0f)) - ml;
+    UNROLL for (short i = 0; i < 4; ++i) {
+        half4 v;
+        UNROLL for (short t = 0; t < 4; ++t)
+            v[t] = dl * ((r.q[i][t] & (low ? 0x0f : 0xf0)) + (r.high[i][t] & bit ? (low ? 16.0f : 256.0f) : 0.0f)) - ml;
+        to[i] = v;
+    }
 }
 
-static inline void unpack(device const Q6K *b, short il, thread half4x4 &to) {
-    const float sc = b->scales[il], d = b->d * sc, ml = b->d * sc * 32.0f;
+static inline void unpack(thread const Raw &r, short il, device const Q6K *, threadgroup half4 *to) {
+    const float sc = char(r.scale), d = r.d * sc, ml = r.d * sc * 32.0f;
     const short sub = il / 2 & 3;
-    device const uchar *l = b->ql + il / 8 * 64 + (il / 2 & 1) * 32 + il % 2 * 16, *h = b->qh + il / 8 * 32 + il % 2 * 16;
-    UNROLL for (short i = 0; i < 16; ++i)
-        to[i / 4][i % 4] = d * float((l[i] >> (sub > 1 ? 4 : 0) & 15) | (h[i] >> (2 * sub) & 3) << 4) - ml;
+    UNROLL for (short i = 0; i < 4; ++i) {
+        half4 v;
+        UNROLL for (short t = 0; t < 4; ++t)
+            v[t] = d * float((r.q[i][t] >> (sub > 1 ? 4 : 0) & 15) | (r.high[i][t] >> (2 * sub) & 3) << 4) - ml;
+        to[i] = v;
+    }
 }
 
 // Lists the rows of every expert. "tiles": how many there are, then for each
@@ -229,8 +258,9 @@ struct Tiles {
 };
 
 // PAIR: 32 columns of gate and of up, and their product after the activation as
-// F16. Otherwise 64 columns of one matrix.
-template <typename W, bool PAIR, typename OUT>
+// F16. Otherwise 64 columns of one matrix. SIDE tiles are done before the next
+// columns of the same ones; 0: all.
+template <typename W, bool PAIR, typename OUT, int SIDE>
 kernel void q4_experts(
         constant Tiles & p [[buffer(0)]],
         device const char * weights [[buffer(1)]],
@@ -239,11 +269,13 @@ kernel void q4_experts(
         device const int * routes [[buffer(4)]],
         device OUT * dst [[buffer(5)]],
         device const char * ups [[buffer(6)]], device atomic_uint * broken [[buffer(7)]],
-        uint2  tile [[threadgroup_position_in_grid]],
+        uint2  place [[threadgroup_position_in_grid]],
         ushort thread_index [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort group [[simdgroup_index_in_threadgroup]]) {
-    constexpr short THREADS = 256;
+    constexpr short THREADS = 256, COLS = PAIR ? 32 : TALL_COLS;
+    const uint columns = p.n / COLS;
+    const uint2 tile = SIDE ? uint2(place.y / columns * SIDE + place.x, place.y % columns) : place;
     if ((schedule[0] & 0x80000000u) != 0u) {
         // Broken lists.
         if (tile.x == 0 && tile.y == 0) {
@@ -257,14 +289,13 @@ kernel void q4_experts(
     const uint expert = own[0];
     device const int * list = routes + own[1];
     const short rows = short(own[2]);
-    constexpr short COLS = PAIR ? 32 : TALL_COLS;
     const int first_col = int(tile.y) * COLS;
 
     // This thread decodes 32 weights of one row: two fragments of 16.
     const short stage_row = thread_index / 4, piece = (thread_index % 4) * 2;
     device const W * blocks = (device const W *)((stage_row < COLS ? weights : ups)
         + p.expert_stride * ulong(expert)
-        + p.row_stride * ulong(min(first_col + stage_row % COLS, p.n - 1)));
+        + p.row_stride * ulong(first_col + stage_row % COLS));
     threadgroup half stage[TALL_COLS * TALL_PITCH];
 
     // This SIMD group multiplies the rows from `first_row` on.
@@ -285,18 +316,19 @@ kernel void q4_experts(
     float sums[2][16] = {};
 
     for (int k = 0; k < p.k; k += TALL_STEP) {
-        half4x4 decoded[2] = {half4x4(0.0h), half4x4(0.0h)};
+        Raw raw[2];
         UNROLL for (short i = 0; i < 2; ++i) {
             const int at = k / 16 + piece + i;
-            if (at * 16 < p.k) unpack(blocks + at / 16, at % 16, decoded[i]);
+            fetch(blocks + at / 16, at % 16, raw[i]);
         }
         // Every reader of the last step is done before the stage changes.
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup half4 * to = (threadgroup half4 *)(stage + stage_row * TALL_PITCH + piece * 16);
-        UNROLL for (short i = 0; i < 8; ++i) to[i] = decoded[i / 4][i % 4];
+        UNROLL for (short i = 0; i < 2; ++i)
+            unpack(raw[i], (k / 16 + piece + i) % 16, blocks,
+                   reinterpret_cast<threadgroup half4 *>(stage + stage_row * TALL_PITCH + (piece + i) * 16));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (!live) continue;
-        for (short s = 0; s < TALL_STEP && k + s < p.k; s += 32) {
+        UNROLL for (short s = 0; s < TALL_STEP; s += 32) {
             half lhs[2][8];
             UNROLL for (short q = 0; q < 2; ++q)
                 UNROLL for (short j = 0; j < 2; ++j) {
@@ -330,23 +362,23 @@ kernel void q4_experts(
         const short row = first_row + 8 * j + lane_row;
         if (row >= rows) continue;
         device OUT * out = dst + ulong(list[row]) * ulong(p.n) + first_col + column;
-        UNROLL for (short q = 0; q < COLS / 16; ++q) UNROLL for (short t = 0; t < 4; ++t) {
-            if (first_col + column + 16 * q + t >= p.n) continue;
-            const short at = 8 * (q % 2) + 4 * j + t;
-            float v = sums[q / 2][at];
-            if (PAIR) {
-                v = v * (1.0f / (1.0f + exp(-v))) * sums[1][at];
+        UNROLL for (short q = 0; q < COLS / 16; ++q) {
+            vec<OUT, 4> to;
+            UNROLL for (short t = 0; t < 4; ++t) {
+                const short at = 8 * (q % 2) + 4 * j + t;
+                float v = sums[q / 2][at];
+                if (PAIR) v = v * (1.0f / (1.0f + exp(-v))) * sums[1][at];
+                if (is_same_v<OUT, half> && !(abs(v) < 65520.0f))
+                    atomic_store_explicit(broken + list[row] / p.top_k, 1u, memory_order_relaxed);
+                to[t] = OUT(v);
             }
-            if (is_same_v<OUT, half>) {
-                if (!(abs(v) < 65520.0f)) atomic_store_explicit(broken + list[row] / p.top_k, 1u, memory_order_relaxed);
-            }
-            out[16 * q + t] = OUT(v);
+            *reinterpret_cast<device vec<OUT, 4> *>(out + 16 * q) = to;
         }
     }
 }
-template [[host_name("q4_gate_up_q4k_tensor")]] kernel decltype(q4_experts<Q4K, true, half>) q4_experts<Q4K, true, half>;
-template [[host_name("q4_down_q4k_tensor")]] kernel decltype(q4_experts<Q4K, false, half>) q4_experts<Q4K, false, half>;
-template [[host_name("q4_gate_up_q5k_tensor")]] kernel decltype(q4_experts<Q5K, true, half>) q4_experts<Q5K, true, half>;
-template [[host_name("q4_down_q5k_tensor")]] kernel decltype(q4_experts<Q5K, false, half>) q4_experts<Q5K, false, half>;
-template [[host_name("q4_gate_up_q6k_tensor")]] kernel decltype(q4_experts<Q6K, true, half>) q4_experts<Q6K, true, half>;
-template [[host_name("q4_down_q6k_tensor")]] kernel decltype(q4_experts<Q6K, false, half>) q4_experts<Q6K, false, half>;
+template [[host_name("q4_gate_up_q4k_tensor")]] kernel decltype(q4_experts<Q4K, true, half, 0>) q4_experts<Q4K, true, half, 0>;
+template [[host_name("q4_down_q4k_tensor")]] kernel decltype(q4_experts<Q4K, false, half, 32>) q4_experts<Q4K, false, half, 32>;
+template [[host_name("q4_gate_up_q5k_tensor")]] kernel decltype(q4_experts<Q5K, true, half, 0>) q4_experts<Q5K, true, half, 0>;
+template [[host_name("q4_down_q5k_tensor")]] kernel decltype(q4_experts<Q5K, false, half, 32>) q4_experts<Q5K, false, half, 32>;
+template [[host_name("q4_gate_up_q6k_tensor")]] kernel decltype(q4_experts<Q6K, true, half, 0>) q4_experts<Q6K, true, half, 0>;
+template [[host_name("q4_down_q6k_tensor")]] kernel decltype(q4_experts<Q6K, false, half, 32>) q4_experts<Q6K, false, half, 32>;

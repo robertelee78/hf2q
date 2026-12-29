@@ -95,6 +95,8 @@ pub struct Graph<'d> {
     /// For the short windows between two parts of a long one.
     beside: Scratch,
     open: Option<Window>,
+    /// The next long window keeps F32 between its steps.
+    exact: bool,
     parts: bool,
     descriptor: Descriptor,
     blocks: Vec<Block>,
@@ -155,8 +157,8 @@ pub struct Kept {
     pub copied: bool,
 }
 
-/// A number of these lanes was too large for F16. Nothing of the
-/// window was sampled or published; it can run again without these lanes.
+/// A number of these lanes was too large. Nothing of the window was sampled or
+/// published; it can run again, see `Graph::again`, or without these lanes.
 #[derive(Debug, thiserror::Error)]
 #[error("a number in the Qwen4 model became too large")]
 pub struct Overflow(pub Vec<usize>);
@@ -344,12 +346,24 @@ impl Graph<'_> {
             ensure!(lanes.iter().map(|l| l.tokens.len()).sum::<usize>() <= SMALL, Refusal::History);
             std::mem::swap(&mut self.scratch, &mut self.beside);
         }
-        let kept = self.part(lanes, table, stop, sample, LAYERS);
+        let mut kept = self.part(lanes, table, stop, sample, LAYERS);
+        let rows = lanes.iter().map(|l| l.tokens.len()).sum();
+        if kept.as_ref().is_err_and(|e| e.is::<Overflow>()) && self.again(rows) {
+            kept = self.part(lanes, table, stop, sample, LAYERS);
+        }
         if open.is_some() {
             std::mem::swap(&mut self.scratch, &mut self.beside);
             self.open = open;
         }
         kept?.context("Qwen4 window not finished")
+    }
+
+    /// Whether a window of so many rows that ended with `Overflow` is worth
+    /// another try: this one keeps F32 between its steps.
+    pub fn again(&mut self, rows: usize) -> bool {
+        let first = rows > SMALL && self.gpu.tensor && !self.exact;
+        self.exact |= first;
+        first
     }
 
     /// Like `step`, but only up to layer `until`. Below `LAYERS` the result is
@@ -411,6 +425,7 @@ impl Graph<'_> {
             })
             .collect();
         let mut pass = self.gpu.pass()?;
+        pass.f16 &= !self.exact;
         let blocks = &self.blocks;
         // A model pruned of its n-gram table has no matrices for it either.
         let ngrams = blocks[PLE_LAYER].has("ple_key_value");
@@ -570,6 +585,9 @@ impl Graph<'_> {
             .filter(|&i| bad[spans[i].start..needed(&spans[i], &emit[i])].contains(&true))
             .collect();
         ensure!(broken.is_empty(), Overflow(broken));
+        if rows > SMALL {
+            self.exact = false;
+        }
         let mut kept = Vec::with_capacity(lanes.len());
         let mut next = Vec::with_capacity(lanes.len());
         let logits = self.scratch.b.get_mut("logits").context("Qwen4 scratch")?;

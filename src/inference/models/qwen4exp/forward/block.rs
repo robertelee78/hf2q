@@ -301,6 +301,8 @@ pub(super) struct Streams {
     pub pending: Option<Branch>,
     pub held: bool,
     pub steer: Option<usize>,
+    /// Whether the last output of the experts and of the mixer is F16.
+    pub half: [bool; 2],
 }
 
 /// What no index block of a layer is longer than, if its values are small enough
@@ -325,12 +327,23 @@ pub(super) fn blocks(w: &super::load::Bank) -> bool {
 
 impl Streams {
     pub fn new(at: &'static str) -> Self {
-        Self { at, pending: None, held: false, steer: None }
+        Self { at, pending: None, held: false, steer: None, half: [false; 2] }
     }
 
     /// The buffers of the pending branch. A kernel without one reads neither.
     pub fn branch(self) -> (&'static str, &'static str) {
         self.pending.unwrap_or(Branch::Experts).planes()
+    }
+
+    /// What the kernels of long windows are told about the pending and the
+    /// held branch, or about the experts' and the mixer's.
+    pub fn halves(self, steered: bool) -> usize {
+        let [experts, mixer] = self.half.map(usize::from);
+        match self.pending {
+            _ if steered => 4 * experts + 8 * mixer,
+            Some(Branch::Mixer) => 4 * mixer + 8 * experts,
+            _ => 4 * experts + 8 * experts,
+        }
     }
 
     pub fn other(self) -> &'static str {
@@ -389,7 +402,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             if wide { "q4_streams_wide" } else { "q4_streams" },
-            [self.rows, flags, cut, 0],
+            [self.rows, flags, if wide { cut & 3 | x.halves(false) } else { cut }, 0],
             &[
                 (1, &s.b[x.at], 0),
                 (2, &s.b[coeff], 0),
@@ -404,7 +417,7 @@ impl Run<'_, '_, '_> {
             if wide { Size::Groups(self.rows, 1, 256) } else { Size::Groups(4, self.rows, 256) },
         )?;
         if hold {
-            *x = Streams { held: true, ..Streams::new(x.at) };
+            *x = Streams { held: true, half: x.half, ..Streams::new(x.at) };
         } else if x.pending.is_some() {
             *x = Streams::new(to);
         }
@@ -413,7 +426,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// Collapse the streams into "mixed" through one hyper-connection. `cut`:
-    /// for the matrices that read "mixed".
+    /// for the matrices that read "mixed", and 4 if all of them read F16.
     pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams, cut: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let mixer = keys == ATTN;
@@ -553,29 +566,50 @@ impl Run<'_, '_, '_> {
         Ok(half)
     }
 
+    /// The last product of a mixer, to "mixer". Whether it is F16.
+    fn to_mixer(&mut self, w: &super::load::Lin) -> Result<bool> {
+        let b = &self.s.b;
+        let half = self.half_branches() && self.pass.halves(w, self.rows);
+        if half {
+            self.pass.lin_half(w, &b["gated"], &b["mixer"], self.rows, Some(&b["broken"]))?;
+        } else {
+            self.product(w, &b["gated"], &b["gated"], &b["mixer"])?;
+        }
+        Ok(half)
+    }
+
+    /// `Pass::cut` for the matrices that read "mixed", with 4 if nobody needs it
+    /// in F32.
+    fn cut(&self, readers: &[&super::load::Lin]) -> usize {
+        let all = readers.iter().all(|w| self.pass.halves(w, self.rows));
+        self.pass.cut(readers, self.rows) + 4 * usize::from(all)
+    }
+
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
         let attention = (layer + 1) % 4 == 0 || layer == LAYERS;
         let readers = if attention { QSA_IN } else { DELTA_IN };
-        self.read(w, ATTN, x, self.pass.cut(&w.all(readers)?, self.rows))?;
-        if attention {
+        self.read(w, ATTN, x, self.cut(&w.all(readers)?))?;
+        x.half[1] = if attention {
             let half = self.heads(w, layer)?;
-            self.attend(w, layer, half)?;
+            self.attend(w, layer, half)?
         } else {
-            self.delta(w, layer)?;
-        }
+            self.delta(w, layer)?
+        };
         self.steer_mixer(layer)?;
         x.pending = Some(Branch::Mixer);
-        let cut = self.pass.cut(&w.all(FFN_IN)?, self.rows);
+        let cut = self.cut(&w.all(FFN_IN)?);
         // "halves" holds rounded rows, so nobody may need the exact ones.
         let half = cut & 1 != 0 && self.pass.half_experts(w.experts.as_ref().context("missing Qwen4 experts")?, self.rows)?;
-        self.read(w, FFN, x, cut | 2 * usize::from(half))?;
-        self.experts(w, half)?;
+        let cut = if half { cut | 2 } else { cut & 3 };
+        self.read(w, FFN, x, cut)?;
+        x.half[0] = self.experts(w, half)?;
         self.steer_experts(layer)?;
         x.pending = Some(Branch::Experts);
         self.steer_streams(layer, x)
     }
 
-    fn delta(&mut self, w: &Block, layer: usize) -> Result<()> {
+    /// Whether "mixer" is F16.
+    fn delta(&mut self, w: &Block, layer: usize) -> Result<bool> {
         let (s, rows) = (self.s, self.rows);
         let index = layer - layer / 4;
         let small = rows <= SMALL;
@@ -616,7 +650,8 @@ impl Run<'_, '_, '_> {
                 )?;
             }
             self.pass.barrier();
-            return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows);
+            self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows)?;
+            return Ok(false);
         }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
@@ -671,7 +706,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(rows * 1024, 1, 32),
         )?;
         self.pass.barrier();
-        self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
+        self.to_mixer(w.get("ssm_out.weight")?)
     }
 
     /// Where the convolution tail after `row` of a span is.
@@ -784,8 +819,8 @@ impl Run<'_, '_, '_> {
         Ok(half)
     }
 
-    /// `half`: "wide", which has the gates, is F16.
-    fn attend(&mut self, w: &Block, layer: usize, half: bool) -> Result<()> {
+    /// `half`: "wide", which has the gates, is F16. Returns whether "mixer" is.
+    fn attend(&mut self, w: &Block, layer: usize, half: bool) -> Result<bool> {
         let s = self.s;
         for span in self.spans {
             let end = span.prefix + span.rows;
@@ -948,11 +983,11 @@ impl Run<'_, '_, '_> {
             )?;
         }
         self.pass.barrier();
-        self.product(output, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
+        self.to_mixer(output)
     }
 
-    /// `half`: the experts read F16 rows.
-    fn experts(&mut self, w: &Block, half: bool) -> Result<()> {
+    /// `half`: the experts read F16 rows. Returns whether "branch" is F16.
+    fn experts(&mut self, w: &Block, half: bool) -> Result<bool> {
         let (s, rows) = (self.s, self.rows);
         let b = |name: &str| &s.b[name];
         let [gate, up, down] = w.experts.as_ref().context("missing Qwen4 experts")?;
@@ -1014,6 +1049,9 @@ impl Run<'_, '_, '_> {
             _ => None,
         };
         let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
+        let round = !tiles && self.pass.rounds_experts([gate, up, down], rows);
+        // Later groups read "branch" again.
+        let to_half = self.half_branches() && w.used <= SLOTS;
         for group in 0..w.used.div_ceil(SLOTS) {
             let (at, n) = (group * rows * SLOTS, rows * SLOTS);
             let [ids, weights] = [b("ids"), b("weights")].map(|p| p.slice_view(4 * at as u64, n));
@@ -1094,7 +1132,14 @@ impl Run<'_, '_, '_> {
             }
             self.pass.barrier();
             self.pass.run(
-                if tiles { "q4_sum_half" } else { "q4_sum" },
+                match (tiles, round, to_half) {
+                    (true, _, true) => "q4_sum_half_to_half",
+                    (true, _, false) => "q4_sum_half",
+                    (_, true, true) => "q4_sum_round_to_half",
+                    (_, true, false) => "q4_sum_round",
+                    (_, _, true) => "q4_sum_to_half",
+                    _ => "q4_sum",
+                },
                 [rows, 0, 0, 0],
                 &[
                     (1, b("routed"), 0),
@@ -1102,11 +1147,12 @@ impl Run<'_, '_, '_> {
                     (3, shared, 0),
                     (4, open, 0),
                     (5, b("branch"), 0),
+                    (6, b("broken"), 0),
                 ],
                 Size::Threads(512, rows, 128),
             )?;
         }
-        Ok(())
+        Ok(to_half)
     }
 
     /// Add the n-gram rows in "ngram" to the settled streams.

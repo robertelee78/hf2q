@@ -22,7 +22,8 @@ static inline float fit(float x, bool cut) {
 }
 
 // F16 holds the 11 bits of a rounded row; only values below 2^-14 lose some. A
-// value that is too large sets the flag of its row, and the request ends.
+// value that is too large sets the flag of its row, and the window is repeated with
+// F32.
 static inline half narrow(float x, device atomic_uint *broken, uint row) {
     if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
     return half(x);
@@ -98,8 +99,14 @@ static inline void normalize_stream(thread const float *v, device const float *w
     for (uint j = 0; j < 8; ++j) put(norm, at + tid + j * 256, (v[j] * inv) * w[tid + j * 256], cut, broken, row);
 }
 
+// A number of a branch, which long windows keep as F16.
+static inline float of(device const float *x, uint at, bool narrow) {
+    return narrow ? float(reinterpret_cast<device const half *>(x)[at]) : x[at];
+}
+
 // q4_streams for a window of many rows: one threadgroup has a whole row, so that
-// what is added to its four streams is read once.
+// what is added to its four streams is read once. b: also 4 if "branch" is F16, 8 if
+// "held" is.
 kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
                             device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                             device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -110,8 +117,8 @@ kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
     threadgroup float cells[8];
     float before[8], now[8];
     for (uint j = 0; j < 8; ++j) {
-        if (p.a & 4) before[j] = held[row * 2048 + tid + j * 256];
-        if (p.a & 1) now[j] = branch[row * 2048 + tid + j * 256];
+        if (p.a & 4) before[j] = of(held, row * 2048 + tid + j * 256, p.b & 8);
+        if (p.a & 1) now[j] = of(branch, row * 2048 + tid + j * 256, p.b & 4);
     }
     for (uint s = 0; s < 4; ++s) {
         const uint at = (row * 4 + s) * 2048 + tid;
@@ -123,14 +130,15 @@ kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
             if ((p.a & 9) == 1) out[at + j * 256] = v[j];
         }
         if (p.a & 2)
-            normalize_stream(v, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
+            normalize_stream(v, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b & 3, cells, broken, row, tid);
     }
 }
 
 // q4_streams with the steering of glp_projection_coeff_f32 and _apply_f32, for
 // one direction over the four streams, between the experts' branch and the
 // mixer's. So the streams are read and written once. One threadgroup has a
-// whole row. Its flags are its own. c: no negative coefficient.
+// whole row. Its flags are its own. b: also 4 if "branch" is F16, 8 if "mixer" is.
+// c: no negative coefficient.
 kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -147,7 +155,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     for (uint k = 0; k < 32; ++k) v[k] = x[row * 8192 + tid + k * 256];
     if (p.a & EXPERTS) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], coeff[row * 4 + k / 8], branch[row * 2048 + tid + k % 8 * 256]);
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], coeff[row * 4 + k / 8], of(branch, row * 2048 + tid + k % 8 * 256, p.b & 4));
     }
     if (strength[0] != 0.0f) {
         #pragma METAL fp math_mode(safe)
@@ -171,7 +179,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     }
     if (p.a & MIXER) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], mixer_coeff[row * 4 + k / 8], mixer[row * 2048 + tid + k % 8 * 256]);
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], mixer_coeff[row * 4 + k / 8], of(mixer, row * 2048 + tid + k % 8 * 256, p.b & 8));
     }
     if (p.a & WRITE) {
         #pragma clang loop unroll(full)
@@ -179,7 +187,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     }
     if (!(p.a & NORM)) return;
     for (uint s = 0; s < 4; ++s)
-        normalize_stream(v + s * 8, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
+        normalize_stream(v + s * 8, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b & 3, cells, broken, row, tid);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
@@ -194,7 +202,8 @@ kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buf
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
-// a: cut. With F16 the rows go to "halves" as well. b: "norm" is F16.
+// a: cut, and 4 if nobody reads the F32 rows. With F16 the rows go to "halves" as
+// well. b: "norm" is F16.
 kernel void q4_mix(constant Params &p [[buffer(0)]],
                    device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
                    device float *out [[buffer(3)]], device half *halves [[buffer(4)]],
@@ -205,8 +214,8 @@ kernel void q4_mix(constant Params &p [[buffer(0)]],
         float v = p.b ? float(reinterpret_cast<device const half *>(norm)[at]) : norm[at];
         sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * v;
     }
-    sum = fit(sum * 0.25f, p.a);
-    out[i.y * 2048 + i.x] = sum;
+    sum = fit(sum * 0.25f, p.a & 3);
+    if (!(p.a & 4)) out[i.y * 2048 + i.x] = sum;
     if (p.a & 2) halves[i.y * 2048 + i.x] = narrow(sum, broken, i.y);
 }
 
@@ -605,19 +614,29 @@ kernel void q4_swiglu_experts(device const float *gate [[buffer(1)]], device con
     out[at] = narrow(silu(gate[at]) * up[at], broken, i.y / 8);
 }
 
-// A thread takes four columns.
-template <typename T>
+// A thread takes four columns. ROUND: "down" is F32, but the longer windows of this
+// model have it as F16, and a row must not depend on how its prompt was cut.
+template <typename T, typename OUT, bool ROUND>
 kernel void q4_sum(device const T *down [[buffer(1)]], device const float *weights [[buffer(2)]],
                    device const float *shared [[buffer(3)]], device const float *logits [[buffer(4)]],
-                   device float *out [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
+                   device OUT *out [[buffer(5)]], device atomic_uint *broken [[buffer(6)]],
+                   uint2 i [[thread_position_in_grid]]) {
     const uint at = i.y * 2048 + i.x * 4;
     float4 sum = logistic(logits[i.y * 257 + 256]) * *reinterpret_cast<device const float4 *>(shared + at);
     LOOP for (uint r = i.y * 8; r < i.y * 8 + 8; ++r)
-        sum += weights[r] * float4(*reinterpret_cast<device const vec<T, 4> *>(down + r * 2048 + i.x * 4));
-    *reinterpret_cast<device float4 *>(out + at) = sum;
+    {
+        const vec<T, 4> v = *reinterpret_cast<device const vec<T, 4> *>(down + r * 2048 + i.x * 4);
+        sum += weights[r] * (ROUND ? float4(half4(v)) : float4(v));
+    }
+    if (is_same_v<OUT, half> && !all(abs(sum) < 65520.0f)) atomic_store_explicit(broken + i.y, 1u, memory_order_relaxed);
+    *reinterpret_cast<device vec<OUT, 4> *>(out + at) = vec<OUT, 4>(sum);
 }
-template [[host_name("q4_sum")]] kernel decltype(q4_sum<float>) q4_sum<float>;
-template [[host_name("q4_sum_half")]] kernel decltype(q4_sum<half>) q4_sum<half>;
+template [[host_name("q4_sum")]] kernel decltype(q4_sum<float, float, false>) q4_sum<float, float, false>;
+template [[host_name("q4_sum_to_half")]] kernel decltype(q4_sum<float, half, false>) q4_sum<float, half, false>;
+template [[host_name("q4_sum_round")]] kernel decltype(q4_sum<float, float, true>) q4_sum<float, float, true>;
+template [[host_name("q4_sum_round_to_half")]] kernel decltype(q4_sum<float, half, true>) q4_sum<float, half, true>;
+template [[host_name("q4_sum_half")]] kernel decltype(q4_sum<half, float, false>) q4_sum<half, float, false>;
+template [[host_name("q4_sum_half_to_half")]] kernel decltype(q4_sum<half, half, false>) q4_sum<half, half, false>;
 
 // Per row 25 SIMD groups: 16 query heads, 2 key heads, 2 value heads, the 4
 // index queries, and the raw index key with its phases. a: first row in the
