@@ -21,7 +21,7 @@ cli.add_argument('--rest', type=int, default=60)
 cli.add_argument('--port', type=int, default=8099)
 args = cli.parse_args()
 base = f'http://127.0.0.1:{args.port}'
-TEXT = '\n'.join(p.read_text() for p in sorted((Path(__file__).parent.parent / 'src/serve').rglob('*.rs')))[:900_000]
+TEXT = '\n'.join(p.read_text() for p in sorted((Path(__file__).parent.parent / 'src/serve').rglob('[!.]*.rs')))[:900_000]
 # What is measured, its unit, and whether more is better.
 ROWS = [('short question, first text', 's', False), ('writing', 'tokens/s', True), ('long prompt, first text', 's', False),
         ('writing after it', 'tokens/s', True), ('next message, first text', 's', False),

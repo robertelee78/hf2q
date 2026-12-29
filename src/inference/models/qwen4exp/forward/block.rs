@@ -656,12 +656,11 @@ impl Run<'_, '_, '_> {
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
             let (tails, tail) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
-            let wide = self.wide(span.rows);
+            let wide = self.wide();
             self.pass.run(
                 match (wide, half) {
-                    (true, true) => "q4_conv_wide_half",
+                    (_, true) => "q4_conv_wide_half",
                     (true, false) => "q4_conv_wide",
-                    (false, true) => "q4_conv_half",
                     (false, false) => "q4_conv",
                 },
                 [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
@@ -718,10 +717,11 @@ impl Run<'_, '_, '_> {
         }
     }
 
-    /// Whether "q4_conv_wide" and "q4_scan_wide" read so many rows of a span.
-    /// Written for the GPUs that have matrix units; no other was measured.
-    fn wide(&self, rows: usize) -> bool {
-        self.pass.tensor() && rows > SMALL
+    /// Whether the kernels for long windows run, for every span of the window:
+    /// a short one shares its planes, and they may be F16. Written for the GPUs
+    /// that have matrix units; no other was measured.
+    fn wide(&self) -> bool {
+        self.pass.tensor() && self.rows > SMALL
     }
 
     fn scan(
@@ -734,13 +734,11 @@ impl Run<'_, '_, '_> {
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
-        let wide = self.wide(rows);
         let at = |width: usize| span.start * if half { width / 2 } else { width };
         self.pass.run(
-            match (wide, half) {
-                (true, true) => "q4_scan_wide_half",
+            match (self.wide(), half) {
+                (_, true) => "q4_scan_wide_half",
                 (true, false) => "q4_scan_wide",
-                (false, true) => "q4_scan_half",
                 (false, false) => "q4_scan",
             },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
@@ -775,10 +773,9 @@ impl Run<'_, '_, '_> {
         self.from_mixed(w.get("index")?, &s.b["index"])?;
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
-        let tensor = self.pass.tensor();
+        let tiled = usize::from(self.wide());
         for span in self.spans {
             let cache = self.caches[span.lane];
-            let tiled = usize::from(tensor && span.rows > SMALL);
             self.pass.run(
                 if half { "q4_heads_half" } else { "q4_heads" },
                 [span.rows, span.prefix, span.prefix - span.block, tiled],
@@ -895,7 +892,7 @@ impl Run<'_, '_, '_> {
         for span in self.spans {
             let cache = self.caches[span.lane];
             let selected = usize::from(span.prefix + span.rows > ALL);
-            if self.pass.tensor() && span.rows > SMALL {
+            if self.wide() {
                 let tiles = span.rows.div_ceil(4);
                 self.pass.run(
                     "q4_tiles",
@@ -948,7 +945,7 @@ impl Run<'_, '_, '_> {
             let (name, size) = if span.rows <= SMALL {
                 ("q4_attend", Size::Groups(16, span.rows, 256))
             } else {
-                (if half { "q4_attend_wide_half" } else { "q4_attend_wide" }, Size::Groups(2, span.rows, 128))
+                ("q4_attend_wide", Size::Groups(2, span.rows, 128))
             };
             self.pass.run(
                 name,

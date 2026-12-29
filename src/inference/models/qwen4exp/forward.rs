@@ -253,6 +253,7 @@ impl Graph<'_> {
     /// Forget the window that `part` has begun. Its lanes are as before it.
     pub fn abandon(&mut self) {
         self.open = None;
+        self.exact = false;
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -361,9 +362,8 @@ impl Graph<'_> {
     /// Whether a window of so many rows that ended with `Overflow` is worth
     /// another try: this one keeps F32 between its steps.
     pub fn again(&mut self, rows: usize) -> bool {
-        let first = rows > SMALL && self.gpu.tensor && !self.exact;
-        self.exact |= first;
-        first
+        self.exact = rows > SMALL && self.gpu.tensor && !self.exact;
+        self.exact
     }
 
     /// Like `step`, but only up to layer `until`. Below `LAYERS` the result is

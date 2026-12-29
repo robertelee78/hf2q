@@ -255,7 +255,6 @@ kernel void q4_conv(constant Params &p [[buffer(0)]], device const T *x [[buffer
     }
 }
 template [[host_name("q4_conv")]] kernel decltype(q4_conv<float>) q4_conv<float>;
-template [[host_name("q4_conv_half")]] kernel decltype(q4_conv<half>) q4_conv<half>;
 
 // x: 32 betas, then 32 alphas. The file stores a = -exp(A_log).
 kernel void q4_decay(device const float *x [[buffer(1)]], device const float *a_file [[buffer(2)]],
@@ -312,7 +311,6 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const T *qkv [[buff
     for (uint i = 0; i < 4; ++i) state[base + i * 32] = packed_float4(s[i]);
 }
 template [[host_name("q4_scan")]] kernel decltype(q4_scan<float>) q4_scan<float>;
-template [[host_name("q4_scan_half")]] kernel decltype(q4_scan<half>) q4_scan<half>;
 
 // q4_scan for many rows. It gave the same bits on the GPUs tested (M5), which
 // the compiler does not promise. A lane holds 16 key dimensions of
@@ -1105,7 +1103,6 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
     }
 }
 template [[host_name("q4_attend_wide")]] kernel decltype(q4_attend_wide<float>) q4_attend_wide<float>;
-template [[host_name("q4_attend_wide_half")]] kernel decltype(q4_attend_wide<half>) q4_attend_wide<half>;
 
 // N-gram branch: x holds the key (8192) and the value (2048) of a row.
 kernel void q4_ple_gate(device const float *x [[buffer(1)]],
