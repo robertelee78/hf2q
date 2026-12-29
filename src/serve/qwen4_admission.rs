@@ -365,7 +365,7 @@ fn admit(
         let most = largest_picture(physical);
         super::api::qwen4::media_memory(most, slots) + most as u64 * PATCH_BYTES
     });
-    let mut wanted = None;
+    let mut wanted: Option<((usize, u32), String)> = None;
     let mut last = None;
     let slots = requested_slots(config);
     let shapes = attempts(context.effective_tokens as usize, slots, fixed, shortest);
