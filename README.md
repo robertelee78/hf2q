@@ -30,7 +30,7 @@ Metal kernels we own end-to-end.
 | **Rust** | 1.89+ |
 | **Inference backend** | Exact [`mlx-native`](https://crates.io/crates/mlx-native) registry pin in `Cargo.toml` (Apple Metal) — ADR-008 |
 | **Output formats** | GGUF; full-model MLX-affine safetensors output is planned under [ADR-046](docs/adr/ADR-046-evidence-driven-apple-auto-quant.md). |
-| **Status** | This checkout describes the hf2q 0.1.40 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.40` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match. The signed standalone executable must pass real inference before those same bytes are published. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
+| **Status** | This checkout describes the hf2q 0.1.41 release candidate and resolves a published, checksum-pinned registry `mlx-native` dependency. Public availability requires the `v0.1.41` tag, signed GitHub artifact, crates.io bytes, and hf2q.us stable record to match. The signed standalone executable must pass real inference before those same bytes are published. Support is family- and scheduler-specific; see `docs/shipping-contract.md`. |
 
 ```bash
 curl -fsSL https://hf2q.us/install.sh | sh
@@ -72,7 +72,7 @@ hf2q doctor
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
 `qwen35` graph**, **Qwen4-35B-A3B**, **DeepSeek-V4-Flash-0731** and
-**DeepSeek-V4.1-Flash-1214**. Inkling 2 Mini is planned for v0.1.41 and needs
+**DeepSeek-V4.1-Flash-1214**. Inkling 2 Mini is planned for v0.1.42 and needs
 `HF2Q_UNSAFE_EXPERIMENTS=1` until then.
 **BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
 Qwen3-VL, Llama 3, and MiniMax M2.7 artifacts.

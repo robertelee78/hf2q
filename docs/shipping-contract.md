@@ -2,10 +2,10 @@
 
 > Terminology: "the peer" = llama.cpp, the pinned upstream GGUF engine (see NOTICE, data/llama_cpp_pin.txt).
 
-Release line described by this checkout: `v0.1.40`. Treat it as a release
+Release line described by this checkout: `v0.1.41`. Treat it as a release
 candidate until exact-artifact release proof establishes public availability.
 
-This document defines the public hf2q product surface for `v0.1.40`. It also defines
+This document defines the public hf2q product surface for `v0.1.41`. It also defines
 the policy each environment variable is classified under. Per-variable
 effects live in `docs/operator-env-vars.md`; this document sits one level above
 and defines *what is supported*.
@@ -62,7 +62,7 @@ with that architecture, including re-sharded and fine-tuned weights.
 
 The v0.1.40 release adds Qwen4-35B-A3B and runs Flash-1214 files from any
 publisher. Inkling 2 Mini stays behind `HF2Q_UNSAFE_EXPERIMENTS=1` and is planned
-for v0.1.41. M5 Macs on macOS 26 are untested by us.
+for v0.1.42. M5 Macs on macOS 26 are untested by us.
 
 `hf2q info` and `hf2q serve` make the same check and give the same reason. A
 missing or unusable extra, such as a drafter or a chat template, costs one line

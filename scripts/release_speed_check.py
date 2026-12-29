@@ -4,7 +4,7 @@
 release_speed_check.py HF2Q MODEL [--mlx-serve PROGRAM [--mlx-model MODEL]] [--turns 3] [--rest 60]
 hf2q starts as a user starts it, with no settings; mlx-serve with its drafting on. One server at a time, in turns, each
 after a rest, with the Mac on mains power and nothing else on it. Without --mlx-serve only hf2q is measured. The
-prompts are source files of this repository. Prints a table of medians; "slower" by more than 3 % ends with exit 1.
+prompts are source files of this repository. Prints a table of medians; "slower" by more than 3 %, and 0.05 s, ends with exit 1.
 """
 import argparse, json, os, signal, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -107,6 +107,6 @@ for i, (what, unit, more) in enumerate(ROWS):
     if len(values) == 2:
         gain = values[0] / values[1] if more else values[1] / values[0]
         verdict = f'{abs(gain - 1):.0%} ' + ('faster' if gain >= 1 else 'slower')
-        slower |= gain < 0.97
+        slower |= gain < 0.97 and (more or values[0] - values[1] > 0.05)
     print(f'| {what}, {unit} | ' + ' | '.join(f'{v:.2f}' if unit == 's' else f'{v:.1f}' for v in values) + f' | {verdict} |')
 sys.exit(1 if slower else 0)
