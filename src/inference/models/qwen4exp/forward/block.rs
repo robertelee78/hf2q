@@ -532,7 +532,7 @@ impl Run<'_, '_, '_> {
     /// `y = x * w` for all rows, from "halves" if the product reads F16.
     fn product(&mut self, w: &super::load::Lin, x: &B, halves: &B, y: &B) -> Result<()> {
         if self.pass.halves(w, self.rows) {
-            self.pass.lin_half(w, halves, y, self.rows)
+            self.pass.lin_half(w, halves, y, self.rows, None)
         } else {
             self.pass.lin(w, x, y, self.rows)
         }
@@ -542,13 +542,24 @@ impl Run<'_, '_, '_> {
         self.product(w, &self.s.b["mixed"], &self.s.b["halves"], y)
     }
 
+    /// `from_mixed` to "wide". Whether it is F16, for the steps that read it.
+    fn to_wide(&mut self, w: &super::load::Lin) -> Result<bool> {
+        let (b, half) = (&self.s.b, self.pass.halves(w, self.rows));
+        if half {
+            self.pass.lin_half(w, &b["halves"], &b["wide"], self.rows, Some(&b["broken"]))?;
+        } else {
+            self.from_mixed(w, &b["wide"])?;
+        }
+        Ok(half)
+    }
+
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
         let attention = (layer + 1) % 4 == 0 || layer == LAYERS;
         let readers = if attention { QSA_IN } else { DELTA_IN };
         self.read(w, ATTN, x, self.pass.cut(&w.all(readers)?, self.rows))?;
         if attention {
-            self.heads(w, layer)?;
-            self.attend(w, layer)?;
+            let half = self.heads(w, layer)?;
+            self.attend(w, layer, half)?;
         } else {
             self.delta(w, layer)?;
         }
@@ -574,7 +585,9 @@ impl Run<'_, '_, '_> {
         } else {
             (&s.b["conv"], &s.b["decay"], &s.b["beta"])
         };
-        self.from_mixed(w.get("attn_qkv_gate.weight")?, &s.b["wide"])?;
+        // "wide", "conv" and "core" are F16 in a long window.
+        let half = self.to_wide(w.get("attn_qkv_gate.weight")?)?;
+        let at = |start: usize, width: usize| start * if half { width / 2 } else { width };
         self.from_mixed(w.get("ssm_beta_alpha.weight")?, &s.b["rates"])?;
         self.pass.barrier();
         // Nothing of one row can be rejected, so it needs no "scans".
@@ -607,17 +620,23 @@ impl Run<'_, '_, '_> {
         }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
-            let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
+            let (tails, tail) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
             let wide = self.wide(span.rows);
             self.pass.run(
-                if wide { "q4_conv_wide" } else { "q4_conv" },
+                match (wide, half) {
+                    (true, true) => "q4_conv_wide_half",
+                    (true, false) => "q4_conv_wide",
+                    (false, true) => "q4_conv_half",
+                    (false, false) => "q4_conv",
+                },
                 [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
                 &[
-                    (1, &s.b["wide"], span.start * 12288),
+                    (1, &s.b["wide"], at(span.start, 12288)),
                     (2, &w.get("ssm_conv1d.weight")?.data, 0),
                     (3, history, 0),
-                    (4, tails, at),
-                    (5, qkv, span.start * 8192),
+                    (4, tails, tail),
+                    (5, qkv, at(span.start, 8192)),
+                    (6, &s.b["broken"], span.start),
                 ],
                 if wide { Size::Groups(span.rows, 1, 256) } else { Size::Threads(8192, span.rows, 256) },
             )?;
@@ -636,11 +655,11 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.barrier();
         for span in self.spans {
-            self.scan(layer, *span, [qkv, decay, beta], span.rows, false)?;
+            self.scan(layer, *span, [qkv, decay, beta], span.rows, [false, half])?;
         }
         self.pass.barrier();
         self.pass.run(
-            "q4_delta_out",
+            if half { "q4_delta_out_half" } else { "q4_delta_out" },
             [rows, self.pass.cut(&[w.get("ssm_out.weight")?], rows), 0, 0],
             &[
                 (1, &s.b["core"], 0),
@@ -676,21 +695,28 @@ impl Run<'_, '_, '_> {
         span: Span,
         [qkv, decay, beta]: [&B; 3],
         rows: usize,
-        again: bool,
+        [again, half]: [bool; 2],
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
         let wide = self.wide(rows);
+        let at = |width: usize| span.start * if half { width / 2 } else { width };
         self.pass.run(
-            if wide { "q4_scan_wide" } else { "q4_scan" },
+            match (wide, half) {
+                (true, true) => "q4_scan_wide_half",
+                (true, false) => "q4_scan_wide",
+                (false, true) => "q4_scan_half",
+                (false, false) => "q4_scan",
+            },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
             &[
-                (1, qkv, span.start * 8192),
+                (1, qkv, at(8192)),
                 (2, decay, span.start * 32),
                 (3, beta, span.start * 32),
                 (4, initial, 0),
                 (5, state, 0),
-                (6, &self.s.b["core"], span.start * 4096),
+                (6, &self.s.b["core"], at(4096)),
+                (7, &self.s.b["broken"], span.start),
             ],
             Size::Groups(8, 32, 128),
         )
@@ -700,16 +726,17 @@ impl Run<'_, '_, '_> {
     pub fn rewind(&mut self, span: Span, rows: usize) -> Result<()> {
         for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
             let scan = &self.s.scans[layer - layer / 4];
-            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, true)?;
+            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, [true, false])?;
         }
         Ok(())
     }
 
     /// Project "mixed" to heads. Keys, values and completed index pools go
-    /// to their final place, past the rows that the cache holds.
-    pub fn heads(&mut self, w: &Block, layer: usize) -> Result<()> {
+    /// to their final place, past the rows that the cache holds. Returns whether
+    /// "wide" is F16.
+    pub fn heads(&mut self, w: &Block, layer: usize) -> Result<bool> {
         let s = self.s;
-        self.from_mixed(w.get("heads")?, &s.b["wide"])?;
+        let half = self.to_wide(w.get("heads")?)?;
         self.from_mixed(w.get("index")?, &s.b["index"])?;
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
@@ -718,10 +745,10 @@ impl Run<'_, '_, '_> {
             let cache = self.caches[span.lane];
             let tiled = usize::from(tensor && span.rows > SMALL);
             self.pass.run(
-                "q4_heads",
+                if half { "q4_heads_half" } else { "q4_heads" },
                 [span.rows, span.prefix, span.prefix - span.block, tiled],
                 &[
-                    (1, &s.b["wide"], span.start * 9216),
+                    (1, &s.b["wide"], span.start * if half { 4608 } else { 9216 }),
                     (4, &s.b["index"], span.start * 640),
                     (5, &w.get("attn_q_norm.weight")?.data, 0),
                     (6, &w.get("attn_k_norm.weight")?.data, 0),
@@ -754,10 +781,11 @@ impl Run<'_, '_, '_> {
             }
         }
         self.pass.barrier();
-        Ok(())
+        Ok(half)
     }
 
-    fn attend(&mut self, w: &Block, layer: usize) -> Result<()> {
+    /// `half`: "wide", which has the gates, is F16.
+    fn attend(&mut self, w: &Block, layer: usize, half: bool) -> Result<()> {
         let s = self.s;
         for span in self.spans {
             let end = span.prefix + span.rows;
@@ -827,6 +855,7 @@ impl Run<'_, '_, '_> {
         // Where the rows of a span start in "gated", in F32 numbers: the product
         // reads all rows of the window as one block, which is half as long in F16.
         let gated = |span: &Span| span.start * if cut & 2 != 0 { 2048 } else { 4096 };
+        let gates = |span: &Span| span.start * if half { 4608 } else { 9216 };
         let mut parts = Vec::new();
         for span in self.spans {
             let cache = self.caches[span.lane];
@@ -841,14 +870,14 @@ impl Run<'_, '_, '_> {
                 )?;
                 self.pass.barrier();
                 self.pass.run(
-                    "q4_attend_tensor",
+                    if half { "q4_attend_half_tensor" } else { "q4_attend_tensor" },
                     [span.rows, span.prefix, cut, 0],
                     &[
                         (1, &s.b["query"], span.start * 4096),
                         (2, cache.plane(Component::Keys(layer))?, 0),
                         (3, cache.plane(Component::Values(layer))?, 0),
                         (4, &s.b["tiles"], (span.start / 4 + span.lane) * TILE),
-                        (5, &s.b["wide"], span.start * 9216),
+                        (5, &s.b["wide"], gates(span)),
                         (6, &s.b["gated"], gated(span)),
                         (7, &s.b["broken"], span.start),
                     ],
@@ -884,7 +913,7 @@ impl Run<'_, '_, '_> {
             let (name, size) = if span.rows <= SMALL {
                 ("q4_attend", Size::Groups(16, span.rows, 256))
             } else {
-                ("q4_attend_wide", Size::Groups(2, span.rows, 128))
+                (if half { "q4_attend_wide_half" } else { "q4_attend_wide" }, Size::Groups(2, span.rows, 128))
             };
             self.pass.run(
                 name,
@@ -894,7 +923,7 @@ impl Run<'_, '_, '_> {
                     (2, keys, 0),
                     (3, values, 0),
                     (4, &s.b["picks"], span.start * 512),
-                    (5, &s.b["wide"], span.start * 9216),
+                    (5, &s.b["wide"], gates(span)),
                     (6, &s.b["gated"], gated(span)),
                     (7, &s.b["broken"], span.start),
                 ],
@@ -1057,7 +1086,7 @@ impl Run<'_, '_, '_> {
                 continue;
             }
             if tiles {
-                self.pass.down_tiles(down, halves, b("routed"), rows)?;
+                self.pass.down_tiles(down, [halves, b("routed"), flags], rows)?;
             } else if half {
                 self.pass.experts_half(&[(down, b("routed"))], halves, &ids, rows, [true; 2])?;
             } else {
@@ -1065,7 +1094,7 @@ impl Run<'_, '_, '_> {
             }
             self.pass.barrier();
             self.pass.run(
-                "q4_sum",
+                if tiles { "q4_sum_half" } else { "q4_sum" },
                 [rows, 0, 0, 0],
                 &[
                     (1, b("routed"), 0),
@@ -1074,7 +1103,7 @@ impl Run<'_, '_, '_> {
                     (4, open, 0),
                     (5, b("branch"), 0),
                 ],
-                Size::Threads(2048, rows, 256),
+                Size::Threads(512, rows, 128),
             )?;
         }
         Ok(())

@@ -229,7 +229,7 @@ struct Tiles {
 };
 
 // PAIR: 32 columns of gate and of up, and their product after the activation as
-// F16. Otherwise 64 columns of one matrix as F32.
+// F16. Otherwise 64 columns of one matrix.
 template <typename W, bool PAIR, typename OUT>
 kernel void q4_experts(
         constant Tiles & p [[buffer(0)]],
@@ -336,6 +336,8 @@ kernel void q4_experts(
             float v = sums[q / 2][at];
             if (PAIR) {
                 v = v * (1.0f / (1.0f + exp(-v))) * sums[1][at];
+            }
+            if (is_same_v<OUT, half>) {
                 if (!(abs(v) < 65520.0f)) atomic_store_explicit(broken + list[row] / p.top_k, 1u, memory_order_relaxed);
             }
             out[16 * q + t] = OUT(v);
@@ -343,8 +345,8 @@ kernel void q4_experts(
     }
 }
 template [[host_name("q4_gate_up_q4k_tensor")]] kernel decltype(q4_experts<Q4K, true, half>) q4_experts<Q4K, true, half>;
-template [[host_name("q4_down_q4k_tensor")]] kernel decltype(q4_experts<Q4K, false, float>) q4_experts<Q4K, false, float>;
+template [[host_name("q4_down_q4k_tensor")]] kernel decltype(q4_experts<Q4K, false, half>) q4_experts<Q4K, false, half>;
 template [[host_name("q4_gate_up_q5k_tensor")]] kernel decltype(q4_experts<Q5K, true, half>) q4_experts<Q5K, true, half>;
-template [[host_name("q4_down_q5k_tensor")]] kernel decltype(q4_experts<Q5K, false, float>) q4_experts<Q5K, false, float>;
+template [[host_name("q4_down_q5k_tensor")]] kernel decltype(q4_experts<Q5K, false, half>) q4_experts<Q5K, false, half>;
 template [[host_name("q4_gate_up_q6k_tensor")]] kernel decltype(q4_experts<Q6K, true, half>) q4_experts<Q6K, true, half>;
-template [[host_name("q4_down_q6k_tensor")]] kernel decltype(q4_experts<Q6K, false, float>) q4_experts<Q6K, false, float>;
+template [[host_name("q4_down_q6k_tensor")]] kernel decltype(q4_experts<Q6K, false, half>) q4_experts<Q6K, false, half>;

@@ -148,8 +148,8 @@ impl Pass<'_, '_> {
         Ok(())
     }
 
-    /// The down products of what `gate_up_tiles` wrote, with its lists.
-    pub fn down_tiles(&mut self, down: &Bank, x: &B, y: &B, rows: usize) -> Result<()> {
+    /// The down products of what `gate_up_tiles` wrote, as F16, with its lists.
+    pub fn down_tiles(&mut self, down: &Bank, [x, y, broken]: [&B; 3], rows: usize) -> Result<()> {
         let [_, name] = names(down).context("Qwen4 expert kernel")?;
         let gpu = &mut *self.gpu;
         let lists = gpu.lists.as_ref().context("Qwen4 expert lists")?;
@@ -166,9 +166,9 @@ impl Pass<'_, '_> {
                 (3, arg(&lists.tiles)),
                 (4, arg(&lists.rows)),
                 (5, arg(y)),
-                // Neither is used.
+                // Not used.
                 (6, arg(&down.data)),
-                (7, arg(&lists.tiles)),
+                (7, arg(broken)),
             ],
             MTLSize::new(most_tiles(rows) as u64, down.rows.div_ceil(64) as u64, 1),
             MTLSize::new(256, 1, 1),

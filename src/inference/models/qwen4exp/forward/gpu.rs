@@ -214,16 +214,19 @@ impl Pass<'_, '_> {
         self.f16 && rows > SMALL && whole
     }
 
-    /// `lin` for rows that were stored as F16.
-    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
-        let (name, columns, tile) = match w.ty {
-            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32, 256),
-            _ => ("q4_half_bf16_tensor", 64, 128),
+    /// `lin` for rows that were stored as F16. With `broken` the result is F16
+    /// too, and a row with a number that is too large gets its flag there.
+    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize, broken: Option<&B>) -> Result<()> {
+        let (name, columns, tile) = match (w.ty, broken) {
+            (GgmlType::Q8_0, None) => ("q4_half_q8_tensor", 32, 256),
+            (GgmlType::Q8_0, Some(_)) => ("q4_half_q8_to_half_tensor", 32, 256),
+            (_, None) => ("q4_half_bf16_tensor", 64, 128),
+            (_, Some(_)) => ("q4_half_bf16_to_half_tensor", 64, 128),
         };
         self.run(
             name,
             [rows, w.width, w.rows, 0],
-            &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+            &[(1, &w.data, 0), (2, x, 0), (3, y, 0), (4, broken.unwrap_or(y), 0)],
             Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(tile), 128),
         )
     }
@@ -302,11 +305,11 @@ impl Pass<'_, '_> {
                 self.encoder
                     .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
             }
-            Size::Groups(w, h, group) if matches!(name, "q4_attend_tensor" | "q4_attend_wide" | "q4_attend") => {
+            Size::Groups(w, h, group) if name.starts_with("q4_attend") && !matches!(name, "q4_attend_parts" | "q4_attend_sum") => {
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,
-                    &[(0, if name == "q4_attend_tensor" { 29 << 10 } else { 32 * 256 * 2 })],
+                    &[(0, if name.ends_with("_tensor") { 29 << 10 } else { 32 * 256 * 2 })],
                     three(w, h),
                     three(group, 1),
                 );
