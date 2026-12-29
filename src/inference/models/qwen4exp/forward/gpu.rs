@@ -209,28 +209,21 @@ impl Pass<'_, '_> {
         // The one for Q8_0 always reads 256 numbers of a row at once.
         let whole = match w.ty {
             GgmlType::Q8_0 => w.width % 256 == 0,
-            GgmlType::F32 => w.flat.is_some(),
             ty => ty == GgmlType::BF16,
         };
         self.f16 && rows > SMALL && whole
     }
 
-    /// `lin` for rows that were stored as F16. With `broken` the result is F16
-    /// too, and a row with a number that is too large gets its flag there.
-    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize, broken: Option<&B>) -> Result<()> {
-        let (data, ty) = w.flat.as_ref().map_or((&w.data, w.ty), |(data, ty)| (data, *ty));
-        let (name, columns, tile) = match (ty, broken) {
-            (GgmlType::Q8_0, None) => ("q4_half_q8_tensor", 32, 256),
-            (GgmlType::Q8_0, Some(_)) => ("q4_half_q8_to_half_tensor", 32, 256),
-            (GgmlType::F16, None) => ("q4_half_f16_tensor", 64, 128),
-            (GgmlType::F16, Some(_)) => ("q4_half_f16_to_half_tensor", 64, 128),
-            (_, None) => ("q4_half_bf16_tensor", 64, 128),
-            (_, Some(_)) => ("q4_half_bf16_to_half_tensor", 64, 128),
+    /// `lin` for rows that were stored as F16.
+    pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
+        let (name, columns, tile) = match w.ty {
+            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32, 256),
+            _ => ("q4_half_bf16_tensor", 64, 128),
         };
         self.run(
             name,
             [rows, w.width, w.rows, 0],
-            &[(1, data, 0), (2, x, 0), (3, y, 0), (4, broken.unwrap_or(y), 0)],
+            &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
             Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(tile), 128),
         )
     }
@@ -240,7 +233,7 @@ impl Pass<'_, '_> {
     /// graph.metal. 2: one of them reads F16. mlx-native
     /// keeps Q5_0 off the matrix units, and the F32 product does not cut.
     pub fn cut(&self, readers: &[&Lin], rows: usize) -> usize {
-        let cuts = readers.iter().any(|w| self.halves(w, rows) || !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
+        let cuts = readers.iter().any(|w| !matches!(w.ty, GgmlType::F32 | GgmlType::Q5_0));
         let half = readers.iter().any(|w| self.halves(w, rows));
         usize::from(self.gpu.tensor && rows > SMALL && cuts) + 2 * usize::from(half)
     }
@@ -309,11 +302,11 @@ impl Pass<'_, '_> {
                 self.encoder
                     .encode_with_args(pipeline, &args, three(w, h), three(group, 1));
             }
-            Size::Groups(w, h, group) if name.starts_with("q4_attend") && !matches!(name, "q4_attend_parts" | "q4_attend_sum") => {
+            Size::Groups(w, h, group) if matches!(name, "q4_attend_tensor" | "q4_attend_wide" | "q4_attend") => {
                 self.encoder.encode_threadgroups_with_args_and_shared(
                     pipeline,
                     &args,
-                    &[(0, if name.ends_with("_tensor") { 29 << 10 } else { 32 * 256 * 2 })],
+                    &[(0, if name == "q4_attend_tensor" { 29 << 10 } else { 32 * 256 * 2 })],
                     three(w, h),
                     three(group, 1),
                 );

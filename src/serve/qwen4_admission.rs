@@ -385,11 +385,7 @@ fn admit(
             windows.insert(0, (forward::LONG, several));
         }
         let windows = &windows;
-        // The unpacked matrices are for long windows, and the first to go.
-        let (flat, rest) = weights.split_first().context("no Qwen4 weights")?;
-        let best = long.then_some((flat, &windows[0]));
-        let others = rest.iter().flat_map(|w| windows.iter().map(move |n| (w, n)));
-        for (&weights, &(window, parts)) in best.into_iter().chain(others) {
+        for (&weights, &(window, parts)) in weights.iter().flat_map(|w| windows.iter().map(move |n| (w, n))) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,

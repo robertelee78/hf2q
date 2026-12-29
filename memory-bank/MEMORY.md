@@ -1,7 +1,7 @@
 ---
 schema: "agent-memory/v1"
 project-id: "479fefc0-3903-4e30-b7fd-877c69979b81"
-router-updated: "2026-12-24T21:37:01.421527+00:00"
+router-updated: "2026-12-29T23:17:56.543057+00:00"
 canonical-remote: "repo://github.com/robertelee78/hf2q"
 ---
 # Project memory
@@ -44,6 +44,7 @@ Router time describes this map, not every file's revision.
 | [topics/e99a1547-3885-495b-9082-34415f793fbd.md](<topics/e99a1547-3885-495b-9082-34415f793fbd.md>) | A test stays only if it proves the product the way a user uses it | repository | active | Before writing, keeping, fixing or running tests, and when deciding what proves a change |
 | [topics/07c553a2-9b98-4d30-a6c3-985f9ed6b7ea.md](<topics/07c553a2-9b98-4d30-a6c3-985f9ed6b7ea.md>) | Simplest thing first: no Rube Goldberg machines, no footguns, best user experience | repository | active | Before designing a change, adding a check or option, or reviewing a plan |
 | [topics/877b9dfd-062b-48b5-885d-4e0e0a675189.md](<topics/877b9dfd-062b-48b5-885d-4e0e0a675189.md>) | GLP: one engine, spec-compliant files, qualification levels (ADR-071) | repository | active | When this lesson applies |
+| [topics/67025e18-e407-4450-924e-b08cab7d771f.md](<topics/67025e18-e407-4450-924e-b08cab7d771f.md>) | The four measurements that matter | repository | active | Before any benchmark, speed change, comparison with mlx-serve or release |
 
 ## Omitted contexts
 

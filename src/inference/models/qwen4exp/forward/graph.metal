@@ -22,8 +22,7 @@ static inline float fit(float x, bool cut) {
 }
 
 // F16 holds the 11 bits of a rounded row; only values below 2^-14 lose some. A
-// value that is too large sets the flag of its row, and the window is repeated with
-// F32.
+// value that is too large sets the flag of its row, and the request ends.
 static inline half narrow(float x, device atomic_uint *broken, uint row) {
     if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
     return half(x);
@@ -99,14 +98,8 @@ static inline void normalize_stream(thread const float *v, device const float *w
     for (uint j = 0; j < 8; ++j) put(norm, at + tid + j * 256, (v[j] * inv) * w[tid + j * 256], cut, broken, row);
 }
 
-// A number of a branch, which long windows keep as F16.
-static inline float of(device const float *x, uint at, bool narrow) {
-    return narrow ? float(reinterpret_cast<device const half *>(x)[at]) : x[at];
-}
-
 // q4_streams for a window of many rows: one threadgroup has a whole row, so that
-// what is added to its four streams is read once. b: also 4 if "branch" is F16, 8 if
-// "held" is.
+// what is added to its four streams is read once.
 kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
                             device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                             device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -117,8 +110,8 @@ kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
     threadgroup float cells[8];
     float before[8], now[8];
     for (uint j = 0; j < 8; ++j) {
-        if (p.a & 4) before[j] = of(held, row * 2048 + tid + j * 256, p.b & 8);
-        if (p.a & 1) now[j] = of(branch, row * 2048 + tid + j * 256, p.b & 4);
+        if (p.a & 4) before[j] = held[row * 2048 + tid + j * 256];
+        if (p.a & 1) now[j] = branch[row * 2048 + tid + j * 256];
     }
     for (uint s = 0; s < 4; ++s) {
         const uint at = (row * 4 + s) * 2048 + tid;
@@ -130,15 +123,14 @@ kernel void q4_streams_wide(constant Params &p [[buffer(0)]],
             if ((p.a & 9) == 1) out[at + j * 256] = v[j];
         }
         if (p.a & 2)
-            normalize_stream(v, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b & 3, cells, broken, row, tid);
+            normalize_stream(v, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
     }
 }
 
 // q4_streams with the steering of glp_projection_coeff_f32 and _apply_f32, for
 // one direction over the four streams, between the experts' branch and the
 // mixer's. So the streams are read and written once. One threadgroup has a
-// whole row. Its flags are its own. b: also 4 if "branch" is F16, 8 if "mixer" is.
-// c: no negative coefficient.
+// whole row. Its flags are its own. c: no negative coefficient.
 kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
                        device const float *x [[buffer(1)]], device const float *coeff [[buffer(2)]],
                        device const float *branch [[buffer(3)]], device const float *w [[buffer(4)]],
@@ -155,7 +147,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     for (uint k = 0; k < 32; ++k) v[k] = x[row * 8192 + tid + k * 256];
     if (p.a & EXPERTS) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], coeff[row * 4 + k / 8], of(branch, row * 2048 + tid + k % 8 * 256, p.b & 4));
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], coeff[row * 4 + k / 8], branch[row * 2048 + tid + k % 8 * 256]);
     }
     if (strength[0] != 0.0f) {
         #pragma METAL fp math_mode(safe)
@@ -179,7 +171,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     }
     if (p.a & MIXER) {
         #pragma clang loop unroll(full)
-        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], mixer_coeff[row * 4 + k / 8], of(mixer, row * 2048 + tid + k % 8 * 256, p.b & 8));
+        for (uint k = 0; k < 32; ++k) v[k] = added(v[k], mixer_coeff[row * 4 + k / 8], mixer[row * 2048 + tid + k % 8 * 256]);
     }
     if (p.a & WRITE) {
         #pragma clang loop unroll(full)
@@ -187,7 +179,7 @@ kernel void q4_streams_steered(constant Params &p [[buffer(0)]],
     }
     if (!(p.a & NORM)) return;
     for (uint s = 0; s < 4; ++s)
-        normalize_stream(v + s * 8, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b & 3, cells, broken, row, tid);
+        normalize_stream(v + s * 8, w + s * 2048, norm, (s * p.rows + row) * 2048, p.b, cells, broken, row, tid);
 }
 
 // Add the products of the four streams. a: 260 with the four injection rows,
@@ -202,8 +194,7 @@ kernel void q4_low(constant Params &p [[buffer(0)]], device const float *x [[buf
     else coeff[i.y * 4 + i.x - 256] = 2.0f * logistic(z);
 }
 
-// a: cut, and 4 if nobody reads the F32 rows. With F16 the rows go to "halves" as
-// well. b: "norm" is F16.
+// a: cut. With F16 the rows go to "halves" as well. b: "norm" is F16.
 kernel void q4_mix(constant Params &p [[buffer(0)]],
                    device const float *up [[buffer(1)]], device const float *norm [[buffer(2)]],
                    device float *out [[buffer(3)]], device half *halves [[buffer(4)]],
@@ -214,8 +205,8 @@ kernel void q4_mix(constant Params &p [[buffer(0)]],
         float v = p.b ? float(reinterpret_cast<device const half *>(norm)[at]) : norm[at];
         sum += logistic(up[(i.y * 4 + s) * 2048 + i.x]) * v;
     }
-    sum = fit(sum * 0.25f, p.a & 3);
-    if (!(p.a & 4)) out[i.y * 2048 + i.x] = sum;
+    sum = fit(sum * 0.25f, p.a);
+    out[i.y * 2048 + i.x] = sum;
     if (p.a & 2) halves[i.y * 2048 + i.x] = narrow(sum, broken, i.y);
 }
 
@@ -228,33 +219,25 @@ kernel void q4_broken(device const uint *x [[buffer(1)]], device atomic_uint *fl
     if (broken) atomic_store_explicit(&flags[row], 1u, memory_order_relaxed);
 }
 
-// Long windows keep what passes from step to step as F16 (T), as the steps read
-// and write more than memory delivers in the time. A number that is too large
-// for that breaks its row, and the window is repeated with F32.
-static inline void keep(device float *to, float x, device atomic_uint *, uint) { *to = x; }
-static inline void keep(device half *to, float x, device atomic_uint *broken, uint row) { *to = narrow(x, broken, row); }
-
 // a: keep the tail after every row, not only after the last. b: has history.
-template <typename T>
-kernel void q4_conv(constant Params &p [[buffer(0)]], device const T *x [[buffer(1)]],
+kernel void q4_conv(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                     device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
-                    device float *tails [[buffer(4)]], device T *out [[buffer(5)]],
-                    device atomic_uint *broken [[buffer(6)]], uint2 i [[thread_position_in_grid]]) {
+                    device float *tails [[buffer(4)]], device float *out [[buffer(5)]],
+                    uint2 i [[thread_position_in_grid]]) {
     int t = int(i.y);
     float y = 0;
     float v[4];
     for (int k = 0; k < 4; ++k) {
         int r = t - 3 + k;
-        v[k] = r >= 0 ? float(x[r * 12288 + i.x]) : p.b ? history[i.x * 4 + 4 + r] : 0.0f;
+        v[k] = r >= 0 ? x[r * 12288 + i.x] : p.b ? history[i.x * 4 + 4 + r] : 0.0f;
         y += v[k] * w[i.x * 4 + k];
     }
-    keep(out + t * 8192 + i.x, silu(y), broken, t);
+    out[t * 8192 + i.x] = silu(y);
     if (p.a || uint(t) + 1 == p.rows) {
         ulong at = (p.a ? ulong(t) * 32768 : 0) + i.x * 4;
         for (uint k = 0; k < 4; ++k) tails[at + k] = v[k];
     }
 }
-template [[host_name("q4_conv")]] kernel decltype(q4_conv<float>) q4_conv<float>;
 
 // x: 32 betas, then 32 alphas. The file stores a = -exp(A_log).
 kernel void q4_decay(device const float *x [[buffer(1)]], device const float *a_file [[buffer(2)]],
@@ -272,12 +255,10 @@ kernel void q4_decay(device const float *x [[buffer(1)]], device const float *a_
 // One SIMD group owns four value columns of one head. Value heads are in the
 // order of the file: head h uses key head h % 16. a: only the state is wanted.
 // b: has a state.
-template <typename T>
-kernel void q4_scan(constant Params &p [[buffer(0)]], device const T *qkv [[buffer(1)]],
+kernel void q4_scan(constant Params &p [[buffer(0)]], device const float *qkv [[buffer(1)]],
                     device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
                     device const packed_float4 *initial [[buffer(4)]],
-                    device packed_float4 *state [[buffer(5)]], device T *out [[buffer(6)]],
-                    device atomic_uint *broken [[buffer(7)]],
+                    device packed_float4 *state [[buffer(5)]], device float *out [[buffer(6)]],
                     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
     uint head = g.y, col = g.x * 4 + sg;
@@ -306,11 +287,10 @@ kernel void q4_scan(constant Params &p [[buffer(0)]], device const T *qkv [[buff
             y += q[i] * s[i];
         }
         y = simd_sum(y);
-        if (lane == 0 && !p.a) for (uint j = 0; j < 4; ++j) keep(out + dst + j, y[j], broken, t);
+        if (lane == 0 && !p.a) for (uint j = 0; j < 4; ++j) out[dst + j] = y[j];
     }
     for (uint i = 0; i < 4; ++i) state[base + i * 32] = packed_float4(s[i]);
 }
-template [[host_name("q4_scan")]] kernel decltype(q4_scan<float>) q4_scan<float>;
 
 // q4_scan for many rows. It gave the same bits on the GPUs tested (M5), which
 // the compiler does not promise. A lane holds 16 key dimensions of
@@ -321,12 +301,10 @@ template [[host_name("q4_scan")]] kernel decltype(q4_scan<float>) q4_scan<float>
 // the next ones while the present ones run, so that no step waits for memory.
 // "qkv" comes from q4_conv_wide: queries and keys are normalized already.
 #define LOOP _Pragma("clang loop unroll(full)")
-template <typename T>
-kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const T *qkv [[buffer(1)]],
+kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *qkv [[buffer(1)]],
                          device const float *decay [[buffer(2)]], device const float *beta [[buffer(3)]],
                          device const float *initial [[buffer(4)]], device float *state [[buffer(5)]],
-                         device T *out [[buffer(6)]], device atomic_uint *broken [[buffer(7)]],
-                         uint2 g [[threadgroup_position_in_grid]],
+                         device float *out [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr uint GROUPS = 4, STEPS = 8, OWN = STEPS / GROUPS;
     threadgroup float ks[STEPS][8][4][4], qs[STEPS][8][4][4], vs[STEPS][32], ds[STEPS], bs[STEPS];
@@ -399,25 +377,21 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const T *qkv [
                 LOOP for (uint i = 0; i < 2; ++i) c[i] = (b1 ? a[i + 2] : a[i]) + simd_shuffle_xor(b1 ? a[i] : a[i + 2], 2);
                 const float e = (b2 ? c[1] : c[0]) + simd_shuffle_xor(b2 ? c[0] : c[1], 4);
                 const uint step = r - 7 + 4 * b0 + 2 * b1 + b2;
-                if (step < n && !p.a) keep(out + ((t0 + step) * 32 + head) * 128 + col, e, broken, t0 + step);
+                if (step < n && !p.a) out[((t0 + step) * 32 + head) * 128 + col] = e;
             }
         }
     }
     for (uint i = 0; i < 4; ++i) for (uint j = 0; j < 4; ++j)
         state[(head * 128 + (seg * 4 + j) * 4 + i) * 128 + col] = s[i][j];
 }
-template [[host_name("q4_scan_wide")]] kernel decltype(q4_scan_wide<float>) q4_scan_wide<float>;
-template [[host_name("q4_scan_wide_half")]] kernel decltype(q4_scan_wide<half>) q4_scan_wide<half>;
 
 // q4_conv for a span that q4_scan_wide reads. Queries and keys are normalized here,
 // once, and not by each of the eight threadgroups that read them. One threadgroup
 // has a row, and a SIMD group 128 columns at a time: one head. The bits are those
 // of q4_scan.
-template <typename T>
-kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const T *x [[buffer(1)]],
+kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                     device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
-                    device float *tails [[buffer(4)]], device T *out [[buffer(5)]],
-                    device atomic_uint *broken [[buffer(6)]],
+                    device float *tails [[buffer(4)]], device float *out [[buffer(5)]],
                     uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
     const int t = int(row);
@@ -429,7 +403,7 @@ kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const T *x [[b
             float sum = 0, v[4];
             LOOP for (int k = 0; k < 4; ++k) {
                 const int r = t - 3 + k;
-                v[k] = r >= 0 ? float(x[r * 12288 + c]) : p.b ? history[c * 4 + 4 + r] : 0.0f;
+                v[k] = r >= 0 ? x[r * 12288 + c] : p.b ? history[c * 4 + 4 + r] : 0.0f;
                 sum += v[k] * w[c * 4 + k];
             }
             y[j] = silu(sum);
@@ -439,20 +413,16 @@ kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const T *x [[b
             const float m = rsqrt(simd_sum(dot(y, y)) + 1e-6f);
             y *= part < 16 ? m * 0.08838834764831845f : m;
         }
-        if (is_same_v<T, half> && !all(abs(y) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
-        *reinterpret_cast<device vec<T, 4> *>(out + row * 8192 + part * 128 + lane * 4) = vec<T, 4>(y);
+        *reinterpret_cast<device float4 *>(out + row * 8192 + part * 128 + lane * 4) = y;
     }
 }
-template [[host_name("q4_conv_wide")]] kernel decltype(q4_conv_wide<float>) q4_conv_wide<float>;
-template [[host_name("q4_conv_wide_half")]] kernel decltype(q4_conv_wide<half>) q4_conv_wide<half>;
 
 // Below every score. The compiler may assume that nothing is infinite, and
 // differences of this stay finite.
 constant float LOWEST = -FLT_MAX / 4;
 
 // a: cut.
-template <typename T>
-kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const T *x [[buffer(1)]], device const T *qkvz [[buffer(2)]],
+kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]], device const float *qkvz [[buffer(2)]],
                          device const float *w [[buffer(3)]], device float *out [[buffer(4)]],
                          device atomic_uint *broken [[buffer(5)]], uint i [[thread_position_in_grid]]) {
     uint row = i / 1024, head = (i / 32) % 32, lane = i % 32;
@@ -460,10 +430,8 @@ kernel void q4_delta_out(constant Params &p [[buffer(0)]], device const T *x [[b
     float4 v = float4(x[src], x[src + 32], x[src + 64], x[src + 96]);
     v *= rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
     for (uint j = 0; j < 4; ++j)
-        put(out, src + j * 32, v[j] * w[lane + j * 32] * logistic(float(qkvz[z + j * 32])), p.a, broken, row);
+        put(out, src + j * 32, v[j] * w[lane + j * 32] * logistic(qkvz[z + j * 32]), p.a, broken, row);
 }
-template [[host_name("q4_delta_out")]] kernel decltype(q4_delta_out<float>) q4_delta_out<float>;
-template [[host_name("q4_delta_out_half")]] kernel decltype(q4_delta_out<half>) q4_delta_out<half>;
 
 // USED in forward.rs.
 constant uint MOST_USED = 64;
@@ -612,36 +580,19 @@ kernel void q4_swiglu_experts(device const float *gate [[buffer(1)]], device con
     out[at] = narrow(silu(gate[at]) * up[at], broken, i.y / 8);
 }
 
-// A thread takes four columns. ROUND: "down" is F32, but the longer windows of this
-// model have it as F16, and a row must not depend on how its prompt was cut.
-template <typename T, typename OUT, bool ROUND>
-kernel void q4_sum(device const T *down [[buffer(1)]], device const float *weights [[buffer(2)]],
+kernel void q4_sum(device const float *down [[buffer(1)]], device const float *weights [[buffer(2)]],
                    device const float *shared [[buffer(3)]], device const float *logits [[buffer(4)]],
-                   device OUT *out [[buffer(5)]], device atomic_uint *broken [[buffer(6)]],
-                   uint2 i [[thread_position_in_grid]]) {
-    const uint at = i.y * 2048 + i.x * 4;
-    float4 sum = logistic(logits[i.y * 257 + 256]) * *reinterpret_cast<device const float4 *>(shared + at);
-    LOOP for (uint r = i.y * 8; r < i.y * 8 + 8; ++r)
-    {
-        const vec<T, 4> v = *reinterpret_cast<device const vec<T, 4> *>(down + r * 2048 + i.x * 4);
-        sum += weights[r] * (ROUND ? float4(half4(v)) : float4(v));
-    }
-    if (is_same_v<OUT, half> && !all(abs(sum) < 65520.0f)) atomic_store_explicit(broken + i.y, 1u, memory_order_relaxed);
-    *reinterpret_cast<device vec<OUT, 4> *>(out + at) = vec<OUT, 4>(sum);
+                   device float *out [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
+    float sum = logistic(logits[i.y * 257 + 256]) * shared[i.y * 2048 + i.x];
+    for (uint r = i.y * 8; r < i.y * 8 + 8; ++r) sum += weights[r] * down[r * 2048 + i.x];
+    out[i.y * 2048 + i.x] = sum;
 }
-template [[host_name("q4_sum")]] kernel decltype(q4_sum<float, float, false>) q4_sum<float, float, false>;
-template [[host_name("q4_sum_to_half")]] kernel decltype(q4_sum<float, half, false>) q4_sum<float, half, false>;
-template [[host_name("q4_sum_round")]] kernel decltype(q4_sum<float, float, true>) q4_sum<float, float, true>;
-template [[host_name("q4_sum_round_to_half")]] kernel decltype(q4_sum<float, half, true>) q4_sum<float, half, true>;
-template [[host_name("q4_sum_half")]] kernel decltype(q4_sum<half, float, false>) q4_sum<half, float, false>;
-template [[host_name("q4_sum_half_to_half")]] kernel decltype(q4_sum<half, half, false>) q4_sum<half, half, false>;
 
 // Per row 25 SIMD groups: 16 query heads, 2 key heads, 2 value heads, the 4
 // index queries, and the raw index key with its phases. a: first row in the
 // banks. b: rows of the open block before this window. c: store the query as
 // BF16, the eight heads of a key head together.
-template <typename T>
-kernel void q4_heads(constant Params &p [[buffer(0)]], device const T *x [[buffer(1)]],
+kernel void q4_heads(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                      device const float *index [[buffer(4)]], device const float *qn [[buffer(5)]],
                      device const float *kn [[buffer(6)]], device const float *in [[buffer(7)]],
                      device const bfloat *phase [[buffer(8)]], device float *query [[buffer(9)]],
@@ -650,14 +601,14 @@ kernel void q4_heads(constant Params &p [[buffer(0)]], device const T *x [[buffe
                      uint t [[threadgroup_position_in_grid]], uint h [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
     float c = float(phase[t * 128 + lane]), s = float(phase[t * 128 + 64 + lane]);
-    device const T *q = x + t * 9216, *k = q + 8192, *v = q + 8704;
+    device const float *q = x + t * 9216, *k = q + 8192, *v = q + 8704;
     if (h < 18 || (h >= 20 && h < 24)) {
         uint n = h < 18 ? 8 : 4;
-        device const T *y = h < 16 ? q + h * 512 : k + (h - 16) * 256;
-        device const float *ix = index + t * 640 + (h - 20) * 128;
+        device const float *y = h < 16 ? q + h * 512
+                              : h < 18 ? k + (h - 16) * 256 : index + t * 640 + (h - 20) * 128;
         device const float *w = h < 16 ? qn : h < 18 ? kn : in;
         float z[8], sum = 0;
-        for (uint i = 0; i < n; ++i) { z[i] = h < 18 ? float(y[i * 32 + lane]) : ix[i * 32 + lane]; sum += z[i] * z[i]; }
+        for (uint i = 0; i < n; ++i) { z[i] = y[i * 32 + lane]; sum += z[i] * z[i]; }
         float inv = rsqrt(simd_sum(sum) / float(n * 32) + 1e-6f);
         for (uint i = 0; i < n; ++i) z[i] *= inv * w[i * 32 + lane];
         float a = z[0] * c - z[1] * s;
@@ -673,7 +624,7 @@ kernel void q4_heads(constant Params &p [[buffer(0)]], device const T *x [[buffe
         }
     } else if (h < 20) {
         for (uint j = (h - 18) * 256 + lane; j < (h - 17) * 256; j += 32)
-            values[ulong(p.a + t) * 512 + j] = bfloat(float(v[j]));
+            values[ulong(p.a + t) * 512 + j] = bfloat(v[j]);
     } else {
         for (uint j = lane; j < 128; j += 32) {
             raw[(p.b + t) * 256 + j] = bfloat(index[t * 640 + 512 + j]);
@@ -681,8 +632,6 @@ kernel void q4_heads(constant Params &p [[buffer(0)]], device const T *x [[buffe
         }
     }
 }
-template [[host_name("q4_heads")]] kernel decltype(q4_heads<float>) q4_heads<float>;
-template [[host_name("q4_heads_half")]] kernel decltype(q4_heads<half>) q4_heads<half>;
 
 // Blocks that this window completes. a: the first one.
 kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [[buffer(1)]],
@@ -1037,10 +986,9 @@ kernel void q4_tiles(constant Params &p [[buffer(0)]], device const uint *picks 
 
 // The same for long windows: one threadgroup answers the eight query heads
 // that share a key head, so a key is loaded once for all of them.
-template <typename T>
 kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float *q [[buffer(1)]],
                            device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
-                           device const uint *blocks [[buffer(4)]], device const T *gate [[buffer(5)]],
+                           device const uint *blocks [[buffer(4)]], device const float *gate [[buffer(5)]],
                            device float *out [[buffer(6)]], threadgroup half *parts [[threadgroup(0)]],
                            uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                            uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
@@ -1094,15 +1042,14 @@ kernel void q4_attend_wide(constant Params &p [[buffer(0)]], device const float 
         for (uint i = 0; i < sgs; ++i) peak = max(peak, heads[i][h].x);
         for (uint i = 0; i < sgs; ++i) total += share[i] = heads[i][h].y * exp(heads[i][h].x - peak);
         uint head = g.x * 8 + h;
-        device const T *z = gate + row * 9216 + head * 512 + 256;
+        device const float *z = gate + row * 9216 + head * 512 + 256;
         for (uint d = lane; d < 256; d += 32) {
             float y = 0;
             for (uint i = 0; i < sgs; ++i) y += float(parts[(i * 8 + h) * 256 + d]) * share[i];
-            out[row * 4096 + head * 256 + d] = y / total * logistic(float(z[d]));
+            out[row * 4096 + head * 256 + d] = y / total * logistic(z[d]);
         }
     }
 }
-template [[host_name("q4_attend_wide")]] kernel decltype(q4_attend_wide<float>) q4_attend_wide<float>;
 
 // N-gram branch: x holds the key (8192) and the value (2048) of a row.
 kernel void q4_ple_gate(device const float *x [[buffer(1)]],

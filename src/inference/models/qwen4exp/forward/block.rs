@@ -301,8 +301,6 @@ pub(super) struct Streams {
     pub pending: Option<Branch>,
     pub held: bool,
     pub steer: Option<usize>,
-    /// Whether the last output of the experts and of the mixer is F16.
-    pub half: [bool; 2],
 }
 
 /// What no index block of a layer is longer than, if its values are small enough
@@ -327,23 +325,12 @@ pub(super) fn blocks(w: &super::load::Bank) -> bool {
 
 impl Streams {
     pub fn new(at: &'static str) -> Self {
-        Self { at, pending: None, held: false, steer: None, half: [false; 2] }
+        Self { at, pending: None, held: false, steer: None }
     }
 
     /// The buffers of the pending branch. A kernel without one reads neither.
     pub fn branch(self) -> (&'static str, &'static str) {
         self.pending.unwrap_or(Branch::Experts).planes()
-    }
-
-    /// What the kernels of long windows are told about the pending and the
-    /// held branch, or about the experts' and the mixer's.
-    pub fn halves(self, steered: bool) -> usize {
-        let [experts, mixer] = self.half.map(usize::from);
-        match self.pending {
-            _ if steered => 4 * experts + 8 * mixer,
-            Some(Branch::Mixer) => 4 * mixer + 8 * experts,
-            _ => 4 * experts + 8 * experts,
-        }
     }
 
     pub fn other(self) -> &'static str {
@@ -402,7 +389,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             if wide { "q4_streams_wide" } else { "q4_streams" },
-            [self.rows, flags, if wide { cut & 3 | x.halves(false) } else { cut }, 0],
+            [self.rows, flags, cut, 0],
             &[
                 (1, &s.b[x.at], 0),
                 (2, &s.b[coeff], 0),
@@ -417,7 +404,7 @@ impl Run<'_, '_, '_> {
             if wide { Size::Groups(self.rows, 1, 256) } else { Size::Groups(4, self.rows, 256) },
         )?;
         if hold {
-            *x = Streams { held: true, half: x.half, ..Streams::new(x.at) };
+            *x = Streams { held: true, ..Streams::new(x.at) };
         } else if x.pending.is_some() {
             *x = Streams::new(to);
         }
@@ -426,7 +413,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// Collapse the streams into "mixed" through one hyper-connection. `cut`:
-    /// for the matrices that read "mixed", and 4 if all of them read F16.
+    /// for the matrices that read "mixed".
     pub fn read(&mut self, w: &Block, keys: [&str; 3], x: &mut Streams, cut: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let mixer = keys == ATTN;
@@ -545,7 +532,7 @@ impl Run<'_, '_, '_> {
     /// `y = x * w` for all rows, from "halves" if the product reads F16.
     fn product(&mut self, w: &super::load::Lin, x: &B, halves: &B, y: &B) -> Result<()> {
         if self.pass.halves(w, self.rows) {
-            self.pass.lin_half(w, halves, y, self.rows, None)
+            self.pass.lin_half(w, halves, y, self.rows)
         } else {
             self.pass.lin(w, x, y, self.rows)
         }
@@ -555,61 +542,29 @@ impl Run<'_, '_, '_> {
         self.product(w, &self.s.b["mixed"], &self.s.b["halves"], y)
     }
 
-    /// `from_mixed` to "wide". Whether it is F16, for the steps that read it.
-    fn to_wide(&mut self, w: &super::load::Lin) -> Result<bool> {
-        let (b, half) = (&self.s.b, self.pass.halves(w, self.rows));
-        if half {
-            self.pass.lin_half(w, &b["halves"], &b["wide"], self.rows, Some(&b["broken"]))?;
-        } else {
-            self.from_mixed(w, &b["wide"])?;
-        }
-        Ok(half)
-    }
-
-    /// The last product of a mixer, to "mixer". Whether it is F16.
-    fn to_mixer(&mut self, w: &super::load::Lin) -> Result<bool> {
-        let b = &self.s.b;
-        let half = self.half_branches() && self.pass.halves(w, self.rows);
-        if half {
-            self.pass.lin_half(w, &b["gated"], &b["mixer"], self.rows, Some(&b["broken"]))?;
-        } else {
-            self.product(w, &b["gated"], &b["gated"], &b["mixer"])?;
-        }
-        Ok(half)
-    }
-
-    /// `Pass::cut` for the matrices that read "mixed", with 4 if nobody needs it
-    /// in F32.
-    fn cut(&self, readers: &[&super::load::Lin]) -> usize {
-        let all = readers.iter().all(|w| self.pass.halves(w, self.rows));
-        self.pass.cut(readers, self.rows) + 4 * usize::from(all)
-    }
-
     pub fn layer(&mut self, w: &Block, layer: usize, x: &mut Streams) -> Result<()> {
         let attention = (layer + 1) % 4 == 0 || layer == LAYERS;
         let readers = if attention { QSA_IN } else { DELTA_IN };
-        self.read(w, ATTN, x, self.cut(&w.all(readers)?))?;
-        x.half[1] = if attention {
-            let half = self.heads(w, layer)?;
-            self.attend(w, layer, half)?
+        self.read(w, ATTN, x, self.pass.cut(&w.all(readers)?, self.rows))?;
+        if attention {
+            self.heads(w, layer)?;
+            self.attend(w, layer)?;
         } else {
-            self.delta(w, layer)?
-        };
+            self.delta(w, layer)?;
+        }
         self.steer_mixer(layer)?;
         x.pending = Some(Branch::Mixer);
-        let cut = self.cut(&w.all(FFN_IN)?);
+        let cut = self.pass.cut(&w.all(FFN_IN)?, self.rows);
         // "halves" holds rounded rows, so nobody may need the exact ones.
         let half = cut & 1 != 0 && self.pass.half_experts(w.experts.as_ref().context("missing Qwen4 experts")?, self.rows)?;
-        let cut = if half { cut | 2 } else { cut & 3 };
-        self.read(w, FFN, x, cut)?;
-        x.half[0] = self.experts(w, half)?;
+        self.read(w, FFN, x, cut | 2 * usize::from(half))?;
+        self.experts(w, half)?;
         self.steer_experts(layer)?;
         x.pending = Some(Branch::Experts);
         self.steer_streams(layer, x)
     }
 
-    /// Whether "mixer" is F16.
-    fn delta(&mut self, w: &Block, layer: usize) -> Result<bool> {
+    fn delta(&mut self, w: &Block, layer: usize) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let index = layer - layer / 4;
         let small = rows <= SMALL;
@@ -619,9 +574,7 @@ impl Run<'_, '_, '_> {
         } else {
             (&s.b["conv"], &s.b["decay"], &s.b["beta"])
         };
-        // "wide", "conv" and "core" are F16 in a long window.
-        let half = self.to_wide(w.get("attn_qkv_gate.weight")?)?;
-        let at = |start: usize, width: usize| start * if half { width / 2 } else { width };
+        self.from_mixed(w.get("attn_qkv_gate.weight")?, &s.b["wide"])?;
         self.from_mixed(w.get("ssm_beta_alpha.weight")?, &s.b["rates"])?;
         self.pass.barrier();
         // Nothing of one row can be rejected, so it needs no "scans".
@@ -650,27 +603,21 @@ impl Run<'_, '_, '_> {
                 )?;
             }
             self.pass.barrier();
-            self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows)?;
-            return Ok(false);
+            return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows);
         }
         for span in self.spans {
             let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
-            let (tails, tail) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
-            let wide = self.wide();
+            let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
+            let wide = self.wide(span.rows);
             self.pass.run(
-                match (wide, half) {
-                    (_, true) => "q4_conv_wide_half",
-                    (true, false) => "q4_conv_wide",
-                    (false, false) => "q4_conv",
-                },
+                if wide { "q4_conv_wide" } else { "q4_conv" },
                 [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
                 &[
-                    (1, &s.b["wide"], at(span.start, 12288)),
+                    (1, &s.b["wide"], span.start * 12288),
                     (2, &w.get("ssm_conv1d.weight")?.data, 0),
                     (3, history, 0),
-                    (4, tails, tail),
-                    (5, qkv, at(span.start, 8192)),
-                    (6, &s.b["broken"], span.start),
+                    (4, tails, at),
+                    (5, qkv, span.start * 8192),
                 ],
                 if wide { Size::Groups(span.rows, 1, 256) } else { Size::Threads(8192, span.rows, 256) },
             )?;
@@ -689,11 +636,11 @@ impl Run<'_, '_, '_> {
         )?;
         self.pass.barrier();
         for span in self.spans {
-            self.scan(layer, *span, [qkv, decay, beta], span.rows, [false, half])?;
+            self.scan(layer, *span, [qkv, decay, beta], span.rows, false)?;
         }
         self.pass.barrier();
         self.pass.run(
-            if half { "q4_delta_out_half" } else { "q4_delta_out" },
+            "q4_delta_out",
             [rows, self.pass.cut(&[w.get("ssm_out.weight")?], rows), 0, 0],
             &[
                 (1, &s.b["core"], 0),
@@ -705,7 +652,7 @@ impl Run<'_, '_, '_> {
             Size::Threads(rows * 1024, 1, 32),
         )?;
         self.pass.barrier();
-        self.to_mixer(w.get("ssm_out.weight")?)
+        self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
     }
 
     /// Where the convolution tail after `row` of a span is.
@@ -717,11 +664,10 @@ impl Run<'_, '_, '_> {
         }
     }
 
-    /// Whether the kernels for long windows run, for every span of the window:
-    /// a short one shares its planes, and they may be F16. Written for the GPUs
-    /// that have matrix units; no other was measured.
-    fn wide(&self) -> bool {
-        self.pass.tensor() && self.rows > SMALL
+    /// Whether "q4_conv_wide" and "q4_scan_wide" read so many rows of a span.
+    /// Written for the GPUs that have matrix units; no other was measured.
+    fn wide(&self, rows: usize) -> bool {
+        self.pass.tensor() && rows > SMALL
     }
 
     fn scan(
@@ -730,26 +676,21 @@ impl Run<'_, '_, '_> {
         span: Span,
         [qkv, decay, beta]: [&B; 3],
         rows: usize,
-        [again, half]: [bool; 2],
+        again: bool,
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
         let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
-        let at = |width: usize| span.start * if half { width / 2 } else { width };
+        let wide = self.wide(rows);
         self.pass.run(
-            match (self.wide(), half) {
-                (_, true) => "q4_scan_wide_half",
-                (true, false) => "q4_scan_wide",
-                (false, false) => "q4_scan",
-            },
+            if wide { "q4_scan_wide" } else { "q4_scan" },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
             &[
-                (1, qkv, at(8192)),
+                (1, qkv, span.start * 8192),
                 (2, decay, span.start * 32),
                 (3, beta, span.start * 32),
                 (4, initial, 0),
                 (5, state, 0),
-                (6, &self.s.b["core"], at(4096)),
-                (7, &self.s.b["broken"], span.start),
+                (6, &self.s.b["core"], span.start * 4096),
             ],
             Size::Groups(8, 32, 128),
         )
@@ -759,28 +700,28 @@ impl Run<'_, '_, '_> {
     pub fn rewind(&mut self, span: Span, rows: usize) -> Result<()> {
         for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
             let scan = &self.s.scans[layer - layer / 4];
-            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, [true, false])?;
+            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, true)?;
         }
         Ok(())
     }
 
     /// Project "mixed" to heads. Keys, values and completed index pools go
-    /// to their final place, past the rows that the cache holds. Returns whether
-    /// "wide" is F16.
-    pub fn heads(&mut self, w: &Block, layer: usize) -> Result<bool> {
+    /// to their final place, past the rows that the cache holds.
+    pub fn heads(&mut self, w: &Block, layer: usize) -> Result<()> {
         let s = self.s;
-        let half = self.to_wide(w.get("heads")?)?;
+        self.from_mixed(w.get("heads")?, &s.b["wide"])?;
         self.from_mixed(w.get("index")?, &s.b["index"])?;
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
-        let tiled = usize::from(self.wide());
+        let tensor = self.pass.tensor();
         for span in self.spans {
             let cache = self.caches[span.lane];
+            let tiled = usize::from(tensor && span.rows > SMALL);
             self.pass.run(
-                if half { "q4_heads_half" } else { "q4_heads" },
+                "q4_heads",
                 [span.rows, span.prefix, span.prefix - span.block, tiled],
                 &[
-                    (1, &s.b["wide"], span.start * if half { 4608 } else { 9216 }),
+                    (1, &s.b["wide"], span.start * 9216),
                     (4, &s.b["index"], span.start * 640),
                     (5, &w.get("attn_q_norm.weight")?.data, 0),
                     (6, &w.get("attn_k_norm.weight")?.data, 0),
@@ -813,11 +754,10 @@ impl Run<'_, '_, '_> {
             }
         }
         self.pass.barrier();
-        Ok(half)
+        Ok(())
     }
 
-    /// `half`: "wide", which has the gates, is F16. Returns whether "mixer" is.
-    fn attend(&mut self, w: &Block, layer: usize, half: bool) -> Result<bool> {
+    fn attend(&mut self, w: &Block, layer: usize) -> Result<()> {
         let s = self.s;
         for span in self.spans {
             let end = span.prefix + span.rows;
@@ -887,12 +827,11 @@ impl Run<'_, '_, '_> {
         // Where the rows of a span start in "gated", in F32 numbers: the product
         // reads all rows of the window as one block, which is half as long in F16.
         let gated = |span: &Span| span.start * if cut & 2 != 0 { 2048 } else { 4096 };
-        let gates = |span: &Span| span.start * if half { 4608 } else { 9216 };
         let mut parts = Vec::new();
         for span in self.spans {
             let cache = self.caches[span.lane];
             let selected = usize::from(span.prefix + span.rows > ALL);
-            if self.wide() {
+            if self.pass.tensor() && span.rows > SMALL {
                 let tiles = span.rows.div_ceil(4);
                 self.pass.run(
                     "q4_tiles",
@@ -902,14 +841,14 @@ impl Run<'_, '_, '_> {
                 )?;
                 self.pass.barrier();
                 self.pass.run(
-                    if half { "q4_attend_half_tensor" } else { "q4_attend_tensor" },
+                    "q4_attend_tensor",
                     [span.rows, span.prefix, cut, 0],
                     &[
                         (1, &s.b["query"], span.start * 4096),
                         (2, cache.plane(Component::Keys(layer))?, 0),
                         (3, cache.plane(Component::Values(layer))?, 0),
                         (4, &s.b["tiles"], (span.start / 4 + span.lane) * TILE),
-                        (5, &s.b["wide"], gates(span)),
+                        (5, &s.b["wide"], span.start * 9216),
                         (6, &s.b["gated"], gated(span)),
                         (7, &s.b["broken"], span.start),
                     ],
@@ -955,7 +894,7 @@ impl Run<'_, '_, '_> {
                     (2, keys, 0),
                     (3, values, 0),
                     (4, &s.b["picks"], span.start * 512),
-                    (5, &s.b["wide"], gates(span)),
+                    (5, &s.b["wide"], span.start * 9216),
                     (6, &s.b["gated"], gated(span)),
                     (7, &s.b["broken"], span.start),
                 ],
@@ -980,11 +919,11 @@ impl Run<'_, '_, '_> {
             )?;
         }
         self.pass.barrier();
-        self.to_mixer(output)
+        self.product(output, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
     }
 
-    /// `half`: the experts read F16 rows. Returns whether "branch" is F16.
-    fn experts(&mut self, w: &Block, half: bool) -> Result<bool> {
+    /// `half`: the experts read F16 rows.
+    fn experts(&mut self, w: &Block, half: bool) -> Result<()> {
         let (s, rows) = (self.s, self.rows);
         let b = |name: &str| &s.b[name];
         let [gate, up, down] = w.experts.as_ref().context("missing Qwen4 experts")?;
@@ -1046,9 +985,6 @@ impl Run<'_, '_, '_> {
             _ => None,
         };
         let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
-        let round = !tiles && self.pass.rounds_experts([gate, up, down], rows);
-        // Later groups read "branch" again.
-        let to_half = self.half_branches() && w.used <= SLOTS;
         for group in 0..w.used.div_ceil(SLOTS) {
             let (at, n) = (group * rows * SLOTS, rows * SLOTS);
             let [ids, weights] = [b("ids"), b("weights")].map(|p| p.slice_view(4 * at as u64, n));
@@ -1121,7 +1057,7 @@ impl Run<'_, '_, '_> {
                 continue;
             }
             if tiles {
-                self.pass.down_tiles(down, [halves, b("routed"), flags], rows)?;
+                self.pass.down_tiles(down, halves, b("routed"), rows)?;
             } else if half {
                 self.pass.experts_half(&[(down, b("routed"))], halves, &ids, rows, [true; 2])?;
             } else {
@@ -1129,14 +1065,7 @@ impl Run<'_, '_, '_> {
             }
             self.pass.barrier();
             self.pass.run(
-                match (tiles, round, to_half) {
-                    (true, _, true) => "q4_sum_half_to_half",
-                    (true, _, false) => "q4_sum_half",
-                    (_, true, true) => "q4_sum_round_to_half",
-                    (_, true, false) => "q4_sum_round",
-                    (_, _, true) => "q4_sum_to_half",
-                    _ => "q4_sum",
-                },
+                "q4_sum",
                 [rows, 0, 0, 0],
                 &[
                     (1, b("routed"), 0),
@@ -1144,12 +1073,11 @@ impl Run<'_, '_, '_> {
                     (3, shared, 0),
                     (4, open, 0),
                     (5, b("branch"), 0),
-                    (6, b("broken"), 0),
                 ],
-                Size::Threads(512, rows, 128),
+                Size::Threads(2048, rows, 256),
             )?;
         }
-        Ok(to_half)
+        Ok(())
     }
 
     /// Add the n-gram rows in "ngram" to the settled streams.
