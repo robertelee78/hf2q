@@ -5,7 +5,7 @@ mod artifact;
 mod g6;
 mod generate;
 mod policy;
-pub(in crate::serve::api) use policy::RoundCost;
+pub(in crate::serve::api) use policy::{RoundCost, SharedCost};
 mod routes;
 pub(super) mod vision;
 mod vision_admission;

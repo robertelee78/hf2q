@@ -535,7 +535,7 @@ impl Flash1017 {
         }
         let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
         let hashes = &self.hashes[..offset];
-        // A short prompt alone: the layers before the second table need only
+        // One prompt alone: the layers before the second table need only
         // the first, so the GPU computes them while storage reads the other.
         let mut staged = match (extra.engram.layers(), self.served.as_ref()) {
             (&[1, later], Some(served))
@@ -543,7 +543,7 @@ impl Flash1017 {
                     && !primed
                     && lanes[0].image.is_none()
                     && matches!(lanes[0].step, Step::Last | Step::Replay)
-                    && (32..=2048).contains(&total)
+                    && (32..=8192).contains(&total)
                     && (2..served.split).contains(&(later as usize))
                     && matches!(self.shape, DeepSeek41Shape::Main)
                     && mlx_native::tuned_m5(&device.name())
@@ -582,7 +582,7 @@ impl Flash1017 {
             .begin()
             .map(crate::inference::native_observation::session)?;
         let mut states: [Option<MlxBuffer>; MAX_SLOTS] = [const { None }; MAX_SLOTS];
-        let mut first = None;
+        let mut first = Vec::new();
         let mut prefix = None;
         let mut split_tails = None;
         // Outlive all command drains, including on a late read error.
@@ -720,10 +720,10 @@ impl Flash1017 {
             };
             // Encode both Engram layers during the read. Their uploads must
             // be filled before submitting any command that consumes them.
-            let late = pending.is_some()
-                && (count > 1 || verifier.is_some())
-                && extra.engram.layers().len() == 2;
-            let submit_verify = late && verifier.is_some() && extra.engram.layers() == [1, 14];
+            // One verifier joins the read after layer zero instead: its rows
+            // are mostly in memory, and the GPU needs work sooner than that.
+            let checks = pending.is_some() && verifier.is_some();
+            let late = pending.is_some() && count > 1 && extra.engram.layers().len() == 2;
             let mut mids = [const { None }; MAX_SLOTS];
             let sweep_layers = if sweep {
                 for lane in &lanes {
@@ -745,7 +745,7 @@ impl Flash1017 {
                         let (rows, next) = read.wait_then(ids, |rows| upload(0, rows))?;
                         (table, pending) = (Some(rows), Some(next));
                     } else if layer == *later {
-                        first = prefix.take();
+                        first.extend(prefix.take());
                         prefix = graph.submit_layer_prefix()?;
                         table = Some(upload(1, pending.take().expect("second table").wait()?)?);
                     }
@@ -844,16 +844,9 @@ impl Flash1017 {
                     if !late && !primed && staged.is_none() {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
-                } else if submit_verify && layer == 14 {
-                    // Both bindings now exist. Run layers 1..=14 while the
-                    // host encodes the rest of this one verifier on the same queue.
-                    let rows = join_rows(pending.take().expect("verifier read"), true)?;
-                    let lane = &lanes[0];
-                    bindings[lane.order].fill(&rows[lane.selected.clone()], width)?;
-                    first = prefix.take();
-                    prefix = graph.submit_layer_prefix()?;
-                } else if decode && layer + 1 == DECODE_PREFIX_LAYERS {
+                } else if (decode || checks) && decode_cut(layer + 1) {
                     debug_assert!(pending.is_none());
+                    first.extend(prefix.take());
                     prefix = graph.submit_layer_prefix()?;
                 }
             }

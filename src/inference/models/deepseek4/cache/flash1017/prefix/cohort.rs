@@ -11,6 +11,7 @@ use anyhow::{ensure, Context, Result};
 use crate::inference::vision::PromptPictures;
 
 use super::resume::{copy_point, Conversations, Slot};
+use super::super::storage::cut::MIN_ROWS;
 use super::{
     disk, next_chunk, recovery_split, EncodeOptions, Flash1017, Key, MlxBuffer, PrefixSession,
     PrefixSource, Snapshot, Turn,
@@ -71,6 +72,8 @@ pub(crate) struct Pending {
     key: Key,
     cursor: usize,
     split: usize,
+    /// The last token may be read with the rows before it.
+    whole: bool,
     served_lane_rows: Option<usize>,
     end: usize,
     recovery: Option<Snapshot>,
@@ -78,7 +81,9 @@ pub(crate) struct Pending {
 
 impl Pending {
     fn boundary(&self) -> usize {
-        if self.cursor < self.split {
+        // A separate forward for the last token costs as much as writing one.
+        // Enough rows before it leave its restore point behind all the same.
+        if self.cursor < self.split && !(self.whole && self.end - self.cursor >= MIN_ROWS) {
             self.split
         } else {
             self.end
@@ -278,6 +283,7 @@ impl Cohort {
             key,
             cursor: cached_tokens,
             split,
+            whole: served && pictures.is_empty(),
             served_lane_rows: served.then(|| self.max_rows / self.kept.slots.len()),
             end: input.len(),
             recovery,

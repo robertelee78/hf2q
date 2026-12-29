@@ -1,5 +1,4 @@
-//! Request-local DSpark state for a cooperative worker. Neighbours and their
-//! prefill times must never influence the width of another client's verifier.
+//! Request-local DSpark state for a cooperative worker.
 use super::super::super::policy::{solo, Policy, RoundCost};
 use super::*;
 use std::time::Duration;
@@ -26,7 +25,17 @@ impl Block {
 pub(in crate::serve::api) struct JointSpec {
     policy: Policy,
     rounds: Rounds,
+    odds: [f32; 5],
+    /// What drafting beside other agents was worth lately, in tokens a round.
+    worth: f32,
+    /// Rounds left without the drafter, and how many the last pause had.
+    rest: u8,
+    pause: u8,
 }
+
+/// After a pause the text may have become easier to guess. Each fruitless
+/// look makes the next pause longer.
+const PAUSE: std::ops::RangeInclusive<u8> = 8..=32;
 
 impl JointSpec {
     /// Wall time of the shared steps this request decoded in. For the log
@@ -45,6 +54,7 @@ impl JointSpec {
         decode: &Decode,
         context: usize,
         lookup: bool,
+        shared: bool,
     ) -> Result<Block> {
         let mut block = Block::default();
         block.ids[0] = token;
@@ -64,9 +74,32 @@ impl JointSpec {
                 return Ok(block);
             }
         }
+        if shared && self.rest > 0 {
+            self.rest -= 1;
+            return Ok(block);
+        }
         block.predicted = true;
         block.depth = depth;
         Ok(block)
+    }
+
+    /// The chance of each guess that this request may still use.
+    pub(in crate::serve::api) fn odds(&self, block: &Block) -> Option<[f32; 5]> {
+        let mut odds = self.odds;
+        odds[block.depth..].fill(0.);
+        block.predicted.then_some(odds)
+    }
+
+    /// This request's part of a round that several agents share.
+    pub(in crate::serve::api) fn share(&mut self, block: &mut Block, (depth, worth): (usize, f32)) {
+        block.depth = depth;
+        self.worth = (0.7 * self.worth + 0.3 * worth).max(-0.2);
+        if self.worth < 0. {
+            self.pause = (2 * self.pause).clamp(*PAUSE.start(), *PAUSE.end());
+            self.rest = self.pause;
+        } else {
+            self.pause = 0;
+        }
     }
 
     pub(in crate::serve::api) fn apply_prediction(
@@ -89,7 +122,7 @@ impl JointSpec {
             let confidence = confidence.as_logical_slice::<f32>()?;
             ensure!(confidence.len() == k, "DSpark confidence block changed");
             let confidence = &confidence[..block.depth];
-            block.depth = self.policy.choose(confidence);
+            self.odds = self.policy.odds(confidence);
             if let Some(cost) = alone {
                 block.depth = solo(confidence, leads, cost);
             }

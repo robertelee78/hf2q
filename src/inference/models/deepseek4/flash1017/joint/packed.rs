@@ -36,7 +36,7 @@ impl<'a> Encode<'a, '_> {
         prefetch: EngramPrefetch<'_>,
         width: usize,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
-        first: &mut Option<mlx_native::CommandEncoder>,
+        first: &mut Vec<mlx_native::CommandEncoder>,
         prefix: &mut Option<mlx_native::CommandEncoder>,
         scratch: &mut MlxBufferPool,
         bank: Option<&draft::PackedTaps>,
@@ -68,11 +68,12 @@ impl<'a> Encode<'a, '_> {
             if let Some(read) = pending.take() {
                 // The GPU computes layer zero while storage reads.
                 if super::super::super::submission::retained_reference_pipeline_enabled() {
-                    *first = self.submit_layer_prefix()?;
+                    first.extend(self.submit_layer_prefix()?);
                 }
                 selected = read.wait()?;
             }
-            if layer + 1 == DECODE_PREFIX_LAYERS {
+            if decode_cut(layer + 1) {
+                first.extend(prefix.take());
                 *prefix = self.submit_layer_prefix()?;
             }
         }
