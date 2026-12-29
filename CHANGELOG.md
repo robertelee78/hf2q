@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known gaps
 
+- Qwen4 answers a short question, and a follow-up to a long prompt, up to 0.04 seconds later than mlx-serve: after 0.10 against 0.06 seconds, and 0.08 against 0.04, on an M5 Max.
 - With one agent on an M5 Ultra, Flash-1214 is faster than mlx-serve in most of our recorded omp sessions, not in all: four of them together end 4.5% sooner, a fifth ends 4% later. It depends on how well the text can be guessed.
 - The first text of a new prompt of 61,000 tokens comes 4% later than with mlx-serve for one agent with Flash-1214 on an M5 Ultra: after 13.3 seconds against 12.8.
 - Flash-1214 on an M5 Ultra without drafting is level with mlx-serve for one agent, not faster: 17.6 against 17.5 milliseconds per token. When four agents write while others read prompts, each token takes longer than with mlx-serve, because hf2q reads new prompts in between; nobody waits long, and the whole session ends about 18% sooner ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
