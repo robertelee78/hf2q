@@ -422,7 +422,10 @@ fn admit(
                 Ok((mut decision, reservation)) => {
                     decision.reduced = wanted
                         .filter(|(shape, _)| *shape != (context, slots))
-                        .map(|(_, reason)| reason);
+                        .map(|(_, reason)| match quick {
+                            true => reason.replace(": that needs", ": that needs, with fast long prompts,"),
+                            false => reason,
+                        });
                     // The start message is from an earlier look at the memory.
                     if pool.is_some() && several && !parts {
                         tracing::warn!(
