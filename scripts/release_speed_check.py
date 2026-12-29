@@ -58,7 +58,7 @@ def measure(model):
     a = ask(model, long, 300)
     b = ask(model, long + [dict(role='assistant', content=a['text']), user('Which part of it would you test first, and why?')], 300)
     with ThreadPoolExecutor(4) as pool:
-        four = list(pool.map(lambda i: ask(model, [user(f'Agent {i}.\n{TEXT[200_000 + i * 60_000:][:40_000]}\n\nExplain this code in detail.')], 300), range(4)))
+        four = list(pool.map(lambda i: ask(model, [user(f'Agent {i}.\n{TEXT[200_000 + i * 170_000:][:140_000]}\n\nExplain this code in detail.')], 300), range(4)))
     start, last = min(x['start'] for x in four), max(x['first'] for x in four)
     print(f"    long prompt: {a['prompt']} tokens", flush=True)
     return [chat['first'] - chat['start'], rate(chat), a['first'] - a['start'], rate(a), b['first'] - b['start'],
