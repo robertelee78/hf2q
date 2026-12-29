@@ -171,7 +171,9 @@ impl Prepared {
         let slots = [vec![want.slots], slots].concat();
         let mut modes = Vec::new();
         if self.routes.speculation.value {
-            let small = self.draft.as_ref().is_some_and(|draft| draft.busiest.is_some());
+            // Only the served graph runs a drafter with fewer experts.
+            let small = self.routes.execution.value == Execution::Served
+                && self.draft.as_ref().is_some_and(|draft| draft.busiest.is_some());
             for stored_dense in [false, true] {
                 modes.push((Some(Experts::All), stored_dense));
                 if small {

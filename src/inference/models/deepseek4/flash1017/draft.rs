@@ -314,6 +314,7 @@ impl Draft {
         let mut graph = Encode {
             session: target.session,
             split_router: false,
+            tables: None,
             registry: target.registry,
             device: target.device,
             cfg: target.cfg,
@@ -633,6 +634,7 @@ fn submit(
     let mut graph = Encode {
         session: &mut session,
         split_router: false,
+        tables: None,
         registry,
         device,
         cfg: &model.cfg,

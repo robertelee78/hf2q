@@ -68,6 +68,7 @@ impl Draft {
                 let mut graph = Encode {
                     session: &mut session,
                     split_router: false,
+                    tables: None,
                     registry,
                     device,
                     cfg: &model.cfg,

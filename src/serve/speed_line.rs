@@ -68,7 +68,7 @@ pub(super) fn flash1214(routes: &[RouteAudit]) -> String {
         "kv-budget" => "--kv-cache-budget is too small for it",
         "pool-budget" => "HF2Q_POOL_BUDGET_BYTES is too small for it",
         "memory-capacity" => {
-            "it does not fit in memory; a smaller quantization makes room, or a smaller --ctx or --max-slots if you set them"
+            return "one token at a time; fewer --max-slots, a shorter --ctx or a smaller quantization makes room for drafting, which writes faster".to_owned();
         }
         other => other,
     };

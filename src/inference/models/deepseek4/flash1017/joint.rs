@@ -9,6 +9,7 @@ mod tails;
 mod verify;
 
 use super::super::cache::flash1017::PendingAppend;
+use super::super::residency::for_rows;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
@@ -85,6 +86,10 @@ impl<'a> Encode<'a, '_> {
         self.floor = None;
         self.start = lane.start;
         self.rows = lane.tokens.len();
+        if let Some((stored, restored)) = self.tables {
+            // A writing agent beside a long prompt keeps the stored form.
+            self.weights = GraphWeights::Target(for_rows(stored, restored, self.rows));
+        }
         self.rotary = phases[lane.order].as_ref().expect("prepared lane");
     }
 }
@@ -604,7 +609,8 @@ impl Flash1017 {
                 registry,
                 device,
                 cfg,
-                weights: GraphWeights::Target(crate::inference::models::deepseek4::residency::for_rows(&self.weights, &self.restored, lanes[0].tokens.len())),
+                weights: GraphWeights::Target(for_rows(&self.weights, &self.restored, lanes[0].tokens.len())),
+                tables: Some((&self.weights, &self.restored)),
                 served: self.served.as_ref(),
                 floor: None,
                 shape: self.shape,

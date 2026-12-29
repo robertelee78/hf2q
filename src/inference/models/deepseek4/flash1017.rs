@@ -156,6 +156,8 @@ struct Encode<'a, 'g> {
     device: &'a MlxDevice,
     cfg: &'a Deepseek4Config,
     weights: GraphWeights<'a>,
+    /// The target's stored and restored weights, chosen anew for each lane.
+    tables: Option<(&'a Deepseek4Weights, &'a Option<Deepseek4Weights>)>,
     served: Option<&'a Served>,
     split_router: bool,
     floor: Option<usize>,
@@ -634,6 +636,7 @@ impl Flash1017 {
         let mut graph = Encode {
             session: &mut session,
             split_router: false,
+            tables: None,
             registry,
             device,
             cfg,

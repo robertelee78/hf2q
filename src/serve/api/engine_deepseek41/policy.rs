@@ -91,7 +91,7 @@ impl RoundCost {
         std::array::from_fn(|x| {
             let [count, ms] = self.seen[x];
             const LINE: f32 = 4.;
-            (ms + LINE * (base + slope * x as f32)) / (count + LINE)
+            ((ms + LINE * (base + slope * x as f32)) / (count + LINE)).max(1.)
         })
     }
 }

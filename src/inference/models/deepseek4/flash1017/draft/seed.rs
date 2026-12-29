@@ -64,6 +64,7 @@ impl PackedTaps {
         let mut graph = Encode {
             session: target.session,
             split_router: false,
+            tables: None,
             registry: target.registry,
             device: target.device,
             cfg: target.cfg,
@@ -220,6 +221,7 @@ impl Seed {
         let mut graph = Encode {
             session: target.session,
             split_router: false,
+            tables: None,
             registry: target.registry,
             device: target.device,
             cfg: target.cfg,
