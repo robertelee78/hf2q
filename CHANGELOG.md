@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - DeepSeek V4.1 Flash-1214 drafts by default on an M5 Max with 128 GB. A chat writes 41 tokens per second instead of 34, requests from omp 50 to 52 instead of 33, and a new prompt of 61,000 tokens is answered after 45 to 49 seconds instead of 61. The README has a guide for these Macs.
 - Qwen4-35B-A3B reads long new prompts faster: on an M5 Max with 128 GB the first text of a 42,300-token prompt comes after 7.7 seconds instead of 8.4. This takes up to 3 GB more memory; if that is not free, hf2q goes without it.
+- Flash-1214 starts to answer follow-ups sooner. On an M5 Ultra, 20 follow-ups from recorded omp sessions start after 0.44 seconds on average, against 0.52 with mlx-serve 26.12.6. The last token of a prompt no longer needs a pass of its own, and short prompts use faster GPU programs. All 24 requests of those sessions, one after another and with drafting, take 152 seconds against 159. The two programs read different files of the model and write answers of different length.
+- Several agents that write with Flash-1214 share drafting by what it costs all of them. hf2q learns that cost on your Mac, and stops drafting for an agent while it does not pay.
 - The ready screen shows what you get: whether hf2q drafts, how long a conversation can be, and how many run at once.
 
 ### Fixed
@@ -22,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known gaps
 
-- Flash-1214 on an M5 Ultra is not yet faster than mlx-serve 26.12.6 in every row. With one agent, a token takes 3 to 6% more time with waiting, and follow-ups start about 0.05 seconds later. When four agents write at the same moment, each token takes about 3% longer; their whole session still ends 15 to 17% sooner. The two programs read different files of the model. This is the first job of v0.1.42 ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
+- Flash-1214 on an M5 Ultra without drafting is level with mlx-serve for one agent, not faster: 17.6 against 17.5 milliseconds per token. When four agents write while others read prompts, each token takes longer than with mlx-serve, because hf2q reads new prompts in between; nobody waits long, and the whole session ends about 18% sooner ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
 
 ## [0.1.40]
 

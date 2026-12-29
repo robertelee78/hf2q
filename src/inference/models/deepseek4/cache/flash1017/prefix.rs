@@ -200,7 +200,8 @@ impl Turn {
             Some(turn) => (turn.kept, Some(turn.prompt)),
             None => (Vec::new(), None),
         };
-        let recovery = match recovery {
+        let (end, before) = cache.snapshot_pair()?;
+        let recovery = match recovery.or(before) {
             Some(recovery) => {
                 if let Some(prompt) = prompt {
                     Self::keep(&mut kept, prompt);
@@ -213,7 +214,7 @@ impl Turn {
         *prior = Some(Self {
             key,
             restore_only: false,
-            prompt: cache.snapshot()?,
+            prompt: end,
             recovery,
             kept,
         });

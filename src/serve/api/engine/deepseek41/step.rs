@@ -174,6 +174,10 @@ impl Worker {
         }
         let alone = self.adaptive
             && self.slots.iter().flatten().filter(|s| s.token.is_some()).count() == 1;
+        let writers = (0..self.slots.len())
+            .filter(|&i| included[i] && self.slots[i].as_ref().is_some_and(|s| s.token.is_some()))
+            .count();
+        let shared = self.adaptive && !alone;
         let mut blocks = [Block::default(); 4];
         let mut dice = [None; 4];
         let mut sizes = [0; 4];
@@ -204,6 +208,7 @@ impl Worker {
                     &slot.decode,
                     self.context,
                     lookup,
+                    shared,
                 )?;
                 dice[idx] = slot.decode.dice(&slot.params);
                 if alone {
@@ -234,6 +239,17 @@ impl Worker {
                             alone.then_some(&self.round_cost),
                             self.adaptive,
                         )?;
+                    }
+                }
+            }
+            if shared && drafted {
+                let free = blocks.iter().filter(|b| b.seed().is_none()).map(|b| b.inputs().len() - 1);
+                let free = free.sum();
+                let odds = std::array::from_fn(|i| self.slots.get(i)?.as_ref()?.spec.odds(&blocks[i]));
+                let parts = self.shared_cost.share(writers, free, &odds);
+                for (i, slot) in self.slots.iter_mut().enumerate() {
+                    if let (Some(slot), Some(_)) = (slot, odds[i]) {
+                        slot.spec.share(&mut blocks[i], parts[i]);
                     }
                 }
             }
@@ -356,6 +372,15 @@ impl Worker {
             self.owed = usize::from(self.read >= choice::PAUSE);
         }
         let verify_time = start.elapsed();
+        if shared && writers == count && writers > 0 {
+            self.shared_cost.observe(
+                writers,
+                blocks.iter().filter(|b| b.seed().is_some()).count(),
+                sizes.iter().sum::<usize>() - writers,
+                draft_time,
+                verify_time,
+            );
+        }
         if alone && drafted && count == 1 {
             self.round_cost.observe(sizes[indices[0]] - 1, draft_time + verify_time);
         }

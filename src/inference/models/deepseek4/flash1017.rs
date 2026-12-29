@@ -57,8 +57,11 @@ use served::Served;
 use std::sync::Arc;
 
 const SPAN: usize = 256;
-// Three layers cover the host time to encode the rest of a decode tick.
-const DECODE_PREFIX_LAYERS: usize = 3;
+/// Whether a decode tick sends its layers so far after this many. The host
+/// encodes the next ones meanwhile, and the GPU must not run out before that.
+fn decode_cut(layers: usize) -> bool {
+    matches!(layers, 2 | 5 | 12)
+}
 
 // The most rows one writing graph holds: a lane checks at most its pending
 // token and five guesses, and lanes share a graph only up to this many rows.
@@ -650,7 +653,7 @@ impl Flash1017 {
             rotary: &rotary,
         };
         let mut prefix = None;
-        let mut first = None;
+        let mut first = Vec::new();
         let encoded = (|| {
             graph.prepare_phases(&rotary, start)?;
             // Plain committed tokens and text chunks overwrite every ID,
@@ -769,12 +772,15 @@ fn finish_layers(
     Ok(())
 }
 
-fn drain_prefix(prefix: Option<mlx_native::CommandEncoder>) -> Result<()> {
-    if let Some(first) = prefix {
-        first.wait_until_completed()?;
-        first.accumulate_gpu_busy();
+fn drain_prefix(prefix: impl IntoIterator<Item = mlx_native::CommandEncoder>) -> Result<()> {
+    let mut result = Ok(());
+    for command in prefix {
+        match command.wait_until_completed() {
+            Ok(()) => command.accumulate_gpu_busy(),
+            Err(error) => result = result.and(Err(error.into())),
+        }
     }
-    Ok(())
+    result
 }
 
 impl<'a> Encode<'a, '_> {
@@ -919,7 +925,7 @@ impl<'a> Encode<'a, '_> {
         pass: &mut Forward<'_>,
         mut state: MlxBuffer,
         gather: Gather<'_>,
-        first: &mut Option<mlx_native::CommandEncoder>,
+        first: &mut Vec<mlx_native::CommandEncoder>,
         width: usize,
         flash: bool,
         glp: Option<steering::Hook<'_>>,
@@ -951,7 +957,6 @@ impl<'a> Encode<'a, '_> {
             && matches!(step, Step::All | Step::Last)
             && taps.is_none()
             && self.fuse_singleton_hc();
-        let prefix_layers = if prompt { 1 } else { DECODE_PREFIX_LAYERS };
         // HC expansion already rounds to BF16. Keep that representation
         // between layers only when the initial embedding is exact too.
         // A steered layer leaves its coefficients beside it.
@@ -1011,7 +1016,7 @@ impl<'a> Encode<'a, '_> {
             if lead {
                 *prefix = command;
             } else {
-                *first = command;
+                first.extend(command);
             }
         }
         let mut start_layer = usize::from(early);
@@ -1081,7 +1086,8 @@ impl<'a> Encode<'a, '_> {
                 cropped.as_ref().or(text_mask),
                 fuse,
             )?;
-            if overlap && layer + 1 == prefix_layers {
+            if overlap && if prompt { layer == 0 } else { decode_cut(layer + 1) } {
+                first.extend(prefix.take());
                 *prefix = self.submit_layer_prefix()?;
             }
         }
