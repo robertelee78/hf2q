@@ -825,17 +825,18 @@ the smallest build that ISTA-DASLab publishes.
 hf2q serve ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_S
 ```
 
-- **Disk:** 214 GB: the model (104 GB) and its n-gram table (111 GB), which
-  hf2q finds in the same repository. The table stays on the disk, so keep both
-  on an SSD. No macOS memory setting has to be changed. Close other large
-  programs: the model takes most of the memory.
-- **Agents:** one conversation runs at a time, up to 262,144 tokens long.
-  Several agents work, but they take turns.
-- **Off on this Mac, for lack of memory:** images and drafting. hf2q says so at
-  startup. `--glp` works.
-- **Speed**, hf2q 0.1.40: it writes about 35 tokens per second. The first
-  word of a new 34,000-token prompt comes after about 35 seconds, that of a
-  follow-up in the same conversation after 0.3 seconds.
+- **Disk:** 222 GB: the model (104 GB), its n-gram table (111 GB) and its draft
+  model (8.5 GB). hf2q finds all three in the same repository. The table stays
+  on the disk, so keep it on an SSD. No macOS memory setting has to be changed.
+  Close other large programs: the model takes most of the memory.
+- **Drafting is on:** it writes faster and does not change the answers.
+- **Agents:** one conversation runs at a time, up to 131,072 tokens long.
+  Several agents work, but they take turns. `--ctx 262144` allows longer
+  conversations, without drafting.
+- **`--glp`** works. Images do not fit in the memory of this Mac.
+- **Speed:** it writes about 40 tokens per second in a chat and 50 in a coding
+  agent. The first word of a new 61,000-token prompt comes after 45 to 49
+  seconds, that of a follow-up in the same conversation after 1 to 2 seconds.
 - **Accuracy:** hf2q computes this file as exactly as llama.cpp does: the
   average distance from the exact result over 4,513 answer tokens is 0.00028,
   llama.cpp's is 0.00033 (KL divergence,
