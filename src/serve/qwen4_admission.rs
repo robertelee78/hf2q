@@ -365,18 +365,16 @@ fn admit(
         let most = largest_picture(physical);
         super::api::qwen4::media_memory(most, slots) + most as u64 * PATCH_BYTES
     });
-    let mut wanted: Option<((usize, u32), String)> = None;
+    let mut wanted = None;
     let mut last = None;
-    let slots = requested_slots(config);
-    let shapes = attempts(context.effective_tokens as usize, slots, fixed, shortest);
-    // From this context on, what makes long prompts fast is worth more than a
-    // longer one: more free memory must not make hf2q slower.
-    const PLENTY: usize = 262_144;
-    let quick: Vec<_> = shapes.iter().copied().filter(|&(n, s)| s == slots && n >= PLENTY).collect();
-    let tries = quick.into_iter().map(|shape| (shape, true)).chain(shapes.into_iter().map(|shape| (shape, false)));
-    for ((context, slots), quick) in tries {
-        // Below that, a shorter context costs more than a slower draft, and that
-        // more than smaller windows.
+    for (context, slots) in attempts(
+        context.effective_tokens as usize,
+        requested_slots(config),
+        fixed,
+        shortest,
+    ) {
+        // A shorter context costs more than a slower draft, and that more than
+        // smaller windows.
         let long = matrix_units && context > forward::WINDOW;
         let several = long && slots > 1;
         let mut windows = vec![(forward::WINDOW, false)];
@@ -391,8 +389,7 @@ fn admit(
         let (flat, rest) = weights.split_first().context("no Qwen4 weights")?;
         let best = long.then_some((flat, &windows[0]));
         let others = rest.iter().flat_map(|w| windows.iter().map(move |n| (w, n)));
-        let count = if quick { usize::from(long) } else { usize::MAX };
-        for (&weights, &(window, parts)) in best.into_iter().chain(others).take(count) {
+        for (&weights, &(window, parts)) in best.into_iter().chain(others) {
             let candidate = Candidate {
                 profile: Profile {
                     weights,
@@ -422,10 +419,7 @@ fn admit(
                 Ok((mut decision, reservation)) => {
                     decision.reduced = wanted
                         .filter(|(shape, _)| *shape != (context, slots))
-                        .map(|(_, reason)| match quick {
-                            true => reason.replace(": that needs", ": that needs, with fast long prompts,"),
-                            false => reason,
-                        });
+                        .map(|(_, reason)| reason);
                     // The start message is from an earlier look at the memory.
                     if pool.is_some() && several && !parts {
                         tracing::warn!(
