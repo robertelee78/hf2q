@@ -9,6 +9,7 @@ mod tails;
 mod verify;
 
 use super::super::cache::flash1017::PendingAppend;
+use super::super::residency::for_rows;
 use super::*;
 
 const MAX_SLOTS: usize = 4;
@@ -71,7 +72,7 @@ struct Lane<'a> {
 impl<'a> Encode<'a, '_> {
     fn first_layer_independent(&self) -> bool {
         matches!(self.shape, DeepSeek41Shape::Main)
-            && self.device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&self.device.name())
             && matches!(
                 self.cfg.layer_plans.first(),
                 Some(LayerPlan::Flash1017 {
@@ -85,6 +86,10 @@ impl<'a> Encode<'a, '_> {
         self.floor = None;
         self.start = lane.start;
         self.rows = lane.tokens.len();
+        if let Some((stored, restored)) = self.tables {
+            // A writing agent beside a long prompt keeps the stored form.
+            self.weights = GraphWeights::Target(for_rows(stored, restored, self.rows));
+        }
         self.rotary = phases[lane.order].as_ref().expect("prepared lane");
     }
 }
@@ -128,7 +133,7 @@ impl Flash1017 {
             && self.served.is_some()
             && self.flash
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.ctx.device().name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&self.ctx.device().name())
     }
 
     pub(in super::super) fn release_encode_scratch(&mut self) {
@@ -341,7 +346,7 @@ impl Flash1017 {
         let writing = count > 1
             && order.iter().flatten().all(|r| r.1.len() == 1 && matches!(r.3, Intent::All));
         let mut scratch =
-            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::new() };
+            if writing { std::mem::take(&mut self.alone.1) } else { MlxBufferPool::packed() };
         let mut residual = None;
         let mut primed = false;
         let mut seed = None;
@@ -396,12 +401,12 @@ impl Flash1017 {
             && self.flash
             && self.max_rows == 2048
             && self.cache.plan().context() <= 1_048_576
-            && device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&device.name())
             && matches!(self.shape, DeepSeek41Shape::Main);
         let group = project
             && count > 1
             && total == count
-            && device.name() == "Apple M5 Ultra"
+            && mlx_native::tuned_m5(&device.name())
             && matches!(self.shape, DeepSeek41Shape::Main)
             && order
                 .iter()
@@ -541,7 +546,7 @@ impl Flash1017 {
                     && (32..=2048).contains(&total)
                     && (2..served.split).contains(&(later as usize))
                     && matches!(self.shape, DeepSeek41Shape::Main)
-                    && device.name() == "Apple M5 Ultra"
+                    && mlx_native::tuned_m5(&device.name())
                     && super::super::submission::retained_reference_pipeline_enabled() =>
             {
                 Some((later as usize, Vec::new()))
@@ -604,7 +609,8 @@ impl Flash1017 {
                 registry,
                 device,
                 cfg,
-                weights: GraphWeights::Target(&self.weights),
+                weights: GraphWeights::Target(for_rows(&self.weights, &self.restored, lanes[0].tokens.len())),
+                tables: Some((&self.weights, &self.restored)),
                 served: self.served.as_ref(),
                 floor: None,
                 shape: self.shape,
@@ -634,7 +640,7 @@ impl Flash1017 {
                 && graph.served.is_some()
                 && self.flash
                 && matches!(graph.shape, DeepSeek41Shape::Main)
-                && device.name() == "Apple M5 Ultra"
+                && mlx_native::tuned_m5(&device.name())
                 && lanes.iter().all(|lane| {
                     lane.tokens.len() == 512 && lane.image.is_none() && lane.step == Step::Encode
                 })

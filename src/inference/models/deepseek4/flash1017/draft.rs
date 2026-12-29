@@ -43,7 +43,7 @@ impl<'a> GraphWeights<'a> {
         };
         let matrix = match name {
             "token_embd.weight" => weights.target_embedding(),
-            "output.weight" => weights.target_head(),
+            "output.weight" => weights.target_head().context("the source head was released")?,
             _ => weights.tensor(name)?,
         };
         Ok(RawMatrixRef {
@@ -242,7 +242,7 @@ impl Draft {
         ensure!(
             weights.storage() == DsparkStorage::Bf16
                 && weights.target_embedding().buffer.dtype() == DType::BF16
-                && weights.target_head().buffer.dtype() == DType::BF16,
+                && weights.target_head().map_or(model.served.is_some(), |w| w.buffer.dtype() == DType::BF16),
             "DSpark exact forward requires lossless companion and target"
         );
         ensure!(
@@ -302,7 +302,7 @@ impl Draft {
         taps: &MainTaps,
     ) -> Result<Option<Projected>> {
         if !matches!(self.shape, DeepSeek41Shape::Dspark)
-            || target.device.name() != "Apple M5 Ultra"
+            || !mlx_native::tuned_m5(&target.device.name())
             || target.start + target.rows > self.weights.config().context_length
         {
             return Ok(None);
@@ -314,6 +314,7 @@ impl Draft {
         let mut graph = Encode {
             session: target.session,
             split_router: false,
+            tables: None,
             registry: target.registry,
             device: target.device,
             cfg: target.cfg,
@@ -633,6 +634,7 @@ fn submit(
     let mut graph = Encode {
         session: &mut session,
         split_router: false,
+        tables: None,
         registry,
         device,
         cfg: &model.cfg,

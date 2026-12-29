@@ -10,7 +10,7 @@ use crate::inference::vision::deepseek41::VisionEncoder;
 use crate::core::deepseek_v41_encoding::{EncodeOptions, ThinkingMode};
 use crate::inference::models::deepseek4::cache::flash1017::prefix::cohort::{Cohort, Pending, Prompt};
 use crate::serve::api::{
-    engine_deepseek41::{vision::PromptImages, save_prompt, solo_dice, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, PROMPT_IO_TIMEOUT},
+    engine_deepseek41::{vision::PromptImages, save_prompt, solo_dice, Block, Decode, Deepseek41LoadedModel, JointSpec, RequestActivity, RoundCost, PROMPT_IO_TIMEOUT},
     omp_trace::F5,
     registry::ModelRegistration,
     sse::GenerationEvent,
@@ -57,6 +57,7 @@ struct Worker {
     cohort: Cohort,
     draft: Option<Draft>,
     adaptive: bool,
+    round_cost: RoundCost,
     vision: Option<VisionEncoder>,
     slots: Vec<Option<Slot>>,
     tokenizer: tokenizers::Tokenizer,
@@ -539,6 +540,7 @@ pub(super) fn run(
         vision: model.vision,
         draft: model.draft,
         adaptive,
+        round_cost: RoundCost::default(),
         cohort,
         scheduler,
         registration,

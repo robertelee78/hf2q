@@ -22,10 +22,10 @@ pub(super) fn draw(state: &DashboardState) {
         frame.push_str(&format!("  {}\n", truncate(reason, inner)));
     } else if state.http_ready {
         frame.push_str(&format!(
-            "\x1b[32m● ready\x1b[0m  {}  ·  {} slots  ·  up {}\n",
+            "\x1b[32m● ready\x1b[0m  {}/v1  ·  up {}\n  {}\n",
             terminal_safe_text(&state.endpoint),
-            state.max_slots,
-            format_duration(state.started.elapsed())
+            format_duration(state.started.elapsed()),
+            truncate(&state.offer, inner)
         ));
     } else {
         frame.push_str(&format!(

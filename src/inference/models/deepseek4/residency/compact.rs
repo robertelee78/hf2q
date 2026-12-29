@@ -7,6 +7,7 @@ impl Deepseek4Weights {
     pub(in super::super) fn compact_served(
         &mut self,
         layers: usize,
+        stored_dense: bool,
     ) -> Result<(), WeightResidencyError> {
         let mut registry = KernelRegistry::new();
         let mut decode_count = 0;
@@ -36,7 +37,8 @@ impl Deepseek4Weights {
                 }
             }
             let name = format!("{prefix}.attn_output_a.weight");
-            if self.compact_grouped(&mut registry, &name)? {
+            // A host that keeps matrices as stored has no room for this one either.
+            if !stored_dense && self.compact_grouped(&mut registry, &name)? {
                 decode_count += 1;
             }
             // The fused expert dispatch uses one shared-weight specialization.

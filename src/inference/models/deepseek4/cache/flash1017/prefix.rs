@@ -404,14 +404,14 @@ impl PrefixSession {
         max_rows: usize,
         execution: Execution,
         modifiers: Modifiers,
-        draft: Option<(&GgufFile, &str)>,
+        draft: Option<(&GgufFile, &str, bool)>,
     ) -> Result<(Self, Option<Draft>)> {
         let members = disk::Members::new(&gguf)?;
         let mut identity = disk::identity(&gguf, execution)?;
         identity.glp_sha256 = modifiers.glp.as_ref().map(|e| *e.cache_identity());
         identity.stored_dense = modifiers.stored_dense;
         identity.graft_sha256 = modifiers.graft.as_ref().map(|bank| bank.digest());
-        let (model, draft) = if let Some((companion, digest)) = draft {
+        let (model, draft) = if let Some((companion, digest, busiest)) = draft {
             let mut artifact_sha256 = [0; 32];
             hex::decode_to_slice(digest, &mut artifact_sha256)?;
             identity.draft = super::identity::DraftPolicy::Dspark {
@@ -421,7 +421,7 @@ impl PrefixSession {
                 depth: 5,
             };
             let (model, draft) =
-                Flash1017::load_dspark(gguf, companion, ctx, identity, context, max_rows, modifiers)?;
+                Flash1017::load_dspark(gguf, companion, busiest, ctx, identity, context, max_rows, modifiers)?;
             (model, Some(draft))
         } else {
             (Flash1017::load(gguf, ctx, identity, context, max_rows, modifiers)?, None)

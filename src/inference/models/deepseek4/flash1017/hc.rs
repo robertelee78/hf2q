@@ -186,7 +186,7 @@ impl Encode<'_, '_> {
         )?;
         // The next projection uses the previous pre-mix, not the new split.
         // The first dependent expansion tracks post and comb. Trace blits do not.
-        let overlap = decode && (self.rows == 1 || self.device.name() == "Apple M5 Ultra");
+        let overlap = decode && (self.rows == 1 || mlx_native::tuned_m5(&self.device.name()));
         if overlap {
             dispatch_served_hc_split_tracked(
                 self.session,

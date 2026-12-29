@@ -86,9 +86,9 @@ pub(super) fn plan(
         &[256 * 12, plan.envelope.context_tokens.next_power_of_two()],
         "index score tile",
     )?;
-    // Layer buffers. Four live 1M slots peaked at 3.28 GB for 2048 rows and
-    // 10.28 GB for 8192, index tile included; this allows 5.9 and 14.0 GB.
-    let pass = |rows: u64| add(product(&[rows, 1_310_720], "layer buffers")?, index, "one pass");
+    // Layer buffers, which the steps of a layer share. With 2048 rows a prompt
+    // of 85K tokens took 1.68 GB, index tile included; this allows 2.0 GB.
+    let pass = |rows: u64| add(product(&[rows, 800_000], "layer buffers")?, index, "one pass");
     let joint = plan.envelope.prefill_rows;
     if wide {
         plan.envelope.prefill_rows = 8192;
@@ -113,6 +113,9 @@ pub(super) fn plan(
     let arenas = product(&[rows, 11_552, slots], "slot arenas")?;
     plan.prefill_scratch_bytes = Some(add(scratch.max(loading), arenas, "served scratch")?);
     plan.scratch_basis = ScratchBasis::Flash1214Served { wide };
+    // For what no term names. One conversation of 85K tokens stayed 0.7 GB
+    // below its plan on a 128 GB shape; three more each add a part.
+    plan.runtime_reserve_bytes = (768 + 427 * (slots - 1)) << 20;
     Ok(())
 }
 

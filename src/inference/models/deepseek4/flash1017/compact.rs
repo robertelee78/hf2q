@@ -78,25 +78,32 @@ impl Encode<'_, '_> {
             self.settle(&input, before.take().expect("steered input"), None)?;
         }
         let injected = self.layer_engram(layer, &input, selected, width, None)?;
+        if injected.is_some() {
+            self.reclaim();
+        }
         let state = injected.as_ref().unwrap_or(&input);
 
-        let forms = self.attention_forms(layer)?;
-        let (x, packed, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
-            self.hc_pre_held(layer, "attn", state, before, prev, next, forms)
-        })?;
-        let x = linear::ProjectionInput::with_other(&x, packed);
-        let buffers = storage.layer(layer, self.start + self.rows)?;
-        let y = self
-            .attention(layer, x, pass, &buffers, flash, &mut None)
-            .with_context(|| format!("V4.1 attention at layer {layer}"))?;
-        let mid = self.hc_output(state)?;
-        let steer = match bound.step(layer) {
-            None => HeldSteer::None,
-            Some(step) if bound.joined() => HeldSteer::Lifted(step, &mid_coeff),
-            Some(step) => HeldSteer::Update(step, &mid_coeff),
+        let mid = {
+            let forms = self.attention_forms(layer)?;
+            let (x, packed, post, comb) = pass.attention_pre_mix(layer, |prev, next| {
+                self.hc_pre_held(layer, "attn", state, before, prev, next, forms)
+            })?;
+            let x = linear::ProjectionInput::with_other(&x, packed);
+            let buffers = storage.layer(layer, self.start + self.rows)?;
+            let y = self
+                .attention(layer, x, pass, &buffers, flash, &mut None)
+                .with_context(|| format!("V4.1 attention at layer {layer}"))?;
+            let mid = self.hc_output(state)?;
+            let steer = match bound.step(layer) {
+                None => HeldSteer::None,
+                Some(step) if bound.joined() => HeldSteer::Lifted(step, &mid_coeff),
+                Some(step) => HeldSteer::Update(step, &mid_coeff),
+            };
+            self.hc_post_held(state, before, &y, &post, &comb, &mid, steer)?;
+            mid
         };
-        self.hc_post_held(state, before, &y, &post, &comb, &mid, steer)?;
         let before = bound.held(layer, &mid_coeff).filter(|_| bound.joined());
+        self.reclaim();
 
         let forms = self.ffn_forms(layer)?;
         let (x, packed, post, comb) = pass.ffn_pre_mix(layer, |prev, next| {

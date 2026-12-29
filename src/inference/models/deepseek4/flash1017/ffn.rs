@@ -202,7 +202,7 @@ impl Encode<'_, '_> {
         let prefix = format!("blk.{layer}");
         let packed = self.packed_experts(&prefix);
         let mut narrow = self.packed_router(&prefix)?
-            && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra");
+            && (self.rows >= 2048 || mlx_native::tuned_m5(&self.device.name()));
         for op in ["gate", "up"] {
             let (weight, source) = self
                 .weights

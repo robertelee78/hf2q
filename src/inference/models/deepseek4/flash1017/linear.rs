@@ -254,6 +254,27 @@ impl Encode<'_, '_> {
         Ok(())
     }
 
+    /// Put a matrix that is held as stored into the workspace, for the products
+    /// encoded next.
+    pub(super) fn restore(&mut self, name: &str) -> Result<()> {
+        let GraphWeights::Target(weights) = self.weights else {
+            return Ok(());
+        };
+        let Some((stored, kind, out)) = weights.stored_form(name) else {
+            return Ok(());
+        };
+        self.session.barrier_between(&[stored], &[out]);
+        mlx_native::ops::deepseek41_restore::dispatch_deepseek41_restore(
+            self.session.encoder_mut(),
+            self.registry,
+            self.device,
+            stored,
+            kind,
+            out,
+        )
+        .with_context(|| format!("restore {name}"))
+    }
+
     /// Input quantization is a property of the source linear, not GGUF storage.
     /// An already quantized shared input need not be quantized a second time.
     pub(super) fn linear(
@@ -294,6 +315,7 @@ impl Encode<'_, '_> {
         expansion: &mut Option<hc::Expansion<'_>>,
     ) -> Result<MlxBuffer> {
         let x = operand.source;
+        self.restore(name)?;
         let (weight, source_type) = self.weights.projection_ref(name)?;
         let (rows, k) = matrix_shape(x.shape(), "linear input")?;
         let (n, width) = matrix_shape(weight.shape, name)?;
@@ -343,7 +365,7 @@ impl Encode<'_, '_> {
             && engram
             && self.floor.is_none()
             && rows <= 6
-            && (rows == 1 || self.device.name() == "Apple M5 Ultra");
+            && (rows == 1 || mlx_native::tuned_m5(&self.device.name()));
         let decode = match self.weights {
             GraphWeights::Target(weights) if short || packed_engram => weights.decode_weights(name),
             _ => None,
@@ -410,7 +432,7 @@ impl Encode<'_, '_> {
                 (k, n),
                 (5120, 512 | 1280 | 2304) | (1280, 32768) | (8192 | 2304, 5120)
             )
-            && self.device.name() == "Apple M5 Ultra";
+            && mlx_native::tuned_m5(&self.device.name());
         let prefill = rows >= 2048
             && (n >= 4096 || (target && k == 5120 && matches!(n, 512 | 1280 | 2304)))
             && n % 64 == 0;

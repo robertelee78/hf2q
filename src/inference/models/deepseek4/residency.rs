@@ -4,6 +4,9 @@
 //! also prepares the grouped output and exact served projection weights.
 
 mod compact;
+mod restored;
+pub(super) use restored::for_rows;
+pub(crate) use restored::WORKSPACE as RESTORED_WORKSPACE;
 
 use std::collections::HashMap;
 
@@ -74,6 +77,8 @@ struct ResidentTensor {
     shape: Vec<usize>,
     buffer: MlxBuffer,
     decode: Option<DeepSeek41DecodeWeights>,
+    /// What the GPU restores into `buffer` right before each use.
+    stored: Option<MlxBuffer>,
 }
 
 /// Kernel family of the few-row (`m <= 8`) F16 and Q8_0 products one model
@@ -179,7 +184,7 @@ impl Deepseek4Weights {
             let layout = served_type(&spec).expect("a replaced matrix has a layout");
             let copy = gguf.load_tensor_f32(&spec.name, &device).and_then(|mut wide| {
                 if source_quantized(&spec.name, info.ggml_type) {
-                    let restored = !stored_dense && restore(wide.as_mut_slice()?, info.ggml_type);
+                    let restored = restore(wide.as_mut_slice()?, info.ggml_type);
                     // A fine-tuned matrix has left the checkpoint's grid. Keep
                     // the publisher's own form, which the general kernels read.
                     if !restored && !always_expanded(&spec) {
@@ -353,6 +358,7 @@ impl Deepseek4Weights {
                     shape: info.shape.clone(),
                     buffer,
                     decode: None,
+                    stored: None,
                 },
             );
             let completed = index as u64 + 1;
@@ -400,8 +406,8 @@ impl Deepseek4Weights {
         self.mapped_segment_count
     }
 
-    /// Drop the source head once its served form exists. Only a drafter still
-    /// reads it afterwards; a file-backed one frees nothing.
+    /// Drop the source head once its served form exists. Nothing reads it
+    /// afterwards; a file-backed one frees nothing.
     pub(super) fn release_head(&mut self) {
         let Some(head) = self.tensors.remove("output.weight") else {
             return;
@@ -580,8 +586,17 @@ fn source_quantized(name: &str, stored: GgmlType) -> bool {
 /// is precise enough to hold a light fine-tune (0.06 for half a percent), which
 /// snapping would erase; coarser types bury one in their own rounding.
 fn restore(values: &mut [f32], stored: GgmlType) -> bool {
+    let near = near_grid(values, stored, 97);
+    if near {
+        snap_mxfp8(values);
+    }
+    near
+}
+
+/// Looks at one block of 32 out of `every`.
+fn near_grid(values: &[f32], stored: GgmlType, every: usize) -> bool {
     let (mut offset, mut count) = (0f64, 0u32);
-    for block in values.chunks(32).step_by(97) {
+    for block in values.chunks(32).step_by(every) {
         let max = block.iter().fold(0f32, |max, x| max.max(x.abs()));
         for x in block.iter().filter(|x| max > 0. && x.abs() * 2. >= max) {
             let near = f32::from_bits((x.to_bits() + (1 << 19)) & !((1 << 20) - 1));
@@ -591,11 +606,7 @@ fn restore(values: &mut [f32], stored: GgmlType) -> bool {
         }
     }
     let limit = if stored == GgmlType::Q8_0 { 0.05 } else { 0.22 };
-    if count > 0 && offset / f64::from(count) > limit {
-        return false;
-    }
-    snap_mxfp8(values);
-    true
+    count == 0 || offset / f64::from(count) <= limit
 }
 
 /// One requantized MXFP8 matrix as BF16, which holds every E4M3 value exactly.

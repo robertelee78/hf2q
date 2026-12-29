@@ -188,7 +188,7 @@ pub(super) fn serve(
                 model.to_owned(),
                 "inkling2_loop".into(),
                 format!("http://{address}"),
-                slots,
+                super::speed_line::offer(false, None, slots),
             )?;
             if !args.quiet && matches!(log_format, cli::LogFormat::Text) {
                 eprintln!("Inkling {model}: listening on http://{address}");

@@ -105,7 +105,7 @@ impl<'a> Encode<'a, '_> {
             && self.served.is_some()
             && matches!(self.weights, GraphWeights::Target(_))
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && (self.rows >= 2048 || self.device.name() == "Apple M5 Ultra")
+            && (self.rows >= 2048 || mlx_native::tuned_m5(&self.device.name()))
     }
 
     /// The forms of the normalized rows that attention reads. Index and
@@ -192,6 +192,7 @@ impl<'a> Encode<'a, '_> {
             Some(heads) => heads,
             None => {
                 let (qr, q, window) = self.query_window(layer, &mut input, phases)?;
+                self.reclaim();
                 QueryWindow {
                     qr,
                     q,
@@ -217,6 +218,7 @@ impl<'a> Encode<'a, '_> {
             "V4.1 attention output",
         )?;
         self.attention_heads(layer, x, arena, buffers, flash, heads, &output)?;
+        self.reclaim();
         self.attention_output(layer, &output, phases, expansion)
     }
 
@@ -398,7 +400,7 @@ impl<'a> Encode<'a, '_> {
                 && ratio != 0
                 && self.floor.is_none()
                 && matches!(self.shape, DeepSeek41Shape::Main)
-                && self.device.name() == "Apple M5 Ultra";
+                && mlx_native::tuned_m5(&self.device.name());
             let mut offset = 0;
             while offset < self.rows {
                 let left = self.rows - offset;
@@ -537,6 +539,7 @@ impl<'a> Encode<'a, '_> {
                 && weight.buffer.dtype() == DType::BF16
                 && weight.shape == [HEADS * DIM, 1280]
             {
+                self.restore(&name)?;
                 let input = self.bf16(&qr)?;
                 let q = alloc(self.device, DType::BF16, vec![self.rows, HEADS * DIM], &name)?;
                 self.session.barrier_between(&[&input, weight.buffer], &[&q]);
@@ -662,6 +665,7 @@ impl<'a> Encode<'a, '_> {
                     a,
                     &mid,
                 )?;
+                self.restore(&name)?;
                 self.project_spans(&mid, b.buffer, &out, 0, false)?;
                 return Ok(out);
             }
@@ -679,7 +683,7 @@ impl<'a> Encode<'a, '_> {
             && expansion.is_none()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && (self.cfg.output_groups, self.cfg.o_lora_rank) == (8, 1024)
-            && self.device.name() == "Apple M5 Ultra";
+            && mlx_native::tuned_m5(&self.device.name());
         if let (true, GraphWeights::Target(target)) = (verify, &self.weights) {
             let a_name = format!("blk.{layer}.attn_output_a.weight");
             if let (Some(a), Some(b)) =

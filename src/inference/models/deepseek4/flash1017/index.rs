@@ -40,7 +40,7 @@ impl Encode<'_, '_> {
         if self.rows <= 6 {
             width >= 2048 * 8 && self.device.name().starts_with("Apple M5")
         } else {
-            width >= 2 * 2048 * 8 && self.device.name() == "Apple M5 Ultra"
+            width >= 2 * 2048 * 8 && mlx_native::tuned_m5(&self.device.name())
         }
     }
 
@@ -200,7 +200,7 @@ impl Encode<'_, '_> {
             && step.candidates.is_none()
             && self.rows >= 512
             && !(1..128).contains(&(self.rows % 256))
-            && self.device.name() == "Apple M5 Ultra";
+            && mlx_native::tuned_m5(&self.device.name());
         let capacity = if grouped { 512 } else { capacity };
         let scores = alloc(
             self.device,

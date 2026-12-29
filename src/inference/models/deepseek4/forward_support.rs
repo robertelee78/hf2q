@@ -100,6 +100,12 @@ impl<'a> LayerScratch<'a> {
     }
 }
 
+/// Reuse the current layer's buffers that nothing refers to any more. A full
+/// barrier must follow their last use.
+pub(super) fn reclaim_scratch() {
+    PREFILL_POOL.with_borrow_mut(MlxBufferPool::reclaim);
+}
+
 impl Drop for LayerScratch<'_> {
     fn drop(&mut self) {
         end_prefill_pool_layer();

@@ -94,7 +94,7 @@ impl SpanRead {
             rows,
             tables: [Some(first), Some(second)],
             ids,
-            spare: Spare::default(),
+            spare: Spare { scratch: MlxBufferPool::packed(), ..Default::default() },
         })
     }
 
@@ -313,9 +313,10 @@ impl Flash1017 {
                 registry,
                 device,
                 cfg,
-                weights: GraphWeights::Target(&self.weights),
+                weights: GraphWeights::Target(crate::inference::models::deepseek4::residency::for_rows(&self.weights, &self.restored, rows)),
                 served: self.served.as_ref(),
                 split_router: true,
+                tables: None,
                 floor: None,
                 shape: self.shape,
                 start,

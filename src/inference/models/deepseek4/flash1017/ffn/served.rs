@@ -22,9 +22,13 @@ impl<'a> Encode<'a, '_> {
         let bank = |op: &str, n, k| -> Result<&'a MlxBuffer> {
             let name = format!("{prefix}.ffn_{op}_exps.weight");
             let w = self.weights.raw_matrix_ref(&name)?;
+            // A drafter may hold only its first experts and pick no other.
+            let held = match self.weights {
+                GraphWeights::Target(_) => self.shape.experts(),
+                GraphWeights::Draft(_) => w.shape[0].min(self.shape.experts()),
+            };
             ensure!(
-                w.ggml_type == mlx_native::GgmlType::MXFP4
-                    && w.shape == [self.shape.experts(), n, k],
+                w.ggml_type == mlx_native::GgmlType::MXFP4 && w.shape == [held, n, k],
                 "invalid lossless expert bank {name}"
             );
             Ok(w.buffer)

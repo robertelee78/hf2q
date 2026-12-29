@@ -195,7 +195,7 @@ impl Worker {
             if let Some(draft) = &self.draft {
                 let lookup = self.adaptive
                     && slot.params.pictures.is_empty()
-                    && self.device.name() == "Apple M5 Ultra";
+                    && mlx_native::tuned_m5(&self.device.name());
                 blocks[idx] = slot.spec.prepare(
                     &mut self.cohort,
                     draft,
@@ -213,8 +213,10 @@ impl Worker {
             rows -= 1;
         }
         let start = std::time::Instant::now();
+        let mut drafted = false;
         if let Some(draft) = &self.draft {
             let seeds = blocks.map(|block| block.seed());
+            drafted = seeds.iter().any(Option::is_some);
             if seeds.iter().any(Option::is_some) {
                 let predictions =
                     supervised_gpu_call(&self.supervisor, "deepseek41_joint_draft", || {
@@ -229,7 +231,7 @@ impl Worker {
                             ids,
                             confidence,
                             &leads,
-                            alone,
+                            alone.then_some(&self.round_cost),
                             self.adaptive,
                         )?;
                     }
@@ -354,6 +356,9 @@ impl Worker {
             self.owed = usize::from(self.read >= choice::PAUSE);
         }
         let verify_time = start.elapsed();
+        if alone && drafted && count == 1 {
+            self.round_cost.observe(sizes[indices[0]] - 1, draft_time + verify_time);
+        }
         for (slot, _) in self.slots.iter_mut().zip(&staged).filter(|(_, s)| s.is_some()) {
             if let Some(slot) = slot {
                 slot.spec.add_time(draft_time, verify_time);
