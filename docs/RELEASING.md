@@ -93,6 +93,19 @@ version and candidate run ID. A failed smoke produces no record. Normal
 independent task review and explicit owner release authorization remain;
 there are no promotion certificates or machine-parsed AWA verdicts.
 
+Then, on a Mac users have and that does nothing else, run the same downloaded
+executable against mlx-serve and through a real omp session. Both MUST be done
+before the owner is asked to publish, and the owner MUST see the table:
+
+```bash
+scripts/release_speed_check.py candidate-<run-id>/signed/hf2q-aarch64-apple-darwin <model> --mlx-serve <mlx-serve>
+HF2Q_BIN=candidate-<run-id>/signed/hf2q-aarch64-apple-darwin OMP_BIN=<omp> scripts/omp_release_check.py <model> <new-dir>
+```
+
+Do this for each model family the release changes. A row that is slower than
+mlx-serve, or a fault in the omp session, is fixed first or shown to the owner
+as what it is. A speed measured on another build does not count.
+
 Promote that tested candidate:
 
 ```bash
