@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.41]
+
 ### Changed
 
 - DeepSeek V4.1 Flash-1214 drafts by default on an M5 Max with 128 GB. A chat writes 41 tokens per second instead of 34, requests from omp 50 to 52 instead of 33, and a new prompt of 61,000 tokens is answered after 45 to 49 seconds instead of 61. The README has a guide for these Macs.
@@ -17,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Qwen4: when a number in the model becomes too large for the fast way to read a long prompt, hf2q reads that part again in full precision. Before, the request ended with an error.
 - Flash-1214: no warning about the side files that macOS puts beside a drafter on some disks.
+
+### Known gaps
+
+- Flash-1214 on an M5 Ultra is not yet faster than mlx-serve 26.12.6 in every row. With one agent, a token takes 3 to 6% more time with waiting, and follow-ups start about 0.05 seconds later. When four agents write at the same moment, each token takes about 3% longer; their whole session still ends 15 to 17% sooner. The two programs read different files of the model. This is the first job of v0.1.42 ([#1666](https://github.com/robertelee78/hf2q/issues/1666)).
 
 ## [0.1.40]
 
