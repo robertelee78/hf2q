@@ -34,31 +34,60 @@ kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bflo
     c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
 }
 
-// Many rows stored as F16 times a BF16 matrix. Same parameters.
-kernel void q4_half_bf16_tensor(constant Params &p [[buffer(0)]], device const bfloat *w [[buffer(1)]],
-                                device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
+// See "fit" and "narrow" in graph.metal.
+static inline float fit(float x, bool cut) {
+    uint v = as_type<uint>(x);
+    if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
+    return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
+}
+
+static inline half narrow(float x, device atomic_uint *broken, uint row) {
+    if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
+    return half(x);
+}
+
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+// Many rows stored as F16 times a BF16 or F16 matrix. Same parameters. OUT: F32, or F16
+// for what only the next step reads.
+template <typename W, typename OUT>
+kernel void q4_half(constant Params &p [[buffer(0)]], device const W *w [[buffer(1)]],
+                                device const half *x [[buffer(2)]], device OUT *y [[buffer(3)]], device atomic_uint *broken [[buffer(4)]],
                                 uint2 g [[threadgroup_position_in_grid]]) {
     constexpr int M = 64, N = 128;
     const uint col = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
-    tensor<device bfloat, Size, tensor_inline> a(const_cast<device bfloat *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
+    tensor<device W, Size, tensor_inline> a(const_cast<device W *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
     tensor<device half, Size, tensor_inline> b(const_cast<device half *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
     matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, true,
                                  matmul2d_descriptor::mode::multiply),
              execution_simdgroups<4>> product;
     auto c = product.template get_destination_cooperative_tensor<decltype(b), decltype(a), float>();
     product.run(b, a, c);
-    c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
+    tensor<device OUT, Size, tensor_inline> to(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)}));
+    if constexpr (is_same_v<OUT, half>) {
+        auto rounded = product.template get_destination_cooperative_tensor<decltype(b), decltype(a), half>();
+        UNROLL for (ushort i = 0; i < c.get_capacity(); ++i) {
+            const auto cell = c.get_multidimensional_index(i);
+            rounded[i] = cell[1] < n && cell[0] < m ? narrow(c[i], broken, row + cell[1]) : 0.0h;
+        }
+        rounded.store(to);
+    } else c.store(to);
 }
+template [[host_name("q4_half_bf16_tensor")]] kernel decltype(q4_half<bfloat, float>) q4_half<bfloat, float>;
+template [[host_name("q4_half_bf16_to_half_tensor")]] kernel decltype(q4_half<bfloat, half>) q4_half<bfloat, half>;
+template [[host_name("q4_half_f16_tensor")]] kernel decltype(q4_half<half, float>) q4_half<half, float>;
+template [[host_name("q4_half_f16_to_half_tensor")]] kernel decltype(q4_half<half, half>) q4_half<half, half>;
 
 // The same with a Q8_0 matrix, whose blocks of 32 weights are unpacked here,
 // STEP of a row at a time. With 256 rows at once the inputs of 8,192 rows are read
 // from memory half as often, which an M5 Max needs.
 struct BlockQ8 { half scale; char weights[32]; };
-kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const BlockQ8 *w [[buffer(1)]],
-                              device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
+template <typename OUT>
+kernel void q4_half_q8(constant Params &p [[buffer(0)]], device const BlockQ8 *w [[buffer(1)]],
+                              device const half *x [[buffer(2)]], device OUT *y [[buffer(3)]], device atomic_uint *broken [[buffer(4)]],
                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr int M = 32, N = 256, STEP = 256;
     const uint col = g.x * M, row = g.y * N;
@@ -88,22 +117,19 @@ kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
         Rows a(const_cast<device half *>(x) + ulong(row) * p.a + k, Size(min(uint(STEP), p.a - k), n), Step({1, int(p.a)}));
         product.run(a, b, c);
     }
-    c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
+    tensor<device OUT, Size, tensor_inline> to(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)}));
+    if constexpr (is_same_v<OUT, half>) {
+        auto rounded = product.template get_destination_cooperative_tensor<Rows, Tile, half>();
+        UNROLL for (ushort i = 0; i < c.get_capacity(); ++i) {
+            const auto cell = c.get_multidimensional_index(i);
+            rounded[i] = cell[1] < n && cell[0] < m ? narrow(c[i], broken, row + cell[1]) : 0.0h;
+        }
+        rounded.store(to);
+    } else c.store(to);
 }
+template [[host_name("q4_half_q8_tensor")]] kernel decltype(q4_half_q8<float>) q4_half_q8<float>;
+template [[host_name("q4_half_q8_to_half_tensor")]] kernel decltype(q4_half_q8<half>) q4_half_q8<half>;
 
-// See "fit" and "narrow" in graph.metal.
-static inline float fit(float x, bool cut) {
-    uint v = as_type<uint>(x);
-    if (!cut || (v & 0x7f800000u) == 0x7f800000u) return x;
-    return as_type<float>((v + 0xfffu + (v >> 13 & 1u)) & 0xffffe000u);
-}
-
-static inline half narrow(float x, device atomic_uint *broken, uint row) {
-    if (!(abs(x) < 65520.0f)) atomic_store_explicit(broken + row, 1u, memory_order_relaxed);
-    return half(x);
-}
-
-#define UNROLL _Pragma("clang loop unroll(full)")
 // Sixteen weights of a row, from place "at" of the matrix.
 static inline void unpack(device const bfloat *w, ulong at, threadgroup bfloat *to) {
     device const vec<bfloat, 4> *v = reinterpret_cast<device const vec<bfloat, 4> *>(w + at);
@@ -119,7 +145,7 @@ static inline void unpack(device const BlockQ8 *w, ulong at, threadgroup half *t
 // The product with the "up" matrix and the sum of the four streams (q4_mix)
 // in one kernel, so that the 8192 values of a row never go to memory. "low"
 // and "norm" are F16. A tile's weights are copied first, as T: read in place,
-// BF16 ones took 1.6 times as long. a: cut.
+// BF16 ones took 1.6 times as long. a: cut, and 4 if nobody reads the F32 rows.
 template <typename W, typename T>
 kernel void q4_lift(constant Params &p [[buffer(0)]], device const W *w [[buffer(1)]],
                     device const half *low [[buffer(2)]], device const half *norm [[buffer(3)]],
@@ -161,11 +187,11 @@ kernel void q4_lift(constant Params &p [[buffer(0)]], device const W *w [[buffer
     }
     auto rounded = product.template get_destination_cooperative_tensor<Rows, Tile, half>();
     UNROLL for (ushort i = 0; i < cells; ++i) {
-        sum[i] = fit(sum[i] * 0.25f, p.a);
+        sum[i] = fit(sum[i] * 0.25f, p.a & 3);
         const uint r = sum.get_multidimensional_index(i)[1];
         rounded[i] = r < uint(n) ? narrow(sum[i], broken, row + r) : 0.0h;
     }
-    sum.store(tensor<device float, Size, tensor_inline>(out + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
+    if (!(p.a & 4)) sum.store(tensor<device float, Size, tensor_inline>(out + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
     rounded.store(Rows(halves + ulong(row) * 2048 + col, Size(M, n), Step({1, 2048})));
 }
 template [[host_name("q4_lift_tensor")]] kernel decltype(q4_lift<bfloat, bfloat>) q4_lift<bfloat, bfloat>;
@@ -199,9 +225,10 @@ kernel void q4_score_tensor(constant Params &p [[buffer(0)]], device half *q [[b
 // 64 dimensions at a time. a: committed rows. b: cut, 2 for F16. "list" has a tile's blocks in
 // ascending order, after their number: bits 28 and up tell which of its rows
 // may see the block.
-kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
+template <typename T>
+kernel void q4_attend(constant Params &p [[buffer(0)]], device const bfloat *q [[buffer(1)]],
                              device const bfloat *keys [[buffer(2)]], device const bfloat *values [[buffer(3)]],
-                             device const uint *list [[buffer(4)]], device const float *gate [[buffer(5)]],
+                             device const uint *list [[buffer(4)]], device const T *gate [[buffer(5)]],
                              device float *out [[buffer(6)]], threadgroup bfloat *stage [[threadgroup(0)]],
                              device atomic_uint *broken [[buffer(7)]],
                              uint2 g [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -324,3 +351,5 @@ kernel void q4_attend_tensor(constant Params &p [[buffer(0)]], device const bflo
         }
     }
 }
+template [[host_name("q4_attend_tensor")]] kernel decltype(q4_attend<float>) q4_attend<float>;
+template [[host_name("q4_attend_half_tensor")]] kernel decltype(q4_attend<half>) q4_attend<half>;

@@ -4,6 +4,7 @@ use super::super::{
 };
 use super::*;
 use crate::quantize::ggml_quants::q3_k;
+use half::f16;
 use mlx_native::{gguf::decode_ggml_to_f32, GgmlType};
 use rayon::prelude::*;
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
@@ -30,6 +31,9 @@ pub(super) struct Lin {
     pub ty: GgmlType,
     pub rows: usize,
     pub width: usize,
+    /// The same numbers in F16 or BF16, for the products of long windows. Only
+    /// with memory to spare; see `flat`.
+    pub flat: Option<(B, GgmlType)>,
 }
 
 impl Lin {
@@ -44,14 +48,14 @@ impl Lin {
     pub fn part(&self, rows: Range<usize>) -> Self {
         let size = |n| bytes(self.ty, n, self.width);
         let n = size(rows.len()) / self.data.dtype().size_of();
-        Self { data: self.data.slice_view(size(rows.start) as u64, n), rows: rows.len(), ..*self }
+        Self { data: self.data.slice_view(size(rows.start) as u64, n), rows: rows.len(), flat: None, ..*self }
     }
 
     /// The columns of one residual stream; see `by_stream`.
     pub fn stream(&self, stream: usize) -> Self {
         let size = bytes(self.ty, self.rows, self.width);
         let n = size / self.data.dtype().size_of();
-        Self { data: self.data.slice_view((stream * size) as u64, n), ..*self }
+        Self { data: self.data.slice_view((stream * size) as u64, n), flat: None, ..*self }
     }
 }
 
@@ -174,6 +178,7 @@ fn matrix(file: &Gguf, device: &MlxDevice, m: &Matrix) -> Result<Lin> {
         ty,
         rows: m.rows,
         width: m.width,
+        flat: None,
     };
     if mapped(m, ty) {
         return Ok(lin(file.load_tensor_mapped(&m.parts[0].0, device)?));
@@ -277,7 +282,58 @@ fn sketch(device: &MlxDevice, full: &Lin) -> Result<Lin> {
             out.copy_from_slice(&q3_k::quantize(&wide, full.width, None));
             anyhow::Ok(())
         })?;
-    Ok(Lin { data, ty: SKETCH, ..*full })
+    Ok(Lin { data, ty: SKETCH, flat: None, ..*full })
+}
+
+/// The type of `flat` for a matrix that long windows multiply. Unpacking Q8_0 in
+/// every product took a tenth of its time, and F32 is not a type of the matrix
+/// units. The matrices of "q4_lift", of single streams and of the n-gram rows are
+/// multiplied by other kernels.
+fn flat_type(key: &str, ty: GgmlType, rows: usize, width: usize) -> Option<GgmlType> {
+    let own = [ATTN[1], ATTN[2], FFN[1], FFN[2], "ple_key_value"].contains(&key);
+    match ty {
+        _ if own || rows == 1 || width == 4 => None,
+        GgmlType::Q8_0 if width % 256 == 0 => Some(GgmlType::F16),
+        GgmlType::F32 => Some(GgmlType::BF16),
+        _ => None,
+    }
+}
+
+fn flat_size(rows: usize, width: usize) -> usize {
+    // The kernels read whole tiles of 64 rows.
+    rows.next_multiple_of(64) * width * 2
+}
+
+/// Exactly the numbers of `w` as `ty`, or none.
+fn flat(device: &MlxDevice, w: &Lin, ty: GgmlType) -> Result<Option<(B, GgmlType)>> {
+    let n = flat_size(w.rows, w.width) / 2;
+    if ty == GgmlType::BF16 {
+        let from = &w.data.as_logical_slice::<f32>()?[..w.rows * w.width];
+        if !from.iter().all(|x| x.to_bits() & 0xffff == 0) {
+            return Ok(None);
+        }
+        let mut data = device.alloc_buffer(2 * n, DType::BF16, vec![n])?;
+        for (to, x) in data.as_logical_mut_slice::<bf16>()?.iter_mut().zip(from) {
+            *to = bf16::from_f32(*x);
+        }
+        return Ok(Some((data, ty)));
+    }
+    let mut data = device.alloc_buffer(2 * n, DType::F16, vec![n])?;
+    let from: &[u8] = w.data.as_slice()?;
+    let row = bytes(w.ty, 1, w.width);
+    data.as_logical_mut_slice::<f16>()?
+        .par_chunks_mut(w.width)
+        .zip(from.par_chunks(row))
+        .take(w.rows)
+        .for_each(|(to, from)| {
+            for (to, block) in to.chunks_exact_mut(32).zip(from.chunks_exact(34)) {
+                let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+                for (to, x) in to.iter_mut().zip(&block[2..]) {
+                    *to = f16::from_f32(f32::from(*x as i8) * scale);
+                }
+            }
+        });
+    Ok(Some((data, ty)))
 }
 
 /// Bytes of all roots, and of the largest one.
@@ -338,6 +394,18 @@ impl Source {
             return Ok(0);
         }
         Ok(size.next_multiple_of(page()?))
+    }
+
+    /// What `load` holds on top of those two when the limit has room for it, on
+    /// a GPU with matrix units: `flat` of the layers.
+    pub(crate) fn flat_bytes(&self) -> Result<usize> {
+        let page = page()?;
+        let layers = layout::body(&self.files)?;
+        let matrices = layers.iter().take(LAYERS).flat_map(|part| &part.matrices);
+        Ok(matrices
+            .filter(|m| !vector(m) && flat_type(m.key, run_type(m), m.rows, m.width).is_some())
+            .map(|m| flat_size(m.rows, m.width).next_multiple_of(page))
+            .sum())
     }
 
     /// Exactly what `load` will hold, known before anything is allocated.
@@ -405,12 +473,25 @@ impl Source {
         } else {
             None
         };
+        let gpu = Gpu::new(device);
+        let extra = self.flat_bytes()?;
+        if matrix_units(device) && weight_bytes + extra <= limit {
+            weight_bytes += extra;
+            for block in &mut blocks {
+                for (key, w) in &mut block.matrices {
+                    if let Some(ty) = flat_type(key, w.ty, w.rows, w.width) {
+                        w.flat = flat(device, w, ty)?;
+                    }
+                }
+            }
+        }
         let embedding = layout::embedding(&self.files)?;
         Ok(Graph {
-            gpu: Gpu::new(device),
+            gpu,
             scratch: Scratch::new(used),
             beside: Scratch::new(used),
             open: None,
+            exact: false,
             parts: false,
             descriptor: self.descriptor.clone(),
             blocks,

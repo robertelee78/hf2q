@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- DeepSeek V4.1 Flash-1214 drafts by default on an M5 Max with 128 GB. A chat writes 41 tokens per second instead of 34, requests from omp 50 to 52 instead of 33, and a new prompt of 61,000 tokens is answered after 45 to 49 seconds instead of 61. The README has a guide for these Macs.
+- Qwen4-35B-A3B reads long new prompts faster: on an M5 Max with 128 GB the first text of a 42,300-token prompt comes after 7.7 seconds instead of 8.4. This takes up to 3 GB more memory; if that is not free, hf2q goes without it.
+- The ready screen shows what you get: whether hf2q drafts, how long a conversation can be, and how many run at once.
+
+### Fixed
+
+- Qwen4: when a number in the model becomes too large for the fast way to read a long prompt, hf2q reads that part again in full precision. Before, the request ended with an error.
+- Flash-1214: no warning about the side files that macOS puts beside a drafter on some disks.
+
 ## [0.1.40]
 
 ### Added

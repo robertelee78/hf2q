@@ -44,6 +44,13 @@ impl Steering {
 }
 
 impl Run<'_, '_, '_> {
+    /// Whether long windows keep what is added to the streams as F16. The kernels
+    /// that steer such an output take F32.
+    pub fn half_branches(&self) -> bool {
+        let own = |g: &Steering| matches!(g.hook, Hook::HcFoldPreEngram | Hook::FfnOutPreResidual);
+        self.pass.f16 && self.pass.tensor() && self.rows > SMALL && !self.glp.is_some_and(own)
+    }
+
     /// The output of a layer's attention or recurrence. The format defines the
     /// fold hook together with the attention output of the same layer. It does
     /// not speak of recurrent layers; steering their output too, since it is
@@ -143,7 +150,7 @@ impl Run<'_, '_, '_> {
         self.pass.barrier();
         self.pass.run(
             "q4_streams_steered",
-            [self.rows, flags, cut, usize::from(glp.bound.relu)],
+            [self.rows, flags, cut & 3 | x.halves(true), usize::from(glp.bound.relu)],
             &[
                 (1, &s.b[x.at], 0),
                 (2, &s.b[coeff], 0),

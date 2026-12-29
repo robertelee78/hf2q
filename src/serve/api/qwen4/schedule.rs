@@ -295,9 +295,12 @@ impl Schedule<'_, '_> {
         let kept = match stepped {
             Ok(kept) => kept,
             Err(error) => {
-                // Only these requests end; the others run in the next window.
                 let forward::Overflow(broken) = error.downcast()?;
                 drop((turns, caches));
+                if lane.graph.again(rows) {
+                    return Ok(());
+                }
+                // Only these requests end; the others run in the next window.
                 for n in broken.into_iter().rev() {
                     tracing::error!("Qwen4 request failed: a number in the model became too large");
                     let text = "Qwen4 cannot answer this request: a number in the model became too large";

@@ -744,7 +744,9 @@ fn first_drafter(
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
             // One that is named a drafter and is not one deserves a warning.
             // Opening something else, such as a pipe, could wait forever.
+            // "._" files are what macOS keeps beside a file on other disks.
             name.ends_with(".gguf")
+                && !name.starts_with("._")
                 && path.metadata().is_ok_and(|entry| entry.is_file())
                 && (name.contains("dspark") || counts_like_a_drafter(path))
         })

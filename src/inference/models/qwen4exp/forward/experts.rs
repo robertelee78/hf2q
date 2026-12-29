@@ -8,6 +8,9 @@ use mlx_native::{GgmlType, KernelArg, MTLSize};
 /// Rows of one expert that a tile takes at most.
 const TILE: usize = 128;
 const COUNT: usize = 256;
+/// Tiles that the down product does before their next columns. Matches the
+/// kernels, as TILE does.
+const SIDE: usize = 32;
 const LISTS: &str = "q4_lists_tensor";
 /// SIMD groups that list the rows, as many as have room in threadgroup memory.
 const GROUPS: usize = 30;
@@ -66,12 +69,20 @@ fn arg(b: &B) -> KernelArg<'_> {
 }
 
 impl Pass<'_, '_> {
+    /// Whether windows of more rows than this one would use the kernels here,
+    /// which round the down products to F16.
+    pub fn rounds_experts(&self, [gate, up, down]: [&Bank; 3], rows: usize) -> bool {
+        self.f16 && rows > SMALL && names(down).is_some() && names(gate).is_some() && gate.ty == up.ty
+    }
+
     /// Whether there are kernels for these matrices, where `half_experts` holds.
     pub fn expert_tiles(&mut self, [gate, up, down]: [&Bank; 3], rows: usize) -> Result<bool> {
         let (Some([first, _]), Some([_, second])) = (names(gate), names(down)) else {
             return Ok(false);
         };
-        if gate.ty != up.ty || gate.stride != up.stride {
+        // They read and write whole steps and tiles.
+        let whole = [(gate, 32), (up, 32), (down, 64)].iter().all(|(w, n)| w.width % 128 == 0 && w.rows % n == 0);
+        if gate.ty != up.ty || gate.stride != up.stride || !whole {
             return Ok(false);
         }
         let gpu = &mut *self.gpu;
@@ -142,14 +153,14 @@ impl Pass<'_, '_> {
                 (6, arg(&up.data)),
                 (7, arg(broken)),
             ],
-            MTLSize::new(most_tiles(rows) as u64, gate.rows.div_ceil(32) as u64, 1),
+            MTLSize::new(most_tiles(rows) as u64, (gate.rows / 32) as u64, 1),
             MTLSize::new(256, 1, 1),
         );
         Ok(())
     }
 
-    /// The down products of what `gate_up_tiles` wrote, with its lists.
-    pub fn down_tiles(&mut self, down: &Bank, x: &B, y: &B, rows: usize) -> Result<()> {
+    /// The down products of what `gate_up_tiles` wrote, as F16, with its lists.
+    pub fn down_tiles(&mut self, down: &Bank, [x, y, broken]: [&B; 3], rows: usize) -> Result<()> {
         let [_, name] = names(down).context("Qwen4 expert kernel")?;
         let gpu = &mut *self.gpu;
         let lists = gpu.lists.as_ref().context("Qwen4 expert lists")?;
@@ -166,11 +177,11 @@ impl Pass<'_, '_> {
                 (3, arg(&lists.tiles)),
                 (4, arg(&lists.rows)),
                 (5, arg(y)),
-                // Neither is used.
+                // Not used.
                 (6, arg(&down.data)),
-                (7, arg(&lists.tiles)),
+                (7, arg(broken)),
             ],
-            MTLSize::new(most_tiles(rows) as u64, down.rows.div_ceil(64) as u64, 1),
+            MTLSize::new(SIDE as u64, (most_tiles(rows).div_ceil(SIDE) * down.rows / 64) as u64, 1),
             MTLSize::new(256, 1, 1),
         );
         Ok(())
