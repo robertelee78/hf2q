@@ -21,13 +21,12 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    /// Best first: with the small output matrix for drafts and the unpacked
-    /// matrices for long windows, without those, and without both.
+    /// Best first: with the small output matrix for drafts, and without it.
     pub fn new(files: &std::sync::Arc<Files>) -> Result<Vec<Self>> {
         let source = Source::new(files.clone())?;
         let body = source.weight_bytes()? as u64;
-        let sketch = source.sketch_bytes()? as u64;
-        let extras = [sketch + source.flat_bytes()? as u64, sketch, 0];
+        let mut extras = vec![source.sketch_bytes()? as u64, 0];
+        extras.dedup();
         let projector = files.projector().map_or(0, |p| {
             let file = p.file();
             let elements = |name| file.tensor_info(name).map_or(0, |t| t.shape.iter().product());
