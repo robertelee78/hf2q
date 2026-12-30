@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 mod background;
+mod seen;
 mod singleton;
 pub(in crate::inference::models::deepseek4) use background::BackgroundRead;
+use seen::Seen;
 use singleton::Lane;
 
 // A single contiguous range can leave a few readers doing all the disk I/O.
@@ -179,7 +181,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
+fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
@@ -192,24 +194,24 @@ fn apply_policy(file: &File, policy: EngramIoPolicy) -> Result<()> {
         if result == -1 {
             return Err(io::Error::last_os_error().into());
         }
-        Ok(())
+        Ok(no_cache == 0)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = file;
         match policy {
-            EngramIoPolicy::Buffered => Ok(()),
+            EngramIoPolicy::Buffered => Ok(true),
             EngramIoPolicy::NoCache => Err(EngramReadError::NoCacheUnsupported),
         }
     }
 }
 
-/// Owns only a retained FD and capacity-bounded staging, never a table mapping,
-/// cache, pathname, or device object. Partitions are disjoint, sorted and
+/// Owns a retained FD with a read-only map of rows read before (see `seen`) and
+/// capacity-bounded staging, never a pathname or device object. Partitions are disjoint, sorted and
 /// bounded by `workers`. Flash singleton lanes may park between successful
 /// reads. A failed or cancelled job joins all readers before returning.
 pub struct EngramReader {
-    file: Arc<File>,
+    file: Arc<Seen>,
     decoder: GgufRowDecoder,
     source_range: Range<u64>,
     config: EngramReaderConfig,
@@ -313,12 +315,14 @@ impl EngramReader {
         let source = gguf.tensor_source(ENGRAM_TABLE_NAME)?;
         let decoder = table_decoder(gguf)?;
         let file = source.try_clone_file()?;
-        apply_policy(&file, config.io_policy)?;
-        Self::allocate(Arc::new(file), decoder, source.range(), config)
+        let kept = apply_policy(&file, config.io_policy)?;
+        let file = Arc::new(Seen::new(file, source.range(), kept)?);
+        file.look()?;
+        Self::allocate(file, decoder, source.range(), config)
     }
 
     fn allocate(
-        file: Arc<File>,
+        file: Arc<Seen>,
         decoder: GgufRowDecoder,
         source_range: Range<u64>,
         config: EngramReaderConfig,
@@ -473,7 +477,7 @@ impl EngramReader {
         // Never charge two reader stacks to one admitted partition.
         if !PARKED {
             self.shutdown_lanes();
-            apply_policy(&self.file, self.config.io_policy)?;
+            self.file.apply(self.config.io_policy)?;
         }
         if rows.len() > self.config.max_selected_rows {
             return Err(EngramReadError::Capacity {
@@ -725,7 +729,7 @@ impl Drop for EngramPrefetch<'_> {
 
 fn read_partition(
     worker: Arc<Mutex<WorkerStaging>>,
-    file: &File,
+    file: &Seen,
     decoder: GgufRowDecoder,
     source: Range<u64>,
     cancellation: &Cancellation,
@@ -757,7 +761,7 @@ fn read_partition(
                         "Engram cancelled",
                     ));
                 }
-                file.read_exact_at(bytes, offset)?;
+                file.read(bytes, offset)?;
                 Ok(())
             },
             &rows[index..index + 1],

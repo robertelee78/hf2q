@@ -15,7 +15,7 @@ mod hc;
 pub(crate) mod imatrix;
  mod index;
 mod joint;
-pub(crate) use joint::{Flight, SpanRead, Spent, MIN_SLICE};
+pub(crate) use joint::{Flight, SpanRead, Spare, Spent, MIN_SLICE};
 mod linear;
 mod served;
 pub(crate) mod steering;

@@ -38,15 +38,23 @@ struct Head {
     seed: Option<draft::Seed>,
 }
 
-/// A finished prompt's wide buffers. Freeing them takes the host about 10 ms,
-/// so the caller does it once the first token is out.
-pub(crate) struct Spent(#[allow(dead_code)] Box<Head>);
+/// A finished prompt's wide buffers, which the caller sorts out once the
+/// first token is out: that takes the host a few milliseconds.
+pub(crate) struct Spent(Box<Head>);
 
-/// The buffers of a finished span, for the next span of the same prompt. They
-/// hold nothing that it reads: it writes them first. Every span ends drained,
-/// so the GPU no longer uses them either.
+impl Spent {
+    pub(crate) fn into_spare(self) -> Spare {
+        let Head { scratch, state, wide_state, gather, text, .. } = *self.0;
+        Spare { scratch, state: wide_state.or(state), gather, text }
+    }
+}
+
+/// The buffers of a finished span, for the next span of this prompt or of the
+/// next one. New ones keep the GPU waiting about 30 ms for the host. They
+/// hold nothing that the next span reads: it writes them first. Every span
+/// ends drained, so the GPU no longer uses them either.
 #[derive(Default)]
-struct Spare {
+pub(crate) struct Spare {
     scratch: MlxBufferPool,
     state: Option<MlxBuffer>,
     gather: [Option<MlxBuffer>; 2],
@@ -70,6 +78,10 @@ pub(crate) struct SpanRead {
 }
 
 impl SpanRead {
+    pub(crate) fn reuse(&mut self, spare: Option<Spare>) {
+        self.spare = spare.unwrap_or(Spare { scratch: MlxBufferPool::packed(), ..Default::default() });
+    }
+
     pub(crate) fn covers(&self, start: usize, rows: usize) -> bool {
         (self.start, self.rows) == (start, rows)
     }
@@ -404,9 +416,7 @@ impl Flash1017 {
         if decoder {
             append.commit();
             if let Some(next) = reading {
-                let Head { scratch, state, wide_state, gather, text, .. } = *head;
-                let state = wide_state.or(state);
-                next.spare = Spare { scratch, state, gather, text };
+                next.spare = Spent(head).into_spare();
             } else {
                 *spent = Some(Spent(head));
             }
