@@ -61,7 +61,7 @@ const SPAN: usize = 256;
 /// Whether a decode tick sends its layers so far after this many. The host
 /// encodes the next ones meanwhile, and the GPU must not run out before that.
 fn decode_cut(layers: usize) -> bool {
-    matches!(layers, 2 | 5 | 12)
+    matches!(layers, 2 | 5 | 12 | 24)
 }
 
 // The most rows one writing graph holds: a lane checks at most its pending

@@ -197,11 +197,19 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<MlxBuffer> {
         let n = self.rows;
         let mut input = linear::ProjectionInput::new(x);
+        // So few rows share no converted input, so neither chain waits.
+        self.session.begin_lane();
         let (qr, q) = self.project_query(layer, &mut input)?;
+        self.session.end_lane();
+        self.session.begin_lane();
         let kv = self.project_window(layer, &mut input)?;
+        self.session.end_lane();
+        self.session.run_lanes();
         let heads = alloc(self.device, DType::F32, vec![n, HEADS * DIM], "joint heads")?;
         let mut first = 0;
+        // Each agent reads and writes its own cache: run them side by side.
         for lane in lanes.iter_mut() {
+            self.session.begin_lane();
             self.select_lane(lane, phases);
             let phase = self.attention_phases(layer);
             let rows = self.rows;
@@ -217,8 +225,10 @@ impl<'a> Encode<'a, '_> {
             lane.pass.packed_attention(layer, |pass| {
                 self.attention_heads(layer, &part, pass, &buffers, true, projected, &output)
             })?;
+            self.session.end_lane();
             first += rows;
         }
+        self.session.run_lanes();
         self.rows = n;
         self.project_heads(layer, &heads, &mut None)
     }
