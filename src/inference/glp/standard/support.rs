@@ -114,9 +114,18 @@ const KNOWN: &[&str] = &[
 /// What no hf2q engine implements, whatever the model.
 fn unimplemented(wire: &Wire) -> Vec<String> {
     let mut reasons = Vec::new();
-    for key in ["glp.preserve_norm", "controlvector.preserve_norm"] {
-        if !matches!(wire.metadata.get(key), None | Some(Value::Bool(false))) {
-            reasons.push(format!("{key} (restoring the original norm)"));
+    let norm = ["glp.preserve_norm", "controlvector.preserve_norm"];
+    match norm.map(|key| wire.metadata.get(key)) {
+        [Some(Value::Bool(a)), Some(Value::Bool(b))] if a != b => reasons.push(format!(
+            "{}={a} and {}={b} contradict each other (restoring the original norm)",
+            norm[0], norm[1]
+        )),
+        values => {
+            for (key, value) in norm.iter().zip(values) {
+                if !matches!(value, None | Some(Value::Bool(false))) {
+                    reasons.push(format!("{key} (restoring the original norm)"));
+                }
+            }
         }
     }
     for key in ["glp.clamp_tau", "glp.layer_taus"] {
