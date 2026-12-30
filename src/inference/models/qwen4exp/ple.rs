@@ -20,7 +20,7 @@ pub use storage::Timing;
 pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 const HEADS: usize = 16;
 const EOS: u32 = 248044;
-const TAIL: usize = 9;
+pub(super) const TAIL: usize = 9;
 
 /// The metadata that decides which rows of the table a token reads.
 pub(crate) const CONTROLS: [&str; 3] = [
@@ -252,6 +252,23 @@ impl Reader<'_> {
             tokens,
             &mut self.hashes[offset..offset + tokens.len()],
         )
+    }
+
+    /// Start to bring the table rows of `ahead`, the tokens after `read`, into
+    /// memory. A window reads them the same way if this fails or comes late.
+    pub(super) fn prefetch(&self, read: &[Token], ahead: &[Token]) {
+        let Some(first) = ahead.first() else {
+            return;
+        };
+        let mut from = Cursor { segment: first.segment, ..Cursor::default() };
+        let id = |t: &Token| if t.valid { t.id } else { EOS };
+        for token in &read[read.len().saturating_sub(2)..] {
+            from.lookback = [from.lookback[1], id(token)];
+        }
+        let mut rows = vec![[0; HEADS]; ahead.len()];
+        if self.source.hash.select(from, ahead, &mut rows).is_ok() {
+            self.storage.prefetch(self.source, rows);
+        }
     }
 
     /// One physical gather, with independent lookbacks and one pending

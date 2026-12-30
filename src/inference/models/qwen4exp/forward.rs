@@ -10,7 +10,7 @@ mod load;
 mod steer;
 
 use super::{
-    cache::{Cache, Component, Payload, Stream, Token},
+    cache::{Cache, Component, Mark, Payload, Stream, Token},
     files::{Descriptor, Stored},
     layout::VOCAB,
     ple,
@@ -133,6 +133,10 @@ pub struct Lane<'a> {
     pub proposed: Option<usize>,
     /// How many tokens to propose for the next window at most.
     pub draft: usize,
+    /// Return a mark after so many rows, see `Graph::keeps`; 0: none.
+    pub keep: usize,
+    /// The prompt rows that the next window is likely to read.
+    pub ahead: &'a [Token],
 }
 
 /// A window between two parts. What it has computed is in the scratch; the
@@ -147,7 +151,7 @@ struct Window {
     layer: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Kept {
     /// Rows of the window that are now part of the conversation.
     pub rows: usize,
@@ -155,6 +159,8 @@ pub struct Kept {
     pub proposals: Vec<u32>,
     /// They came from `sample`.
     pub copied: bool,
+    /// Of the row that `Lane::keep` asked for.
+    pub(crate) mark: Option<Mark>,
 }
 
 /// A number of these lanes was too large. Nothing of the window was sampled or
@@ -243,6 +249,12 @@ impl Graph<'_> {
     /// Whether other lanes can run between the parts of a long window.
     pub fn parts(&self) -> bool {
         self.parts
+    }
+
+    /// Whether a window of one lane can keep the state after one of its rows,
+    /// from `EMITTED` + 1 on, so that a mark there needs no window of its own.
+    pub fn keeps(&self) -> bool {
+        self.gpu.tensor
     }
 
     /// The next layer of the window that `part` has begun.
@@ -410,6 +422,11 @@ impl Graph<'_> {
                 && (rows <= SMALL || lanes.iter().all(|l| l.proposed.unwrap_or(0) == 0)),
             Refusal::History
         );
+        let keep = lanes[0].keep;
+        ensure!(
+            keep == 0 || (lanes.len() == 1 && self.keeps() && keep > SMALL && keep < rows),
+            Refusal::History
+        );
         if let Some(open) = &open {
             let same = |(a, b): (&Span, &Span)| (a.rows, a.prefix) == (b.rows, b.prefix);
             ensure!(
@@ -418,7 +435,8 @@ impl Graph<'_> {
             );
         } else {
             let device = self.gpu.device;
-            self.scratch.reserve(device, rows, lanes.len(), self.gpu.joined)?;
+            self.scratch.reserve(device, rows, lanes.len().max(1 + usize::from(keep != 0)), self.gpu.joined)?;
+            self.scratch.keep = keep;
             self.scratch.sheet(device, &spans, self.gpu.tensor)?;
             if let Some(glp) = &self.glp {
                 self.scratch.steering(device, rows, glp.rank)?;
@@ -453,24 +471,33 @@ impl Graph<'_> {
             let mut x = Streams::new("x0");
             // Only the first layer is independent of the n-gram rows.
             let batches = {
-                let s = &self.scratch;
+                let glp = self.glp.as_ref();
+                let seen = self.seen.as_ref();
+                let scratch = &mut self.scratch;
                 table.gather_lanes(&inputs, stop, || {
-                    Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
+                    Run { pass: &mut pass, s: scratch, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp, seen }
                         .layer(&blocks[0], 0, &mut x)?;
-                    pass.send()
+                    pass.send()?;
+                    // The first layer, which runs meanwhile, reads none of this.
+                    scratch.phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))
                 })?
             };
             if ngrams {
-                let mut values = Vec::with_capacity(rows * 2048);
+                let plane = self.scratch.b.get_mut("ngram").context("Qwen4 scratch")?;
+                let mut out = &mut plane.as_logical_mut_slice::<f32>()?[..];
                 for batch in &batches {
-                    values.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
+                    let bits = batch.bf16_bits();
+                    let (part, rest) = std::mem::take(&mut out).split_at_mut(bits.len());
+                    let rows = part.par_chunks_mut(2048).zip(bits.par_chunks(2048));
+                    rows.with_min_len(SMALL).for_each(|(out, bits)| {
+                        for (out, &v) in out.iter_mut().zip(bits) {
+                            *out = bf16::from_bits(v).to_f32();
+                        }
+                    });
+                    out = rest;
                 }
-                self.scratch.write("ngram", 0, &values)?;
             }
             let held = batches.into_iter().map(ple::Batch::hold).collect();
-            // The first layer, which runs meanwhile, reads none of this.
-            self.scratch
-                .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
 
             // The draft block trails by one row: it reads a row's last streams
             // together with the token after it.
@@ -585,8 +612,11 @@ impl Graph<'_> {
                 ..run
             };
             run.read(w, ATTN, &mut x, run.pass.cut(&w.all(QSA_IN)?, trailing))?;
-            run.heads(w, LAYERS)?;
+            run.heads(w, LAYERS, false)?;
             run.pass.send()?;
+        }
+        if let [lane] = &*lanes {
+            table.prefetch(lane.tokens, lane.ahead);
         }
         // The caller samples while the draft block catches up.
         pass.wait(target)?;
@@ -639,6 +669,7 @@ impl Graph<'_> {
                 rows: if range.is_empty() { lane.tokens.len() } else { n },
                 copied: !proposals.is_empty(),
                 proposals,
+                mark: None,
             });
         }
         drop(logits);
@@ -667,6 +698,9 @@ impl Graph<'_> {
                 stage.hidden = row;
             }
             stages.push(stage);
+        }
+        if keep != 0 {
+            kept[0].mark = Some(self.mark(&lanes[0], spans[0], trail.first().copied(), hidden)?);
         }
         let mut lead = Vec::new();
         for (i, (lane, span)) in lanes.iter().zip(&spans).enumerate() {
@@ -758,6 +792,51 @@ impl Graph<'_> {
         }
         self.scratch.states = states;
         Ok(Some(kept))
+    }
+
+    /// The mark after `Lane::keep` rows of the window that has just run.
+    fn mark(&self, lane: &Lane<'_>, span: Span, trail: Option<Span>, hidden: &str) -> Result<Mark> {
+        let (s, n) = (&self.scratch, lane.keep);
+        let mut progress = lane.slot.progress();
+        // The draft block trails by one row.
+        let before = match span.prefix {
+            0 => None,
+            _ => lane.slot.positions(Stream::Target)?.last().transpose()?,
+        };
+        for &token in &lane.tokens[..n] {
+            progress.target.push(token, false)?;
+        }
+        if trail.is_some() {
+            for token in before.into_iter().chain(lane.tokens[..n - 1].iter().copied()) {
+                progress.mtp.push(token, false)?;
+            }
+        }
+        let end = span.prefix + n;
+        lane.slot.mark_at(progress, |component, out| {
+            match component {
+                Component::Recurrent(i) => out.extend_from_slice(bytes_of(s.kept(i)?.0, 0, 32 * 128 * 128)?),
+                Component::Convolution(i) => {
+                    let (tails, at) = s.kept(i)?.1;
+                    out.extend_from_slice(bytes_of(tails, at, 32768)?);
+                }
+                Component::RawTail(LAYERS) => {
+                    out.extend_from_slice(&s.tail(LAYERS, trail.context(Refusal::History)?, end - 1)?);
+                }
+                Component::RawTail(i) => out.extend_from_slice(&s.tail(i, span, end)?),
+                Component::PreMixer => {
+                    out.extend_from_slice(bytes_of(&s.b[hidden], (span.start + n - 1) * 8192, 8192)?);
+                }
+                Component::PleConvolution => {
+                    let rows = &s.b["normalized"].as_logical_slice::<f32>()?[(span.start + n - ple::TAIL) * 8192..];
+                    let rows: [&[f32]; ple::TAIL] = std::array::from_fn(|i| &rows[i * 8192..][..8192]);
+                    for channel in 0..8192 {
+                        out.extend_from_slice(bytemuck::bytes_of(&rows.map(|row| row[channel])));
+                    }
+                }
+                _ => return Err(Refusal::History.into()),
+            }
+            Ok(())
+        })
     }
 
     /// Restore the recurrent states of partly kept windows, and let the draft

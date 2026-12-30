@@ -104,6 +104,8 @@ pub(super) struct Slot {
     pub committed: u64,
     pub pending_except_ple: u64,
     pub pending_ple: u64,
+    /// Bytes one window may bring, wherever they are written.
+    pub window_payload: u64,
     pub anchor: u64,
     pub metal: u64,
     pub largest_buffer: u64,
@@ -131,24 +133,20 @@ impl Slot {
             let allocated = n.next_multiple_of(page) as u64;
             slot.cache_padding += allocated - n as u64;
             slot.committed += allocated;
-            let rows = plane.pending_rows(window.tokens, window.boundaries);
-            let pending = rows * plane.row_bytes;
-            let borrowed = matches!(plane.component, PleHashes | PleConvolution);
-            if borrowed {
-                // One hash span and one tail span, not a new allocation per cut.
-                slot.pending_ple += pending.next_multiple_of(page) as u64;
+            slot.window_payload += (plane.pending_rows(window.tokens, window.boundaries) * plane.row_bytes) as u64;
+            // The graph writes these to their final place, see `Payload::Placed`.
+            let placed = matches!(plane.component, Keys(_) | Values(_) | Pools(_));
+            // A window is published at a single boundary.
+            let rows = if placed { 0 } else { plane.pending_rows(window.tokens, 1) };
+            let pending = (rows * plane.row_bytes).next_multiple_of(page) as u64;
+            if matches!(plane.component, PleHashes | PleConvolution) {
+                // Borrowed from the reader of the table by the last lane.
+                slot.pending_ple += pending;
             } else {
-                // At most one allocation per cut. Fixed planes are repeated
-                // in full. For append ranges allow every split a partial page.
-                let pages = if rows == window.boundaries {
-                    plane.row_bytes.next_multiple_of(page) * rows
-                } else {
-                    pending.next_multiple_of(page) + (window.boundaries - 1) * page
-                };
-                slot.pending_except_ple += pages as u64;
+                slot.pending_except_ple += pending;
                 if plane.precision.is_some() {
-                    slot.metal += pages as u64;
-                    slot.largest_buffer = slot.largest_buffer.max(pending as u64);
+                    slot.metal += pending;
+                    slot.largest_buffer = slot.largest_buffer.max(pending);
                 }
             }
             if plane.precision.is_some() {
@@ -171,6 +169,7 @@ pub(super) struct Provisional {
     pub decode_staging: u64,
     pub allocator_driver_and_metadata: u64,
     pub stash: u64,
+    pub parked: u64,
     pub codecs_per_slot: Vec<cache::Extension>,
 }
 
@@ -204,6 +203,9 @@ pub(super) struct Profile<'a> {
     /// Decoded pictures and the encoder's memory for the largest one.
     pub media: u64,
     pub stash: u64,
+    /// Most for conversations that no slot holds: `stash`, and what the slots
+    /// do not use yet.
+    pub parked: u64,
     pub matrix_units: bool,
     /// Most rows of one window.
     pub window: usize,
@@ -278,6 +280,7 @@ impl Profile<'_> {
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             stash: self.stash,
+            parked: self.parked,
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;

@@ -201,16 +201,16 @@ impl Descriptor {
                 staging_bytes += BLOCK;
                 staging_pages_bytes += pages(BLOCK);
                 worker_stack_and_guard_bytes = (lanes + 2) * (pages(STACK) + budget.page);
-                // Rows come from the mapped file, whose pages the system can
-                // take back. Budget every page that one window can touch.
+                // Rows come from the mapped file. Each is copied when it is read,
+                // and the system can take its page back after that: what it keeps
+                // is file cache, for which `reserve` leaves room.
                 let offset = self.table.as_ref().map_or(0, |t| t.offset(0)) as usize % budget.page;
                 let per_row = if offset % stored == 0 && budget.page % stored == 0 {
                     budget.page
                 } else {
                     pages(stored + budget.page - 1)
                 };
-                cached_file_pages_bytes =
-                    (tokens * HEADS * per_row).min(pages(offset + self.rows * stored));
+                cached_file_pages_bytes = ((lanes + 1) * per_row).min(pages(offset + self.rows * stored));
                 stored
             }
         };

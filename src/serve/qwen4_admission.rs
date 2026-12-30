@@ -357,9 +357,11 @@ fn admit(
     let matrix_units = forward::matrix_units(&device);
     let weights = Weights::new(files, matrix_units)?;
     let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
-    let stash = config
+    let parked = config
         .slot_spill_budget_bytes
         .unwrap_or(operator_settings::DEFAULT_SLOT_SPILL_BUDGET_BYTES.min(physical / 16));
+    // The rest is borrowed from slots that are not full, see `Conversations`.
+    let stash = parked - parked / 4;
     let media = |slots| files.projector().map_or(0, |_| {
         use crate::inference::vision::qwen4::{largest_picture, PATCH_BYTES};
         let most = largest_picture(physical);
@@ -404,6 +406,7 @@ fn admit(
                         true => stash - plan::BESIDE,
                         false => stash,
                     },
+                    parked,
                     matrix_units,
                     window,
                     parts,
@@ -715,6 +718,8 @@ pub(super) struct Runtime {
     pub pending: usize,
     /// Memory for conversations that no slot holds.
     pub stash: usize,
+    /// The most of it while the slots are not full.
+    pub parked: usize,
     pub peak: u64,
     pub reservation: Reservation,
 }
@@ -772,8 +777,9 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
         parts: terms.parts,
         weights: terms.weights.body as usize,
         committed: slot.committed as usize,
-        pending: (slot.pending_except_ple + slot.pending_ple) as usize,
+        pending: slot.window_payload as usize,
         stash: terms.provisional.stash as usize,
+        parked: terms.provisional.parked as usize,
         peak: terms.peak,
         reservation,
     })
