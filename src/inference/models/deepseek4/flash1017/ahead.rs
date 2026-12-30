@@ -19,7 +19,11 @@ pub(super) struct Turns {
 impl Turns {
     pub(super) fn new(device: &MlxDevice, cfg: &Deepseek4Config, context: usize) -> Result<Self> {
         let arena = || ForwardArena::allocate(device, cfg, 1, context);
-        Ok(Self { arenas: [arena()?, arena()?], turn: 0, spare: None })
+        Ok(Self {
+            arenas: [arena()?, arena()?],
+            turn: 0,
+            spare: None,
+        })
     }
 }
 
@@ -86,7 +90,11 @@ impl Ahead {
     /// so the GPU has also written the likely token.
     pub(super) fn fits(&self, slot: usize, start: usize, token: u32) -> bool {
         (self.slot, self.start) == (slot, start)
-            && self.embedding.ids.as_slice::<u32>().is_ok_and(|ids| ids[0] == token)
+            && self
+                .embedding
+                .ids
+                .as_slice::<u32>()
+                .is_ok_and(|ids| ids[0] == token)
     }
 
     pub(super) fn undo(mut self) -> Result<()> {
@@ -120,16 +128,24 @@ impl Encode<'_, '_> {
             Some(arena) => arena,
             None => EmbeddingArena {
                 ids: alloc_persistent(self.device, DType::U32, vec![1], "likely token")?,
-                gathered: alloc_persistent(self.device, DType::F32, vec![1, 1, hidden], "embedding")?,
+                gathered: alloc_persistent(
+                    self.device,
+                    DType::F32,
+                    vec![1, 1, hidden],
+                    "embedding",
+                )?,
                 state: alloc_persistent(self.device, DType::F32, vec![1, 4, hidden], "embedding")?,
             },
         };
-        let row = logits.slice_view(0, vocab as usize).with_shape(vec![vocab as usize])?;
+        let row = logits
+            .slice_view(0, vocab as usize)
+            .with_shape(vec![vocab as usize])?;
         let peak = alloc_persistent(self.device, DType::F32, vec![1], "likely score")?;
         let count = self.device.alloc_buffer(4, DType::U32, vec![1])?;
         let mut words = count.clone();
         words.as_mut_slice::<u32>()?[0] = vocab;
-        self.session.barrier_between(&[&row, &count], &[&embedding.ids, &peak]);
+        self.session
+            .barrier_between(&[&row, &count], &[&embedding.ids, &peak]);
         dispatch_argmax_f32(
             self.session.encoder_mut(),
             self.registry,
@@ -186,14 +202,34 @@ impl Encode<'_, '_> {
             .with_shape(embedding.state.shape().to_vec())?;
         let fuse = graph.fuse_singleton_hc();
         let state = graph.layer(
-            0, pool, storage, &mut pass, state, LayerRows::Ready(&[]), width, flash, glp, None,
-            None, fuse,
+            0,
+            pool,
+            storage,
+            &mut pass,
+            state,
+            LayerRows::Ready(&[]),
+            width,
+            flash,
+            glp,
+            None,
+            None,
+            fuse,
         )?;
         let command = Running(graph.submit_layer_prefix()?);
         let rows = gather::allocate(graph.device, 1, width)?;
         let state = graph.layer(
-            1, pool, storage, &mut pass, state, LayerRows::Retained(&rows), width, flash, glp,
-            None, None, fuse,
+            1,
+            pool,
+            storage,
+            &mut pass,
+            state,
+            LayerRows::Retained(&rows),
+            width,
+            flash,
+            glp,
+            None,
+            None,
+            fuse,
         )?;
         let empty = crate::inference::native_observation::encoder(graph.device.command_encoder()?);
         let commands = std::mem::replace(graph.session.encoder_mut(), empty);
@@ -203,7 +239,11 @@ impl Encode<'_, '_> {
             start,
             command,
             embedding,
-            next: Prepared { state, rows, commands },
+            next: Prepared {
+                state,
+                rows,
+                commands,
+            },
             rotary,
             invalid,
             cursor,
@@ -217,7 +257,9 @@ impl Encode<'_, '_> {
 impl Flash1017 {
     /// Before anything but the expected token looks at a conversation.
     pub(super) fn settle_ahead(&mut self) {
-        let Some(ahead) = self.ahead.take() else { return };
+        let Some(ahead) = self.ahead.take() else {
+            return;
+        };
         let slot = ahead.slot;
         if let Err(error) = ahead.undo() {
             tracing::error!(%error, slot, "undoing a token started early failed");

@@ -32,7 +32,10 @@ impl Seen {
         // SAFETY: the file stays open, and a model file that is in use is not
         // written; the weights are mapped under the same rule.
         let map = unsafe {
-            memmap2::MmapOptions::new().offset(start).len(len as usize).map(&file)?
+            memmap2::MmapOptions::new()
+                .offset(start)
+                .len(len as usize)
+                .map(&file)?
         };
         map.advise(memmap2::Advice::Random)?;
         let words = len.div_ceil(PAGE).div_ceil(64);
@@ -59,7 +62,9 @@ impl Seen {
                 if first * PAGE as usize >= seen.map.len() || !seen.kept.load(Ordering::Relaxed) {
                     return;
                 }
-                let Some(found) = seen.resident(first) else { return };
+                let Some(found) = seen.resident(first) else {
+                    return;
+                };
                 seen.mark(first, &found);
             }
         })?;
@@ -87,7 +92,9 @@ impl Seen {
                     tracing::debug!(bytes = from, "Engram table kept in memory");
                     return;
                 }
-                let Some(mut found) = seen.resident(first) else { return };
+                let Some(mut found) = seen.resident(first) else {
+                    return;
+                };
                 if found.iter().any(|found| found & 1 == 0) {
                     if crate::core::hardware::memory_is_short() {
                         return;
@@ -98,7 +105,11 @@ impl Seen {
                             thread::sleep(Duration::from_millis(50));
                         }
                         let part = &mut part[..PART.min(end - at)];
-                        if seen.file.read_exact_at(part, seen.start + at as u64).is_err() {
+                        if seen
+                            .file
+                            .read_exact_at(part, seen.start + at as u64)
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -124,7 +135,11 @@ impl Seen {
         // SAFETY: the range lies in the map, and `found` has one byte for
         // each of its pages.
         let result = unsafe {
-            libc::mincore(self.map.as_ptr().add(from).cast(), len, found.as_mut_ptr().cast())
+            libc::mincore(
+                self.map.as_ptr().add(from).cast(),
+                len,
+                found.as_mut_ptr().cast(),
+            )
         };
         (result == 0).then_some(found)
     }
@@ -133,7 +148,11 @@ impl Seen {
     fn mark(&self, first: usize, found: &[u8]) {
         for (i, bits) in found.chunks(64).enumerate() {
             let mut word = 0;
-            for (bit, _) in bits.iter().enumerate().filter(|(_, found)| **found & 1 != 0) {
+            for (bit, _) in bits
+                .iter()
+                .enumerate()
+                .filter(|(_, found)| **found & 1 != 0)
+            {
                 word |= 1u64 << bit;
                 // The first touch costs a page fault. Not in a prompt.
                 std::hint::black_box(self.map[(first + i * 64 + bit) * PAGE as usize]);
@@ -180,7 +199,9 @@ impl Seen {
 
     pub(super) fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         let from = offset.wrapping_sub(self.start) as usize;
-        let mapped = from.checked_add(bytes.len()).and_then(|end| self.map.get(from..end));
+        let mapped = from
+            .checked_add(bytes.len())
+            .and_then(|end| self.map.get(from..end));
         let Some(mapped) = mapped.filter(|m| !m.is_empty() && self.kept.load(Ordering::Relaxed))
         else {
             return self.file.read_exact_at(bytes, offset);
