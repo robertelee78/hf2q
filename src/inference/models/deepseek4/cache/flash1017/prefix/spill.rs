@@ -1,5 +1,5 @@
 //! Conversations whose slot another one took, in host memory. The bytes are
-//! those of a `--kv-persist` file and are checked the same way on return.
+//! those of a `--kv-persist` file, without its checksums.
 use super::*;
 
 /// The most to keep on a Mac without room for all restore points.
@@ -22,7 +22,7 @@ impl Found {
         key: &Key,
         schedule: disk::Schedule,
     ) -> Result<bool> {
-        disk::install(cache, &self.image, input, key, schedule, self.at)
+        disk::install(cache, &self.image, input, key, schedule, self.at, false)
     }
 }
 
@@ -133,7 +133,7 @@ impl Spill {
         }
         let mut image = Vec::new();
         image.try_reserve_exact(usize::try_from(size)?)?;
-        disk::write(cache, &mut image, turn, schedule, size)?;
+        disk::write(cache, &mut image, turn, schedule, size, false)?;
         self.images.push(image);
         Ok(())
     }

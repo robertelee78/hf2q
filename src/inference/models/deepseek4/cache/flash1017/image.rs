@@ -12,6 +12,10 @@ use super::storage::{
 };
 use super::*;
 
+/// In place of the checksums of a copy that never leaves this process: they
+/// guard files, and took longer than the copy itself.
+pub(super) const UNSEALED: [u8; 32] = [0; 32];
+
 fn magic(identity: &CacheIdentity) -> &'static [u8; 8] {
     if identity.is_approximate() {
         b"D41CED01"
@@ -50,7 +54,7 @@ fn number(input: &mut &[u8]) -> Result<usize> {
 impl Cache {
     /// Call at a committed token boundary, after the encoder has completed.
     pub fn write_image(&self, out: impl Write) -> Result<()> {
-        self.write_scoped_image(out, &[], None).map(drop)
+        self.write_scoped_image(out, &[], None, true).map(drop)
     }
 
     // A prompt checkpoint can precede committed output. Its append-only
@@ -61,6 +65,7 @@ impl Cache {
         mut out: impl Write,
         scope: &[u8],
         anchor: Option<&Snapshot>,
+        sealed: bool,
     ) -> Result<[u8; 32]> {
         ensure!(!self.poisoned, "cannot persist a poisoned V4.1 cache");
         let (position, progress, mut overwrite) = if let Some(anchor) = anchor {
@@ -79,7 +84,9 @@ impl Cache {
         let mut hash = Sha256::new();
         let mut emit = |data: &[u8]| -> Result<()> {
             out.write_all(data)?;
-            hash.update(data);
+            if sealed {
+                hash.update(data);
+            }
             Ok(())
         };
         emit(scope)?;
@@ -114,7 +121,7 @@ impl Cache {
                 emit(self.storage.section(kind, position)?)
             }
         })?;
-        let digest: [u8; 32] = hash.finalize().into();
+        let digest = if sealed { hash.finalize().into() } else { UNSEALED };
         out.write_all(&digest)?;
         Ok(digest)
     }
@@ -137,6 +144,7 @@ impl Cache {
             &plan,
             identity,
             &identity.fingerprint(&config)?,
+            true,
         )?;
         let mut cache = Self::allocate(device, config, context, identity)?;
         decoded.install(&mut cache, Vec::new())?;
@@ -164,6 +172,7 @@ impl<'a> Decoded<'a> {
         to: &Plan,
         identity: CacheIdentity,
         fingerprint: &[u8; 32],
+        sealed: bool,
     ) -> Result<Self> {
         let (body, checksum) = image
             .split_at_checked(image.len().saturating_sub(32))
@@ -225,7 +234,7 @@ impl<'a> Decoded<'a> {
         })?;
         ensure!(input.is_empty(), "trailing V4.1 anchor data");
         ensure!(
-            &Sha256::digest(body)[..] == checksum,
+            if sealed { Sha256::digest(body)[..] == *checksum } else { UNSEALED == *checksum },
             "V4.1 anchor checksum mismatch"
         );
         let mut tokens = Vec::new();
@@ -325,6 +334,7 @@ pub(super) fn write_points<'a>(
     points: impl Iterator<Item = &'a Point>,
     image: &[u8; 32],
 ) -> Result<()> {
+    let sealed = *image != UNSEALED;
     let mut hash = Sha256::new();
     hash.update(image);
     let mut size = 32u64;
@@ -335,11 +345,13 @@ pub(super) fn write_points<'a>(
             &point.windows[..],
         ] {
             out.write_all(part)?;
-            hash.update(part);
+            if sealed {
+                hash.update(part);
+            }
             size += part.len() as u64;
         }
     }
-    out.write_all(&hash.finalize())?;
+    out.write_all(&if sealed { hash.finalize().into() } else { UNSEALED })?;
     out.write_all(&size.to_le_bytes())?;
     Ok(())
 }
@@ -369,12 +381,18 @@ pub(super) fn read_points(
     image: &[u8],
     plan: &Plan,
     position: usize,
+    sealed: bool,
 ) -> Result<Vec<Point>> {
     let (body, digest) = block.split_last_chunk::<32>().context("truncated V4.1 points")?;
-    let mut hash = Sha256::new();
-    hash.update(image.last_chunk::<32>().context("truncated V4.1 anchor")?);
-    hash.update(body);
-    ensure!(hash.finalize()[..] == digest[..], "V4.1 points checksum mismatch");
+    let expected = if sealed {
+        let mut hash = Sha256::new();
+        hash.update(image.last_chunk::<32>().context("truncated V4.1 anchor")?);
+        hash.update(body);
+        hash.finalize().into()
+    } else {
+        UNSEALED
+    };
+    ensure!(expected == *digest, "V4.1 points checksum mismatch");
     let mut points: Vec<Point> = Vec::new();
     let mut valid = true;
     each_point(body, |at, windows| {

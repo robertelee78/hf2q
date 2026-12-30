@@ -553,6 +553,17 @@ impl Flash1017 {
             }
             _ => None,
         };
+        // The buffers of the prompt before: getting new ones takes the host
+        // longer than anything else that the GPU waits for here.
+        let mut spare = match staged {
+            Some(_) => {
+                let mut spare = self.spare.take().unwrap_or_else(Spare::new);
+                scratch = std::mem::take(&mut spare.scratch);
+                scratch.carry_over()?;
+                Some(spare)
+            }
+            None => None,
+        };
         let (ready, prefetch) = if primed {
             // Recompute and compare every row in selection order, including
             // duplicates. Slot and position alone cannot authenticate a read.
@@ -664,6 +675,15 @@ impl Flash1017 {
                         &mut compact_ids[lane.order],
                         residual.take(),
                     )?);
+                } else if let Some(spare) = &mut spare {
+                    let (old, text) = (spare.state.take(), spare.text.take());
+                    let arena = graph.embed_steered(lane.tokens, old.clone(), text.clone())?;
+                    let [ids, plain] = text.map_or([None, None], |old| old.map(Some));
+                    spare.text = Spare::wider(ids, &arena.ids)
+                        .zip(Spare::wider(plain, &arena.gathered))
+                        .map(Into::into);
+                    spare.state = Spare::wider(old, &arena.state);
+                    states[lane.order] = Some(arena.state);
                 } else if !packed && !split {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
@@ -737,8 +757,12 @@ impl Flash1017 {
             let mut table = None;
             for layer in 0..cfg.layer_plans.len() {
                 if let Some((later, ids)) = &staged {
-                    let upload = |slot, rows: &[half::bf16]| {
-                        gather::gather_rows(device, None, total, width, slot, rows)
+                    let kept = &mut spare.as_mut().expect("staged prompt").gather;
+                    let mut upload = |slot: usize, rows: &[half::bf16]| -> Result<MlxBuffer> {
+                        let old = kept[slot].take();
+                        let new = gather::gather_rows(device, old.clone(), total, width, slot, rows)?;
+                        kept[slot] = Spare::wider(old, &new);
+                        Ok(new)
                     };
                     if layer == 1 {
                         let read = pending.take().expect("first table");
@@ -936,7 +960,10 @@ impl Flash1017 {
                 }
             }
         }
-        if writing {
+        if let Some(mut spare) = spare {
+            spare.scratch = scratch;
+            self.spare = (!crate::core::hardware::memory_is_short()).then_some(spare);
+        } else if writing {
             self.alone.1 = scratch;
         } else if let Some(next) = next {
             self.encode_scratch = Some(EncodeScratch {
