@@ -2,6 +2,7 @@
 //! A descriptor, portable manifest or canonical first shard must select the
 //! same complete C5 generation. A local declaration is not authentication.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -30,7 +31,7 @@ use crate::inference::{
         cache::flash1017::{prefix::Execution, storage::{points, Plan}},
         dspark,
         engram::reader::ENGRAM_TABLE_NAME,
-        residency::{added_bytes, replaced, RESTORED_WORKSPACE},
+        residency::{added_bytes, output_stays_packed, replaced, RESTORED_WORKSPACE},
         resource_admission::{is_v41_elementwise, ScratchEnvelope},
         weights::{validate_profile_storage, validate_tensor_catalog},
         Deepseek4Config, Deepseek4Variant, ARCH_DEEPSEEK41,
@@ -69,6 +70,8 @@ pub(crate) struct Prepared {
     pub bundle: Option<ResolvedSplitBundle>,
     pub first_shard: std::path::PathBuf,
     gpu: Gpu,
+    /// The grouped projections that need no expanded copy, once looked up.
+    packed: std::cell::OnceCell<HashSet<String>>,
 }
 
 /// What the operator asked for, and which of it is only a default.
@@ -210,6 +213,20 @@ impl Prepared {
             }
         }
         shapes
+    }
+
+    /// Loading asks the same question of the same bytes.
+    fn stays_packed(&self, gguf: &GgufFile, name: &str) -> Result<bool> {
+        if self.packed.get().is_none() {
+            let mut packed = HashSet::new();
+            for spec in validate_tensor_catalog(gguf, &self.cfg)? {
+                if output_stays_packed(gguf, &spec.name)? {
+                    packed.insert(spec.name);
+                }
+            }
+            let _ = self.packed.set(packed);
+        }
+        Ok(self.packed.get().is_some_and(|packed| packed.contains(name)))
     }
 
     /// This GPU reads prompts in pieces of up to 8192 tokens.
@@ -387,6 +404,9 @@ impl Prepared {
                 continue;
             }
             let info = gguf.tensor_info(&spec.name).expect("validated verifier tensor");
+            if served && shape.stored_dense && self.stays_packed(gguf, &spec.name)? {
+                continue;
+            }
             let (keep, load) = added_bytes(&spec, info, served, shape.stored_dense);
             // Head8 replaces the source head.
             let released = served && spec.name == "output.weight";
@@ -555,6 +575,7 @@ pub(super) fn inspect(
         bundle,
         first_shard,
         gpu,
+        packed: Default::default(),
         vision,
         images_off,
         points: 0,

@@ -349,7 +349,9 @@ impl Flash1017 {
         load_stage(LoadStage::CacheAllocation);
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let (mut weights, gguf) = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
+        let restores = stored_dense && served && matches!(shape, DeepSeek41Shape::Main);
+        let (mut weights, gguf) =
+            Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense, restores)?;
         load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
             weights.compact_served(cfg.layer_plans.len(), stored_dense)?;
@@ -360,7 +362,7 @@ impl Flash1017 {
         if served.is_some() {
             weights.release_head();
         }
-        let restored = (stored_dense && served.is_some() && matches!(shape, DeepSeek41Shape::Main))
+        let restored = restores
             .then(|| weights.restored(&gguf, cfg.layer_plans.len()))
             .transpose()?
             .flatten();

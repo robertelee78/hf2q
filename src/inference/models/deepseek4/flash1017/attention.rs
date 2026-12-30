@@ -22,6 +22,7 @@ use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_grouped_bf16;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_dense_bf16;
 use mlx_native::ops::deepseek41_served_linear::DeepSeek41DecodeWeights;
 use mlx_native::ops::kv_cache_copy::dispatch_kv_cache_copy;
+use mlx_native::ops::q5_k_rows::{dispatch_q5_k_rows, Q5_K_ROWS_MAX};
 use mlx_native::ops::transpose::permute_021_f32;
 
 pub(super) struct QueryWindow<'a> {
@@ -664,6 +665,7 @@ impl<'a> Encode<'a, '_> {
             {
                 let mid = alloc(self.device, DType::BF16, vec![self.rows, 8192], "grouped A")?;
                 let out = alloc(self.device, DType::F32, vec![self.rows, 5120], &name)?;
+                self.restore(&format!("blk.{layer}.attn_output_a.weight"))?;
                 self.session.barrier_between(&[values, a], &[&mid]);
                 dispatch_deepseek41_served_dense_bf16(
                     self.session.encoder_mut(),
@@ -736,6 +738,33 @@ impl<'a> Encode<'a, '_> {
         let rows = self.rows;
         let name = format!("blk.{layer}.attn_output_a.weight");
         let weights = self.weights.raw_matrix(&name)?;
+        let stored = match self.weights {
+            GraphWeights::Target(target) => target.stored_form(&name),
+            _ => None,
+        };
+        if let Some((stored, mlx_native::GgmlType::Q5_K, _)) =
+            stored.filter(|_| rows <= Q5_K_ROWS_MAX)
+        {
+            let out = alloc(
+                self.device,
+                DType::F32,
+                vec![rows, groups * rank],
+                "packed head projection",
+            )?;
+            self.session.barrier_between(&[input, stored], &[&out]);
+            dispatch_q5_k_rows(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                stored,
+                &out,
+                [rows, groups, rank, width],
+                true,
+            )?;
+            return Ok(out);
+        }
+        self.restore(&name)?;
         let short = self.served.is_some() && self.floor.is_none() && rows <= 6;
         if let (true, GraphWeights::Target(target)) = (short, &self.weights) {
             let out = alloc(

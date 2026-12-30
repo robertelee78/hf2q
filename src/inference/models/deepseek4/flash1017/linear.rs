@@ -12,6 +12,7 @@ use mlx_native::ops::deepseek41_rms::{dispatch_deepseek41_rms, RmsOperand};
 use mlx_native::ops::dense_gemv_bf16::{dense_gemv_bf16_f32, dense_gemv_bf16_f32_tiled4};
 use mlx_native::ops::dense_mm_bf16::{dense_matmul_bf16_f32_tensor, DenseMmBf16F32Params};
 use mlx_native::ops::elementwise::{cast, CastDirection};
+use mlx_native::ops::q5_k_rows::{dispatch_q5_k_rows, Q5_K_ROWS_MAX};
 use mlx_native::ops::row_exact_matvec::RowExactWeight;
 use mlx_native::GgmlType;
 
@@ -445,6 +446,7 @@ impl Encode<'_, '_> {
         } else {
             input
         };
+        let q5k = weight.ggml_type == GgmlType::Q5_K && rows <= Q5_K_ROWS_MAX;
         if let Some(codes) = draft_qmv {
             self.session.barrier_between(&[input], &[&out]);
             codes.dispatch(
@@ -471,6 +473,21 @@ impl Encode<'_, '_> {
                 k,
                 name,
             )?;
+        } else if q5k {
+            // Rounds as it writes, which saves two passes over the result.
+            self.session
+                .barrier_between(&[input, weight.buffer], &[&out]);
+            dispatch_q5_k_rows(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                input,
+                weight.buffer,
+                &out,
+                [rows, 1, n, k],
+                round_output,
+            )
+            .with_context(|| format!("stored projection {name}"))?;
         } else if !matches!(weight.ggml_type, GgmlType::F32 | GgmlType::BF16) {
             // Another publisher's quantized matrix. The source-exact kernels
             // below reproduce decoded MXFP8 and BF16 reductions only.
@@ -638,7 +655,7 @@ impl Encode<'_, '_> {
             )
             .with_context(|| format!("encode V4.1 block projection {name}"))?;
         }
-        let out = if round_output && !control && !span && !short && !vector && !wide {
+        let out = if round_output && !control && !span && !short && !vector && !wide && !q5k {
             self.round_owned(out)?
         } else {
             out
