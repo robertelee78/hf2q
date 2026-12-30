@@ -31,6 +31,10 @@ pub(super) struct Slot {
     cuts: Vec<usize>,
     /// The cut near the end of the prompt, or 0.
     near: usize,
+    /// The last prompt's rows without its last one.
+    asked: usize,
+    /// The capacity that `cache` has or is growing to.
+    room: usize,
     /// The running prompt, as token rows.
     want: Vec<u8>,
     /// The prompt ends a user's turn, not a tool step.
@@ -115,6 +119,11 @@ impl Slot {
             .map_or(0, |c| c.progress().target.physical)
     }
 
+    /// A prompt with fewer rows in common is not this conversation going on.
+    fn asked(&self) -> usize {
+        self.asked.min(self.rows())
+    }
+
     fn matches(&self, want: &[u8]) -> Result<Match> {
         let Some(cache) = &self.cache else {
             return Ok(Match::default());
@@ -184,11 +193,10 @@ impl Slot {
         }
     }
 
-    /// To its end, or to a row that has a mark.
-    fn rewind(&mut self, rows: usize) -> Result<()> {
-        // The same prompt with another answer replaces its saved copy. With
-        // less than that in common, both conversations may go on.
-        let parts = self.marks.last().is_some_and(|m| rows < m.rows());
+    /// To its end, or to a row that has a mark. `parts`: another conversation
+    /// goes on from there, and the saved copy of this one stays. The same prompt
+    /// with another answer replaces it.
+    fn rewind(&mut self, rows: usize, parts: bool) -> Result<()> {
         if rows < self.rows() {
             let mark = self.marks.iter().find(|m| m.rows() == rows).cloned();
             self.cache()?.rewind(&mark.context("missing Qwen4 mark")?)?;
@@ -211,6 +219,7 @@ impl Slot {
         }
         self.marks.clear();
         self.near = 0;
+        self.asked = 0;
     }
 
     /// Every published row is exactly what the ledger says, so a cancelled
@@ -333,6 +342,8 @@ impl Conversations {
                     marks: Vec::new(),
                     cuts: Vec::new(),
                     near: 0,
+                    asked: 0,
+                    room: 0,
                     want: Vec::new(),
                     turn: false,
                     busy: false,
@@ -352,7 +363,7 @@ impl Conversations {
     fn budget(&self, grows: usize, rows: usize) -> Result<usize> {
         let mut free = self.committed * self.slots.len();
         for (i, slot) in self.slots.iter().enumerate() {
-            let has = slot.cache.as_ref().map_or(0, Cache::capacity);
+            let has = slot.cache.as_ref().map_or(0, |c| c.capacity().max(slot.room));
             let rows = if i == grows { has.max(rows) } else { has };
             if rows > 0 {
                 free = free.saturating_sub(self.plan.bytes(rows.min(self.context), true)?.total()?);
@@ -429,6 +440,7 @@ impl Conversations {
             let metal = Backend::Metal(device);
             slot.cache = Some(Cache::allocate(self.plan.clone(), 1, metal, self.committed)?);
         }
+        slot.room = rows;
         slot.cache()?.grow(device, rows, 1)?;
         Ok(true)
     }
@@ -460,6 +472,7 @@ impl Conversations {
         // Parked conversations make way for one that needs its memory.
         let budget = self.budget(i, next)?;
         make_room(&mut self.stash, budget);
+        self.slots[i].room = next;
         let cache = self.slots[i].cache()?;
         if have < rows.min(context) {
             cache.grow(device, next, usize::MAX)?;
@@ -532,18 +545,17 @@ impl Conversations {
         // only shares a beginning gets the emptiest slot.
         let stays = own.filter(|&i| {
             let slot = &self.slots[i];
-            let prompt = slot.marks.last().map_or(0, Mark::rows);
             let full = self.slots[oldest].rows() != 0;
             copied.is_none()
                 && !slot.busy
                 && (i == oldest
-                    || best.rows >= prompt
+                    || best.common >= slot.asked()
                     || full && slot.rows() - best.rows <= SMALL)
         });
         let dest = stays.unwrap_or(oldest);
         // An answer that this one does not go on from must be on its way to disk.
         let slot = &mut self.slots[dest];
-        let parts = slot.marks.last().is_some_and(|m| best.rows < m.rows());
+        let parts = best.common < slot.asked();
         if slot.unsaved && (stays.is_none() || parts) {
             slot.save(true);
         }
@@ -552,7 +564,7 @@ impl Conversations {
             (None, None, Some(i)) => Some(Source::Slot(i)),
             _ => saved.map(Source::Disk),
         };
-        let cached = match self.fill(device, dest, source, best.rows, want) {
+        let cached = match self.fill(device, dest, source, best.rows, parts, want) {
             Ok(rows) => rows,
             Err(error) => {
                 self.slots[dest].clear();
@@ -587,6 +599,7 @@ impl Conversations {
         let slot = &mut self.slots[dest];
         slot.cuts = cuts;
         slot.near = near;
+        slot.asked = limit;
         slot.want = want.to_vec();
         if let Some(journal) = &mut slot.journal {
             if let Err(error) = journal.reserve(&self.plan, want, cached) {
@@ -607,6 +620,7 @@ impl Conversations {
         dest: usize,
         source: Option<Source>,
         rows: usize,
+        parts: bool,
         want: &[u8],
     ) -> Result<usize> {
         let stays = source.is_none() && rows > 0;
@@ -622,7 +636,7 @@ impl Conversations {
         }
         let slot = &mut self.slots[dest];
         if stays {
-            slot.rewind(rows)?;
+            slot.rewind(rows, parts)?;
             return Ok(rows);
         }
         slot.clear();
@@ -634,6 +648,7 @@ impl Conversations {
             }
         } else {
             self.slots[dest].cache = Some(self.blank(device, rows)?);
+            self.slots[dest].room = 0;
         }
         self.reserve(device, dest, rows, rows, 0)?;
         let exact = |marks: &[Mark]| {
@@ -658,8 +673,10 @@ impl Conversations {
                         slot.cache()?.reset_for(&self.plan);
                     }
                 }
-                let rows = slot.matches(want)?.rows;
-                slot.rewind(rows)?;
+                let Match { common, rows } = slot.matches(want)?;
+                // Its last mark is at most so far before the end of its prompt.
+                let parts = slot.marks.last().is_some_and(|m| common <= m.rows() + EMITTED);
+                slot.rewind(rows, parts)?;
                 return Ok(rows);
             }
             Some(Source::Slot(i)) => {

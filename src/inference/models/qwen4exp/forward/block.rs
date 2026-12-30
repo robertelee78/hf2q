@@ -745,22 +745,22 @@ impl Run<'_, '_, '_> {
                 self.pass.barrier();
             }
             let now = Span { start: span.start + first, rows: last - first, prefix: span.prefix + first, ..span };
-            self.scan(now, inputs, now.rows, false, [from, to])?;
+            // "q4_conv_wide" wrote the inputs of the whole span, also of a short part.
+            self.scan(now, inputs, now.rows, [false, self.wide(span.rows)], [from, to])?;
             first = last;
         }
         Ok(())
     }
 
-    /// `again`: only the state is wanted.
+    /// `again`: only the state is wanted. `wide`: as `convolve` read the span.
     fn scan(
         &mut self,
         span: Span,
         [qkv, decay, beta]: [&B; 3],
         rows: usize,
-        again: bool,
+        [again, wide]: [bool; 2],
         [initial, state]: [&B; 2],
     ) -> Result<()> {
-        let wide = self.wide(rows);
         self.pass.run(
             if wide { "q4_scan_wide" } else { "q4_scan" },
             [rows, usize::from(again), usize::from(span.prefix != 0), 0],
@@ -782,7 +782,7 @@ impl Run<'_, '_, '_> {
             let scan = &self.s.scans[layer - layer / 4];
             let component = Component::Recurrent(layer);
             let states = [self.caches[span.lane].plane(component)?, self.s.spare(span.lane, component)?];
-            self.scan(span, [&scan.qkv, &scan.decay, &scan.beta], rows, true, states)?;
+            self.scan(span, [&scan.qkv, &scan.decay, &scan.beta], rows, [true, self.wide(span.rows)], states)?;
         }
         Ok(())
     }
