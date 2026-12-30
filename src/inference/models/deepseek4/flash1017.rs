@@ -377,6 +377,11 @@ impl Flash1017 {
         Ok((model, gguf))
     }
 
+    /// Load Engram rows into memory that is left over, in the background.
+    pub(crate) fn load_table(&self) -> Result<()> {
+        Ok(self.reader.fill()?)
+    }
+
     pub fn cache(&mut self) -> &mut Cache {
         &mut self.cache
     }

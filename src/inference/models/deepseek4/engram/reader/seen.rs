@@ -4,9 +4,11 @@
 //! 100,000 rows. Rows on pages read before are copied from a map of the file
 //! instead. New pages are still read: there a page fault is slower.
 use super::*;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const PAGE: u64 = 16384;
+/// Pages looked at or loaded in one go: 64 MiB.
+const STEP: usize = 4096;
 
 pub(in crate::inference::models::deepseek4) struct Seen {
     file: File,
@@ -17,6 +19,17 @@ pub(in crate::inference::models::deepseek4) struct Seen {
     pages: Box<[AtomicU64]>,
     /// Reads go through the file cache; memory is not short.
     kept: AtomicBool,
+    /// Threads that read rows for a prompt or an answer now.
+    readers: AtomicUsize,
+}
+
+/// Counts one thread that reads rows; see [`Seen::fill`].
+pub(super) struct Reading<'a>(&'a AtomicUsize);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Seen {
@@ -36,6 +49,7 @@ impl Seen {
             start,
             pages: (0..words).map(|_| AtomicU64::new(0)).collect(),
             kept: AtomicBool::new(kept),
+            readers: AtomicUsize::new(0),
         })
     }
 
@@ -43,40 +57,99 @@ impl Seen {
     /// Asking for a whole table takes seconds, so it happens on the side.
     #[cfg(target_os = "macos")]
     pub(super) fn look(self: &Arc<Self>) -> Result<()> {
-        const STEP: usize = 4096;
         let seen = Arc::downgrade(self);
         thread::Builder::new().spawn(move || {
-            let mut found = [0u8; STEP];
-            let page = PAGE as usize;
+            // The model may be unloaded meanwhile.
             for first in (0..).step_by(STEP) {
-                // The model may be unloaded meanwhile.
                 let Some(seen) = seen.upgrade() else { return };
-                let left = seen.map.len().saturating_sub(first * page);
-                if left == 0 || !seen.kept.load(Ordering::Relaxed) {
+                if first * PAGE as usize >= seen.map.len() || !seen.kept.load(Ordering::Relaxed) {
                     return;
                 }
-                let len = left.min(STEP * page);
-                // SAFETY: the range lies in the map, and `found` has one byte
-                // for each of its pages.
-                let failed = unsafe {
-                    let from = seen.map.as_ptr().add(first * page);
-                    libc::mincore(from.cast(), len, found.as_mut_ptr().cast())
-                } != 0;
-                if failed {
-                    return;
-                }
-                for (i, bits) in found[..len.div_ceil(page)].chunks(64).enumerate() {
-                    let mut word = 0;
-                    for (bit, _) in bits.iter().enumerate().filter(|(_, found)| **found & 1 != 0) {
-                        word |= 1u64 << bit;
-                        // The first touch costs a page fault. Not in a prompt.
-                        std::hint::black_box(seen.map[(first + i * 64 + bit) * page]);
-                    }
-                    seen.pages[first / 64 + i].fetch_or(word, Ordering::Relaxed);
-                }
+                let Some(found) = seen.resident(first) else { return };
+                seen.mark(first, &found);
             }
         })?;
         Ok(())
+    }
+
+    /// Load the beginning of the table into the file cache, as far as memory
+    /// has ample room for it, so that new text does not wait for storage: that
+    /// serves about 170,000 rows per second, fewer than a prompt can use. The
+    /// first of the two tables comes first, the one that the GPU waits for.
+    /// macOS takes the pages back when a program needs the memory.
+    #[cfg(target_os = "macos")]
+    pub(super) fn fill(self: &Arc<Self>) -> Result<()> {
+        let room = crate::core::hardware::file_cache_room() as usize;
+        let seen = Arc::downgrade(self);
+        thread::Builder::new().spawn(move || {
+            const PART: usize = 8 << 20;
+            let page = PAGE as usize;
+            let mut part = vec![0; PART];
+            for first in (0..).step_by(STEP) {
+                let Some(seen) = seen.upgrade() else { return };
+                let from = first * page;
+                let end = (from + STEP * page).min(seen.map.len());
+                if from >= end || end > room || !seen.kept.load(Ordering::Relaxed) {
+                    tracing::debug!(bytes = from, "Engram table kept in memory");
+                    return;
+                }
+                let Some(mut found) = seen.resident(first) else { return };
+                if found.iter().any(|found| found & 1 == 0) {
+                    if crate::core::hardware::memory_is_short() {
+                        return;
+                    }
+                    for at in (from..end).step_by(PART) {
+                        while seen.readers.load(Ordering::Relaxed) != 0 {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        let part = &mut part[..PART.min(end - at)];
+                        if seen.file.read_exact_at(part, seen.start + at as u64).is_err() {
+                            return;
+                        }
+                    }
+                    found.fill(1);
+                }
+                seen.mark(first, &found);
+            }
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn fill(self: &Arc<Self>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Which of the pages from `first` on are in memory, up to `STEP`.
+    #[cfg(target_os = "macos")]
+    fn resident(&self, first: usize) -> Option<Vec<u8>> {
+        let from = first * PAGE as usize;
+        let len = self.map.len().checked_sub(from)?.min(STEP * PAGE as usize);
+        let mut found = vec![0u8; len.div_ceil(PAGE as usize)];
+        // SAFETY: the range lies in the map, and `found` has one byte for
+        // each of its pages.
+        let result = unsafe {
+            libc::mincore(self.map.as_ptr().add(from).cast(), len, found.as_mut_ptr().cast())
+        };
+        (result == 0).then_some(found)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark(&self, first: usize, found: &[u8]) {
+        for (i, bits) in found.chunks(64).enumerate() {
+            let mut word = 0;
+            for (bit, _) in bits.iter().enumerate().filter(|(_, found)| **found & 1 != 0) {
+                word |= 1u64 << bit;
+                // The first touch costs a page fault. Not in a prompt.
+                std::hint::black_box(self.map[(first + i * 64 + bit) * PAGE as usize]);
+            }
+            self.pages[first / 64 + i].fetch_or(word, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn reading(&self) -> Reading<'_> {
+        self.readers.fetch_add(1, Ordering::Relaxed);
+        Reading(&self.readers)
     }
 
     #[cfg(not(target_os = "macos"))]

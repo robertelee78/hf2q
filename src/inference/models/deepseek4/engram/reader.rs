@@ -370,6 +370,11 @@ impl EngramReader {
         })
     }
 
+    /// Call once the model is in memory: what is left then decides how much.
+    pub(in crate::inference::models::deepseek4) fn fill(&self) -> Result<()> {
+        self.file.fill()
+    }
+
     pub fn config(&self) -> EngramReaderConfig {
         self.config
     }
@@ -738,6 +743,7 @@ fn read_partition(
         cancellation,
         succeeded: false,
     };
+    let _reading = file.reading();
     let mut staging = lock(&worker);
     let WorkerStaging {
         rows,
