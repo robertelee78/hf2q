@@ -34,16 +34,16 @@ kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bflo
     c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
 }
 
-// Many rows stored as F16 times a BF16 matrix. Same parameters.
-kernel void q4_half_bf16_tensor(constant Params &p [[buffer(0)]], device const bfloat *w [[buffer(1)]],
+// Many rows stored as F16 times a BF16 or F16 matrix. Same parameters.
+template <typename W, int M, int N>
+kernel void q4_half(constant Params &p [[buffer(0)]], device const W *w [[buffer(1)]],
                                 device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
                                 uint2 g [[threadgroup_position_in_grid]]) {
-    constexpr int M = 64, N = 128;
     const uint col = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
-    tensor<device bfloat, Size, tensor_inline> a(const_cast<device bfloat *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
+    tensor<device W, Size, tensor_inline> a(const_cast<device W *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
     tensor<device half, Size, tensor_inline> b(const_cast<device half *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
     matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, true,
                                  matmul2d_descriptor::mode::multiply),
@@ -52,6 +52,8 @@ kernel void q4_half_bf16_tensor(constant Params &p [[buffer(0)]], device const b
     product.run(b, a, c);
     c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
 }
+template [[host_name("q4_half_bf16_tensor")]] kernel decltype(q4_half<bfloat, 64, 128>) q4_half<bfloat, 64, 128>;
+template [[host_name("q4_half_f16_tensor")]] kernel decltype(q4_half<half, 128, 64>) q4_half<half, 128, 64>;
 
 // The same with a Q8_0 matrix, whose blocks of 32 weights are unpacked here,
 // STEP of a row at a time. With 256 rows at once the inputs of 8,192 rows are read
@@ -89,6 +91,12 @@ kernel void q4_half_q8_tensor(constant Params &p [[buffer(0)]], device const Blo
         product.run(a, b, c);
     }
     c.store(tensor<device float, Size, tensor_inline>(y + ulong(row) * p.b + col, Size(m, n), Step({1, int(p.b)})));
+}
+
+// The numbers of a Q8_0 matrix as "q4_half_q8_tensor" unpacks them, for "q4_half_f16_tensor".
+kernel void q4_open_q8_tensor(device const BlockQ8 *w [[buffer(1)]], device half4 *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    device const packed_char4 *v = reinterpret_cast<device const packed_char4 *>(w[i].weights);
+    for (uint j = 0; j < 8; ++j) out[i * 8 + j] = half4(char4(v[j])) * w[i].scale;
 }
 
 // See "fit" and "narrow" in graph.metal.

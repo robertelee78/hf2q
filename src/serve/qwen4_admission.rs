@@ -351,11 +351,11 @@ fn admit(
         .map_err(anyhow::Error::msg)?;
     let cache = plan::geometry(files.descriptor())?;
     let table = ple::Descriptor::from_set(files)?;
-    let weights = Weights::new(files)?;
     // sysconf returns a process-wide page size; sample mutable limits inside
     // Ledger::admit, after the teardown wait and on every competing admission.
     let device = MlxDevice::new()?;
     let matrix_units = forward::matrix_units(&device);
+    let weights = Weights::new(files, matrix_units)?;
     let physical = ple::Capacity::read(Some(&device))?.physical_bytes;
     let stash = config
         .slot_spill_budget_bytes

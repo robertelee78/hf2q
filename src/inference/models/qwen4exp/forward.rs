@@ -256,6 +256,24 @@ impl Graph<'_> {
         self.exact = false;
     }
 
+    /// Unpack the matrices that long windows multiply. The product then waits
+    /// for no unpacking; its bits stay the same.
+    fn open_matrices(&mut self) -> Result<()> {
+        let device = self.gpu.device;
+        let mut pass = self.gpu.pass()?;
+        for lin in self.blocks.iter_mut().chain(&mut self.draft).flat_map(Block::matrices) {
+            if load::opens(lin.ty, lin.rows, lin.width) {
+                // Also those that have a matrix for each stream.
+                let count = lin.data.data_byte_len() / lin.ty.block_bytes() as usize * 32;
+                let wide = device.alloc_buffer(count * 2, DType::F16, vec![count])?;
+                pass.run("q4_open_q8_tensor", [0], &[(1, &lin.data, 0), (2, &wide, 0)], Size::Threads(count / 32, 1, 256))?;
+                lin.wide = Some(wide);
+            }
+        }
+        pass.send()?;
+        pass.wait(usize::MAX)
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }

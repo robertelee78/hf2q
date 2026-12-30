@@ -27,6 +27,8 @@ pub struct Source {
 /// `rows` rows of `width` in a type that mlx-native multiplies as it is.
 pub(super) struct Lin {
     pub data: B,
+    /// The same numbers in F16, for windows of many rows.
+    pub wide: Option<B>,
     pub ty: GgmlType,
     pub rows: usize,
     pub width: usize,
@@ -44,14 +46,16 @@ impl Lin {
     pub fn part(&self, rows: Range<usize>) -> Self {
         let size = |n| bytes(self.ty, n, self.width);
         let n = size(rows.len()) / self.data.dtype().size_of();
-        Self { data: self.data.slice_view(size(rows.start) as u64, n), rows: rows.len(), ..*self }
+        Self { data: self.data.slice_view(size(rows.start) as u64, n), wide: None, rows: rows.len(), ..*self }
     }
 
     /// The columns of one residual stream; see `by_stream`.
     pub fn stream(&self, stream: usize) -> Self {
         let size = bytes(self.ty, self.rows, self.width);
         let n = size / self.data.dtype().size_of();
-        Self { data: self.data.slice_view((stream * size) as u64, n), ..*self }
+        let count = self.rows * self.width;
+        let wide = self.wide.as_ref().map(|w| w.slice_view((stream * count * 2) as u64, count));
+        Self { data: self.data.slice_view((stream * size) as u64, n), wide, ..*self }
     }
 }
 
@@ -83,6 +87,10 @@ impl Block {
 
     pub fn has(&self, key: &str) -> bool {
         self.matrices.contains_key(key)
+    }
+
+    pub fn matrices(&mut self) -> impl Iterator<Item = &mut Lin> {
+        self.matrices.values_mut()
     }
 
     pub fn all<const N: usize>(&self, keys: [&str; N]) -> Result<[&Lin; N]> {
@@ -171,6 +179,7 @@ fn matrix(file: &Gguf, device: &MlxDevice, m: &Matrix) -> Result<Lin> {
     let ty = run_type(m);
     let lin = |data| Lin {
         data,
+        wide: None,
         ty,
         rows: m.rows,
         width: m.width,
@@ -254,7 +263,7 @@ fn by_stream(device: &MlxDevice, full: Lin) -> Result<Lin> {
         let at = (i % 4 * full.rows + i / 4) * part.len();
         to[at..][..part.len()].copy_from_slice(part);
     }
-    Ok(Lin { data, width, ..full })
+    Ok(Lin { data, width, wide: None, ..full })
 }
 
 const SKETCH: GgmlType = GgmlType::Q3_K;
@@ -277,7 +286,12 @@ fn sketch(device: &MlxDevice, full: &Lin) -> Result<Lin> {
             out.copy_from_slice(&q3_k::quantize(&wide, full.width, None));
             anyhow::Ok(())
         })?;
-    Ok(Lin { data, ty: SKETCH, ..*full })
+    Ok(Lin { data, ty: SKETCH, wide: None, ..*full })
+}
+
+/// Whether `Graph::open_matrices` unpacks a matrix.
+pub(super) fn opens(ty: GgmlType, rows: usize, width: usize) -> bool {
+    ty == GgmlType::Q8_0 && rows > 1 && width % 256 == 0 && width > 256
 }
 
 /// Bytes of all roots, and of the largest one.
@@ -338,6 +352,16 @@ impl Source {
             return Ok(0);
         }
         Ok(size.next_multiple_of(page()?))
+    }
+
+    /// What `load` holds besides on a GPU with matrix units, when the limit has
+    /// room for it: the matrices of long windows, unpacked to F16.
+    pub(crate) fn open_bytes(&self) -> Result<usize> {
+        let page = page()?;
+        let body = layout::body(&self.files)?;
+        let blocks = body.iter().filter(|part| part.matrices.iter().all(|m| m.key != "output.weight"));
+        let opened = blocks.flat_map(|part| &part.matrices).filter(|m| opens(run_type(m), m.rows, m.width));
+        Ok(opened.map(|m| (m.rows * m.width * 2).next_multiple_of(page)).sum())
     }
 
     /// Exactly what `load` will hold, known before anything is allocated.
@@ -406,7 +430,7 @@ impl Source {
             None
         };
         let embedding = layout::embedding(&self.files)?;
-        Ok(Graph {
+        let mut graph = Graph {
             gpu: Gpu::new(device),
             scratch: Scratch::new(used),
             beside: Scratch::new(used),
@@ -424,6 +448,12 @@ impl Source {
             embedding,
             weight_bytes,
             paired: self.files.projector().is_some(),
-        })
+        };
+        let extra = self.open_bytes()?;
+        if graph.gpu.tensor && extra != 0 && weight_bytes + extra <= limit {
+            graph.open_matrices()?;
+            graph.weight_bytes += extra;
+        }
+        Ok(graph)
     }
 }
