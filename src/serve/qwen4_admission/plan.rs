@@ -104,6 +104,8 @@ pub(super) struct Slot {
     pub committed: u64,
     pub pending_except_ple: u64,
     pub pending_ple: u64,
+    /// Bytes one window may bring, wherever they are written.
+    pub window_payload: u64,
     pub anchor: u64,
     pub metal: u64,
     pub largest_buffer: u64,
@@ -131,26 +133,20 @@ impl Slot {
             let allocated = n.next_multiple_of(page) as u64;
             slot.cache_padding += allocated - n as u64;
             slot.committed += allocated;
+            slot.window_payload += (plane.pending_rows(window.tokens, window.boundaries) * plane.row_bytes) as u64;
             // The graph writes these to their final place, see `Payload::Placed`.
             let placed = matches!(plane.component, Keys(_) | Values(_) | Pools(_));
-            let rows = if placed { 0 } else { plane.pending_rows(window.tokens, window.boundaries) };
-            let pending = rows * plane.row_bytes;
-            let borrowed = matches!(plane.component, PleHashes | PleConvolution);
-            if borrowed {
-                // One hash span and one tail span, not a new allocation per cut.
-                slot.pending_ple += pending.next_multiple_of(page) as u64;
-            } else if !placed {
-                // At most one allocation per cut. Fixed planes are repeated
-                // in full. For append ranges allow every split a partial page.
-                let pages = if rows == window.boundaries {
-                    plane.row_bytes.next_multiple_of(page) * rows
-                } else {
-                    pending.next_multiple_of(page) + (window.boundaries - 1) * page
-                };
-                slot.pending_except_ple += pages as u64;
+            // A window is published at a single boundary.
+            let rows = if placed { 0 } else { plane.pending_rows(window.tokens, 1) };
+            let pending = (rows * plane.row_bytes).next_multiple_of(page) as u64;
+            if matches!(plane.component, PleHashes | PleConvolution) {
+                // Borrowed from the reader of the table by the last lane.
+                slot.pending_ple += pending;
+            } else {
+                slot.pending_except_ple += pending;
                 if plane.precision.is_some() {
-                    slot.metal += pages as u64;
-                    slot.largest_buffer = slot.largest_buffer.max(pending as u64);
+                    slot.metal += pending;
+                    slot.largest_buffer = slot.largest_buffer.max(pending);
                 }
             }
             if plane.precision.is_some() {

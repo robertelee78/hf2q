@@ -772,7 +772,7 @@ fn runtime(decision: Decision, reservation: Reservation, files: Arc<Files>) -> R
         parts: terms.parts,
         weights: terms.weights.body as usize,
         committed: slot.committed as usize,
-        pending: (slot.pending_except_ple + slot.pending_ple) as usize,
+        pending: slot.window_payload as usize,
         stash: terms.provisional.stash as usize,
         peak: terms.peak,
         reservation,

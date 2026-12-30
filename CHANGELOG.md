@@ -19,7 +19,7 @@ Speeds are for one agent on an M5 Ultra unless it says otherwise. mlx-serve is v
   - with drafting it writes 110.8 tokens per second over ten recorded omp sessions (107.5) and 93.2 over twelve short questions (89.8);
   - follow-ups in those omp sessions start after 0.40 seconds on average (0.50).
 - Qwen4 reads and writes faster than mlx-serve: 40,270 new tokens go at 10,491 tokens per second (9,728). It writes 145 to 147 tokens per second without drafting (131 to 141), and 256 to 279 with drafting (244 to 255). A short question gets its first word about 0.03 seconds later than with mlx-serve, because hf2q saves the conversation just before the prompt's last token, so that the same prompt can go on from there.
-- Qwen4 on an M5 Max with 128 GB reads long new prompts in the largest blocks also with drafting on. hf2q had reserved memory for this that it never uses.
+- Qwen4 on an M5 Max with 128 GB reads long new prompts the fastest way also with drafting on. hf2q reserved several gigabytes that it never uses, and left out what makes this fast.
 - Flash-1214 drafts by default on an M5 Max with 128 GB. It writes 43 to 51 tokens per second instead of 35 to 36, and reads a new prompt of 39,400 tokens at 1,389 tokens per second instead of 977. The README has a guide for these Macs.
 - Four agents with Flash-1214 finish their recorded omp sessions sooner: 139 seconds with drafting (mlx-serve 178), 160 without (203). An agent that is writing goes on while hf2q reads another agent's prompt, so its own tokens come slower in that time.
 - Flash-1214 reads the last token of a prompt together with the tokens before it. An answer to a long prompt can therefore have other words than with 0.1.40. On 240 prompts it was as accurate as before.
