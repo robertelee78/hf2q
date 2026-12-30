@@ -245,7 +245,8 @@ impl Flash1017 {
             self.settle_ahead();
         }
         let ahead = self.ahead.take();
-        if ahead.is_some() {
+        let resumed = ahead.is_some();
+        if resumed {
             turns.turn ^= 1;
         }
         self.swap_slot(slot)?;
@@ -259,6 +260,11 @@ impl Flash1017 {
             ..Default::default()
         };
         let logits = self.forward_inner(&[token], &[], None, Step::All, None, &mut scratch);
+        if logits.is_err() && resumed {
+            // Layer zero has already written its row, also if the step failed
+            // before its append began.
+            self.cache.poison();
+        }
         self.swap_slot(slot)?;
         if logits.is_ok() {
             self.alone = (scratch.embedding, scratch.pool);
