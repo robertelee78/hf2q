@@ -760,6 +760,10 @@ impl Flash1017 {
                 0
             };
             let mut table = None;
+            // It waits for the first table only. Storage reads the second
+            // while the GPU computes the layers before that one.
+            let columns = extra.engram.columns_per_layer();
+            let mut both = None;
             // One verifier's experts also write the residual streams.
             let fuse = verify_lead
                 && count == 1
@@ -787,6 +791,10 @@ impl Flash1017 {
                         prefix = graph.submit_layer_prefix()?;
                         table = Some(upload(1, pending.take().expect("second table").wait()?)?);
                     }
+                }
+                if both.is_some() && extra.engram.layers()[1] as usize == layer {
+                    let read: super::EngramPrefetch<'_> = both.take().expect("both tables");
+                    selected = join_rows(read, false)?;
                 }
                 if layer < sweep_layers {
                     graph.sweep_layer(
@@ -853,6 +861,12 @@ impl Flash1017 {
                                 LayerRows::Deferred(&mut bindings[lane.order])
                             } else if pending.is_some() {
                                 LayerRows::Ready(&[])
+                            } else if let Some(read) = &mut both {
+                                LayerRows::Ready(if extra.engram.layers()[0] as usize == layer {
+                                    read.first_table(columns, 2 * columns)?
+                                } else {
+                                    &[]
+                                })
                             } else {
                                 LayerRows::Ready(&selected[lane.selected.clone()])
                             },
@@ -879,7 +893,9 @@ impl Flash1017 {
                         graph.device.prepare_pending_residency();
                     }
                     prefix = graph.submit_layer_prefix()?;
-                    if !late && !primed && staged.is_none() {
+                    if checks && extra.engram.layers().len() == 2 {
+                        both = pending.take();
+                    } else if !late && !primed && staged.is_none() {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
                 } else if (decode || checks) && decode_cut(layer + 1) {

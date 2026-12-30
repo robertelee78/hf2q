@@ -1038,6 +1038,13 @@ impl<'a> Encode<'a, '_> {
         }
         let mut start_layer = usize::from(early);
         let mut pending = None;
+        // A written token waits for the first table only. The GPU is busy
+        // with the layers before the second while storage reads that one.
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            unreachable!()
+        };
+        let columns = extra.engram.columns_per_layer();
+        let mut both = None;
         let mut selected: &[half::bf16] = match gather {
             Gather::Staged(job, ids, later) => {
                 let (next, read) = job.wait_then(ids, |rows| {
@@ -1063,7 +1070,13 @@ impl<'a> Encode<'a, '_> {
             }
             Gather::Reading(job) | Gather::Verifying(job) => job.wait()?,
             Gather::Ready(rows) => rows,
-            Gather::AfterFirst(reader, ids) => reader.prefetch_flash1017(ids, 1)?.wait()?,
+            Gather::AfterFirst(reader, ids) => match extra.engram.layers() {
+                &[now, later] => {
+                    both = Some((now as usize, later as usize, reader.prefetch_decode(ids)?));
+                    &[]
+                }
+                _ => reader.prefetch_decode(ids)?.wait()?,
+            },
         };
         let mut cropped = None;
         for layer in start_layer..self.cfg.layer_plans.len() {
@@ -1071,6 +1084,13 @@ impl<'a> Encode<'a, '_> {
                 *prefix = self.submit_layer_prefix()?;
                 selected = pending.take().unwrap().1.wait()?;
             }
+            if both.as_ref().is_some_and(|(_, later, _)| *later == layer) {
+                selected = both.take().unwrap().2.wait()?;
+            }
+            let rows = match &mut both {
+                Some((now, _, read)) if *now == layer => read.first_table(columns, 2 * columns)?,
+                _ => selected,
+            };
             if matches!(step, Step::Encode | Step::Replay)
                 && self.served.is_some_and(|s| layer == s.split)
             {
@@ -1095,7 +1115,7 @@ impl<'a> Encode<'a, '_> {
                 storage,
                 pass,
                 state,
-                LayerRows::Ready(selected),
+                LayerRows::Ready(rows),
                 width,
                 flash,
                 glp,

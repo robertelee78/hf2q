@@ -4,7 +4,8 @@
 //! 100,000 rows. Rows on pages read before are copied from a map of the file
 //! instead. New pages are still read: there a page fault is slower.
 use super::*;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicU64;
+use std::time::{Duration, Instant};
 
 const PAGE: u64 = 16384;
 /// Pages looked at or loaded in one go: 64 MiB.
@@ -19,17 +20,9 @@ pub(in crate::inference::models::deepseek4) struct Seen {
     pages: Box<[AtomicU64]>,
     /// Reads go through the file cache; memory is not short.
     kept: AtomicBool,
-    /// Threads that read rows for a prompt or an answer now.
-    readers: AtomicUsize,
-}
-
-/// Counts one thread that reads rows; see [`Seen::fill`].
-pub(super) struct Reading<'a>(&'a AtomicUsize);
-
-impl Drop for Reading<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
+    since: Instant,
+    /// When a prompt or an answer read rows last, in ms after `since`.
+    used: AtomicU64,
 }
 
 impl Seen {
@@ -49,7 +42,8 @@ impl Seen {
             start,
             pages: (0..words).map(|_| AtomicU64::new(0)).collect(),
             kept: AtomicBool::new(kept),
-            readers: AtomicUsize::new(0),
+            since: Instant::now(),
+            used: AtomicU64::new(0),
         })
     }
 
@@ -99,8 +93,9 @@ impl Seen {
                         return;
                     }
                     for at in (from..end).step_by(PART) {
-                        while seen.readers.load(Ordering::Relaxed) != 0 {
-                            thread::sleep(std::time::Duration::from_millis(5));
+                        // An answer reads rows for every token. Never slow it.
+                        while seen.now() < seen.used.load(Ordering::Relaxed) + 200 {
+                            thread::sleep(Duration::from_millis(50));
                         }
                         let part = &mut part[..PART.min(end - at)];
                         if seen.file.read_exact_at(part, seen.start + at as u64).is_err() {
@@ -147,9 +142,13 @@ impl Seen {
         }
     }
 
-    pub(super) fn reading(&self) -> Reading<'_> {
-        self.readers.fetch_add(1, Ordering::Relaxed);
-        Reading(&self.readers)
+    /// Rows are read for a prompt or an answer.
+    pub(super) fn used(&self) {
+        self.used.store(self.now(), Ordering::Relaxed);
+    }
+
+    fn now(&self) -> u64 {
+        self.since.elapsed().as_millis() as u64
     }
 
     #[cfg(not(target_os = "macos"))]
