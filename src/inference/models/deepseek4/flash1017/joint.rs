@@ -688,6 +688,11 @@ impl Flash1017 {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
             }
+            if project && !packed && !split && (decode || verify_lead) {
+                // The GPU is idle until the first command arrives. Send the
+                // embeddings now and encode layer zero while they start.
+                first.extend(graph.submit_layer_prefix()?);
+            }
             if packed {
                 graph.packed_decode(
                     &mut lanes,

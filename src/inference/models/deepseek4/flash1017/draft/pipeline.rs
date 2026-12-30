@@ -52,9 +52,10 @@ impl Draft {
         let mut session = crate::inference::native_observation::session(executor.begin()?);
         // At four seeds splitting attention costs more overlap than it saves.
         // Otherwise keep each attention lead and all but the final lane tail:
-        // at most three leads + two tails, regardless of physical slot order.
+        // at most three leads + two tails, regardless of physical slot order,
+        // and one early start.
         let lead = remaining < 4;
-        let mut commands = [const { None }; 5];
+        let mut commands = [const { None }; 6];
         let mut free = commands.iter_mut();
         let mut outputs = [const { None }; 4];
         let rows = self.block_size();
@@ -82,6 +83,11 @@ impl Draft {
                     rotary: &rotary,
                 };
                 graph.prepare_phases(&rotary, start)?;
+                if lead && remaining == seeds.iter().flatten().count() {
+                    // The GPU is idle until the first command arrives. Send
+                    // the phases now and encode the first attention meanwhile.
+                    *free.next().expect("reserved early start") = graph.submit_layer_prefix()?;
+                }
                 let block = graph
                     .draft_stages(
                         first,

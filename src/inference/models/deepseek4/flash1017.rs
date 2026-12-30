@@ -692,6 +692,11 @@ impl Flash1017 {
             } else {
                 graph.embed_target(tokens, image.as_ref())?
             };
+            if overlap_decode {
+                // The GPU is idle until the first command arrives. Send the
+                // embedding now and encode layer zero while it starts.
+                first.extend(graph.submit_layer_prefix()?);
+            }
             let width = extra.engram.columns_per_layer() * extra.engram_head_dim as usize;
             scratch.wide_lead = scratch.wide_lead
                 && matches!(&prefetch, Gather::Staged(..))
