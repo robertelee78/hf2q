@@ -62,16 +62,27 @@ impl<'a> Encode<'a, '_> {
             LayerPlan::Flash1017 {
                 attention: Some(plan),
                 ..
-            } if plan.index == Source::Produce => match self.rows {
-                1 => {
-                    (40_961..=73_728).contains(&(self.start + 1))
-                        && mlx_native::tuned_m5(&self.device.name())
+            } if plan.index == Source::Produce => {
+                // A short prefix is ranked by one group a row, or by passes
+                // that begin with a few: Q-B fits beside either.
+                let width = (self.start + self.rows) / route.ratio() as usize;
+                let reuse = matches!(plan.candidates, Some(Source::Reuse(_)));
+                let short = if reuse {
+                    !self.candidate_gather(width)
+                } else {
+                    width < 16_384
+                };
+                match self.rows {
+                    1 => {
+                        (short || (40_961..=73_728).contains(&(self.start + 1)))
+                            && mlx_native::tuned_m5(&self.device.name())
+                    }
+                    // Verified rows are packed on a tuned M5 only. Up to
+                    // four also defer beside the gathered selection.
+                    2..=6 => short || (reuse && self.rows <= 4),
+                    _ => false,
                 }
-                2..=4 if matches!(plan.candidates, Some(Source::Reuse(_))) => {
-                    self.candidate_gather((self.start + self.rows) / route.ratio() as usize)
-                }
-                _ => false,
-            },
+            }
             _ => false,
         } && !self.session.encoder_mut().is_capturing();
         query::dispatch_ordered(

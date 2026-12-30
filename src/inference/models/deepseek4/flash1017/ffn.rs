@@ -55,6 +55,9 @@ impl Encode<'_, '_> {
         let GraphWeights::Target(weights) = self.weights else {
             return Ok(None);
         };
+        if self.rows != 1 {
+            return Ok(None);
+        }
         let prefix = format!("blk.{layer}");
         // Companions are installed as a triplet; served_experts validates all three.
         if weights
@@ -575,6 +578,27 @@ impl Moe<'_> {
             weights,
             safe_ids,
         } = routes;
+        if self.served && images.is_none() {
+            // One dispatch ranks the experts and writes the IDs to address.
+            session.barrier_between(
+                &[logits, text_bias],
+                &[indices, weights, safe_ids, self.invalid],
+            );
+            dispatch_deepseek41_served_route_with_safe_ids(
+                session.encoder_mut(),
+                registry,
+                self.device,
+                logits,
+                text_bias,
+                indices,
+                weights,
+                safe_ids,
+                self.invalid,
+                self.shape,
+                rows,
+            )?;
+            return Ok(());
+        }
         let mut score = |x: &MlxBuffer, bias: &MlxBuffer, ids: &MlxBuffer, w: &MlxBuffer| {
             session.barrier_between(&[x, bias], &[ids, w, self.invalid]);
             let route = if self.served {

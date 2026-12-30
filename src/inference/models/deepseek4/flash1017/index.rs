@@ -11,14 +11,17 @@ use crate::inference::models::deepseek4::cache::flash1017::{
 use crate::inference::models::deepseek4::layer_plan::{LayerPlan, Source};
 use crate::inference::models::deepseek4::Deepseek4Variant;
 use mlx_native::ops::deepseek41_candidates::{
-    dispatch_deepseek41_candidates, dispatch_deepseek41_masked_topk_into, DeepSeek41CandidateLayout,
+    dispatch_deepseek41_candidates, dispatch_deepseek41_masked_topk_into,
+    dispatch_deepseek41_masked_topk_into_open, DeepSeek41CandidateLayout,
 };
 use mlx_native::ops::deepseek41_indexer::{
     deepseek41_indexer_topk_scratch_elements, dispatch_deepseek41_indexer_into_bf16,
-    dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_joint_publish,
+    dispatch_deepseek41_indexer_into_served, dispatch_deepseek41_indexer_into_served_beside,
+    dispatch_deepseek41_joint_publish,
     dispatch_deepseek41_long_publish, dispatch_deepseek41_served_index_gather,
     dispatch_deepseek41_served_index_radix, dispatch_deepseek41_served_index_scores,
     supports_deepseek41_joint_publish, supports_deepseek41_long_publish, DeepSeek41IndexerParams,
+    ServedIndexQuery,
     DEEPSEEK41_INDEXER_HEADS as HEADS,
     DEEPSEEK41_INDEXER_HEAD_DIM as DIM, DEEPSEEK41_INDEXER_TOP_K as TOP_K,
 };
@@ -51,17 +54,19 @@ impl Encode<'_, '_> {
         qr: &MlxBuffer,
         arena: &mut Forward<'_>,
         buffers: &LayerBuffers<'_>,
-        deferred: bool,
-    ) -> Result<()> {
+        deferred: Option<ServedIndexQuery<'_>>,
+    ) -> Result<bool> {
         let route = self.cfg.layer_plans[layer];
         let LayerPlan::Flash1017 { attention, .. } = route else {
             anyhow::bail!("0731 layer in V4.1 shared attention");
         };
-        let Some(plan) = attention else { return Ok(()) };
+        let Some(plan) = attention else {
+            return Ok(false);
+        };
         // Every KV producer is also an index source. Other layers either
         // refresh just the selection or consume the previous publication.
         if plan.index != Source::Produce {
-            return Ok(());
+            return Ok(false);
         }
         let ratio = route.ratio();
         let end = self.start + self.rows;
@@ -74,6 +79,7 @@ impl Encode<'_, '_> {
         }
         // The arena suppresses this dispatch only when the *whole prefix*
         // has no completed group, not merely when this append has no pair.
+        let mut projected = false;
         arena.publish_index(layer, |step| {
             let keys = tile(
                 buffers.index.context("missing V4.1 index key history")?,
@@ -119,10 +125,14 @@ impl Encode<'_, '_> {
                     ActivationPrecision::Bf16
                 },
             )?;
-            self.select_index_tiles(&q, &keys, &weights, ratio, step, deferred)
-        })
+            projected = self.select_index_tiles(&q, &keys, &weights, ratio, step, deferred)?;
+            Ok(())
+        })?;
+        Ok(projected)
     }
 
+    /// Whether the selection launched the deferred Q-B itself. Otherwise its
+    /// last pass is left open for it where the two fit side by side.
     fn select_index_tiles(
         &mut self,
         query: &MlxBuffer,
@@ -130,8 +140,8 @@ impl Encode<'_, '_> {
         weights: &MlxBuffer,
         ratio: u32,
         step: IndexStep<'_>,
-        deferred: bool,
-    ) -> Result<()> {
+        deferred: Option<ServedIndexQuery<'_>>,
+    ) -> Result<bool> {
         let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
             anyhow::bail!("missing V4.1 candidate geometry");
         };
@@ -170,7 +180,7 @@ impl Encode<'_, '_> {
                     let scores = tile(&scratch, 0, [1, rows, 2048 * 8])?;
                     self.session
                         .barrier_between(&[&q, keys, &weights, &mask], &[&scores, &ids]);
-                    let gather = if deferred {
+                    let gather = if deferred.is_some() {
                         mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_served_index_gather_open
                     } else {
                         dispatch_deepseek41_served_index_gather
@@ -189,7 +199,7 @@ impl Encode<'_, '_> {
                     )
                     .context("V4.1 candidate-only index selection")?;
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
         // Radix selection uses no merge banks. Spend those words on a
@@ -221,7 +231,7 @@ impl Encode<'_, '_> {
                 let mask = tile(mask, 0, [1, 1, 2048])?;
                 self.session
                     .barrier_between(&[&q, keys, &weights], &[&scores, &ids, &mask]);
-                let publish = if deferred {
+                let publish = if deferred.is_some() {
                     mlx_native::ops::deepseek41_indexer::dispatch_deepseek41_joint_publish_open
                 } else {
                     dispatch_deepseek41_joint_publish
@@ -238,7 +248,7 @@ impl Encode<'_, '_> {
                     &mask,
                     &p,
                 )?;
-                return Ok(());
+                return Ok(false);
             }
         }
         let banks = if grouped {
@@ -252,6 +262,7 @@ impl Encode<'_, '_> {
                 "V4.1 top-k merge banks",
             )?)
         };
+        let mut projected = false;
         for first in (0..self.rows).step_by(capacity) {
             let rows = capacity.min(self.rows - first);
             let params = params(first, rows);
@@ -304,7 +315,7 @@ impl Encode<'_, '_> {
                         &mask,
                         &params,
                     )?;
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             if self.served.is_some()
@@ -327,25 +338,46 @@ impl Encode<'_, '_> {
             } else {
                 self.session
                     .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
-                let score = if self.served.is_some() {
-                    dispatch_deepseek41_indexer_into_served
+                if let Some(main) = deferred.filter(|_| self.served.is_some() && self.rows <= 6) {
+                    // Several passes rank these scores. Q-B rides with the
+                    // first, which has the most groups of its own.
+                    dispatch_deepseek41_indexer_into_served_beside(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &q,
+                        keys,
+                        &weights,
+                        &scores,
+                        &banks,
+                        &ids,
+                        TOP_K,
+                        0,
+                        &params,
+                        main,
+                    )?;
+                    projected = true;
                 } else {
-                    dispatch_deepseek41_indexer_into_bf16
-                };
-                score(
-                    self.session.encoder_mut(),
-                    self.registry,
-                    self.device,
-                    &q,
-                    keys,
-                    &weights,
-                    &scores,
-                    &banks,
-                    &ids,
-                    TOP_K,
-                    0,
-                    &params,
-                )?;
+                    let score = if self.served.is_some() {
+                        dispatch_deepseek41_indexer_into_served
+                    } else {
+                        dispatch_deepseek41_indexer_into_bf16
+                    };
+                    score(
+                        self.session.encoder_mut(),
+                        self.registry,
+                        self.device,
+                        &q,
+                        keys,
+                        &weights,
+                        &scores,
+                        &banks,
+                        &ids,
+                        TOP_K,
+                        0,
+                        &params,
+                    )?;
+                }
             }
 
             let Some(candidates) = &step.candidates else {
@@ -380,7 +412,12 @@ impl Encode<'_, '_> {
                     // Select among this layer's candidates, in place of any
                     // unmasked result. Reachable -inf entries can still win ties.
                     self.session.barrier_between(&[&scores, &mask], &[&ids]);
-                    dispatch_deepseek41_masked_topk_into(
+                    let select = if deferred.is_some() && self.rows == rows {
+                        dispatch_deepseek41_masked_topk_into_open
+                    } else {
+                        dispatch_deepseek41_masked_topk_into
+                    };
+                    select(
                         self.session.encoder_mut(),
                         self.registry,
                         self.device,
@@ -394,7 +431,7 @@ impl Encode<'_, '_> {
                 }
             }
         }
-        Ok(())
+        Ok(projected)
     }
 }
 

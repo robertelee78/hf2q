@@ -135,6 +135,9 @@ impl Cohort {
             "Flash-1017 row budget smaller than slot count"
         );
         kept.slots.resize_with(count, Slot::default);
+        if let Err(error) = model.load_table() {
+            tracing::warn!(%error, "Engram table stays on storage");
+        }
         Ok(Self { model, max_rows, kept, clock: 0 })
     }
 

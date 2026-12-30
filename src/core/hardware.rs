@@ -218,6 +218,16 @@ fn sysctl_count(name: &std::ffi::CStr) -> Option<u64> {
     (result == 0).then_some(value)
 }
 
+/// Bytes of a file that may stay cached while an eighth of this machine's memory
+/// remains for everything else.
+#[cfg(target_os = "macos")]
+pub fn file_cache_room() -> u64 {
+    match (reclaimable_bytes(), sysctl_count(c"hw.memsize")) {
+        (Some(free), Some(total)) => free.saturating_sub(total / 8),
+        _ => 0,
+    }
+}
+
 /// Less than an eighth of this machine's memory is free or file cache.
 /// A few sysctls, cheap enough to ask before every prompt.
 #[cfg(target_os = "macos")]

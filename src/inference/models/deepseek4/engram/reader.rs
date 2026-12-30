@@ -370,6 +370,11 @@ impl EngramReader {
         })
     }
 
+    /// Call once the model is in memory: what is left then decides how much.
+    pub(in crate::inference::models::deepseek4) fn fill(&self) -> Result<()> {
+        self.file.fill()
+    }
+
     pub fn config(&self) -> EngramReaderConfig {
         self.config
     }
@@ -562,6 +567,30 @@ impl EngramReader {
                 break;
             }
             if PARKED {
+                // Waking a thread takes longer than copying a few rows.
+                let near = {
+                    let staging = lock(worker);
+                    let bytes = (self.source_range.end - self.source_range.start)
+                        / self.decoder.row_count();
+                    staging.rows[..staging.row_count].iter().all(|row| {
+                        let at = self.source_range.start + row * bytes;
+                        self.file.holds(at..at + bytes)
+                    })
+                };
+                if near {
+                    let read = read_partition(
+                        Arc::clone(worker),
+                        &self.file,
+                        self.decoder,
+                        self.source_range.clone(),
+                        &self.cancellation,
+                    );
+                    if let Err(err) = read {
+                        let _ = self.cancel_jobs();
+                        return Err(err);
+                    }
+                    continue;
+                }
                 if let Err(err) = self.lanes[worker_index].start(
                     worker,
                     &self.file,
@@ -612,12 +641,8 @@ impl EngramReader {
         }
         let mut failure = None;
         let mut cancelled = false;
-        for (slot, lane) in self.handles.iter_mut().zip(&self.lanes) {
-            let result = match slot.take() {
-                Some(handle) => handle.join().unwrap_or(Err(EngramReadError::WorkerPanicked)),
-                None => lane.settle(),
-            };
-            match result {
+        for index in 0..self.workers.len() {
+            match self.join_job(index) {
                 Ok(()) => {}
                 Err(EngramReadError::Cancelled) => cancelled = true,
                 Err(error) => {
@@ -644,6 +669,13 @@ impl EngramReader {
         }
     }
 
+    fn join_job(&mut self, index: usize) -> Result<()> {
+        match self.handles[index].take() {
+            Some(handle) => handle.join().unwrap_or(Err(EngramReadError::WorkerPanicked)),
+            None => self.lanes[index].settle(),
+        }
+    }
+
     fn cancel_jobs(&mut self) -> Result<()> {
         match self.join_jobs(true) {
             Err(EngramReadError::Cancelled) => Ok(()),
@@ -654,25 +686,32 @@ impl EngramReader {
     fn finish(&mut self, rows: usize, mut index: usize, bands: Bands) -> Result<&[bf16]> {
         self.join_jobs(false)?;
         let width = self.decoder.width();
-        // Each unique row is read exactly once. Scatter its BF16 bits to every
-        // original selection position, preserving duplicates without decoding.
         for range in bands.ranges() {
-            for worker in self.workers.iter() {
-                let staging = lock(worker);
-                for row_index in range.start..range.end.min(staging.row_count) {
-                    let row = staging.rows[row_index];
-                    let values = &staging.values[row_index * width..(row_index + 1) * width];
-                    while index < rows && self.selection[index].row == row {
-                        let start = self.selection[index].output_index * width;
-                        self.output[start..start + width].copy_from_slice(values);
-                        index += 1;
-                    }
-                }
+            for worker in 0..self.workers.len() {
+                self.scatter(worker, range.clone(), rows, &mut index);
             }
         }
         debug_assert_eq!(index, rows);
         self.selected_rows = rows;
         Ok(&self.output[..rows * width])
+    }
+}
+
+impl EngramReader {
+    /// Each unique row is read exactly once. Scatter its BF16 bits to every
+    /// original selection position, preserving duplicates without decoding.
+    fn scatter(&mut self, worker: usize, range: Range<usize>, rows: usize, index: &mut usize) {
+        let width = self.decoder.width();
+        let staging = lock(&self.workers[worker]);
+        for row_index in range.start..range.end.min(staging.row_count) {
+            let row = staging.rows[row_index];
+            let values = &staging.values[row_index * width..(row_index + 1) * width];
+            while *index < rows && self.selection[*index].row == row {
+                let start = self.selection[*index].output_index * width;
+                self.output[start..start + width].copy_from_slice(values);
+                *index += 1;
+            }
+        }
     }
 }
 
@@ -697,6 +736,34 @@ impl<'a> EngramPrefetch<'a> {
             .take()
             .expect("owned prefetch reader")
             .finish(self.rows, self.ready, self.bands)
+    }
+
+    /// Wait only for the first table's rows, the first `columns` of every
+    /// `per_token`. The slice covers both tables; the rest of it is not valid
+    /// before `wait`. A layer far behind the first needs those rows.
+    pub(in crate::inference::models::deepseek4) fn first_table(
+        &mut self,
+        columns: usize,
+        per_token: usize,
+    ) -> Result<&[bf16]> {
+        let reader = self.reader.as_mut().expect("owned prefetch reader");
+        let wanted = reader.selection[self.ready..self.rows]
+            .iter()
+            .rposition(|item| item.output_index % per_token < columns)
+            .map_or(0, |last| self.ready + last + 1);
+        let mut index = self.ready;
+        debug_assert_eq!(self.bands.step, self.bands.capacity);
+        for worker in 0..reader.workers.len() {
+            if index >= wanted {
+                break;
+            }
+            if let Err(error) = reader.join_job(worker) {
+                let _ = reader.cancel_jobs();
+                return Err(error);
+            }
+            reader.scatter(worker, 0..self.bands.capacity, self.rows, &mut index);
+        }
+        Ok(&reader.output[..self.rows * reader.decoder.width()])
     }
 
     /// The first upload must own its bytes before the same staging can
@@ -738,6 +805,7 @@ fn read_partition(
         cancellation,
         succeeded: false,
     };
+    file.used();
     let mut staging = lock(&worker);
     let WorkerStaging {
         rows,

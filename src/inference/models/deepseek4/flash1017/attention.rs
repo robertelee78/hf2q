@@ -12,7 +12,9 @@ use mlx_native::ops::deepseek41_attention::{
 use mlx_native::ops::deepseek41_decode::{
     dispatch_deepseek41_decode_with_bank, DeepSeek41DecodePolicy,
 };
-use mlx_native::ops::deepseek41_indexer::DEEPSEEK41_INDEXER_TOP_K as TOP_K;
+use mlx_native::ops::deepseek41_indexer::{
+    ServedIndexQuery, DEEPSEEK41_INDEXER_TOP_K as TOP_K,
+};
 use mlx_native::ops::deepseek41_prefill::{
     dispatch_deepseek41_prefill_with_bank, DeepSeek41PrefillRoute,
 };
@@ -281,8 +283,14 @@ impl<'a> Encode<'a, '_> {
                 false,
             )?;
         }
-        self.shared_attention(layer, x, &qr, arena, buffers, pending.is_some())?;
-        if let Some(qb) = pending {
+        let deferred = pending.map(|weights| ServedIndexQuery {
+            latent: &qr,
+            phases,
+            weights,
+            output: &q,
+        });
+        let projected = self.shared_attention(layer, x, &qr, arena, buffers, deferred)?;
+        if let Some(qb) = pending.filter(|_| !projected) {
             // Selection reads the index query, not the main heads. The
             // projection's final barrier publishes both before attention.
             mlx_native::ops::deepseek41_served_linear::query::project_after_index(

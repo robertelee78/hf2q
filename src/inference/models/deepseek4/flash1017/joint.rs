@@ -165,6 +165,7 @@ impl Flash1017 {
 
     /// One slot to copy from and another to copy to.
     pub(crate) fn cache_pair(&mut self, from: usize, to: usize) -> Result<(&Cache, &mut Cache)> {
+        self.settle_ahead();
         let lanes = self.extra_slots.iter_mut().map(|lane| &mut lane.cache);
         let (mut source, mut target) = (None, None);
         for (slot, cache) in std::iter::once(&mut self.cache).chain(lanes).enumerate() {
@@ -183,6 +184,7 @@ impl Flash1017 {
     }
 
     pub(crate) fn cache_at(&mut self, slot: usize) -> Result<&mut Cache> {
+        self.settle_ahead();
         if slot == 0 {
             return Ok(&mut self.cache);
         }
@@ -231,13 +233,43 @@ impl Flash1017 {
     /// buffers from token to token.
     fn decode_alone(&mut self, slot: usize, token: u32) -> Result<Option<MlxBuffer>> {
         self.encode_scratch = None;
+        let start = match slot {
+            0 => self.cache.position(),
+            _ => self.extra_slots.get(slot - 1).map_or(0, |lane| lane.cache.position()),
+        };
+        let mut turns = match self.turns.take() {
+            Some(turns) => turns,
+            None => ahead::Turns::new(self.ctx.device(), &self.cfg, self.cache.plan().context())?,
+        };
+        if !self.ahead.as_ref().is_some_and(|ahead| ahead.fits(slot, start, token)) {
+            self.settle_ahead();
+        }
+        let ahead = self.ahead.take();
+        let resumed = ahead.is_some();
+        if resumed {
+            turns.turn ^= 1;
+        }
         self.swap_slot(slot)?;
         let (embedding, pool) = std::mem::take(&mut self.alone);
-        let mut scratch = PromptScratch { rows: 1, embedding, pool, ..Default::default() };
+        let mut scratch = PromptScratch {
+            rows: 1,
+            embedding,
+            pool,
+            turns: Some(turns),
+            ahead,
+            ..Default::default()
+        };
         let logits = self.forward_inner(&[token], &[], None, Step::All, None, &mut scratch);
+        if logits.is_err() && resumed {
+            // Layer zero has already written its row, also if the step failed
+            // before its append began.
+            self.cache.poison();
+        }
         self.swap_slot(slot)?;
         if logits.is_ok() {
             self.alone = (scratch.embedding, scratch.pool);
+            self.turns = scratch.turns;
+            self.ahead = scratch.ahead.map(|ahead| ahead.of(slot));
         }
         logits
     }
@@ -285,6 +317,7 @@ impl Flash1017 {
         mut round: Option<verify::Round<'_>>,
         ahead: &[u32],
     ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.settle_ahead();
         let previous = self.encode_scratch.take();
         let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();
@@ -688,6 +721,11 @@ impl Flash1017 {
                     states[lane.order] = Some(graph.embed_target(lane.tokens, lane.image)?);
                 }
             }
+            if project && !packed && !split && (decode || verify_lead) {
+                // The GPU is idle until the first command arrives. Send the
+                // embeddings now and encode layer zero while they start.
+                first.extend(graph.submit_layer_prefix()?);
+            }
             if packed {
                 graph.packed_decode(
                     &mut lanes,
@@ -755,6 +793,19 @@ impl Flash1017 {
                 0
             };
             let mut table = None;
+            // It waits for the first table only. Storage reads the second
+            // while the GPU computes the layers before that one.
+            let columns = extra.engram.columns_per_layer();
+            let mut both = None;
+            // One verifier's experts also write the residual streams.
+            let fuse = verify_lead
+                && count == 1
+                && graph.verify_fuses(&lanes)
+                && !self
+                    .glp
+                    .as_ref()
+                    .map(steering::Hook::from_policy)
+                    .is_some_and(steering::Hook::calibrates);
             for layer in 0..cfg.layer_plans.len() {
                 if let Some((later, ids)) = &staged {
                     let kept = &mut spare.as_mut().expect("staged prompt").gather;
@@ -773,6 +824,10 @@ impl Flash1017 {
                         prefix = graph.submit_layer_prefix()?;
                         table = Some(upload(1, pending.take().expect("second table").wait()?)?);
                     }
+                }
+                if both.is_some() && extra.engram.layers()[1] as usize == layer {
+                    let read: super::EngramPrefetch<'_> = both.take().expect("both tables");
+                    selected = join_rows(read, false)?;
                 }
                 if layer < sweep_layers {
                     graph.sweep_layer(
@@ -839,6 +894,12 @@ impl Flash1017 {
                                 LayerRows::Deferred(&mut bindings[lane.order])
                             } else if pending.is_some() {
                                 LayerRows::Ready(&[])
+                            } else if let Some(read) = &mut both {
+                                LayerRows::Ready(if extra.engram.layers()[0] as usize == layer {
+                                    read.first_table(columns, 2 * columns)?
+                                } else {
+                                    &[]
+                                })
                             } else {
                                 LayerRows::Ready(&selected[lane.selected.clone()])
                             },
@@ -852,7 +913,7 @@ impl Flash1017 {
                             lane.cropped
                                 .as_ref()
                                 .or_else(|| lane.image.map(|input| &input.mask)),
-                            false,
+                            fuse,
                         )?,
                     );
                 }
@@ -865,7 +926,9 @@ impl Flash1017 {
                         graph.device.prepare_pending_residency();
                     }
                     prefix = graph.submit_layer_prefix()?;
-                    if !late && !primed && staged.is_none() {
+                    if checks && extra.engram.layers().len() == 2 {
+                        both = pending.take();
+                    } else if !late && !primed && staged.is_none() {
                         selected = join_rows(pending.take().expect("lead read"), false)?;
                     }
                 } else if (decode || checks) && decode_cut(layer + 1) {

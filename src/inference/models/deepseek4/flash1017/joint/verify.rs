@@ -5,6 +5,15 @@ use super::super::super::cache::flash1017::VerifyAnchor;
 use super::*;
 
 impl Encode<'_, '_> {
+    // Two to six rows have expert kernels that expand each row's update.
+    pub(super) fn verify_fuses(&self, lanes: &[Lane<'_>]) -> bool {
+        self.served.is_some()
+            && matches!(self.shape, DeepSeek41Shape::Main)
+            && self.floor.is_none()
+            && lanes.iter().all(|lane| lane.tokens.len() >= 2)
+            && mlx_native::tuned_m5(&self.device.name())
+    }
+
     // The first layer can run without the pending Engram rows only on a
     // target whose plan says so. Keep mixed prompt steps on the normal path.
     pub(super) fn verify_lead(&self, lanes: &[Lane<'_>]) -> bool {

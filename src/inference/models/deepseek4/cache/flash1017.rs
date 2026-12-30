@@ -120,6 +120,11 @@ impl PendingAppend<'_> {
         &mut self.cache.storage
     }
 
+    /// This append ends at or passes a restore point.
+    pub(crate) fn keeps_point(&self) -> bool {
+        self.cache.passing.is_some() || !self.cache.storage.captures.is_empty()
+    }
+
     /// Preview only the known text suffix. Neither the current append nor
     /// the successor publishes its hash history at this point.
     pub(crate) fn preview_text(&self, tokens: &[u32], rows: &mut [u64]) -> Result<()> {
@@ -347,6 +352,11 @@ impl Cache {
             history,
             progress,
         })
+    }
+
+    /// Its contents are unknown: only a rollback may use it again.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
     }
 
     pub(crate) fn verify_anchor(&mut self, rows: usize) -> Result<VerifyAnchor> {
