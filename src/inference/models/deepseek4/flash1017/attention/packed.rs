@@ -64,7 +64,14 @@ impl<'a> Encode<'a, '_> {
                 ..
             } if plan.index == Source::Produce => match self.rows {
                 1 => {
-                    (40_961..=73_728).contains(&(self.start + 1))
+                    // A short prefix is ranked by one group, or by passes
+                    // that begin with a few: Q-B fits beside either.
+                    let width = (self.start + 1) / route.ratio() as usize;
+                    let short = match plan.candidates {
+                        Some(Source::Reuse(_)) => !self.candidate_gather(width),
+                        _ => width < 16_384,
+                    };
+                    (short || (40_961..=73_728).contains(&(self.start + 1)))
                         && mlx_native::tuned_m5(&self.device.name())
                 }
                 2..=4 if matches!(plan.candidates, Some(Source::Reuse(_))) => {
