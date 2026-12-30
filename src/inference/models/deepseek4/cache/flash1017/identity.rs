@@ -116,7 +116,7 @@ impl CacheIdentity {
             hash.update(key);
         }
         if self.stored_dense {
-            hash.update(b"\0stored-dense\0v2\0");
+            hash.update(b"\0stored-dense\0v3\0");
         }
         Ok(hash.finalize().into())
     }
