@@ -760,6 +760,15 @@ impl Flash1017 {
                 0
             };
             let mut table = None;
+            // One verifier's experts also write the residual streams.
+            let fuse = verify_lead
+                && count == 1
+                && graph.verify_fuses(&lanes)
+                && !self
+                    .glp
+                    .as_ref()
+                    .map(steering::Hook::from_policy)
+                    .is_some_and(steering::Hook::calibrates);
             for layer in 0..cfg.layer_plans.len() {
                 if let Some((later, ids)) = &staged {
                     let kept = &mut spare.as_mut().expect("staged prompt").gather;
@@ -857,7 +866,7 @@ impl Flash1017 {
                             lane.cropped
                                 .as_ref()
                                 .or_else(|| lane.image.map(|input| &input.mask)),
-                            false,
+                            fuse,
                         )?,
                     );
                 }

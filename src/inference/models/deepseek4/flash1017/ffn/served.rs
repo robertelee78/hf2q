@@ -3,7 +3,7 @@
 use super::*;
 use mlx_native::ops::quantized_matmul_id_ggml::served_mxfp4::{
     dispatch_deepseek41_served_decode_experts, dispatch_deepseek41_served_decode_split,
-    dispatch_deepseek41_served_experts, SharedWeights,
+    dispatch_deepseek41_served_decode_with_hc, dispatch_deepseek41_served_experts, SharedWeights,
 };
 impl<'a> Encode<'a, '_> {
     /// Whether the fused MXFP4 kernels cover this layer. Other expert formats
@@ -88,6 +88,39 @@ impl<'a> Encode<'a, '_> {
                 vec![self.rows, hidden],
                 "decode update",
             )?;
+            if let (SharedWeights::Packed(_), Some(hc), 2..) = (weights, *expansion, self.rows) {
+                *expansion = None;
+                // Verification rows: the down projection also writes the
+                // four streams of every row.
+                self.session.barrier_between(
+                    &[
+                        input,
+                        &routes.safe_ids,
+                        &routes.weights,
+                        self.invalid,
+                        hc.residual,
+                        hc.post,
+                        hc.comb,
+                    ],
+                    &[&activated, &sum, self.invalid, hc.stream],
+                );
+                dispatch_deepseek41_served_decode_with_hc(
+                    self.session.encoder_mut(),
+                    self.registry,
+                    self.device,
+                    input,
+                    &routes.safe_ids,
+                    &routes.weights,
+                    [gate, up, down],
+                    weights,
+                    &activated,
+                    &sum,
+                    self.invalid,
+                    self.shape,
+                    Some(hc),
+                )?;
+                return Ok(sum);
+            }
             if let (SharedWeights::Packed(codes), Some(hc)) = (weights, *expansion) {
                 *expansion = None;
                 // Immutable shared banks need no producer fence. Only the cast and

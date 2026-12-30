@@ -1133,8 +1133,10 @@ impl<'a> Encode<'a, '_> {
         reuse: Option<MlxBuffer>,
     ) -> Result<MlxBuffer> {
         // Standard projection needs completed output-B, which a fused kernel
-        // would not leave.
-        let fuse = fuse && !glp.is_some_and(|hook| hook.steers_attention(layer));
+        // would not leave. Output-B expands one row only; the experts expand
+        // verification rows too.
+        let fuse =
+            fuse && self.rows == 1 && !glp.is_some_and(|hook| hook.steers_attention(layer));
         let injected = self.layer_engram(layer, input, selected, width, text_mask)?;
         if injected.is_some() {
             self.reclaim();
