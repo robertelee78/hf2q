@@ -113,12 +113,18 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("routed", F32, 8 * 2048),
     ("embeds", F32, 2048),
     ("ngram", F32, 2048),
-    ("pair", F32, 10240),
-    ("opened", F32, 8192),
+    // Its last rows are saved when the window is done.
     ("normalized", F32, 8192),
-    ("fused", F32, 4 * 4096),
     // For the rows of the model and for those of the output head.
     ("broken", U32, 2),
+];
+
+/// Name, plane it shares, and width. The n-gram step and the draft's input run
+/// between blocks, when nobody needs the results of the experts or of a mixer.
+const SHARED: &[(&str, &str, usize)] = &[
+    ("pair", "wide", 10240),
+    ("opened", "routed", 8192),
+    ("fused", "routed", 4 * 4096),
 ];
 
 impl Scratch {
@@ -144,6 +150,10 @@ impl Scratch {
         if self.rows < rows {
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
+            }
+            for &(name, plane, width) in SHARED {
+                let view = self.b[plane].slice_view(0, rows * width);
+                self.b.insert(name, view);
             }
             let places = self.used.next_multiple_of(SLOTS);
             self.b.insert("ids", Self::plane(device, U32, rows * places)?);
