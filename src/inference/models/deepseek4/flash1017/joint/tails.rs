@@ -1,10 +1,10 @@
-//! Short verification only. Encode into private commands, then populate the
-//! Engram inputs for *every* group before submitting any consumer.
+//! Short verification only. The first layer of every group reads no Engram
+//! rows. It runs while storage reads them for all layers of all groups.
 use super::*;
 
 // Try each of at most four lanes first, packing the rest in physical
 // order. Keep the original order unless it saves a whole command.
-pub(super) fn first_lane(widths: &[usize]) -> usize {
+pub(super) fn first_lane(widths: &[usize], most: usize) -> usize {
     (0..widths.len())
         .min_by_key(|&first| {
             let mut groups = 1;
@@ -13,7 +13,7 @@ pub(super) fn first_lane(widths: &[usize]) -> usize {
                 if i == first {
                     continue;
                 }
-                if rows + width > packed::SHORT_ROWS {
+                if rows + width > most {
                     groups += 1;
                     rows = 0;
                 }
@@ -31,20 +31,92 @@ enum Residual {
 
 struct Tail {
     invalid: MlxBuffer,
-    _scratch: MlxBufferPool,
-    command: Option<mlx_native::CommandEncoder>,
+    scratch: MlxBufferPool,
+}
+
+/// Lanes that share a graph, and their residual streams.
+struct Part {
+    lanes: std::ops::Range<usize>,
+    input: Residual,
+}
+
+impl Part {
+    #[allow(clippy::too_many_arguments)]
+    fn layer<'a>(
+        &mut self,
+        graph: &mut Encode<'a, '_>,
+        layer: usize,
+        lanes: &mut [Lane<'_>],
+        phases: &'a [Option<Rotary>; MAX_SLOTS],
+        seeds: &[Option<draft::Seed>; MAX_SLOTS],
+        scratch: &mut MlxBufferPool,
+        rows: LayerRows<'_>,
+        width: usize,
+        glp: Option<steering::Hook<'_>>,
+    ) -> Result<()> {
+        graph.select_lane(&lanes[0], phases);
+        match &mut self.input {
+            Residual::Single(state) => {
+                let lane = &mut lanes[0];
+                let seed = seeds[lane.slot].as_ref().context("missing DSpark seed")?;
+                *state = graph.layer(
+                    layer,
+                    scratch,
+                    lane.append.storage(),
+                    &mut lane.pass,
+                    state.clone(),
+                    rows,
+                    width,
+                    true,
+                    glp,
+                    Some(seed.taps()),
+                    None,
+                    false,
+                )?;
+                Ok(())
+            }
+            Residual::Shared(batch) => {
+                let _layer = LayerScratch::enter(scratch);
+                let capture = packed::Capture::Verify(seeds);
+                graph.packed_layer(layer, lanes, phases, batch, rows, width, capture, glp)
+            }
+        }
+    }
+
+    fn publish<'a>(
+        &self,
+        graph: &mut Encode<'a, '_>,
+        lanes: &[Lane<'_>],
+        phases: &'a [Option<Rotary>; MAX_SLOTS],
+        draft: &Draft,
+        seeds: &mut [Option<draft::Seed>; MAX_SLOTS],
+        states: &mut [Option<MlxBuffer>; MAX_SLOTS],
+    ) -> Result<()> {
+        if let Residual::Shared(batch) = &self.input {
+            graph.publish_rows(lanes, batch, states)?;
+        }
+        for lane in lanes {
+            graph.select_lane(lane, phases);
+            let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
+            seed.encode(draft, lane.slot, graph, true)?;
+            if let Residual::Single(state) = &self.input {
+                states[lane.order] = Some(graph.logits(state, &lane.pass, lane.step)?);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Tails {
     groups: Vec<Tail>,
-    submitted: usize,
+    submitted: Vec<mlx_native::CommandEncoder>,
 }
 
 impl Tails {
     pub(super) fn new(count: usize) -> Self {
         Self {
             groups: Vec::with_capacity(count),
-            submitted: 0,
+            submitted: Vec::new(),
         }
     }
 
@@ -61,6 +133,7 @@ impl Tails {
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
         bindings: &mut [gather::TailRows; MAX_SLOTS],
         width: usize,
+        most: usize,
         prefetch: EngramPrefetch<'_>,
         prefix: &mut Option<mlx_native::CommandEncoder>,
         scratch: &mut MlxBufferPool,
@@ -68,12 +141,11 @@ impl Tails {
     ) -> Result<()> {
         let mut inputs = [const { None }; MAX_SLOTS];
         let mut ends = [0; MAX_SLOTS];
-        let mut groups = 0;
         let mut first = 0;
         while first < lanes.len() {
             let mut end = first + 1;
             let mut rows = lanes[first].tokens.len();
-            while end < lanes.len() && rows + lanes[end].tokens.len() <= packed::SHORT_ROWS {
+            while end < lanes.len() && rows + lanes[end].tokens.len() <= most {
                 rows += lanes[end].tokens.len();
                 end += 1;
             }
@@ -115,181 +187,72 @@ impl Tails {
             };
             inputs[first] = Some(input);
             ends[first] = end;
-            groups += 1;
             first = end;
         }
         *prefix = target.submit_layer_prefix()?;
-        // Only three or more groups repaid the earlier join. Keep the first
-        // tail's encoding under the read; overlap its GPU work with the rest.
-        let overlap = groups >= 3;
-        let mut pending = Some(prefetch);
-        for (first, part) in inputs.into_iter().enumerate() {
-            let Some(input) = part else { continue };
-            let end = ends[first];
-            let last = end == lanes.len();
-            self.encode_tail(
-                target,
-                &mut lanes[first..end],
-                phases,
-                draft,
-                seeds,
-                states,
-                input,
-                &mut bindings[first],
-                width,
-                last,
-                overlap && first != 0,
-                glp,
-            )?;
-            if (overlap && first == 0) || (!overlap && last) {
-                let read = pending.take().context("verification gather already joined")?;
-                let selected = join_rows(read, true)?;
-                for (start, stop) in ends.iter().copied().enumerate() {
-                    if stop == 0 {
-                        continue;
-                    }
-                    // All uploads must succeed before *any* tail submits.
-                    // Later groups haven't encoded their consumers yet.
-                    if overlap && start > 0 {
-                        let rows = lanes[start..stop].iter().map(|lane| lane.tokens.len()).sum();
-                        bindings[start].reserve(target.device, rows, width)?;
-                    }
-                    let range = lanes[start].selected.start..lanes[stop - 1].selected.end;
-                    bindings[start].fill(&selected[range], width)?;
+        // The host needs longer to encode a round than storage to read its
+        // rows. With them in place each part can start as soon as it's ready.
+        let selected = join_rows(prefetch, true)?;
+        for (first, &end) in ends.iter().enumerate().filter(|(_, &end)| end != 0) {
+            let rows = lanes[first..end].iter().map(|lane| lane.tokens.len()).sum();
+            bindings[first].reserve(target.device, rows, width)?;
+            let range = lanes[first].selected.start..lanes[end - 1].selected.end;
+            bindings[first].fill(&selected[range], width)?;
+        }
+        let mut parts: Vec<Part> = inputs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(first, input)| Some((first, input?)))
+            .map(|(first, input)| {
+                self.groups.push(Tail {
+                    invalid: target.device.alloc_buffer(4, DType::U32, vec![1])?,
+                    scratch: MlxBufferPool::new(),
+                });
+                Ok(Part { lanes: first..ends[first], input })
+            })
+            .collect::<Result<_>>()?;
+        for layer in 1..=target.cfg.layer_plans.len() {
+            for (part, tail) in parts.iter_mut().zip(&mut self.groups) {
+                let mut graph = Encode {
+                    session: &mut *target.session,
+                    split_router: false,
+                    joint: false,
+                    registry: &mut *target.registry,
+                    invalid: &tail.invalid,
+                    ..*target
+                };
+                let binding = LayerRows::Prepared(&bindings[part.lanes.start]);
+                let lanes = &mut lanes[part.lanes.clone()];
+                if layer < graph.cfg.layer_plans.len() {
+                    part.layer(&mut graph, layer, lanes, phases, seeds, &mut tail.scratch, binding, width, glp)?;
+                } else {
+                    part.publish(&mut graph, lanes, phases, draft, seeds, states)?;
                 }
             }
-            if overlap && !last {
-                self.submit_pending();
+            if decode_cut(layer + 1) {
+                self.submitted.extend(target.submit_layer_prefix()?);
             }
         }
-        Ok(())
-    }
-
-    // Only rotated commands are here. The last group stays in the session.
-    fn submit_pending(&mut self) {
-        for tail in &mut self.groups[self.submitted..] {
-            if let Some(command) = &mut tail.command {
-                command.commit();
-                self.submitted += 1;
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_tail<'a>(
-        &mut self,
-        target: &mut Encode<'a, '_>,
-        lanes: &mut [Lane<'_>],
-        phases: &'a [Option<Rotary>; MAX_SLOTS],
-        draft: &Draft,
-        seeds: &mut [Option<draft::Seed>; MAX_SLOTS],
-        states: &mut [Option<MlxBuffer>; MAX_SLOTS],
-        input: Residual,
-        binding: &mut gather::TailRows,
-        width: usize,
-        last: bool,
-        prepared: bool,
-        glp: Option<steering::Hook<'_>>,
-    ) -> Result<()> {
-        fn rows(binding: &mut gather::TailRows, prepared: bool) -> LayerRows<'_> {
-            if prepared {
-                LayerRows::Prepared(binding)
-            } else {
-                LayerRows::Deferred(binding)
-            }
-        }
-        let invalid = target.device.alloc_buffer(4, DType::U32, vec![1])?;
-        let mut scratch = MlxBufferPool::new();
-        let mut graph = Encode {
-            session: &mut *target.session,
-            split_router: false,
-            registry: &mut *target.registry,
-            invalid: &invalid,
-            ..*target
-        };
-        graph.select_lane(&lanes[0], phases);
-        match input {
-            Residual::Single(mut state) => {
-                let lane = &mut lanes[0];
-                let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
-                for layer in 1..graph.cfg.layer_plans.len() {
-                    state = graph.layer(
-                        layer,
-                        &mut scratch,
-                        lane.append.storage(),
-                        &mut lane.pass,
-                        state,
-                        rows(binding, prepared),
-                        width,
-                        true,
-                        glp,
-                        Some(seed.taps()),
-                        None,
-                        false,
-                    )?;
-                }
-                seed.encode(draft, lane.slot, &mut graph, true)?;
-                states[lane.order] = Some(graph.logits(&state, &lane.pass, lane.step)?);
-            }
-            Residual::Shared(batch) => {
-                for layer in 1..graph.cfg.layer_plans.len() {
-                    let _layer = LayerScratch::enter(&mut scratch);
-                    graph.packed_layer(
-                        layer,
-                        lanes,
-                        phases,
-                        &batch,
-                        rows(binding, prepared),
-                        width,
-                        packed::Capture::Verify(seeds),
-                        glp,
-                    )?;
-                }
-                graph.publish_rows(lanes, &batch, states)?;
-                for lane in lanes {
-                    graph.select_lane(lane, phases);
-                    let seed = seeds[lane.slot].as_mut().context("missing DSpark seed")?;
-                    seed.encode(draft, lane.slot, &mut graph, true)?;
-                }
-            }
-        }
-        // The final command stays in the session for the ordinary terminal
-        // wait. Rotation alone does not authorize submission.
-        let command = if last {
-            None
-        } else {
-            let next =
-                crate::inference::native_observation::encoder(graph.device.command_encoder()?);
-            Some(std::mem::replace(graph.session.encoder_mut(), next))
-        };
-        self.groups.push(Tail {
-            invalid,
-            _scratch: scratch,
-            command,
-        });
         Ok(())
     }
 
     pub(super) fn finish(
-        mut self,
+        self,
         session: GraphSession<'_>,
         prefix: Option<mlx_native::CommandEncoder>,
         encoded: Result<()>,
     ) -> Result<()> {
         let mut status = if encoded.is_ok() {
-            self.submit_pending();
             finish_layers(session, prefix)
         } else {
-            // Never submit an incomplete group. Its predecessors may already
-            // be in flight, even though the terminal session must be dropped.
+            // Never submit an incomplete command. Its predecessors are
+            // already in flight and must end before their buffers go.
             drop(session);
             drain_prefix(prefix)
         };
         // Keep every pool and flag alive until *all* waits have run, even
-        // when a prior command failed. Never wait an unsubmitted encoder.
-        for tail in &mut self.groups[..self.submitted] {
-            status = status.and(drain_prefix(tail.command.take()));
-        }
+        // when a prior command failed.
+        status = status.and(drain_prefix(self.submitted));
         status?;
         encoded?;
         for tail in self.groups {

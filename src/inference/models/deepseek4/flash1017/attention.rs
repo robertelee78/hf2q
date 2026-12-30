@@ -687,7 +687,7 @@ impl<'a> Encode<'a, '_> {
         };
         // Packed O-A rounds to BF16 before widening. Keep only those bits
         // when O-B can read them directly, without touching singleton HC.
-        let verify = matches!(self.rows, 2 | 4..=6)
+        let verify = (matches!(self.rows, 2 | 4..=6) || self.joint)
             && self.served.is_some()
             && self.floor.is_none()
             && expansion.is_none()

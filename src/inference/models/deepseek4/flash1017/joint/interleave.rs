@@ -343,6 +343,7 @@ impl Flash1017 {
                 weights: GraphWeights::Target(crate::inference::models::deepseek4::residency::for_rows(&self.weights, &self.restored, rows)),
                 served: self.served.as_ref(),
                 split_router: true,
+                joint: false,
                 tables: None,
                 floor: None,
                 shape: self.shape,

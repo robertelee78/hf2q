@@ -162,21 +162,28 @@ impl Encode<'_, '_> {
                 alloc(self.device, DType::F32, shape, "Head8 logits")?
             }
         };
-        self.session.barrier_between(
-            &[normalized, &h.codes, &h.scales, &h.biases],
-            &[self.invalid, &out],
-        );
-        dispatch_deepseek41_head(
-            self.session.encoder_mut(),
-            self.registry,
-            self.device,
-            normalized,
-            &h.codes,
-            &h.scales,
-            &h.biases,
-            self.invalid,
-            &out,
-        )?;
+        // The sums of a wider head depend on its number of rows.
+        let step = if self.joint { WRITING_ROWS } else { self.rows };
+        for first in (0..self.rows).step_by(step) {
+            let rows = step.min(self.rows - first);
+            let part = |x: &MlxBuffer| joint::span(x, first, rows);
+            let (input, out) = (part(normalized)?, part(&out)?);
+            self.session.barrier_between(
+                &[&input, &h.codes, &h.scales, &h.biases],
+                &[self.invalid, &out],
+            );
+            dispatch_deepseek41_head(
+                self.session.encoder_mut(),
+                self.registry,
+                self.device,
+                &input,
+                &h.codes,
+                &h.scales,
+                &h.biases,
+                self.invalid,
+                &out,
+            )?;
+        }
         Ok(out)
     }
 }

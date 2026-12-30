@@ -174,6 +174,7 @@ impl Encode<'_, '_> {
             tables: None,
             served: self.served,
             split_router: false,
+            joint: false,
             floor: None,
             shape: self.shape,
             start,

@@ -71,6 +71,8 @@ fn decode_cut(layers: usize) -> bool {
 const WRITING_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_WRITING_ROWS;
 // The remaining short kernels state this width as a number.
 const _: () = assert!(WRITING_ROWS == 6);
+// Lanes with packed matrices and experts share a graph up to this many rows.
+const JOINT_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
 
 /// One prompt or serial decode, one working set. A smaller final replay
 /// can reuse the buffers of the settled text encoder.
@@ -166,6 +168,7 @@ pub struct Flash1017 {
     // Physical capacity before restricting joint work to its normal budget.
     solo_rows: usize,
     flash: bool,
+    joins_rows: std::cell::OnceCell<bool>,
 }
 
 struct Encode<'a, 'g> {
@@ -178,6 +181,8 @@ struct Encode<'a, 'g> {
     tables: Option<(&'a Deepseek4Weights, &'a Option<Deepseek4Weights>)>,
     served: Option<&'a Served>,
     split_router: bool,
+    /// Several agents check more than [`WRITING_ROWS`] rows in this graph.
+    joint: bool,
     floor: Option<usize>,
     shape: DeepSeek41Shape,
     start: usize,
@@ -370,6 +375,7 @@ impl Flash1017 {
             ahead: None,
             turns: None,
             cfg,
+            joins_rows: std::cell::OnceCell::new(),
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
             shape,
@@ -693,6 +699,7 @@ impl Flash1017 {
         let mut graph = Encode {
             session: &mut session,
             split_router: false,
+            joint: false,
             tables: None,
             registry,
             device,
@@ -1013,9 +1020,14 @@ impl<'a> Encode<'a, '_> {
         Ok(arena)
     }
 
+    /// Rows of agents that write, not of a prompt.
+    fn short(&self) -> bool {
+        self.rows <= WRITING_ROWS || (self.joint && self.rows <= JOINT_ROWS)
+    }
+
     /// Whether every kernel must give a row the bits it gets alone.
     fn writing(&self) -> bool {
-        self.rows <= WRITING_ROWS
+        self.short()
             && self.floor.is_none()
             && matches!(self.weights, GraphWeights::Target(_))
     }

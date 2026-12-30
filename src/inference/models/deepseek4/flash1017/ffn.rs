@@ -12,7 +12,8 @@ use super::*;
 use mlx_native::ops::deepseek41_projection::dispatch_deepseek41_expert_block32;
 use mlx_native::ops::deepseek41_served_dense::dispatch_deepseek41_served_router_mm;
 use mlx_native::ops::deepseek41_served_route::{
-    dispatch_deepseek41_served_gate, dispatch_deepseek41_served_reduce,
+    dispatch_deepseek41_served_gate, dispatch_deepseek41_served_joint_gate,
+    dispatch_deepseek41_served_reduce,
     dispatch_deepseek41_served_route, dispatch_deepseek41_served_swiglu,
     dispatch_deepseek41_served_route_with_safe_ids,
     dispatch_deepseek41_served_swiglu_raw,
@@ -34,7 +35,12 @@ impl Encode<'_, '_> {
         let n = self.shape.experts();
         let out = alloc(self.device, DType::F32, vec![self.rows, n], "served router")?;
         self.session.barrier_between(&[x, w.buffer], &[&out]);
-        dispatch_deepseek41_served_gate(
+        let dispatch = if self.joint {
+            dispatch_deepseek41_served_joint_gate
+        } else {
+            dispatch_deepseek41_served_gate
+        };
+        dispatch(
             self.session.encoder_mut(),
             self.registry,
             self.device,
@@ -380,7 +386,7 @@ impl Encode<'_, '_> {
                 .map(|(weight, _)| weight.ggml_type)
         };
         if lossless_target
-            && self.rows <= 6
+            && self.short()
             && self.floor.is_none()
             && text_mask.is_none()
             && shared_storage("gate").is_some_and(|gate| {

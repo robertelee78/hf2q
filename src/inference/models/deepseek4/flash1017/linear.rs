@@ -348,7 +348,7 @@ impl Encode<'_, '_> {
         let short = mxfp8
             && target
             && self.floor.is_none()
-            && rows <= 6
+            && self.short()
             // Main and index Q-B share the same striped reduction before
             // BF16 rounding. An index tie can change the selected KV set.
             && matches!(
@@ -365,7 +365,7 @@ impl Encode<'_, '_> {
         let packed_engram = mxfp8
             && engram
             && self.floor.is_none()
-            && rows <= 6
+            && self.short()
             && (rows == 1 || mlx_native::tuned_m5(&self.device.name()));
         let decode = match self.weights {
             GraphWeights::Target(weights) if short || packed_engram => weights.decode_weights(name),
@@ -383,7 +383,8 @@ impl Encode<'_, '_> {
                 || ((!target || shared) && rows <= 5)
                 // Main Engram and retained draft FC need the same reduction
                 // as one-row decode through the largest verification block.
-                || ((engram || (!target && k == 15360)) && rows <= 6));
+                || (engram && self.short())
+                || (!target && k == 15360 && rows <= 6));
         let wide = mxfp8 && rows >= 6 && !short && !vector && n % 32 == 0 && k % 16 == 0;
         // Compressor spans retain their own split-K schedule even inside
         // a longer prefill. Only the gated pair consumes unrounded products.
@@ -676,7 +677,7 @@ impl Encode<'_, '_> {
         let out = alloc(self.device, DType::F32, vec![rows, width], name)?;
         self.session.barrier_between(&[x, weight], &[&out]);
         let out = if self.served.is_some() {
-            let decode = self.rows <= 6
+            let decode = self.short()
                 && matches!(self.weights, GraphWeights::Target(_))
                 && self.floor.is_none();
             if decode

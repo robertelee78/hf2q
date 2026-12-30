@@ -4,9 +4,6 @@ use super::*;
 use attention::{DIM, HEADS};
 use mlx_native::ops::deepseek_hyper_connection::DEEPSEEK_HC_MULT;
 
-// Seven rows can change expert and vocabulary reduction order.
-pub(super) const SHORT_ROWS: usize = WRITING_ROWS;
-
 pub(super) struct Batch {
     input: MlxBuffer,
     attn: MlxBuffer,
@@ -18,7 +15,7 @@ pub(super) enum Capture<'a> {
     Verify(&'a [Option<draft::Seed>; MAX_SLOTS]),
 }
 
-fn span(matrix: &MlxBuffer, first: usize, rows: usize) -> Result<MlxBuffer> {
+pub(in super::super) fn span(matrix: &MlxBuffer, first: usize, rows: usize) -> Result<MlxBuffer> {
     let mut shape = matrix.shape().to_vec();
     let width = matrix.element_count() / shape[0];
     let offset = first * width * matrix.dtype().size_of();
@@ -80,15 +77,21 @@ impl<'a> Encode<'a, '_> {
         self.publish_rows(lanes, &batch, states)
     }
 
+    /// Back from the rows of one lane to those of all lanes in this graph.
+    fn pack_rows(&mut self, rows: usize) {
+        self.rows = rows;
+        self.joint = rows > WRITING_ROWS;
+    }
+
     pub(super) fn pack_lanes(&mut self, lanes: &[Lane<'_>]) -> Result<Batch> {
-        let mut tokens = [0; SHORT_ROWS];
+        let mut tokens = [0; JOINT_ROWS];
         let mut n = 0;
         for lane in lanes.iter() {
             let end = n + lane.tokens.len();
             tokens[n..end].copy_from_slice(lane.tokens);
             n = end;
         }
-        self.rows = n;
+        self.pack_rows(n);
         let input = self.embed(&tokens[..n])?;
         let mix = || {
             alloc(
@@ -119,7 +122,7 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<()> {
         let Batch { input, attn, ffn } = batch;
         let n = input.shape()[0];
-        self.rows = n;
+        self.pack_rows(n);
         // Steering is row-local: every hook covers all packed rows at once.
         let coefficients = self.standard_coefficients(layer, glp)?;
         let injected = self.layer_engram(layer, input, selected, width, None)?;
@@ -137,7 +140,7 @@ impl<'a> Encode<'a, '_> {
                     seed.taps().record(self, layer, &part)?;
                     first += self.rows;
                 }
-                self.rows = n;
+                self.pack_rows(n);
             }
             _ => {}
         }
@@ -177,7 +180,7 @@ impl<'a> Encode<'a, '_> {
         batch: &Batch,
         states: &mut [Option<MlxBuffer>; MAX_SLOTS],
     ) -> Result<()> {
-        self.rows = batch.input.shape()[0];
+        self.pack_rows(batch.input.shape()[0]);
         let logits = self.forward_logits(&batch.input, &batch.ffn)?;
         let mut first = 0;
         for lane in lanes {
@@ -197,31 +200,36 @@ impl<'a> Encode<'a, '_> {
     ) -> Result<MlxBuffer> {
         let n = self.rows;
         let mut input = linear::ProjectionInput::new(x);
-        // So few rows share no converted input, so neither chain waits.
-        self.session.begin_lane();
+        // Both chains read the same input, which so few rows need not convert.
+        self.session.begin_lane(0);
         let (qr, q) = self.project_query(layer, &mut input)?;
-        self.session.end_lane();
-        self.session.begin_lane();
+        let query = self.session.end_lane();
+        self.session.begin_lane(0);
         let kv = self.project_window(layer, &mut input)?;
-        self.session.end_lane();
-        self.session.run_lanes();
+        let window = self.session.end_lane();
         let heads = alloc(self.device, DType::F32, vec![n, HEADS * DIM], "joint heads")?;
         let mut first = 0;
-        // Each agent reads and writes its own cache: run them side by side.
+        // Each agent reads and writes its own cache, so they run side by side.
         for lane in lanes.iter_mut() {
-            self.session.begin_lane();
             self.select_lane(lane, phases);
             let phase = self.attention_phases(layer);
             let rows = self.rows;
             let part = span(x, first, rows)?;
+            self.session.begin_lane(query);
+            let q = self.rotate_query(&span(&q, first, rows)?, phase)?;
+            let rotated = self.session.end_lane();
+            self.session.begin_lane(window);
+            let own = self.rotate_window(layer, &span(&kv, first, rows)?, phase)?;
+            let rotated = rotated.max(self.session.end_lane());
             let projected = attention::QueryWindow {
                 qr: span(&qr, first, rows)?,
-                q: self.rotate_query(&span(&q, first, rows)?, phase)?,
-                window: self.rotate_window(layer, &span(&kv, first, rows)?, phase)?,
+                q,
+                window: own,
                 pending: None,
             };
             let output = span(&heads, first, rows)?.with_shape(vec![1, rows, HEADS, DIM])?;
             let buffers = lane.append.storage().layer(layer, lane.start + rows)?;
+            self.session.begin_lane(rotated);
             lane.pass.packed_attention(layer, |pass| {
                 self.attention_heads(layer, &part, pass, &buffers, true, projected, &output)
             })?;
@@ -229,7 +237,7 @@ impl<'a> Encode<'a, '_> {
             first += rows;
         }
         self.session.run_lanes();
-        self.rows = n;
+        self.pack_rows(n);
         self.project_heads(layer, &heads, &mut None)
     }
 }
