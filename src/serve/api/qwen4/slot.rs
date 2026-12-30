@@ -276,7 +276,10 @@ pub(super) struct Conversations {
     stash: Vec<Stash>,
     /// The slot that the next new conversation takes, and its copy so far.
     leaving: Option<(usize, Vec<Vec<u8>>)>,
-    budget: usize,
+    /// Memory reserved for the stash, and the most it takes while the slots
+    /// leave some of theirs.
+    own: usize,
+    parked: usize,
     clock: u64,
 }
 
@@ -323,9 +326,23 @@ impl Conversations {
                 .collect(),
             stash: Vec::new(),
             leaving: None,
-            budget: runtime.stash,
+            own: runtime.stash,
+            parked: runtime.parked,
             clock: 0,
         })
+    }
+
+    /// What the stash may take when slot `grows` gets room for `rows` rows.
+    fn budget(&self, grows: usize, rows: usize) -> Result<usize> {
+        let mut free = self.committed * self.slots.len();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let has = slot.cache.as_ref().map_or(0, Cache::capacity);
+            let rows = if i == grows { has.max(rows) } else { has };
+            if rows > 0 {
+                free = free.saturating_sub(self.plan.bytes(rows.min(self.context), true)?.total()?);
+            }
+        }
+        Ok(self.parked.min(self.own + free).max(self.own))
     }
 
     /// Every conversation on disk that this model can go on with.
@@ -377,7 +394,7 @@ impl Conversations {
         let slot = &self.slots[i];
         let cache = slot.cache.as_ref().context("Qwen4 slot not active")?;
         let held = self.stash.iter().map(Stash::bytes).sum::<usize>();
-        if held + cache.stash_bytes(&slot.marks)? > self.budget {
+        if held + cache.stash_bytes(&slot.marks)? > self.budget(i, 0)? {
             return Ok(false);
         }
         let (_, copy) = self.leaving.get_or_insert_with(|| (i, Vec::new()));
@@ -414,17 +431,28 @@ impl Conversations {
         more: usize,
     ) -> Result<()> {
         let context = self.context;
-        let cache = self.slots[i].cache()?;
-        let have = cache.capacity();
-        if have < rows.min(context) {
-            cache.grow(device, room(prompt.max(rows), context), usize::MAX)?;
+        let have = self.slots[i].cache()?.capacity();
+        let next = if have < rows.min(context) {
+            room(prompt.max(rows), context)
         } else if have < prompt.min(context) {
-            let next = room(prompt, context);
+            room(prompt, context)
+        } else if have < context && rows > have - have / 16 {
+            (2 * have).min(context)
+        } else {
+            return Ok(());
+        };
+        // Parked conversations make way for one that needs its memory.
+        let budget = self.budget(i, next)?;
+        make_room(&mut self.stash, budget);
+        let cache = self.slots[i].cache()?;
+        if have < rows.min(context) {
+            cache.grow(device, next, usize::MAX)?;
+        } else if have < prompt.min(context) {
             // By the last window that still fits into what there is.
             let share = |short: usize| short.div_ceil((have - rows) / more.max(1) + 1);
             cache.grow_ahead(device, next, share)?;
-        } else if have < context && rows > have - have / 16 {
-            cache.grow_ahead(device, (2 * have).min(context), |_| 1)?;
+        } else {
+            cache.grow_ahead(device, next, |_| 1)?;
         }
         Ok(())
     }
@@ -634,7 +662,8 @@ impl Conversations {
                 slot.marks.clone_from(&source.marks);
                 // Still a different conversation, unless this continues it.
                 if source.marks.last().is_some_and(|end| end.rows() > rows + SMALL) {
-                    make_room(&mut self.stash, self.budget.saturating_sub(source.bytes()));
+                    let budget = self.budget(dest, rows)?;
+                    make_room(&mut self.stash, budget.saturating_sub(source.bytes()));
                     self.stash.push(source);
                 }
             }
@@ -654,10 +683,11 @@ impl Conversations {
             return Ok(());
         };
         let bytes = cache.stash_bytes(&slot.marks)? + held;
-        if bytes > self.budget {
+        let budget = self.budget(i, 0)?;
+        if bytes > budget {
             return Ok(());
         }
-        make_room(&mut self.stash, self.budget - bytes);
+        make_room(&mut self.stash, budget - bytes);
         match cache.stash(slot.marks.clone(), copy) {
             Ok(stash) => self.stash.push(stash),
             // Without the copy that conversation is read again.

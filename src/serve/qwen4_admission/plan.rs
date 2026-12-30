@@ -169,6 +169,7 @@ pub(super) struct Provisional {
     pub decode_staging: u64,
     pub allocator_driver_and_metadata: u64,
     pub stash: u64,
+    pub parked: u64,
     pub codecs_per_slot: Vec<cache::Extension>,
 }
 
@@ -202,6 +203,9 @@ pub(super) struct Profile<'a> {
     /// Decoded pictures and the encoder's memory for the largest one.
     pub media: u64,
     pub stash: u64,
+    /// Most for conversations that no slot holds: `stash`, and what the slots
+    /// do not use yet.
+    pub parked: u64,
     pub matrix_units: bool,
     /// Most rows of one window.
     pub window: usize,
@@ -276,6 +280,7 @@ impl Profile<'_> {
             decode_staging: 3 * logits,
             allocator_driver_and_metadata: 1 << 30,
             stash: self.stash,
+            parked: self.parked,
             codecs_per_slot: extensions(),
         };
         let weights = self.weights;
