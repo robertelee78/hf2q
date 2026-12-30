@@ -254,6 +254,23 @@ impl Reader<'_> {
         )
     }
 
+    /// Start to bring the table rows of `ahead`, the tokens after `read`, into
+    /// memory. A window reads them the same way if this fails or comes late.
+    pub(super) fn prefetch(&self, read: &[Token], ahead: &[Token]) {
+        let Some(first) = ahead.first() else {
+            return;
+        };
+        let mut from = Cursor { segment: first.segment, ..Cursor::default() };
+        let id = |t: &Token| if t.valid { t.id } else { EOS };
+        for token in &read[read.len().saturating_sub(2)..] {
+            from.lookback = [from.lookback[1], id(token)];
+        }
+        let mut rows = vec![[0; HEADS]; ahead.len()];
+        if self.source.hash.select(from, ahead, &mut rows).is_ok() {
+            self.storage.prefetch(self.source, rows);
+        }
+    }
+
     /// One physical gather, with independent lookbacks and one pending
     /// boundary per lane. No additional resident table or tail allocation.
     pub(super) fn gather_lanes<'a>(

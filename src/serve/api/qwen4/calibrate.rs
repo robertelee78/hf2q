@@ -49,6 +49,7 @@ impl Reader<'_> {
             proposed: scores.then_some(0),
             draft: 0,
             keep: 0,
+            ahead: &[],
         };
         let mut scores = Vec::new();
         self.lane

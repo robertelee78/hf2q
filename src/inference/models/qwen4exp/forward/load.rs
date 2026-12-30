@@ -46,7 +46,9 @@ impl Lin {
     pub fn part(&self, rows: Range<usize>) -> Self {
         let size = |n| bytes(self.ty, n, self.width);
         let n = size(rows.len()) / self.data.dtype().size_of();
-        Self { data: self.data.slice_view(size(rows.start) as u64, n), wide: None, rows: rows.len(), ..*self }
+        let count = rows.len() * self.width;
+        let wide = self.wide.as_ref().map(|w| w.slice_view((rows.start * self.width * 2) as u64, count));
+        Self { data: self.data.slice_view(size(rows.start) as u64, n), wide, rows: rows.len(), ..*self }
     }
 
     /// The columns of one residual stream; see `by_stream`.

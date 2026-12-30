@@ -177,6 +177,8 @@ impl Schedule<'_, '_> {
                 let rows = place.cursor..place.cursor + grants[i];
                 req.media
                     .tokens(place.cursor, &req.prompt[rows.clone()], &mut place.tokens);
+                let next = rows.end..req.prompt.len().min(rows.end + most);
+                req.media.tokens(rows.end, &req.prompt[next], &mut place.ahead);
                 let slot = lane.conversations.slot(place.slot);
                 slot.checkpoint(place.cursor)
                     .and_then(|_| {
@@ -242,6 +244,10 @@ impl Schedule<'_, '_> {
                 },
                 draft: far.min(turn.left().saturating_sub(2)),
                 keep: inside[i],
+                ahead: match demand[i] {
+                    Demand::Prefill(..) => &place.ahead,
+                    _ => &[],
+                },
             };
             // Only this request ends; the others run in the next window.
             if let Err(error) = lane.graph.validate(&next) {

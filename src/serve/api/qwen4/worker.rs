@@ -48,6 +48,8 @@ pub(super) struct Place {
     pub cursor: usize,
     /// Its rows in the next window.
     pub tokens: Vec<Token>,
+    /// Those that are likely to follow in the window after it.
+    pub ahead: Vec<Token>,
     pub features: Features,
     /// What may come after the last sampled token.
     pub proposals: Vec<u32>,
@@ -114,6 +116,7 @@ impl<'d> Lane<'d> {
                 proposed: Some(proposed),
                 draft: 1,
                 keep,
+                ahead: &[],
             };
             let kept = self
                 .graph
@@ -131,6 +134,7 @@ impl<'d> Lane<'d> {
             cached,
             cursor: cached,
             tokens: Vec::new(),
+            ahead: Vec::new(),
             features: Features::default(),
             proposals: Vec::new(),
             copied: false,

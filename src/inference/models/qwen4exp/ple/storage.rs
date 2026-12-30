@@ -29,7 +29,7 @@ pub(super) enum Storage {
     Gpu(Box<Gpu>),
     /// Rows stay in the file. Many small reads of one file wait for each
     /// other in the kernel, so it is mapped.
-    SsdPrefetch(rayon::ThreadPool, memmap2::Mmap, Ahead),
+    SsdPrefetch(rayon::ThreadPool, Arc<memmap2::Mmap>, Ahead),
     /// The model has no table; its rows are never read.
     None,
 }
@@ -294,8 +294,31 @@ impl Storage {
                     .build()?;
                 let map = table.map(source.rows)?;
                 map.advise(memmap2::Advice::Random)?;
-                Ok(Self::SsdPrefetch(pool, map, Ahead::default()))
+                Ok(Self::SsdPrefetch(pool, Arc::new(map), Ahead::default()))
             }
+        }
+    }
+
+    /// Touch the pages of these rows on the threads that will read them, until
+    /// a window waits for its own.
+    pub(super) fn prefetch(&self, source: &Descriptor, rows: Vec<[u64; HEADS]>) {
+        let (Self::SsdPrefetch(pool, map, ahead), Some(table)) = (self, &source.table) else {
+            return;
+        };
+        let (rows, bytes) = (Arc::new(rows), table.row_bytes);
+        let part = rows.len().div_ceil(pool.current_num_threads());
+        for first in (0..rows.len()).step_by(part) {
+            let (rows, map) = (rows.clone(), map.clone());
+            let (stop, waits) = (ahead.stop.clone(), ahead.waits.clone());
+            pool.spawn(move || {
+                for &id in rows[first..rows.len().min(first + part)].as_flattened() {
+                    if stop.load(Ordering::Acquire) || waits.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let at = id as usize * bytes;
+                    std::hint::black_box((map[at], map[at + bytes - 1]));
+                }
+            });
         }
     }
 

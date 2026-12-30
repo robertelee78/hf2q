@@ -636,6 +636,35 @@ kernel void q4_heads(constant Params &p [[buffer(0)]], device const float *x [[b
     }
 }
 
+// What q4_heads saves of a row, for rows that ask nothing: "x" has the two key
+// heads, then the two value heads, "index" the raw index key.
+kernel void q4_keys(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
+                    device const float *index [[buffer(4)]], device const float *kn [[buffer(6)]],
+                    device const bfloat *phase [[buffer(8)]], device bfloat *keys [[buffer(10)]],
+                    device bfloat *values [[buffer(11)]], device bfloat *raw [[buffer(13)]],
+                    uint t [[threadgroup_position_in_grid]], uint h [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    if (h < 2) {
+        device const float *y = x + t * 1024 + h * 256;
+        float c = float(phase[t * 128 + lane]), s = float(phase[t * 128 + 64 + lane]), z[8], sum = 0;
+        for (uint i = 0; i < 8; ++i) { z[i] = y[i * 32 + lane]; sum += z[i] * z[i]; }
+        float inv = rsqrt(simd_sum(sum) / 256.0f + 1e-6f);
+        for (uint i = 0; i < 8; ++i) z[i] *= inv * kn[i * 32 + lane];
+        float a = z[0] * c - z[1] * s;
+        z[1] = z[1] * c + z[0] * s;
+        z[0] = a;
+        for (uint i = 0; i < 8; ++i) keys[ulong(p.a + t) * 512 + h * 256 + i * 32 + lane] = bfloat(z[i]);
+    } else if (h < 4) {
+        for (uint j = (h - 2) * 256 + lane; j < (h - 1) * 256; j += 32)
+            values[ulong(p.a + t) * 512 + j] = bfloat(x[t * 1024 + 512 + j]);
+    } else {
+        for (uint j = lane; j < 128; j += 32) {
+            raw[(p.b + t) * 256 + j] = bfloat(index[t * 128 + j]);
+            raw[(p.b + t) * 256 + 128 + j] = phase[t * 128 + j];
+        }
+    }
+}
+
 // Blocks that this window completes. a: the first one.
 kernel void q4_pool(constant Params &p [[buffer(0)]], device const bfloat *raw [[buffer(1)]],
                     device const float *w [[buffer(2)]], device bfloat *pools [[buffer(3)]],

@@ -569,7 +569,7 @@ impl Run<'_, '_, '_> {
         let readers = if attention { QSA_IN } else { DELTA_IN };
         self.read(w, ATTN, x, self.pass.cut(&w.all(readers)?, self.rows))?;
         if attention {
-            self.heads(w, layer)?;
+            self.heads(w, layer, true)?;
             self.attend(w, layer)?;
         } else {
             self.delta(w, layer)?;
@@ -789,16 +789,39 @@ impl Run<'_, '_, '_> {
 
     /// Project "mixed" to heads. Keys, values and completed index pools go
     /// to their final place, past the rows that the cache holds.
-    pub fn heads(&mut self, w: &Block, layer: usize) -> Result<()> {
+    /// `asks`: the rows attend, so their queries are wanted as well.
+    pub fn heads(&mut self, w: &Block, layer: usize, asks: bool) -> Result<()> {
         let s = self.s;
-        self.from_mixed(w.get("heads")?, &s.b["wide"])?;
-        self.from_mixed(w.get("index")?, &s.b["index"])?;
+        if asks {
+            self.from_mixed(w.get("heads")?, &s.b["wide"])?;
+            self.from_mixed(w.get("index")?, &s.b["index"])?;
+        } else {
+            self.from_mixed(&w.get("heads")?.part(8192..9216), &s.b["wide"])?;
+            self.from_mixed(&w.get("index")?.part(512..640), &s.b["index"])?;
+        }
         self.pass.barrier();
         let raw = &s.raw[layer / 4];
         let tensor = self.pass.tensor();
         for span in self.spans {
             let cache = self.caches[span.lane];
             let tiled = usize::from(tensor && span.rows > SMALL);
+            if !asks {
+                self.pass.run(
+                    "q4_keys",
+                    [span.rows, span.prefix, span.prefix - span.block, 0],
+                    &[
+                        (1, &s.b["wide"], span.start * 1024),
+                        (4, &s.b["index"], span.start * 128),
+                        (6, &w.get("attn_k_norm.weight")?.data, 0),
+                        (8, &s.b["phase"], (self.phase + span.start) * 128),
+                        (10, cache.plane(Component::Keys(layer))?, 0),
+                        (11, cache.plane(Component::Values(layer))?, 0),
+                        (13, raw, span.raw * 256),
+                    ],
+                    Size::Groups(span.rows, 1, 5 * 32),
+                )?;
+                continue;
+            }
             self.pass.run(
                 "q4_heads",
                 [span.rows, span.prefix, span.prefix - span.block, tiled],

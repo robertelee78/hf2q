@@ -135,6 +135,8 @@ pub struct Lane<'a> {
     pub draft: usize,
     /// Return a mark after so many rows, see `Graph::keeps`; 0: none.
     pub keep: usize,
+    /// The prompt rows that the next window is likely to read.
+    pub ahead: &'a [Token],
 }
 
 /// A window between two parts. What it has computed is in the scratch; the
@@ -469,24 +471,33 @@ impl Graph<'_> {
             let mut x = Streams::new("x0");
             // Only the first layer is independent of the n-gram rows.
             let batches = {
-                let s = &self.scratch;
+                let glp = self.glp.as_ref();
+                let seen = self.seen.as_ref();
+                let scratch = &mut self.scratch;
                 table.gather_lanes(&inputs, stop, || {
-                    Run { pass: &mut pass, s, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp: self.glp.as_ref(), seen: self.seen.as_ref() }
+                    Run { pass: &mut pass, s: scratch, caches: &caches, spans: &spans, rows, phase: 0, flags: 0, glp, seen }
                         .layer(&blocks[0], 0, &mut x)?;
-                    pass.send()
+                    pass.send()?;
+                    // The first layer, which runs meanwhile, reads none of this.
+                    scratch.phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))
                 })?
             };
             if ngrams {
-                let mut values = Vec::with_capacity(rows * 2048);
+                let plane = self.scratch.b.get_mut("ngram").context("Qwen4 scratch")?;
+                let mut out = &mut plane.as_logical_mut_slice::<f32>()?[..];
                 for batch in &batches {
-                    values.extend(batch.bf16_bits().iter().map(|&v| bf16::from_bits(v).to_f32()));
+                    let bits = batch.bf16_bits();
+                    let (part, rest) = std::mem::take(&mut out).split_at_mut(bits.len());
+                    let rows = part.par_chunks_mut(2048).zip(bits.par_chunks(2048));
+                    rows.with_min_len(SMALL).for_each(|(out, bits)| {
+                        for (out, &v) in out.iter_mut().zip(bits) {
+                            *out = bf16::from_bits(v).to_f32();
+                        }
+                    });
+                    out = rest;
                 }
-                self.scratch.write("ngram", 0, &values)?;
             }
             let held = batches.into_iter().map(ple::Batch::hold).collect();
-            // The first layer, which runs meanwhile, reads none of this.
-            self.scratch
-                .phases(0, lanes.iter().flat_map(|l| l.tokens.iter().copied()))?;
 
             // The draft block trails by one row: it reads a row's last streams
             // together with the token after it.
@@ -601,8 +612,11 @@ impl Graph<'_> {
                 ..run
             };
             run.read(w, ATTN, &mut x, run.pass.cut(&w.all(QSA_IN)?, trailing))?;
-            run.heads(w, LAYERS)?;
+            run.heads(w, LAYERS, false)?;
             run.pass.send()?;
+        }
+        if let [lane] = &*lanes {
+            table.prefetch(lane.tokens, lane.ahead);
         }
         // The caller samples while the draft block catches up.
         pass.wait(target)?;
