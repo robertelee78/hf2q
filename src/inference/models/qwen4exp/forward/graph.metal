@@ -388,12 +388,13 @@ kernel void q4_scan_wide(constant Params &p [[buffer(0)]], device const float *q
 // q4_conv for a span that q4_scan_wide reads. Queries and keys are normalized here,
 // once, and not by each of the eight threadgroups that read them. One threadgroup
 // has a row, and a SIMD group 128 columns at a time: one head. The bits are those
-// of q4_scan.
+// of q4_scan. c: the first row to write.
 kernel void q4_conv_wide(constant Params &p [[buffer(0)]], device const float *x [[buffer(1)]],
                     device const float *w [[buffer(2)]], device const float *history [[buffer(3)]],
                     device float *tails [[buffer(4)]], device float *out [[buffer(5)]],
                     uint row [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
+    row += p.c;
     const int t = int(row);
     const bool last = row + 1 == p.rows;
     for (uint part = sg; part < 64; part += 8) {

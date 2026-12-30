@@ -44,6 +44,8 @@ const TILE: usize = 2056;
 /// q4_attend: keys of one partial sum, and the most sums of a row and head.
 const KEYS: usize = 32;
 const PARTS: usize = ALL.div_ceil(KEYS);
+/// Parts of a long recurrence; two gained 1% on an M5 Ultra, four and eight 3.6%.
+const OVERLAPS: usize = 4;
 /// Scores of one selection pass.
 const SHEET: usize = 32 << 20;
 
@@ -605,23 +607,11 @@ impl Run<'_, '_, '_> {
             self.pass.barrier();
             return self.pass.lin(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["mixer"], rows);
         }
-        for span in self.spans {
-            let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
-            let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
-            let wide = self.wide(span.rows);
-            self.pass.run(
-                if wide { "q4_conv_wide" } else { "q4_conv" },
-                [span.rows, usize::from(small), usize::from(span.prefix != 0), 0],
-                &[
-                    (1, &s.b["wide"], span.start * 12288),
-                    (2, &w.get("ssm_conv1d.weight")?.data, 0),
-                    (3, history, 0),
-                    (4, tails, at),
-                    (5, qkv, span.start * 8192),
-                ],
-                if wide { Size::Groups(span.rows, 1, 256) } else { Size::Threads(8192, span.rows, 256) },
-            )?;
-        }
+        // The recurrence leaves room on the GPU: a long span does it in OVERLAPS parts,
+        // each beside the convolution of the next and the output of the last one.
+        let parts = if matches!(self.spans, [span] if self.wide(span.rows) && span.rows >= 1024) { OVERLAPS } else { 1 };
+        let part = rows.div_ceil(parts).next_multiple_of(8);
+        self.convolve(w, layer, qkv, 0, part)?;
         self.pass.run(
             "q4_decay",
             [rows, 0, 0, 0],
@@ -634,25 +624,74 @@ impl Run<'_, '_, '_> {
             ],
             Size::Threads(32, rows, 32),
         )?;
-        self.pass.barrier();
-        for span in self.spans {
-            self.scan(layer, *span, [qkv, decay, beta], span.rows, false)?;
+        for i in 0..parts {
+            self.pass.barrier();
+            if parts == 1 {
+                for span in self.spans {
+                    self.scan(layer, *span, [qkv, decay, beta], span.rows, [false; 2])?;
+                }
+                continue;
+            }
+            let span = self.spans[0];
+            let first = i * part;
+            let now = Span { start: span.start + first, rows: part.min(rows - first), prefix: span.prefix + first, ..span };
+            self.scan(layer, now, [qkv, decay, beta], now.rows, [false, i > 0])?;
+            if i + 1 < parts {
+                self.convolve(w, layer, qkv, first + part, part)?;
+            }
+            if i > 0 {
+                self.delta_out(w, first - part, part)?;
+            }
         }
         self.pass.barrier();
-        self.pass.run(
-            "q4_delta_out",
-            [rows, self.pass.cut(&[w.get("ssm_out.weight")?], rows), 0, 0],
-            &[
-                (1, &s.b["core"], 0),
-                (2, &s.b["wide"], 0),
-                (3, &w.get("ssm_norm.weight")?.data, 0),
-                (4, &s.b["gated"], 0),
-                (5, &s.b["broken"], 0),
-            ],
-            Size::Threads(rows * 1024, 1, 32),
-        )?;
+        let done = if parts == 1 { 0 } else { (parts - 1) * part };
+        self.delta_out(w, done, rows - done)?;
         self.pass.barrier();
         self.product(w.get("ssm_out.weight")?, &s.b["gated"], &s.b["gated"], &s.b["mixer"])
+    }
+
+    /// The convolutions of `rows` rows of every span from `first` on; only
+    /// "q4_conv_wide" can leave some out.
+    fn convolve(&mut self, w: &Block, layer: usize, qkv: &B, first: usize, rows: usize) -> Result<()> {
+        let s = self.s;
+        let small = self.rows <= SMALL;
+        for span in self.spans {
+            let history = self.caches[span.lane].plane(Component::Convolution(layer))?;
+            let (tails, at) = s.tail_at(layer, *span, self.tail_row(*span, 0))?;
+            let wide = self.wide(span.rows);
+            self.pass.run(
+                if wide { "q4_conv_wide" } else { "q4_conv" },
+                [span.rows, usize::from(small), usize::from(span.prefix != 0), first],
+                &[
+                    (1, &s.b["wide"], span.start * 12288),
+                    (2, &w.get("ssm_conv1d.weight")?.data, 0),
+                    (3, history, 0),
+                    (4, tails, at),
+                    (5, qkv, span.start * 8192),
+                ],
+                if wide { Size::Groups(rows.min(span.rows - first), 1, 256) } else { Size::Threads(8192, span.rows, 256) },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The gated output of `rows` rows of the window from `first` on.
+    fn delta_out(&mut self, w: &Block, first: usize, rows: usize) -> Result<()> {
+        let s = self.s;
+        let cut = self.pass.cut(&[w.get("ssm_out.weight")?], self.rows);
+        let width = if cut & 2 != 0 { 2048 } else { 4096 };
+        self.pass.run(
+            "q4_delta_out",
+            [rows, cut, 0, 0],
+            &[
+                (1, &s.b["core"], first * 4096),
+                (2, &s.b["wide"], first * 12288),
+                (3, &w.get("ssm_norm.weight")?.data, 0),
+                (4, &s.b["gated"], first * width),
+                (5, &s.b["broken"], first),
+            ],
+            Size::Threads(rows * 1024, 1, 32),
+        )
     }
 
     /// Where the convolution tail after `row` of a span is.
@@ -676,10 +715,11 @@ impl Run<'_, '_, '_> {
         span: Span,
         [qkv, decay, beta]: [&B; 3],
         rows: usize,
-        again: bool,
+        [again, later]: [bool; 2],
     ) -> Result<()> {
         let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
-        let initial = self.caches[span.lane].plane(Component::Recurrent(layer))?;
+        // A later part of a span goes on from the state that the one before it left.
+        let initial = if later { state } else { self.caches[span.lane].plane(Component::Recurrent(layer))? };
         let wide = self.wide(rows);
         self.pass.run(
             if wide { "q4_scan_wide" } else { "q4_scan" },
@@ -700,7 +740,7 @@ impl Run<'_, '_, '_> {
     pub fn rewind(&mut self, span: Span, rows: usize) -> Result<()> {
         for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
             let scan = &self.s.scans[layer - layer / 4];
-            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, true)?;
+            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, [true, false])?;
         }
         Ok(())
     }
@@ -968,6 +1008,12 @@ impl Run<'_, '_, '_> {
             Size::Threads(width, rows, 256),
         )?;
         self.pass.barrier();
+        let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
+        if tiles {
+            // One threadgroup, so that it takes no time beside a product.
+            let ids = b("ids").slice_view(0, rows * SLOTS);
+            self.pass.list_tiles(&ids, rows)?;
+        }
         self.product(down_shared, active, active, b("base"))?;
         // Kernels that join steps for few rows, by the types of the tensors.
         let few = rows <= SMALL && self.pass.joined();
@@ -984,7 +1030,6 @@ impl Run<'_, '_, '_> {
             GgmlType::Q6_K => Some("q4_down_sum_q6k"),
             _ => None,
         };
-        let tiles = half && self.pass.expert_tiles([gate, up, down], rows)?;
         for group in 0..w.used.div_ceil(SLOTS) {
             let (at, n) = (group * rows * SLOTS, rows * SLOTS);
             let [ids, weights] = [b("ids"), b("weights")].map(|p| p.slice_view(4 * at as u64, n));
@@ -996,7 +1041,10 @@ impl Run<'_, '_, '_> {
                 self.pass.barrier();
             }
             if tiles {
-                let bufs = [b("halves"), &ids, halves, flags];
+                if group > 0 {
+                    self.pass.list_tiles(&ids, rows)?;
+                }
+                let bufs = [b("halves"), halves, flags];
                 self.pass.gate_up_tiles([gate, up], bufs, rows)?;
             } else if let Some(name) = joined {
                 self.pass.run(

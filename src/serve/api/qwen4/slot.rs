@@ -420,10 +420,11 @@ impl Conversations {
             cache.grow(device, room(prompt.max(rows), context), usize::MAX)?;
         } else if have < prompt.min(context) {
             let next = room(prompt, context);
-            let share = (cache.short(next)? * more).div_ceil(have - rows + more);
-            cache.grow(device, next, share)?;
+            // By the last window that still fits into what there is.
+            let share = |short: usize| short.div_ceil((have - rows) / more.max(1) + 1);
+            cache.grow_ahead(device, next, share)?;
         } else if have < context && rows > have - have / 16 {
-            cache.grow(device, (2 * have).min(context), 1)?;
+            cache.grow_ahead(device, (2 * have).min(context), |_| 1)?;
         }
         Ok(())
     }
