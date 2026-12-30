@@ -135,6 +135,24 @@ drop the drafter, startup prints the reason. Image spans count against context
 and oversized requests are rejected.
 `hf2q generate` runs one text prompt on the same engine and drafter as `serve`.
 
+### Flash-1214 on an M5 Max with 128 GB (ADR-066 M6)
+
+This is the lower-quality way to run Flash-1214, for a Mac with 128 GB. The
+steps, disk space, speed and accuracy, with their sources, are in the
+[README](../README.md) under "Flash-1214 on a Mac with 128 GB".
+
+- **File:** the 104 GB IQ1_S build of
+  `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`. Its n-gram table is read
+  from the SSD.
+- **By default:** drafting on, one conversation at a time, up to 131,072 tokens.
+  `--ctx 262144` allows longer ones without drafting. No wired-memory setting
+  is needed.
+- **Known limits:** images do not fit. A second agent waits for its turn. The
+  slow diagnostic path is slightly less exact than llama.cpp; the default path
+  is not ([#646](https://github.com/robertelee78/hf2q/issues/646)).
+- **Not tested:** macOS 26 on this Mac, and the other small Flash-1214 files
+  ([#637](https://github.com/robertelee78/hf2q/issues/637)).
+
 ### Default route of a DFlash2 target (ADR-067 D6)
 
 With no environment variable set, `hf2q serve` runs the fastest qualified
