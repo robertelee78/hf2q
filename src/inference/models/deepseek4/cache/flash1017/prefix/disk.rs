@@ -165,7 +165,7 @@ pub(super) fn persist(
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing anchor directory")?)?;
     let budget = if budget == 0 { u64::MAX } else { budget };
-    write(cache, temp.as_file_mut(), turn, schedule, budget)?;
+    write(cache, temp.as_file_mut(), turn, schedule, budget, true)?;
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     Ok(())
@@ -178,6 +178,7 @@ pub(super) fn write(
     turn: &Turn,
     schedule: Schedule,
     budget: u64,
+    sealed: bool,
 ) -> Result<()> {
     ensure!(!turn.restore_only, "cannot persist a suspended prompt");
     ensure!(turn.key.pictures.is_empty(), "image prompts are memory-only");
@@ -186,7 +187,7 @@ pub(super) fn write(
         "foreign Flash-1017 prompt"
     );
     let mut writer = Bounded { file: out, left: budget };
-    let digest = cache.write_scoped_image(&mut writer, &schedule.scope(&turn.key), Some(&turn.prompt))?;
+    let digest = cache.write_scoped_image(&mut writer, &schedule.scope(&turn.key), Some(&turn.prompt), sealed)?;
     // The newest points let a changed prompt continue after a restart, the
     // first ones a new conversation. The image holds the rows they need.
     // A file that is nearly over the budget keeps fewer.
@@ -232,7 +233,7 @@ pub(super) fn resume(
             return Ok(None);
         }
     };
-    Ok(install(cache, &mapped, input, key, schedule, at)?.then_some(PrefixSource::Disk))
+    Ok(install(cache, &mapped, input, key, schedule, at, true)?.then_some(PrefixSource::Disk))
 }
 
 /// Install a written prompt, or its state at the point `at`. False if it does
@@ -244,6 +245,7 @@ pub(super) fn install(
     key: &Key,
     schedule: Schedule,
     at: Option<usize>,
+    sealed: bool,
 ) -> Result<bool> {
     let decoded = image::split_points(saved).and_then(|(body, points)| {
         let image = Decoded::parse(
@@ -254,11 +256,12 @@ pub(super) fn install(
             cache.plan(),
             cache.identity,
             &cache.fingerprint,
+            sealed,
         )?;
         let limit = cache.point_limit;
         let mut points = match limit {
             0 => Vec::new(),
-            _ => image::read_points(points, body, cache.plan(), image.position())?,
+            _ => image::read_points(points, body, cache.plan(), image.position(), sealed)?,
         };
         points.retain(|point| at.is_none_or(|at| point.position <= at));
         if points.len() > limit {

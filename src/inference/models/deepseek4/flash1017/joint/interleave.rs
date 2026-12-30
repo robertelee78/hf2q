@@ -55,11 +55,26 @@ impl Spent {
 /// ends drained, so the GPU no longer uses them either.
 #[derive(Default)]
 pub(crate) struct Spare {
-    scratch: MlxBufferPool,
-    state: Option<MlxBuffer>,
-    gather: [Option<MlxBuffer>; 2],
-    // Token IDs and plain embeddings, with steering only.
-    text: Option<[MlxBuffer; 2]>,
+    pub(super) scratch: MlxBufferPool,
+    pub(super) state: Option<MlxBuffer>,
+    pub(super) gather: [Option<MlxBuffer>; 2],
+    // Token IDs and plain embeddings, of a short or a steered span.
+    pub(super) text: Option<[MlxBuffer; 2]>,
+}
+
+impl Spare {
+    pub(super) fn new() -> Self {
+        Self { scratch: MlxBufferPool::packed(), ..Default::default() }
+    }
+
+    /// What to keep of `old` and the buffer now in its place: a view of the
+    /// first rows cannot grow back.
+    pub(super) fn wider(old: Option<MlxBuffer>, new: &MlxBuffer) -> Option<MlxBuffer> {
+        let fits = |old: &MlxBuffer| {
+            old.dtype() == new.dtype() && old.element_count() >= new.element_count()
+        };
+        Some(old.filter(fits).unwrap_or_else(|| new.clone()))
+    }
 }
 
 /// The layers that add table rows, one table each.
@@ -79,7 +94,7 @@ pub(crate) struct SpanRead {
 
 impl SpanRead {
     pub(crate) fn reuse(&mut self, spare: Option<Spare>) {
-        self.spare = spare.unwrap_or(Spare { scratch: MlxBufferPool::packed(), ..Default::default() });
+        self.spare = spare.unwrap_or_else(Spare::new);
     }
 
     pub(crate) fn covers(&self, start: usize, rows: usize) -> bool {
@@ -106,7 +121,7 @@ impl SpanRead {
             rows,
             tables: [Some(first), Some(second)],
             ids,
-            spare: Spare { scratch: MlxBufferPool::packed(), ..Default::default() },
+            spare: Spare::new(),
         })
     }
 

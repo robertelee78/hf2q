@@ -144,6 +144,9 @@ pub struct Flash1017 {
     cache: Cache,
     extra_slots: Vec<joint::Slot>,
     encode_scratch: Option<joint::EncodeScratch>,
+    /// Of the prompt read last, for the next one. A prompt that starts takes
+    /// it, so this is never more than one parked span on top of the others.
+    pub(super) spare: Option<Spare>,
     alone: (Option<EmbeddingArena>, MlxBufferPool),
     identity: CacheIdentity,
     glp: Option<BoundPolicy>,
@@ -363,6 +366,7 @@ impl Flash1017 {
             cache,
             extra_slots: Vec::new(),
             encode_scratch: None,
+            spare: None,
             alone: Default::default(),
             identity,
             glp,
@@ -876,14 +880,17 @@ impl<'a> Encode<'a, '_> {
             Some(arena) => arena,
             None => EmbeddingArena {
                 ids: alloc(self.device, DType::U32, vec![self.rows], "token IDs")?,
-                gathered: alloc(
+                // The gather writes every plain row, the repeat all streams.
+                gathered: alloc_overwritten(
                     self.device,
+                    None,
                     DType::F32,
                     vec![self.rows, 1, hidden],
                     "gathered embeddings",
                 )?,
-                state: alloc(
+                state: alloc_overwritten(
                     self.device,
+                    None,
                     DType::F32,
                     vec![self.rows, 4, hidden],
                     "HC embeddings",

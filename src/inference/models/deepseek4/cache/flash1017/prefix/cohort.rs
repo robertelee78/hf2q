@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::inference::models::deepseek4::flash1017::{
-    Draft, Flight, ImageSpan, SpanRead, Spare, Spent, MIN_SLICE,
+    Draft, Flight, ImageSpan, SpanRead, Spent, MIN_SLICE,
 };
 
 use anyhow::{ensure, Context, Result};
@@ -22,9 +22,6 @@ pub(crate) struct Cohort {
     max_rows: usize,
     kept: Conversations,
     clock: u64,
-    /// Of the prompt read last, for the next one. A prompt that starts takes
-    /// it, so this is never more than one parked span on top of the others.
-    spare: Option<Spare>,
 }
 
 // Keep the interrupted append and its immutable input in the same owner.
@@ -138,7 +135,7 @@ impl Cohort {
             "Flash-1017 row budget smaller than slot count"
         );
         kept.slots.resize_with(count, Slot::default);
-        Ok(Self { model, max_rows, kept, clock: 0, spare: None })
+        Ok(Self { model, max_rows, kept, clock: 0 })
     }
 
     fn schedule(&self) -> disk::Schedule {
@@ -385,7 +382,7 @@ impl Cohort {
             let current = prompt.reading.as_ref();
             if !current.is_some_and(|r| r.covers(span.start, span.len())) {
                 let mut read = self.model.read_prompt(slot, &prompt.tokens[span.clone()])?;
-                read.reuse(self.spare.take());
+                read.reuse(self.model.spare.take());
                 prompt.reading = Some(read);
             }
         }
@@ -468,7 +465,8 @@ impl Cohort {
     /// prompt, unless this Mac is short of memory.
     pub(crate) fn keep_spent(&mut self, prompt: &mut Prompt) {
         if let Some(spent) = prompt.spent.take() {
-            self.spare = (!crate::core::hardware::memory_is_short()).then(|| spent.into_spare());
+            self.model.spare =
+                (!crate::core::hardware::memory_is_short()).then(|| spent.into_spare());
         }
     }
 
