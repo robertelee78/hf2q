@@ -20,7 +20,7 @@ pub use storage::Timing;
 pub(crate) const TABLE: &str = "per_layer_token_embd.weight";
 const HEADS: usize = 16;
 const EOS: u32 = 248044;
-const TAIL: usize = 9;
+pub(super) const TAIL: usize = 9;
 
 /// The metadata that decides which rows of the table a token reads.
 pub(crate) const CONTROLS: [&str; 3] = [

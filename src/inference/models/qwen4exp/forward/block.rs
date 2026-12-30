@@ -61,6 +61,9 @@ pub(super) struct Scratch {
     /// Most rows of one window that memory was reserved for.
     pub most: usize,
     rows: usize,
+    /// The states after so many rows of the window are kept too; 0: none.
+    /// Only for a window of one long span: see `kept`.
+    pub keep: usize,
     /// Most experts that a token uses in one block.
     used: usize,
     pub b: HashMap<&'static str, B>,
@@ -225,6 +228,13 @@ impl Scratch {
         let mut all = self.states[lane].iter();
         let found = all.find(|(c, _)| *c == component);
         Ok(&found.context("Qwen4 scratch")?.1)
+    }
+
+    /// The recurrent state and the convolution tail of a layer after `keep` rows.
+    /// Such a window has one lane, so the places of the others are free.
+    pub fn kept(&self, layer: usize) -> Result<(&B, (&B, usize))> {
+        let state = self.spare(1, Component::Recurrent(layer))?;
+        Ok((state, (&self.tails[layer - layer / 4], 8 * 32768)))
     }
 
     /// Where the convolution tails of a span go.
@@ -638,14 +648,12 @@ impl Run<'_, '_, '_> {
             self.pass.barrier();
             if parts == 1 {
                 for span in self.spans {
-                    self.scan(layer, *span, [qkv, decay, beta], span.rows, [false; 2])?;
+                    self.recur(layer, *span, 0..span.rows, [qkv, decay, beta])?;
                 }
                 continue;
             }
-            let span = self.spans[0];
             let first = i * part;
-            let now = Span { start: span.start + first, rows: part.min(rows - first), prefix: span.prefix + first, ..span };
-            self.scan(layer, now, [qkv, decay, beta], now.rows, [false, i > 0])?;
+            self.recur(layer, self.spans[0], first..rows.min(first + part), [qkv, decay, beta])?;
             if i + 1 < parts {
                 self.convolve(w, layer, qkv, first + part, part)?;
             }
@@ -671,7 +679,7 @@ impl Run<'_, '_, '_> {
             let wide = self.wide(span.rows);
             self.pass.run(
                 if wide { "q4_conv_wide" } else { "q4_conv" },
-                [span.rows, usize::from(small), usize::from(span.prefix != 0), first],
+                [span.rows, if wide { s.keep } else { usize::from(small) }, usize::from(span.prefix != 0), first],
                 &[
                     (1, &s.b["wide"], span.start * 12288),
                     (2, &w.get("ssm_conv1d.weight")?.data, 0),
@@ -719,17 +727,39 @@ impl Run<'_, '_, '_> {
         self.pass.tensor() && rows > SMALL
     }
 
+    /// The recurrence of some rows of a span, after that of the rows before them.
+    /// It goes on from the state that those left.
+    fn recur(&mut self, layer: usize, span: Span, rows: Range<usize>, inputs: [&B; 3]) -> Result<()> {
+        let s = self.s;
+        let end = s.spare(span.lane, Component::Recurrent(layer))?;
+        let mut first = rows.start;
+        while first < rows.end {
+            let last = if first < s.keep { rows.end.min(s.keep) } else { rows.end };
+            let from = match first {
+                0 => self.caches[span.lane].plane(Component::Recurrent(layer))?,
+                n if n == s.keep => s.kept(layer)?.0,
+                _ => end,
+            };
+            let to = if last == s.keep { s.kept(layer)?.0 } else { end };
+            if first > rows.start {
+                self.pass.barrier();
+            }
+            let now = Span { start: span.start + first, rows: last - first, prefix: span.prefix + first, ..span };
+            self.scan(now, inputs, now.rows, false, [from, to])?;
+            first = last;
+        }
+        Ok(())
+    }
+
+    /// `again`: only the state is wanted.
     fn scan(
         &mut self,
-        layer: usize,
         span: Span,
         [qkv, decay, beta]: [&B; 3],
         rows: usize,
-        [again, later]: [bool; 2],
+        again: bool,
+        [initial, state]: [&B; 2],
     ) -> Result<()> {
-        let state = self.s.spare(span.lane, Component::Recurrent(layer))?;
-        // A later part of a span goes on from the state that the one before it left.
-        let initial = if later { state } else { self.caches[span.lane].plane(Component::Recurrent(layer))? };
         let wide = self.wide(rows);
         self.pass.run(
             if wide { "q4_scan_wide" } else { "q4_scan" },
@@ -750,7 +780,9 @@ impl Run<'_, '_, '_> {
     pub fn rewind(&mut self, span: Span, rows: usize) -> Result<()> {
         for layer in (0..LAYERS).filter(|i| (i + 1) % 4 != 0) {
             let scan = &self.s.scans[layer - layer / 4];
-            self.scan(layer, span, [&scan.qkv, &scan.decay, &scan.beta], rows, [true, false])?;
+            let component = Component::Recurrent(layer);
+            let states = [self.caches[span.lane].plane(component)?, self.s.spare(span.lane, component)?];
+            self.scan(span, [&scan.qkv, &scan.decay, &scan.beta], rows, true, states)?;
         }
         Ok(())
     }

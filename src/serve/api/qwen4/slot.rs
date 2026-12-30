@@ -18,11 +18,8 @@ use sha2::{Digest, Sha256};
 /// Recomputing this many rows is cheaper than keeping or copying state.
 const SMALL: usize = 1024;
 
-/// So many rows that no mark divides get one near their end.
-const FAR: usize = 16_384;
-
-/// Reading so many rows again takes less time than a window that ends before
-/// them, for a mark there.
+/// Rows at the end of a prompt that need no mark: to read them again takes
+/// less time than a mark.
 const CLOSE: usize = 256;
 
 pub(super) struct Slot {
@@ -30,8 +27,7 @@ pub(super) struct Slot {
     journal: Option<Journal>,
     /// Ascending rows, all within `cache`.
     marks: Vec<Mark>,
-    /// Rows of the running prompt that still get a mark, ascending. The last
-    /// one leaves a single row, unless another mark is close to the end.
+    /// Rows of the running prompt that still get a mark, ascending.
     cuts: Vec<usize>,
     /// The cut near the end of the prompt, or 0.
     near: usize,
@@ -139,12 +135,21 @@ impl Slot {
     }
 
     /// Stop each window at the next row that gets a mark.
-    /// `left`: the rows up to the end of the prompt.
-    pub(super) fn prefill_rows(&self, cursor: usize, left: usize) -> usize {
-        self.cuts
-            .iter()
-            .find(|&&cut| cut > cursor)
-            .map_or(left, |cut| cut - cursor)
+    /// `left`: the rows up to the end of the prompt. `inside`: the window can
+    /// keep the state at one row in it.
+    pub(super) fn prefill_rows(&self, cursor: usize, left: usize, inside: bool) -> usize {
+        let mut cuts = self.cuts.iter().filter(|&&cut| cut > cursor).peekable();
+        if inside && cuts.peek().is_some_and(|&&cut| cut > cursor + EMITTED) {
+            cuts.next();
+        }
+        cuts.next().map_or(left, |cut| cut - cursor)
+    }
+
+    /// How many rows into the window of `rows` rows from `cursor` on it has
+    /// to keep the state; 0: nowhere.
+    pub(super) fn inside(&self, cursor: usize, rows: usize) -> usize {
+        let inside = |cut: &&usize| (cursor + 1..cursor + rows).contains(*cut);
+        self.cuts.iter().find(inside).map_or(0, |cut| cut - cursor)
     }
 
     /// Call before reading the window that starts at `cursor`.
@@ -152,15 +157,21 @@ impl Slot {
         if self.cuts.first() != Some(&cursor) {
             return Ok(());
         }
-        self.cuts.remove(0);
         if self.marks.last().is_some_and(|m| m.rows() == cursor) {
+            self.cuts.remove(0);
             return Ok(());
         }
-        let turn = cursor != self.near && (!self.cuts.is_empty() || self.turn);
-        let mark = self.cache()?.mark(turn)?;
+        let mark = self.cache()?.mark(false)?;
+        self.keep(mark);
+        Ok(())
+    }
+
+    /// Add the mark for the next cut.
+    pub(super) fn keep(&mut self, mut mark: Mark) {
+        self.cuts.remove(0);
+        mark.turn = mark.rows() != self.near && (!self.cuts.is_empty() || self.turn);
         self.thin(MARKS - 1);
         self.marks.push(mark);
-        Ok(())
     }
 
     /// Keep `most` marks. The first one ends the system prompt and tools, and
@@ -560,17 +571,15 @@ impl Conversations {
         if cuts.len() > MARKS - 2 {
             cuts.drain(1..cuts.len() - (MARKS - 3));
         }
-        // A client may add to its last message and send it again. Another cut
-        // costs a window, so only a long part without one gets it.
+        // A client may add to its last message and send it again, or send the
+        // same prompt again.
         let last = cuts.last().copied().unwrap_or(cached);
         let mut near = 0;
-        if limit - last > FAR {
+        if limit - last > CLOSE {
             near = whole_groups(want, vec![limit], cached, limit).pop().unwrap_or(0);
             cuts.extend((near > last + EMITTED).then_some(near));
         }
-        if limit - cuts.last().copied().unwrap_or(cached) > CLOSE {
-            cuts.push(limit);
-        } else if cuts.is_empty() && cached > 0 {
+        if cuts.is_empty() && cached > 0 {
             // It needs no window of its own there.
             cuts.push(cached);
         }

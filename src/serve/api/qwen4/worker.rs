@@ -10,7 +10,7 @@ use crate::{
     core::qwen4_encoding::Qwen4Tokenizer,
     inference::{
         glp::flash1017::AdmittedStandard,
-        models::qwen4exp::{cache::Token, forward::{self, PROPOSALS}, ple},
+        models::qwen4exp::{cache::Token, forward::{self, EMITTED, PROPOSALS}, ple},
     },
     serve::{api::state::ServerConfig, qwen4_admission::Runtime},
 };
@@ -94,7 +94,8 @@ impl<'d> Lane<'d> {
         let long = most.min(2100);
         let mut cache = self.conversations.blank(self.device, long + 32)?;
         let mut start = 0;
-        for (rows, proposed) in [(long, 0), (1 + ahead, ahead), (1, 0)] {
+        let keep = if self.graph.keeps() && long > 2 * EMITTED { EMITTED + 1 } else { 0 };
+        for (rows, proposed, keep) in [(long, 0, keep), (1 + ahead, ahead, 0), (1, 0, 0)] {
             let tokens: Vec<_> = (start as u32..(start + rows) as u32)
                 .map(|at| Token {
                     id: 0,
@@ -112,6 +113,7 @@ impl<'d> Lane<'d> {
                 pending_limit: self.pending,
                 proposed: Some(proposed),
                 draft: 1,
+                keep,
             };
             let kept = self
                 .graph

@@ -121,6 +121,8 @@ impl Schedule<'_, '_> {
         let held = |a: &Active| self.held.iter().find(|h| h.0 == a.place.slot).map_or(0, |h| h.1);
         let lane = &mut *self.lane;
         let parts = lane.graph.parts();
+        // Prompts that share a window end it at their marks.
+        let inside = lane.graph.keeps() && self.active.iter().filter(|a| a.left() > 0).count() == 1;
         let demand: Vec<_> = self
             .active
             .iter()
@@ -129,7 +131,7 @@ impl Schedule<'_, '_> {
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
                     a.place.cursor - a.place.cached,
-                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, a.left()),
+                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, a.left(), inside),
                     a.left(),
                 ),
             })
@@ -200,6 +202,15 @@ impl Schedule<'_, '_> {
         }
 
         let copies = lane.copies;
+        let inside: Vec<_> = self
+            .active
+            .iter()
+            .zip(&grants)
+            .map(|(a, &n)| match a.left() {
+                0 => 0,
+                _ => lane.conversations.slot(a.place.slot).inside(a.place.cursor, n),
+            })
+            .collect();
         let mut caches = lane.conversations.caches();
         // Rows of one request take time from the others, so several look less
         // far ahead: three tokens for two of them, one for four.
@@ -230,6 +241,7 @@ impl Schedule<'_, '_> {
                     }
                 },
                 draft: far.min(turn.left().saturating_sub(2)),
+                keep: inside[i],
             };
             // Only this request ends; the others run in the next window.
             if let Err(error) = lane.graph.validate(&next) {
@@ -324,8 +336,11 @@ impl Schedule<'_, '_> {
             (place.proposals, place.copied) = (kept.proposals, kept.copied);
             // More than the answer may have would not fit into the context.
             place.proposals.truncate(most.min(turn.left().saturating_sub(1)));
-            let slot = self.active[i].place.slot;
-            self.lane.conversations.slot(slot).grow();
+            let slot = self.lane.conversations.slot(self.active[i].place.slot);
+            if let Some(mark) = kept.mark {
+                slot.keep(mark);
+            }
+            slot.grow();
             if let Some(done) = end {
                 self.finish(i, done);
             }

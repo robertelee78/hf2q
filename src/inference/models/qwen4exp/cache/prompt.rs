@@ -74,6 +74,25 @@ impl Cache {
         })
     }
 
+    /// The same for rows that a window is about to add. `state` appends what a
+    /// component holds after them.
+    pub(in super::super) fn mark_at(
+        &self,
+        progress: Progress,
+        mut state: impl FnMut(Component, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<Mark> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.plan.prompt_bytes()?)?;
+        for plane in self.plan.planes() {
+            let end = bytes.len() + plane.undo(progress).len();
+            if end > bytes.len() {
+                state(plane.component, &mut bytes)?;
+            }
+            ensure!(bytes.len() == end, "wrong Qwen4 {:?} state length", plane.component);
+        }
+        Ok(Mark { progress, bytes: Arc::new(bytes), turn: false })
+    }
+
     /// Only for a mark of the rows this cache holds.
     pub(crate) fn rewind(&mut self, mark: &Mark) -> Result<()> {
         ensure!(

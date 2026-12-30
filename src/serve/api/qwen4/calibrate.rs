@@ -48,6 +48,7 @@ impl Reader<'_> {
             pending_limit: self.lane.pending,
             proposed: scores.then_some(0),
             draft: 0,
+            keep: 0,
         };
         let mut scores = Vec::new();
         self.lane
