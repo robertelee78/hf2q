@@ -167,6 +167,17 @@ impl Seen {
         Ok(())
     }
 
+    /// `read` copies these bytes from memory.
+    pub(super) fn holds(&self, bytes: Range<u64>) -> bool {
+        let pages = bytes.start.wrapping_sub(self.start) / PAGE
+            ..=(bytes.end - 1).wrapping_sub(self.start) / PAGE;
+        self.kept.load(Ordering::Relaxed)
+            && pages.into_iter().all(|page| {
+                let word = self.pages.get(page as usize / 64);
+                word.is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+            })
+    }
+
     pub(super) fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         let from = offset.wrapping_sub(self.start) as usize;
         let mapped = from.checked_add(bytes.len()).and_then(|end| self.map.get(from..end));

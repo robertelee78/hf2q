@@ -567,6 +567,30 @@ impl EngramReader {
                 break;
             }
             if PARKED {
+                // Waking a thread takes longer than copying a few rows.
+                let near = {
+                    let staging = lock(worker);
+                    let bytes = (self.source_range.end - self.source_range.start)
+                        / self.decoder.row_count();
+                    staging.rows[..staging.row_count].iter().all(|row| {
+                        let at = self.source_range.start + row * bytes;
+                        self.file.holds(at..at + bytes)
+                    })
+                };
+                if near {
+                    let read = read_partition(
+                        Arc::clone(worker),
+                        &self.file,
+                        self.decoder,
+                        self.source_range.clone(),
+                        &self.cancellation,
+                    );
+                    if let Err(err) = read {
+                        let _ = self.cancel_jobs();
+                        return Err(err);
+                    }
+                    continue;
+                }
                 if let Err(err) = self.lanes[worker_index].start(
                     worker,
                     &self.file,

@@ -34,7 +34,7 @@ impl TailRows {
     }
 }
 
-fn upload(
+pub(super) fn upload(
     buffer: &mut MlxBuffer,
     selected: &[half::bf16],
     slot: usize,
@@ -104,7 +104,7 @@ impl Encode<'_, '_> {
     }
 }
 
-fn allocate(device: &MlxDevice, rows: usize, width: usize) -> Result<MlxBuffer> {
+pub(super) fn allocate(device: &MlxDevice, rows: usize, width: usize) -> Result<MlxBuffer> {
     alloc_persistent(device, DType::BF16, vec![rows, width], "Engram layer rows")
 }
 

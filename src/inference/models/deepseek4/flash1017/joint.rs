@@ -165,6 +165,7 @@ impl Flash1017 {
 
     /// One slot to copy from and another to copy to.
     pub(crate) fn cache_pair(&mut self, from: usize, to: usize) -> Result<(&Cache, &mut Cache)> {
+        self.settle_ahead();
         let lanes = self.extra_slots.iter_mut().map(|lane| &mut lane.cache);
         let (mut source, mut target) = (None, None);
         for (slot, cache) in std::iter::once(&mut self.cache).chain(lanes).enumerate() {
@@ -183,6 +184,7 @@ impl Flash1017 {
     }
 
     pub(crate) fn cache_at(&mut self, slot: usize) -> Result<&mut Cache> {
+        self.settle_ahead();
         if slot == 0 {
             return Ok(&mut self.cache);
         }
@@ -231,13 +233,37 @@ impl Flash1017 {
     /// buffers from token to token.
     fn decode_alone(&mut self, slot: usize, token: u32) -> Result<Option<MlxBuffer>> {
         self.encode_scratch = None;
+        let start = match slot {
+            0 => self.cache.position(),
+            _ => self.extra_slots.get(slot - 1).map_or(0, |lane| lane.cache.position()),
+        };
+        let mut turns = match self.turns.take() {
+            Some(turns) => turns,
+            None => ahead::Turns::new(self.ctx.device(), &self.cfg, self.cache.plan().context())?,
+        };
+        if !self.ahead.as_ref().is_some_and(|ahead| ahead.fits(slot, start, token)) {
+            self.settle_ahead();
+        }
+        let ahead = self.ahead.take();
+        if ahead.is_some() {
+            turns.turn ^= 1;
+        }
         self.swap_slot(slot)?;
         let (embedding, pool) = std::mem::take(&mut self.alone);
-        let mut scratch = PromptScratch { rows: 1, embedding, pool, ..Default::default() };
+        let mut scratch = PromptScratch {
+            rows: 1,
+            embedding,
+            pool,
+            turns: Some(turns),
+            ahead,
+            ..Default::default()
+        };
         let logits = self.forward_inner(&[token], &[], None, Step::All, None, &mut scratch);
         self.swap_slot(slot)?;
         if logits.is_ok() {
             self.alone = (scratch.embedding, scratch.pool);
+            self.turns = scratch.turns;
+            self.ahead = scratch.ahead.map(|ahead| ahead.of(slot));
         }
         logits
     }
@@ -285,6 +311,7 @@ impl Flash1017 {
         mut round: Option<verify::Round<'_>>,
         ahead: &[u32],
     ) -> Result<Vec<Option<MlxBuffer>>> {
+        self.settle_ahead();
         let previous = self.encode_scratch.take();
         let lane_budget = self.max_rows / self.slot_count();
         let count = requests.len();

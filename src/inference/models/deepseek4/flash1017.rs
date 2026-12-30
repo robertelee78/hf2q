@@ -1,6 +1,7 @@
 //! Exact Flash-1017 graph. The verifier and executor are shared; each active
 //! slot owns its cache, history and cross-layer arena.
 
+mod ahead;
 mod attention;
 mod ced;
 mod compact;
@@ -86,6 +87,11 @@ pub(crate) struct PromptScratch<'a> {
     compact_ids: Option<MlxBuffer>,
     compact_state: Option<MlxBuffer>,
     pool: MlxBufferPool,
+    /// Written tokens without a drafter: the step before may have started
+    /// this one, and this one may start the next.
+    turns: Option<ahead::Turns>,
+    ahead: Option<ahead::Ahead>,
+    led: Option<ahead::Prepared>,
 }
 
 impl Default for PromptScratch<'_> {
@@ -103,6 +109,9 @@ impl Default for PromptScratch<'_> {
             compact_ids: None,
             compact_state: None,
             pool: MlxBufferPool::packed(),
+            turns: None,
+            ahead: None,
+            led: None,
         }
     }
 }
@@ -130,6 +139,9 @@ pub struct Modifiers {
 }
 
 pub struct Flash1017 {
+    /// Declared first: its command must end before the weights go.
+    ahead: Option<ahead::Ahead>,
+    turns: Option<ahead::Turns>,
     cfg: Arc<Deepseek4Config>,
     shape: DeepSeek41Shape,
     weights: Deepseek4Weights,
@@ -353,6 +365,8 @@ impl Flash1017 {
             .transpose()?
             .flatten();
         let model = Self {
+            ahead: None,
+            turns: None,
             cfg,
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
@@ -383,6 +397,7 @@ impl Flash1017 {
     }
 
     pub fn cache(&mut self) -> &mut Cache {
+        self.settle_ahead();
         &mut self.cache
     }
 
@@ -547,7 +562,21 @@ impl Flash1017 {
             step != Step::All || self.cache.progress().decoder == start,
             "decode or verify on stale V4.1 decoder"
         );
-        let mut pass = self.arena.begin_forward(start, rows)?;
+        self.settle_ahead();
+        let mut turns = scratch.turns.take();
+        let mut ahead = scratch.ahead.take();
+        let (mut pass, mut following) = match &mut turns {
+            Some(turns) => {
+                let [a, b] = &mut turns.arenas;
+                let (now, next) = if turns.turn == 0 { (a, b) } else { (b, a) };
+                let pass = match &mut ahead {
+                    Some(ahead) => now.resume_forward(start, rows, std::mem::take(&mut ahead.cursor))?,
+                    None => now.begin_forward(start, rows)?,
+                };
+                (pass, Some((next, &mut turns.spare)))
+            }
+            None => (self.arena.begin_forward(start, rows)?, None),
+        };
         pass.verified = verified;
         let cfg = &self.cfg;
         let Deepseek4Variant::V41Flash1017(extra) = &cfg.variant else {
@@ -558,9 +587,22 @@ impl Flash1017 {
         let device = executor.device();
         let image = ImageRows::prepare(device, &self.weights, self.shape, &self.cache, tokens, images)?;
         let text_mask = image.as_ref().map(|input| &input.mask);
-        let rotary = Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?;
+        let (rotary, invalid, led) = match ahead {
+            Some(ahead) => {
+                let old = scratch.embedding.replace(ahead.embedding);
+                if let Some((_, spare)) = &mut following {
+                    **spare = old;
+                }
+                (ahead.rotary, ahead.invalid, Some((ahead.next, ahead.command)))
+            }
+            None => (
+                Rotary::for_forward(device, cfg, start, rows, self.served.is_some())?,
+                device.alloc_buffer(4, DType::U32, vec![1])?,
+                None,
+            ),
+        };
         let tail = step.tail(&rotary, rows)?;
-        let invalid = device.alloc_buffer(4, DType::U32, vec![1])?;
+        let context = self.cache.plan().context();
         let mut append = self.cache.prepare_append(
             tokens,
             image.as_ref().map(|input| input.text.as_slice()),
@@ -570,6 +612,7 @@ impl Flash1017 {
             },
             hashes,
         )?;
+        let keeps_point = append.keeps_point();
         let storage = append.storage();
         // Submit only work independent of the lookup. Sampling and
         // cache publication stay outside the submitted prefix.
@@ -663,8 +706,32 @@ impl Flash1017 {
         };
         let mut prefix = None;
         let mut first = Vec::new();
+        let mut started = None;
+        // A restore point copies the window as it is after this token.
+        let following = following.filter(|_| {
+            overlap_decode
+                && taps.is_none()
+                && start + 2 <= context
+                && !keeps_point
+                && matches!(
+                    cfg.layer_plans.first(),
+                    Some(LayerPlan::Flash1017 { attention: None, .. })
+                )
+                && matches!(extra.engram.layers(), &[1, later] if later > 2)
+        });
         let encoded = (|| {
-            graph.prepare_phases(&rotary, start)?;
+            let led = match led {
+                Some((next, command)) => {
+                    first.extend(command.into_command());
+                    let state = next.state.clone();
+                    scratch.led = Some(next);
+                    Some(state)
+                }
+                None => {
+                    graph.prepare_phases(&rotary, start)?;
+                    None
+                }
+            };
             // Plain committed tokens and text chunks overwrite every ID,
             // gathered row and residual after the previous submission drained.
             // Draft taps, validation status and logits never share this arena.
@@ -679,7 +746,9 @@ impl Flash1017 {
                 && mlx_native::tuned_m5(&device.name())
                 && graph.weights.raw_matrix_ref("token_embd.weight")?.ggml_type
                     == mlx_native::GgmlType::BF16;
-            let state = if direct {
+            let state = if let Some(state) = led {
+                state
+            } else if direct {
                 graph.embed_compact(
                     tokens,
                     &mut scratch.compact_ids,
@@ -697,7 +766,7 @@ impl Flash1017 {
             } else {
                 graph.embed_target(tokens, image.as_ref())?
             };
-            if overlap_decode {
+            if overlap_decode && scratch.led.is_none() {
                 // The GPU is idle until the first command arrives. Send the
                 // embedding now and encode layer zero while it starts.
                 first.extend(graph.submit_layer_prefix()?);
@@ -736,6 +805,19 @@ impl Flash1017 {
                     *dst = draft.project_verified(&mut graph, taps)?;
                 }
             }
+            if let (Some(following), Some(logits)) = (following, &logits) {
+                first.extend(prefix.take());
+                started = Some(graph.look_ahead(
+                    logits,
+                    following,
+                    storage,
+                    &mut scratch.pool,
+                    width,
+                    self.flash,
+                    self.glp.as_ref().map(steering::Hook::from_policy),
+                    &mut first,
+                )?);
+            }
             Ok::<_, anyhow::Error>(logits)
         })();
         let next = std::mem::take(&mut scratch.next);
@@ -756,6 +838,10 @@ impl Flash1017 {
             lead?;
             tail?;
             prepared?;
+        } else if let Some(ahead) = started.filter(|_| encoded.is_ok()) {
+            // Read this token's scores while the GPU goes on with the next.
+            drain_prefix(first)?;
+            scratch.ahead = Some(ahead);
         } else {
             // A failed gather still owns the first command. Drain all
             // submitted work before the poisoned append can be restored.
@@ -770,6 +856,7 @@ impl Flash1017 {
         );
         append.commit();
         scratch.primed = !next.is_empty();
+        scratch.turns = turns;
         Ok(logits)
     }
 }
@@ -1012,7 +1099,8 @@ impl<'a> Encode<'a, '_> {
                 &gather,
                 Gather::AfterFirst(..) | Gather::Verifying(_) | Gather::Staged(..)
             );
-        if early {
+        let led = scratch.led.take();
+        if early && led.is_none() {
             state = self.layer(
                 0,
                 &mut scratch.pool,
@@ -1078,6 +1166,14 @@ impl<'a> Encode<'a, '_> {
                 _ => reader.prefetch_decode(ids)?.wait()?,
             },
         };
+        if let Some(led) = led {
+            let (_, _, read) = both.as_mut().context("no table for a token started early")?;
+            let rows = read.first_table(columns, 2 * columns)?;
+            let (next, command) = led.submit(rows, width)?;
+            state = next;
+            first.push(command);
+            start_layer = 2;
+        }
         let mut cropped = None;
         for layer in start_layer..self.cfg.layer_plans.len() {
             if pending.as_ref().is_some_and(|(later, _)| *later == layer) {
