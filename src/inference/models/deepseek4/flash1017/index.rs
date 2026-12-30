@@ -339,7 +339,7 @@ impl Encode<'_, '_> {
             } else {
                 self.session
                     .barrier_between(&[&q, keys, &weights], &[&scores, &banks, &ids]);
-                if let Some(main) = deferred.filter(|_| self.served.is_some() && self.rows == 1) {
+                if let Some(main) = deferred.filter(|_| self.served.is_some() && self.rows <= 6) {
                     // Several passes rank these scores. Q-B rides with the
                     // first, which has the most groups of its own.
                     dispatch_deepseek41_indexer_into_served_beside(
