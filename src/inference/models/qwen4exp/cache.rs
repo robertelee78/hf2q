@@ -22,6 +22,8 @@ pub use transaction::{Payload, Prepared, Request, Transaction};
 
 use anyhow::{bail, ensure, Context, Result};
 use mlx_native::{DType, MlxBuffer, MlxDevice};
+use rayon::prelude::*;
+use std::thread::JoinHandle;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -102,6 +104,13 @@ pub struct Cache {
     progress: Progress,
     ticket: Ticket,
     storage: Vec<Storage>,
+    ahead: Option<Ahead>,
+}
+
+/// Larger planes for `capacity` rows, made while the GPU reads a window.
+struct Ahead {
+    capacity: usize,
+    planes: JoinHandle<Result<Vec<(usize, Storage)>>>,
 }
 
 impl Cache {
@@ -137,6 +146,7 @@ impl Cache {
                 branch: 0,
             },
             storage,
+            ahead: None,
         }
     }
 
@@ -329,40 +339,88 @@ impl Cache {
         Ok(branch)
     }
 
-    /// How many planes are still too small for `capacity` rows.
-    pub fn short(&self, capacity: usize) -> Result<usize> {
-        let mut short = 0;
-        for (plane, storage) in self.plan.planes.iter().zip(&self.storage) {
+    /// The planes that are too small for `capacity` rows, and their new rows.
+    fn too_small(&self, capacity: usize) -> Result<Vec<(usize, usize)>> {
+        let mut short = Vec::new();
+        for (i, (plane, storage)) in self.plan.planes.iter().zip(&self.storage).enumerate() {
             let rows = plane.capacity(capacity, self.plan.packed);
-            short += usize::from(storage.read()?.len() < rows * plane.row_bytes);
+            if storage.read()?.len() < rows * plane.row_bytes {
+                short.push((i, rows));
+            }
         }
         Ok(short)
     }
 
-    /// Room for `capacity` rows, after enough calls: each one moves `planes`
+    /// Room for `capacity` rows, after enough calls: each one adds `planes`
     /// planes at most, and there is never a second copy of the whole
     /// conversation. New memory is zeroed, which takes most of the time.
     pub fn grow(&mut self, device: &MlxDevice, capacity: usize, planes: usize) -> Result<()> {
-        let mut left = planes;
-        for i in 0..self.storage.len() {
-            let plane = self.plan.planes[i];
-            let rows = plane.capacity(capacity, self.plan.packed);
-            if self.storage[i].read()?.len() >= rows * plane.row_bytes {
-                continue;
-            }
-            if left == 0 {
-                return Ok(());
-            }
-            left -= 1;
-            let mut next = Storage::new(Backend::Metal(device), plane, rows)?;
-            let old = self.visible(i)?;
+        self.install(device, capacity)?;
+        let mut short = self.too_small(capacity)?;
+        let rest = short.len() > planes;
+        short.truncate(planes);
+        let made = short.into_par_iter().map(|(i, rows)| {
+            Ok((i, Storage::new(Backend::Metal(device), self.plan.planes[i], rows)?))
+        });
+        let made = made.collect::<Result<_>>()?;
+        self.replace(device, made)?;
+        if !rest {
+            self.owned = self.plan.bytes(capacity, true)?;
+            self.capacity = capacity;
+        }
+        Ok(())
+    }
+
+    /// The same without a wait: the planes are made while the next window is
+    /// read, and the next call takes them. `share`: how many of those missing.
+    pub fn grow_ahead(
+        &mut self,
+        device: &MlxDevice,
+        capacity: usize,
+        share: impl Fn(usize) -> usize,
+    ) -> Result<()> {
+        self.install(device, capacity)?;
+        let mut short = self.too_small(capacity)?;
+        if short.is_empty() {
+            return self.grow(device, capacity, 0);
+        }
+        short.truncate(share(short.len()));
+        let short: Vec<_> = short.into_iter().map(|(i, rows)| (i, self.plan.planes[i], rows)).collect();
+        let device = device.clone();
+        let make = move || {
+            let made = short.into_iter().map(|(i, plane, rows)| {
+                Ok((i, Storage::new(Backend::Metal(&device), plane, rows)?))
+            });
+            made.collect()
+        };
+        let planes = std::thread::Builder::new().name("qwen4-grow".into()).spawn(make)?;
+        self.ahead = Some(Ahead { capacity, planes });
+        Ok(())
+    }
+
+    /// Take what `grow_ahead` made, if it was for so many rows.
+    fn install(&mut self, device: &MlxDevice, capacity: usize) -> Result<()> {
+        let Some(ahead) = self.ahead.take() else {
+            return Ok(());
+        };
+        let made = ahead.planes.join().map_err(|_| anyhow::anyhow!("Qwen4 memory thread stopped"))?;
+        if ahead.capacity != capacity {
+            return Ok(());
+        }
+        self.replace(device, made?)
+    }
+
+    fn replace(&mut self, device: &MlxDevice, mut made: Vec<(usize, Storage)>) -> Result<()> {
+        made.par_iter_mut().try_for_each(|(i, next)| {
+            let old = self.visible(*i)?;
             next.write()?[..old.len()].copy_from_slice(old);
+            anyhow::Ok(())
+        })?;
+        for (i, next) in made {
             self.storage[i] = next;
             // Metal keeps the old plane until the change is committed.
             device.prepare_pending_residency();
         }
-        self.owned = self.plan.bytes(capacity, true)?;
-        self.capacity = capacity;
         Ok(())
     }
 }

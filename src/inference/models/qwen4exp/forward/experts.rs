@@ -99,21 +99,13 @@ impl Pass<'_, '_> {
         Ok(true)
     }
 
-    /// List the rows of every expert, then `out = silu(gate(x)) * up(x)`.
-    pub fn gate_up_tiles(
-        &mut self,
-        [gate, up]: [&Bank; 2],
-        [x, ids, out, broken]: [&B; 4],
-        rows: usize,
-    ) -> Result<()> {
-        let [name, _] = names(gate).context("Qwen4 expert kernel")?;
+    /// List the rows of every expert, beside whatever runs now.
+    pub fn list_tiles(&mut self, ids: &B, rows: usize) -> Result<()> {
         let gpu = &mut *self.gpu;
         let lists = gpu.lists.as_ref().context("Qwen4 expert lists")?;
-        let metal = gpu.device.metal_device();
-        let kernel = gpu.registry.get_pipeline(LISTS, metal)?;
+        let kernel = gpu.registry.get_pipeline(LISTS, gpu.device.metal_device())?;
         let params = [rows as u32, 0, most_tiles(rows) as u32, 0];
         let groups = rows.max(COUNT).div_ceil(32).min(GROUPS);
-        self.encoder.memory_barrier();
         self.encoder.encode_threadgroups_with_args(
             kernel,
             &[
@@ -125,6 +117,20 @@ impl Pass<'_, '_> {
             MTLSize::new(1, 1, 1),
             MTLSize::new(32 * groups as u64, 1, 1),
         );
+        Ok(())
+    }
+
+    /// `out = silu(gate(x)) * up(x)` with the lists of `list_tiles`.
+    pub fn gate_up_tiles(
+        &mut self,
+        [gate, up]: [&Bank; 2],
+        [x, out, broken]: [&B; 3],
+        rows: usize,
+    ) -> Result<()> {
+        let [name, _] = names(gate).context("Qwen4 expert kernel")?;
+        let gpu = &mut *self.gpu;
+        let lists = gpu.lists.as_ref().context("Qwen4 expert lists")?;
+        let metal = gpu.device.metal_device();
         self.encoder.memory_barrier();
         let kernel = gpu.registry.get_pipeline(name, metal)?;
         self.encoder.encode_threadgroups_with_args(
