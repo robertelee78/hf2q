@@ -405,7 +405,7 @@ impl Worker {
             };
             if let Ok(Some(token)) = sample {
                 slot.token = Some(token);
-                slot.prompt.drop_spent();
+                self.cohort.keep_spent(&mut slot.prompt);
                 self.scheduler.advance_after_decode(slot.handle);
                 continue;
             }
@@ -439,7 +439,7 @@ impl Worker {
                 )
             });
             // Not while the conversation is saved, after an answer of one token.
-            slot.prompt.drop_spent();
+            self.cohort.keep_spent(&mut slot.prompt);
             self.cohort.touch(idx);
             self.scheduler.release(slot.handle);
             if result.is_ok() && self.cohort.persistent() && slot.params.pictures.is_empty() {

@@ -32,7 +32,7 @@ impl Lane {
     pub(super) fn start(
         &mut self,
         worker: &Arc<Mutex<WorkerStaging>>,
-        file: &Arc<File>,
+        file: &Arc<Seen>,
         decoder: GgufRowDecoder,
         source: Range<u64>,
         cancellation: &Arc<Cancellation>,
@@ -81,7 +81,7 @@ impl Slot {
     fn serve(
         &self,
         worker: Arc<Mutex<WorkerStaging>>,
-        file: Arc<File>,
+        file: Arc<Seen>,
         decoder: GgufRowDecoder,
         source: Range<u64>,
     ) {
