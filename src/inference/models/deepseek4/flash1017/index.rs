@@ -133,7 +133,6 @@ impl Encode<'_, '_> {
 
     /// Whether the selection launched the deferred Q-B itself. Otherwise its
     /// last pass is left open for it where the two fit side by side.
-
     fn select_index_tiles(
         &mut self,
         query: &MlxBuffer,
