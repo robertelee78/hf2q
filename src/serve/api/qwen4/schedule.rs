@@ -129,7 +129,7 @@ impl Schedule<'_, '_> {
                 0 => Demand::Decode(1 + a.place.proposals.len()),
                 _ => Demand::Prefill(
                     a.place.cursor - a.place.cached,
-                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor),
+                    lane.conversations.slot(a.place.slot).prefill_rows(a.place.cursor, a.left()),
                     a.left(),
                 ),
             })

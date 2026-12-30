@@ -21,13 +21,17 @@ const SMALL: usize = 1024;
 /// So many rows that no mark divides get one near their end.
 const FAR: usize = 16_384;
 
+/// Reading so many rows again takes less time than a window that ends before
+/// them, for a mark there.
+const CLOSE: usize = 256;
+
 pub(super) struct Slot {
     cache: Option<Cache>,
     journal: Option<Journal>,
     /// Ascending rows, all within `cache`.
     marks: Vec<Mark>,
     /// Rows of the running prompt that still get a mark, ascending. The last
-    /// one leaves a single row, which yields the first output token.
+    /// one leaves a single row, unless another mark is close to the end.
     cuts: Vec<usize>,
     /// The cut near the end of the prompt, or 0.
     near: usize,
@@ -135,11 +139,12 @@ impl Slot {
     }
 
     /// Stop each window at the next row that gets a mark.
-    pub(super) fn prefill_rows(&self, cursor: usize) -> usize {
+    /// `left`: the rows up to the end of the prompt.
+    pub(super) fn prefill_rows(&self, cursor: usize, left: usize) -> usize {
         self.cuts
             .iter()
             .find(|&&cut| cut > cursor)
-            .map_or(1, |cut| cut - cursor)
+            .map_or(left, |cut| cut - cursor)
     }
 
     /// Call before reading the window that starts at `cursor`.
@@ -563,7 +568,12 @@ impl Conversations {
             near = whole_groups(want, vec![limit], cached, limit).pop().unwrap_or(0);
             cuts.extend((near > last + EMITTED).then_some(near));
         }
-        cuts.push(limit);
+        if limit - cuts.last().copied().unwrap_or(cached) > CLOSE {
+            cuts.push(limit);
+        } else if cuts.is_empty() && cached > 0 {
+            // It needs no window of its own there.
+            cuts.push(cached);
+        }
         self.clock += 1;
         let slot = &mut self.slots[dest];
         slot.cuts = cuts;
