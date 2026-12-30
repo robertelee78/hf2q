@@ -9,28 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.41]
 
+Speeds are for one agent on an M5 Ultra unless it says otherwise. mlx-serve is version 26.12.6.
+
 ### Changed
 
-- DeepSeek V4.1 Flash-1214 drafts by default on an M5 Max with 128 GB. A chat writes 41 tokens per second instead of 34, requests from omp 50 to 52 instead of 33, and a new prompt of 61,000 tokens is answered after 45 to 49 seconds instead of 61. The README has a guide for these Macs.
-- Flash-1214 starts to answer follow-ups sooner. On an M5 Ultra, 20 follow-ups from recorded omp sessions start after 0.44 seconds on average, against 0.52 with mlx-serve 26.12.6. The last token of a prompt no longer needs a pass of its own, and short prompts use faster GPU programs.
+- DeepSeek V4.1 Flash-1214 reads and writes faster:
+  - a new prompt of 4,900 tokens is read at 4,230 tokens per second (mlx-serve 2,877 to 3,590), one of 39,400 tokens at 4,974 (4,864);
+  - without drafting it writes 59 to 60 tokens per second (58);
+  - with drafting it writes 110.8 tokens per second over ten recorded omp sessions (107.5) and 93.2 over twelve short questions (89.8);
+  - follow-ups in those omp sessions start after 0.40 seconds on average (0.50).
+- Qwen4 reads and writes faster than mlx-serve: 40,270 new tokens go at 10,491 tokens per second (9,728). It writes 145 to 147 tokens per second without drafting (131 to 141), and 256 to 279 with drafting (244 to 255). A short question gets its first word about 0.03 seconds later than with mlx-serve, because hf2q saves the conversation just before the prompt's last token, so that the same prompt can go on from there.
+- Qwen4 on an M5 Max with 128 GB reads long new prompts in the largest blocks also with drafting on. hf2q had reserved memory for this that it never uses.
+- Flash-1214 drafts by default on an M5 Max with 128 GB. It writes 43 to 51 tokens per second instead of 35 to 36, and reads a new prompt of 39,400 tokens at 1,389 tokens per second instead of 977. The README has a guide for these Macs.
+- Four agents with Flash-1214 finish their recorded omp sessions sooner: 139 seconds with drafting (mlx-serve 178), 160 without (203). An agent that is writing goes on while hf2q reads another agent's prompt, so its own tokens come slower in that time.
+- Flash-1214 reads the last token of a prompt together with the tokens before it. An answer to a long prompt can therefore have other words than with 0.1.40. On 240 prompts it was as accurate as before.
 - Several agents that write with Flash-1214 share drafting by what it costs all of them. hf2q learns that cost on your Mac, and stops drafting for an agent while it does not pay.
-- Qwen4 reads long new prompts faster, with the same answers. On an M5 Ultra, 40,270 tokens go at 10,149 tokens per second instead of 9,585.
+- When a Mac has memory to spare, hf2q loads the lookup table of Flash-1214 into the file cache in the background.
 - The ready screen shows what you get: whether hf2q drafts, how long a conversation can be, and how many run at once.
 
 ### Fixed
 
 - Qwen4: when a number in the model becomes too large for the fast way to read a long prompt, hf2q reads that part again in full precision. Before, the request ended with an error.
 - Flash-1214: no warning about the side files that macOS puts beside a drafter on some disks.
-
-### Known gaps
-
-- Flash-1214 on an M5 Ultra, one agent, against mlx-serve 26.12.6 (each with its own file of the same model, 500 tokens per answer):
-  - reading a new prompt: 3,190 against 3,547 tokens per second for 4,900 tokens, 4,689 against 4,719 for 39,400;
-  - writing without drafting: 54 to 55 against 56 to 57 tokens per second;
-  - writing with drafting: 95 against 105 after a short question, 88 against 93 after 4,900 tokens, 91 against 85 after 39,400.
-- When four agents write with Flash-1214 while others read prompts, each token takes longer than with mlx-serve.
-- Qwen4 on an M5 Max reads long new prompts slower than mlx-serve: 42,300 tokens take 8.4 seconds against 7.7. On an M5 Ultra hf2q is ahead: 9,585 against 9,425 tokens per second.
-- Qwen4 answers a short question, and a follow-up to a long prompt, up to 0.04 seconds later than mlx-serve on an M5 Max.
 
 ## [0.1.40]
 

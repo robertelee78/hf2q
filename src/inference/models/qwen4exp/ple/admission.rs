@@ -202,7 +202,8 @@ impl Descriptor {
                 staging_pages_bytes += pages(BLOCK);
                 worker_stack_and_guard_bytes = (lanes + 2) * (pages(STACK) + budget.page);
                 // Rows come from the mapped file, whose pages the system can
-                // take back. Budget every page that one window can touch.
+                // take back. A row is copied when it is read, so a longer window
+                // needs no more pages at a time than `WINDOW` rows can touch.
                 let offset = self.table.as_ref().map_or(0, |t| t.offset(0)) as usize % budget.page;
                 let per_row = if offset % stored == 0 && budget.page % stored == 0 {
                     budget.page
@@ -210,7 +211,8 @@ impl Descriptor {
                     pages(stored + budget.page - 1)
                 };
                 cached_file_pages_bytes =
-                    (tokens * HEADS * per_row).min(pages(offset + self.rows * stored));
+                    (tokens.min(super::super::forward::WINDOW) * HEADS * per_row)
+                        .min(pages(offset + self.rows * stored));
                 stored
             }
         };

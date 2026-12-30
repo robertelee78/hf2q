@@ -131,13 +131,15 @@ impl Slot {
             let allocated = n.next_multiple_of(page) as u64;
             slot.cache_padding += allocated - n as u64;
             slot.committed += allocated;
-            let rows = plane.pending_rows(window.tokens, window.boundaries);
+            // The graph writes these to their final place, see `Payload::Placed`.
+            let placed = matches!(plane.component, Keys(_) | Values(_) | Pools(_));
+            let rows = if placed { 0 } else { plane.pending_rows(window.tokens, window.boundaries) };
             let pending = rows * plane.row_bytes;
             let borrowed = matches!(plane.component, PleHashes | PleConvolution);
             if borrowed {
                 // One hash span and one tail span, not a new allocation per cut.
                 slot.pending_ple += pending.next_multiple_of(page) as u64;
-            } else {
+            } else if !placed {
                 // At most one allocation per cut. Fixed planes are repeated
                 // in full. For append ranges allow every split a partial page.
                 let pages = if rows == window.boundaries {
