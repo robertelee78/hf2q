@@ -35,17 +35,17 @@ kernel void q4_matmul_tensor(constant Params &p [[buffer(0)]], device const bflo
 }
 
 // Many rows stored as F16 times a BF16 or F16 matrix. Same parameters.
-template <typename W, int M, int N>
+template <typename W, int M, int N, typename X = half, bool RELAXED = true>
 kernel void q4_half(constant Params &p [[buffer(0)]], device const W *w [[buffer(1)]],
-                                device const half *x [[buffer(2)]], device float *y [[buffer(3)]],
+                                device const X *x [[buffer(2)]], device float *y [[buffer(3)]],
                                 uint2 g [[threadgroup_position_in_grid]]) {
     const uint col = g.x * M, row = g.y * N;
     const int m = min(uint(M), p.b - col), n = min(uint(N), p.rows - row);
     typedef dextents<int, 2> Size;
     typedef array<int, 2> Step;
     tensor<device W, Size, tensor_inline> a(const_cast<device W *>(w) + ulong(col) * p.a, Size(p.a, m), Step({1, int(p.a)}));
-    tensor<device half, Size, tensor_inline> b(const_cast<device half *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
-    matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, true,
+    tensor<device X, Size, tensor_inline> b(const_cast<device X *>(x) + ulong(row) * p.a, Size(p.a, n), Step({1, int(p.a)}));
+    matmul2d<matmul2d_descriptor(N, M, static_cast<int>(dynamic_extent), false, true, RELAXED,
                                  matmul2d_descriptor::mode::multiply),
              execution_simdgroups<4>> product;
     auto c = product.template get_destination_cooperative_tensor<decltype(b), decltype(a), float>();
@@ -54,6 +54,12 @@ kernel void q4_half(constant Params &p [[buffer(0)]], device const W *w [[buffer
 }
 template [[host_name("q4_half_bf16_tensor")]] kernel decltype(q4_half<bfloat, 64, 128>) q4_half<bfloat, 64, 128>;
 template [[host_name("q4_half_f16_tensor")]] kernel decltype(q4_half<half, 128, 64>) q4_half<half, 128, 64>;
+// For 260 rows of a matrix, the reduced streams: three tiles without much waste.
+template [[host_name("q4_half_bf16_260_tensor")]] kernel decltype(q4_half<bfloat, 88, 64>) q4_half<bfloat, 88, 64>;
+template [[host_name("q4_half_f16_260_tensor")]] kernel decltype(q4_half<half, 88, 64>) q4_half<half, 88, 64>;
+// The router: 257 rows in F32, and so are the rows it reads. "Relaxed" would
+// cut both to 16 bits, with a thousand times the error; F16 loses nothing by it.
+template [[host_name("q4_router_tensor")]] kernel decltype(q4_half<float, 88, 64, float, false>) q4_half<float, 88, 64, float, false>;
 
 // The same with a Q8_0 matrix, whose blocks of 32 weights are unpacked here,
 // STEP of a row at a time. With 256 rows at once the inputs of 8,192 rows are read

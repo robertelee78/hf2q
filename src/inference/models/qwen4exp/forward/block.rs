@@ -1178,17 +1178,18 @@ impl Run<'_, '_, '_> {
         hidden: (&B, usize),
         row: usize,
         rows: usize,
-        cut: usize,
+        [cut, half]: [bool; 2],
     ) -> Result<()> {
         self.pass.run(
-            "q4_fuse",
-            [rows, cut, 0, 0],
+            if half { "q4_fuse_half" } else { "q4_fuse" },
+            [rows, usize::from(cut), 0, 0],
             &[
                 (1, next.0, next.1 * 2048),
                 (2, hidden.0, hidden.1 * 8192),
                 (3, &w.get("nextn.enorm.weight")?.data, 0),
                 (4, &w.get("nextn.hnorm.weight")?.data, 0),
-                (5, &self.s.b["fused"], row * 4 * 4096),
+                // `Pass::run` counts in numbers of the buffer's type, F32.
+                (5, &self.s.b["fused"], row * 4 * 4096 / if half { 2 } else { 1 }),
             ],
             Size::Groups(rows, 1, 256),
         )

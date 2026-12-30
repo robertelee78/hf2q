@@ -552,10 +552,12 @@ impl Graph<'_> {
         if let (Some(w), 1..) = (&self.draft, trailing) {
             // Its keys and values are saved without a check like "q4_broken",
             // so nothing in it may be too large: its rows stay F32.
-            run.pass.f16 = false;
-            // The projection takes four rows for each token.
+            // The projection takes four rows for each token. They are normalized
+            // first, so F16 holds them.
             let fuse = w.get("nextn.eh_proj.weight")?;
-            let cut = run.pass.cut(&[fuse], 4 * trailing);
+            let half = run.pass.halves(fuse, 4 * trailing);
+            run.pass.f16 = false;
+            let cut = [run.pass.cut(&[fuse], 4 * trailing) != 0, half];
             for (span, t) in spans.iter().zip(&trail) {
                 let mut row = t.start;
                 if span.prefix != 0 {
@@ -570,7 +572,11 @@ impl Graph<'_> {
             }
             let mut x = Streams::new(x.other());
             run.pass.barrier();
-            run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
+            if half {
+                run.pass.lin_half(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
+            } else {
+                run.pass.lin(fuse, &s.b["fused"], &s.b[x.at], 4 * trailing)?;
+            }
             let mut run = Run {
                 pass: &mut *run.pass,
                 spans: &trail,
@@ -799,7 +805,7 @@ impl Graph<'_> {
             }
             let mut x = Streams::new("x0");
             if let (Some(w), 1..) = (&self.draft, rows) {
-                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, 0)?;
+                run.fuse(w, (&s.b["embeds"], 0), (&s.b["carry"], 0), 0, rows, [false; 2])?;
                 run.pass.barrier();
                 run.pass.lin(w.get("nextn.eh_proj.weight")?, &s.b["fused"], &s.b["x0"], 4 * rows)?;
                 run.layer(w, LAYERS, &mut x)?;

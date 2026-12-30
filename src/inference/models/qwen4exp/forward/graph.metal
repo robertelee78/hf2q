@@ -1103,9 +1103,10 @@ kernel void q4_ple_add(constant Params &p [[buffer(0)]], device const float *x [
 
 // Draft input: the next embedding and each stream of the target's last block.
 // a: cut.
+template <typename T>
 kernel void q4_fuse(constant Params &p [[buffer(0)]], device const float *next [[buffer(1)]], device const float *hidden [[buffer(2)]],
                     device const float *we [[buffer(3)]], device const float *wh [[buffer(4)]],
-                    device float *out [[buffer(5)]], uint g [[threadgroup_position_in_grid]],
+                    device T *out [[buffer(5)]], uint g [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float cells[8];
     float se = 0, sh = 0;
@@ -1115,7 +1116,9 @@ kernel void q4_fuse(constant Params &p [[buffer(0)]], device const float *next [
     float ih = rsqrt(group_sum(sh, cells, tid) / 8192.0f + 1e-6f);
     for (uint s = 0; s < 4; ++s) for (uint i = tid; i < 2048; i += 256) {
         uint row = (g * 4 + s) * 4096;
-        out[row + i] = fit(next[g * 2048 + i] * ie * we[i], p.a);
-        out[row + 2048 + i] = fit(hidden[g * 8192 + s * 2048 + i] * ih * wh[s * 2048 + i], p.a);
+        out[row + i] = T(fit(next[g * 2048 + i] * ie * we[i], p.a));
+        out[row + 2048 + i] = T(fit(hidden[g * 8192 + s * 2048 + i] * ih * wh[s * 2048 + i], p.a));
     }
 }
+template [[host_name("q4_fuse")]] kernel decltype(q4_fuse<float>) q4_fuse<float>;
+template [[host_name("q4_fuse_half")]] kernel decltype(q4_fuse<half>) q4_fuse<half>;
