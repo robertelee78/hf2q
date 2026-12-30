@@ -260,7 +260,8 @@ impl Profile<'_> {
         let provisional = Provisional {
             // Matrix units read the index blocks in F16, which grow with the
             // context.
-            graph_scratch: (3 << 30) * self.window.div_ceil(crate::inference::models::qwen4exp::forward::WINDOW) as u64
+            // The widest window needs 3.9 GiB, with the second workspace.
+            graph_scratch: (17 << 27) * self.window.div_ceil(crate::inference::models::qwen4exp::forward::WINDOW) as u64
                 // The parts need a second, small workspace. What is counted for
                 // the widest window has room for it.
                 + if self.parts && self.window <= crate::inference::models::qwen4exp::forward::WINDOW {

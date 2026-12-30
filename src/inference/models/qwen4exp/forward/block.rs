@@ -87,17 +87,19 @@ const PLANES: &[(&str, DType, usize)] = &[
     // Of the experts' branch and of the mixer's; see Branch.
     ("coeff", F32, 4),
     ("mixer_coeff", F32, 4),
-    ("up", F32, 8192),
     ("mixed", F32, 2048),
     ("halves", F16, 2048),
     ("branch", F32, 2048),
     ("mixer", F32, 2048),
     ("wide", F32, 12288),
     ("rates", F32, 64),
+    // Of the recurrence in windows of more than SMALL rows.
+    ("conv", F32, 8192),
+    ("decay", F32, 32),
+    ("beta", F32, 32),
     ("core", F32, 4096),
     ("gated", F32, 4096),
     ("index", F32, 640),
-    ("query", F32, 4096),
     ("ranker", F32, 512),
     // "ranker" in F16, for "q4_score_tensor".
     ("cuts", F16, 512),
@@ -108,17 +110,26 @@ const PLANES: &[(&str, DType, usize)] = &[
     ("shared", F32, 1024),
     ("active", F32, 512),
     ("base", F32, 2048),
-    ("gate", F32, 8 * 512),
-    ("lift", F32, 8 * 512),
     ("routed", F32, 8 * 2048),
     ("embeds", F32, 2048),
     ("ngram", F32, 2048),
-    ("pair", F32, 10240),
-    ("opened", F32, 8192),
+    // Its last rows are saved when the window is done.
     ("normalized", F32, 8192),
-    ("fused", F32, 4 * 4096),
     // For the rows of the model and for those of the output head.
     ("broken", U32, 2),
+];
+
+/// Name, the plane it shares, how many numbers per row lie before it, and width.
+/// A mixer, the experts, the step between two blocks, the n-gram step and the
+/// draft's input follow each other, and nothing here is needed by a later one.
+const SHARED: &[(&str, &str, usize, usize)] = &[
+    ("up", "routed", 0, 8192),
+    ("query", "core", 0, 4096),
+    ("gate", "conv", 0, 8 * 512),
+    ("lift", "conv", 8 * 512, 8 * 512),
+    ("pair", "wide", 0, 10240),
+    ("opened", "routed", 0, 8192),
+    ("fused", "routed", 0, 4 * 4096),
 ];
 
 impl Scratch {
@@ -144,6 +155,10 @@ impl Scratch {
         if self.rows < rows {
             for &(name, ty, width) in PLANES {
                 self.b.insert(name, Self::plane(device, ty, rows * width)?);
+            }
+            for &(name, plane, at, width) in SHARED {
+                let view = self.b[plane].slice_view((rows * at * 4) as u64, rows * width);
+                self.b.insert(name, view);
             }
             let places = self.used.next_multiple_of(SLOTS);
             self.b.insert("ids", Self::plane(device, U32, rows * places)?);
@@ -180,11 +195,6 @@ impl Scratch {
                 });
                 self.tails.push(Self::plane(device, F32, SMALL * 32768)?);
             }
-        }
-        while self.b.get("conv").is_none_or(|b| b.element_count() < rows * 8192) && rows > SMALL {
-            self.b.insert("conv", Self::plane(device, F32, rows * 8192)?);
-            self.b.insert("decay", Self::plane(device, F32, rows * 32)?);
-            self.b.insert("beta", Self::plane(device, F32, rows * 32)?);
         }
         while self.states.len() < lanes {
             self.states.push(
@@ -1178,17 +1188,18 @@ impl Run<'_, '_, '_> {
         hidden: (&B, usize),
         row: usize,
         rows: usize,
-        cut: usize,
+        [cut, half]: [bool; 2],
     ) -> Result<()> {
         self.pass.run(
-            "q4_fuse",
-            [rows, cut, 0, 0],
+            if half { "q4_fuse_half" } else { "q4_fuse" },
+            [rows, usize::from(cut), 0, 0],
             &[
                 (1, next.0, next.1 * 2048),
                 (2, hidden.0, hidden.1 * 8192),
                 (3, &w.get("nextn.enorm.weight")?.data, 0),
                 (4, &w.get("nextn.hnorm.weight")?.data, 0),
-                (5, &self.s.b["fused"], row * 4 * 4096),
+                // `Pass::run` counts in numbers of the buffer's type, F32.
+                (5, &self.s.b["fused"], row * 4 * 4096 / if half { 2 } else { 1 }),
             ],
             Size::Groups(rows, 1, 256),
         )

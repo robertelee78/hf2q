@@ -216,22 +216,18 @@ impl Pass<'_, '_> {
 
     /// `lin` for rows that were stored as F16.
     pub fn lin_half(&mut self, w: &Lin, x: &B, y: &B, rows: usize) -> Result<()> {
-        if let Some(wide) = &w.wide {
-            return self.run(
-                "q4_half_f16_tensor",
-                [rows, w.width, w.rows, 0],
-                &[(1, wide, 0), (2, x, 0), (3, y, 0)],
-                Size::Groups(w.rows.div_ceil(128), rows.div_ceil(64), 128),
-            );
-        }
-        let (name, columns, tile) = match w.ty {
-            GgmlType::Q8_0 => ("q4_half_q8_tensor", 32, 256),
-            _ => ("q4_half_bf16_tensor", 64, 128),
+        let reduced = (257..=264).contains(&w.rows);
+        let (data, name, columns, tile) = match (&w.wide, w.ty) {
+            (Some(wide), _) if reduced => (wide, "q4_half_f16_260_tensor", 88, 64),
+            (Some(wide), _) => (wide, "q4_half_f16_tensor", 128, 64),
+            (_, GgmlType::Q8_0) => (&w.data, "q4_half_q8_tensor", 32, 256),
+            _ if reduced => (&w.data, "q4_half_bf16_260_tensor", 88, 64),
+            _ => (&w.data, "q4_half_bf16_tensor", 64, 128),
         };
         self.run(
             name,
             [rows, w.width, w.rows, 0],
-            &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+            &[(1, data, 0), (2, x, 0), (3, y, 0)],
             Size::Groups(w.rows.div_ceil(columns), rows.div_ceil(tile), 128),
         )
     }
@@ -371,6 +367,14 @@ impl Pass<'_, '_> {
                 [rows, w.width, w.rows, 0],
                 &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
                 Size::Groups(w.rows.div_ceil(64), rows.div_ceil(128), 128),
+            );
+        }
+        if self.gpu.tensor && w.ty == GgmlType::F32 && rows > SMALL && w.rows == 257 {
+            return self.run(
+                "q4_router_tensor",
+                [rows, w.width, w.rows, 0],
+                &[(1, &w.data, 0), (2, x, 0), (3, y, 0)],
+                Size::Groups(w.rows.div_ceil(88), rows.div_ceil(64), 128),
             );
         }
         if self.gpu.joined && w.ty == GgmlType::Q8_0 && rows <= ROWWISE {
