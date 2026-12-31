@@ -77,23 +77,23 @@ impl Prepared {
 
 /// The one row of a layer's window that a step overwrites.
 struct Overwritten {
-    window: MlxBuffer,
-    at: usize,
+    /// A view of that row alone: the GPU may still write other rows.
+    row: MlxBuffer,
     old: Vec<u16>,
 }
 
 impl Overwritten {
     fn save(storage: &Storage, layer: usize, start: usize) -> Result<Self> {
         let buffers = storage.layer(layer, start + 1)?;
-        let window = buffers.attention_kv.clone();
+        let window = buffers.attention_kv;
         let at = (buffers.window_offset + start % ced::WINDOW) * attention::DIM;
-        let old = window.as_slice::<u16>()?[at..at + attention::DIM].to_vec();
-        Ok(Self { window, at, old })
+        let row = window.slice_view((at * window.dtype().size_of()) as u64, attention::DIM);
+        let old = row.as_slice::<u16>()?.to_vec();
+        Ok(Self { row, old })
     }
 
     fn restore(mut self) -> Result<()> {
-        let row = self.at..self.at + self.old.len();
-        self.window.as_mut_slice::<u16>()?[row].copy_from_slice(&self.old);
+        self.row.as_mut_slice::<u16>()?.copy_from_slice(&self.old);
         Ok(())
     }
 }
