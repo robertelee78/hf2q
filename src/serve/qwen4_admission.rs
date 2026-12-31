@@ -573,14 +573,13 @@ fn resolve(
 }
 
 /// The runtime has four lanes.
-fn fit_slots(config: &mut EngineConfig, quiet: bool) {
-    if let EngineMode::SlotAware { max_slots } = &mut config.engine_mode {
-        if *max_slots > 4 {
-            if !quiet {
-                eprintln!("Qwen4 runs up to 4 conversations at once; using 4 slots.");
-            }
+fn fit_slots(config: &mut EngineConfig) -> Option<&'static str> {
+    match &mut config.engine_mode {
+        EngineMode::SlotAware { max_slots } if *max_slots > 4 => {
             *max_slots = 4;
+            Some("Qwen4 runs up to 4 conversations at once; using 4 slots.")
         }
+        _ => None,
     }
 }
 
@@ -651,7 +650,9 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
         }
         let (mut config, fixed) =
             resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
-        fit_slots(&mut config, false);
+        if let Some(note) = fit_slots(&mut config) {
+            println!("{note}");
+        }
         config.glp_reference.clone_from(&args.glp);
         config.glp_alpha = args.glp_alpha;
         if let Some(glp) = check_glp(&files, &mut config)? {
@@ -674,6 +675,12 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 
 impl Decision {
     fn summary(&self) -> String {
+        let offer = super::speed_line::offer(false, Some(self.context_per_slot), self.slots);
+        format!("Context: {offer}\n{}", self.memory())
+    }
+
+    /// What `serve` says beside its offer.
+    fn memory(&self) -> String {
         let reduced = self.reduced.as_ref().map_or(String::new(), |line| format!("\n{line}"));
         let beside = match self.slots {
             1 => String::new(),
@@ -683,9 +690,7 @@ impl Decision {
             ),
         };
         format!(
-            "Context: {} tokens for each of {} conversation(s)\nMemory: {} reserved of {} available{beside}{reduced}",
-            self.context_per_slot,
-            self.slots,
+            "Memory: {} reserved of {} available{beside}{reduced}",
             gib(self.bytes.peak),
             gib(self.limits.effective_peak_limit),
         )

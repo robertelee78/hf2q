@@ -72,7 +72,7 @@ hf2q doctor
 Native generation and chat serving support **Gemma 4 (dense + MoE)**,
 **Qwen 3.5 / 3.6 (`qwen35` / `qwen35moe`)**, **Qwen 3.8-27B through the
 `qwen35` graph**, **Qwen4-35B-A3B**, **DeepSeek-V4-Flash-0731** and
-**DeepSeek-V4.1-Flash-1214**. Inkling 2 Mini is planned for v0.1.42 and needs
+**DeepSeek-V4.1-Flash-1214**. Inkling 2 Mini is planned for v0.1.43 and needs
 `HF2Q_UNSAFE_EXPERIMENTS=1` until then.
 **BERT / Nomic-BERT** are embedding-only. Conversion additionally supports legacy `qwen3moe`, dense
 Qwen3-VL, Llama 3, and MiniMax M2.7 artifacts.
@@ -908,7 +908,7 @@ than desired—so those results are candidate evidence, not a release-wide speed
 claim. Speculative MTP decode remains disabled and outside the accepted server
 surface.
 
-Foreground launchers use the live operator dashboard automatically when
+`hf2q serve` shows the live screen for every model when
 stderr is an interactive terminal. Runtime work stays in place instead of
 forming a log wall: each request shows its slot and phase, cached/new prompt
 tokens, prefill percentage and ETA, and decode rate. Use

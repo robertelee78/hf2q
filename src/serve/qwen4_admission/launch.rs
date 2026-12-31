@@ -5,6 +5,9 @@ use crate::{
     inference::glp::GlpHookPoint,
     serve::{
         api::{qwen4, AppState, ServerConfig},
+        screen::{Live, Screen},
+        speed_line,
+        startup_progress::LoadObserver,
         ChatParentLifeline, ChatStartupProgress,
     },
 };
@@ -47,6 +50,7 @@ pub(in crate::serve) fn serve(
     defaults: Option<&ServeDefaultsV2>,
     chat: Option<(TcpListener, ChatParentLifeline)>,
     progress: Option<ChatStartupProgress>,
+    (screen, loading): (Screen, LoadObserver),
     images_asked_for: bool,
 ) -> Result<()> {
     refuse_old_drafter_settings()?;
@@ -58,11 +62,6 @@ pub(in crate::serve) fn serve(
         !matches!(args.overflow_policy, Some(cli::OverflowPolicyArg::TruncateLeft)),
         "Qwen4 does not support --overflow-policy truncate-left"
     );
-    ensure!(
-        args.operator_ui != cli::OperatorUiArg::Dashboard,
-        "Qwen4 does not support --operator-ui dashboard"
-    );
-    ensure!(server.port > 0, "Qwen4 requires a nonzero port");
     let (mut config, fixed) = resolve(&args.planning, defaults, args.lcp_resume_budget.as_deref())?;
     config.config_path.clone_from(&args.config);
     config.tokenizer_path.clone_from(&args.tokenizer);
@@ -72,7 +71,7 @@ pub(in crate::serve) fn serve(
     config.glp_alpha = args.glp_alpha;
     config.queue_capacity = args.queue_capacity.clamp(1, 32);
     validate_options(&config)?;
-    fit_slots(&mut config, args.quiet);
+    let fewer = fit_slots(&mut config);
     // Keep the actual bound socket through activation, not a check then
     // a second bind. Nothing is loaded on a port conflict.
     let (listener, mut chat) = match chat {
@@ -103,14 +102,18 @@ pub(in crate::serve) fn serve(
     let images_off = notes.iter().find_map(|note| note.strip_prefix(IMAGES_OFF))
         // The general answer already says how to give one.
         .filter(|reason| !reason.starts_with("no projector")).map(str::to_owned);
-    if !args.quiet {
-        eprintln!("{}\n{}", describe(&files), decision.summary());
-        for note in notes {
-            eprintln!("{note}");
+    if args.quiet {
+        if let Some(reason) = &images_off {
+            tracing::warn!("{IMAGES_OFF}{reason}");
         }
-        eprintln!("When a conversation outgrows the context, requests are refused.");
-    } else if let Some(reason) = &images_off {
-        tracing::warn!("{IMAGES_OFF}{reason}");
+    } else {
+        for line in describe(&files).lines() {
+            tracing::info!("{line}");
+        }
+        let told = [decision.memory()].into_iter().chain(fewer.map(str::to_owned)).chain(notes);
+        for line in told.collect::<Vec<_>>().iter().flat_map(|text| text.lines()) {
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
+        }
     }
     decision.pin(&mut config);
     let model = qwen4::Model {
@@ -122,11 +125,23 @@ pub(in crate::serve) fn serve(
         context: decision.context_per_slot,
         peak: decision.bytes.peak,
     };
+    let live = Live {
+        model: model.id.clone(),
+        family: crate::arch::entries::qwen4exp::ENTRY.arch.into(),
+        offer: speed_line::offer(model.files.drafting(), Some(model.context), decision.slots),
+    };
     let state = AppState::new_for_serve(server, false, config.queue_capacity, None)?;
-    qwen4::serve(listener, state, config, model, tokenizer, args.quiet, |port| {
+    qwen4::serve(listener, state, config, model, tokenizer, async move |listener| {
         // `hf2q chat` waits for both before it asks anything.
+        drop(loading);
         drop(progress);
-        chat.as_mut().map_or(Ok(()), |chat| chat.publish_ready(port))
+        let address = listener.local_addr()?;
+        if let Some(chat) = chat.as_mut() {
+            chat.publish_ready(address.port())?;
+        }
+        screen
+            .listening(listener, live)
+            .await
     })
 }
 

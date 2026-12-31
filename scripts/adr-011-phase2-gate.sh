@@ -256,7 +256,7 @@ open(sys.argv[2], 'w').write(words)
     local samples=()
     local run_ok=1
     for run in $(seq 1 "$PREFILL_RUNS"); do
-      if ! HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_BATCHED_PREFILL=1 \
+      if ! HF2Q_UNSAFE_EXPERIMENTS=1 HF2Q_BATCHED_PREFILL=1 RUST_LOG=hf2q=warn,hf2q::serve::forward_prefill_batched=debug \
             "$HF2Q_BIN" generate \
               --model "$GGUF_PATH" \
               --prompt-file "$prompt_file" \

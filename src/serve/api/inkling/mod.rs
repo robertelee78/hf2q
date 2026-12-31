@@ -199,7 +199,7 @@ struct Job {
 pub(crate) fn check_gate() -> Result<()> {
     ensure!(
         std::env::var("HF2Q_UNSAFE_EXPERIMENTS").as_deref() == Ok("1"),
-        "Inkling requires HF2Q_UNSAFE_EXPERIMENTS=1"
+        "hf2q does not support Inkling 2 Mini fully yet; to try it anyway, set HF2Q_UNSAFE_EXPERIMENTS=1"
     );
     Ok(())
 }
@@ -485,11 +485,6 @@ async fn chat(
         "inkling2_loop",
         generation.as_u64_pair().0,
         None,
-        if e.slots == 1 {
-            "serial_fifo"
-        } else {
-            "slot_aware"
-        },
         req.prompt.len(),
         req.sampling.max_tokens,
     );

@@ -1842,7 +1842,7 @@ static LCP_STORE_NOTIFY: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 fn lcp_notify_once(bit: u64, msg: std::string::String) {
     let prev = LCP_STORE_NOTIFY.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
     if prev & bit == 0 {
-        eprintln!("{msg}");
+        tracing::warn!("{msg}");
     }
 }
 
@@ -2776,7 +2776,7 @@ fn generate_qwen35_once_ordinary(
         if lcp_resume_enabled {
             let stride = crate::debug::INVESTIGATION_ENV.kv_lcp_deltanet_checkpoint_stride;
             let base_key = build_lcp_key_for_qwen35(qwen, params);
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 lcp probe] enabled, registry_len={}, prompt_len={}, \
                  stride={}, scanning latest-turn + stride checkpoints",
                 qwen.lcp_registry.len(),
@@ -2811,13 +2811,13 @@ fn generate_qwen35_once_ordinary(
                 } else {
                     "STRIDE-ALIGNED"
                 };
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 lcp resume] {checkpoint} HIT — restoring at \
                      k={} (cached_prompt_len={}, chunk_pos={}, restore_ms={:.3})",
                     prefix.k, prefix.cached_prompt_len, chunk_pos, restore_ms
                 );
             } else {
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 lcp probe] no compatible checkpoint \
                      (registry_len={})",
                     qwen.lcp_registry.len()
@@ -3009,7 +3009,7 @@ fn generate_qwen35_once_ordinary(
                 capture_clear_ms,
                 "Qwen35 captured recovery prefill phase timing"
             );
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 lcp store] captured latest-turn recovery anchor={} \
                  suffix_tokens={} capture_index={}",
                 recovery_anchor, suffix_len, capture_index
@@ -3055,7 +3055,7 @@ fn generate_qwen35_once_ordinary(
                         (graft_len + recovery_anchor + token) as i32;
                 }
             }
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 lcp store] latest-turn recovery anchor={} tail_tokens={}",
                 recovery_anchor, tail_len
             );
@@ -3098,7 +3098,7 @@ fn generate_qwen35_once_ordinary(
                 prompt_len
             };
             let n_chunks = (chunked_prefill_end + stride - 1) / stride;
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 chunked prefill] {} chunks (stride={}, \
                  prompt_len={}, prefill_end={}, first_chunk_idx={})",
                 n_chunks, stride, prompt_len, chunked_prefill_end, first_chunk_idx
@@ -3206,7 +3206,7 @@ fn generate_qwen35_once_ordinary(
                             ) {
                                 lcp_store_error_notify("mid-prefill", k_end, &e);
                             } else {
-                                eprintln!(
+                                tracing::debug!(
                                     "[hf2q qwen35 lcp store] mid-prefill snapshot \
                                      at chunk_pos={k_end} (registry_len_after={})",
                                     qwen.lcp_registry.len()
@@ -3240,7 +3240,7 @@ fn generate_qwen35_once_ordinary(
                             (graft_len + recovery_anchor + token) as i32;
                     }
                 }
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 lcp store] latest-turn recovery anchor={} tail_tokens={}",
                     recovery_anchor, tail_len
                 );
@@ -3278,7 +3278,7 @@ fn generate_qwen35_once_ordinary(
                         (graft_len + lcp_resume_start + t) as i32;
                 }
             }
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 lcp resume] suffix prefill {} tokens \
                  (lcp_resume_start={}, prompt_len={})",
                 suffix_len, lcp_resume_start, prompt_len
@@ -3383,7 +3383,7 @@ fn generate_qwen35_once_ordinary(
                     );
                 }
                 Err(e) => {
-                    eprintln!("[hf2q qwen35 lcp store] prompt_cache snapshot failed: {e}");
+                    tracing::warn!("[hf2q qwen35 lcp store] prompt_cache snapshot failed: {e}");
                 }
             }
         }
@@ -7030,7 +7030,7 @@ impl Qwen35DecodeState {
             .as_mut()
             .and_then(Qwen35ThinkingBudgetState::next_forced_token);
         if forced_token.is_some_and(|(_, started)| started) {
-            tracing::warn!(
+            tracing::info!(
                 slot = self.slot_id.0,
                 budget = self.params.thinking_token_budget,
                 generated_tokens = self.generated_tokens.len(),
@@ -7825,7 +7825,7 @@ impl Qwen35DecodeState {
         if let Some((forced, started)) = forced_token {
             debug_assert_eq!(forced, token, "verified speculative force token drift");
             if started {
-                tracing::warn!(
+                tracing::info!(
                     slot = self.slot_id.0,
                     budget = self.params.thinking_token_budget,
                     generated_tokens = self.generated_tokens.len(),
@@ -9641,7 +9641,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
         if lcp_resume_enabled {
             let stride = crate::debug::INVESTIGATION_ENV.kv_lcp_deltanet_checkpoint_stride;
             let base_key = build_lcp_key_for_qwen35(qwen, params);
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 stream lcp probe] enabled, registry_len={}, \
                  prompt_len={}, stride={}, scanning latest-turn + stride checkpoints",
                 qwen.lcp_registry.len(),
@@ -9674,13 +9674,13 @@ pub(super) fn generate_stream_qwen35_once_extended(
                 } else {
                     "STRIDE-ALIGNED"
                 };
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 stream lcp resume] {checkpoint} HIT — restoring \
                      at k={} (cached_prompt_len={}, chunk_pos={}, restore_ms={:.3})",
                     prefix.k, prefix.cached_prompt_len, chunk_pos, restore_ms
                 );
             } else {
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 stream lcp probe] no compatible checkpoint \
                      (registry_len={})",
                     qwen.lcp_registry.len()
@@ -9825,7 +9825,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                         Some(capture_index),
                     );
                     kv_cache.clear_la_capture();
-                    eprintln!(
+                    tracing::debug!(
                         "[hf2q qwen35 stream lcp store] captured latest-turn recovery \
                          anchor={} suffix_tokens={} capture_index={}",
                         recovery_anchor, suffix_len, capture_index
@@ -9876,7 +9876,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                         (graft_len + recovery_anchor + token) as i32;
                 }
             }
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 stream lcp store] latest-turn recovery anchor={} \
                  tail_tokens={}",
                 recovery_anchor, tail_len
@@ -9900,7 +9900,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                 prompt_len
             };
             let n_chunks = (chunked_prefill_end + stride - 1) / stride;
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 stream chunked prefill] {} chunks (stride={}, \
                  prompt_len={}, prefill_end={}, first_chunk_idx={})",
                 n_chunks, stride, prompt_len, chunked_prefill_end, first_chunk_idx
@@ -9988,7 +9988,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                             ) {
                                 lcp_store_error_notify("stream mid-prefill", k_end, &e);
                             } else {
-                                eprintln!(
+                                tracing::debug!(
                                     "[hf2q qwen35 stream lcp store] mid-prefill \
                                  snapshot at chunk_pos={k_end} \
                                  (registry_len_after={})",
@@ -10026,7 +10026,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                             (graft_len + recovery_anchor + token) as i32;
                     }
                 }
-                eprintln!(
+                tracing::debug!(
                     "[hf2q qwen35 stream lcp store] latest-turn recovery anchor={} \
                      tail_tokens={}",
                     recovery_anchor, tail_len
@@ -10053,7 +10053,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                         (graft_len + lcp_resume_start + t) as i32;
                 }
             }
-            eprintln!(
+            tracing::debug!(
                 "[hf2q qwen35 stream lcp resume] suffix prefill {} tokens \
                  (lcp_resume_start={}, prompt_len={})",
                 suffix_len, lcp_resume_start, prompt_len
@@ -10115,7 +10115,7 @@ pub(super) fn generate_stream_qwen35_once_extended(
                         .update(prompt_tokens.to_vec(), snap, next_token, params)
                 }
                 Err(e) => {
-                    eprintln!("[hf2q qwen35 stream lcp store] prompt_cache snapshot failed: {e}")
+                    tracing::warn!("[hf2q qwen35 stream lcp store] prompt_cache snapshot failed: {e}")
                 }
             }
         }

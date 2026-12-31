@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `hf2q serve` starts and looks the same for every model. Qwen4 now has the live screen with each conversation, prefill progress and tokens per second, and accepts `--operator-ui dashboard`.
+- Every model ends its start with its name, what it offers and its address. Technical facts about the file are shown with `--verbose`.
+- Internal lines, such as `Batched prefill complete`, no longer appear in the terminal or over the live screen.
+- Settings that hf2q no longer uses are named in one short line.
+
 ## [0.1.41]
 
 Speeds are for one agent on an M5 Ultra unless it says otherwise. mlx-serve is version 26.12.6.

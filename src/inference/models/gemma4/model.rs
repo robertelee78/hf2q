@@ -953,7 +953,6 @@ impl MlxModelWeights {
             ),
         ];
         tracing::info!(
-            target: crate::inference::models::route_default::AUDIT_TARGET,
             routes = %crate::inference::models::route_default::audit_text(&route_audit),
             "Gemma 4 default routes resolved"
         );

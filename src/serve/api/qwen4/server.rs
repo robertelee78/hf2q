@@ -10,6 +10,7 @@ use crate::serve::{
         handlers,
     },
     multi_model::{EngineConfig, LoadedPool},
+    screen,
 };
 use anyhow::Context;
 use axum::{extract::Query, routing::get};
@@ -17,7 +18,6 @@ use pool::Pool;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    io::Write,
     net::TcpListener,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering::Release},
@@ -282,14 +282,12 @@ async fn stop_now(mut signals: [Signal; 2], saves: bool) {
         if saves {
             // A terminal that takes no output must not hold up the second one.
             std::thread::spawn(|| {
-                let line = "saving the last conversation, press Ctrl-C again to quit without it";
-                let _ = writeln!(std::io::stderr(), "{line}");
+                tracing::warn!("saving the last conversation, press Ctrl-C again to quit without it");
             });
         }
         asked_to_stop(&mut signals).await;
     }
-    // SAFETY: only ends the process. What is on disk survives a kill.
-    unsafe { libc::_exit(130) }
+    crate::serve::operator_ui::quit_at_once()
 }
 
 pub(in crate::serve) fn serve(
@@ -298,8 +296,7 @@ pub(in crate::serve) fn serve(
     config: EngineConfig,
     model: Model,
     tokenizer: Qwen4Tokenizer,
-    quiet: bool,
-    ready_at: impl FnOnce(u16) -> Result<()>,
+    listening: impl AsyncFnOnce(&tokio::net::TcpListener) -> Result<screen::Serving>,
 ) -> Result<()> {
     let budget = LoadedPool::configured_budget(state.hardware.total_memory_bytes);
     let saves = config.kv_persist_dir.is_some();
@@ -320,9 +317,6 @@ pub(in crate::serve) fn serve(
         .blocking_lock()
         .load(&service, &service.catalog[0])
         .context("loading the Qwen4 model")?;
-    if !quiet {
-        eprintln!("Ready: http://{address}/v1 (model {})", service.catalog[0].id);
-    }
     async fn ready(State(service): State<Arc<Service>>) -> Response {
         if service.pool.lock().await.failed() {
             return ApiError::engine_failed("Qwen4 worker failed; evict before reload")
@@ -376,7 +370,8 @@ pub(in crate::serve) fn serve(
         let stopping = service.clone();
         let mut signals = [signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?];
         state.mark_ready_for_gen();
-        ready_at(address.port())?;
+        let _serving = listening(&listener).await?;
+        screen::ready_when_healthy(address, state.config.auth_token.clone());
         let result = axum::serve(listener, routes)
             .with_graceful_shutdown(async move {
                 let name = asked_to_stop(&mut signals).await;

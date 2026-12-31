@@ -161,7 +161,7 @@ pub(super) fn render_request(request: &RequestView, width: usize) -> String {
         ),
     };
     truncate(
-        &format!("{label:<4} {phase}  {detail}  [{}]", request.mode),
+        &format!("{label:<4} {phase}  {detail}"),
         width,
     )
 }
@@ -199,8 +199,10 @@ pub(super) fn enter_terminal() {
     let _ = stderr.flush();
 }
 
+pub(super) const RESTORE: &[u8] = b"\x1b[?25h\x1b[?1049l";
+
 pub(super) fn restore_terminal() {
     let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(b"\x1b[?25h\x1b[?1049l");
+    let _ = stderr.write_all(RESTORE);
     let _ = stderr.flush();
 }

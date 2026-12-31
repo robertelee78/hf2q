@@ -900,7 +900,7 @@ impl MlxModelWeights {
             );
         }
 
-        eprintln!(
+        tracing::debug!(
             "Batched prefill: KV={:?}, seq_len={}, path={}, globals={}{}{}{}",
             kv_dtype,
             seq_len,
@@ -1127,7 +1127,7 @@ impl MlxModelWeights {
                     _ => false,
                 };
                 if needs_realloc {
-                    eprintln!(
+                    tracing::debug!(
                         "[ADR-028 Phase 10c] Allocating hybrid_kv ({} layers, F16 K + TQ-HB V {}-bit, cap={}) [batched]",
                         num_layers, tq_codebook_bits_prefill, linear_capacity
                     );
@@ -1194,7 +1194,7 @@ impl MlxModelWeights {
                     );
                 }
             } else if self.leg_hb_encoded.is_none() {
-                eprintln!(
+                tracing::debug!(
                     "[iter-21 Track B] Allocating leg_hb_encoded ({}-bit, {} layers) [batched]",
                     tq_codebook_bits_prefill, num_layers
                 );
@@ -1257,7 +1257,7 @@ impl MlxModelWeights {
                     });
                 }
                 self.leg_hb_encoded = Some(leg_hb_vec);
-                eprintln!(
+                tracing::debug!(
                     "[iter-21 Track B] leg_hb_encoded ready ({} layers) [batched]",
                     num_layers
                 );
@@ -5163,7 +5163,7 @@ impl MlxModelWeights {
         }
 
         let elapsed = prefill_start.elapsed();
-        eprintln!(
+        tracing::debug!(
             "Batched prefill complete: {} tokens in {:.1} ms ({:.1} tok/s), first decode token = {}",
             seq_len,
             elapsed.as_secs_f64() * 1000.0,

@@ -575,8 +575,8 @@ controls this — it's a correctness property, not a tunable.
 The in-memory LCP resume registry budget is the typed
 `hf2q serve --lcp-resume-budget <SIZE>` flag or `[serve] lcp_resume_budget`
 config key (CLI wins over config). Omitted, it is a constant 8GiB on every
-host. Serve resolves it once at startup, logs
-`[hf2q lcp] byte_budget=<bytes> (source=default|config|cli)`, and passes it to
+host. Serve resolves it once at startup, writes it to the log with `-v`
+(`lcp_resume_budget_bytes`, `lcp_resume_budget_origin`), and passes it to
 every Qwen and Gemma engine load, including model swaps. Gemma's per-request
 pre-copy snapshot check uses the same value. Free memory is never consulted,
 so which prompts get snapshotted and which entries are evicted does not depend

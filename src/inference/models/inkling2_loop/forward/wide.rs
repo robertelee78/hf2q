@@ -104,7 +104,7 @@ pub(super) fn tensor_units(r: &mut KernelRegistry, d: &MlxDevice) -> bool {
     static REPORT: std::sync::Once = std::sync::Once::new();
     flash_attn_prefill_tensor_available(r, d, 256).unwrap_or_else(|error| {
         REPORT.call_once(|| {
-            eprintln!(
+            tracing::warn!(
                 "Inkling: long prompts are read and long conversations written slowly here, the check for tensor units failed: {}",
                 reason(&error.into())
             );
@@ -133,12 +133,12 @@ pub(super) fn available(r: &mut KernelRegistry, d: &MlxDevice) -> Result<Reading
     let built = kernels.try_for_each(|&name| build(r, d, name, SHADER));
     let built = built.and_then(|()| planes::build(r, d));
     if let Err(error) = built.and_then(|()| layout(r, d)) {
-        eprintln!("{SLOW}: {}", reason(&error));
+        tracing::warn!("{SLOW}: {}", reason(&error));
         return Ok(Reading::Narrow);
     }
     let tiles = experts::tile::Kernels::check(r, d).and_then(|()| load::public::tiles(r, d));
     if let Err(error) = tiles {
-        eprintln!(
+        tracing::warn!(
             "Inkling: prompts are read more slowly here, the kernels for experts and projections do not work: {}",
             reason(&error)
         );

@@ -891,7 +891,7 @@ impl Deepseek4LoadedModel {
             // mHC state after it (project-mode only, bind-refused for
             // add). No interim load refusal remains for this engine; the
             // bind's site-set, mode, and width checks are the only gates.
-            eprintln!(
+            tracing::info!(
                 "[GLP] vector bound: layers={} width={} alpha={} mode={:?} hook={} derived_at={} source={}",
                 bound.vector.layers.len(),
                 bound.vector.width,

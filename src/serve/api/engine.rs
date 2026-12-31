@@ -426,6 +426,26 @@ pub struct SamplingParams {
     /// compare it, so identical placeholder token streams backed by different
     /// images cannot collide.
     pub pictures: PromptPictures,
+    /// Its row on the live screen until it gets a slot.
+    pub waiting: Option<Arc<crate::serve::operator_ui::Waiting>>,
+}
+
+impl SamplingParams {
+    fn show_waiting(&mut self, prompt_tokens: usize) {
+        self.waiting = crate::serve::operator_ui::Waiting::begin(prompt_tokens, self.max_tokens);
+    }
+
+    fn ended_waiting(&self, outcome: &'static str) {
+        if let Some(waiting) = &self.waiting {
+            waiting.finish(outcome);
+        }
+    }
+
+    pub(crate) fn left_queue(&self) {
+        if let Some(waiting) = &self.waiting {
+            waiting.leave();
+        }
+    }
 }
 
 impl Default for SamplingParams {
@@ -464,6 +484,7 @@ impl Default for SamplingParams {
             omp_trace: None,
             gemma_full_input_checkpoint: None,
             pictures: Default::default(),
+            waiting: None,
         }
     }
 }
@@ -5031,11 +5052,12 @@ impl Engine {
     async fn generate_with_admission(
         &self,
         prompt_tokens: Vec<u32>,
-        params: SamplingParams,
+        mut params: SamplingParams,
         admission: Option<super::engine_supervisor::AdmissionGuard>,
     ) -> Result<GenerationResult> {
         self.ensure_worker_healthy()?;
         let (reply_tx, reply_rx) = oneshot::channel();
+        params.show_waiting(prompt_tokens.len());
         let req = Request::Generate {
             prompt_tokens,
             params,
@@ -5118,7 +5140,7 @@ impl Engine {
     pub async fn generate_stream_with_deepstack(
         &self,
         prompt_tokens: Vec<u32>,
-        params: SamplingParams,
+        mut params: SamplingParams,
         events_tx: mpsc::Sender<super::sse::GenerationEvent>,
         cancellation_counter: Option<Arc<std::sync::atomic::AtomicU64>>,
         soft_tokens: Vec<SoftTokenData>,
@@ -5135,6 +5157,7 @@ impl Engine {
         } else {
             (None, None)
         };
+        params.show_waiting(prompt_tokens.len());
         let req = Request::GenerateStream {
             prompt_tokens,
             params,
@@ -5223,12 +5246,13 @@ impl Engine {
         &self,
         prompt_tokens: Vec<u32>,
         soft_tokens: Vec<SoftTokenData>,
-        params: SamplingParams,
+        mut params: SamplingParams,
         deepstack: Option<DeepstackData>,
         positions_flat: Option<Vec<i32>>,
     ) -> Result<GenerationResult> {
         self.ensure_worker_healthy()?;
         let (reply_tx, reply_rx) = oneshot::channel();
+        params.show_waiting(prompt_tokens.len());
         let req = Request::GenerateWithSoftTokens {
             prompt_tokens,
             soft_tokens,
@@ -7088,7 +7112,7 @@ impl Gemma4DecodeState {
         };
         let prefill_duration = prefill_started.elapsed();
         if std::env::var("HF2Q_PREFILL_TIMING").is_ok() {
-            eprintln!(
+            tracing::warn!(
                 "[PREFILL_TIMING] slot {} — {} prompt tokens in {:.1} ms ({:.1} prompt tok/s) first_token={}",
                 slot_id.0, prompt_tokens.len(),
                 prefill_duration.as_secs_f64() * 1000.0,
@@ -13391,7 +13415,8 @@ fn admit_gemma4_slot_routed(
         }
     }
     if reply.client_closed() {
-        reply.record_client_cancellation();
+        params.ended_waiting("cancelled");
+            reply.record_client_cancellation();
         slot_fire_done(
             reply,
             Err(anyhow::anyhow!(
@@ -13492,6 +13517,7 @@ fn admit_gemma4_slot_routed(
     };
 
     if reply.client_closed() {
+        params.ended_waiting("cancelled");
         reply.record_client_cancellation();
         scheduler.record_slot_high_water(handle, 0);
         scheduler.release(handle);
@@ -13542,16 +13568,12 @@ fn admit_gemma4_slot_routed(
     let cached_tokens = selected_preference
         .map(|preference| preference.cached_tokens)
         .unwrap_or(0);
+    params.left_queue();
     let operator_request_id = gemma4_operator_request_id(handle);
     crate::serve::operator_ui::request_started(
         "gemma4",
         operator_request_id,
         Some(handle.slot_id.0),
-        if matches!(&reply, SlotReply::Stream { .. }) {
-            "slot-stream"
-        } else {
-            "slot-unary"
-        },
         prompt_tokens.len(),
         params.max_tokens,
     );
@@ -15042,6 +15064,7 @@ fn admit_gemma4_slots_batched(
         Vec::with_capacity(requests.len());
     for (prompt_tokens, params, reply) in requests {
         if reply.client_closed() {
+            params.ended_waiting("cancelled");
             reply.record_client_cancellation();
             slot_fire_done(
                 reply,
@@ -15122,6 +15145,7 @@ fn admit_gemma4_slots_batched(
     let mut live_admitted = Vec::with_capacity(admitted.len());
     for (handle, prompt_tokens, params, reply) in admitted {
         if reply.client_closed() {
+            params.ended_waiting("cancelled");
             reply.record_client_cancellation();
             scheduler.record_slot_high_water(handle, 0);
             scheduler.release(handle);
@@ -15171,17 +15195,13 @@ fn admit_gemma4_slots_batched(
     for (_, _, _, reply) in &mut admitted {
         reply.accept_stream_admission();
     }
-    for (handle, prompt_tokens, params, reply) in &admitted {
+    for (handle, prompt_tokens, params, _) in &admitted {
+        params.left_queue();
         let request_id = gemma4_operator_request_id(*handle);
         crate::serve::operator_ui::request_started(
             "gemma4",
             request_id,
             Some(handle.slot_id.0),
-            if matches!(reply, SlotReply::Stream { .. }) {
-                "slot-stream-batched"
-            } else {
-                "slot-unary-batched"
-            },
             prompt_tokens.len(),
             params.max_tokens,
         );
@@ -15345,7 +15365,7 @@ fn admit_gemma4_slots_batched(
         }
     };
     if std::env::var("HF2Q_PREFILL_TIMING").is_ok() {
-        eprintln!(
+        tracing::warn!(
             "[PREFILL_TIMING] BATCHED {} seqs in {:.1} ms (one multi-seq forward, iter-G(a))",
             seqs.len(),
             prefill_duration.as_secs_f64() * 1000.0,
@@ -17833,11 +17853,17 @@ fn qwen35_request_has_response_cache_hit(request: &Request, prompt_caches: &[Pro
 /// admission. It must not claim or reset a retained KV slot first. This rule
 /// is shared by every SlotAware family even though only Qwen currently owns a
 /// deterministic terminal-response cache.
+fn cancel_waiting(params: &SamplingParams) -> Option<Request> {
+    params.ended_waiting("cancelled");
+    None
+}
+
 fn discard_closed_slotaware_request(family: &'static str, request: Request) -> Option<Request> {
     match request {
-        Request::Generate { reply, .. } if reply.is_closed() => None,
-        Request::GenerateWithSoftTokens { reply, .. } if reply.is_closed() => None,
+        Request::Generate { params, reply, .. } if reply.is_closed() => cancel_waiting(&params),
+        Request::GenerateWithSoftTokens { params, reply, .. } if reply.is_closed() => cancel_waiting(&params),
         Request::GenerateStream {
+            params,
             events,
             cancellation_counter,
             admission,
@@ -17851,7 +17877,7 @@ fn discard_closed_slotaware_request(family: &'static str, request: Request) -> O
                     "request_cancelled: streaming client disconnected before {family} admission"
                 )));
             }
-            None
+            cancel_waiting(&params)
         }
         request => Some(request),
     }
@@ -19378,6 +19404,7 @@ fn admit_qwen35_slot(
         .find_map(|cache| cache.lookup(&prompt_tokens, &params))
     {
         reply.accept_stream_admission();
+        params.ended_waiting("complete");
         replay_slot_prompt_cache(reply, result);
         return None;
     }
@@ -19504,16 +19531,12 @@ fn admit_qwen35_slot(
         return None;
     };
     reply.accept_stream_admission();
+    params.left_queue();
     let operator_request_id = qwen35_operator_request_id(handle);
     crate::serve::operator_ui::request_started(
         "qwen35",
         operator_request_id,
         Some(handle.slot_id.0),
-        if matches!(&reply, SlotReply::Stream { .. }) {
-            "slot-stream"
-        } else {
-            "slot-unary"
-        },
         prompt_tokens.len(),
         params.max_tokens,
     );
@@ -24547,7 +24570,7 @@ fn warmup_qwen35_once(
 fn warn_lcp_resume_without_dense() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        eprintln!(
+        tracing::debug!(
             "[hf2q lcp] LCP partial-prefill resume is default-ON but the \
              active KV substrate has no proven restore path (dense \
              HF2Q_USE_DENSE=1 / gemma hybrid / qwen35-TQ are resumable; \
@@ -25465,7 +25488,7 @@ fn generate_once_with_soft_tokens(
     // 2026-08-03 and died in Metal with a command-buffer error — no
     // user should need to know BATCHED=0 exists.
     if serve_batched_env.is_none() && !batched_allowed && resume_lcp.is_none() {
-        eprintln!(
+        tracing::info!(
             "[hf2q batched prefill] auto-fallback to linear route: \
              seq_len={} O(n²) mask overhead exceeds the load-time batched \
              route budget of {} bytes (force-on with HF2Q_SERVE_BATCHED_PREFILL=1)",
@@ -30890,7 +30913,7 @@ fn generate_stream_once(
     // 2026-08-03 and died in Metal with a command-buffer error — no
     // user should need to know BATCHED=0 exists.
     if serve_batched_env.is_none() && !batched_allowed && resume_lcp.is_none() {
-        eprintln!(
+        tracing::info!(
             "[hf2q batched prefill] auto-fallback to linear route: \
              seq_len={} O(n²) mask overhead exceeds the load-time batched \
              route budget of {} bytes (force-on with HF2Q_SERVE_BATCHED_PREFILL=1)",

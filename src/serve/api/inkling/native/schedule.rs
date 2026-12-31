@@ -95,7 +95,7 @@ impl Delivery {
 impl Active<'_> {
     /// End this request with an error; the other conversations go on.
     fn fail(&mut self, what: &str, error: &anyhow::Error) {
-        eprintln!("{what}: {error:#}");
+        tracing::error!("{what}: {error:#}");
         self.job.delivery.ui_outcome = "failed";
         let _ = self.job.delivery.tx.try_send(GenerationEvent::Error(format!(
             "{what}: the computation failed and was undone ({error:#}). Please send the request again. If it fails again, the model file or the --glp file may be damaged."
@@ -137,7 +137,7 @@ impl Active<'_> {
         let (next, finish) = match step {
             Ok(result) => result,
             Err(error) => {
-                eprintln!("Inkling generation failed: {error:#}");
+                tracing::error!("Inkling generation failed: {error:#}");
                 job.delivery.ui_outcome = "failed";
                 let _ = job.delivery.tx.try_send(GenerationEvent::Error(
                     "invalid Inkling generation or stalled receiver".into(),

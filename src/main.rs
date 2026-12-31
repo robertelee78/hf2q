@@ -232,8 +232,18 @@ fn main() -> ExitCode {
             _ => EnvFilter::new("hf2q=trace,mlx_native=trace"),
         }
     };
+    // A person who asked for no log gets sentences, not log addresses.
+    let plain = cli.log_level.is_none() && cli.verbose == 0 && std::env::var_os("RUST_LOG").is_none();
     let stderr_is_tty = std::io::stderr().is_terminal();
     match cli.log_format {
+        cli::LogFormat::Text if plain => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(serve::operator_ui::LogMakeWriter)
+                .with_ansi(false)
+                .event_format(PlainLog)
+                .init();
+        }
         cli::LogFormat::Text => {
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -278,6 +288,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// Facts as they are; warnings and errors with that word in front.
+struct PlainLog;
+
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for PlainLog
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        context: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        mut writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        use tracing_subscriber::fmt::FormatFields;
+        let level = event.metadata().level();
+        match *level {
+            tracing::Level::ERROR => writer.write_str("error: ")?,
+            tracing::Level::WARN => writer.write_str("warning: ")?,
+            _ => {}
+        }
+        context.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
 /// Emit the terminal command failure independently of the tracing filter.
 ///
 /// `--log-format json` is a machine protocol: even `RUST_LOG=off` must leave
@@ -302,7 +338,7 @@ fn emit_terminal_json_error(error: &AppError, exit_code: u8) {
 /// routes a default server runs without raising the verbosity.
 fn default_log_filter(command: &Command) -> &'static str {
     match command {
-        Command::Serve(_) => "hf2q=warn,hf2q::audit=info",
+        Command::Serve(args) if !args.quiet => "hf2q=warn,hf2q::audit=info",
         _ => "hf2q=warn",
     }
 }

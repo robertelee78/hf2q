@@ -559,7 +559,11 @@ every new arch paid pre-`src/arch/`. The canonical reference is
 - **Logging.** `--log-format text|json` with `--log-level
   debug|info|warn|error`. JSON logs are one object per line; safe for
   Loki / Datadog ingest.
-- **Serve dashboard.** `--operator-ui auto|dashboard|plain`. `auto` uses an
+- **Serve dashboard.** One implementation for every family: `src/serve/screen.rs`
+  owns the loading row, the ready line and the live view, and
+  `operator_ui/activity.rs` reports each request. A family passes only its model
+  name and what it offers; it MUST NOT print to the terminal itself but logs
+  through `tracing`. `--operator-ui auto|dashboard|plain`. `auto` uses an
   alternate-screen live view only for interactive text stderr. Engine events
   enter a bounded `try_send` channel, never the inference critical path. Each
   request exposes family-local identity, slot, phase, cache/new-token split,

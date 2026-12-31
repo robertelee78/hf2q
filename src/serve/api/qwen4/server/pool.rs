@@ -8,7 +8,7 @@ use crate::serve::{
         qwen4::{worker, Job},
     },
     multi_model::{EngineConfig, LoadedHandle, LoadedPool},
-    qwen4_admission,
+    qwen4_admission, startup_progress,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -25,6 +25,17 @@ struct Owner {
     thread: JoinHandle<Result<()>>,
     glp: Option<Value>,
     glp_alpha: Option<f32>,
+}
+
+/// Tells the live screen when the worker panics.
+struct Fall;
+
+impl Drop for Fall {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            crate::serve::operator_ui::engine_unhealthy("Qwen4 worker stopped: internal error".into());
+        }
+    }
 }
 
 fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
@@ -198,14 +209,27 @@ impl Pool {
         let shutdown = service.shutdown.clone();
         let vocab = service.vocab.clone();
         let (queue, jobs) = mpsc::channel(config.queue_capacity);
-        let (send, recv) = sync_channel(1);
+        let (send, recv) = sync_channel(64);
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
+                let _fall = Fall;
+                let events = send.clone();
+                // A slow terminal never holds up the load.
+                let _progress = startup_progress::observe_load(move |event| {
+                    let _ = events.try_send(worker::Loading::Event(event));
+                });
                 let runtime = qwen4_admission::activate(files, &path, &config, budget)?;
                 worker::run(runtime, &vocab, jobs, send, shutdown)
             })?;
-        let Ok(worker::Loaded { peak, glp }) = recv.recv() else {
+        let loaded = loop {
+            match recv.recv() {
+                Ok(worker::Loading::Event(event)) => startup_progress::forward(event),
+                Ok(worker::Loading::Ready(loaded)) => break Some(loaded),
+                Err(_) => break None,
+            }
+        };
+        let Some(worker::Loaded { peak, glp }) = loaded else {
             join(thread)?;
             anyhow::bail!("Qwen4 worker closed during load");
         };
@@ -224,6 +248,7 @@ impl Pool {
             join(thread)?;
             return Err(error);
         }
+        crate::serve::operator_ui::engine_recovered();
         self.generation += 1;
         self.owner = Some(Owner {
             model: model.id.clone(),

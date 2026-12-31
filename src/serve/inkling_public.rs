@@ -75,9 +75,7 @@ pub(super) fn serve(
     inherited_listener: Option<std::net::TcpListener>,
     mut lifeline: Option<ChatParentLifeline>,
     mut progress: Option<ChatStartupProgress>,
-    mut startup_ui: Option<DirectStartupUi>,
-    mut log_capture: Option<operator_ui::StartupLogGuard>,
-    log_format: cli::LogFormat,
+    screen: screen::Screen,
 ) -> Result<()> {
     api::inkling::check_gate()?;
     let validate_authorities = || -> Result<()> {
@@ -147,8 +145,7 @@ pub(super) fn serve(
         }
     })?;
     let address = listener.local_addr()?;
-    let mut discovery_registration = None;
-    let mut operator_guard = None;
+    let mut serving = None;
     api::inkling::native::serve_public(
         args,
         state,
@@ -161,39 +158,18 @@ pub(super) fn serve(
         automatic_projector,
         &rt,
         listener,
-        |listener, model, slots, _context| {
+        |listener, model, slots, context, drafting| {
             validate_authorities()?;
             drop(progress.take());
             if let Some(lifeline) = lifeline.as_mut() {
                 lifeline.publish_ready(address.port())?;
             }
-            if discovery::is_supported() {
-                match rt.block_on(discovery::register_bound_listener(listener)) {
-                    Ok(registration) => discovery_registration = Some(registration),
-                    Err(error) => {
-                        tracing::warn!(%error, "LocalOnly discovery unavailable; HTTP serving continues")
-                    }
-                }
-            }
-            if let Some(ui) = startup_ui.as_mut() {
-                let _ = ui.listener_bound(&format!("http://{address}"), true);
-            }
-            drop(startup_ui.take());
-            if let Some(capture) = log_capture.as_mut() {
-                capture.finish()?;
-            }
-            operator_guard = operator_ui::start(
-                args.operator_ui,
-                matches!(log_format, cli::LogFormat::Text),
-                model.to_owned(),
-                "inkling2_loop".into(),
-                format!("http://{address}"),
-                super::speed_line::offer(false, None, slots),
-            )?;
-            if !args.quiet && matches!(log_format, cli::LogFormat::Text) {
-                eprintln!("Inkling {model}: listening on http://{address}");
-            }
-            tracing::info!(%address, "hf2q HTTP server listening");
+            let live = screen::Live {
+                model: model.to_owned(),
+                family: "inkling2_loop".into(),
+                offer: super::speed_line::offer(drafting, Some(context), slots),
+            };
+            serving = Some(rt.block_on(screen.listening(listener, live))?);
             Ok(())
         },
     )

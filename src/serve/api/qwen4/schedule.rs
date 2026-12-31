@@ -71,6 +71,8 @@ impl Schedule<'_, '_> {
                 Ok(Some(place)) => {
                     let mut turn = self.waiting.remove(i).turn;
                     turn.cached = place.cached;
+                    turn.ui.assign_slot(place.slot as u32);
+                    turn.ui.plan(place.cached);
                     self.active.push(Active { turn, place });
                 }
                 Err(error) => {
@@ -336,6 +338,7 @@ impl Schedule<'_, '_> {
         for ((i, kept), end) in order.into_iter().zip(kept).zip(ends).rev() {
             let Active { place, turn } = &mut self.active[i];
             place.cursor += kept.rows;
+            turn.show(place.cursor);
             // A copy may be as long as a draft, and longer once one held.
             let held = place.copied && grants[i] > 1 && kept.rows == grants[i];
             let most = if held { PROPOSALS } else { far };
@@ -419,5 +422,8 @@ pub(super) fn run(
     if shutdown.load(Acquire) {
         return Ok(());
     }
-    result.inspect_err(|error| tracing::error!("Qwen4 worker stopped: {error:#}"))
+    result.inspect_err(|error| {
+        tracing::error!("Qwen4 worker stopped: {error:#}");
+        crate::serve::operator_ui::engine_unhealthy(format!("Qwen4 worker stopped: {error:#}"));
+    })
 }

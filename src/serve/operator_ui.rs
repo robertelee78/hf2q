@@ -17,8 +17,11 @@ use tracing_subscriber::fmt::MakeWriter;
 
 use crate::cli::OperatorUiArg;
 
+pub(crate) mod activity;
 mod render;
-use render::{draw, enter_terminal, restore_terminal};
+mod waiting;
+pub(crate) use waiting::Waiting;
+use render::{draw, enter_terminal, restore_terminal, RESTORE};
 
 const EVENT_CAPACITY: usize = 256;
 const STARTUP_LOG_CAPACITY: usize = 256;
@@ -127,10 +130,13 @@ struct RequestKey {
 
 #[derive(Debug)]
 enum Event {
+    /// It goes on under another key.
+    LeftQueue {
+        key: RequestKey,
+    },
     Started {
         key: RequestKey,
         slot: Option<u32>,
-        mode: &'static str,
         prompt_tokens: usize,
         max_tokens: usize,
     },
@@ -184,7 +190,6 @@ enum Phase {
 struct RequestView {
     key: RequestKey,
     slot: Option<u32>,
-    mode: &'static str,
     phase: Phase,
     prompt_tokens: usize,
     max_tokens: usize,
@@ -520,6 +525,10 @@ fn resolve_activation(
                 stderr_tty,
                 "--operator-ui dashboard requires an interactive stderr terminal"
             );
+            anyhow::ensure!(
+                term != Some("dumb"),
+                "--operator-ui dashboard requires a terminal that can move the cursor (TERM is dumb)"
+            );
             Ok(true)
         }
     }
@@ -529,14 +538,12 @@ pub(crate) fn request_started(
     family: &'static str,
     id: u64,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) {
     let _ = publish(Event::Started {
         key: RequestKey { family, id },
         slot,
-        mode,
         prompt_tokens,
         max_tokens,
     });
@@ -546,23 +553,21 @@ pub(crate) fn track_request(
     family: &'static str,
     id: u64,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) -> Option<RequestLifecycle> {
     let publisher = EVENT_SINK.lock().ok()?.as_ref()?.clone();
-    Some(track_with(publisher, RequestKey { family, id }, slot, mode, prompt_tokens, max_tokens))
+    Some(track_with(publisher, RequestKey { family, id }, slot, prompt_tokens, max_tokens))
 }
 
 fn track_with(
     publisher: Arc<EventPublisher>,
     key: RequestKey,
     slot: Option<u32>,
-    mode: &'static str,
     prompt_tokens: usize,
     max_tokens: usize,
 ) -> RequestLifecycle {
-    publisher.publish(Event::Started { key, slot, mode, prompt_tokens, max_tokens });
+    publisher.publish(Event::Started { key, slot, prompt_tokens, max_tokens });
     RequestLifecycle { key, publisher }
 }
 
@@ -651,6 +656,32 @@ pub(crate) fn engine_unhealthy(reason: String) {
         failure.get_or_insert_with(|| reason.clone());
     }
     let _ = publish(Event::Unhealthy(reason));
+}
+
+/// A new worker took the place of one that failed.
+pub(crate) fn engine_recovered() {
+    if let Ok(mut failure) = ENGINE_FAILURE.lock() {
+        *failure = None;
+    }
+    let _ = publish(Event::Wake);
+}
+
+/// End the process at once, with the person's terminal as it was. Neither a
+/// lock nor a terminal that takes no output may hold this up.
+#[cfg(unix)]
+pub(crate) fn quit_at_once() -> ! {
+    if EVENT_SINK.try_lock().map_or(true, |sink| sink.is_some()) {
+        let restore = std::thread::spawn(|| {
+            // SAFETY: writes a constant to stderr.
+            unsafe { libc::write(2, RESTORE.as_ptr().cast(), RESTORE.len()) }
+        });
+        let started = Instant::now();
+        while !restore.is_finished() && started.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // SAFETY: only ends the process. What is on disk survives a kill.
+    unsafe { libc::_exit(130) }
 }
 
 /// Transition the dashboard from listener-bound startup to an HTTP-ready
@@ -743,14 +774,11 @@ fn render_loop(
             state.lifecycle.clone_from(&lifecycle);
             state.http_ready = lifecycle.http_ready;
         }
-        if state.unhealthy.is_none() {
-            let sticky = ENGINE_FAILURE
-                .lock()
-                .ok()
-                .and_then(|failure| failure.clone());
-            if let Some(reason) = sticky {
+        match ENGINE_FAILURE.lock().ok().and_then(|failure| failure.clone()) {
+            Some(reason) => {
                 apply_event(&mut state, Event::Unhealthy(reason));
             }
+            None => state.unhealthy = None,
         }
         let now = Instant::now();
         state.lifecycle.requests.retain(|_, request| {
@@ -764,10 +792,15 @@ fn render_loop(
 
 fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
     match event {
+        Event::LeftQueue { key } => {
+            if state.requests.get(&key).is_some_and(|request| request.finished_at.is_none()) {
+                state.requests.remove(&key);
+                state.totals.admitted -= 1;
+            }
+        }
         Event::Started {
             key,
             slot,
-            mode,
             prompt_tokens,
             max_tokens,
         } => {
@@ -784,7 +817,6 @@ fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
                 RequestView {
                     key,
                     slot,
-                    mode,
                     phase: Phase::Queued,
                     prompt_tokens,
                     max_tokens,

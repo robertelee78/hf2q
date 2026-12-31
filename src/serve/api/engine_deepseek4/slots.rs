@@ -96,6 +96,7 @@ impl Deepseek4PrefillState {
     ) -> Result<Self> {
         let scratch_guard = RequestScratchGuard::new();
         let request_started = Instant::now();
+        params.left_queue();
         let mut progress = RequestProgress::start(
             if stream {
                 "slot-stream-yielding-prefill"
@@ -131,6 +132,7 @@ impl Deepseek4PrefillState {
     ) -> Result<Self> {
         let scratch_guard = RequestScratchGuard::new();
         let request_started = Instant::now();
+        params.left_queue();
         let mut progress = RequestProgress::start(
             if stream {
                 "slot-stream-yielding-cached-prefill"
@@ -435,6 +437,7 @@ impl Deepseek4SlotState {
     ) -> Result<Self> {
         let scratch_guard = RequestScratchGuard::new();
         let request_started = Instant::now();
+        params.left_queue();
         let mut progress = RequestProgress::start(
             if stream { "slot-stream" } else { "slot-unary" },
             prompt_tokens.len(),

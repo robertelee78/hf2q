@@ -515,6 +515,7 @@ pub(in crate::serve::api) fn generate_stream(
     supervisor: &EngineSupervisor,
 ) -> SerialStreamResult {
     let scratch_guard = RequestScratchGuard::new();
+    params.left_queue();
     let mut progress = RequestProgress::start("stream", prompt_tokens.len(), params.max_tokens);
     progress.trace = params.omp_trace.clone();
     let run = (|| -> Result<()> {

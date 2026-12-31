@@ -34,6 +34,7 @@ pub(super) struct Turn {
     tx: mpsc::Sender<GenerationEvent>,
     terminal: mpsc::OwnedPermit<GenerationEvent>,
     metrics: Arc<ServerMetrics>,
+    pub ui: RequestActivity,
     start: Instant,
     timeout: u64,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -54,11 +55,10 @@ impl Job {
     pub(super) fn begin(self) -> Result<Turn> {
         // Reserve the terminal before starting any graph work. No blocking
         // send is allowed on this device thread, including after an error.
-        let terminal = self
-            .tx
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| anyhow::anyhow!("closed Qwen4 output before admission"))?;
+        let Ok(terminal) = self.tx.clone().try_reserve_owned() else {
+            self.ui.finish("cancelled");
+            anyhow::bail!("closed Qwen4 output before admission");
+        };
         Ok(Turn {
             id: self.id,
             cached: 0,
@@ -68,6 +68,7 @@ impl Job {
             tx: self.tx,
             terminal,
             metrics: self.metrics,
+            ui: self.ui,
             start: self.start,
             timeout: self.timeout,
             shutdown: self.shutdown,
@@ -126,6 +127,18 @@ impl Turn {
         Ok((id, done))
     }
 
+    /// After a window: how far the prompt or the answer is.
+    pub fn show(&self, cursor: usize) {
+        match self.decode {
+            Some(decode) => self.ui.decode(
+                self.decoder.generated.len(),
+                self.decoder.req.sampling.max_tokens,
+                decode.elapsed(),
+            ),
+            None => self.ui.prefill(cursor),
+        }
+    }
+
     /// Tokens that this answer may still have.
     pub fn left(&self) -> usize {
         self.decoder.req.sampling.max_tokens.saturating_sub(self.decoder.generated.len())
@@ -164,6 +177,12 @@ impl Turn {
     }
 
     pub fn end(mut self, done: Option<GenerationEvent>) {
+        self.ui.finish(match &done {
+            _ if self.tx.is_closed() => "cancelled",
+            Some(GenerationEvent::Done { .. }) => "complete",
+            None if self.cancelled() => "cancelled",
+            _ => "failed",
+        });
         // Before the client can send the next request.
         let req = &mut self.decoder.req;
         let from = req.prompt.len();

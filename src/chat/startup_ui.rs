@@ -60,7 +60,7 @@ pub(crate) struct DirectStartupPublisher {
 #[derive(Default)]
 struct DirectControl {
     announce: Option<Option<String>>,
-    finish: Option<Option<(String, bool)>>,
+    finish: bool,
 }
 
 impl DirectStartupPublisher {
@@ -101,19 +101,19 @@ impl DirectStartupUi {
                     let _ = receiver.recv_timeout(Duration::from_millis(100));
                     let (announce, finish) = {
                         let mut control = commands.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        (control.announce.take(), control.finish.take())
+                        (control.announce.take(), control.finish)
                     };
                     if let Some(target) = announce {
                         let _ = ui.announce_direct(target.as_deref());
                     }
                     for snapshot in inbox.pending(sequence) {
                         sequence = snapshot.sequence;
-                        let _ = ui.snapshot(snapshot);
-                    }
-                    if let Some(finish) = finish {
-                        if let Some((address, prepared)) = finish {
-                            let _ = ui.listener_bound(&address, prepared);
+                        // The log says why there are no images.
+                        if !matches!(snapshot.event, StartupEvent::TextOnlyFallback { .. }) {
+                            let _ = ui.snapshot(snapshot);
                         }
+                    }
+                    if finish {
                         drop(ui); // retries the complete clear before acknowledging
                         if output.enabled.load(Ordering::Acquire)
                             && !output.failed.load(Ordering::Acquire)
@@ -149,15 +149,11 @@ impl DirectStartupUi {
         self.publisher.event(event);
     }
 
-    pub(crate) fn listener_bound(&mut self, address: &str, model_prepared: bool) {
-        self.finish(Some((address.to_owned(), model_prepared)));
-    }
-
-    fn finish(&mut self, listener: Option<(String, bool)>) {
+    fn finish(&mut self) {
         if !self.terminal.enabled.load(Ordering::Acquire) {
             return;
         }
-        self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish = Some(listener);
+        self.control.lock().unwrap_or_else(std::sync::PoisonError::into_inner).finish = true;
         let _ = self.publisher.wake.try_send(());
         let _ = self.finished.recv_timeout(Duration::from_millis(150));
         // Revoke also on timeout. The writer rechecks under its short I/O gate;
@@ -168,7 +164,7 @@ impl DirectStartupUi {
 
 impl Drop for DirectStartupUi {
     fn drop(&mut self) {
-        self.finish(None);
+        self.finish();
     }
 }
 
@@ -535,12 +531,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 self.last_download_line_at = None;
                 self.last_download_line_state = None;
             }
-            let status = self.activity_status(Instant::now());
-            if status.is_empty() {
-                writeln!(self.output, "{}", event.render())?;
-            } else {
-                writeln!(self.output, "{} ({})", event.render(), status.join("; "))?;
-            }
+            writeln!(self.output, "{}", event.render())?;
             self.output.flush()?;
             return Ok(());
         };
@@ -725,39 +716,18 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     ),
                 );
             }
-            StartupEvent::TextLoad {
-                quant,
-                bytes,
-                filename,
-            } => {
-                history(
-                    bar,
-                    format!(
-                        "loading {} `{}` • {}",
-                        clean(&quant), clean(&filename), human_bytes(bytes)
-                    ),
-                    HistoryKind::Found,
-                    self.use_color,
-                );
-                reset_spinner(bar, self.use_color, self.current_phase.clone());
+            StartupEvent::TextLoad { bytes, filename, .. } => {
+                let loading = format!("Loading `{}` • {}", clean(&filename), human_bytes(bytes));
+                reset_spinner(bar, self.use_color, loading);
             }
-            StartupEvent::TextReady { elapsed_ms } => {
-                history(
-                    bar,
-                    format!(
-                        "text model loaded and warmed in {}",
-                        format_duration(Duration::from_millis(elapsed_ms))
-                    ),
-                    HistoryKind::Success,
-                    self.use_color,
-                );
-                reset_spinner(bar, self.use_color, "Finishing server startup");
+            StartupEvent::TextReady { .. } => {
+                reset_spinner(bar, self.use_color, "Starting the server");
             }
             StartupEvent::ProjectorLoad { bytes, filename } => reset_spinner(
                 bar,
                 self.use_color,
                 format!(
-                    "Loading multimodal projector `{}` • {}",
+                    "Loading image projector `{}` • {}",
                     clean(&filename),
                     human_bytes(bytes)
                 ),
@@ -766,14 +736,14 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 history(
                     bar,
                     format!(
-                        "multimodal projector loaded and warmed in {} • pictures use up to {}",
+                        "image projector loaded in {} • pictures use up to {}",
                         format_duration(Duration::from_millis(elapsed_ms)),
                         human_bytes(picture_bytes)
                     ),
                     HistoryKind::Success,
                     self.use_color,
                 );
-                reset_spinner(bar, self.use_color, "Finishing server startup");
+                reset_spinner(bar, self.use_color, "Starting the server");
             }
             StartupEvent::TextOnlyFallback { reason } => {
                 history(
@@ -782,7 +752,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     HistoryKind::Warning,
                     self.use_color,
                 );
-                reset_spinner(bar, self.use_color, "Finishing text-only server startup");
+                reset_spinner(bar, self.use_color, "Starting the server");
             }
         }
         self.update_live_row(Instant::now());
@@ -835,13 +805,13 @@ impl<'a, W: Write> StartupUi<'a, W> {
         let mut known: Vec<String> = self.file_check_eta().into_iter().collect();
         if self.timing_known {
             known.push(format!(
-                "stage elapsed {}",
+                "this step {}",
                 format_duration(now.duration_since(self.stage_started))
             ));
         }
         if let Some(last) = self.last_real_update {
             known.push(format!(
-                "last real update {} ago",
+                "last progress {} ago",
                 format_duration(now.duration_since(last))
             ));
         }
@@ -880,11 +850,14 @@ impl<'a, W: Write> StartupUi<'a, W> {
             ));
             return;
         };
-        let age = self
+        // Only worth a word when a stage seems to hang.
+        let quiet = self
             .last_real_update
-            .map(|last| format!("last real {}s", now.saturating_duration_since(last).as_secs()));
+            .map(|last| now.saturating_duration_since(last).as_secs())
+            .filter(|seconds| *seconds >= 30)
+            .map(|seconds| format!("no progress for {seconds}s"));
         let stage = self.timing_known.then(|| {
-            format!("stage {}s", now.saturating_duration_since(self.stage_started).as_secs())
+            format!("{}s", now.saturating_duration_since(self.stage_started).as_secs())
         });
         let (work, eta, detail) = match event {
             StartupEvent::LoadProgress { stage, completed_tensors, total_tensors } => (
@@ -893,7 +866,7 @@ impl<'a, W: Write> StartupUi<'a, W> {
                     _ => format!("{completed_tensors}/{total}"),
                 }),
                 self.file_check_eta(),
-                stage.compact_label().into(),
+                capital(stage.label()),
             ),
             StartupEvent::HostedDownloadProgress { completed_bytes, total_bytes, estimate, .. } => (
                 Some(format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes))),
@@ -918,13 +891,13 @@ impl<'a, W: Write> StartupUi<'a, W> {
                 } else { None };
                 (Some(format!("{}/{}", human_bytes(*completed_bytes), human_bytes(*total_bytes))), eta, self.current_phase.clone())
             }
-            _ => (None, None, self.current_phase.clone()),
+            _ => (None, None, capital(&self.current_phase)),
         };
         bar.set_style(spinner_style(self.use_color));
         // Essential evidence precedes the only truncatable field. This stays
         // visible at 80 columns even when the stage description is long.
-        let known: Vec<String> = [age, stage, work, eta].into_iter().flatten().collect();
-        bar.set_prefix(known.join(" | "));
+        let known: Vec<String> = [stage, work, eta, quiet].into_iter().flatten().collect();
+        bar.set_prefix(known.join(" · "));
         bar.set_message(detail);
     }
 
@@ -986,46 +959,11 @@ impl<'a, W: Write> StartupUi<'a, W> {
         self.output.flush()?;
         Ok(())
     }
+}
 
-    /// Finish direct-serve preparation without claiming HTTP health.
-    ///
-    /// Owned chat calls `ready` only after its parent has performed the HTTP
-    /// health check. Direct serve has merely retained and bound the listener
-    /// at this point; `axum::serve` has not begun polling yet.
-    pub(crate) fn listener_bound(&mut self, address: &str, model_prepared: bool) -> Result<()> {
-        if let Some(bar) = self.bar.take() {
-            bar.finish_and_clear();
-            let detail = if model_prepared {
-                format!(
-                    "• model prepared in {} • starting HTTP service",
-                    format_duration(self.started.elapsed())
-                )
-            } else {
-                "• starting HTTP service • no model preloaded".to_owned()
-            };
-            writeln!(
-                self.output,
-                "{}  {}  {}",
-                styled("✓ listener bound", BrandStyle::Success, self.use_color),
-                clean(address),
-                styled(&detail, BrandStyle::Dim, self.use_color)
-            )?;
-        } else if model_prepared {
-            writeln!(
-                self.output,
-                "listen: model prepared; listener bound at {}; starting HTTP service",
-                clean(address)
-            )?;
-        } else {
-            writeln!(
-                self.output,
-                "listen: listener bound at {}; starting HTTP service; no model preloaded",
-                clean(address)
-            )?;
-        }
-        self.output.flush()?;
-        Ok(())
-    }
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
 }
 
 impl<W: Write> Drop for StartupUi<'_, W> {

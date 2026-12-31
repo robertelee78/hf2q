@@ -268,7 +268,7 @@ impl Deepseek41LoadedModel {
             tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{lowered}");
         }
         if let Some(reason) = &prepared.images_off {
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Text only: {reason}");
+            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Images: off; {reason}");
         }
         if prepared.routes.execution.value == Execution::Served
             && !matches!(device.name().as_str(), "Apple M5 Ultra" | "Apple M5 Max")
@@ -280,7 +280,7 @@ impl Deepseek41LoadedModel {
         {
             tracing::info!(
                 target: crate::inference::models::route_default::AUDIT_TARGET,
-                "this file's own chat template differs from the official one; hf2q uses its native V4.1 encoding"
+                "This file's own chat template differs from the official one; hf2q uses its native V4.1 encoding"
             );
         }
         let kv = plan.shared_kv.context("missing Flash-1017 shared KV plan")?;
