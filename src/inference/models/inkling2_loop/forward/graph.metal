@@ -656,6 +656,7 @@ kernel void inkling_graph_writer(
 struct InkDose {
     float alpha, norm; // squared length of the direction
     uint project;      // remove the component, or else add the direction
+    uint keep_norm;    // then give the row its old length back
     uint writer;       // steer the convolution before the residual is added
 };
 struct InkSteer { InkRows rows; InkDose dose; };
@@ -666,6 +667,22 @@ inline void ig_steer(constant InkDose &s, device const float *direction, thread 
     float dot = 0;
     for (uint i = 0; i < 9; ++i) dot += y[i] * direction[i * 256 + tid];
     const float scale = s.project ? -s.alpha * ig_group<false>(dot, t, tid) / s.norm : s.alpha;
+    if (s.keep_norm && scale != 0.0f) {
+        float ratio = 1.0f, before = 0, after = 0;
+        for (uint i = 0; i < 9; ++i) {
+            const float v = y[i] + scale * direction[i * 256 + tid];
+            before += y[i] * y[i];
+            after += v * v;
+        }
+        before = ig_group<false>(before, t, tid);
+        after = ig_group<false>(after, t, tid);
+        // A length of 1e-6 or less has no direction worth keeping, and one whose
+        // square is beyond F32 is not known.
+        const bool finite = all((as_type<uint2>(float2(before, after)) & 0x7f800000u) != 0x7f800000u);
+        if (finite && before > 1e-12f && after > 1e-12f) ratio = sqrt(before) / sqrt(after);
+        for (uint i = 0; i < 9; ++i) y[i] = ig_b((y[i] + scale * direction[i * 256 + tid]) * ratio);
+        return;
+    }
     for (uint i = 0; i < 9; ++i) y[i] = ig_b(y[i] + scale * direction[i * 256 + tid]);
 }
 

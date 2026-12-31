@@ -132,7 +132,7 @@ impl Encode<'_, '_> {
 
     /// Whether one kernel can expand this layer's updates and steer them.
     /// The others take the separate steps, with the same bits. Directions over
-    /// the four streams have no such kernel.
+    /// the four streams and files that keep the length have no such kernel.
     pub(super) fn joins_steering(
         &self,
         layer: usize,
@@ -140,7 +140,7 @@ impl Encode<'_, '_> {
         state: &MlxBuffer,
     ) -> bool {
         matches!(glp, Some(Hook::Standard(bound))
-            if bound.rank(layer as u32) == Some(1) && !bound.is_identity(layer as u32) && !bound.joined())
+            if bound.rank(layer as u32) == Some(1) && !bound.is_identity(layer as u32) && !bound.joined() && !bound.keep_norm())
             && self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
             && state.dtype() == DType::F32
@@ -346,6 +346,7 @@ impl Encode<'_, '_> {
                 self.registry,
                 activation,
                 direction,
+                bound.mode(),
                 bound.alpha,
                 rows,
                 4,

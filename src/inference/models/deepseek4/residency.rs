@@ -6,7 +6,7 @@
 mod compact;
 mod restored;
 pub(super) use restored::for_rows;
-pub(crate) use restored::WORKSPACE as RESTORED_WORKSPACE;
+pub(crate) use restored::{output_stays_packed, WORKSPACE as RESTORED_WORKSPACE};
 
 use std::collections::HashMap;
 
@@ -158,12 +158,14 @@ impl Deepseek4Weights {
     }
 
     /// `stored_dense` keeps quantized projections as the file holds them, for
-    /// hosts without room for their expanded copies.
+    /// hosts without room for their expanded copies. `restores` says that the
+    /// caller goes on to [`Self::restored`], so grouped ones may stay as well.
     pub(super) fn load_flash1017(
         gguf: GgufFile,
         cfg: &Deepseek4Config,
         device: MlxDevice,
         stored_dense: bool,
+        restores: bool,
     ) -> Result<(Self, GgufFile), WeightResidencyError> {
         if !matches!(cfg.variant, super::Deepseek4Variant::V41Flash1017(_))
             || !gguf.is_tensor_excluded(super::engram::reader::ENGRAM_TABLE_NAME)
@@ -179,6 +181,13 @@ impl Deepseek4Weights {
                 continue;
             };
             if gguf.is_tensor_excluded(&spec.name) || !replaced(&spec, info, stored_dense) {
+                continue;
+            }
+            let packed = restores
+                && output_stays_packed(&gguf, &spec.name).map_err(|source| {
+                    WeightResidencyError::Load { name: spec.name.clone(), source }
+                })?;
+            if packed {
                 continue;
             }
             let layout = served_type(&spec).expect("a replaced matrix has a layout");

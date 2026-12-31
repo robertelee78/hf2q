@@ -59,10 +59,7 @@ pub(super) fn published_use(bytes: &[u8]) -> Option<String> {
     let Some(file) = published(bytes) else {
         return read_standard(bytes, None).ok().map(|_| "direction.N steers layer pass N-1, passes counted from 0".into());
     };
-    let mode = match file.mode {
-        Add => "add",
-        Project => "project",
-    };
+    let mode = file.mode.as_str();
     Some(format!("mode {mode}, alpha {}, hook {}; the file itself does not say", file.dose, file.hook_point.as_str()))
 }
 
@@ -119,7 +116,7 @@ pub(super) fn read_standard(bytes: &[u8], dose: Option<f32>) -> Result<(GlpVecto
     let vector = GlpVector {
         mode: match file.mode {
             Mode::Add => Add,
-            Mode::Project => Project,
+            Mode::Project => Project.keeping_norm(file.keep_norm),
         },
         hook_point,
         // The envelope check wants the site of the capture and of the steering to be equal, but the

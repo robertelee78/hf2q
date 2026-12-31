@@ -7,6 +7,7 @@ mod packed;
 mod sweep;
 mod tails;
 mod verify;
+pub(super) use packed::span;
 
 use super::super::cache::flash1017::PendingAppend;
 use super::super::residency::for_rows;
@@ -83,6 +84,7 @@ impl<'a> Encode<'a, '_> {
     }
 
     fn select_lane(&mut self, lane: &Lane<'_>, phases: &'a [Option<Rotary>; MAX_SLOTS]) {
+        self.joint = false;
         self.floor = None;
         self.start = lane.start;
         self.rows = lane.tokens.len();
@@ -274,6 +276,28 @@ impl Flash1017 {
         logits
     }
 
+    /// Whether this Mac's kernels and all matrices take [`JOINT_ROWS`].
+    fn joins_rows(&self) -> bool {
+        *self.joins_rows.get_or_init(|| {
+            let tuned = self.served.is_some() && mlx_native::tuned_m5(&self.ctx.device().name());
+            tuned && (0..self.cfg.layer_plans.len()).all(|layer| {
+                let packed = ["attn_q_a", "attn_kv", "attn_q_b", "attn_output_a", "attn_output_b"]
+                    .iter()
+                    .chain(&["ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"])
+                    .all(|name| self.weights.decode_weights(&format!("blk.{layer}.{name}.weight")).is_some());
+                let engram = format!("blk.{layer}.engram_kv.weight");
+                packed
+                    && ["gate", "up", "down"].iter().all(|op| {
+                        self.weights
+                            .raw_matrix_ref(&format!("blk.{layer}.ffn_{op}_exps.weight"))
+                            .is_ok_and(|w| w.ggml_type == mlx_native::GgmlType::MXFP4)
+                    })
+                    && (self.weights.raw_matrix_ref(&engram).is_err()
+                        || self.weights.decode_weights(&engram).is_some())
+            })
+        })
+    }
+
     /// Trade places with the slot that the single-slot route works on.
     fn swap_slot(&mut self, slot: usize) -> Result<()> {
         if slot > 0 {
@@ -420,6 +444,7 @@ impl Flash1017 {
                 scratch.carry_over()?;
             }
         }
+        let most = if project && count > 1 && self.joins_rows() { JOINT_ROWS } else { WRITING_ROWS };
         let grouped = total >= ced::MIN_SPAN && self.grouped_encode_enabled();
         let retain = grouped;
         let cfg = &self.cfg;
@@ -454,14 +479,14 @@ impl Flash1017 {
         let mut offset = 0;
         if independent_tails
             && count >= 3
-            && total > packed::SHORT_ROWS
+            && total > most
             && order.iter().flatten().all(|r| matches!(r.3, Intent::All))
         {
             let mut widths = [0; MAX_SLOTS];
             for (i, request) in order.iter().flatten().enumerate() {
                 widths[i] = request.1.len();
             }
-            front = tails::first_lane(&widths[..count]);
+            front = tails::first_lane(&widths[..count], most);
             if front != 0 {
                 offset = extra.engram.output_len(widths[front])?;
             }
@@ -650,6 +675,7 @@ impl Flash1017 {
             let mut graph = Encode {
                 session: &mut session,
                 split_router: whole,
+                joint: false,
                 registry,
                 device,
                 cfg,
@@ -765,6 +791,7 @@ impl Flash1017 {
                     &mut states,
                     &mut bindings,
                     width,
+                    most,
                     prefetch.context("missing verification gather")?,
                     &mut prefix,
                     &mut scratch,
@@ -987,7 +1014,10 @@ impl Flash1017 {
         } else {
             // Drain the original layer-zero command even if the second
             // submission or its tail failed. No append can settle before both.
-            let body = finish_layers(session, prefix);
+            let writing = lanes
+                .iter()
+                .all(|lane| lane.step == Step::All && lane.tokens.len() <= WRITING_ROWS);
+            let body = finish_layers(session, prefix, writing);
             drain_prefix(first)?;
             body?;
             encoded?;

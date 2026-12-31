@@ -222,6 +222,8 @@ pub struct EngramReader {
     handles: Box<[Option<JoinHandle<Result<()>>>]>,
     lanes: Box<[Lane]>,
     pending: bool,
+    /// A read that goes on between two steps (see `EngramPrefetch::park`).
+    parked: Option<Job>,
     cancellation: Arc<Cancellation>,
     selected_rows: usize,
 }
@@ -363,6 +365,7 @@ impl EngramReader {
                 .into_boxed_slice(),
             lanes: (0..config.workers).map(|_| Lane::default()).collect(),
             pending: false,
+            parked: None,
             cancellation: Arc::new(Cancellation {
                 cancelled: AtomicBool::new(false),
             }),
@@ -371,8 +374,10 @@ impl EngramReader {
     }
 
     /// Call once the model is in memory: what is left then decides how much.
-    pub(in crate::inference::models::deepseek4) fn fill(&self) -> Result<()> {
-        self.file.fill()
+    /// `first` rows are those of the table that the GPU waits for.
+    pub(in crate::inference::models::deepseek4) fn fill(&self, first: u64) -> Result<()> {
+        let bytes = (self.source_range.end - self.source_range.start) / self.decoder.row_count();
+        self.file.fill(self.source_range.start + first * bytes)
     }
 
     pub fn config(&self) -> EngramReaderConfig {
@@ -473,9 +478,13 @@ impl EngramReader {
         seed: usize,
         lead: bool,
     ) -> Result<EngramPrefetch<'_>> {
-        // Handles can remain only if a caller deliberately forgot its guard.
+        // Handles remain after `park`, or if a caller forgot its guard.
         // Reclaim those before touching any staging or starting another job.
         self.selected_rows = 0;
+        if self.parked.take().is_some() {
+            // A few rows: let the readers end, so that they stay ready.
+            let _ = self.join_jobs(false);
+        }
         if self.pending {
             self.cancel_jobs()?;
         }
@@ -623,9 +632,30 @@ impl EngramReader {
         }
         Ok(EngramPrefetch {
             reader: Some(self),
-            rows: rows.len(),
-            ready: seed + reused,
-            bands,
+            job: Job {
+                rows: rows.len(),
+                ready: seed + reused,
+                bands,
+            },
+        })
+    }
+
+    /// Whether a parked read is for exactly these rows.
+    pub(in crate::inference::models::deepseek4) fn resumes(&self, rows: &[u64]) -> bool {
+        self.parked.as_ref().is_some_and(|job| job.rows == rows.len())
+            && self.selection[..rows.len()]
+                .iter()
+                .all(|item| rows[item.output_index] == item.row)
+    }
+
+    pub(in crate::inference::models::deepseek4) fn resume(&mut self) -> Result<EngramPrefetch<'_>> {
+        let job = self
+            .parked
+            .take()
+            .ok_or(EngramReadError::InvalidConfig("no read to resume"))?;
+        Ok(EngramPrefetch {
+            reader: Some(self),
+            job,
         })
     }
 
@@ -725,6 +755,11 @@ impl Drop for EngramReader {
 #[must_use = "dropping the prefetch cancels and joins its readers"]
 pub struct EngramPrefetch<'a> {
     reader: Option<&'a mut EngramReader>,
+    job: Job,
+}
+
+#[derive(Clone, Copy)]
+struct Job {
     rows: usize,
     ready: usize,
     bands: Bands,
@@ -735,7 +770,7 @@ impl<'a> EngramPrefetch<'a> {
         self.reader
             .take()
             .expect("owned prefetch reader")
-            .finish(self.rows, self.ready, self.bands)
+            .finish(self.job.rows, self.job.ready, self.job.bands)
     }
 
     /// Wait only for the first table's rows, the first `columns` of every
@@ -747,12 +782,12 @@ impl<'a> EngramPrefetch<'a> {
         per_token: usize,
     ) -> Result<&[bf16]> {
         let reader = self.reader.as_mut().expect("owned prefetch reader");
-        let wanted = reader.selection[self.ready..self.rows]
+        let wanted = reader.selection[self.job.ready..self.job.rows]
             .iter()
             .rposition(|item| item.output_index % per_token < columns)
-            .map_or(0, |last| self.ready + last + 1);
-        let mut index = self.ready;
-        debug_assert_eq!(self.bands.step, self.bands.capacity);
+            .map_or(0, |last| self.job.ready + last + 1);
+        let mut index = self.job.ready;
+        debug_assert_eq!(self.job.bands.step, self.job.bands.capacity);
         for worker in 0..reader.workers.len() {
             if index >= wanted {
                 break;
@@ -761,9 +796,9 @@ impl<'a> EngramPrefetch<'a> {
                 let _ = reader.cancel_jobs();
                 return Err(error);
             }
-            reader.scatter(worker, 0..self.bands.capacity, self.rows, &mut index);
+            reader.scatter(worker, 0..self.job.bands.capacity, self.job.rows, &mut index);
         }
-        Ok(&reader.output[..self.rows * reader.decoder.width()])
+        Ok(&reader.output[..self.job.rows * reader.decoder.width()])
     }
 
     /// The first upload must own its bytes before the same staging can
@@ -774,8 +809,16 @@ impl<'a> EngramPrefetch<'a> {
         consume: impl FnOnce(&[bf16]) -> anyhow::Result<T>,
     ) -> anyhow::Result<(T, Self)> {
         let reader = self.reader.take().expect("owned prefetch reader");
-        let value = consume(reader.finish(self.rows, self.ready, self.bands)?)?;
+        let value = consume(reader.finish(self.job.rows, self.job.ready, self.job.bands)?)?;
         Ok((value, reader.prefetch(next)?))
+    }
+
+    /// Let the read go on without a borrow. The next step resumes it if it
+    /// needs the same rows; any other read waits for its end first.
+    pub(in crate::inference::models::deepseek4) fn park(mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.parked = Some(self.job);
+        }
     }
 
     pub fn cancel(mut self) -> Result<()> {

@@ -5,6 +5,7 @@
 //! instead. New pages are still read: there a page fault is slower.
 use super::*;
 use std::sync::atomic::AtomicU64;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const PAGE: u64 = 16384;
@@ -18,6 +19,15 @@ pub(in crate::inference::models::deepseek4) struct Seen {
     start: u64,
     /// One bit per page that was read through the file cache.
     pages: Box<[AtomicU64]>,
+    /// One bit per page that was read through the map. The first such read of
+    /// a page is a page fault, also when the page is in memory.
+    touched: Box<[AtomicU64]>,
+    /// Set if memory has no room for both tables: where the second begins, and
+    /// the same file, opened to read without leaving pages in the file cache.
+    /// macOS drops the oldest pages first. In a long prompt the rows of the
+    /// second table, most of them needed once, would drive out the first
+    /// table, and then every written token waits for storage.
+    second: OnceLock<(u64, File)>,
     /// Reads go through the file cache; memory is not short.
     kept: AtomicBool,
     since: Instant,
@@ -39,11 +49,14 @@ impl Seen {
         };
         map.advise(memmap2::Advice::Random)?;
         let words = len.div_ceil(PAGE).div_ceil(64);
+        let none = || (0..words).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
             file,
             map,
             start,
-            pages: (0..words).map(|_| AtomicU64::new(0)).collect(),
+            pages: none(),
+            touched: none(),
+            second: OnceLock::new(),
             kept: AtomicBool::new(kept),
             since: Instant::now(),
             used: AtomicU64::new(0),
@@ -77,17 +90,41 @@ impl Seen {
     /// first of the two tables comes first, the one that the GPU waits for.
     /// macOS takes the pages back when a program needs the memory.
     #[cfg(target_os = "macos")]
-    pub(super) fn fill(self: &Arc<Self>) -> Result<()> {
+    pub(super) fn fill(self: &Arc<Self>, second: u64) -> Result<()> {
         let room = crate::core::hardware::file_cache_room() as usize;
+        let first = second.saturating_sub(self.start) as usize;
+        // Without room for the first table alone, neither is preferred.
+        let split = (first..self.map.len()).contains(&room);
+        let until = if split { first } else { self.map.len() };
         let seen = Arc::downgrade(self);
         thread::Builder::new().spawn(move || {
             const PART: usize = 8 << 20;
             let page = PAGE as usize;
             let mut part = vec![0; PART];
+            // Give back what earlier runs left of the second table.
+            if split {
+                let Some(seen) = seen.upgrade() else { return };
+                if !seen.kept.load(Ordering::Relaxed) {
+                    return;
+                }
+                match uncached(&seen.file) {
+                    Ok(file) => drop(seen.second.set((second, file))),
+                    Err(error) => {
+                        tracing::warn!(%error, "Engram table stays on storage");
+                        return;
+                    }
+                }
+            }
+            for from in (until..).step_by(STEP * page).take_while(|_| split) {
+                let Some(seen) = seen.upgrade() else { return };
+                if !seen.kept.load(Ordering::Relaxed) || !seen.drop_cached(from) {
+                    break;
+                }
+            }
             for first in (0..).step_by(STEP) {
                 let Some(seen) = seen.upgrade() else { return };
                 let from = first * page;
-                let end = (from + STEP * page).min(seen.map.len());
+                let end = (from + STEP * page).min(until);
                 if from >= end || end > room || !seen.kept.load(Ordering::Relaxed) {
                     tracing::debug!(bytes = from, "Engram table kept in memory");
                     return;
@@ -95,7 +132,9 @@ impl Seen {
                 let Some(mut found) = seen.resident(first) else {
                     return;
                 };
-                if found.iter().any(|found| found & 1 == 0) {
+                found.truncate((end - from).div_ceil(page));
+                // Pages in memory are read again: that makes them the newest.
+                if split || found.iter().any(|found| found & 1 == 0) {
                     if crate::core::hardware::memory_is_short() {
                         return;
                     }
@@ -122,7 +161,7 @@ impl Seen {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn fill(self: &Arc<Self>) -> Result<()> {
+    pub(super) fn fill(self: &Arc<Self>, _second: u64) -> Result<()> {
         Ok(())
     }
 
@@ -146,7 +185,15 @@ impl Seen {
 
     #[cfg(target_os = "macos")]
     fn mark(&self, first: usize, found: &[u8]) {
+        // A touch would bring dropped pages of the second table back.
+        let passing = |page: usize| {
+            let second = self.second.get().map_or(u64::MAX, |second| second.0);
+            self.start + (page as u64 + 1) * PAGE > second
+        };
         for (i, bits) in found.chunks(64).enumerate() {
+            if passing(first + i * 64 + bits.len() - 1) {
+                return;
+            }
             let mut word = 0;
             for (bit, _) in bits
                 .iter()
@@ -158,7 +205,28 @@ impl Seen {
                 std::hint::black_box(self.map[(first + i * 64 + bit) * PAGE as usize]);
             }
             self.pages[first / 64 + i].fetch_or(word, Ordering::Relaxed);
+            self.touched[first / 64 + i].fetch_or(word, Ordering::Relaxed);
         }
+    }
+
+    /// Take `STEP` pages from byte `from` on out of the file cache. False at
+    /// the end of the table.
+    #[cfg(target_os = "macos")]
+    fn drop_cached(&self, from: usize) -> bool {
+        let from = from.next_multiple_of(PAGE as usize);
+        let Some(len) = self.map.len().checked_sub(from).filter(|len| *len > 0) else {
+            return false;
+        };
+        // SAFETY: the range lies in the map. Its pages are clean: the map and
+        // the file are read-only, so this loses no data.
+        let at = unsafe { self.map.as_ptr().add(from) }.cast_mut().cast();
+        unsafe { libc::msync(at, len.min(STEP * PAGE as usize), libc::MS_INVALIDATE) == 0 }
+    }
+
+    /// The row lies in the table that does not stay in memory.
+    fn passing(&self, offset: u64) -> Option<&File> {
+        let (second, file) = self.second.get()?;
+        (offset >= *second).then_some(file)
     }
 
     /// Rows are read for a prompt or an answer.
@@ -179,25 +247,33 @@ impl Seen {
     pub(super) fn apply(&self, policy: EngramIoPolicy) -> Result<()> {
         let kept = apply_policy(&self.file, policy)?;
         if self.kept.swap(kept, Ordering::Relaxed) && !kept {
-            for word in &self.pages {
+            for word in self.pages.iter().chain(&self.touched) {
                 word.store(0, Ordering::Relaxed);
             }
         }
         Ok(())
     }
 
-    /// `read` copies these bytes from memory.
+    /// `read` copies these bytes from memory, as a rule without a page fault,
+    /// so that the thread that writes the answer may do it. (macOS may have
+    /// taken a page back since; then the copy waits for storage.)
     pub(super) fn holds(&self, bytes: Range<u64>) -> bool {
         let pages = bytes.start.wrapping_sub(self.start) / PAGE
             ..=(bytes.end - 1).wrapping_sub(self.start) / PAGE;
         self.kept.load(Ordering::Relaxed)
+            && self.passing(bytes.start).is_none()
             && pages.into_iter().all(|page| {
-                let word = self.pages.get(page as usize / 64);
-                word.is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+                [&self.pages, &self.touched].iter().all(|bits| {
+                    let word = bits.get(page as usize / 64);
+                    word.is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0)
+                })
             })
     }
 
     pub(super) fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        if let Some(file) = self.passing(offset) {
+            return file.read_exact_at(bytes, offset);
+        }
         let from = offset.wrapping_sub(self.start) as usize;
         let mapped = from
             .checked_add(bytes.len())
@@ -213,6 +289,12 @@ impl Seen {
             word.load(Ordering::Relaxed) & mask != 0
         }) {
             bytes.copy_from_slice(mapped);
+            for page in pages {
+                let (word, mask) = (&self.touched[page / 64], 1u64 << (page % 64));
+                if word.load(Ordering::Relaxed) & mask == 0 {
+                    word.fetch_or(mask, Ordering::Relaxed);
+                }
+            }
             return Ok(());
         }
         self.file.read_exact_at(bytes, offset)?;
@@ -222,4 +304,35 @@ impl Seen {
         }
         Ok(())
     }
+}
+
+/// The same file once more, for reads that leave nothing in the file cache. A
+/// cloned descriptor would share that setting with the first.
+#[cfg(target_os = "macos")]
+fn uncached(file: &File) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes, with a final zero.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+    // Never waits, whatever now has this name; the comparison below decides.
+    let again = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(&path[..len]))?;
+    let (a, b) = (file.metadata()?, again.metadata()?);
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(io::Error::other(
+            "the model file was replaced while loading",
+        ));
+    }
+    // SAFETY: a plain flag of a descriptor that this function owns.
+    if unsafe { libc::fcntl(again.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(again)
 }

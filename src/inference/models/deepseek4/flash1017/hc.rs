@@ -123,7 +123,7 @@ impl Encode<'_, '_> {
         let prefix = format!("blk.{layer}.hc_{sub}");
         let decode = self.served.is_some()
             && matches!(self.shape, DeepSeek41Shape::Main)
-            && self.rows <= 6
+            && self.short()
             && self.floor.is_none();
         let norm_name = format!("blk.{layer}.{sub}_norm.weight");
         let mut decoded = None;

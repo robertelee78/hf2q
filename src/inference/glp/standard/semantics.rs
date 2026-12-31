@@ -271,6 +271,9 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         Some("concat") => Some(Stream::Concat),
         Some(value) => return fail(format!("unrecognized glp.stream_convention {value:?}")),
     };
+    // The format gives a length back to projected tokens only.
+    let keep_norm = super::support::keeps_norm(metadata).map_err(Error::Conformance)?
+        && mode == Mode::Project;
     let layer_biases = coordinate_values(metadata, "glp.layer_biases", rank)?;
     let orientation_margins = coordinate_values(metadata, "glp.orientation_margin", rank)?;
     if metadata.contains_key("glp.layer_biases") && mode != Mode::Project {
@@ -515,6 +518,7 @@ pub(super) fn decode(bytes: &[u8], wire: Wire) -> Result<StandardGlp, Error> {
         dir_scales,
         layer_scales,
         clamp,
+        keep_norm,
         stream_convention,
         layer_biases,
         orientation_margins,

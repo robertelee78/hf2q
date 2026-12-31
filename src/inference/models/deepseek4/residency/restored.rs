@@ -19,6 +19,9 @@ const MATRICES: [(&str, usize); 7] = [
     ("ffn_up_shexp", 5120 * 2304 * 2),
     ("ffn_down_shexp", 2 * 5120 * 2304 * 2),
 ];
+/// The grouped projection. The Q5_K row kernel reads it as stored; every other
+/// width needs its values in the workspace, at place 0.
+const GROUPED: &str = "attn_output_a";
 /// Rows read to tell a requantized matrix from a fine-tuned one.
 const SAMPLE: usize = 64;
 
@@ -34,9 +37,10 @@ pub(in super::super) fn for_rows<'a>(
 }
 
 impl Deepseek4Weights {
-    /// The same weights, with the restorable matrices in the workspace.
+    /// The same weights, with the restorable matrices in the workspace. A
+    /// grouped projection that stayed packed gets its place there in both.
     pub(in super::super) fn restored(
-        &self,
+        &mut self,
         gguf: &GgufFile,
         layers: usize,
     ) -> Result<Option<Self>, WeightResidencyError> {
@@ -48,6 +52,19 @@ impl Deepseek4Weights {
             ._device
             .alloc_buffer(WORKSPACE, DType::BF16, vec![WORKSPACE / 2])
             .map_err(failed("restored matrices"))?;
+        for layer in 0..layers {
+            let name = format!("blk.{layer}.{GROUPED}.weight");
+            if let Some(t) = self.tensors.get_mut(&name).filter(|t| t.ggml_type == GgmlType::Q5_K) {
+                let count = t.shape.iter().product();
+                let &k = t.shape.last().expect("a matrix");
+                let view = workspace
+                    .slice_view(0, count)
+                    .with_shape(vec![count / k, k])
+                    .map_err(failed(&name))?;
+                t.stored = Some(std::mem::replace(&mut t.buffer, view));
+                t.ggml_type = GgmlType::BF16;
+            }
+        }
         let mut tensors: HashMap<_, _> = self
             .tensors
             .iter()
@@ -60,7 +77,7 @@ impl Deepseek4Weights {
                     shape: t.shape.clone(),
                     buffer: t.buffer.clone(),
                     decode: None,
-                    stored: None,
+                    stored: t.stored.clone(),
                 };
                 (name.clone(), copy)
             })
@@ -115,10 +132,24 @@ impl Deepseek4Weights {
     }
 }
 
+/// Whether a grouped projection keeps the file's Q5_K blocks on a host without
+/// room for expanded matrices: it must come from the checkpoint's grid, since
+/// the wider products read restored values.
+pub(crate) fn output_stays_packed(gguf: &GgufFile, name: &str) -> mlx_native::Result<bool> {
+    let Some(info) = gguf.tensor_info(name) else {
+        return Ok(false);
+    };
+    Ok(name.strip_suffix(".weight").is_some_and(|name| name.ends_with(GROUPED))
+        && info.ggml_type == GgmlType::Q5_K
+        && matches!(info.shape.as_slice(), [8192, 4096] | [8, 1024, 4096])
+        && sampled(gguf, name)?)
+}
+
 fn sampled(gguf: &GgufFile, name: &str) -> mlx_native::Result<bool> {
     let source = gguf.tensor_source(name)?;
     let info = source.tensor_info();
-    let (n, k) = (info.shape[0], info.shape[1]);
+    let &k = info.shape.last().expect("a matrix");
+    let n = info.shape.iter().product::<usize>() / k;
     let stride = info.byte_len / n;
     let rows = SAMPLE.min(n);
     let mut bytes = vec![0; stride];

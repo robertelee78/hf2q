@@ -2,7 +2,10 @@
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Context, Result};
-use mlx_native::ops::glp_projection::{dispatch_glp_projection, dispatch_glp_projection_lifted};
+use mlx_native::ops::glp_projection::{
+    dispatch_glp_projection, dispatch_glp_projection_keep_norm, dispatch_glp_projection_lifted,
+    dispatch_glp_projection_lifted_keep_norm,
+};
 use mlx_native::{DType, GraphSession, KernelRegistry, MlxBuffer, MlxDevice};
 
 use super::AdmittedStandard;
@@ -22,6 +25,7 @@ pub(crate) struct BoundStandard {
     width: u32,
     pub relu: bool,
     joined: bool,
+    keep_norm: bool,
 }
 
 fn upload(device: &MlxDevice, values: &[f32]) -> Result<MlxBuffer> {
@@ -108,6 +112,7 @@ impl BoundStandard {
             width: u32::try_from(standard.width)?,
             relu: standard.clamp == Clamp::Relu,
             joined: standard.stream_convention == Some(Stream::Concat),
+            keep_norm: standard.keep_norm,
         })
     }
 
@@ -127,14 +132,21 @@ impl BoundStandard {
         self.banks.get(&layer).is_none_or(|bank| bank.identity)
     }
 
-    /// No layer has more than one direction.
+    /// Taking a coefficient times one direction is all there is to do, so that
+    /// a kernel can do it when it reads the state.
     pub(crate) fn single(&self) -> bool {
-        self.rank == 1
+        self.rank == 1 && !self.keep_norm
     }
 
     /// The directions span the four streams of a row instead of their mean.
     pub(crate) fn joined(&self) -> bool {
         self.joined
+    }
+
+    /// Every changed token gets its old length back. The kernels that steer in
+    /// one step with other work do not do that.
+    pub(crate) fn keep_norm(&self) -> bool {
+        self.keep_norm
     }
 
     /// All coefficients read the same unmodified arithmetic four-copy mean, or
@@ -169,6 +181,7 @@ impl BoundStandard {
 
     /// Steer what an attention output added to the four streams of `state`:
     /// `post[s] * output` in stream `s`. For directions that span the streams.
+    /// The length to keep is that of this contribution in all four streams.
     pub(crate) fn apply_lifted_writer(
         &self,
         session: &mut GraphSession<'_>,
@@ -189,7 +202,12 @@ impl BoundStandard {
             return Ok(());
         };
         let device = session.device().clone();
-        dispatch_glp_projection_lifted(
+        let dispatch = if self.keep_norm {
+            dispatch_glp_projection_lifted_keep_norm
+        } else {
+            dispatch_glp_projection_lifted
+        };
+        dispatch(
             session,
             registry,
             &device,
@@ -255,7 +273,12 @@ impl BoundStandard {
             return Ok(());
         }
         let device = session.device().clone();
-        dispatch_glp_projection(
+        let dispatch = if self.keep_norm {
+            dispatch_glp_projection_keep_norm
+        } else {
+            dispatch_glp_projection
+        };
+        dispatch(
             session,
             registry,
             &device,

@@ -2296,11 +2296,7 @@ pub(crate) fn glp_steering_params_hash(glp: Option<&crate::inference::glp::Bound
         Some(bound) => {
             h.update(b"glp=v1");
             h.update(bound.vector.hook_point.as_str().as_bytes());
-            let mode_str = match bound.mode() {
-                crate::inference::glp::GlpMode::Project => "project",
-                crate::inference::glp::GlpMode::Add => "add",
-            };
-            h.update(mode_str.as_bytes());
+            h.update(bound.mode().as_str().as_bytes());
             h.update(&bound.alpha.to_le_bytes());
             for (layer, direction) in &bound.vector.layers {
                 h.update(&layer.to_le_bytes());

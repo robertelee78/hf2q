@@ -124,10 +124,10 @@ pub(in crate::serve::api) struct SharedCost {
 impl Default for SharedCost {
     fn default() -> Self {
         // Measured on M5 Ultra: a round before its guesses, and what each adds.
-        const FIRST: [[f32; 2]; 4] = [[18., 4.], [27.5, 4.7], [35., 5.], [41.5, 5.6]];
+        const FIRST: [[f32; 2]; 4] = [[18., 4.], [24., 5.], [28.5, 5.3], [30.5, 6.4]];
         Self {
-            draft: [4., 6.1, 9.6, 11.9],
-            plain: [18., 27., 34., 38.5],
+            draft: [4.1, 6.1, 10., 14.],
+            plain: [18., 24., 30.5, 33.],
             verify: FIRST.map(|[base, each]| {
                 [2., 8., 64., 2. * base + 8. * each, 8. * base + 64. * each]
             }),

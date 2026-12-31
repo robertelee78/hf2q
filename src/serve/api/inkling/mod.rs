@@ -19,7 +19,6 @@ use super::{
 use crate::arch::entries::inkling2_loop::{ENTRY, REPO, REVISION};
 use crate::inference::glp::{
     envelope::{Envelope, Index},
-    GlpMode,
 };
 use crate::inference::models::inkling2_loop::{
     forward::recovery::ImageSpan, MAX_IMAGE_TOKENS,
@@ -95,10 +94,7 @@ impl From<&Envelope> for GlpReport {
             identity: hex::encode(glp.cache_identity()),
             alpha: glp.alpha(),
             hook: glp.vector().hook_point.as_str(),
-            mode: match glp.vector().mode {
-                GlpMode::Add => "add",
-                GlpMode::Project => "project",
-            },
+            mode: glp.vector().mode.as_str(),
             index: coords.index,
             version: coords.version,
         }

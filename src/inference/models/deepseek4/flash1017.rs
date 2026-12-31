@@ -61,7 +61,18 @@ const SPAN: usize = 256;
 /// Whether a decode tick sends its layers so far after this many. The host
 /// encodes the next ones meanwhile, and the GPU must not run out before that.
 fn decode_cut(layers: usize) -> bool {
-    matches!(layers, 2 | 5 | 12)
+    matches!(layers, 2 | 5 | 12 | 24)
+}
+/// macOS slows down a CPU that sleeps through a step. The work before the next
+/// step then takes two to three times as long, and the GPU waits for it. So the
+/// thread stays awake for the end of a step that writes text, at most this long.
+/// Only on an M5 Ultra: on an M5 Max it gained nothing and costs power.
+fn awake(device: &MlxDevice) -> std::time::Duration {
+    static LIMIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ultra = device.name() == "Apple M5 Ultra";
+        std::time::Duration::from_millis(if ultra { 60 } else { 0 })
+    })
 }
 
 // The most rows one writing graph holds: a lane checks at most its pending
@@ -71,6 +82,8 @@ fn decode_cut(layers: usize) -> bool {
 const WRITING_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_WRITING_ROWS;
 // The remaining short kernels state this width as a number.
 const _: () = assert!(WRITING_ROWS == 6);
+// Lanes with packed matrices and experts share a graph up to this many rows.
+const JOINT_ROWS: usize = mlx_native::ops::deepseek41_served_qmv::DEEPSEEK41_SERVED_JOINT_ROWS;
 
 /// One prompt or serial decode, one working set. A smaller final replay
 /// can reuse the buffers of the settled text encoder.
@@ -166,6 +179,7 @@ pub struct Flash1017 {
     // Physical capacity before restricting joint work to its normal budget.
     solo_rows: usize,
     flash: bool,
+    joins_rows: std::cell::OnceCell<bool>,
 }
 
 struct Encode<'a, 'g> {
@@ -178,6 +192,8 @@ struct Encode<'a, 'g> {
     tables: Option<(&'a Deepseek4Weights, &'a Option<Deepseek4Weights>)>,
     served: Option<&'a Served>,
     split_router: bool,
+    /// Several agents check more than [`WRITING_ROWS`] rows in this graph.
+    joint: bool,
     floor: Option<usize>,
     shape: DeepSeek41Shape,
     start: usize,
@@ -349,7 +365,9 @@ impl Flash1017 {
         load_stage(LoadStage::CacheAllocation);
         let arena = ForwardArena::allocate(device, &cfg, max_rows, context)?;
         let cache = Cache::allocate(device, cfg.clone(), context, identity)?;
-        let (mut weights, gguf) = Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense)?;
+        let restores = stored_dense && served && matches!(shape, DeepSeek41Shape::Main);
+        let (mut weights, gguf) =
+            Deepseek4Weights::load_flash1017(gguf, &cfg, device.clone(), stored_dense, restores)?;
         load_stage(LoadStage::WeightPreparation);
         if served && matches!(shape, DeepSeek41Shape::Main) {
             weights.compact_served(cfg.layer_plans.len(), stored_dense)?;
@@ -360,7 +378,7 @@ impl Flash1017 {
         if served.is_some() {
             weights.release_head();
         }
-        let restored = (stored_dense && served.is_some() && matches!(shape, DeepSeek41Shape::Main))
+        let restored = restores
             .then(|| weights.restored(&gguf, cfg.layer_plans.len()))
             .transpose()?
             .flatten();
@@ -368,6 +386,7 @@ impl Flash1017 {
             ahead: None,
             turns: None,
             cfg,
+            joins_rows: std::cell::OnceCell::new(),
             proposal_pool: (identity.has_draft() && served.is_some()).then(MlxBufferPool::new),
             served,
             shape,
@@ -393,7 +412,10 @@ impl Flash1017 {
 
     /// Load Engram rows into memory that is left over, in the background.
     pub(crate) fn load_table(&self) -> Result<()> {
-        Ok(self.reader.fill()?)
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            anyhow::bail!("missing V4.1 table geometry");
+        };
+        Ok(self.reader.fill(extra.engram.first_table_rows())?)
     }
 
     pub fn cache(&mut self) -> &mut Cache {
@@ -691,6 +713,7 @@ impl Flash1017 {
         let mut graph = Encode {
             session: &mut session,
             split_router: false,
+            joint: false,
             tables: None,
             registry,
             device,
@@ -714,8 +737,11 @@ impl Flash1017 {
                 && start + 2 <= context
                 && !keeps_point
                 && matches!(
-                    cfg.layer_plans.first(),
-                    Some(LayerPlan::Flash1017 { attention: None, .. })
+                    cfg.layer_plans.get(..2),
+                    Some([
+                        LayerPlan::Flash1017 { attention: None, .. },
+                        LayerPlan::Flash1017 { attention: None, .. },
+                    ])
                 )
                 && matches!(extra.engram.layers(), &[1, later] if later > 2)
         });
@@ -838,14 +864,35 @@ impl Flash1017 {
             lead?;
             tail?;
             prepared?;
-        } else if let Some(ahead) = started.filter(|_| encoded.is_ok()) {
+        } else if let Some(mut ahead) = started.filter(|_| encoded.is_ok()) {
             // Read this token's scores while the GPU goes on with the next.
+            let scores = first.pop().context("missing scores command")?;
             drain_prefix(first)?;
+            scores.watch_until_completed(awake(&device))?;
+            scores.accumulate_gpu_busy();
+            // Send layer one for the likely token before sampling. This
+            // token is complete: if that fails, the next step reads the rows
+            // itself, and reports what is wrong if it needs them.
+            let early = (|| -> Result<()> {
+                let likely = [ahead.token()?];
+                if let Some(ids) = spare.get_mut(..extra.engram.output_len(1)?) {
+                    let columns = extra.engram.columns_per_layer();
+                    append.preview_text(&likely, ids)?;
+                    let mut read = self.reader.prefetch_decode(ids)?;
+                    let width = columns * extra.engram_head_dim as usize;
+                    ahead.next.send(read.first_table(columns, 2 * columns)?, width)?;
+                    read.park();
+                }
+                Ok(())
+            })();
+            if let Err(error) = early {
+                tracing::debug!(%error, "rows for the likely next token were not read early");
+            }
             scratch.ahead = Some(ahead);
         } else {
             // A failed gather still owns the first command. Drain all
             // submitted work before the poisoned append can be restored.
-            let body = finish_layers(session, prefix);
+            let body = finish_layers(session, prefix, overlap_decode);
             drain_prefix(first)?;
             body?;
         }
@@ -864,12 +911,24 @@ impl Flash1017 {
 fn finish_layers(
     session: GraphSession<'_>,
     prefix: Option<mlx_native::CommandEncoder>,
+    writing: bool,
 ) -> Result<()> {
     // Drain even a partially encoded tail before rollback. Same-queue
     // ordering covers dependencies, not the earlier command's status.
-    let tail = session.finish();
+    let tail = finish_step(session, writing);
     drain_prefix(prefix)?;
     tail?;
+    Ok(())
+}
+
+fn finish_step(session: GraphSession<'_>, writing: bool) -> Result<()> {
+    if !writing {
+        return Ok(session.finish()?);
+    }
+    let limit = awake(session.device());
+    let step = session.commit();
+    step.watch_until_completed(limit)?;
+    step.accumulate_gpu_busy();
     Ok(())
 }
 
@@ -1011,9 +1070,14 @@ impl<'a> Encode<'a, '_> {
         Ok(arena)
     }
 
+    /// Rows of agents that write, not of a prompt.
+    fn short(&self) -> bool {
+        self.rows <= WRITING_ROWS || (self.joint && self.rows <= JOINT_ROWS)
+    }
+
     /// Whether every kernel must give a row the bits it gets alone.
     fn writing(&self) -> bool {
-        self.rows <= WRITING_ROWS
+        self.short()
             && self.floor.is_none()
             && matches!(self.weights, GraphWeights::Target(_))
     }
@@ -1160,16 +1224,23 @@ impl<'a> Encode<'a, '_> {
             Gather::Ready(rows) => rows,
             Gather::AfterFirst(reader, ids) => match extra.engram.layers() {
                 &[now, later] => {
-                    both = Some((now as usize, later as usize, reader.prefetch_decode(ids)?));
+                    // The read may have begun before this token was sampled.
+                    let read = match reader.resumes(ids) {
+                        true => reader.resume()?,
+                        false => reader.prefetch_decode(ids)?,
+                    };
+                    both = Some((now as usize, later as usize, read));
                     &[]
                 }
                 _ => reader.prefetch_decode(ids)?.wait()?,
             },
         };
-        if let Some(led) = led {
-            let (_, _, read) = both.as_mut().context("no table for a token started early")?;
-            let rows = read.first_table(columns, 2 * columns)?;
-            let (next, command) = led.submit(rows, width)?;
+        if let Some(mut led) = led {
+            if !led.sent() {
+                let (_, _, read) = both.as_mut().context("no table for a token started early")?;
+                led.send(read.first_table(columns, 2 * columns)?, width)?;
+            }
+            let (next, command) = led.into_sent()?;
             state = next;
             first.push(command);
             start_layer = 2;
@@ -1219,10 +1290,22 @@ impl<'a> Encode<'a, '_> {
                 cropped.as_ref().or(text_mask),
                 fuse,
             )?;
-            if overlap && if prompt { layer == 0 } else { decode_cut(layer + 1) } {
+            // Layers zero and one run ahead of a written token. The next one
+            // goes out alone, so that it arrives before they end.
+            let cut = match prompt {
+                true => layer == 0,
+                false => decode_cut(layer + 1) || (self.rows == 1 && layer == 2),
+            };
+            if overlap && cut {
                 first.extend(prefix.take());
                 *prefix = self.submit_layer_prefix()?;
             }
+        }
+        if overlap && !prompt && self.rows == 1 {
+            // The host sleeps until the layers are done and then watches for
+            // the end of the scores, which are a short command of their own.
+            first.extend(prefix.take());
+            *prefix = self.submit_layer_prefix()?;
         }
         self.logits(&state, pass, step).map(Some)
     }

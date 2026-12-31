@@ -58,10 +58,7 @@ impl Policy {
                 let vector = envelope.vector();
                 let checkpoint = envelope.checkpoint();
                 serde_json::json!({
-                    "format": "native", "mode": match vector.mode {
-                        super::GlpMode::Add => "add",
-                        super::GlpMode::Project => "project",
-                    },
+                    "format": "native", "mode": vector.mode.as_str(),
                     "hook": vector.hook_point.as_str(), "derived_at": vector.derived_at,
                     "rank": vector.rank, "width": vector.width,
                     "coverage": vector.layers.keys().collect::<Vec<_>>(),
