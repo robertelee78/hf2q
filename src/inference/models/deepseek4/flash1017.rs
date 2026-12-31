@@ -70,7 +70,7 @@ fn decode_cut(layers: usize) -> bool {
 fn awake(device: &MlxDevice) -> std::time::Duration {
     static LIMIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let ultra = device.name().contains("Ultra");
+        let ultra = device.name() == "Apple M5 Ultra";
         std::time::Duration::from_millis(if ultra { 60 } else { 0 })
     })
 }
