@@ -238,6 +238,12 @@ impl EngramHashConfig {
         self.metadata.output_columns
     }
 
+    /// How many rows, from the beginning, belong to the first layer's table.
+    pub(in crate::inference::models::deepseek4) fn first_table_rows(&self) -> u64 {
+        let second = self.metadata.head_offsets.get(self.columns_per_layer());
+        second.copied().unwrap_or(self.total_table_rows())
+    }
+
     pub fn total_table_rows(&self) -> u64 {
         self.metadata.total_table_rows
     }

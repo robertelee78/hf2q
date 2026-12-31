@@ -374,8 +374,10 @@ impl EngramReader {
     }
 
     /// Call once the model is in memory: what is left then decides how much.
-    pub(in crate::inference::models::deepseek4) fn fill(&self) -> Result<()> {
-        self.file.fill()
+    /// `first` rows are those of the table that the GPU waits for.
+    pub(in crate::inference::models::deepseek4) fn fill(&self, first: u64) -> Result<()> {
+        let bytes = (self.source_range.end - self.source_range.start) / self.decoder.row_count();
+        self.file.fill(self.source_range.start + first * bytes)
     }
 
     pub fn config(&self) -> EngramReaderConfig {

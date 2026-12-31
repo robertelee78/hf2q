@@ -412,7 +412,10 @@ impl Flash1017 {
 
     /// Load Engram rows into memory that is left over, in the background.
     pub(crate) fn load_table(&self) -> Result<()> {
-        Ok(self.reader.fill()?)
+        let Deepseek4Variant::V41Flash1017(extra) = &self.cfg.variant else {
+            anyhow::bail!("missing V4.1 table geometry");
+        };
+        Ok(self.reader.fill(extra.engram.first_table_rows())?)
     }
 
     pub fn cache(&mut self) -> &mut Cache {
