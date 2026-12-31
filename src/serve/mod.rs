@@ -6994,8 +6994,7 @@ pub(crate) async fn asked_to_stop() -> &'static str {
 pub(crate) async fn quit_when_asked_again() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     asked_to_stop().await;
-    // SAFETY: only ends the process. What is on disk survives a kill.
-    unsafe { libc::_exit(130) }
+    operator_ui::quit_at_once()
 }
 
 /// Run the `cache` subcommand (ADR-005 Phase 3 iter-205, AC line 5351).

@@ -40,7 +40,11 @@ impl Screen {
         if let Some(ui) = &startup {
             ui.announce_direct(target);
         }
-        Self { startup, logs, mode: args.operator_ui, text_logs, quiet: args.quiet, started: std::time::Instant::now() }
+        Self { startup, logs, mode: if args.quiet && args.operator_ui == cli::OperatorUiArg::Auto {
+                cli::OperatorUiArg::Plain
+            } else {
+                args.operator_ui
+            }, text_logs, quiet: args.quiet, started: std::time::Instant::now() }
     }
 
     /// The listener is bound. What this model offers and its address stay in

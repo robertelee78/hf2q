@@ -55,11 +55,10 @@ impl Job {
     pub(super) fn begin(self) -> Result<Turn> {
         // Reserve the terminal before starting any graph work. No blocking
         // send is allowed on this device thread, including after an error.
-        let terminal = self
-            .tx
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| anyhow::anyhow!("closed Qwen4 output before admission"))?;
+        let Ok(terminal) = self.tx.clone().try_reserve_owned() else {
+            self.ui.finish("cancelled");
+            anyhow::bail!("closed Qwen4 output before admission");
+        };
         Ok(Turn {
             id: self.id,
             cached: 0,

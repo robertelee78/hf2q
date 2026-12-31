@@ -102,7 +102,7 @@ try:
     time.sleep(1.5)
     before = bytes(seen).split(b'\x1b[?1049h')[0]
     # The loading row is drawn over itself: show what a person ends up with, and the stages it went through.
-    lines = [line.split('\r')[-1] if '\r' in line.rstrip('\r') else line for line in plain(before).split('\n')]
+    lines = [line.rstrip('\r').split('\r')[-1] for line in plain(before).split('\n')]
     show('in the terminal before the live screen', '\n'.join(line.rstrip() for line in lines if line.strip()))
     if not screen():
         fault('no live screen')

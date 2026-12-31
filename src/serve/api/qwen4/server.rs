@@ -287,8 +287,7 @@ async fn stop_now(mut signals: [Signal; 2], saves: bool) {
         }
         asked_to_stop(&mut signals).await;
     }
-    // SAFETY: only ends the process. What is on disk survives a kill.
-    unsafe { libc::_exit(130) }
+    crate::serve::operator_ui::quit_at_once()
 }
 
 pub(in crate::serve) fn serve(

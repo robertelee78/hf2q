@@ -217,6 +217,7 @@ pub(in crate::serve::api) fn generate_once(
     supervisor: &EngineSupervisor,
 ) -> Result<GenerationResult> {
     let scratch_guard = RequestScratchGuard::new();
+    params.left_queue();
     let mut progress = RequestProgress::start("unary", prompt_tokens.len(), params.max_tokens);
     let prefill_started = Instant::now();
     let (mut logits, cached_tokens) = loaded.prefill_suffix(

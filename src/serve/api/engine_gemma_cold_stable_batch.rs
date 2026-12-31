@@ -385,6 +385,7 @@ pub(super) fn admit_cohort(
     let _native_invocation = scheduler.trace_transaction("gemma4", "cold_stable_cohort", &handles);
     for lane in &mut lanes {
         lane.reply.accept_stream_admission();
+        lane.params.left_queue();
         let request_id = gemma4_operator_request_id(lane.handle);
         crate::serve::operator_ui::request_started(
             "gemma4",

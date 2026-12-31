@@ -675,6 +675,12 @@ pub(super) fn info(args: &cli::InfoArgs, defaults: Option<&ServeDefaultsV2>) -> 
 
 impl Decision {
     fn summary(&self) -> String {
+        let offer = super::speed_line::offer(false, Some(self.context_per_slot), self.slots);
+        format!("Context: {offer}\n{}", self.memory())
+    }
+
+    /// What `serve` says beside its offer.
+    fn memory(&self) -> String {
         let reduced = self.reduced.as_ref().map_or(String::new(), |line| format!("\n{line}"));
         let beside = match self.slots {
             1 => String::new(),
@@ -684,8 +690,7 @@ impl Decision {
             ),
         };
         format!(
-            "Context: {} tokens for each conversation\nMemory: {} reserved of {} available{beside}{reduced}",
-            super::speed_line::grouped(self.context_per_slot),
+            "Memory: {} reserved of {} available{beside}{reduced}",
             gib(self.bytes.peak),
             gib(self.limits.effective_peak_limit),
         )

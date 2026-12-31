@@ -1755,7 +1755,8 @@ pub struct ServeArgs {
     #[arg(long)]
     pub dwq_overlay: Option<PathBuf>,
 
-    /// Suppress the human-readable serve load banner on stdout.
+    /// Print only warnings and errors: no start text, and no live screen
+    /// unless `--operator-ui dashboard` asks for it.
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
 

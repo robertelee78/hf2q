@@ -101,7 +101,7 @@ pub(super) fn prepare<'a>(
             if required {
                 return Err(error).context("Inkling required drafter");
             }
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "Inkling writes without a drafter: {error:#}");
+            tracing::warn!( "Inkling writes without a drafter: {error:#}");
             return Ok((preflight, None));
         }
     };
@@ -113,7 +113,7 @@ pub(super) fn prepare<'a>(
                 return Err(error)
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
+            tracing::warn!(
                 "Inkling writes without a drafter: {}: {error:#}",
                 found.path.display()
             );
@@ -134,7 +134,7 @@ pub(super) fn attach(
         return Ok(false);
     };
     if geometry.drafter_dropped {
-        tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
+        tracing::warn!(
             "Inkling writes without a drafter: {}",
             geometry
                 .drafter_constraint
@@ -153,7 +153,7 @@ pub(super) fn attach(
                 return Err(error)
                     .with_context(|| format!("Inkling required drafter {}", found.path.display()));
             }
-            tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET,
+            tracing::warn!(
                 "Inkling writes without a drafter: {}: {error:#}",
                 found.path.display()
             );

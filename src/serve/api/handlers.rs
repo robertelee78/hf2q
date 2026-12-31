@@ -2153,6 +2153,7 @@ where
         _ => None,
     };
     let mut params = SamplingParams {
+        waiting: None,
         temperature,
         top_p,
         top_k: req.top_k.map(|v| v as usize).unwrap_or(0),

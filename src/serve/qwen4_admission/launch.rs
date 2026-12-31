@@ -111,7 +111,7 @@ pub(in crate::serve) fn serve(
         for line in describe(&files).lines() {
             tracing::info!("{line}");
         }
-        let told = [decision.summary()].into_iter().chain(fewer.map(str::to_owned)).chain(notes);
+        let told = [decision.memory()].into_iter().chain(fewer.map(str::to_owned)).chain(notes);
         for line in told.collect::<Vec<_>>().iter().flat_map(|text| text.lines()) {
             tracing::info!(target: crate::inference::models::route_default::AUDIT_TARGET, "{line}");
         }

@@ -27,6 +27,17 @@ struct Owner {
     glp_alpha: Option<f32>,
 }
 
+/// Tells the live screen when the worker panics.
+struct Fall;
+
+impl Drop for Fall {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            crate::serve::operator_ui::engine_unhealthy("Qwen4 worker stopped: internal error".into());
+        }
+    }
+}
+
 fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
     thread
         .join()
@@ -202,6 +213,7 @@ impl Pool {
         let thread = thread::Builder::new()
             .name("qwen4exp".into())
             .spawn(move || {
+                let _fall = Fall;
                 let events = send.clone();
                 // A slow terminal never holds up the load.
                 let _progress = startup_progress::observe_load(move |event| {
@@ -236,6 +248,7 @@ impl Pool {
             join(thread)?;
             return Err(error);
         }
+        crate::serve::operator_ui::engine_recovered();
         self.generation += 1;
         self.owner = Some(Owner {
             model: model.id.clone(),

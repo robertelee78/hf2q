@@ -19,7 +19,9 @@ use crate::cli::OperatorUiArg;
 
 pub(crate) mod activity;
 mod render;
-use render::{draw, enter_terminal, restore_terminal};
+mod waiting;
+pub(crate) use waiting::Waiting;
+use render::{draw, enter_terminal, restore_terminal, RESTORE};
 
 const EVENT_CAPACITY: usize = 256;
 const STARTUP_LOG_CAPACITY: usize = 256;
@@ -128,6 +130,10 @@ struct RequestKey {
 
 #[derive(Debug)]
 enum Event {
+    /// It goes on under another key.
+    LeftQueue {
+        key: RequestKey,
+    },
     Started {
         key: RequestKey,
         slot: Option<u32>,
@@ -519,6 +525,10 @@ fn resolve_activation(
                 stderr_tty,
                 "--operator-ui dashboard requires an interactive stderr terminal"
             );
+            anyhow::ensure!(
+                term != Some("dumb"),
+                "--operator-ui dashboard requires a terminal that can move the cursor (TERM is dumb)"
+            );
             Ok(true)
         }
     }
@@ -648,6 +658,32 @@ pub(crate) fn engine_unhealthy(reason: String) {
     let _ = publish(Event::Unhealthy(reason));
 }
 
+/// A new worker took the place of one that failed.
+pub(crate) fn engine_recovered() {
+    if let Ok(mut failure) = ENGINE_FAILURE.lock() {
+        *failure = None;
+    }
+    let _ = publish(Event::Wake);
+}
+
+/// End the process at once, with the person's terminal as it was. Neither a
+/// lock nor a terminal that takes no output may hold this up.
+#[cfg(unix)]
+pub(crate) fn quit_at_once() -> ! {
+    if EVENT_SINK.try_lock().map_or(true, |sink| sink.is_some()) {
+        let restore = std::thread::spawn(|| {
+            // SAFETY: writes a constant to stderr.
+            unsafe { libc::write(2, RESTORE.as_ptr().cast(), RESTORE.len()) }
+        });
+        let started = Instant::now();
+        while !restore.is_finished() && started.elapsed() < Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    // SAFETY: only ends the process. What is on disk survives a kill.
+    unsafe { libc::_exit(130) }
+}
+
 /// Transition the dashboard from listener-bound startup to an HTTP-ready
 /// state. Callers emit this only after a real `/health` response succeeds.
 pub(crate) fn http_ready() {
@@ -738,14 +774,11 @@ fn render_loop(
             state.lifecycle.clone_from(&lifecycle);
             state.http_ready = lifecycle.http_ready;
         }
-        if state.unhealthy.is_none() {
-            let sticky = ENGINE_FAILURE
-                .lock()
-                .ok()
-                .and_then(|failure| failure.clone());
-            if let Some(reason) = sticky {
+        match ENGINE_FAILURE.lock().ok().and_then(|failure| failure.clone()) {
+            Some(reason) => {
                 apply_event(&mut state, Event::Unhealthy(reason));
             }
+            None => state.unhealthy = None,
         }
         let now = Instant::now();
         state.lifecycle.requests.retain(|_, request| {
@@ -759,6 +792,11 @@ fn render_loop(
 
 fn apply_lifecycle_event(state: &mut LifecycleState, event: Event) {
     match event {
+        Event::LeftQueue { key } => {
+            if state.requests.remove(&key).is_some() {
+                state.totals.admitted -= 1;
+            }
+        }
         Event::Started {
             key,
             slot,
