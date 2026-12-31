@@ -66,7 +66,14 @@ fn decode_cut(layers: usize) -> bool {
 /// macOS slows down a CPU that sleeps through a step. The work before the next
 /// step then takes two to three times as long, and the GPU waits for it. So the
 /// thread stays awake for the end of a step that writes text, at most this long.
-const AWAKE: std::time::Duration = std::time::Duration::from_millis(60);
+/// Only on an M5 Ultra: on an M5 Max it gained nothing and costs power.
+fn awake(device: &MlxDevice) -> std::time::Duration {
+    static LIMIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ultra = device.name().contains("Ultra");
+        std::time::Duration::from_millis(if ultra { 60 } else { 0 })
+    })
+}
 
 // The most rows one writing graph holds: a lane checks at most its pending
 // token and five guesses, and lanes share a graph only up to this many rows.
@@ -858,7 +865,7 @@ impl Flash1017 {
             // Read this token's scores while the GPU goes on with the next.
             let scores = first.pop().context("missing scores command")?;
             drain_prefix(first)?;
-            scores.watch_until_completed(AWAKE)?;
+            scores.watch_until_completed(awake(&device))?;
             scores.accumulate_gpu_busy();
             // Send layer one for the likely token before sampling.
             let likely = [ahead.token()?];
@@ -907,8 +914,9 @@ fn finish_step(session: GraphSession<'_>, writing: bool) -> Result<()> {
     if !writing {
         return Ok(session.finish()?);
     }
+    let limit = awake(session.device());
     let step = session.commit();
-    step.watch_until_completed(AWAKE)?;
+    step.watch_until_completed(limit)?;
     step.accumulate_gpu_busy();
     Ok(())
 }
